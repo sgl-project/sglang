@@ -19,7 +19,10 @@ maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
 from sglang.srt import runtime_context as rc
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.attention import ascend_dsa_backend
+from sglang.srt.hardware_backend.npu.attention import (
+    ascend_backend,
+    ascend_dsa_backend,
+)
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMaskBuilder,
@@ -48,6 +51,69 @@ with (
     )
 
 
+def _make_flash_attn_backend(
+    model=None, *, cp_size=1, page_size=128, quant=False, kernel_output=None
+):
+    flash_attn = MagicMock(side_effect=kernel_output)
+    quant_flash_attn = MagicMock(side_effect=kernel_output)
+    flash_metadata = MagicMock(return_value=torch.zeros(4, dtype=torch.int32))
+    quant_metadata = MagicMock(return_value=torch.zeros(4, dtype=torch.int32))
+    cache_layout = (
+        SimpleNamespace(layout="gqa_mxfp8", local_kv_heads=2, key_head_dim=128)
+        if quant
+        else None
+    )
+    runner = SimpleNamespace(
+        device="cpu",
+        is_draft_worker=False,
+        is_hybrid_swa=False,
+        use_mla_backend=False,
+        page_size=page_size,
+        model=torch.nn.Module() if model is None else model,
+        model_config=SimpleNamespace(
+            attention_arch=ascend_backend.AttentionArch.MHA,
+            dtype=torch.bfloat16,
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+            has_attention_sinks=False,
+            get_num_attention_heads=lambda tp_size: 4,
+            get_num_kv_heads=lambda tp_size: 2,
+            head_dim=128,
+        ),
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=cache_layout),
+        req_to_token_pool=SimpleNamespace(req_to_token=None, row_width=128),
+        token_to_kv_pool=SimpleNamespace(_mxfp8_scales_initialized=True),
+        server_args=None,
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+    )
+    parallel = SimpleNamespace(
+        attn_cp_size=cp_size, attn_tp_size=1, attn_dcp_size=1, attn_dcp_rank=0
+    )
+    offset = torch.tensor(1)
+    with (
+        envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.override(True),
+        patch.object(ascend_backend.torch, "tensor", return_value=offset),
+        patch.object(ascend_backend, "AscendAttnMaskBuilder"),
+        patch.object(ascend_backend, "get_parallel", return_value=parallel),
+        patch.object(ascend_backend, "get_flags") as flags,
+        patch.object(ascend_backend, "get_spec") as spec,
+        patch.object(ascend_backend, "get_sparse_kv_offload_mode", return_value=None),
+        patch.object(ascend_backend.DllmConfig, "from_server_args", return_value=None),
+        patch.multiple(
+            "sgl_kernel_npu.operators.attention",
+            flash_attn=flash_attn,
+            flash_attn_metadata=flash_metadata,
+            quant_flash_attn=quant_flash_attn,
+            quant_flash_attn_metadata=quant_metadata,
+            create=True,
+        ),
+    ):
+        flags.return_value.capture.enable_torch_compile = False
+        spec.return_value.speculative_num_draft_tokens = None
+        backend = AscendAttnBackend(runner)
+    return backend, flash_attn, quant_flash_attn, flash_metadata, quant_metadata
+
+
 class TestCannFlashAttnInitialization(CustomTestCase):
     def test_sliding_window_and_context_parallelism_keep_fia(self):
         full = RadixAttention(4, 128, 128**-0.5, 2, 0)
@@ -55,48 +121,27 @@ class TestCannFlashAttnInitialization(CustomTestCase):
         wrapped = torch.nn.Module()
         wrapped.attention_instances = {1: sliding}
 
-        backend = AscendAttnBackend.__new__(AscendAttnBackend)
-        backend.use_mla = backend.use_quant_flash_attn = False
-        runner = SimpleNamespace(
-            is_hybrid_swa=False,
-            model_config=SimpleNamespace(has_attention_sinks=False),
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-        )
-
-        with envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.override(True):
-            for name, model, cp_size, expected in (
-                ("full", torch.nn.ModuleList([full]), 1, True),
-                ("context_parallel", torch.nn.ModuleList([full]), 2, False),
-                ("uniform_sliding", torch.nn.ModuleList([sliding]), 1, False),
-                ("mixed", torch.nn.ModuleList([full, sliding]), 1, False),
-                ("transformers_mapping", wrapped, 1, False),
-            ):
-                with self.subTest(model=name):
-                    backend.attn_cp_size = cp_size
-                    runner.model = model
-                    self.assertEqual(backend._can_use_flash_attn(runner), expected)
+        for name, model, cp_size, expected in (
+            ("full", torch.nn.ModuleList([full]), 1, True),
+            ("context_parallel", torch.nn.ModuleList([full]), 2, False),
+            ("uniform_sliding", torch.nn.ModuleList([sliding]), 1, False),
+            ("mixed", torch.nn.ModuleList([full, sliding]), 1, False),
+            ("transformers_mapping", wrapped, 1, False),
+        ):
+            with self.subTest(model=name):
+                backend, *_ = _make_flash_attn_backend(model, cp_size=cp_size)
+                self.assertEqual(backend.use_flash_attn, expected)
+                self.assertEqual(hasattr(backend, "flash_attn"), expected)
 
 
 class TestCannFlashAttnMetadata(CustomTestCase):
     def test_graph_replay_keeps_buffers_and_masks_padding(self):
         for quant in (False, True):
             with self.subTest(quant=quant):
-                backend = AscendAttnBackend.__new__(AscendAttnBackend)
-                backend.device = "cpu"
+                backend, _, _, flash_metadata, quant_metadata = (
+                    _make_flash_attn_backend(quant=quant)
+                )
                 backend.graph_mode = True
-                backend.use_quant_flash_attn = quant
-                backend.fa_num_heads = backend.flash_attn_num_heads = 4
-                backend.flash_attn_num_kv_heads = 2
-                backend.flash_attn_head_dim = 128
-                backend.modelslim_cache_layout = SimpleNamespace(
-                    local_kv_heads=2, key_head_dim=128
-                )
-                backend.flash_attn_metadata = MagicMock(
-                    return_value=torch.zeros(4, dtype=torch.int32)
-                )
-                backend.quant_flash_attn_metadata = MagicMock(
-                    return_value=torch.zeros(4, dtype=torch.int32)
-                )
                 metadata = ForwardMetadata(uniform_query_len=1)
                 seq_lens = torch.tensor([3, 4], dtype=torch.int32)
                 backend._prepare_flash_attn_metadata(
@@ -117,15 +162,10 @@ class TestCannFlashAttnMetadata(CustomTestCase):
                 self.assertIs(metadata.seq_lens, buffers[0])
                 self.assertIs(metadata.cu_seqlens_q, buffers[1])
                 self.assertIs(metadata.fa_metadata, buffers[2])
-                active = (
-                    backend.quant_flash_attn_metadata
+                active, inactive = (
+                    (quant_metadata, flash_metadata)
                     if quant
-                    else backend.flash_attn_metadata
-                )
-                inactive = (
-                    backend.flash_attn_metadata
-                    if quant
-                    else backend.quant_flash_attn_metadata
+                    else (flash_metadata, quant_metadata)
                 )
                 self.assertEqual(active.call_count, 2)
                 inactive.assert_not_called()
@@ -162,17 +202,19 @@ class TestForwardPagedFlashAttn(CustomTestCase):
                     uniform_query_len=1,
                     fa_layout_q_descale="N2TGD" if quant else None,
                 )
-                backend = AscendAttnBackend.__new__(AscendAttnBackend)
-                backend.page_size = 4
-                backend.forward_metadata = metadata
-                backend.use_quant_flash_attn = quant
-                backend.flash_attn = MagicMock(side_effect=kernel_output)
-                backend.quant_flash_attn = MagicMock(side_effect=kernel_output)
-                backend.token_to_kv_pool = SimpleNamespace(
-                    get_kv_scale_buffer=lambda layer_id: (scale, scale)
+                backend, flash_attn, quant_flash_attn, _, _ = _make_flash_attn_backend(
+                    page_size=4, quant=quant, kernel_output=kernel_output
                 )
-                active = backend.quant_flash_attn if quant else backend.flash_attn
-                inactive = backend.flash_attn if quant else backend.quant_flash_attn
+                backend.forward_metadata = metadata
+                backend.token_to_kv_pool.get_kv_scale_buffer = lambda layer_id: (
+                    scale,
+                    scale,
+                )
+                active, inactive = (
+                    (quant_flash_attn, flash_attn)
+                    if quant
+                    else (flash_attn, quant_flash_attn)
+                )
 
                 output = backend._forward_paged_flash_attn(
                     q, k, v, layer, attn_mask=None, mask_mode=0
