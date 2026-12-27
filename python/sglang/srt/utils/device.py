@@ -34,6 +34,10 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
+from sglang.srt.platforms.cuda import (
+    get_cuda_device_capability_via_nvml,
+    get_cuda_device_name_via_nvml,
+)
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.common import check_pkg_version_at_least, get_bool_env_var, is_mlu
 
@@ -240,11 +244,13 @@ def is_mps() -> bool:
 
 @lru_cache(maxsize=1)
 def is_sail() -> bool:
-    return (
-        torch.version.hip is None
-        and torch.cuda.is_available()
-        and "ZW" in torch.cuda.get_device_name()
-    )
+    if torch.version.hip is not None or not torch.cuda.is_available():
+        return False
+    if not torch.cuda.is_initialized():
+        name = get_cuda_device_name_via_nvml(0)
+        if name is not None:
+            return "ZW" in name
+    return "ZW" in torch.cuda.get_device_name()
 
 
 def tensor_from_pointer(
@@ -375,18 +381,20 @@ def is_sm90_supported() -> bool:
 # RTX Blackwell. Unlike is_sm120_supported(), this excludes SM121/GB10.
 @lru_cache(maxsize=1)
 def is_sm120() -> bool:
-    return is_cuda() and torch.cuda.get_device_capability() == (12, 0)
+    return is_cuda() and get_device_capability() == (12, 0)
 
 
 # GB10 (DGX Spark and OEM equivalents). Not expressible via
 # _check_cuda_device_version, which only matches on the major.
 @lru_cache(maxsize=1)
 def is_sm121() -> bool:
-    return is_cuda() and torch.cuda.get_device_capability() == (12, 1)
+    return is_cuda() and get_device_capability() == (12, 1)
 
 
 @lru_cache(maxsize=1)
 def _is_intel_amx_backend_available():
+    if not is_cpu():
+        return False
     try:
         import sgl_kernel  # noqa: F401
 
@@ -876,45 +884,11 @@ def get_amdgpu_memory_capacity():
 
 
 def _get_device_sm_via_nvml(device_id: int = 0) -> Optional[int]:
-    # Compute capability of the torch device, read while torch.cuda stays
-    # uninitialized; None when NVML cannot answer and the caller falls back.
-    try:
-        import pynvml
-    except ImportError:
-        logger.debug("get_device_sm: pynvml is not installed, using torch.cuda")
+    cap = get_cuda_device_capability_via_nvml(device_id)
+    if cap is None:
         return None
-    # Private torch API, read defensively: it maps the torch ordinal to the NVML
-    # index under CUDA_VISIBLE_DEVICES / MIG; absent or failing -> fall back.
-    getter = getattr(torch.cuda, "_get_nvml_device_index", None)
-    if getter is None:
-        logger.debug(
-            "get_device_sm: torch.cuda._get_nvml_device_index is missing, "
-            "using torch.cuda"
-        )
-        return None
-    try:
-        idx = getter(device_id)
-    except Exception:
-        logger.debug(
-            "get_device_sm: torch.cuda._get_nvml_device_index(%s) failed, "
-            "using torch.cuda",
-            device_id,
-            exc_info=True,
-        )
-        return None
-    try:
-        pynvml.nvmlInit()
-        try:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
-            major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
-        finally:
-            pynvml.nvmlShutdown()
-        return major * 10 + minor
-    except Exception:
-        logger.debug(
-            "get_device_sm: NVML query failed, using torch.cuda", exc_info=True
-        )
-        return None
+    major, minor = cap
+    return major * 10 + minor
 
 
 def local_worker_gpu_id(
@@ -1249,6 +1223,10 @@ def get_device_name(device_id: int = 0) -> str:
         return torch.mlu.get_device_name(device_id)
 
     if (hasattr(torch, "cuda") and torch.cuda.is_available()) or is_musa():
+        if not is_musa() and not torch.cuda.is_initialized():
+            name = get_cuda_device_name_via_nvml(device_id)
+            if name is not None:
+                return name
         return torch.cuda.get_device_name(device_id)
 
     if hasattr(torch, "xpu") and torch.xpu.is_available():
@@ -1275,7 +1253,7 @@ def is_mnnvl_fabric_device() -> bool:
     if is_sail():
         # SAIL is a fabric candidate device; PCCL decides the final communication mode.
         return True
-    name = (torch.cuda.get_device_name(0) or "").upper()
+    name = (get_device_name(0) or "").upper()
     if any(tag in name for tag in ("GB200", "GB300")):
         return True
     from sglang.srt.utils.cuda_vmm_utils import is_gpu_fabric_ready
@@ -1413,7 +1391,14 @@ def get_device_core_count(device_id: int = 0) -> int:
 def get_device_capability(device_id: Optional[int] = None) -> Tuple[int, int]:
     major, minor = None, None
     if (hasattr(torch, "cuda") and torch.cuda.is_available()) or is_musa():
-        major, minor = torch.cuda.get_device_capability(device_id)
+        if not is_musa() and not torch.cuda.is_initialized():
+            cap = get_cuda_device_capability_via_nvml(
+                0 if device_id is None else device_id
+            )
+            if cap is not None:
+                major, minor = cap
+        if major is None:
+            major, minor = torch.cuda.get_device_capability(device_id)
 
     if hasattr(torch, "xpu") and torch.xpu.is_available():
         major, minor, *_ = torch.xpu.get_device_capability(

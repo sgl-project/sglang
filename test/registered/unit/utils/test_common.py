@@ -11,16 +11,27 @@ import torch
 from PIL import ExifTags, Image, ImageOps
 
 from sglang.srt.multimodal.media_io import _load_image, load_image
+from sglang.srt.platforms.cuda import (
+    CudaDeviceMixin,
+    get_cuda_device_capability_via_nvml,
+    get_cuda_device_name_via_nvml,
+)
+from sglang.srt.platforms.sail import is_sail_available
 from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
 from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
     async_h2d_tensor,
+    get_device_capability,
+    get_device_name,
     is_cuda,
     is_gfx95_supported,
     is_gfx115_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
+    is_sail,
+    is_sm120,
+    is_sm121,
 )
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -211,8 +222,9 @@ class _FakePynvml:
     """Records the NVML index it was asked for, so a test can tell which
     physical GPU the helper would have reported."""
 
-    def __init__(self, capability=(9, 0)):
+    def __init__(self, capability=(9, 0), name=b"NVIDIA H200"):
         self.capability = capability
+        self.name = name
         self.requested_index = None
         self.initialized = False
 
@@ -228,6 +240,9 @@ class _FakePynvml:
 
     def nvmlDeviceGetCudaComputeCapability(self, handle):
         return self.capability
+
+    def nvmlDeviceGetName(self, handle):
+        return self.name
 
 
 class TestGetDeviceSmViaNvml(CustomTestCase):
@@ -268,6 +283,81 @@ class TestGetDeviceSmViaNvml(CustomTestCase):
         ):
             self.assertIsNone(_get_device_sm_via_nvml())
         self.assertFalse(fake.initialized, "must not query NVML without the mapping")
+
+
+class TestNoEagerCudaInitViaNvml(CustomTestCase):
+    """Import-time platform and device queries must not initialize torch.cuda
+    when NVML can answer, so non-GPU processes and pre-fork launchers stay
+    CUDA-context-free."""
+
+    CACHED_PROBES = (is_sail_available, is_sail, is_sm120, is_sm121, is_cuda)
+
+    def setUp(self):
+        for probe in self.CACHED_PROBES:
+            probe.cache_clear()
+            self.addCleanup(probe.cache_clear)
+
+    def test_probes_use_nvml_without_calling_torch_cuda_when_uninitialized(self):
+        def boom(*args, **kwargs):
+            raise AssertionError("torch.cuda query must not run when NVML succeeds")
+
+        fake = _FakePynvml(capability=(12, 0), name=b"NVIDIA RTX PRO 6000")
+        mixin = CudaDeviceMixin()
+        with (
+            mock.patch.dict(sys.modules, {"pynvml": fake}),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "is_initialized", return_value=False),
+            mock.patch.object(
+                torch.cuda, "_get_nvml_device_index", lambda index: index, create=True
+            ),
+            mock.patch.object(torch.cuda, "get_device_name", boom),
+            mock.patch.object(torch.cuda, "get_device_capability", boom),
+        ):
+            self.assertFalse(is_sail_available())
+            self.assertFalse(is_sail())
+            self.assertEqual(get_cuda_device_name_via_nvml(0), "NVIDIA RTX PRO 6000")
+            self.assertEqual(get_cuda_device_capability_via_nvml(0), (12, 0))
+            self.assertEqual(get_device_name(0), "NVIDIA RTX PRO 6000")
+            self.assertEqual(get_device_capability(0), (12, 0))
+            self.assertEqual(mixin.get_device_name(0), "NVIDIA RTX PRO 6000")
+            self.assertEqual(mixin.get_device_capability(0), (12, 0))
+            self.assertTrue(is_sm120())
+            self.assertFalse(is_sm121())
+
+    def test_sail_detected_via_nvml_and_falls_back_when_nvml_unavailable(self):
+        fake_sail = _FakePynvml(name=b"T-HEAD ZW-SAIL")
+        with (
+            mock.patch.dict(sys.modules, {"pynvml": fake_sail}),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "is_initialized", return_value=False),
+            mock.patch.object(
+                torch.cuda, "_get_nvml_device_index", lambda index: 0, create=True
+            ),
+            mock.patch.object(
+                torch.cuda,
+                "get_device_name",
+                side_effect=AssertionError("should not fall back when NVML answers"),
+            ),
+        ):
+            self.assertTrue(is_sail_available())
+            self.assertTrue(is_sail())
+
+        for probe in (is_sail_available, is_sail):
+            probe.cache_clear()
+        with (
+            mock.patch.dict(sys.modules, {"pynvml": None}),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "is_initialized", return_value=False),
+            mock.patch.object(
+                torch.cuda, "get_device_name", return_value="T-HEAD ZW-SAIL"
+            ) as fallback_name,
+        ):
+            self.assertTrue(is_sail_available())
+            self.assertTrue(is_sail())
+            self.assertEqual(fallback_name.call_count, 2)
 
 
 class TestHipProbes(CustomTestCase):
