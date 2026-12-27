@@ -32,7 +32,6 @@ from sglang.srt.managers.io_struct import (
     CheckpointReqInput,
     CheckpointReqType,
     FlushCacheReqInput,
-    request_batch_wire,
 )
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
@@ -1312,8 +1311,8 @@ class SchedulerPPMixin:
         return next_pp_outputs, next_batch_result, d2h_event
 
     def _pp_send_reqs_to_next_stage(self: Scheduler, recv_reqs: List) -> List[P2PWork]:
-        work = self._pp_send_pyobj_to_next_stage(
-            strip_mm_features_for_pp_relay(recv_reqs), async_send=True, requests=True
+        work = self.request_receiver.send_pp_reqs(
+            strip_mm_features_for_pp_relay(recv_reqs)
         )
         # The next stage receives a verdict only once it has these requests.
         work += self._pp_verdict_send_work
@@ -1325,7 +1324,6 @@ class SchedulerPPMixin:
         data,
         async_send: bool = False,
         tag: int = 0,
-        requests: bool = False,
     ):
         p2p_work = []
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
@@ -1344,7 +1342,6 @@ class SchedulerPPMixin:
                 + dp_offset,
                 async_send=async_send,
                 tag=tag,
-                **({"codec": request_batch_wire()} if requests else {}),
             )
         return p2p_work
 
