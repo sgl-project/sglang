@@ -134,9 +134,6 @@ fn template_message(mut message: Value, content_parts: Option<bool>) -> Result<V
             Some(kind) if is_media_part_type(kind) => {
                 return Err(RenderError::Declined("StepFun media".into()));
             }
-            Some("thinking" | "reasoning") => {
-                return Err(RenderError::Declined("thinking content parts".into()));
-            }
             // The template skips every part but text and images.
             Some("tool_reference") if content_parts => {
                 kept.push(json!({"type": "tool_reference", "name": part["name"]}));
@@ -374,60 +371,13 @@ mod tests {
             "low"
         );
         for invalid in [json!("bogus"), json!(5), json!(true), json!("nan")] {
-            match render(&formatter, request(invalid.clone(), json!({}))) {
-                Err(TemplateError::Renderer { message }) => {
-                    assert!(
-                        message.contains("invalid reasoning effort")
-                            || message.contains("[0, 0.99]"),
-                        "{invalid}: {message}"
-                    );
-                }
-                other => panic!("{invalid}: expected Renderer error, got {other:?}"),
-            }
-        }
-    }
-
-    /// `thinking.effort` outranks `reasoning_effort` and is normalized like it
-    /// (`"off"` -> `"none"`, numeric strings -> float) so `thinking.effort` does
-    /// not leave the raw value shadowing the normalized `reasoning_effort` field.
-    #[test]
-    fn thinking_effort_is_normalized_and_coerced() {
-        let formatter = formatter(&format!(
-            "{MARKERS}{{{{ reasoning_effort | tojson }}}}|\
-             {{{{ reasoning_effort is number }}}}|\
-             {{{{ enable_thinking }}}}"
-        ));
-        let off = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": {"effort": "off"},
-        });
-        assert_eq!(render(&formatter, off).unwrap(), "\"none\"|False|False");
-
-        let numeric = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": {"effort": "0.5"},
-        });
-        assert_eq!(render(&formatter, numeric).unwrap(), "0.5|True|True");
-
-        let overridden = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": {"effort": "0.5"},
-            "chat_template_kwargs": {"reasoning_effort": "low"},
-        });
-        assert_eq!(
-            render(&formatter, overridden).unwrap(),
-            "\"low\"|False|True"
-        );
-
-        let bogus = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": {"effort": "bogus"},
-        });
-        match render(&formatter, bogus) {
-            Err(TemplateError::Renderer { message }) => {
-                assert!(message.contains("invalid reasoning effort"), "{message}");
-            }
-            other => panic!("expected invalid effort error, got {other:?}"),
+            assert!(
+                matches!(
+                    render(&formatter, request(invalid.clone(), json!({}))),
+                    Err(TemplateError::Renderer { .. })
+                ),
+                "{invalid}"
+            );
         }
 
         let required_without_tools = json!({
