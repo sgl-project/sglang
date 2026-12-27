@@ -38,7 +38,12 @@ class _StubReq:
         self.num_matched_prefix_tokens = 0
         self.swa_branching_seqlen = None
         self.bidir_prefix_len = -1
-        self.kv = SimpleNamespace(cache_protected_len=None)
+        self.kv = SimpleNamespace(
+            cache_protected_len=None,
+            holds_mamba=False,
+            mamba_cow_src_index=None,
+            mamba_needs_clear=False,
+        )
 
     def _compute_max_prefix_len(self, input_len):
         return max(input_len - 1, 0)
@@ -90,6 +95,65 @@ class TestMatchKvCacheForceMiss(unittest.TestCase):
         self.assertIs(forced_req.last_node, tree.root_node)
         self.assertIs(forced_req.last_host_node, tree.root_node)
         self.assertEqual(forced_req.host_hit_length, 0)
+
+    def test_force_miss_starts_hybrid_state_cleared(self):
+        """A forced miss on a hybrid cache must not hand the request the matched
+        prefix's recurrent state: it prefills from position 0."""
+        from sglang.srt.managers.req import Req
+        from sglang.srt.mem_cache.prefill_match import (
+            PendingStateInit,
+            PrefixMatchMode,
+            take_pending_state_init,
+        )
+        from sglang.srt.mem_cache.static_kv_storage import acquire_rows
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+
+        cache, allocator, pool = build_fixture(
+            CacheConfig(
+                components=(ComponentType.FULL, ComponentType.MAMBA),
+                kv_size=128,
+                max_num_reqs=4,
+                mamba_cache_size=8,
+            )
+        )
+
+        def new_req(rid, ids):
+            req = Req(
+                rid=rid,
+                origin_input_text="",
+                origin_input_ids=array("q", ids),
+                sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+            )
+            req.full_untruncated_fill_ids = array("q", ids)
+            return req
+
+        prefix = list(range(1, 17))
+        owner = new_req("owner", prefix)
+        acquire_rows(pool, allocator.state, [owner])
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", prefix)),
+                value=allocator.alloc(len(prefix)),
+                mamba_value=owner.kv.mamba_pool_idx.unsqueeze(0),
+            )
+        )
+
+        req = new_req("forced", prefix + [40, 41, 42, 43])
+        with envs.SGLANG_RADIX_FORCE_MISS.override(True):
+            match_kv_cache(
+                req,
+                cache,
+                req.full_untruncated_fill_ids,
+                max_prefix_len=len(req.full_untruncated_fill_ids) - 1,
+                match_mode=PrefixMatchMode.PREFILL,
+            )
+        self.assertEqual(req.prefix_len, 0)
+        init = take_pending_state_init([req], previous=PendingStateInit())
+        self.assertIsNone(init.cow_sources)
+        self.assertIsNotNone(init.clear_indices)
 
     def test_bidir_checkpoint_and_split_or_staged_matches(self):
         import torch

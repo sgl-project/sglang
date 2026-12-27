@@ -251,7 +251,12 @@ def match_kv_cache(
     if envs.SGLANG_RADIX_FORCE_MISS.get():
         match_result = zero_match_result(
             tree_cache, match_result, extra_key=req.extra_key
-        )
+        )._replace(mamba_branching_seqlen=None)
+        # The match staged a copy of the matched node's state, but the request
+        # now prefills from position 0 and locks the root, not the copy source.
+        if req.kv.mamba_cow_src_index is not None:
+            req.kv.mamba_cow_src_index = None
+            req.kv.mamba_needs_clear = req.kv.holds_mamba
     if req.bidir_prefix_len >= 0:
         # The state block attends to itself in full, so a partial match is a miss.
         state_hit = max(
