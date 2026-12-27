@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Tests for SubprocessWatchdog in watchdog.py"""
+"""Tests for SubprocessWatchdog and the watchdog stall window in watchdog.py"""
 
 import multiprocessing as mp
 import os
@@ -20,7 +20,7 @@ import threading
 import time
 import unittest.mock
 
-from sglang.srt.utils.watchdog import SubprocessWatchdog
+from sglang.srt.utils.watchdog import SubprocessWatchdog, _update_watchdog_window
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -167,6 +167,38 @@ class TestSubprocessWatchdog(CustomTestCase):
         thread.join(timeout=5)
         self.assertEqual(errors, [])
         self.assertFalse(thread.is_alive())
+
+
+class TestWatchdogStallWindow(CustomTestCase):
+    def test_disabled_time_does_not_count_toward_timeout(self):
+        """A disabled watchdog must not charge idle time to the next active stall."""
+        timeout = 20.0
+        last_counter, last_time = 0, 0.0
+        for active, counter, now in (
+            (True, 1, 0.0),
+            (False, 1, 100.0),
+            (True, 1, 100.5),
+        ):
+            with self.subTest(active=active):
+                last_counter, last_time, timed_out = _update_watchdog_window(
+                    active=active,
+                    counter=counter,
+                    last_counter=last_counter,
+                    last_time=last_time,
+                    now=now,
+                    timeout=timeout,
+                )
+                self.assertFalse(timed_out)
+
+        _, _, timed_out = _update_watchdog_window(
+            active=True,
+            counter=1,
+            last_counter=last_counter,
+            last_time=last_time,
+            now=120.5,
+            timeout=timeout,
+        )
+        self.assertTrue(timed_out)
 
 
 if __name__ == "__main__":
