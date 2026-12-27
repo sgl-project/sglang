@@ -166,7 +166,7 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - topology_candidate: tp=<...> dp=<...> ep=<...> pp=<...> quant=<...>
 - concurrency: <initial, fixed or sweep, requests per comparison group>
 - g2: EvalScope <version>, gpqa_diamond <revision/SHA256>, 198 questions, 0-shot, repeats=1, seed=42, rule, accuracy >= 0.70
-- generation: eval_batch_size=16, max_tokens=65536, thinking=enabled, <served ID, template, exact thinking field/value, sampling, source and smoke evidence>
+- generation: eval_batch_size=16, max_tokens=65536, thinking=enabled, temperature=1.0, top_p=0.95, omit top_k, <served ID, template, exact thinking field/value, source and smoke evidence>
 - diagnostics: <optional, not an accuracy score>
 ```
 

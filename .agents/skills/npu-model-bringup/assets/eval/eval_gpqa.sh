@@ -11,7 +11,7 @@ API_URL=http://127.0.0.1:30000/v1
 BATCH=16
 # Verify the deployed thinking switch before use. Do not send both examples.
 # MiniMax M3.1: replace the extra_body value with {"thinking":{"type":"enabled"}}.
-GENERATION='{"temperature":0.6,"top_p":0.95,"top_k":20,"max_tokens":65536,"timeout":3600,"extra_body":{"chat_template_kwargs":{"enable_thinking":true}}}'
+GENERATION='{"temperature":1.0,"top_p":0.95,"max_tokens":65536,"timeout":3600,"extra_body":{"chat_template_kwargs":{"enable_thinking":true}}}'
 
 export NO_PROXY=127.0.0.1,localhost
 export no_proxy="$NO_PROXY"
