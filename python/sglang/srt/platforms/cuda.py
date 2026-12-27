@@ -121,6 +121,7 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
                 "DSPARK",
                 "DFLY",
                 "UNO",
+                "CLOVER",
             }
         ),
     )

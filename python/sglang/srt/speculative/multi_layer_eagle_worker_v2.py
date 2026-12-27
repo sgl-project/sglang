@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -41,6 +40,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.runtime_context import (
     get_device,
@@ -48,7 +48,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
 from sglang.srt.speculative.eagle_info import (
@@ -64,6 +64,7 @@ from sglang.srt.speculative.eagle_utils import (
 from sglang.srt.speculative.eagle_worker_common import (
     bind_eagle_runtime_hooks,
     build_eagle_verify_input,
+    build_topk1_chain_buffers,
     check_draft_branch_tail_copy,
     prepare_for_draft,
     prepare_for_draft_extend,
@@ -89,7 +90,7 @@ from sglang.srt.speculative.spec_utils import (
     select_top_k_tokens,
     use_fused_draft_sample,
 )
-from sglang.srt.utils import get_available_gpu_memory, is_cpu, is_npu
+from sglang.srt.utils import is_cpu, is_npu
 from sglang.srt.utils.async_probe import (
     maybe_detect_inf,
     maybe_detect_nan,
@@ -105,6 +106,7 @@ _is_cpu = is_cpu()
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner, ModelRunnerOutput
+    from sglang.srt.model_executor.runner import BaseRunner
 
 
 logger = logging.getLogger(__name__)
@@ -146,8 +148,12 @@ def draft_step_capture_mode(
     return mode
 
 
-class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
+class MultiLayerEagleDraftWorker:
     last_draft_extend_staged: bool = False
+    _topk1_parents_prealloc: Optional[torch.Tensor] = None
+    _topk1_score_indices_prealloc: Optional[torch.Tensor] = None
+    cuda_graph_runner: Optional[BaseRunner] = None
+    cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
 
     def __init__(
         self,
@@ -156,8 +162,6 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         nccl_port: int,
         target_worker: TpModelWorker,
     ):
-        super().__init__()
-
         # copy args
         self.server_args = server_args
         self.gpu_id = gpu_id
@@ -187,7 +191,14 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             get_spec().speculative_algorithm
         )
 
-        self._rebuild_topk1_chain_buffers()
+        self._topk1_parents_prealloc, self._topk1_score_indices_prealloc = (
+            build_topk1_chain_buffers(
+                topk=self.topk,
+                num_steps=self.speculative_num_steps,
+                num_draft_tokens=self.speculative_num_draft_tokens,
+                device=self.device,
+            )
+        )
 
         # Retain the target's attention topology when swapping TP groups.
         self.parallel_layout = resolve_draft_parallel_layout(
@@ -231,11 +242,6 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         self.tree_mask_mode = default_tree_mask_mode()
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
-    @property
-    def draft_runners(self) -> List[ModelRunner]:
-        # One runner per draft step (len == speculative_num_steps).
-        return self.draft_runner_list
-
     def alloc_memory_pool(
         self,
         memory_pool_config=None,
@@ -264,15 +270,17 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
-            super().init_attention_backends()
+            self.draft_worker.init_attention_backends()
+            self.init_attention_backend()
 
-    def init_cuda_graphs(self):
+    def init_cuda_graphs(self) -> None:
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
-            super().init_cuda_graphs()
+            self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
+            self._capture_cuda_graphs()
 
     def cuda_graph_runners(self) -> list:
         # The draft-extend runner is a composite: its per-step runners hold the
@@ -458,7 +466,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     [self.draft_extend_attn_backend_list[-1]]
                 )
 
-    def _capture_cuda_graphs(self):
+    def _capture_cuda_graphs(self) -> None:
         self.cuda_graph_runner = None
         self.cuda_graph_runner_for_draft_extend = None
 
@@ -468,40 +476,37 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         if envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get():
             return
 
-        tic = time.perf_counter()
-        before_mem = get_available_gpu_memory(self.device, self.gpu_id)
-
-        # NPU updates lengths in the backend. A combined CUDA graph needs
-        # every step to refresh metadata in-graph or stage it before replay.
-        use_single_graph = not _is_npu and all(
-            runner.attn_backend.draft_extend_metadata_captured_in_graph()
-            or runner.attn_backend.supports_draft_extend_metadata_staging
-            for runner in self.draft_runner_list
-        )
-        if use_single_graph:
-            self.cuda_graph_runner_for_draft_extend = (
-                OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
+        with measure_graph_capture("draft_extend", self.device, self.gpu_id) as capture:
+            # NPU updates lengths in the backend. A combined CUDA graph needs
+            # every step to refresh metadata in-graph or stage it before replay.
+            use_single_graph = not _is_npu and all(
+                runner.attn_backend.draft_extend_metadata_captured_in_graph()
+                or runner.attn_backend.supports_draft_extend_metadata_staging
+                for runner in self.draft_runner_list
             )
-        else:
-            if not _is_npu:
-                logger.warning(
-                    "A draft backend cannot refresh metadata for a combined graph. "
-                    "Falling back to per-step draft graphs."
+            if use_single_graph:
+                self.cuda_graph_runner_for_draft_extend = (
+                    OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
                 )
-            self.cuda_graph_runner_for_draft_extend = (
-                MultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
-            )
-        after_mem = get_available_gpu_memory(self.device, self.gpu_id)
-        self._specialized_graph_memory_usage["draft_extend"] = (
-            self._specialized_graph_memory_usage.get("draft_extend", 0.0)
-            + before_mem
-            - after_mem
+            else:
+                if not _is_npu:
+                    logger.warning(
+                        "A draft backend cannot refresh metadata for a combined graph. "
+                        "Falling back to per-step draft graphs."
+                    )
+                self.cuda_graph_runner_for_draft_extend = (
+                    MultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
+                )
+        first_extend_runner = next(
+            (
+                r
+                for r in self.cuda_graph_runner_for_draft_extend.runners
+                if r is not None
+            ),
+            None,
         )
-        self._specialized_graph_time_usage["draft_extend"] = (
-            self._specialized_graph_time_usage.get("draft_extend", 0.0)
-            + time.perf_counter()
-            - tic
-        )
+        if first_extend_runner is not None:
+            first_extend_runner.capture_usage = capture.usage
 
     def draft(self, batch: ScheduleBatch):
         draft_input: EagleDraftInput = batch.spec_info
@@ -609,9 +614,6 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         return organize_draft_results(
             score_list, token_list, parents_list, self.speculative_num_draft_tokens
         )
-
-    def draft_extend(self):
-        pass
 
     def _draft_step_capture_mode(
         self, step: int, mode: CaptureHiddenMode
@@ -1149,10 +1151,13 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
 class MultiLayerEagleWorkerV2(BaseSpecWorker):
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
 
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
+        return tuple(self.draft_worker.draft_runner_list)
+
     def weight_update_runners(self) -> List[Tuple[str, ModelRunner]]:
         return [
             (f"draft_step_{i}", r)
-            for i, r in enumerate(self.draft_worker.draft_runners)
+            for i, r in enumerate(self.draft_worker.draft_runner_list)
         ]
 
     def __init__(
