@@ -15,7 +15,7 @@
 import logging
 import math
 from array import array
-from typing import Iterable, List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
 from torch import nn
@@ -28,6 +28,9 @@ from transformers.vision_utils import (
 
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.layernorm.beam_fused import BeamSandwichResidualRMSNormOp
+from sglang.kernels.ops.layernorm.sandwich_rmsnorm_nvfp4_quant import (
+    sandwich_rmsnorm_nvfp4_quant,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
@@ -59,6 +62,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
@@ -75,6 +79,7 @@ from sglang.srt.models.utils import permute_inv
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
+    get_forward,
     get_lora,
     get_model,
     get_parallel,
@@ -172,7 +177,9 @@ class MuseGlimmerMLP(nn.Module):
         self._down_input_scale_inv_1d = None
         maybe_enable_silu_fp4_quant_fusion(self)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
+    ) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         if can_run_silu_fp4_quant_fusion(self, gate_up):
             x = silu_and_mul_fp4_quant(self, gate_up)
@@ -558,6 +565,47 @@ class MuseGlimmerAttention(nn.Module):
         return out
 
 
+def _maybe_enable_sandwich_norm_fp4_quant_fusion(
+    linear: nn.Module,
+    hidden_size: int,
+    post_weight: torch.Tensor,
+    pre_weight: torch.Tensor,
+) -> bool:
+    from sglang.kernels.arch import current_arch
+    from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
+    from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4LinearMethod
+
+    qm = linear.quant_method
+    if not (isinstance(qm, ModelOptFp4LinearMethod) and qm.quant_mode == "w4a4"):
+        return False
+    if qm.quant_config.is_awq:
+        return False
+    if get_fp4_gemm_runner_backend().is_marlin():
+        return False
+    if (
+        hidden_size <= 0
+        or hidden_size % 64 != 0
+        or linear.input_size_per_partition != hidden_size
+        or linear.params_dtype != torch.bfloat16
+        or post_weight.dtype != torch.bfloat16
+        or pre_weight.dtype != torch.bfloat16
+    ):
+        return False
+    lora = get_lora()
+    if lora.enable_lora or lora.lora_paths:
+        return False
+    execution = get_exec()
+    if (
+        execution.deterministic.enable_deterministic_inference
+        or is_batch_invariant_mode_enabled()
+    ):
+        return False
+    if not current_arch().is_sm_at_least(10):
+        return False
+    linear._accepts_prequantized_fp4 = True
+    return True
+
+
 class MuseGlimmerDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -583,6 +631,12 @@ class MuseGlimmerDecoderLayer(nn.Module):
         )
         self.post_ffn_norm = RMSNorm(config.hidden_size, eps=config.post_norm_eps)
         self.sandwich_residual_norm = BeamSandwichResidualRMSNormOp()
+        self._fuse_post_attn_norm_fp4 = _maybe_enable_sandwich_norm_fp4_quant_fusion(
+            self.mlp.gate_up_proj,
+            config.hidden_size,
+            self.post_attn_norm.weight,
+            self.post_attention_layernorm.weight,
+        )
 
     def forward(
         self,
@@ -610,14 +664,36 @@ class MuseGlimmerDecoderLayer(nn.Module):
         next_norm: RMSNorm,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         attn = self.self_attn(positions, normed, forward_batch)
-        mlp_input, residual = self.sandwich_residual_norm(
-            attn,
-            residual,
-            self.post_attn_norm.weight,
-            self.post_attention_layernorm.weight,
-            self.post_attn_norm.variance_epsilon,
-            out_eps=self.post_attention_layernorm.variance_epsilon,
-        )
+        if (
+            self._fuse_post_attn_norm_fp4
+            and attn.shape[0] > 0
+            and not torch.compiler.is_dynamo_compiling()
+            and not get_forward().sp_active
+            and not isinstance(self.mlp.gate_up_proj, BaseLayerWithLoRA)
+            and self.mlp.gate_up_proj.weights_padding_cols == 0
+        ):
+            x_fp4, x_scale, residual = sandwich_rmsnorm_nvfp4_quant(
+                attn,
+                residual,
+                self.post_attn_norm.weight,
+                self.post_attention_layernorm.weight,
+                self.mlp.gate_up_proj.input_scale_inv,
+                self.post_attn_norm.variance_epsilon,
+                self.post_attention_layernorm.variance_epsilon,
+            )
+            mlp_input: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]] = (
+                x_fp4,
+                x_scale,
+            )
+        else:
+            mlp_input, residual = self.sandwich_residual_norm(
+                attn,
+                residual,
+                self.post_attn_norm.weight,
+                self.post_attention_layernorm.weight,
+                self.post_attn_norm.variance_epsilon,
+                out_eps=self.post_attention_layernorm.variance_epsilon,
+            )
         mlp_out = self.mlp(mlp_input)
         return self.sandwich_residual_norm(
             mlp_out,
