@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check which attention modules opt in to dense cuDNN graph capture."""
 
 from types import SimpleNamespace
 
@@ -30,11 +29,11 @@ def test_dense_cudnn_capture(
     single_process_model_parallel, monkeypatch, sm, offload, flux_mode, anima_mode
 ):
     args = get_global_server_args()
-    args.enable_breakable_cuda_graph = True
-    args.dit_layerwise_offload = offload
-    args.dit_cpu_offload = False
-    args.lora_path = None
-    args.attention_backend = "torch_sdpa"
+    monkeypatch.setattr(args, "enable_breakable_cuda_graph", True)
+    monkeypatch.setattr(args, "dit_layerwise_offload", offload)
+    monkeypatch.setattr(args, "dit_cpu_offload", False)
+    monkeypatch.setattr(args, "lora_path", None)
+    monkeypatch.setattr(args, "attention_backend", "torch_sdpa")
     monkeypatch.setattr(
         current_platform, "get_device_capability", lambda: DeviceCapability(*sm)
     )
