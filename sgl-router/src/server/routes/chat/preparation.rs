@@ -574,9 +574,13 @@ impl Preprocessor {
         let tokens = prompts
             .filter(|_| !batch)
             .and_then(|prompts| prompts.into_iter().next())
-            .map(|ids| RequestTokens {
-                ids,
-                rendered_from_chat: false,
+            .map(|ids| {
+                let untagged_len = ids.len();
+                RequestTokens {
+                    ids,
+                    untagged_len,
+                    rendered_from_chat: false,
+                }
             });
         Ok(PreparedRequest {
             tokens,
@@ -634,9 +638,13 @@ impl Preprocessor {
         };
         let estimate = || estimate_prefill_tokens(view.text.map_or(0, str::len));
         let input = tokens.as_ref().map_or_else(estimate, Vec::len).max(1);
-        let tokens = tokens.map(|ids| RequestTokens {
-            ids,
-            rendered_from_chat: false,
+        let tokens = tokens.map(|ids| {
+            let untagged_len = ids.len();
+            RequestTokens {
+                ids,
+                untagged_len,
+                rendered_from_chat: false,
+            }
         });
         let caller_set_rid = view.rid.is_some();
         let fields = RoutingFields::typed(view);
@@ -1289,7 +1297,7 @@ fn sample_count(fields: &RoutingFields, sampling_defaults: &[(SamplingField, Num
 /// Keep load accounting available even when tokenization is unavailable.
 fn input_token_count(tokens: Option<&RequestTokens>, body: &Bytes) -> usize {
     tokens
-        .map(|tokens| tokens.ids.len().max(1))
+        .map(|tokens| tokens.untagged_len.max(1))
         .unwrap_or_else(|| estimate_prefill_tokens(body.len()))
 }
 
@@ -2582,6 +2590,7 @@ mod tests {
         ] {
             let tokens = rendered.map(|rendered_from_chat| RequestTokens {
                 ids: vec![1, 2, 3],
+                untagged_len: 3,
                 rendered_from_chat,
             });
             assert_eq!(
@@ -3278,5 +3287,96 @@ mod tests {
         assert_eq!(ns(GENERATE_PATH, uniform), (some("t"), some("a"), false));
         let mixed = json!({"lora_path": ["a", "b"]});
         assert_eq!(ns(GENERATE_PATH, mixed), (None, None, true));
+    }
+
+    #[test]
+    fn glm_image_tags_do_not_inflate_prepared_token_counts_or_bucket_admission() {
+        use crate::buckets_reorg::{Bucket, BucketGroups, BucketResolver, EngineGroup};
+        use crate::policies_reorg::power_of_two::PowerOfTwoPolicy;
+        use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
+        use crate::tokenizer::{MEDIA_TAG_LEN, MEDIA_TAG_MARK};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("tokenizer.json");
+        let mut tok_json: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/tiny_tokenizer.json"
+        ))
+        .unwrap();
+        tok_json["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": 257, "content": "<|image|>", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            }));
+        std::fs::write(&tok_path, tok_json.to_string()).unwrap();
+        let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>\
+            {% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}\
+            {% for item in m.content %}{% if item.type == 'text' %}{{ item.text }}\
+            {% elif item.type == 'image_url' %}<|image|>{% endif %}{% endfor %}{% endif %}{% endfor %}";
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"chat_template": template}).to_string(),
+        )
+        .unwrap();
+
+        let mut ctx = crate::server::app_context::AppContext::stub();
+        ctx.config.model.tokenizer_path = Some(tok_path.to_str().unwrap().into());
+        let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap());
+        let prep = Preprocessor::new(&ctx.config.model, Arc::clone(&tokenizers), ctx.metrics);
+
+        let base_req = json!({"model": "stub-model", "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "text", "text": ""}
+        ]}]});
+        let base_len = tokenizers
+            .encode_chat("stub-model", &base_req)
+            .unwrap()
+            .len();
+        let pad = "a".repeat(1_022usize.checked_sub(base_len).unwrap());
+        let raw = json!({"model": "stub-model", "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "text", "text": pad}
+        ]}]})
+        .to_string();
+        let prepared = prep
+            .openai(
+                None,
+                false,
+                CHAT_PATH,
+                ModelId("stub-model".into()),
+                fields_of(&raw),
+                &HeaderMap::new(),
+                Bytes::from(raw),
+                true,
+                false,
+            )
+            .unwrap();
+
+        let tokens = prepared.tokens.as_ref().unwrap();
+        assert!(tokens.ids.contains(&MEDIA_TAG_MARK));
+        assert_eq!(tokens.ids.len(), 1_022 + MEDIA_TAG_LEN);
+        assert_eq!(prepared.input_token_count, 1_022);
+        assert_eq!(prepared.sequence_token_count, 1_022);
+
+        let mut bucket = Bucket::new(
+            "cap1024",
+            BucketGroups::Plain(EngineGroup::new(Arc::new(PowerOfTwoPolicy::new(
+                EngineReportedLoadTable::new(),
+            )))),
+        );
+        bucket.limits.max = Some(1_024);
+        let resolver = BucketResolver::new(vec![bucket]).unwrap();
+        assert_eq!(
+            resolver
+                .resolve(prepared.sequence_token_count as u64, None, None, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(resolver
+            .resolve(tokens.ids.len() as u64, None, None, None)
+            .unwrap()
+            .is_empty());
     }
 }

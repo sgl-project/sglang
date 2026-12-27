@@ -362,6 +362,16 @@ impl TokenizerRegistry {
         self.formatters.contains_key(model_id)
     }
 
+    pub fn renders_image_chat(&self, model_id: &str) -> bool {
+        let Some(entry) = self.formatters.get(model_id) else {
+            return false;
+        };
+        let Some(tokenizer) = self.get(model_id) else {
+            return false;
+        };
+        entry.formatter.renders_image_chat(&tokenizer)
+    }
+
     /// Whether `model_id` is MiniMax-M3.1 (see [`ChatFormatter::is_minimax_m31`]).
     pub fn is_minimax_m31(&self, model_id: &str) -> bool {
         self.formatters
@@ -397,17 +407,30 @@ impl TokenizerRegistry {
         routing: bool,
         mistral_common: bool,
     ) -> Option<Vec<u32>> {
+        self.encode_chat_for_worker_counted(model_id, request, routing, mistral_common)
+            .map(|(ids, _)| ids)
+    }
+
+    pub(crate) fn encode_chat_for_worker_counted(
+        &self,
+        model_id: &str,
+        request: &serde_json::Value,
+        routing: bool,
+        mistral_common: bool,
+    ) -> Option<(Vec<u32>, usize)> {
         crate::off_worker::run(|| {
             // Clone the Arc and drop the DashMap guard before the CPU-bound
             // render+encode (mirrors `get`), so no shard read-lock is held across it.
             let entry = Arc::clone(&*self.formatters.get(model_id)?);
             let tokenizer = self.get(model_id)?;
-            let ids =
-                entry
-                    .formatter
-                    .encode_for_worker(&tokenizer, request, routing, mistral_common);
+            let ids = entry.formatter.encode_for_worker_counted(
+                &tokenizer,
+                request,
+                routing,
+                mistral_common,
+            );
             match ids {
-                Ok(ids) if !ids.is_empty() => Some(ids),
+                Ok((ids, untagged_len)) if !ids.is_empty() => Some((ids, untagged_len)),
                 Ok(_) => {
                     entry.log_fallback(model_id, "rendered prompt tokenized to zero tokens");
                     None
@@ -840,6 +863,33 @@ mod tests {
         assert!(formatter
             .encode_for_routing(&tokenizer, &video_chat)
             .is_err());
+
+        let m3_dir = tempfile::tempdir().unwrap();
+        let m3_tok = m3_dir.path().join("tokenizer.json");
+        std::fs::copy("tests/fixtures/tiny_tokenizer.json", &m3_tok).unwrap();
+        std::fs::write(
+            m3_dir.path().join("config.json"),
+            r#"{"model_type":"minimax_m3_vl"}"#,
+        )
+        .unwrap();
+        let m3_template = "<mm:think>{% for m in messages %}<|{{ m.role }}|>\
+            {% if m.content is string %}{{ m.content }}{% else %}\
+            {% for item in m.content %}\
+            {% if item.type == 'text' %}{{ item.text }}\
+            {% elif item.type == 'image' %}]<]image[>[{% endif %}\
+            {% endfor %}{% endif %}{% endfor %}";
+        std::fs::write(
+            m3_dir.path().join("tokenizer_config.json"),
+            serde_json::to_vec(&serde_json::json!({"chat_template": m3_template})).unwrap(),
+        )
+        .unwrap();
+        let m3 = ChatFormatter::load("m3", m3_tok.to_str().unwrap())
+            .unwrap()
+            .expect("MiniMax-M3 formatter");
+        assert!(!m3.renders_image_chat(&tokenizer));
+        assert!(m3.encode(&tokenizer, &image_chat).is_err());
+        assert!(m3.encode_for_routing(&tokenizer, &image_chat).is_err());
+        assert!(m3.encode_for_routing(&tokenizer, &other_chat).is_err());
     }
 
     #[test]

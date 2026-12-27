@@ -365,16 +365,6 @@ fn is_wildcard_host(host: &str) -> bool {
     )
 }
 
-/// Bracket bare IPv6 literals so callers can splice `tcp://{host}:{port}`.
-fn normalize_event_host(host: &str) -> String {
-    let trimmed = host.trim();
-    if trimmed.parse::<Ipv6Addr>().is_ok() {
-        format!("[{trimmed}]")
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// Substitute a wildcard bind host (`*`, `0.0.0.0`, `::`, `[::]`) with
 /// the host parsed from the worker URL — the router has to connect to
 /// a routable address.  An unparsable worker URL leaves the host
@@ -390,7 +380,8 @@ pub(crate) fn resolve_event_config(
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned));
     let allow_loopback = worker_host.as_deref().is_some_and(is_loopback_host);
-    let endpoint_is_wildcard = is_wildcard_host(block.endpoint_host.as_str());
+    let trimmed_endpoint_host = block.endpoint_host.trim();
+    let endpoint_is_wildcard = is_wildcard_host(trimmed_endpoint_host);
     let host = if endpoint_is_wildcard {
         match worker_host {
             Some(h) => h,
@@ -399,11 +390,11 @@ pub(crate) fn resolve_event_config(
                     worker_url = %worker_url,
                     "introspect: cannot parse worker_url for wildcard substitution; keeping advertised host"
                 );
-                block.endpoint_host
+                trimmed_endpoint_host.to_owned()
             }
         }
     } else {
-        normalize_event_host(&block.endpoint_host)
+        trimmed_endpoint_host.to_owned()
     };
     let dp_rank_hosts = match block.dp_rank_hosts {
         Some(raw_hosts) if endpoint_is_wildcard && !raw_hosts.is_empty() => {
@@ -422,7 +413,7 @@ pub(crate) fn resolve_event_config(
                     if trimmed.is_empty() || is_wildcard_host(trimmed) {
                         host.clone()
                     } else {
-                        normalize_event_host(trimmed)
+                        trimmed.to_owned()
                     }
                 })
                 .collect()
@@ -911,11 +902,23 @@ mod tests {
             .expect("kv_events present");
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.host_for_rank(0), "192.0.2.9");
-        assert_eq!(cfg.host_for_rank(1), "[fd00::2]");
+        assert_eq!(cfg.host_for_rank(1), "fd00::2");
         assert_eq!(cfg.host_for_rank(2), "[fd00::3]");
         assert_eq!(cfg.host_for_rank(3), "127.0.0.1");
         assert_eq!(cfg.host_for_rank(4), "127.0.0.1");
         assert_eq!(cfg.host_for_rank(5), "127.0.0.1");
+        assert_eq!(cfg.kv_endpoint(0).as_deref(), Some("tcp://192.0.2.9:34720"));
+        assert_eq!(cfg.kv_endpoint(1).as_deref(), Some("tcp://[fd00::2]:34721"));
+        assert_eq!(cfg.kv_endpoint(2).as_deref(), Some("tcp://[fd00::3]:34722"));
+        assert_eq!(
+            cfg.load_endpoint(1).as_deref(),
+            Some("tcp://[fd00::2]:34729")
+        );
+        assert_eq!(
+            cfg.replay_endpoint(2).as_deref(),
+            Some("tcp://[fd00::3]:34723")
+        );
+        assert_eq!(cfg.kv_endpoint(5).as_deref(), Some("tcp://127.0.0.1:34725"));
 
         let (url_explicit, _s2) = spawn_fake_worker(json!({
             "served_model_name": "m",

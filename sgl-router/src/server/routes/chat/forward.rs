@@ -358,7 +358,7 @@ async fn dispatch_once<T: Transport>(
                 decode_slot.clone(),
             )));
             // Counted from arrival, so decode selection sees requests waiting here.
-            let decode_load = decode.timestamped_load_guard();
+            let decode_load = decode.pending_decode_load_guard();
             if let Some(slot) = &decode_slot {
                 admit_decode(
                     ctx,
@@ -398,6 +398,7 @@ async fn dispatch_once<T: Transport>(
                 })
                 .flatten()
                 .unzip();
+            decode_load.record_decode_dispatch(decode_rank);
             let decode_load_guards = (
                 decode_load,
                 ctx.router_inflight_load.register_aged(
@@ -1615,6 +1616,7 @@ mod tests {
         let mut request = PreparedRequest::test_generate(Some(1));
         request.tokens = Some(crate::tokenizer::prompt::RequestTokens {
             ids: vec![1, 2, 3, 4],
+            untagged_len: 4,
             rendered_from_chat: false,
         });
         let rank = |ctx: &AppContext, headers: &HeaderMap, hint| {

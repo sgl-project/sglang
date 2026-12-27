@@ -151,9 +151,17 @@ const RELEASE_RETENTION: Duration = Duration::from_secs(2);
 /// registry is separate from [`Worker::active_requests`]: ordinary load
 /// tracking stays lock-free, while policies that correct an engine snapshot
 /// explicitly opt into timestamp tracking.
+#[derive(Debug, Clone, Copy)]
+struct SlotClaim {
+    at: Instant,
+    prompt_tokens: u64,
+    dp_rank: Option<u32>,
+    dispatched: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct SlotRegistry {
-    slots: Mutex<HashMap<u64, (Instant, u64)>>,
+    slots: Mutex<HashMap<u64, SlotClaim>>,
     /// `(acquired_at, released_at)` for slots released within [`RELEASE_RETENTION`].
     released: Mutex<VecDeque<(Instant, Instant)>>,
     next_id: AtomicU64,
@@ -170,18 +178,44 @@ impl SlotRegistry {
     }
 
     fn claim_at(&self, at: Instant, prompt_tokens: u64) -> u64 {
+        self.claim_entry(SlotClaim {
+            at,
+            prompt_tokens,
+            dp_rank: None,
+            dispatched: true,
+        })
+    }
+
+    fn claim_pending(&self, at: Instant) -> u64 {
+        self.claim_entry(SlotClaim {
+            at,
+            prompt_tokens: 0,
+            dp_rank: None,
+            dispatched: false,
+        })
+    }
+
+    fn claim_entry(&self, claim: SlotClaim) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.slots.lock().unwrap().insert(id, (at, prompt_tokens));
+        self.slots.lock().unwrap().insert(id, claim);
         id
+    }
+
+    fn record_dispatch(&self, id: u64, dp_rank: Option<u32>, at: Instant) {
+        if let Some(slot) = self.slots.lock().unwrap().get_mut(&id) {
+            slot.at = at;
+            slot.dp_rank = dp_rank;
+            slot.dispatched = true;
+        }
     }
 
     /// Releases timestamped slot `id` and records its completion timestamp.
     fn release(&self, id: u64) {
-        let Some((acquired_at, _)) = self.slots.lock().unwrap().remove(&id) else {
+        let Some(claim) = self.slots.lock().unwrap().remove(&id) else {
             return;
         };
         let mut released = self.released.lock().unwrap();
-        Self::record_release(&mut released, acquired_at, Instant::now());
+        Self::record_release(&mut released, claim.at, Instant::now());
     }
 
     fn record_release(
@@ -211,11 +245,11 @@ impl SlotRegistry {
         let slots = self.slots.lock().unwrap();
         let mut sent = 0u64;
         let mut in_grace = Vec::new();
-        for &(t, prompt_tokens) in slots.values() {
-            if t >= reading_at {
-                sent = sent.saturating_add(prompt_tokens.max(per_req));
-            } else if cutoff.is_none_or(|start| t >= start) {
-                in_grace.push(prompt_tokens.max(per_req));
+        for claim in slots.values() {
+            if claim.at >= reading_at {
+                sent = sent.saturating_add(claim.prompt_tokens.max(per_req));
+            } else if cutoff.is_none_or(|start| claim.at >= start) {
+                in_grace.push(claim.prompt_tokens.max(per_req));
             }
         }
         (sent, in_grace)
@@ -226,14 +260,63 @@ impl SlotRegistry {
         let slots = self.slots.lock().unwrap();
         let mut sent = 0u64;
         let mut in_grace = 0u64;
-        for &(t, _) in slots.values() {
-            if t >= reading_at {
+        for claim in slots.values() {
+            if claim.at >= reading_at {
                 sent += 1;
-            } else if cutoff.is_none_or(|start| t >= start) {
+            } else if cutoff.is_none_or(|start| claim.at >= start) {
                 in_grace += 1;
             }
         }
         (sent, in_grace)
+    }
+
+    pub(crate) fn reconcile_decode(&self, ranks: &[(u32, u64, Instant)], grace: Duration) -> u64 {
+        let Some(oldest_at) = ranks.iter().map(|&(_, _, at)| at).min() else {
+            return 0;
+        };
+        let latest_at = ranks
+            .iter()
+            .map(|&(_, _, at)| at)
+            .max()
+            .unwrap_or(oldest_at);
+        let unranked_cutoff = oldest_at.checked_sub(grace);
+        let slots = self.slots.lock().unwrap();
+        let mut rank_counts = vec![(0u64, 0u64); ranks.len()];
+        let mut unranked_sent = 0u64;
+        let mut unranked_grace = 0u64;
+        for claim in slots.values() {
+            if !claim.dispatched {
+                unranked_sent += 1;
+                continue;
+            }
+            if let Some(idx) = claim
+                .dp_rank
+                .and_then(|r| ranks.iter().position(|&(rank, _, _)| rank == r))
+            {
+                let rank_at = ranks[idx].2;
+                if claim.at >= rank_at {
+                    rank_counts[idx].0 += 1;
+                } else if rank_at
+                    .checked_sub(grace)
+                    .is_none_or(|start| claim.at >= start)
+                {
+                    rank_counts[idx].1 += 1;
+                }
+            } else if claim.at >= latest_at {
+                unranked_sent += 1;
+            } else if unranked_cutoff.is_none_or(|start| claim.at >= start) {
+                unranked_grace += 1;
+            }
+        }
+        let mut rank_sum = 0u64;
+        let mut ranked_floor = 0u64;
+        for (&(_, reported, _), &(sent, in_grace)) in ranks.iter().zip(&rank_counts) {
+            rank_sum = rank_sum.saturating_add(reported.max(in_grace).saturating_add(sent));
+            ranked_floor = ranked_floor.saturating_add(in_grace.saturating_add(sent));
+        }
+        rank_sum
+            .max(ranked_floor.saturating_add(unranked_grace))
+            .saturating_add(unranked_sent)
     }
 
     /// Count of currently-claimed slots acquired at or after `since`. Used to
@@ -248,7 +331,7 @@ impl SlotRegistry {
             .lock()
             .unwrap()
             .values()
-            .filter(|&&(t, _)| t >= since)
+            .filter(|claim| claim.at >= since)
             .count()
     }
 
@@ -280,6 +363,14 @@ impl SlotRegistry {
 pub struct LoadGuard {
     active_requests: Arc<AtomicUsize>,
     tracked_slot: Option<(Arc<SlotRegistry>, u64)>,
+}
+
+impl LoadGuard {
+    pub(crate) fn record_decode_dispatch(&self, dp_rank: Option<u32>) {
+        if let Some((registry, id)) = &self.tracked_slot {
+            registry.record_dispatch(*id, dp_rank, Instant::now());
+        }
+    }
 }
 
 impl Drop for LoadGuard {
@@ -679,6 +770,14 @@ impl Worker {
         self.slots.count_recent(reading_at, grace)
     }
 
+    pub(crate) fn reconcile_decode_slots(
+        &self,
+        ranks: &[(u32, u64, Instant)],
+        grace: Duration,
+    ) -> u64 {
+        self.slots.reconcile_decode(ranks, grace)
+    }
+
     /// Returns a RAII guard that increments `active_requests` now and
     /// decrements when the guard is dropped.
     pub fn load_guard(&self) -> LoadGuard {
@@ -699,9 +798,33 @@ impl Worker {
         }
     }
 
+    pub(crate) fn pending_decode_load_guard(&self) -> LoadGuard {
+        let slot_id = self.slots.claim_pending(Instant::now());
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+        LoadGuard {
+            active_requests: Arc::clone(&self.active_requests),
+            tracked_slot: Some((Arc::clone(&self.slots), slot_id)),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn timestamped_load_guard_at(&self, at: Instant) -> LoadGuard {
         let slot_id = self.slots.claim_at(at, 0);
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+        LoadGuard {
+            active_requests: Arc::clone(&self.active_requests),
+            tracked_slot: Some((Arc::clone(&self.slots), slot_id)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_dispatch_guard_at(&self, dp_rank: Option<u32>, at: Instant) -> LoadGuard {
+        let slot_id = self.slots.claim_entry(SlotClaim {
+            at,
+            prompt_tokens: 0,
+            dp_rank,
+            dispatched: true,
+        });
         self.active_requests.fetch_add(1, Ordering::Relaxed);
         LoadGuard {
             active_requests: Arc::clone(&self.active_requests),

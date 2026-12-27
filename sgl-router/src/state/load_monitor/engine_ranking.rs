@@ -10,7 +10,7 @@ use crate::workers::Worker;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Covers HTTP/TokenizerManager IPC transit before the decode scheduler's ZMQ feed sees a burst.
 const DECODE_DISPATCH_TRANSIT_GRACE: Duration = Duration::from_millis(500);
@@ -21,7 +21,14 @@ fn cmp_per_dp(left: u64, left_dp: u32, right: u64, right_dp: u32) -> Ordering {
         .cmp(&u128::from(right).saturating_mul(u128::from(left_dp.max(1))))
 }
 
-fn effective_decode_active(load: &EngineReportedSchedulingLoad, worker: &Worker) -> u64 {
+fn effective_decode_active(
+    load: &EngineReportedSchedulingLoad,
+    rank_loads: Option<&[(u32, u64, Instant)]>,
+    worker: &Worker,
+) -> u64 {
+    if let Some(ranks) = rank_loads.filter(|ranks| !ranks.is_empty()) {
+        return worker.reconcile_decode_slots(ranks, DECODE_DISPATCH_TRANSIT_GRACE);
+    }
     let (sent, in_grace) =
         worker.slots_dispatched_around(load.captured_at, DECODE_DISPATCH_TRANSIT_GRACE);
     load.num_waiting_reqs
@@ -95,16 +102,25 @@ pub(crate) fn compare_decode_engines(
     let right_local = u64::try_from(right.router_inflight_load()).unwrap_or(u64::MAX);
     match snapshot.and_then(|snapshot| {
         Some((
+            snapshot,
             snapshot.fresh_native_cache_load_for_url(&left.url)?,
             snapshot.fresh_native_cache_load_for_url(&right.url)?,
         ))
     }) {
-        Some((left_load, right_load)) => compare_decode_load(
+        Some((snapshot, left_load, right_load)) => compare_decode_load(
             left_load,
-            effective_decode_active(left_load, left),
+            effective_decode_active(
+                left_load,
+                snapshot.fresh_native_rank_loads_for_url(&left.url),
+                left,
+            ),
             left_dp,
             right_load,
-            effective_decode_active(right_load, right),
+            effective_decode_active(
+                right_load,
+                snapshot.fresh_native_rank_loads_for_url(&right.url),
+                right,
+            ),
             right_dp,
         )
         .then_with(|| cmp_per_dp(left_local, left_dp, right_local, right_dp)),
@@ -184,9 +200,14 @@ impl<'a> CandidateLoads<'a> {
         let decode_active_by_worker_id = workers
             .iter()
             .filter_map(|worker| {
-                by_worker_id
-                    .get(worker.id.0.as_str())
-                    .map(|load| (worker.id.0.clone(), effective_decode_active(load, worker)))
+                by_worker_id.get(worker.id.0.as_str()).map(|load| {
+                    let rank_loads =
+                        snapshot.and_then(|s| s.fresh_native_rank_loads_for_url(&worker.url));
+                    (
+                        worker.id.0.clone(),
+                        effective_decode_active(load, rank_loads, worker),
+                    )
+                })
             })
             .collect::<HashMap<_, _>>();
         let basic_by_worker_id = snapshot
@@ -709,5 +730,62 @@ mod tests {
             }
         }
         keys.sort_by(|a, b| view.compare_decode_load_keys(a, b));
+    }
+
+    #[test]
+    fn skewed_dp_rank_reports_do_not_double_count_dispatches() {
+        use super::super::engine_reported_load::{
+            EngineReportedLoadTable, LoadStat, NativeCacheRankLoad,
+        };
+
+        let skewed = dp_worker("skewed", 2);
+        let steady = dp_worker("steady", 2);
+        let t0 = Instant::now();
+        let t_dispatch = t0 + Duration::from_millis(10);
+        let t_rank1 = t0 + Duration::from_millis(30);
+        let t_now = t0 + Duration::from_millis(35);
+
+        let stat = |running: u64| LoadStat {
+            num_running_reqs: running,
+            num_waiting_reqs: 0,
+            num_tokens: running * 1_000,
+            max_total_num_tokens: 800_000,
+            native_cache: Some(NativeCacheRankLoad {
+                num_waiting_uncached_tokens: 0,
+                num_total_tokens: running * 1_000,
+                max_running_requests: 128,
+                total_prefill_uncached_tokens: 0,
+                total_prefill_busy_us: 0,
+            }),
+            telemetry: None,
+        };
+
+        let table = EngineReportedLoadTable::new();
+        for rank in 0..2 {
+            table.mark_expected_rank(&skewed.url, rank);
+            table.mark_expected_rank(&steady.url, rank);
+        }
+        table.set(&skewed.url, 0, stat(0), t0);
+        table.set(&skewed.url, 1, stat(2), t_rank1);
+        table.set(&steady.url, 0, stat(1), t0);
+        table.set(&steady.url, 1, stat(2), t_rank1);
+        let snap = table.capture_snapshot(t_now);
+
+        let r1 = skewed.decode_dispatch_guard_at(Some(1), t_dispatch);
+        let r2 = skewed.decode_dispatch_guard_at(Some(1), t_dispatch);
+        assert!(compare_decode_engines(&skewed, &steady, Some(&snap)).is_lt());
+        let candidates = CandidateLoads::new(Some(&snap), [&skewed, &steady]);
+        assert!(candidates.compare_decode_engines(&skewed, &steady).is_lt());
+        drop((r1, r2));
+
+        let u1 = skewed.timestamped_load_guard_at(t_dispatch);
+        let u2 = skewed.timestamped_load_guard_at(t_dispatch);
+        assert!(compare_decode_engines(&skewed, &steady, Some(&snap)).is_lt());
+        drop((u1, u2));
+
+        let s0a = skewed.decode_dispatch_guard_at(Some(0), t_dispatch);
+        let s0b = skewed.decode_dispatch_guard_at(Some(0), t_dispatch);
+        assert!(compare_decode_engines(&skewed, &steady, Some(&snap)).is_gt());
+        drop((s0a, s0b));
     }
 }
