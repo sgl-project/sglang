@@ -42,7 +42,6 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
     attention_backends,
     get_exec,
@@ -898,9 +897,6 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
     def draft_model_runners(self) -> tuple:
         return (self.draft_model_runner,)
 
-    def draft_kv_runners(self) -> tuple:
-        return ()
-
     @property
     def spec_v2_attn_backends(self) -> tuple:
         return (self.model_runner.attn_backend, self.draft_model_runner.attn_backend)
@@ -912,15 +908,12 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
         token_to_kv_pool_allocator=None,
         sampling_params_pool=None,
     ):
-        # The draft keeps its KV in target layers; its own pool is a placeholder.
         self._draft_worker.alloc_memory_pool(
-            memory_pool_config=MemoryPoolConfig(
-                max_total_num_tokens=64,
-                max_running_requests=memory_pool_config.max_running_requests,
-            ),
+            memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
+            token_to_kv_pool=self.model_runner.token_to_kv_pool,
         )
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from torch import nn
 
@@ -12,6 +12,7 @@ from .format import (
     SnapshotError,
     decode_path,
     path_str,
+    rebuildable_namedtuple,
     step_into,
     vars_of,
 )
@@ -38,12 +39,48 @@ def _reference_targets(encoded: Any, kind: str) -> Iterable[Any]:
     tag = encoded[0]
     if tag == kind:
         yield encoded[1]
+    elif tag == "ntuple":
+        for item in encoded[3]:
+            yield from _reference_targets(item, kind)
     elif tag in ("list", "tuple"):
         for item in encoded[1]:
             yield from _reference_targets(item, kind)
     elif tag in ("dict", "odict", "ddict"):
         for _, value in encoded[-1]:
             yield from _reference_targets(value, kind)
+
+
+def _iter_ntuples(encoded: Any) -> Iterable[Tuple[str, str, list]]:
+    """Yield every ``(module, qualname, items)`` from ``["ntuple", ...]`` in ``encoded``."""
+    if type(encoded) is not list or not encoded:
+        return
+    tag = encoded[0]
+    if tag == "ntuple":
+        yield (encoded[1], encoded[2], encoded[3])
+        for item in encoded[3]:
+            yield from _iter_ntuples(item)
+    elif tag in ("list", "tuple"):
+        for item in encoded[1]:
+            yield from _iter_ntuples(item)
+    elif tag in ("dict", "odict", "ddict"):
+        for _, value in encoded[-1]:
+            yield from _iter_ntuples(value)
+
+
+def _check_ntuples(encoded: Any, path: tuple) -> List[str]:
+    """Validate every allowlisted ``["ntuple", mod, qual, items]`` in ``encoded``."""
+    problems: List[str] = []
+    for mod_name, qualname, items in _iter_ntuples(encoded):
+        try:
+            cls = rebuildable_namedtuple(mod_name, qualname)
+        except KeyError as e:
+            problems.append(f"{path_str(path)}: KeyError: {e}")
+        else:
+            if len(items) != len(cls._fields):
+                problems.append(
+                    f"{path_str(path)}: wrong field count for {mod_name}.{qualname}"
+                )
+    return problems
 
 
 def _iter_refs(encoded: Any) -> Iterable[tuple]:
