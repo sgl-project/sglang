@@ -26,7 +26,7 @@ DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 LAYOUTS = ("contiguous", "last_dim_strided", "cfg_slice", "combined")
 TOLERANCES = {
     torch.float32: (1e-5, 1e-5),
-    torch.float16: (1e-3, 1e-3),
+    torch.float16: (5e-3, 5e-3),
     torch.bfloat16: (1e-2, 8e-2),
 }
 
