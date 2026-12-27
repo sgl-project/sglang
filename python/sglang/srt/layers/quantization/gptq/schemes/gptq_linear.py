@@ -39,30 +39,13 @@ class GPTQLinearScheme(GPTQLinearSchemeBase):
             "quantization='gptq_marlin' (or a Marlin-compatible checkpoint) instead."
         )
 
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        params_dtype: torch.dtype,
-        weight_loader,
-        **kwargs,
-    ):
-        if input_size_per_partition % self.quant_config.group_size != 0:
-            raise ValueError(
-                "The input size is not aligned with the quantized "
-                "weight shape. This can be caused by too large "
-                "tensor parallel size."
-            )
-        output_size_per_partition = sum(output_partition_sizes)
-        if output_size_per_partition % self.quant_config.pack_factor.numerator != 0:
-            raise ValueError(
-                "The output size is not aligned with the quantized "
-                "weight shape. This can be caused by too large "
-                "tensor parallel size."
-            )
+    def _is_output_aligned(self, output_partition_sizes: list[int]) -> bool:
+        pack_factor = self.quant_config.pack_factor.numerator
+        return sum(output_partition_sizes) % pack_factor == 0
 
+    def _scale_and_zero_layout(
+        self, input_size: int, input_size_per_partition: int
+    ) -> tuple[int, int | None]:
         group_size = (
             self.quant_config.group_size
             if self.quant_config.group_size != -1
@@ -80,6 +63,35 @@ class GPTQLinearScheme(GPTQLinearSchemeBase):
             else:
                 scale_and_zero_size = input_size_per_partition // group_size
                 scale_and_zero_input_dim = 0
+        return scale_and_zero_size, scale_and_zero_input_dim
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        params_dtype: torch.dtype,
+        weight_loader,
+        **kwargs,
+    ):
+        if input_size_per_partition % self.quant_config.group_size != 0:
+            raise ValueError(
+                "The input size is not aligned with the quantized "
+                "weight shape. This can be caused by too large "
+                "tensor parallel size."
+            )
+        output_size_per_partition = sum(output_partition_sizes)
+        if not self._is_output_aligned(output_partition_sizes):
+            raise ValueError(
+                "The output size is not aligned with the quantized "
+                "weight shape. This can be caused by too large "
+                "tensor parallel size."
+            )
+
+        scale_and_zero_size, scale_and_zero_input_dim = self._scale_and_zero_layout(
+            input_size, input_size_per_partition
+        )
 
         qweight = PackedvLLMParameter(
             data=torch.empty(

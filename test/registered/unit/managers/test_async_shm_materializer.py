@@ -36,10 +36,8 @@ class AsyncShmMaterializerTest(CustomTestCase):
         return SimpleNamespace(mm_inputs=SimpleNamespace(mm_items=[item]))
 
     def _coordinator(self, **overrides):
-        self.enterContext(
-            envs.SGLANG_UOCR_ASYNC_SHM_MAX_MB.override(overrides.get("mb", 1))
-        )
         coordinator = AsyncShmMaterializer(
+            max_bytes=overrides.get("mb", 1) * 1024 * 1024,
             max_recv_per_poll=2,
             discard=Mock(),
             max_items=overrides.get("items", 4),
@@ -149,9 +147,12 @@ class AsyncShmMaterializerTest(CustomTestCase):
         coordinator.discard.assert_called_once_with(value)
 
     def test_shutdown_waits_and_cancels_queued_work(self):
-        self.enterContext(envs.SGLANG_UOCR_ASYNC_SHM_MAX_MB.override(1))
         coordinator = AsyncShmMaterializer(
-            max_recv_per_poll=2, discard=Mock(), max_items=4, workers=1
+            max_bytes=1024 * 1024,
+            max_recv_per_poll=2,
+            discard=Mock(),
+            max_items=4,
+            workers=1,
         )
         running = self._value("running")
         queued = self._value("queued")
@@ -185,7 +186,7 @@ class AsyncShmMaterializerTest(CustomTestCase):
         """The scheduler default (-1) receives without limit, which no queue
         reservation can cover; the materializer must bound its own polls and
         leave room for local aborts beside entries still pending."""
-        coordinator = create_async_shm_materializer(
+        args = dict(
             max_recv_per_poll=-1,
             tp_size=1,
             pp_size=1,
@@ -197,7 +198,15 @@ class AsyncShmMaterializerTest(CustomTestCase):
             rust_server=False,
             is_unlimited_ocr=True,
         )
+        with envs.SGLANG_UOCR_ASYNC_SHM_MAX_MB.override(0):
+            self.assertIsNone(create_async_shm_materializer(**args))
+        with envs.SGLANG_UOCR_ASYNC_SHM_MAX_MB.override(-1):
+            with self.assertRaisesRegex(ValueError, "SGLANG_UOCR_ASYNC_SHM_MAX_MB"):
+                create_async_shm_materializer(**args)
+        with envs.SGLANG_UOCR_ASYNC_SHM_MAX_MB.override(1):
+            coordinator = create_async_shm_materializer(**args)
         self.addCleanup(coordinator.shutdown)
+        self.assertEqual(coordinator.max_bytes, 1024 * 1024)
         self.assertGreater(coordinator.max_recv_per_poll, 0)
         self.assertLess(coordinator.max_recv_per_poll, coordinator.max_items)
         self.assertTrue(coordinator.reserve_receive(extra_items=1))
@@ -209,10 +218,7 @@ class AsyncShmMaterializerTest(CustomTestCase):
             recv_from_tokenizer=None,
             recv_skipper=None,
             input_blocker=None,
-            mm_receiver=None,
-            model_config=None,
             max_recv_per_poll=-1,
-            request_retirer=Mock(),
             get_last_batch=lambda: None,
             rust_server_mode=False,
             async_shm_materializer=coordinator,
@@ -221,7 +227,7 @@ class AsyncShmMaterializerTest(CustomTestCase):
         limit = coordinator.max_recv_per_poll
         self.assertFalse(limit_reached(receiver, limit - 1))
         self.assertTrue(limit_reached(receiver, limit))
-        object.__setattr__(receiver, "async_shm_materializer", None)
+        receiver.async_shm_materializer = None
         self.assertFalse(limit_reached(receiver, 10_000))
 
 

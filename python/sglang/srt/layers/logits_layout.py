@@ -5,7 +5,7 @@ from typing import Literal, Optional
 import msgspec
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import VocabShardView
+from sglang.kernels.plugin_kernels.megakernel.spec import VocabShardView
 from sglang.srt.distributed.device_communicators.vocab_exchange import (
     gather_full_logits,
 )

@@ -11,6 +11,7 @@ import runpy
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,11 +24,15 @@ from sglang.multimodal_gen.test.runner.diffusion_suite_runner import (
     PartitionAssignment,
     build_local_partition_assignment,
 )
+from sglang.multimodal_gen.test.runner.pytest_runner import _server_log_chunks
 from sglang.multimodal_gen.test.server.gpu_cases import (
     CUDA_STANDALONE_FILES,
     PARAMETRIZED_CASE_GROUPS,
     STANDALONE_FILES,
     TWO_GPU_CASES,
+)
+from sglang.multimodal_gen.test.single_test_file.component_accuracy import (
+    test_component_accuracy_1_gpu as accuracy_1gpu,
 )
 
 _H100_BASELINE_PATH = (
@@ -148,6 +153,61 @@ def test_file_suite_runs_each_file_once(monkeypatch, tmp_path, total_partitions)
     assert sorted(executed) == sorted(str(tmp_path / filename) for filename in files)
 
 
+@pytest.mark.parametrize("failure", [None, "failed", "missing"])
+def test_b200_servers_share_runner_without_sharing_state(
+    monkeypatch, tmp_path, failure
+):
+    monkeypatch.setenv("SUITE", "base-b-diffusion-test-4-gpu-b200")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,1,2,0")
+    monkeypatch.setattr(run_suite.torch.cuda, "device_count", lambda: 4)
+    delays = []
+    monkeypatch.setattr(run_suite, "time", SimpleNamespace(sleep=delays.append))
+    for key in (
+        "SGLANG_TEST_SERVE_ARGS",
+        "SGLANG_TEST_SERVER_PORT",
+        "SGLANG_GEN_BASELINE",
+        "SGLANG_GEN_GT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    calls = {}
+    barrier = threading.Barrier(2, timeout=10)
+
+    def record(files, junit_xml_path, env):
+        device = env["CUDA_VISIBLE_DEVICES"]
+        ids = [node.split("[")[1].rstrip("]") for node in files]
+        calls[device] = (ids, env, junit_xml_path)
+        barrier.wait()
+        results = dict.fromkeys(ids, "pass")
+        if failure == "missing" and device == "3":
+            results.pop(ids[0])
+        return int(failure == "failed" and device == "1"), ids, results
+
+    monkeypatch.setattr(run_suite, "run_pytest", record)
+    args = SimpleNamespace(
+        suite="1-gpu-b200", partition_id=0, total_partitions=1, filter=None
+    )
+    target = Path(__file__).resolve().parents[1] / "server"
+    assert run_suite._run_file_suite(args, target) == int(failure is not None)
+    assert delays == [15]
+    a, b = calls["3"], calls["1"]
+    assert sorted(a[0] + b[0]) == sorted(
+        case.id for case in run_suite.ONE_GPU_B200_CASES
+    )
+    assert a[0][-1].startswith("minimax_h3_") and b[0][0].startswith("minimax_h3_")
+    for key in (
+        "SGLANG_TEST_SERVER_PORT",
+        "SGLANG_TEST_SERVE_ARGS",
+        "SGLANG_PERF_LOG_DIR",
+        "PYTEST_ADDOPTS",
+    ):
+        assert a[1][key] != b[1][key]
+    assert a[2] != b[2]
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "3,1,2,0"
+
+
 @pytest.mark.parametrize("num_gpus", [1, 2])
 def test_sharded_component_accuracy_launches_all_ranks(monkeypatch, num_gpus):
     suite = f"{num_gpus}-gpu"
@@ -173,6 +233,46 @@ def test_sharded_component_accuracy_launches_all_ranks(monkeypatch, num_gpus):
         "-s",
         "-v",
         str(target_dir / rel),
+    ]
+
+
+def test_component_targets_cover_full_file_once(monkeypatch):
+    (filename,) = run_suite.FILE_SUITES["component-accuracy-1-gpu"]
+    target_dir = Path(accuracy_1gpu.__file__).parents[2] / "server"
+    launched = []
+
+    def record(cmd):
+        launched.append(cmd[-1])
+        return 0
+
+    monkeypatch.setattr(run_suite.subprocess, "call", record)
+    for target in CUDA_STANDALONE_FILES["1-gpu"]:
+        if target.partition("::")[0] == filename:
+            run_suite._run_standalone_file("1-gpu", target, target_dir)
+
+    expected = [
+        f"{target_dir / filename}::{cls}::{method}"
+        for cls, obj in vars(accuracy_1gpu).items()
+        if cls.startswith("Test")
+        for method in dir(obj)
+        if method.startswith("test_")
+    ]
+    assert sorted(launched) == sorted(expected)
+
+
+def test_two_gpu_qwen_graph_runs_only_parallel_variants(monkeypatch):
+    target_dir = Path(__file__).resolve().parents[1] / "server"
+    rel = "../unit/test_qwen3_encoder_graph_cuda.py"
+    targets = []
+
+    def record(files, **kwargs):
+        targets.extend(files)
+        return 0, [], {}
+
+    monkeypatch.setattr(run_suite, "run_pytest", record)
+    run_suite._run_standalone_file("2-gpu", rel, target_dir)
+    assert targets == [
+        f"{target_dir / rel}::test_tensor_parallel_encoder_replays_bitwise_like_eager"
     ]
 
 
@@ -216,6 +316,9 @@ def test_failing_cases_do_not_skip_the_shards_standalone_files(monkeypatch, tmp_
 
 @pytest.fixture
 def log_partition(monkeypatch, tmp_path):
+    monkeypatch.delenv("DIFFUSION_RETRY_DIR", raising=False)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("SGLANG_DIFFUSION_RETRY_DEADLINE", str(time.time() - 1))
     monkeypatch.setattr(run_suite, "get_case_est_time", lambda case: 1)
@@ -280,8 +383,15 @@ def test_failure_reasons_follow_successful_standalone_output(log_partition, capf
     assert output.count("Retry budget exhausted") == 1
 
 
-def test_final_reasons_exclude_recovered_cases(log_partition, monkeypatch, capfd):
+@pytest.mark.parametrize("in_container", [False, True])
+def test_final_reasons_exclude_recovered_cases(
+    log_partition, monkeypatch, capfd, in_container, tmp_path
+):
     """Recovered retries must not reappear as failures beside a later failing file."""
+    if in_container:
+        monkeypatch.delenv("GITHUB_ACTIONS")
+        monkeypatch.delenv("RUNNER_TEMP")
+        monkeypatch.setenv("DIFFUSION_RETRY_DIR", str(tmp_path))
     monkeypatch.setenv("SGLANG_DIFFUSION_RETRY_DEADLINE", str(time.time() + 600))
     code = log_partition(
         """
@@ -296,16 +406,34 @@ def test_final_reasons_exclude_recovered_cases(log_partition, monkeypatch, capfd
         """,
         """
         def test_standalone():
-            assert False, 'standalone failure reason'
+            assert False, '[performance] standalone failure reason'
         """,
     )
     output = capfd.readouterr().out
     assert code == 1
     assert "Recovered retryable failures on attempt 2" in output
+    # one retry recovered the case, leaving two for the standalone file
+    assert output.count("Starting pytest attempt") == 2 + 3
     tail = output.split("Failed cases and reasons", 1)[1]
     assert "test_generation" not in tail
     assert "test_standalone" in tail
     assert "standalone failure reason" in tail
+
+
+def test_server_log_chunks_keep_measurements_together():
+    request = [
+        b"--- Performance Log: a ---\n",
+        b"  e2e=111ms, load=10ms\n",
+        b"--- End Performance Log: a ---\n",
+    ]
+    begin = b"[server-test] BEGIN diffusion testcase: a\n"
+    assert list(_server_log_chunks([begin, *request, *request])) == [
+        begin,
+        b"".join(request),
+        b"".join(request),
+    ]
+    # An interrupted worker still reports the last partial measurement.
+    assert list(_server_log_chunks(request[:2])) == [b"".join(request[:2])]
 
 
 def test_parent_progress_precedes_child_output():

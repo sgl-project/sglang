@@ -43,6 +43,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
+from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftMode
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
@@ -72,15 +73,15 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    is_pure_pd_decode,
 )
-from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
 from sglang.srt.utils import ceil_align, is_hip, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.tp_worker import BaseTpWorker
+    from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
     from sglang.srt.server_args import ServerArgs
-    from sglang.srt.speculative.base_spec_worker import HiCacheDraftPlan
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
@@ -147,6 +148,7 @@ def prepare_hicache_staging(
                     layout=memory.hicache_mem_layout,
                     use_mla=is_mla,
                     draft_layer_num=len(packed_drafts),
+                    buffer_info=info,
                 ).page_unified_layout
                 assert geometry is not None
                 layer_num = geometry.layer_num
@@ -365,15 +367,15 @@ def swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool) ->
     # (DecodePreallocQueue._match_prefix_and_lock). Gating such a match on the
     # tree's SWA values hits only where a kept window ends at or before that cap,
     # i.e. only when a turn adds more than a window past the cached end. The cap
-    # exists only with SWA tail prealloc (DecodePreallocQueue._uses_swa_tail_prealloc:
-    # page_size > 1 and alloc_extend_swa_tail); without it the match could end
-    # where decode holds no SWA KV, so the gate stays.
+    # exists only with paged window preallocation. Otherwise the match
+    # could end where decode holds no SWA KV, so the gate stays.
+    from sglang.srt.mem_cache.decode_prealloc import supports_paged_window_tail
+
     disagg = get_disagg()
     decode_caps_match_below_swa_tail = (
         disagg.disaggregation_mode == "decode"
         and disagg.disaggregation_decode_enable_radix_cache
-        and token_to_kv_pool_allocator.page_size > 1
-        and hasattr(token_to_kv_pool_allocator, "alloc_extend_swa_tail")
+        and supports_paged_window_tail(token_to_kv_pool_allocator)
     )
     return not decode_caps_match_below_swa_tail
 
@@ -606,9 +608,12 @@ def build_kv_cache(
             )
         tree_cache.validate_retraction_host_capacity()
 
-    embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
-    host_cache_size = envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get()
-    init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
+    if is_pure_pd_decode():
+        init_mm_embedding_cache(0, 0)
+    else:
+        embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
+        host_cache_size = envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get()
+        init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
 
     return KVCacheBuildResult(
         is_hybrid_swa=is_hybrid_swa,

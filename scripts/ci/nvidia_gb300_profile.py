@@ -1,8 +1,9 @@
 """Resolve the rootless GB300 profile after native workflow admission.
 
 The native caller owns admission and per-run opt-in. This guard checks source,
-artifact and suite compatibility before allocating a GPU job. The initial
-pilot accepts only an explicitly opted-in maintainer branch dispatch.
+artifact and suite compatibility before allocating a GPU job. It accepts an
+explicitly opted-in maintainer branch dispatch, or the scheduled run of
+nv-oss-ci-hub-gb300.yml on main.
 """
 
 import json
@@ -45,8 +46,13 @@ def validate(environ, checkout_head, profile=None):
     )
     event = environ.get("GITHUB_EVENT_NAME")
     _require(
-        event == "workflow_dispatch",
-        "The NVIDIA pilot requires a maintainer branch dispatch",
+        event in ("workflow_dispatch", "schedule"),
+        "The NVIDIA pilot requires a maintainer branch dispatch or a scheduled run",
+    )
+    # Scheduled runs always use the default branch; the check keeps it that way.
+    _require(
+        event != "schedule" or environ.get("GITHUB_REF") == "refs/heads/main",
+        "A scheduled NVIDIA run must test main",
     )
     for name, value in {
         "LOGICAL_RUNNER": "4-gpu-gb300",

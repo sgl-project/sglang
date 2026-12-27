@@ -19,9 +19,9 @@ It is recommended to use Docker for setting up the SGLang environment.
 
 #### Pull from Docker Hub
 
-Pull the prebuilt docker image of SGLang package releases from `lmsysorg/sglang` repository.
-The [CPU image tags](https://hub.docker.com/r/lmsysorg/sglang/tags?name=xeon) end with `xeon` suffix.
-The image pulling command is like:
+Pull the prebuilt docker image of SGLang package releases from the [`lmsysorg/sglang-cpu`](https://hub.docker.com/r/lmsysorg/sglang-cpu/tags) repository.
+The Xeon image tags end with `xeon` suffix, e.g. `lmsysorg/sglang-cpu:vX.Y.Z-xeon`.
+Releases earlier than v1.0.1 stay in `lmsysorg/sglang` (see [Docker image repositories](/docs/get-started/install#docker-image-repositories)), so v1.0.0 is pulled with:
 
 ```bash Command
 docker pull lmsysorg/sglang:v1.0.0-xeon
@@ -221,7 +221,7 @@ Notes:
     - rank 0: `numactl -C 0-95 -m 0-2`
     - rank 1: `numactl -C 96-191 -m 3-5`
 
-    Please beware that with SGLANG_CPU_OMP_THREADS_BIND set,
+    Please beware that with `SGLANG_CPU_OMP_THREADS_BIND` set,
     the available memory amounts of the ranks may not be determined in prior.
     You may need to set proper `--max-total-tokens` to avoid the out-of-memory error.
 

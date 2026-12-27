@@ -10,23 +10,40 @@ import uuid
 import zmq
 import zmq.asyncio
 
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import fork_request
 from sglang.multimodal_gen.runtime.disaggregation.deployment.plan import REQUEST_CONTEXT
-from sglang.multimodal_gen.runtime.disaggregation.deployment.transport import rpc
+from sglang.multimodal_gen.runtime.disaggregation.deployment.transport import (
+    bind_router,
+    decode_request,
+    rpc,
+)
 from sglang.multimodal_gen.runtime.disaggregation.dispatch_policy import (
     create_dispatch_policy,
 )
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    request_pickle_globals,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestMetrics
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.utils.image_io import inline_local_image_paths
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
 
 
 class DeploymentServer:
     """schedule ready roles; retain worker results until the last consumer releases them"""
 
-    def __init__(self, plan, timeout=600, capacity=8, dispatch_policy="round_robin"):
+    def __init__(
+        self,
+        plan,
+        timeout=600,
+        capacity=8,
+        dispatch_policy="round_robin",
+        *,
+        sampling_params_cls=SamplingParams,
+    ):
         if timeout <= 0 or capacity < 1:
             raise ValueError("Deployment timeout and capacity must be positive")
+        self._request_globals = request_pickle_globals(sampling_params_cls)
         self.plan = plan
         self.timeout = timeout
         self.capacity = capacity
@@ -276,7 +293,7 @@ class DeploymentServer:
         socket = self.context.socket(zmq.ROUTER)
         socket.setsockopt(zmq.LINGER, 0)
         socket.setsockopt(zmq.RCVHWM, self.capacity * 2)
-        socket.bind(endpoint)
+        bind_router(self.context, socket, endpoint)
         tasks = set()
         work_tasks = set()
         self.ready.set()
@@ -299,7 +316,11 @@ class DeploymentServer:
                     frames = await asyncio.wait_for(socket.recv_multipart(), 0.2)
                 except TimeoutError:
                     continue
-                message = pickle.loads(frames[-1])
+                message = await decode_request(
+                    socket, frames, self._request_globals, coordinator=True
+                )
+                if message is None:
+                    continue
                 is_work = (
                     not isinstance(message, dict) or message.get("method") == "encode"
                 )

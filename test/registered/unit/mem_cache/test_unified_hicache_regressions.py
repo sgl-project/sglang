@@ -164,12 +164,13 @@ class TestTransferStreamOrdering(unittest.TestCase):
             resolved.copy_(indices + 100)
             return resolved
 
+        def copy_layer(pool, host_indices, device_indices, layer, backend, **kw):
+            output.copy_(device_indices)
+
         host = SimpleNamespace(
             layer_num=1,
             prepare_transfer_indices=lambda host, device, backend: (host, device),
-            load_to_device_per_layer_physical=lambda pool, h, d, layer, backend, **kw: (
-                output.copy_(d)
-            ),
+            make_host_to_device_layer_loader=lambda: copy_layer,
         )
         transfer = L2Transfer(
             host, SimpleNamespace(), torch.arange(3), ids, device_translate=translate
