@@ -628,6 +628,7 @@ class Scheduler(
     decode_moment_gang_totals: Optional[list[float]] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
+    dp_prefill_aligner: Optional[DPPrefillAligner] = None
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -3548,7 +3549,7 @@ class Scheduler(
         )
 
     def init_dp_attn_adapter(self) -> None:
-        self.dp_prefill_aligner: Optional[DPPrefillAligner] = (
+        self.dp_prefill_aligner = (
             DPPrefillAligner()
             if (
                 self.require_mlp_sync
@@ -3623,7 +3624,7 @@ class Scheduler(
         )
 
     def _should_align_dp_prefill(self, running_batch: ScheduleBatch) -> bool:
-        aligner = getattr(self, "dp_prefill_aligner", None)
+        aligner = self.dp_prefill_aligner
         if aligner is None or not aligner.should_hold():
             return False
         if not self._has_alignable_prefill_work(running_batch):
@@ -3648,10 +3649,8 @@ class Scheduler(
         if self.waiting_queue and is_health_check_generate_req(self.waiting_queue[0]):
             word |= PREFILL_ALIGN_URGENT
         elif (
-            (word & PREFILL_ALIGN_PREFILLABLE)
-            and getattr(self, "pool_stats_observer", None) is not None
-            and self.pool_stats_observer.get_pool_stats().get_max_pool_usage() >= 0.9
-        ):
+            word & PREFILL_ALIGN_PREFILLABLE
+        ) and self.pool_stats_observer.get_pool_stats().get_max_pool_usage() >= 0.9:
             word |= PREFILL_ALIGN_URGENT
         return word
 
@@ -7800,7 +7799,7 @@ class Scheduler(
     def on_idle(self):
         """Idle housekeeping: guard, check, metrics, reset, sleep."""
         self.dp_attn_adapter.drop_sync_wait_carry()
-        if getattr(self, "dp_prefill_aligner", None) is not None:
+        if self.dp_prefill_aligner is not None:
             self.dp_prefill_aligner.reset()
         self.deferred_responses.stream_released()
         # Flush any health-check signal deferred while the engine was busy.
