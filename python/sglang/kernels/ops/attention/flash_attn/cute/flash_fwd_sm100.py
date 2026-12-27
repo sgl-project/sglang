@@ -1980,21 +1980,22 @@ class FlashAttentionForwardSm100:
             work_m, head_idx, batch_idx, split_idx = work_tile.tile_idx
             seqlen = SeqlenInfoCls(batch_idx)
             mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
-            if const_expr(self.ragged_tma_V) and batch_idx != v_desc_batch_idx:
-                # Shrink the rows extent of V to this sequence's end (packed: absolute row;
-                # dense: per-batch row). The TMA unit then zero-fills every row at or past
-                # the end and never touches memory beyond it. Extents must stay >= 1.
-                v_desc_batch_idx = batch_idx
-                v_desc_acquire = Int32(1)
-                v_rows_end = (
-                    seqlen.offset_k + seqlen.seqlen_k
-                    if const_expr(seqlen.has_cu_seqlens_k)
-                    else seqlen.seqlen_k
-                )
-                tensormap_manager.update_tensormap(
-                    (bound_rows(mV_gmem, v_rows_end),), (tma_atom_V,), (tensormap_V_gmem,),
-                    self.load_warp_ids[0], (None,),
-                )
+            if const_expr(self.ragged_tma_V):
+                if batch_idx != v_desc_batch_idx:
+                    # Shrink the rows extent of V to this sequence's end (packed: absolute row;
+                    # dense: per-batch row). The TMA unit then zero-fills every row at or past
+                    # the end and never touches memory beyond it. Extents must stay >= 1.
+                    v_desc_batch_idx = batch_idx
+                    v_desc_acquire = Int32(1)
+                    v_rows_end = (
+                        seqlen.offset_k + seqlen.seqlen_k
+                        if const_expr(seqlen.has_cu_seqlens_k)
+                        else seqlen.seqlen_k
+                    )
+                    tensormap_manager.update_tensormap(
+                        (bound_rows(mV_gmem, v_rows_end),), (tma_atom_V,), (tensormap_V_gmem,),
+                        self.load_warp_ids[0], (None,),
+                    )
 
             head_idx_kv = (
                 head_idx // self.qhead_per_kvhead if const_expr(not self.pack_gqa) else head_idx
@@ -2191,9 +2192,10 @@ class FlashAttentionForwardSm100:
                         kv_producer_state.advance()
                     if const_expr(self.q_stage == 2) and issue_q_for_this_warp:
                         load_Q(block=1, stage=1)
-                    if const_expr(self.ragged_tma_V) and v_desc_acquire == 1:
-                        acquire_tensormap(tensormap_manager, tensormap_V_gmem)
-                        v_desc_acquire = Int32(0)
+                    if const_expr(self.ragged_tma_V):
+                        if v_desc_acquire == 1:
+                            acquire_tensormap(tensormap_manager, tensormap_V_gmem)
+                            v_desc_acquire = Int32(0)
                     q_producer_phase ^= 1
                     if const_expr(not self.use_s_ping_pong):
                         if issue_kv_for_this_warp:
@@ -2242,9 +2244,10 @@ class FlashAttentionForwardSm100:
             else:
                 # Match the dense path (get_n_block_min_max): the scheduler packs the
                 # per-batch dynamic num_splits into the top 16 bits of split_idx.
-                if const_expr(self.ragged_tma_V) and v_desc_acquire == 1:
-                    acquire_tensormap(tensormap_manager, tensormap_V_gmem)
-                    v_desc_acquire = Int32(0)
+                if const_expr(self.ragged_tma_V):
+                    if v_desc_acquire == 1:
+                        acquire_tensormap(tensormap_manager, tensormap_V_gmem)
+                        v_desc_acquire = Int32(0)
                 num_splits_dyn = num_splits
                 if const_expr(self.is_split_kv and block_info.pack_split_idx):
                     num_splits_dyn = split_idx >> 16
