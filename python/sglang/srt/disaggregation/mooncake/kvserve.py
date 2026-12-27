@@ -14,7 +14,6 @@ import threading
 import time
 import uuid
 from dataclasses import asdict
-from pathlib import Path
 
 import msgspec
 import torch
@@ -485,9 +484,12 @@ class KVServeAdapter(KVServeSession):
             raise ValueError(
                 "KVServe requires SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE=1"
             )
-        values = json.loads(Path(envs.SGLANG_KVSERVE_CONFIG.get()).read_text())
-        from sglang.srt.disaggregation.kvserve_runtime import parse_compression_config
+        from sglang.srt.disaggregation.kvserve_runtime import (
+            parse_compression_config,
+            read_config,
+        )
 
+        values = read_config()
         self.config = parse_compression_config(values)
         self.chunk_size = self.config.logical_blocks_per_chunk
         self.page_size = page_size

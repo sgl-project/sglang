@@ -365,7 +365,7 @@ class TestRequestOwnership(unittest.TestCase):
         scheduler.request_retirer.release.assert_not_called()
         req.disagg_kv_sender.clear.assert_not_called()
         self.assertFalse(scheduler.waiting_queue)
-        self.assertTrue(req._kvserve_abort_output_sent)
+        self.assertTrue(req._deferred_abort_output_sent)
         self.assertIs(req.owner_list, scheduler.disagg_prefill_transfer_queue)
 
         gate.release()

@@ -7606,7 +7606,7 @@ class Scheduler(
             )
             probe.finish_outside_step(FINISH_ABORT())
             if defer_source_release:
-                probe._kvserve_abort_output_sent = True
+                probe._deferred_abort_output_sent = True
             else:
                 self.request_retirer.release(probe, checkpoint=False)
 

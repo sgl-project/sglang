@@ -2249,7 +2249,7 @@ class SchedulerDisaggregationPrefillMixin:
         output_reqs = [
             req
             for req in done_reqs
-            if not getattr(req, "_kvserve_abort_output_sent", False)
+            if not getattr(req, "_deferred_abort_output_sent", False)
         ]
         stream_then_release(
             stream=lambda: self.output_streamer.stream_output(

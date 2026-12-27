@@ -83,7 +83,7 @@ class RequestRetirer:
             make_abort_req(req, finished_reason=finished_reason), req
         )
         if defer_release:
-            req._kvserve_abort_output_sent = True
+            req._deferred_abort_output_sent = True
         else:
             self.release(req, checkpoint=checkpoint)
 

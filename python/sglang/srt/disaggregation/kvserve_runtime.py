@@ -16,17 +16,21 @@ _lock = threading.Lock()
 _DEFAULT_CHUNK_TOKENS = 1024
 
 
-def is_enabled():
+def read_config():
     path = envs.SGLANG_KVSERVE_CONFIG.get()
     if not path:
-        return False
+        return {}
     values = json.loads(Path(path).read_text())
     if not isinstance(values, dict):
         raise ValueError("SGLANG_KVSERVE_CONFIG must contain a JSON object")
     enabled = values.get("enable-compression-pipeline", False)
     if type(enabled) is not bool:
         raise ValueError("enable-compression-pipeline must be a boolean")
-    return enabled
+    return values
+
+
+def is_enabled():
+    return read_config().get("enable-compression-pipeline", False)
 
 
 def parse_compression_config(values):
@@ -83,8 +87,8 @@ def select_execution_backend(config):
 
 def prepare_runtime(kvc):
     """Allocate codec memory before KV sizing, so pre/post-capture free memory charges it."""
-    path = envs.SGLANG_KVSERVE_CONFIG.get()
-    if not is_enabled():
+    values = read_config()
+    if not values.get("enable-compression-pipeline", False):
         return
     from sglang.srt.runtime_context import get_disagg, get_parallel
 
@@ -119,7 +123,7 @@ def prepare_runtime(kvc):
     with _lock:
         if kvc.gpu_id in _runtimes:
             return
-        config = parse_compression_config(json.loads(Path(path).read_text()))
+        config = parse_compression_config(values)
         backend = select_execution_backend(config)
         if kvc.page_size < 1 or config.logical_blocks_per_chunk % kvc.page_size:
             raise ValueError(
