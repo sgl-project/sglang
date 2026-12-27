@@ -10,6 +10,7 @@ use crate::policies::PolicyRegistry;
 use crate::proxy::Proxy;
 use crate::server::inflight::InflightHttp;
 use crate::server::metrics::MetricsRegistry;
+use crate::server::mm_prefetch::MmPrefetcher;
 use crate::server::routes::chat::Preprocessor;
 use crate::state::kv_events::{
     BlockSizeOracle, KvEventIndex, KvIndexMetrics, RadixTreePrefixProvider,
@@ -71,6 +72,7 @@ pub struct AppContext {
     /// responses_total), the chat handler (worker_requests_total), the
     /// active-load registry, policy-specific counters, and PD dispatch.
     pub metrics: Arc<MetricsRegistry>,
+    pub mm_prefetch: Option<Arc<MmPrefetcher>>,
     /// Shared Engine LoadStat table; ingress captures one immutable snapshot per request.
     pub engine_reported_load: Arc<EngineReportedLoadTable>,
     pub prefix_index: Option<Arc<dyn sgl_kv_indexer::PrefixIndex>>,
@@ -147,6 +149,7 @@ impl AppContext {
             router_inflight_load,
             decode_gate,
             metrics,
+            mm_prefetch: None,
             prefix_index: None,
             radix_tree_prefix_provider: None,
             dp_rank_prefix_provider: None,
@@ -264,6 +267,7 @@ impl AppContext {
             router_inflight_load: RouterInflightLoadRegistry::with_defaults(),
             decode_gate: DecodeGate::new(None),
             metrics,
+            mm_prefetch: None,
             prefix_index: None,
             radix_tree_prefix_provider: None,
             dp_rank_prefix_provider: None,

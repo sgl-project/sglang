@@ -8,6 +8,7 @@ from sglang.srt.model_executor.forward_context import ForwardContext, forward_co
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_flashinfer_available
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kits.attention_unittest import case_checks, dense_cases
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     DenseAttentionCase,
     build_dense_attention_fixture,
@@ -63,110 +64,33 @@ class TestFlashInferSWAAttentionBackendCorrectness(CustomTestCase):
     # decode metadata uses `clamp(seq_lens, max=window+1)` per
     # `flashinfer_backend.py:1031`. See `_SWA_DECODE_EXTEND_WINDOW` in
     # `common/attention_methods/dense_attention.py`.
-    CUDA_GRAPH_CASES = (
-        DenseAttentionCase(
-            name="runner_cuda_graph_swa_decode_within_window",
-            backend="flashinfer",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(1, 2, 3),
-            sliding_window_size=4,
-        ),
-        DenseAttentionCase(
-            name="runner_cuda_graph_swa_decode_above_window",
-            backend="flashinfer",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(7, 8, 9),
-            sliding_window_size=4,
-        ),
-    )
+    CUDA_GRAPH_CASES = dense_cases.swa_decode_cases("flashinfer")
     # NOTE: a `runner_split_op_swa_extend_prefix_within_window` clone of the
     # triton SWA test fails on flashinfer (~0.21 max diff). FlashInfer's
     # prefill-split path does not handle SWA prefix the same way as triton;
     # the projected EXTEND covers the prefix path through the unsplit kernel
     # which does match the reference. Investigate before adding split_op
     # prefix to flashinfer SWA.
-    SPLIT_OP_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_split_op_swa_extend_no_prefix_window_edges",
-                backend="flashinfer",
-                forward_mode=ForwardMode.EXTEND,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(0, 0, 0),
-                extend_lens=(3, 4, 5),
-                sliding_window_size=4,
-            ),
-            16,
-        ),
-    )
+    SPLIT_OP_CASES = dense_cases.swa_split_op_cases("flashinfer", with_prefix=False)
     SPEC_VERIFY_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_dflash_verify_swa_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(3, 5),
-                extend_lens=(3, 3),
-                sliding_window_size=4,
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_dflash_verify_swa_window_edges",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                # Straddle the window: one request below, one at, one above.
-                prefix_lens=(1, 4, 9),
-                extend_lens=(3, 3, 3),
-                sliding_window_size=4,
-            ),
-            1,
-            "dflash",
+        dense_cases.swa_verify("flashinfer", "dflash"),
+        # One request below the window, one at it, and one above.
+        dense_cases.swa_verify(
+            "flashinfer", "dflash", shape="window_edges", prefix_lens=(1, 4, 9)
         ),
     )
     SPEC_VERIFY_CUDA_GRAPH_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_dflash_verify_swa_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(3, 5),
-                extend_lens=(3, 3),
-                sliding_window_size=4,
-            ),
-            1,
-            "dflash",
-        ),
+        dense_cases.swa_verify("flashinfer", "dflash", cuda_graph=True),
     )
 
     def test_projected_swa_attention_cases(self):
-        for case in self.CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_dense_attention_case(
-                    self,
-                    case,
-                    head_dim=self.HEAD_DIM,
-                    hidden_size=self.HIDDEN_SIZE,
-                )
+        case_checks.run_cases(
+            self,
+            self.CASES,
+            run_dense_attention_case,
+            head_dim=self.HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+        )
 
     def test_projected_swa_attention_cases_paged_mode(self):
         for case in self.PAGED_MODE_CASES:
@@ -179,6 +103,7 @@ class TestFlashInferSWAAttentionBackendCorrectness(CustomTestCase):
                         hidden_size=self.HIDDEN_SIZE,
                     )
 
+    @torch.no_grad()
     def test_full_layer_ragged_prefill_reads_cached_prefix_only(self):
         """Full attention must ignore stale K/V in unwritten extend slots."""
         case = DenseAttentionCase(
@@ -220,10 +145,7 @@ class TestFlashInferSWAAttentionBackendCorrectness(CustomTestCase):
         pool.set_kv_buffer(
             full, batch.out_cache_loc, poison_k, torch.full_like(v[7:], -8)
         )
-        with (
-            torch.no_grad(),
-            forward_context(ForwardContext(attn_backend=fixture.backend)),
-        ):
+        with forward_context(ForwardContext(attn_backend=fixture.backend)):
             fixture.backend.init_forward_metadata(batch)
             actual = full(q, k[7:], v[7:], batch, save_kv_cache=False).view(7, 4, 128)
         torch.testing.assert_close(
@@ -260,80 +182,49 @@ class TestFlashInferSWAAttentionBackendCorrectness(CustomTestCase):
     )
 
     def test_layout_robustness_cases(self):
-        for case in self.LAYOUT_ROBUSTNESS_CASES:
-            for layout in ("interleaved_pages", "non_monotonic_extend"):
-                if layout == "non_monotonic_extend" and case.forward_mode.is_decode():
-                    continue
-                with self.subTest(case=case.name, layout=layout):
-                    run_dense_attention_case(
-                        self,
-                        case,
-                        head_dim=self.HEAD_DIM,
-                        hidden_size=self.HIDDEN_SIZE,
-                        loc_layout=layout,
-                    )
+        case_checks.check_layouts(
+            self,
+            self.LAYOUT_ROBUSTNESS_CASES,
+            run_dense_attention_case,
+            head_dim=self.HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+        )
 
     def test_runner_mode_cuda_graph_decode_cases(self):
-        for case in self.CUDA_GRAPH_CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_dense_cuda_graph_decode_case(
-                    self,
-                    case,
-                    head_dim=self.HEAD_DIM,
-                    hidden_size=self.HIDDEN_SIZE,
-                )
+        case_checks.run_cases(
+            self,
+            self.CUDA_GRAPH_CASES,
+            run_dense_cuda_graph_decode_case,
+            head_dim=self.HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+        )
 
     def test_runner_mode_split_op_extend_cases(self):
-        for case, static_num_tokens in self.SPLIT_OP_CASES:
-            for breakable in (False, True):
-                runner = "bcg" if breakable else "pcg"
-                with self.subTest(
-                    case=case.name,
-                    backend=case.backend,
-                    runner=runner,
-                ):
-                    run_dense_split_op_extend_case(
-                        self,
-                        case,
-                        breakable=breakable,
-                        static_num_tokens=static_num_tokens,
-                        head_dim=self.HEAD_DIM,
-                        hidden_size=self.HIDDEN_SIZE,
-                    )
+        case_checks.check_split_op(
+            self,
+            self.SPLIT_OP_CASES,
+            run_dense_split_op_extend_case,
+            head_dim=self.HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+        )
 
     def test_runner_mode_spec_verify_cases(self):
-        for case, topk, spec_kind in self.SPEC_VERIFY_CASES:
-            with self.subTest(
-                case=case.name,
-                backend=case.backend,
-                topk=topk,
-                spec_kind=spec_kind,
-            ):
-                run_dense_spec_verify_case(
-                    self,
-                    case,
-                    topk=topk,
-                    spec_kind=spec_kind,
-                    head_dim=self.HEAD_DIM,
-                    hidden_size=self.HIDDEN_SIZE,
-                )
+        case_checks.check_spec_verify(
+            self,
+            self.SPEC_VERIFY_CASES,
+            run_dense_spec_verify_case,
+            head_dim=self.HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+        )
 
     def test_runner_mode_spec_verify_cuda_graph_cases(self):
-        for case, topk, spec_kind in self.SPEC_VERIFY_CUDA_GRAPH_CASES:
-            with self.subTest(
-                case=case.name,
-                backend=case.backend,
-                topk=topk,
-                spec_kind=spec_kind,
-            ):
-                run_dense_spec_verify_cuda_graph_case(
-                    self,
-                    case,
-                    topk=topk,
-                    spec_kind=spec_kind,
-                    head_dim=self.HEAD_DIM,
-                    hidden_size=self.HIDDEN_SIZE,
-                )
+        case_checks.check_spec_verify(
+            self,
+            self.SPEC_VERIFY_CUDA_GRAPH_CASES,
+            run_dense_spec_verify_cuda_graph_case,
+            head_dim=self.HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+        )
 
 
 if __name__ == "__main__":

@@ -1,6 +1,5 @@
 import unittest
 from contextlib import nullcontext
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -15,6 +14,7 @@ from sglang.multimodal_gen.configs.models.dits.wanvideo import (
     WanVideoArchConfig,
     WanVideoConfig,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits import causal_wanvideo, wanvideo
 from sglang.multimodal_gen.runtime.models.dits.longlive2 import (
@@ -24,6 +24,7 @@ from sglang.multimodal_gen.runtime.models.dits.wanvideo import (
     _eager_temb_table_slices,
     _wan_temb_table_slices,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.unit.host_sync_guard import (
     CountedUploads,
@@ -126,6 +127,12 @@ class TestWanTembTableSlices(unittest.TestCase):
             self.assertTrue(torch.equal(ref, got))
 
 
+def _request() -> Req:
+    """A request as the denoising stage builds it: the models read fields of their
+    own off it, so a stub would hide any field a step starts to read."""
+    return Req(sampling_params=SamplingParams(prompt="test"))
+
+
 class _RopeRecorder(nn.Module):
     def __init__(self):
         super().__init__()
@@ -188,7 +195,7 @@ class TestWanStepHostOverhead(unittest.TestCase):
                 table.as_subclass(CountedUploads) for table in rope(*args, **kwargs)
             ),
         ):
-            run((0, 0, 2), SimpleNamespace(extra={}))
+            run((0, 0, 2), _request())
         # cos and sin per chunk position: two steps share the first chunk's tables
         self.assertEqual(CountedUploads.uploads, 4)
         torch.testing.assert_close(recorder.freqs, per_forward, rtol=0, atol=0)
@@ -197,12 +204,7 @@ class TestWanStepHostOverhead(unittest.TestCase):
 
     @torch.no_grad()
     def test_blocks_receive_fp32_modulation(self):
-        forward_batch = SimpleNamespace(
-            enable_sequence_shard=False,
-            enable_teacache=False,
-            enable_spectrum=False,
-            extra={},
-        )
+        forward_batch = _request()
         with (
             tiny_dit_runtime(torch.bfloat16),
             set_forward_context(0, None, forward_batch=forward_batch),

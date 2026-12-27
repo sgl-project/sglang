@@ -1006,6 +1006,34 @@ class ReplicatedLinearWithLoRA(BaseLayerWithLoRA):
         return B
 
 
+class CompressorLinearWithLoRA(BaseLayerWithLoRA):
+    """Replicated DSV4.1 projections return a tensor, with no bias tuple."""
+
+    def set_lora_info(self, A_buffer, B_buffer):
+        self.lora_a, self.lora_b = A_buffer, B_buffer
+        self.set_lora = True
+
+    def forward(self, x):
+        if not self.lora_active:
+            return self.base_layer(x)
+        return self.lora_backend.forward_with_base(
+            self,
+            x,
+            lambda: self.base_layer(x),
+            self.lora_a,
+            self.lora_b,
+            None,
+            self.base_layer.output_offsets,
+            delta_dtype=torch.float32 if self.base_layer.fp32 else None,
+        )
+
+    def slice_lora_a_weights(self, A):
+        return A
+
+    def slice_lora_b_weights(self, B):
+        return B
+
+
 class FusedMoEWithLoRA(BaseLayerWithLoRA):
     """
     Wrapper around FusedMoE that integrates LoRA into the MoE computation.
@@ -1369,15 +1397,10 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         if target_module != "down_proj_moe":
             return A
         if isinstance(A, dict):
-            return {
-                eid: self._slice_moe_a(w, tp_rank, target_module)
-                for eid, w in A.items()
-            }
-        return self._slice_moe_a(A, tp_rank, target_module)
+            return {eid: self._slice_moe_a(w, tp_rank) for eid, w in A.items()}
+        return self._slice_moe_a(A, tp_rank)
 
-    def _slice_moe_a(
-        self, A: torch.Tensor, tp_rank: int, target_module: str
-    ) -> torch.Tensor:
+    def _slice_moe_a(self, A: torch.Tensor, tp_rank: int) -> torch.Tensor:
         shard_size = self.intermediate_size_per_partition
         start = tp_rank * shard_size
         end = start + shard_size
@@ -1462,6 +1485,8 @@ def get_lora_layer(
             experts_shared_outer_loras=experts_shared_outer_loras,
             max_lora_rank=max_lora_rank,
         )
+    if getattr(layer, "is_dsv41_compressor_linear", False):
+        return CompressorLinearWithLoRA(layer, lora_backend)
     # Inkling QKVR needs custom LoRA-B slicing despite being a merged linear.
     if getattr(layer, "is_inkling_qkvr", False):
         return InklingQKVRLinearWithLoRA(layer, lora_backend)

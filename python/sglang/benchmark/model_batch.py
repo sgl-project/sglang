@@ -531,6 +531,7 @@ def extend(reqs, model_runner):
         tree_cache=dummy_tree_cache,
         model_config=model_runner.model_config,
         spec_algorithm=SpeculativeAlgorithm.NONE,
+        device=model_runner.device,
     )
     batch.prepare_for_extend()
     model_runner.sampling_params_pool.write(reqs)
@@ -1101,6 +1102,11 @@ def main(server_args, bench_args):
 
         for proc in workers:
             proc.join()
+        for tp_rank, proc in enumerate(workers, start=local_rank_start):
+            if proc.exitcode != 0:
+                raise RuntimeError(
+                    f"Model batch worker on TP rank {tp_rank} exited with code {proc.exitcode}"
+                )
 
 
 def cli_main():
