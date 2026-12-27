@@ -180,9 +180,8 @@ def _store_local_rows(dst: torch.Tensor, rows: torch.Tensor, src: torch.Tensor) 
 
 
 def _current_stream(pool):
-    device_index = getattr(pool, "_device_index", None)
-    if device_index is not None:
-        return pool.device_module.current_stream(device_index)
+    if pool._device_index is not None:
+        return pool.device_module.current_stream(pool._device_index)
     return pool.device_module.current_stream()
 
 
@@ -196,19 +195,12 @@ def _get_coord_plan_buffer(
     """
     if device.type != "cuda":
         return torch.empty((2, n_total), dtype=torch.int64), None
-    slots = getattr(pool, "_coord_plan_slots", None)
-    if slots is None:
-        slots = []
-        pool._coord_plan_slots = slots
+    slots = pool._coord_plan_slots
     needed = 2 * n_total
-    for i, (host, copied) in enumerate(slots):
+    for host, copied in slots:
         if copied.query():
-            if host.numel() < needed:
-                host = torch.empty((needed,), dtype=torch.int64, pin_memory=True)
-                slots[i] = (host, copied)
             return host[:needed].view(2, n_total), copied
-    capacity = max(needed, max((h.numel() for h, _ in slots), default=0))
-    host = torch.empty((capacity,), dtype=torch.int64, pin_memory=True)
+    host = torch.empty((pool._coord_plan_capacity,), dtype=torch.int64, pin_memory=True)
     copied = torch.cuda.Event()
     if len(slots) < 4:
         slots.append((host, copied))
@@ -423,11 +415,14 @@ class PageInterleaveKVPoolMixin:
         init_coord_pages = (
             spec.max_prefix_tokens + spec.chunk_tokens
         ) // spec.page_size
+        self._coord_plan_capacity = 2 * init_coord_pages
         if self._use_cuda_fast_stream and init_coord_pages > 0:
             self._coord_plan_slots: List[Tuple[torch.Tensor, torch.cuda.Event]] = [
                 (
                     torch.empty(
-                        (2 * init_coord_pages,), dtype=torch.int64, pin_memory=True
+                        (self._coord_plan_capacity,),
+                        dtype=torch.int64,
+                        pin_memory=True,
                     ),
                     torch.cuda.Event(),
                 )
@@ -565,14 +560,16 @@ class PageInterleaveKVPoolMixin:
         # cross-request dedup below only shrinks per-rank counts.
         # Gather only page starts in one batch. Indexing a row with a single
         # device scalar would synchronize the forward stream per request.
-        if isinstance(prefix_lens_cpu, torch.Tensor):
-            prefix_list = prefix_lens_cpu.tolist()
-        else:
-            prefix_list = [int(x) for x in prefix_lens_cpu]
-        if isinstance(seq_lens_cpu, torch.Tensor):
-            seq_list = seq_lens_cpu.tolist()
-        else:
-            seq_list = [int(x) for x in seq_lens_cpu]
+        prefix_list = (
+            prefix_lens_cpu.tolist()
+            if isinstance(prefix_lens_cpu, torch.Tensor)
+            else prefix_lens_cpu
+        )
+        seq_list = (
+            seq_lens_cpu.tolist()
+            if isinstance(seq_lens_cpu, torch.Tensor)
+            else seq_lens_cpu
+        )
 
         prefix_counts: List[int] = []
         chunk_counts: List[int] = []
@@ -688,16 +685,7 @@ class PageInterleaveKVPoolMixin:
                 torch.int32
             )
         if n_chunk:
-            chunk_slots = getattr(self, "_chunk_pos_slots", None)
-            if chunk_slots is not None and n_chunk <= chunk_slots.numel():
-                self._page_pos[chunk_pages] = chunk_slots[:n_chunk]
-            else:
-                self._page_pos[chunk_pages] = torch.arange(
-                    self._chunk_base // ps,
-                    self._chunk_base // ps + n_chunk,
-                    dtype=torch.int32,
-                    device=self.device,
-                )
+            self._page_pos[chunk_pages] = self._chunk_pos_slots[:n_chunk]
 
         self._epoch += 1
         self._block_pages = block_pages
@@ -713,12 +701,9 @@ class PageInterleaveKVPoolMixin:
             self._send_pages = torch.where(
                 indices >= 0, sorted_pages[indices] // shard_size, 0
             )
-            page_offsets = getattr(self, "_page_offsets", None)
-            if page_offsets is None:
-                page_offsets = torch.arange(ps, dtype=torch.int64, device=self.device)
-            self._send_rows = (self._send_pages[:, None] * ps + page_offsets).reshape(
-                -1
-            )
+            self._send_rows = (
+                self._send_pages[:, None] * ps + self._page_offsets
+            ).reshape(-1)
             self._prefetch_layer(self.start_layer)
         else:
             self._send_pages = None
@@ -762,7 +747,7 @@ class PageInterleaveKVPoolMixin:
         # previous tenant's reads (attention of layer_id - 2) and the pool
         # writes that produced the prefix rows.
         self.kv_gather_stream.wait_stream(current_stream)
-        if getattr(self, "_use_cuda_fast_stream", False) and (
+        if self._use_cuda_fast_stream and (
             current_stream.device_index == self.kv_gather_stream.device_index
         ):
             # Avoid torch.cuda.StreamContext per-layer device lookup overhead
@@ -794,10 +779,7 @@ class PageInterleaveKVPoolMixin:
                 f"(resident={slot.resident_key}, epoch={self._epoch})"
             )
             current = _current_stream(self)
-            if (
-                getattr(slot, "acquired_key", None) == key
-                and getattr(slot, "acquired_stream", None) == current
-            ):
+            if slot.acquired_key == key and slot.acquired_stream == current:
                 return slot
             if self._multicast_gather is not None:
                 # The slot's last run lands after every earlier one, once

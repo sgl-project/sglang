@@ -1236,6 +1236,10 @@ def _make_pool_stub(spec, shard_rank=0, debug=True, table_pages=4096):
     stub._epoch = 0
     stub._write_plan_key = stub._write_plan = None
     stub._translate_cache = {}
+    stub._page_offsets = torch.arange(PS, dtype=torch.int64)
+    stub._chunk_pos_slots = torch.arange(
+        stub._chunk_base // PS, stub._trash_base // PS, dtype=torch.int32
+    )
     stub._debug_plan_checks = debug
     stub.translate_loc_to_scratch = lambda loc: (
         PageInterleaveKVPoolMixin.translate_loc_to_scratch(stub, loc)
@@ -2529,6 +2533,8 @@ class TestGatherWaitsForLayerLoad(CustomTestCase):
             device_module=SimpleNamespace(
                 stream=lambda stream: nullcontext(), current_stream=lambda: None
             ),
+            _device_index=None,
+            _use_cuda_fast_stream=False,
             _multicast_gather=multicast_gather,
             kv_gather_comm=SimpleNamespace(
                 change_state=lambda enable: nullcontext(),
@@ -2576,6 +2582,7 @@ class TestGatherWaitsForLayerLoad(CustomTestCase):
             _block_pages=1,
             _shard_extend_active=True,
             _multicast_gather=None,
+            _device_index=None,
             device_module=fake_dev_mod,
             _prefetch_layer=lambda lid, cur=None: events.append(
                 ("prefetch", lid, None if cur is None else cur.name)
