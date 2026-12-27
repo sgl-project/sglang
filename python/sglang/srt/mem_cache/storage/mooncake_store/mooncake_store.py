@@ -631,6 +631,7 @@ class MooncakeBaseStore:
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     direct_tp_suffixes: tuple[str, ...] = ()
+    linker_pool_suffixes: Mapping[PoolName, list[str]] | None = None
     replica_num: int = 1
     dfs_replica_num: int = 0
     _use_custom_replica_config: bool = False
@@ -1383,7 +1384,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         transfer: PoolTransfer,
         pool_suffix: Optional[str] = None,
     ) -> Tuple[List[str], int]:
-        # pool_suffix addresses a direct-linker entry on another PP stage.
+        # pool_suffix addresses a rank-keyed direct-linker entry on another PP stage.
+        if pool_suffix is None and self.linker_pool_suffixes is not None:
+            suffixes = self.linker_pool_suffixes[transfer.name]
+            return [f"{key}_{suffix}" for key in page_keys for suffix in suffixes], len(
+                suffixes
+            )
         if self.unified_suffixes is not None:
             # Rank-suffixed sidecar keys would break the topology-free contract.
             raise NotImplementedError(
