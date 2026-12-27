@@ -193,11 +193,11 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
 
     def _round_trip(self, req):
         with patch.object(io_struct, "_USE_PICKLE_IPC", False):
-            req.wrap_pickle_fields()
+            req.encode_ipc_fields()
             # The DP controller re-sends the decoded request before it is unwrapped.
             forwarded = msgpack_decode(msgpack_encode(req))
             decoded = msgpack_decode(msgpack_encode(forwarded))
-            decoded.unwrap_pickle_fields()
+            decoded.decode_ipc_fields()
         return decoded
 
     def _round_trip_generate(self, mm_inputs):
@@ -301,13 +301,15 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             ):
                 tx.bind("inproc://mm-test")
                 rx.connect("inproc://mm-test")
-                req.wrap_pickle_fields()
+                req.encode_ipc_fields()
                 io_struct.sock_send(tx, req)
                 received = io_struct.sock_recv(rx)
+                self.assertIsInstance(received.time_stats, io_struct.RequestTiming)
+                self.assertEqual(received.time_stats.source, "api")
                 codec = io_struct.request_batch_wire()
                 raw_batch = codec.dumps([received])
                 (relayed,) = codec.loads(np.frombuffer(raw_batch, dtype=np.uint8))
-                relayed.unwrap_pickle_fields()
+                relayed.decode_ipc_fields()
                 self.assertIsInstance(relayed.time_stats, APIServerReqTimeStats)
                 self.assertEqual(
                     relayed.mm_inputs.mm_items[0].model_specific_data["grid"],
@@ -345,16 +347,16 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 req.mm_inputs.mm_items[0].model_specific_data["grid"], [(2, 3, 4)]
             )
             (native_out,) = io_struct.request_batch_wire().loads(native_raw)
-            native_out.unwrap_pickle_fields()
+            native_out.decode_ipc_fields()
             self.assertIsInstance(native_out.time_stats, APIServerReqTimeStats)
             self.assertEqual(
                 native_out.mm_inputs.mm_items[0].model_specific_data["grid"],
                 [(2, 3, 4)],
             )
 
-            # Already-wrapped Python ingress uses PreparedRequestBatchWire with zero
+            # Already-encoded Python ingress uses PreparedRequestBatchWire with zero
             # redundant struct copies or media-field walks.
-            req.wrap_pickle_fields()
+            req.encode_ipc_fields()
             wire = io_struct.request_batch_wire(prepared=True)
             self.assertIs(wire, io_struct.PreparedRequestBatchWire)
             with (
@@ -365,7 +367,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             ):
                 prepared_raw = wire.dumps([req])
             (prepared_out,) = wire.loads(prepared_raw)
-            prepared_out.unwrap_pickle_fields()
+            prepared_out.decode_ipc_fields()
             self.assertIsInstance(prepared_out.time_stats, APIServerReqTimeStats)
             self.assertEqual(
                 prepared_out.mm_inputs.mm_items[0].model_specific_data["grid"],
@@ -375,6 +377,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
     def test_request_receiver_resolves_wire_codec_once_at_init(self):
         from types import SimpleNamespace
 
+        from sglang.srt.managers.scheduler_components import request_frame as rf
         from sglang.srt.managers.scheduler_components import request_receiver as rr
         from sglang.srt.runtime_context import get_context
 
@@ -385,16 +388,13 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             patch.object(
                 rr, "uses_multimodal_ipc", wraps=rr.uses_multimodal_ipc
             ) as mock_uses,
-            patch.object(rr, "request_batch_wire", side_effect=AssertionError),
+            patch.object(rf, "request_batch_wire", side_effect=AssertionError),
         ):
             py_receiver = rr.SchedulerRequestReceiver(
                 recv_from_tokenizer=None,
                 recv_skipper=None,
                 input_blocker=None,
-                mm_receiver=None,
-                model_config=SimpleNamespace(is_multimodal=True),
                 max_recv_per_poll=-1,
-                request_retirer=None,
                 get_last_batch=lambda: None,
                 rust_server_mode=False,
             )
@@ -402,10 +402,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 recv_from_tokenizer=None,
                 recv_skipper=None,
                 input_blocker=None,
-                mm_receiver=None,
-                model_config=SimpleNamespace(is_multimodal=True),
                 max_recv_per_poll=-1,
-                request_retirer=None,
                 get_last_batch=lambda: None,
                 rust_server_mode=True,
             )
@@ -432,9 +429,10 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 patch.object(rr, "get_shm_exchange", return_value=None),
                 patch.object(
                     rr,
-                    "broadcast_pyobj",
-                    side_effect=lambda reqs, *a, codec=None, **kw: (
-                        seen_codecs.append(codec) or reqs
+                    "broadcast_req_frame",
+                    side_effect=lambda reqs, header, *, groups, codec=None, exchange=None: (
+                        seen_codecs.append((codec, exchange is not None))
+                        or (reqs, header)
                     ),
                 ),
             ):
@@ -442,7 +440,10 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 rust_receiver._broadcast_reqs_across_ranks([])
             self.assertEqual(
                 seen_codecs,
-                [io_struct.PreparedRequestBatchWire, io_struct.RequestBatchWire],
+                [
+                    (io_struct.PreparedRequestBatchWire, False),
+                    (io_struct.RequestBatchWire, False),
+                ],
             )
             seen_codecs.clear()
             with (
@@ -450,14 +451,15 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 patch.object(rr, "get_shm_exchange", return_value=object()),
                 patch.object(
                     rr,
-                    "_broadcast_via_exchange",
-                    side_effect=lambda reqs, *, exchange, tp_group, codec=None: (
-                        seen_codecs.append(codec) or reqs
+                    "broadcast_req_frame",
+                    side_effect=lambda reqs, header, *, groups, codec=None, exchange=None: (
+                        seen_codecs.append((codec, exchange is not None))
+                        or (reqs, header)
                     ),
                 ),
             ):
                 py_receiver._broadcast_reqs_across_ranks([])
-            self.assertEqual(seen_codecs, [io_struct.PreparedRequestBatchWire])
+            self.assertEqual(seen_codecs, [(io_struct.PreparedRequestBatchWire, True)])
             self.assertEqual(mock_uses.call_count, 2)
 
     def test_generate_mm_inputs_round_trip_without_pickle_wrapper(self):
@@ -645,7 +647,6 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
 
     def test_array_ext_wire_format_and_stats_fast_path(self):
         from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
-        from sglang.srt.utils.media_wire import encode_media
         from sglang.srt.utils.msgpack_utils import _pack_buffer_ext
 
         arr = array("q", [1, 42, -7])
@@ -656,31 +657,28 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
 
         with patch.object(io_struct, "uses_multimodal_ipc", return_value=True):
             stats = APIServerReqTimeStats(created_time=12.5, first_token_time=13.25)
-            wrapped = io_struct.wrap_as_pickle(stats)
-            self.assertEqual(
-                wrapped.data,
-                encode_media(("stats", "APIServerReqTimeStats", stats.encode_json())),
-            )
-            restored = io_struct.unwrap_from_pickle(wrapped)
+            with patch.object(io_struct, "MediaEncoder", side_effect=AssertionError):
+                timing = io_struct.encode_time_stats(stats)
+            self.assertEqual(timing.source, "api")
+            restored = io_struct.decode_time_stats(timing)
             self.assertIsInstance(restored, APIServerReqTimeStats)
             self.assertEqual(restored.encode_json(), stats.encode_json())
 
-            # Nested list/tuple state (e.g. tracing metadata) still falls back safely.
-            nested = {"disagg_mode": None, "enable_metrics": False, "tags": [1, (2, 3)]}
-            with patch.object(stats, "encode_json", return_value=nested):
-                wrapped_nested = io_struct.wrap_as_pickle(stats)
-            self.assertEqual(
-                wrapped_nested.data,
-                encode_media(("stats", "APIServerReqTimeStats", nested)),
-            )
-            restored_nested = io_struct.unwrap_from_pickle(wrapped_nested)
-            self.assertEqual(restored_nested.tags, [1, (2, 3)])
+            state = stats.encode_json()
+            state["trace_ctx"] = {
+                "tracing_enable": True,
+                "last_span_context": {"trace_id": 2**100, "span_id": 7},
+            }
+            with patch.object(stats, "encode_json", return_value=state):
+                timing = io_struct.encode_time_stats(stats)
+            decoder = msgspec.msgpack.Decoder(io_struct.RequestTiming)
+            decoded = decoder.decode(msgspec.msgpack.encode(timing))
+            with patch.object(APIServerReqTimeStats, "decode_json") as restore:
+                io_struct.decode_time_stats(decoded)
+            restore.assert_called_once_with(state)
 
-            forged = io_struct.PickleWrapper(
-                encode_media(("stats", "NotATimeStats", {}))
-            )
-            with self.assertRaisesRegex(ValueError, "Invalid multimodal IPC field"):
-                io_struct.unwrap_from_pickle(forged)
+            with self.assertRaises(msgspec.ValidationError):
+                decoder.decode(msgspec.msgpack.encode(["unknown", None, {}]))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_empty_cpu_tensor_restore_ignores_default_device(self):
@@ -791,39 +789,31 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         self.assertEqual(req[0].sampling_logprobs_mode, "selected")
         self.assertEqual(req[1].sampling_logprobs_mode, "support")
 
+    def _normalize_image_pair(self, req, *, second_size=1):
+        req.normalize_batch_and_arguments()
+        self.assertEqual(len(req.image_data), 2)
+        self.assertEqual(len(req.image_data[0]), 1)
+        self.assertEqual(len(req.image_data[1]), second_size)
+
+    def _assert_single_images(self, req, first, second):
+        self._normalize_image_pair(req)
+        self.assertEqual(req.image_data[0][0], first)
+        self.assertEqual(req.image_data[1][0], second)
+        self.assertEqual(req.modalities, ["image", "image"])
+
     def test_single_image_to_list_of_lists(self):
         """Test that a single image is converted to a list of single-image lists."""
         req = copy.deepcopy(self.base_req)
         req.image_data = "single_image.jpg"  # A single image (non-list)
 
-        req.normalize_batch_and_arguments()
-
-        # Should be converted to [[image], [image]]
-        self.assertEqual(len(req.image_data), 2)
-        self.assertEqual(len(req.image_data[0]), 1)
-        self.assertEqual(len(req.image_data[1]), 1)
-        self.assertEqual(req.image_data[0][0], "single_image.jpg")
-        self.assertEqual(req.image_data[1][0], "single_image.jpg")
-
-        # Check modalities
-        self.assertEqual(req.modalities, ["image", "image"])
+        self._assert_single_images(req, "single_image.jpg", "single_image.jpg")
 
     def test_list_of_images_to_list_of_lists(self):
         """Test that a list of images is converted to a list of single-image lists."""
         req = copy.deepcopy(self.base_req)
         req.image_data = ["image1.jpg", "image2.jpg"]  # List of images
 
-        req.normalize_batch_and_arguments()
-
-        # Should be converted to [[image1], [image2]]
-        self.assertEqual(len(req.image_data), 2)
-        self.assertEqual(len(req.image_data[0]), 1)
-        self.assertEqual(len(req.image_data[1]), 1)
-        self.assertEqual(req.image_data[0][0], "image1.jpg")
-        self.assertEqual(req.image_data[1][0], "image2.jpg")
-
-        # Check modalities
-        self.assertEqual(req.modalities, ["image", "image"])
+        self._assert_single_images(req, "image1.jpg", "image2.jpg")
 
     def test_list_of_lists_with_different_modalities(self):
         """Test handling of list of lists of images with different modalities."""
@@ -833,12 +823,7 @@ class TestGenerateReqInputNormalization(CustomTestCase):
             ["image2.jpg", "image3.jpg"],  # Multiple images (multi-images modality)
         ]
 
-        req.normalize_batch_and_arguments()
-
-        # Structure should remain the same
-        self.assertEqual(len(req.image_data), 2)
-        self.assertEqual(len(req.image_data[0]), 1)
-        self.assertEqual(len(req.image_data[1]), 2)
+        self._normalize_image_pair(req, second_size=2)
 
         # Check modalities
         self.assertEqual(req.modalities, ["image", "multi-images"])
@@ -851,12 +836,7 @@ class TestGenerateReqInputNormalization(CustomTestCase):
             ["image.jpg"],  # Single image
         ]
 
-        req.normalize_batch_and_arguments()
-
-        # Structure should remain the same
-        self.assertEqual(len(req.image_data), 2)
-        self.assertEqual(len(req.image_data[0]), 1)
-        self.assertEqual(len(req.image_data[1]), 1)
+        self._normalize_image_pair(req)
 
         # Check modalities
         self.assertEqual(req.modalities, [None, "image"])
@@ -895,6 +875,15 @@ class TestGenerateReqInputNormalization(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "n must be an integer"):
                     req.normalize_batch_and_arguments()
 
+    def _assert_parallel_samples(
+        self, req, expected_images, expected_modalities, expected_text
+    ):
+        req.normalize_batch_and_arguments()
+        self.assertEqual(len(req.image_data), 6)
+        self.assertEqual(req.image_data, expected_images)
+        self.assertEqual(req.modalities, expected_modalities)
+        self.assertEqual(req.text, expected_text)
+
     def test_expanding_parallel_sample_correlation(self):
         """Test that when expanding with parallel samples, prompts, images and modalities are properly correlated."""
         req = copy.deepcopy(self.base_req)
@@ -910,19 +899,9 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         expected_images = req.image_data * 3
         expected_modalities = ["image", "multi-images"] * 3
 
-        req.normalize_batch_and_arguments()
-
-        # Should be expanded to 6 items (2 original * 3 parallel)
-        self.assertEqual(len(req.image_data), 6)
-
-        # Check that images are properly expanded
-        self.assertEqual(req.image_data, expected_images)
-
-        # Check modalities
-        self.assertEqual(req.modalities, expected_modalities)
-
-        # Ensure that text items are properly duplicated too
-        self.assertEqual(req.text, expected_text)
+        self._assert_parallel_samples(
+            req, expected_images, expected_modalities, expected_text
+        )
 
     def test_parallel_sampling_with_empty_media(self):
         """Empty media must yield one empty entry per sample, not a zero-size batch."""
@@ -1067,19 +1046,9 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         expected_modalities = ["image", None, "multi-images"] * 2
         expected_text = req.text * 2
 
-        req.normalize_batch_and_arguments()
-
-        # Should be expanded to 6 items (3 original * 2 parallel)
-        self.assertEqual(len(req.image_data), 6)
-
-        # Check image data
-        self.assertEqual(req.image_data, expected_images)
-
-        # Check modalities
-        self.assertEqual(req.modalities, expected_modalities)
-
-        # Check text expansion
-        self.assertEqual(req.text, expected_text)
+        self._assert_parallel_samples(
+            req, expected_images, expected_modalities, expected_text
+        )
 
     def test_correlation_with_sampling_params(self):
         """Test that sampling parameters are correctly correlated with prompts during expansion."""
@@ -1820,9 +1789,9 @@ class TestKvHintsTransport(CustomTestCase):
             stream=False,
             kv_hints=decode_kv_hints_envelope(copy.deepcopy(self.ENVELOPE)),
         )
-        tokenized.wrap_pickle_fields()
+        tokenized.encode_ipc_fields()
         decoded = msgpack_decode(msgpack_encode(tokenized))
-        decoded.unwrap_pickle_fields()
+        decoded.decode_ipc_fields()
 
         self.assertEqual(decoded.kv_hints, tokenized.kv_hints)
 

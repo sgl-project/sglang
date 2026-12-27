@@ -180,8 +180,16 @@ class _SharedMemory:
         return self.tokens_fit(allocator, num_tokens)
 
     def check_decode_capacity(self, tree_cache, allocator, *, num_tokens, **_):
-        self.evict_to_free_tokens(tree_cache, allocator, num_tokens)
-        return allocator.ensure_capacity(KVDemand.same_tokens(allocator, num_tokens))
+        demand = KVDemand.same_tokens(allocator, num_tokens)
+        if allocator.stage_capacity is not None:
+            # Keep the sequence of collective capacity decisions unchanged.
+            self.evict_to_free_tokens(tree_cache, allocator, num_tokens)
+        elif _shares_prefixes(tree_cache):
+            allocator.flush_deferred_full_frees()
+            if allocator.ensure_capacity(demand):
+                return True
+            tree_cache.evict_for_alloc(demand)
+        return allocator.ensure_capacity(demand)
 
     def create_prefill_budget(self, allocator, tree_cache, num_mixed_decode_tokens):
         from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget
