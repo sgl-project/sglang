@@ -137,59 +137,70 @@ inline void unpack_int4_to_int8(
   }
 }
 
-template <bool first_kb>
-inline void accum_int4_w4a8_C_row(
+template <typename out_t>
+inline void store_int4_w4a8_C_row(out_t* __restrict__ C, __m512 r0, __m512 r1) {
+  if constexpr (std::is_same_v<out_t, float>) {
+    _mm512_storeu_ps(C + 0, r0);
+    _mm512_storeu_ps(C + 16, r1);
+  } else {
+    using bVec = at::vec::Vectorized<out_t>;
+    using fVec = at::vec::Vectorized<float>;
+    bVec out_vec = convert_from_float_ext<out_t>(fVec(r0), fVec(r1));
+    out_vec.store(C);
+  }
+}
+
+template <typename out_t, bool first_kb, bool last_kb, bool has_bias>
+inline void accum_int4_w4a8_C_tile(
+    out_t* __restrict__ C,
     float* __restrict__ Ctmp,
     const int32_t* __restrict__ C32,
     const int32_t* __restrict__ Bcomp,
     const float* __restrict__ Bs,
-    float As,
-    int32_t Azp) {
-  constexpr int COLS = BLOCK_N / 16;
-  static_assert(COLS % 2 == 0);
+    const float* __restrict__ bias,
+    const float* __restrict__ As_kb,
+    const int32_t* __restrict__ Azp_kb,
+    int64_t m_size,
+    int64_t KB,
+    int64_t ldc) {
+  static_assert(BLOCK_N == 32);
+  const __m512i vbcomp0 = _mm512_loadu_si512(Bcomp + 0);
+  const __m512i vbcomp1 = _mm512_loadu_si512(Bcomp + 16);
+  const __m512 vbs0 = _mm512_loadu_ps(Bs + 0);
+  const __m512 vbs1 = _mm512_loadu_ps(Bs + 16);
+  __m512 vbias0, vbias1;
+  if constexpr (last_kb && has_bias) {
+    vbias0 = _mm512_loadu_ps(bias + 0);
+    vbias1 = _mm512_loadu_ps(bias + 16);
+  }
 
-  __m512 vd0 = _mm512_set1_ps(As);
-  __m512i vzp = _mm512_set1_epi32(Azp);
-
-  Unroll<COLS>{}([&](auto col) {
-    __m512i vcomp = _mm512_mullo_epi32(_mm512_loadu_si512(Bcomp + col * 16), vzp);
-    __m512i vc32 = _mm512_loadu_si512(C32 + col * 16);
-    __m512 c = _mm512_cvtepi32_ps(_mm512_sub_epi32(vc32, vcomp));
-    __m512 scale = _mm512_mul_ps(vd0, _mm512_loadu_ps(Bs + col * 16));
+  for (int64_t m = 0; m < m_size; ++m) {
+    const __m512 vd0 = _mm512_set1_ps(As_kb[m * KB]);
+    const __m512i vzp = _mm512_set1_epi32(Azp_kb[m * KB]);
+    const __m512 s0 = _mm512_mul_ps(vd0, vbs0);
+    const __m512 s1 = _mm512_mul_ps(vd0, vbs1);
+    const __m512 c0 = _mm512_cvtepi32_ps(
+        _mm512_sub_epi32(_mm512_load_si512(C32 + m * BLOCK_N + 0), _mm512_mullo_epi32(vbcomp0, vzp)));
+    const __m512 c1 = _mm512_cvtepi32_ps(
+        _mm512_sub_epi32(_mm512_load_si512(C32 + m * BLOCK_N + 16), _mm512_mullo_epi32(vbcomp1, vzp)));
+    __m512 r0, r1;
     if constexpr (first_kb) {
-      _mm512_storeu_ps(Ctmp + col * 16, _mm512_mul_ps(c, scale));
+      r0 = _mm512_mul_ps(c0, s0);
+      r1 = _mm512_mul_ps(c1, s1);
     } else {
-      __m512 prev = _mm512_loadu_ps(Ctmp + col * 16);
-      _mm512_storeu_ps(Ctmp + col * 16, _mm512_fmadd_ps(c, scale, prev));
+      r0 = _mm512_fmadd_ps(c0, s0, _mm512_load_ps(Ctmp + m * BLOCK_N + 0));
+      r1 = _mm512_fmadd_ps(c1, s1, _mm512_load_ps(Ctmp + m * BLOCK_N + 16));
     }
-  });
-}
-
-template <typename out_t, bool has_bias>
-inline void
-finalize_int4_w4a8_C_row(out_t* __restrict__ C, const float* __restrict__ Ctmp, const float* __restrict__ bias) {
-  constexpr int COLS = BLOCK_N / 16;
-  static_assert(COLS % 2 == 0);
-
-  __m512 vc[COLS];
-  Unroll<COLS>{}([&](auto col) {
-    vc[col] = _mm512_loadu_ps(Ctmp + col * 16);
-    if constexpr (has_bias) {
-      vc[col] = _mm512_add_ps(vc[col], _mm512_loadu_ps(bias + col * 16));
-    }
-  });
-
-  if constexpr (std::is_same_v<out_t, float>) {
-    Unroll<COLS>{}([&](auto col) { _mm512_storeu_ps(C + col * 16, vc[col]); });
-  } else {
-    using bVec = at::vec::Vectorized<out_t>;
-    using fVec = at::vec::Vectorized<float>;
-    Unroll<COLS>{}([&](auto col) {
-      if constexpr (col % 2 == 0) {
-        bVec out_vec = convert_from_float_ext<out_t>(fVec(vc[col + 0]), fVec(vc[col + 1]));
-        out_vec.store(C + col * 16);
+    if constexpr (last_kb) {
+      if constexpr (has_bias) {
+        r0 = _mm512_add_ps(r0, vbias0);
+        r1 = _mm512_add_ps(r1, vbias1);
       }
-    });
+      store_int4_w4a8_C_row<out_t>(C + m * ldc, r0, r1);
+    } else {
+      _mm512_store_ps(Ctmp + m * BLOCK_N + 0, r0);
+      _mm512_store_ps(Ctmp + m * BLOCK_N + 16, r1);
+    }
   }
 }
 
@@ -305,34 +316,28 @@ inline void tinygemm_kernel_int4_w4a8_small_m(
     });
   }
 
-  if constexpr (ROWS <= 4) {
-    __m512 vbias[COLS];
-    if constexpr (has_bias) {
-      Unroll<COLS>{}([&](auto col) { vbias[col] = _mm512_loadu_ps(bias + col * 16); });
-    }
-    Unroll<ROWS>{}([&](auto row) {
-      __m512 vf[COLS];
-      Unroll<COLS>{}([&](auto col) {
-        if constexpr (has_bias) {
-          vf[col] = _mm512_add_ps(vf_acc[row * COLS + col], vbias[col]);
+  __m512 vbias[COLS];
+  if constexpr (has_bias) {
+    Unroll<COLS>{}([&](auto col) { vbias[col] = _mm512_loadu_ps(bias + col * 16); });
+  }
+  Unroll<ROWS>{}([&](auto row) {
+    __m512 vf[COLS];
+    Unroll<COLS>{}([&](auto col) {
+      __m512 acc = [&] {
+        if constexpr (ROWS <= 4) {
+          return vf_acc[row * COLS + col];
         } else {
-          vf[col] = vf_acc[row * COLS + col];
+          return _mm512_load_ps(Ctmp + row * BLOCK_N + col * 16);
         }
-      });
-      if constexpr (std::is_same_v<out_t, float>) {
-        _mm512_storeu_ps(C + row * ldc + 0, vf[0]);
-        _mm512_storeu_ps(C + row * ldc + 16, vf[1]);
+      }();
+      if constexpr (has_bias) {
+        vf[col] = _mm512_add_ps(acc, vbias[col]);
       } else {
-        using bVec = at::vec::Vectorized<out_t>;
-        using fVec = at::vec::Vectorized<float>;
-        bVec out_vec = convert_from_float_ext<out_t>(fVec(vf[0]), fVec(vf[1]));
-        out_vec.store(C + row * ldc);
+        vf[col] = acc;
       }
     });
-  } else {
-    Unroll<ROWS>{}(
-        [&](auto row) { finalize_int4_w4a8_C_row<out_t, has_bias>(C + row * ldc, Ctmp + row * BLOCK_N, bias); });
-  }
+    store_int4_w4a8_C_row<out_t>(C + row * ldc, vf[0], vf[1]);
+  });
 }
 
 #define LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(MB_SIZE)                      \
@@ -377,8 +382,7 @@ void _da8w4_linear_impl(
   const int64_t cache_blocks_nb = use_brgemm ? (MB > 1 ? get_cache_blocks<int8_t>(BLOCK_N * K) : 1) : 0;
   const int64_t dqB_size_per_thread = cache_blocks_nb * BLOCK_N * K;
 
-  const int n_scale = use_brgemm ? 1 : 0;
-  parallel_2d(MB, NB, 0, n_scale, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+  parallel_2d(MB, NB, /* m_scale */ 1, /* n_scale */ 2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     int tid = get_thread_num();
     int8_t* dqB_thread = use_brgemm ? (dequant_weight_temp + tid * dqB_size_per_thread) : nullptr;
     alignas(64) int32_t C32[BLOCK_M * BLOCK_N];
@@ -458,19 +462,20 @@ void tinygemm_kernel_int4_w4a8(
           M, N, kb_size, lda, BLOCK_N, BLOCK_N, /* add_C */ false, A + k0, Btmp + k0 * BLOCK_N, C32);
       const int32_t* Bcomp_kb = Bcomp + kb * BLOCK_N;
       const float* Bs_kb = Bs + kb * BLOCK_N;
-      if (kb == 0) {
-        for (int64_t m = 0; m < M; ++m) {
-          accum_int4_w4a8_C_row<true>(Ctmp + m * BLOCK_N, C32 + m * BLOCK_N, Bcomp_kb, Bs_kb, As[m * KB], Azp[m * KB]);
+      if (kb + 1 == KB) {
+        if (kb == 0) {
+          accum_int4_w4a8_C_tile<out_t, true, true, has_bias>(
+              C, Ctmp, C32, Bcomp_kb, Bs_kb, Bbias, As, Azp, M, KB, ldc);
+        } else {
+          accum_int4_w4a8_C_tile<out_t, false, true, has_bias>(
+              C, Ctmp, C32, Bcomp_kb, Bs_kb, Bbias, As + kb, Azp + kb, M, KB, ldc);
         }
+      } else if (kb == 0) {
+        accum_int4_w4a8_C_tile<out_t, true, false, has_bias>(C, Ctmp, C32, Bcomp_kb, Bs_kb, Bbias, As, Azp, M, KB, ldc);
       } else {
-        for (int64_t m = 0; m < M; ++m) {
-          accum_int4_w4a8_C_row<false>(
-              Ctmp + m * BLOCK_N, C32 + m * BLOCK_N, Bcomp_kb, Bs_kb, As[m * KB + kb], Azp[m * KB + kb]);
-        }
+        accum_int4_w4a8_C_tile<out_t, false, false, has_bias>(
+            C, Ctmp, C32, Bcomp_kb, Bs_kb, Bbias, As + kb, Azp + kb, M, KB, ldc);
       }
-    }
-    for (int64_t m = 0; m < M; ++m) {
-      finalize_int4_w4a8_C_row<out_t, has_bias>(C + m * ldc, Ctmp + m * BLOCK_N, Bbias);
     }
     return;
   }
