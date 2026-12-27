@@ -31,6 +31,13 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
+    _apply_pertensor_fp8_bmm,
+    _can_use_pertensor_fp8_bmm,
+)
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.models.parameter import (
     BasevLLMParameter,
     BlockQuantScaleParameter,
@@ -46,7 +53,6 @@ from sglang.multimodal_gen.runtime.utils.common import (
     use_intel_amx_backend,
 )
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
-from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
 from sglang.srt.layers.quantization.fp8 import Fp8Config as SRTFp8Config
 from sglang.srt.layers.quantization.fp8_utils import (
@@ -87,6 +93,22 @@ if USE_AITER or _use_hip_int4:
 
 
 logger = logging.getLogger(__name__)
+
+
+def online_fp8_takes_prequant(method: Fp8LinearMethod, layer: Module) -> bool:
+    """Whether ``layer`` runs dynamic per-token x per-channel FP8 GEMM so a
+    prequantized ``(fp8, scale[, output_dtype])`` tuple can be handed into
+    ``Fp8LinearMethod.apply`` instead of re-quantizing activations."""
+    return (
+        _is_cuda
+        and method.cutlass_fp8_supported
+        and not method.block_quant
+        and not method.use_marlin
+        and not method.per_channel_serialized
+        and not method.use_gfx1250_triton_fp8
+        and not method.quant_config.is_checkpoint_fp8_serialized
+        and layer.input_scale is None
+    )
 
 
 def _apply_gfx1250_triton_fp8(
@@ -250,7 +272,6 @@ class Fp8LinearMethod(LinearMethodBase):
             not self.block_quant
             and not self.quant_config.is_checkpoint_fp8_serialized
             and is_gfx1250_supported()
-            and not envs.SGLANG_DISABLE_GFX1250_FP8_GEMM.get()
         )
 
         self.w8a8_block_fp8_linear = dispatch_w8a8_block_fp8_linear()
@@ -384,6 +405,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 layer.register_parameter("input_scale", None)
 
     def process_weights_after_loading(self, layer: Module) -> None:
+        layer.use_flashinfer_bmm = False
         if self.per_channel_serialized:
             # Rowwise FP8 checkpoints store weights in the conventional
             # (out_features, in_features) layout, while apply_fp8_linear expects
@@ -482,26 +504,28 @@ class Fp8LinearMethod(LinearMethodBase):
                 layer.weight_scale = Parameter(
                     layer.weight_scale.data, requires_grad=False
                 )
-                if (
-                    hasattr(self.quant_config, "activation_scheme")
-                    and self.quant_config.activation_scheme == "static"
-                ) or (
-                    hasattr(self.quant_config, "linear_activation_scheme")
-                    and self.quant_config.linear_activation_scheme == "static"
-                ):
+                is_static_activation = layer.input_scale is not None
+                if is_static_activation:
                     layer.input_scale = Parameter(
                         layer.input_scale.data, requires_grad=False
                     )
 
+                weight = layer.weight
+                if is_static_activation and not self.use_marlin and not _is_fp8_fnuz:
+                    layer.use_flashinfer_bmm = _can_use_pertensor_fp8_bmm(
+                        weight,
+                        layer.weight_scale,
+                        layer.input_scale,
+                        layer.logical_widths,
+                    )
+
                 # cutlass sgl-kernel and marlin only support per-channel scale
                 if self.cutlass_fp8_supported or self.use_marlin:
-                    weight = layer.weight
                     weight_scale = convert_to_channelwise(
                         layer.weight_scale, layer.logical_widths
                     )
                 else:
                     # Dequant -> Quant with max scale so we can run per tensor.
-                    weight = layer.weight
                     weight_scale = layer.weight_scale
                     # If ROCm, normalize the weights and scales to e4m3fnuz
                     if _is_fp8_fnuz:
@@ -523,16 +547,12 @@ class Fp8LinearMethod(LinearMethodBase):
                         logical_widths=layer.logical_widths,
                     )
 
+                if layer.use_flashinfer_bmm and not weight.is_contiguous():
+                    weight = weight.contiguous()
                 # Update layer with new values.
                 layer.weight = Parameter(weight.t(), requires_grad=False)
                 layer.weight_scale = Parameter(weight_scale, requires_grad=False)
-                if (
-                    hasattr(self.quant_config, "activation_scheme")
-                    and self.quant_config.activation_scheme == "static"
-                ) or (
-                    hasattr(self.quant_config, "linear_activation_scheme")
-                    and self.quant_config.linear_activation_scheme == "static"
-                ):
+                if is_static_activation:
                     layer.input_scale = Parameter(
                         layer.input_scale.max(), requires_grad=False
                     )
@@ -547,14 +567,44 @@ class Fp8LinearMethod(LinearMethodBase):
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if isinstance(x, tuple) and not self.block_quant:
+            # (fp8, per-row scale[, output_dtype]) from a producer that fused or
+            # shared sglang_per_token_quant_fp8 (online_fp8_takes_prequant).
+            if len(x) == 3:
+                qinput, x_scale, pre_quant_output_dtype = x
+            elif len(x) == 2:
+                qinput, x_scale = x
+                pre_quant_output_dtype = (
+                    bias.dtype
+                    if bias is not None
+                    and bias.dtype in (torch.bfloat16, torch.float16)
+                    else torch.bfloat16
+                )
+            else:
+                raise ValueError(
+                    f"Expected prequantized FP8 tuple of length 2 or 3, got {len(x)}"
+                )
+            if not qinput.is_contiguous():
+                qinput = qinput.contiguous()
+            return apply_fp8_linear(
+                input=qinput,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                input_scale=x_scale,
+                bias=bias,
+                cutlass_fp8_supported=self.cutlass_fp8_supported,
+                use_per_token_if_dynamic=self.per_channel_serialized,
+                pre_quant_output_dtype=pre_quant_output_dtype,
+            )
+
         # The activation quantization kernels assert on row-major input, and
         # diffusion backbones routinely pass a permuted view. Normalising at the
         # producer instead would also move the unquantized path's output, by
         # changing which GEMM kernel it picks. No-op when already contiguous.
-        if not x.is_contiguous():
+        if not isinstance(x, tuple) and not x.is_contiguous():
             x = x.contiguous()
 
         if self.use_gfx1250_triton_fp8:
@@ -620,6 +670,9 @@ class Fp8LinearMethod(LinearMethodBase):
                 bias=bias,
             )
 
+        if layer.use_flashinfer_bmm and request_allows_lossless():
+            return _apply_pertensor_fp8_bmm(layer, x, bias)
+
         return apply_fp8_linear(
             input=x,
             weight=layer.weight,
@@ -628,6 +681,7 @@ class Fp8LinearMethod(LinearMethodBase):
             bias=bias,
             cutlass_fp8_supported=self.cutlass_fp8_supported,
             use_per_token_if_dynamic=False,
+            pre_quant_output_dtype=layer.orig_dtype,
         )
 
 

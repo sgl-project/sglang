@@ -38,12 +38,13 @@ def test_route_topk_ids_stay_in_range(bad):
     assert torch.equal(ids[finite].long().sort(-1).values, ref.sort(-1).values)
 
 
-def test_sigmoid_gate_ids_stay_in_range():
-    """With padded expert columns (N not a multiple of the kernel's tile)."""
+@pytest.mark.parametrize("n", [130, 250, 258])
+def test_sigmoid_gate_ids_stay_in_range(n):
+    """With padded expert columns (N not a multiple of the kernel's tile). At N = 130 and 258 the padded
+    tile holds fewer than k experts, so the other tiles' NaNs must not lose to the padding."""
     from sglang.kernels.ops.moe.sigmoid_gate_topk_renorm import sigmoid_gate_topk_renorm
 
     torch.manual_seed(0)
-    n = 250
     logits = torch.randn(4, n + 2, device="cuda")
     logits[2, :n] = _neg_nan().item()
     bias = torch.randn(n, device="cuda") * 0.1

@@ -65,6 +65,20 @@ until every rank stops writing, then discard them without publishing. Pending
 slots count toward GPU capacity. Reset and shutdown drain reads before freeing slots.
 The deprecated HiCache extra config is used only when linker JSON is omitted.
 
+### Staged loads
+
+Each load reads every page object's layers as separate ranges, one transfer per
+page, layer and pool. Mooncake's NVLink transport serves each range at a fixed
+cost of a few microseconds, which caps loads from peer HBM far below link
+bandwidth. Set `linker_load_staging_mb` in the linker JSON to read whole objects
+into a per-rank device buffer of that size and scatter their layers with one
+kernel launch; both load modes use it. It requires protocol `nvlink`, the
+transport for HBM segments that engines lend to the pool; RDMA loses only about
+1.5x to per-range cost. Size it to the largest load you expect in one pass;
+larger loads take several passes. The buffer is allocated after the KV pool and
+is not counted in `--mem-fraction-static`, so lower that fraction to leave room
+for it.
+
 ### Decode context parallelism (DCP)
 
 Mooncake L3 supports DCP for one materialized MLA KV pool and optional KDA
@@ -381,6 +395,120 @@ You can enable it in any of the three supported configuration methods:
 
 > **Note:** `enable_ssd_offload` requires a Mooncake version that supports the `enable_ssd_offload` parameter in `MooncakeDistributedStore.setup()`. If the installed version does not support it, SGLang will automatically fall back to the old behavior and print a warning.
 
+**Mooncake Replica Placement (`replica_num`, `dfs_replica_num`):**
+
+> **Warning:** Descriptor-based DFS is a work-in-progress feature intended only
+> for development and evaluation. It is not covered by Mooncake's production
+> fault-tolerance, HA, durability, or multi-tenant guarantees. In particular,
+> DFS allocator state is not reconstructed after a master restart or HA
+> failover, and DFS writes currently have no DFS-specific timeout,
+> cancellation, or `fsync` durability guarantee. See the
+> [Mooncake descriptor-based DFS documentation](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/deployment/mooncake-store-deployment-guide.md#descriptor-based-dfs-storage)
+> for the current limitations.
+
+Use `replica_num` and `dfs_replica_num` in
+`--hicache-storage-backend-extra-config` to control the number of memory and
+descriptor-based DFS replicas created for each HiCache object. The defaults are
+`1` and `0`, respectively. `replica_num` must be non-negative,
+`dfs_replica_num` must be `0` or `1`, and at least one replica is required.
+DFS-only placement (`replica_num=0`, `dfs_replica_num=1`) requires a Mooncake
+version that includes [DFS-only replica support](https://github.com/kvcache-ai/Mooncake/pull/4637).
+
+Write semantics depend on whether DFS is enabled (see Mooncake's
+[PutStart replica allocation rules](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/design/store/mooncake-store.md#putstart-replica-allocation-rules)):
+
+- **Memory-only (`dfs_replica_num=0`)**: Allocation is best-effort and proceeds
+  as long as at least one memory replica can be allocated.
+- **With DFS (`dfs_replica_num=1`)**: Allocation and writes use strict
+  multi-replica semantics. Mooncake requires the exact requested `replica_num`
+  memory replicas (placed on distinct segments) plus the DFS allocation, and
+  every requested transfer must succeed; otherwise the put fails and all
+  allocated replicas for that key are revoked.
+  - Because `replica_num=2, dfs_replica_num=1` requires at least two memory
+    segments with free space, writes—including startup `warmup()`, which uses
+    the configured replica placement—fail whenever fewer than two segments are
+    available (for example, when the first engine starts alone).
+  - With `replica_num=1, dfs_replica_num=1`, a full or unavailable DFS causes
+    L3 writes (and startup `warmup()`) to fail even if memory segments are
+    healthy.
+  - With DFS-only placement (`replica_num=0, dfs_replica_num=1`), the DFS
+    replica is the object's only copy, so DFS eviction or removal deletes the
+    object.
+
+The following example uses one memory replica and one DFS replica in the
+default embedded Real Client mode:
+
+```bash
+python -m sglang.launch_server \
+    --enable-hierarchical-cache \
+    --hicache-storage-backend mooncake \
+    --model-path [model_path] \
+    --hicache-storage-backend-extra-config \
+    '{"master_server_address":"127.0.0.1:50051","replica_num":1,"dfs_replica_num":1,"enable_ssd_offload":true,"ssd_offload_path":"/tmp/mooncake-file-storage"}'
+```
+
+Descriptor-based DFS currently requires the default Mooncake tenant. Start the
+Mooncake master with `MOONCAKE_ENABLE_DFS=1`, and configure the master and every
+Real Client with the same `MOONCAKE_DFS_*` layout. Although DFS data is written
+under `MOONCAKE_DFS_ROOT_DIR`, each Real Client must also initialize FileStorage
+with the distributed backend and an existing absolute file-storage path.
+
+In the default embedded Real Client mode, the Real Client runs inside SGLang.
+Set `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend`
+in the SGLang process, and pass `enable_ssd_offload=true` plus an absolute
+`ssd_offload_path` as shown above.
+
+With `standalone_storage=true`, SGLang runs only a Dummy Client. Configure the
+external `mooncake_client` process instead: set the same `MOONCAKE_DFS_*`
+layout,
+`MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend`,
+`MOONCAKE_OFFLOAD_ENABLED=true`, and an absolute
+`MOONCAKE_OFFLOAD_FILE_STORAGE_PATH`. SGLang only needs `replica_num`,
+`dfs_replica_num`, `standalone_storage=true`, and `client_server_address`; the
+Dummy Client forwards the request-level replica configuration to the external
+Real Client.
+
+For an embedded DFS-only client that contributes no memory segment, use:
+
+```bash
+python -m sglang.launch_server \
+    --enable-hierarchical-cache \
+    --hicache-storage-backend mooncake \
+    --model-path [model_path] \
+    --hicache-storage-backend-extra-config \
+    '{"master_server_address":"127.0.0.1:50051","replica_num":0,"dfs_replica_num":1,"global_segment_size":0,"check_server":false,"local_buffer_size":"1gb","enable_ssd_offload":true,"ssd_offload_path":"/tmp/mooncake-file-storage"}'
+```
+
+The DFS environment and file-storage path requirements above still apply.
+When the deployment has no memory segments, set `check_server=false`: the
+segment-list readiness check cannot establish readiness from an empty list.
+The startup warmup instead writes and reads a test object using the requested
+replica placement. In standalone mode, also configure the external Real Client
+without memory segments if the entire deployment should be DFS-only.
+
+**Client Read Buffer (`local_buffer_size`):**
+
+Set `local_buffer_size` in `--hicache-storage-backend-extra-config` (or the
+Mooncake JSON config file) to size the Mooncake client's scratch buffer. It
+accepts a non-negative integer byte count, a string containing that count, or
+an integer GB string such as `"1gb"` (1 GiB). The default remains 16 MiB. This
+is a per-rank setting and is not divided by TP or PP size. Setting it to `0`
+disables the scratch buffer (and skips startup warmup) for zero-copy-only
+clients, whereas embedded DFS replicas require a positive value.
+
+In embedded mode, DFS and DISK reads stage data in this buffer before copying
+it to the HiCache host pool. Size it for the object sizes, batch sizes, and
+concurrent reads in your workload; insufficient capacity causes read allocation
+failures. The 1 GiB value above is an example, not a universal sizing requirement.
+A memory-plus-DFS test may read the memory replica, so validate DFS reads with
+DFS-only placement or after making the memory replica unavailable.
+
+In standalone mode, SGLang forwards this setting to `setup_dummy()` for the
+Dummy Client's scratch buffer. DFS read staging occurs in the external Real
+Client, whose `local_buffer_size` must be configured separately. The
+FileStorage restore buffer used by ordinary SSD offload is also a separate
+buffer; this option does not resize it.
+
 **Mooncake Group Semantics (`enable_group_semantics`):**
 
 When `enable_group_semantics` is set to `true`, SGLang passes Mooncake `group_ids` for physical objects derived from the same logical HiCache page. This allows Mooncake to apply group-aware metadata routing, lease refresh, and eviction behavior to related KV objects such as MHA K/V pairs, split-head shards, MLA objects, and supported sidecar objects.
@@ -445,6 +573,98 @@ Requirements:
 Every client of the pool, including a dedicated `store service` or another SGLang instance, must be in the same NVLink domain and use `protocol` `"nvlink"`. Only the nodes that contribute EGM memory set `enable_egm_store_pool`. The multimodal embedding cache (`--enable-mm-global-cache`) does not support it.
 
 In Mooncake 0.3.14, a `get_into` read from an EGM segment into GPU memory is staged through the local buffer, which is slower and fails for objects larger than `local_buffer_size` ([kvcache-ai/Mooncake#4951](https://github.com/kvcache-ai/Mooncake/pull/4951) fixes this). The reads SGLang issues, `batch_get_into` for HiCache and `batch_get_into_multi_buffer_ranges` for the direct linker, do not take that path.
+
+### Lending engine HBM to the pool
+
+An engine can keep only the device KV pool it needs and lend the rest of its HBM
+to Mooncake as a Store segment. Every engine that shares the master can then read
+and write it, so idle prefix cache is pooled across engines instead of being
+duplicated in each one.
+
+Set `MOONCAKE_HBM_SEGMENT_SIZE` on every engine that lends, and bound its own KV
+pool with `--max-total-tokens`:
+
+```bash
+MOONCAKE_HBM_SEGMENT_SIZE=auto \
+python -m sglang.launch_server --model-path [model_path] \
+    --max-total-tokens 1000000 ...
+```
+
+Who mounts the lent HBM depends on the engine; the variable is the same:
+
+* An engine with a Mooncake storage backend (the direct linker, or HiCache with
+  `--hicache-storage-backend mooncake`) mounts it on the backend's own client and
+  pool, so the backend config needs no extra key. For example, with the linker:
+
+  ```bash
+  MOONCAKE_HBM_SEGMENT_SIZE=auto \
+  python -m sglang.launch_server --model-path [model_path] \
+      --max-total-tokens 1000000 \
+      --enable-unified-cache-external-linker \
+      --unified-cache-external-linker-config '{"master_server_address": "<master-ip>:50051", "metadata_server": "P2PHANDSHAKE", "protocol": "nvlink", "global_segment_size": 0, "local_buffer_size": 0, "linker_load_staging_mb": 2048}'
+  ```
+
+* An engine without one, such as a PD decode worker, mounts it through a client of
+  its own, which reads the pool from `MOONCAKE_MASTER`, `MOONCAKE_PROTOCOL` and
+  `MOONCAKE_DEVICE`:
+
+  ```bash
+  MOONCAKE_MASTER=<master-ip>:50051 MOONCAKE_PROTOCOL=rdma MOONCAKE_DEVICE=mlx5_0 \
+  MOONCAKE_HBM_SEGMENT_SIZE=auto \
+  python -m sglang.launch_server --model-path [model_path] \
+      --disaggregation-mode decode --max-total-tokens 3000000 ...
+  ```
+
+Options:
+
+* `MOONCAKE_HBM_SEGMENT_SIZE`: device memory each rank lends, as bytes, a
+  `"<n>gb"` or `"<n>mb"` string, or `"auto"`. Unset or `0` lends nothing. An
+  engine with a Mooncake storage backend also accepts `hbm_segment_size` in the
+  backend config or config file, which overrides the variable for that engine.
+  `"auto"` lends the free memory beyond `total * (1 - mem_fraction_static)` once
+  the engine has started, so set `--mem-fraction-static` to keep the free memory
+  a normal launch of the model leaves after CUDA graph capture.
+* `--max-total-tokens` sizes the engine's own KV pool. It must hold the running
+  and prefilling requests (about `max_running_requests * context`); whatever
+  extra it holds stays a local device hit, and the rest of the prefix cache is
+  served from the pool. Size a decode KV pool for its running requests at the
+  peak concurrency it serves: a smaller pool makes the decode worker queue
+  requests for KV and retract them, which costs far more throughput than the
+  larger shared pool gains.
+* `linker_load_staging_mb` (linker only): per-rank device buffer for loads, used
+  by both load modes. Each load reads
+  whole page objects into it and scatters their layers with one kernel, instead
+  of one transfer per page and layer, which Mooncake's NVLink transport serves at
+  about 3 us each. Size it to the largest load you expect in one pass; larger
+  loads take several passes.
+* Requires a Mooncake build whose `mount_segment` accepts a buffer pointer, and
+  CUDA (the segment is allocated with `cuMemCreate` and a fabric handle where the
+  GPU supports it, else `cudaMalloc`).
+
+Lending pays off when the shared pool is too small for the prefix working set.
+When host memory already holds it, a lent segment adds capacity that no request
+uses.
+
+Transport:
+
+* GB200/GB300 NVL72: `protocol` `"nvlink"`. The lent memory is exported with a
+  fabric handle, so every engine in the NVLink domain reads it directly. Host
+  memory joins the same pool only through EGM (see above): the transfer engine
+  installs either the NVLink or the RDMA transport, not both.
+* A single HGX node without fabric support: `protocol` `"nvlink"` (CUDA IPC).
+  Every engine must see every GPU, so place an engine by reordering
+  `CUDA_VISIBLE_DEVICES` (e.g. `2,3,0,1`), and set `local_buffer_size` to `0`:
+  this transport cannot register host memory.
+* Across nodes without NVLink: `protocol` `"rdma"` with GPUDirect RDMA.
+
+Host memory and lent HBM can share one NVLink pool: set `enable_egm_store_pool`
+with `global_segment_size` for the host part and `MOONCAKE_HBM_SEGMENT_SIZE` for
+the device part (EGM must be enabled; see above).
+
+A peer that read or wrote a segment keeps it mapped, which pins that memory. With
+a Mooncake build that releases idle mappings, a peer drops a mapping no transfer
+used for `MC_NVLINK_REMAP_IDLE_SEC` seconds (default 60), so an engine that exits
+gets its memory back on the same GPU within about that long.
 
 ### Deployment with Dummy Client (Experimental)
 

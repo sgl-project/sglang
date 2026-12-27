@@ -52,13 +52,13 @@ Use SP when sequence length or video shape makes the DiT forward pass the bottle
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px"}}><code>--ulysses-degree</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--ulysses-degree"}</code></td>
       <td style={{padding: "9px 12px"}}>All-to-all before and after attention</td>
       <td style={{padding: "9px 12px"}}>Full sequence with a shard of the attention heads during attention</td>
       <td style={{padding: "9px 12px"}}>Attention head divisibility must match the Ulysses degree</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px"}}><code>--kv-gather-degree</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--kv-gather-degree"}</code></td>
       <td style={{padding: "9px 12px"}}>All-gather K and V; Q and output remain sequence-sharded</td>
       <td style={{padding: "9px 12px"}}>Replicates full K and V within the SP group</td>
       <td style={{padding: "9px 12px"}}>Non-causal attention; no Ulysses or ring degree; no legacy varlen or video sparse attention</td>
@@ -231,19 +231,19 @@ sglang serve \
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px"}}><code>--sp-degree 1</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--sp-degree 1"}</code></td>
       <td style={{padding: "9px 12px"}}>Single-GPU or no sequence splitting</td>
       <td style={{padding: "9px 12px"}}>Use this as the baseline.</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px"}}><code>--ulysses-degree N</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--ulysses-degree N"}</code></td>
       <td style={{padding: "9px 12px"}}>Ulysses-only sequence parallelism</td>
-      <td style={{padding: "9px 12px"}}>When ring parallelism is not needed, keep <code>--ring-degree 1</code>.</td>
+      <td style={{padding: "9px 12px"}}>When ring parallelism is not needed, keep <code>{"--ring-degree 1"}</code>.</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px"}}><code>--ring-degree N</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--ring-degree N"}</code></td>
       <td style={{padding: "9px 12px"}}>Ring-based sequence splitting over long sequences</td>
-      <td style={{padding: "9px 12px"}}>Keep <code>--sp-degree</code> equal to <code>ulysses_degree * ring_degree</code>.</td>
+      <td style={{padding: "9px 12px"}}>Keep <code>{"--sp-degree"}</code> equal to <code>ulysses_degree * ring_degree</code>.</td>
     </tr>
   </tbody>
 </table>

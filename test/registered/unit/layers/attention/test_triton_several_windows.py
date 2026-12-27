@@ -12,7 +12,12 @@ import torch
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
-from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLayers, kv_layer_decls
+from sglang.srt.mem_cache.kv.decl import (
+    FullLifetime,
+    MHAGeometry,
+    WindowLayers,
+    kv_layer_decls,
+)
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
@@ -470,11 +475,11 @@ class TestTritonSeveralWindows(SeveralWindowsCase):
                 },
             ),
             num_runners=1,
-            ctx=PlacementContext(host_names=("full",), target_windows=()),
+            ctx=PlacementContext(target_lifetimes=(FullLifetime(),)),
             store_dtype=_DTYPE,
         ).placement
         band = f"window_{draft_window}"
-        self.assertIn(band, placement.new_bands)
+        self.assertEqual(placement.own_bands((FullLifetime(),)), (band,))
         storage = _storage((), fused_draft=placement)
         target = _runner(storage, storage.allocator.get_kvcache(), model_window=None)
         self.assertEqual(target.runner_ids.window_sub_pools, ())

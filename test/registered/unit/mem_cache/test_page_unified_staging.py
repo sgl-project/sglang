@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt import runtime_context
 from sglang.srt.mem_cache import kv_cache_builder
+from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftMode, HiCacheDraftPlan
 from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MLATokenToKVPool
 from sglang.srt.mem_cache.pool_host import base, common, mha, mla
@@ -48,17 +49,14 @@ def _geometry(is_mla, *, layer_num=4, head_group_num=2, itemsize=2):
     )
 
 
-def _worker(pool, drafts=()):
-    return SimpleNamespace(
-        model_runner=SimpleNamespace(
-            token_to_kv_pool=pool, mtp_draft_device_pools=drafts
-        )
-    )
+def _worker(pool):
+    return SimpleNamespace(model_runner=SimpleNamespace(token_to_kv_pool=pool))
 
 
 @contextmanager
 def _cpu_staging_environment(*, dcp_size=1, **memory_overrides):
     memory = SimpleNamespace(
+        hicache_io_backend="kernel",
         hicache_mem_layout="page_unified",
         hicache_ratio=2.0,
         hicache_size=0,
@@ -149,10 +147,19 @@ class TestPageUnifiedStaging(CustomTestCase):
                     drafts = tuple(
                         _device_pool(is_mla, layer_num=1) for _ in range(draft_layers)
                     )
-                    worker = _worker(pool, drafts)
+                    worker = _worker(pool)
+                    draft_plan = (
+                        HiCacheDraftPlan(
+                            mode=HiCacheDraftMode.PACKED, device_pools=drafts
+                        )
+                        if drafts
+                        else None
+                    )
                     geometry = _geometry(is_mla, layer_num=4 + draft_layers)
                     with _cpu_staging_environment():
-                        kv_cache_builder.prepare_hicache_staging(tp_worker=worker)
+                        kv_cache_builder.prepare_hicache_staging(
+                            tp_worker=worker, draft_plan=draft_plan
+                        )
                         prepared = pool.hicache_write_back_staging
                         self.assertIsInstance(prepared, torch.Tensor)
                         self.assertEqual(prepared.shape, geometry.page_dims(17))
@@ -165,7 +172,9 @@ class TestPageUnifiedStaging(CustomTestCase):
                             "empty",
                             side_effect=AssertionError("late staging allocation"),
                         ):
-                            kv_cache_builder.prepare_hicache_staging(tp_worker=worker)
+                            kv_cache_builder.prepare_hicache_staging(
+                                tp_worker=worker, draft_plan=draft_plan
+                            )
                             host = hybrid_pool_assembler.build_kv_host_pool(
                                 kv_pool=pool,
                                 page_size=PAGE_SIZE,
@@ -215,7 +224,9 @@ def _mha_page_first_environment(**memory_overrides):
     with ExitStack() as stack:
         memory = stack.enter_context(
             _cpu_staging_environment(
-                hicache_mem_layout="page_first", **memory_overrides
+                hicache_io_backend="kernel",
+                hicache_mem_layout="page_first",
+                **memory_overrides,
             )
         )
         stack.enter_context(mock.patch.object(mha, "_is_cuda", True))
