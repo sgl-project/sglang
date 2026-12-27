@@ -128,7 +128,7 @@ from sglang.srt.entrypoints.search.web_tools import (
     extract_chat_web_tool_config,
     split_web_tool_calls,
 )
-from sglang.srt.environ import envs
+from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
@@ -2626,6 +2626,9 @@ class OpenAIServingChat(OpenAIServingBase):
             sampling_params, processed_messages.reasoning_end_token_ids
         )
         self._set_answer_frame_off(sampling_params)
+        set_request_reasoning_in_grammar(
+            sampling_params, processed_messages.tool_constraint_includes_reasoning
+        )
         set_request_reasoning_open(
             sampling_params,
             processed_messages.require_reasoning
@@ -3360,6 +3363,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             )
                         )
                 if tool_call_constraint is None:
+                    cover_reasoning = False
                     if parser.uses_full_assistant_constraint():
                         enable_thinking = (request.chat_template_kwargs or {}).get(
                             "enable_thinking"
@@ -3368,7 +3372,26 @@ class OpenAIServingChat(OpenAIServingBase):
                             True if enable_thinking is None else bool(enable_thinking)
                         )
                     else:
-                        constraint_thinking_mode = xgrammar_reasoning
+                        # For forced GLM parameter-level calls replacing a full-turn
+                        # grammar, keep the stop tokens masked during reasoning too.
+                        cover_reasoning = (
+                            self.tool_call_parser == "glm47"
+                            and self.reasoning_parser == "glm45"
+                            and thinking_mode
+                            and (
+                                request.tool_choice == "required"
+                                or isinstance(request.tool_choice, ToolChoice)
+                            )
+                            and self.tokenizer_manager.config_value("grammar_backend")
+                            == "xgrammar"
+                            and parser.tool_strict_level >= ToolStrictLevel.PARAMETER
+                            and envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
+                            and not any(
+                                tool.function.strict for tool in effective_tools
+                            )
+                            and parser.detector.supports_structural_tag()
+                        )
+                        constraint_thinking_mode = xgrammar_reasoning or cover_reasoning
                     tool_call_constraint = self._tool_call_constraint(
                         request,
                         parser,
@@ -3377,6 +3400,11 @@ class OpenAIServingChat(OpenAIServingBase):
                             self.tokenizer_manager.config_value("grammar_backend")
                             == "xgrammar"
                         ),
+                    )
+                    result.tool_constraint_includes_reasoning = (
+                        cover_reasoning
+                        and tool_call_constraint is not None
+                        and tool_call_constraint[0] == "structural_tag"
                     )
                 required_parsed_natively = parser.detector.parses_required_natively()
                 if isinstance(parser.detector, ResponseTemplateToolDetector):
