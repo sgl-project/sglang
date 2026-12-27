@@ -773,6 +773,78 @@ The Autobench trace format uses timestamps in milliseconds:
 Random and ShareGPT workloads are also supported by the runner API and serving
 benchmark paths.
 
+## Check calibration before a simulation sweep
+
+Use a held-out replay that was not used to fit the predictor. Save one fixed
+simulator prediction and independent repeats on the target cluster with
+`--output-details --tag deployment-workload-seed --output-file FILE`. Both
+commands append one JSONL record per benchmark run.
+
+For example, with both servers running, use the same random workload on
+both sides. Set `MODEL`, `TOKENIZER`, `CLUSTER_URL`, `SIMULATOR_URL` and
+`RUN_TAG` for your deployment. Start with empty result files. Run the
+measurement command once per independent repeat, restoring the same cache
+and warmup conditions between runs. Run the simulation command only once.
+
+```bash
+workload=(--backend sglang --model "$MODEL" --tokenizer "$TOKENIZER"
+    --dataset-name random --seed 123 --tokenize-prompt --num-prompts 3
+    --dataset-path tools/sglang-simulator/examples/workloads/sharegpt-example.json
+    --random-input-len 4096 --random-output-len 32 --random-range-ratio 1
+    --warmup-requests 0 --request-rate inf --output-details --tag "$RUN_TAG")
+python3 -m sglang.benchmark.server_traffic "${workload[@]}" \
+    --base-url "$CLUSTER_URL" --output-file cluster.jsonl
+python3 benchmark/simulator/server_traffic.py --simulator-mode offline \
+    "${workload[@]}" --base-url "$SIMULATOR_URL" --output-file offline.jsonl
+```
+
+Follow the fresh profile directory instructions above. Verify that the
+adapter used logical time. If the adapter falls back to client timing,
+discard the result. The JSONL format does not distinguish those clocks.
+
+Match the target hardware profile, text requests, tokenization, arrival
+schedule, seed and output lengths on both sides. Use a tag identifying the
+deployment, workload and seed. The checker groups by tag, dataset, request rate and
+concurrency. It also requires matching backends, ordered input and output
+lengths, token totals and no request errors. These fields cannot prove that
+the prompt contents, hardware or clock were the same. Keep the raw files
+local as they may include generated text.
+
+For example, if your budget allows 10% relative error on mean TTFT and 5%
+on output throughput, run:
+
+```bash
+sglang-simulator-check-calibration --measured cluster.jsonl --simulated offline.jsonl \
+    --limit mean_ttft_ms=0.10 --limit output_throughput=0.05 --confidence 0.95
+```
+
+The Python entry point is `sglang_simulator.tools.calibration.check_calibration`.
+Pass iterables of decoded rows as `measured` and `simulated`, and a `limits`
+mapping. Other supported metrics are request throughput and mean, median,
+p90, p95 or p99 of TTFT, TPOT and end-to-end latency in milliseconds.
+Use streaming runs for TTFT and multi-token outputs for TPOT. Missing,
+nonpositive or unsupported metrics are not measurements.
+
+A sample is a full measured run. The checker compares the prediction to
+the median of the run-level metric, including for percentiles. It uses a
+two-sided binomial order-statistic interval for that median, with Bonferroni
+correction across all bucket/metric pairs. This assumes independent repeated
+runs under stable conditions. It treats the forecast as fixed and does not
+estimate simulator variability. Signed error is (prediction - reference) /
+reference. The request-weighted mean absolute relative error counts each
+workload's requests once, regardless of how often it was measured.
+
+The CLI prints JSON. Exit 0 requires every error interval to fit within its
+budget. A wholly out-of-budget interval fails the sweep (exit 1), even if
+the weighted summary looks good. Otherwise a boundary overlap or too few
+repeats is inconclusive (exit 3). Invalid or unmatched input exits 2.
+At 95% confidence a single comparison requires at least six independent
+measurements for a finite two-sided interval. Do not duplicate runs to
+meet this requirement. Choose the buckets, metrics, budgets and number of
+independent repeats before inspecting results. Do not add measurements
+until the gate passes. With two metrics and two buckets, 95% simultaneous
+coverage requires at least eight runs per bucket for finite intervals.
+
 ## Validation
 
 Run the CPU compatibility and unit tests from the repository root, with the
