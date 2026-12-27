@@ -434,7 +434,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
         if self._t1_proposer.capture_hook not in hooks:
             hooks.append(self._t1_proposer.capture_hook)
         with self._mtp_build_scope():
-            self._record_additional_graph_usage(self._mtp.init_cuda_graphs())
+            self._mtp.init_cuda_graphs()
 
     def _split_target_hidden(self, hidden):
         if hidden is None:

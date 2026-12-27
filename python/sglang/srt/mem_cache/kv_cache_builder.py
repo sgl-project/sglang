@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.runtime_context import get_exec
@@ -47,6 +48,11 @@ from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftMode
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
+from sglang.srt.mem_cache.kv_pool_setup import (
+    allocate_runner_memory_pool,
+    build_kv_cache_configurator,
+    compute_post_capture_kv_resize,
+)
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import (
     fixed_host_token_capacity,
@@ -81,6 +87,7 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.tp_worker import BaseTpWorker
     from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -179,7 +186,8 @@ def prepare_hicache_staging(
                 )
 
     runner = tp_worker.model_runner
-    prepare(runner.token_to_kv_pool, runner.mtp_draft_device_pools)
+    packed_drafts = () if draft_plan is None else draft_plan.packed_device_pools
+    prepare(runner.token_to_kv_pool, packed_drafts)
     if draft_plan is not None and draft_plan.mode == HiCacheDraftMode.SIDECAR:
         for pool in draft_plan.device_pools:
             # A hybrid draft gets one sidecar per component: SWA, plus FULL
@@ -284,17 +292,10 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
             if tp_worker.is_hybrid_swa
             else None
         )
-        draft_pools = tp_worker.model_runner.mtp_draft_device_pools
-        unified_draft_host_pool_supported = (
-            not memory.enable_unified_memory
-            or not draft_pools
-            or tp_worker.model_runner.spec_algorithm.is_dspark()
-        )
         # Host-pool retraction has no recurrent-state sidecar, so a model with
         # recurrent state stays on cpu_tensor.
         supports_host_pool = (
-            unified_draft_host_pool_supported
-            and not unified_hybrid_swa
+            not unified_hybrid_swa
             and not uses_ssm_state(tp_worker.model_runner.model_config)
             and (
                 isinstance(kv_cache, MHATokenToKVPool)
@@ -350,6 +351,31 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
     source = "kv_cache_builder.decode_retraction"
     get_context().override(source, **fields)
     return backend
+
+
+def register_cpu_retraction_draft_pools(
+    *, allocator, draft_runners, exclude_pools: tuple[object, ...] = ()
+) -> None:
+    from sglang.srt.mem_cache.common import retraction_needs_rebootstrap
+
+    disagg = get_disagg()
+    # Only PD decode with cpu_tensor backup copies KV to CPU; a rebootstrap
+    # pool recomputes it instead.
+    if not (
+        disagg.disaggregation_mode == "decode"
+        and disagg.disaggregation_decode_retraction_backup == "cpu_tensor"
+        and not get_memory().enable_unified_memory
+        and not retraction_needs_rebootstrap(allocator)
+    ):
+        return
+    excluded = {id(pool) for pool in exclude_pools}
+    draft_pools = tuple(
+        runner.token_to_kv_pool
+        for runner in draft_runners
+        if runner.owns_kv_pool and id(runner.token_to_kv_pool) not in excluded
+    )
+    if draft_pools:
+        allocator.register_cpu_retraction_draft_pools(draft_pools)
 
 
 def swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool) -> bool:
@@ -484,7 +510,12 @@ def build_kv_cache(
     kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).bind_window_retention(
         sliding_window_size, draft_window_reaches
     )
-    mtp_draft_device_pools = tp_worker.model_runner.mtp_draft_device_pools
+    mtp_draft_device_pools = (
+        () if hicache_draft_plan is None else hicache_draft_plan.packed_device_pools
+    )
+    mtp_draft_mamba_pools = (
+        () if hicache_draft_plan is None else hicache_draft_plan.mamba_pools
+    )
     swa_gates_prefix_match = swa_gates_tree_prefix_match(
         token_to_kv_pool_allocator, token_to_kv_pool
     )
@@ -554,7 +585,7 @@ def build_kv_cache(
         sliding_window_size=sliding_window_size,
         swa_gates_prefix_match=swa_gates_prefix_match,
         mtp_draft_device_pools=mtp_draft_device_pools,
-        mtp_draft_mamba_pools=tp_worker.model_runner.mtp_draft_mamba_pools,
+        mtp_draft_mamba_pools=mtp_draft_mamba_pools,
         sidecar_draft_device_pools=(
             hicache_draft_plan.device_pools
             if hicache_draft_plan is not None
@@ -627,3 +658,93 @@ def build_kv_cache(
         disable_radix_cache=disable_radix_cache,
         tree_cache=tree_cache,
     )
+
+
+class KVCacheBuilder:
+    """Short-lived startup builder for pool allocation and post-capture resize."""
+
+    def __init__(self, *, tp_worker: BaseTpWorker, draft_worker=None) -> None:
+        self.tp_worker = tp_worker
+        self.draft_worker = draft_worker
+        self._post_capture_configurator: Optional[KVCacheConfigurator] = None
+
+    def allocate_pools(self) -> None:
+        runner = self.tp_worker.model_runner
+        pools_ready = (
+            runner.req_to_token_pool is not None
+            and runner.token_to_kv_pool_allocator is not None
+            and (
+                runner.memory_pool_config is not None
+                or runner.token_to_kv_pool is not None
+            )
+        )
+        if not pools_ready:
+            preloaded_weights_bytes = self.tp_worker.preloaded_weights_bytes
+            if self.draft_worker is not None:
+                preloaded_weights_bytes += self.draft_worker.preloaded_weights_bytes
+            runner.account_preloaded_weights(preloaded_weights_bytes)
+            configurator = build_kv_cache_configurator(
+                runner,
+                draft_parallel_layout=(
+                    self.draft_worker.draft_parallel_layout
+                    if self.draft_worker is not None
+                    else None
+                ),
+            )
+            runner.bind_memory_pool(
+                allocate_runner_memory_pool(runner, configurator=configurator)
+            )
+            if configurator.post_capture_kv_active:
+                self._post_capture_configurator = configurator
+        self.tp_worker.assert_memory_pool_capacity()
+        # Lands the retraction backend on the disagg bag before the draft
+        # worker's HiCache plan and CPU-retraction registration read it.
+        resolve_decode_retraction_backup(tp_worker=self.tp_worker)
+        if self.draft_worker is not None:
+            pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
+            self.draft_worker.alloc_memory_pool(
+                memory_pool_config=self.tp_worker.model_runner.memory_pool_config,
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=allocator,
+                sampling_params_pool=sampling_params_pool,
+            )
+            self.draft_worker.init_hicache_draft_plan()
+            draft_kv_ring = self.draft_worker.draft_kv_ring
+            register_cpu_retraction_draft_pools(
+                allocator=allocator,
+                draft_runners=self.draft_worker.draft_model_runners(),
+                exclude_pools=(
+                    (draft_kv_ring.pool,) if draft_kv_ring is not None else ()
+                ),
+            )
+
+    def prepare_post_capture(self) -> None:
+        if self.tp_worker.model_runner.token_to_kv_pool.post_capture_active:
+            prepare_hicache_staging(
+                tp_worker=self.tp_worker,
+                draft_plan=(
+                    self.draft_worker.hicache_draft_plan
+                    if self.draft_worker is not None
+                    else None
+                ),
+            )
+
+    def finalize_post_capture(self) -> float:
+        model_runner = self.tp_worker.model_runner
+        resize_time = 0.0
+        if model_runner.token_to_kv_pool.post_capture_active:
+            tic = time.perf_counter()
+            resize = compute_post_capture_kv_resize(
+                model_runner,
+                kv_cache_configurator=self._post_capture_configurator,
+                draft_runners=(
+                    self.draft_worker.draft_model_runners()
+                    if self.draft_worker is not None
+                    else ()
+                ),
+            )
+            model_runner.apply_post_capture_kv_resize(resize)
+            self._post_capture_configurator = None
+            resize_time = time.perf_counter() - tic
+        agree_on_stage_request_capacity(tp_worker=self.tp_worker)
+        return resize_time
