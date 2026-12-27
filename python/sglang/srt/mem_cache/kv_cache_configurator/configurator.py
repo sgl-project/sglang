@@ -1826,8 +1826,8 @@ class KVCacheConfigurator:
             and not current_platform.capabilities.prefill_only_noop_kv_pool
         ):
             unsupported_pool_family = "out-of-tree platform KV pool"
-        elif (
-            get_exec().kernel.attention_backend == "ascend" and not self.mambaish_config
+        elif get_exec().kernel.attention_backend == "ascend" and (
+            not self.mambaish_config or self.is_hybrid_swa
         ):
             unsupported_pool_family = "NPU/Ascend KV pool"
         elif self.use_mla_backend and self.is_hybrid_swa:
@@ -2125,8 +2125,8 @@ class KVCacheConfigurator:
                 c128_state_dtype=sizes.c128_state_dtype,
                 req_to_token_pool=req_to_token_pool,
             )
-        elif (
-            get_exec().kernel.attention_backend == "ascend" and not self.mambaish_config
+        elif get_exec().kernel.attention_backend == "ascend" and (
+            not self.mambaish_config or self.is_hybrid_swa
         ):
             self._reject_registered_kv_cache_dtype(pool="the Ascend KV pool")
             if self.is_hybrid_swa:

@@ -23,9 +23,12 @@ class RMSNorm(nn.Module):
         )
         self.pre_weight = nn.Parameter(torch.ones(hidden_size)) if pre_affine else None
         self.hip = get_platform().is_hip
+        self.npu = get_platform().is_npu
 
     def forward(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
-        if self.hip:
+        if self.npu:
+            from sglang.srt.hardware_backend.npu.inkling2.ops import rms_norm
+        elif self.hip:
             from sglang.kernels.ops.layernorm.inkling2_norm_hip import rms_norm
         else:
             from sglang.kernels.ops.layernorm.inkling2_rms_norm import rms_norm

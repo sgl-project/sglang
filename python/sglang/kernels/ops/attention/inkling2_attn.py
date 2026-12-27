@@ -1,12 +1,17 @@
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
+
+try:
+    from triton.language.extra import libdevice
+except ImportError:
+    libdevice = None
 
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hip, is_npu
 
 _is_hip = is_hip()
+_is_npu = is_npu()
 _IS_HIP = tl.constexpr(_is_hip)
 
 # Below this many rows the Triton _gate_sink_kernel is faster.
@@ -298,7 +303,7 @@ def _gate_sink_module(heads, head_dim, group, padded_group):
 
 def _cuda_gate_sink(output, gate, lse, sinks, result, group, padded_group):
     """_gate_sink_kernel in CUDA; False when an operand layout is unsupported."""
-    if _is_hip:
+    if _is_hip or _is_npu:
         return False
     heads = sinks.shape[-1]
     head_dim = result.shape[1] // heads

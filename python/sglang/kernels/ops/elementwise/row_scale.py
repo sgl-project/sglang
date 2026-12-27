@@ -82,11 +82,12 @@ def apply_log_scaling_tau(x: torch.Tensor, tau: torch.Tensor) -> torch.Tensor:
     inner_contiguous = x.stride(-1) == 1 and (
         x.dim() == 2 or x.stride(-2) == x.shape[-1] * x.stride(-1)
     )
-    if rows == 0 or inner == 0 or not inner_contiguous:
+    if rows == 0 or inner == 0 or not inner_contiguous or x.device.type == "npu":
         return (x.float() * tau).to(x.dtype)
 
     if (
         x.is_cuda
+        and x.device.type == "cuda"
         and x.dtype == torch.bfloat16
         and inner % 8 == 0
         and x.data_ptr() % 16 == 0

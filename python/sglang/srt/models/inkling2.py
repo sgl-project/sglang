@@ -81,8 +81,9 @@ class Inkling2DecoderLayer(nn.Module):
         self.layer_id = layer_id
         self.is_local = layer_id in config.local_layer_ids
         self.fused_norms = get_platform().is_hip
-        # ROCm: the routed decode epilogue sums in another order than prefill
-        self.routed_epilogue = not (
+        # ROCm: the routed decode epilogue sums in another order than prefill;
+        # NPU runs the standard unfused short-convolution path.
+        self.routed_epilogue = not get_platform().is_npu and not (
             self.fused_norms and get_exec().deterministic.enable_deterministic_inference
         )
         self.attn = Inkling2Attention(
@@ -407,7 +408,7 @@ class Inkling2LogitsProcessor(LogitsProcessor):
             hidden_states, lm_head, embedding_bias, out=out
         )
         if self.shard_softcap:
-            if logits.is_cuda:
+            if logits.is_cuda and not get_platform().is_npu:
                 fused_softcap(logits, self.shard_softcap)
             else:
                 logits = self.shard_softcap * torch.tanh(logits / self.shard_softcap)

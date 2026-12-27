@@ -16,7 +16,7 @@ from sglang.srt.models.inkling_common.sconv import (
 from sglang.srt.models.inkling_common.sconv import (
     ShortConvolution as InklingShortConvolution,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 
 
 class ShortConvolution(InklingShortConvolution):
@@ -104,18 +104,36 @@ class ShortConvolution(InklingShortConvolution):
             self._prepare_extend_sconv_cache(
                 forward_batch, cache, hidden_states, meta.track_conv_indices
             )
-        output = short_convolution(
-            hidden_states,
-            weight,
-            cache,
-            meta.precomputed,
-            dynamic_weights=dynamic_weights,
-            decode=decode,
-            track_mask=forward_batch.mamba_track_mask if decode else None,
-            track_indices=meta.track_cache_indices if decode else None,
-            window=self._intermediate_window() if verify else None,
-            window_rows=self.verify_scratch_rows(forward_batch) if verify else None,
-        )
+        if get_platform().is_npu:
+            from sglang.srt.hardware_backend.npu.inkling2.ops import (
+                short_convolution as npu_short_convolution,
+            )
+
+            output = npu_short_convolution(
+                hidden_states,
+                weight,
+                cache,
+                meta.precomputed,
+                dynamic_weights=dynamic_weights,
+                decode=decode,
+                track_mask=forward_batch.mamba_track_mask if decode else None,
+                track_indices=meta.track_cache_indices if decode else None,
+                window=self._intermediate_window() if verify else None,
+                window_rows=self.verify_scratch_rows(forward_batch) if verify else None,
+            )
+        else:
+            output = short_convolution(
+                hidden_states,
+                weight,
+                cache,
+                meta.precomputed,
+                dynamic_weights=dynamic_weights,
+                decode=decode,
+                track_mask=forward_batch.mamba_track_mask if decode else None,
+                track_indices=meta.track_cache_indices if decode else None,
+                window=self._intermediate_window() if verify else None,
+                window_rows=self.verify_scratch_rows(forward_batch) if verify else None,
+            )
         if extend:
             update_sconv_cache(
                 x=hidden_states,

@@ -64,6 +64,8 @@ def all_reduce(x: torch.Tensor, group, *, multicast: bool = False) -> torch.Tens
     world = group.world_size
     if world == 1 or x.numel() == 0:
         return x
+    if x.device.type == "npu":
+        return group.all_reduce(x)
     if world not in _RANK_ORDER_MAX_BYTES:
         raise ValueError("Inkling2 tensor parallelism requires 2, 4, 8, or 16 ranks")
     if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float32):

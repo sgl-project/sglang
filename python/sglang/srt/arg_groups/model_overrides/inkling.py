@@ -154,8 +154,11 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     # (mirrors the MiniMax-M3 SM100 fa4-default above); an explicit
     # --attention-backend / --prefill/decode-attention-backend still wins.
     if is_attention_backend_not_set(cfg):
-        # Inkling2 attention asserts fa4, which SM120 runs on its FA4 forward host.
-        if (
+        # Inkling2 runs on ascend on NPU and asserts fa4 on Hopper/Blackwell
+        # (SM120 runs on its FA4 forward host).
+        if inkling2 and get_platform().is_npu:
+            inkling_attn_backend = "ascend"
+        elif (
             get_platform().is_sm90
             or get_platform().is_sm100
             or (inkling2 and get_platform().is_sm120)
@@ -166,6 +169,6 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
         overrides["attention_backend"] = inkling_attn_backend
         logger.info(
             f"Use {inkling_attn_backend} as the attention backend for Inkling "
-            "(requires fa4 or triton)."
+            "(requires fa4, triton, or ascend on NPU)."
         )
     return overrides

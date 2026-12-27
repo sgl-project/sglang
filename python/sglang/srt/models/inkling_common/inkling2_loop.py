@@ -56,12 +56,32 @@ class LoopMessageBank:
         weights: tuple[torch.Tensor, ...],
         side: Literal["attn", "mlp"],
     ) -> torch.Tensor:
+        rows = _SIDE_ROWS[side]
+        if get_platform().is_npu:
+            from sglang.srt.hardware_backend.npu.inkling2.ops import (
+                block_attn_res as block_attn_res_npu,
+            )
+            from sglang.srt.hardware_backend.npu.inkling2.ops import (
+                message_controllers as message_controllers_npu,
+            )
+
+            messages = block_attn_res_npu(
+                self.blocks,
+                None,
+                self.scaled_queries[layer, rows],
+                normalize_values=True,
+                scaled_queries=self.scaled_queries[layer, rows],
+            )
+            return message_controllers_npu(
+                tuple(d.float() for d in destinations),
+                messages,
+                *(w[rows] for w in weights),
+            )
         if get_platform().is_hip:
             from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
         else:
             from sglang.kernels.ops.attention.inkling2_attn_res import attn_res
 
-        rows = _SIDE_ROWS[side]
         messages = attn_res(
             self.blocks, None, self.scaled_queries[layer, rows], normalize_values=True
         )

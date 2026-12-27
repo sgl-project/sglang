@@ -5,16 +5,17 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils import is_npu
 
 
-@torch.compile(dynamic=True, fullgraph=True)
+@torch.compile(dynamic=True, fullgraph=True, disable=is_npu())
 def _renormalize(x, mean, std):
     rgb = x * std.to(x.dtype) + mean.to(x.dtype)
     return 2.0 * rgb - 1.0
 
 
 def _position_embeddings(grid, y, x, heights, widths):
-    if grid.is_cuda:
+    if grid.is_cuda and not get_platform().is_npu:
         from sglang.kernels.ops.embeddings.inkling2_bilinear_interpolate import (
             bilinear_interpolate_rows,
         )
@@ -37,7 +38,7 @@ def _position_embeddings(grid, y, x, heights, widths):
 
 
 def _rotary(q, k, positions):
-    if q.is_cuda:
+    if q.is_cuda and not get_platform().is_npu:
         from sglang.kernels.ops.attention.inkling2_vision_rope import apply_rotary_qk
 
         return apply_rotary_qk(q, k, positions)
@@ -49,8 +50,7 @@ def _rotary(q, k, positions):
         (positions[:, 1, None] * frequencies, positions[:, 0, None] * frequencies),
         dim=-1,
     )
-    phase = torch.polar(torch.ones_like(angles), angles)
-    cos, sin = phase.real[:, None, :], phase.imag[:, None, :]
+    cos, sin = angles.cos()[:, None, :], angles.sin()[:, None, :]
 
     def rotate(value):
         pairs = value.float().reshape(*value.shape[:-1], -1, 2)
@@ -73,8 +73,8 @@ class Inkling2VisionAttention(nn.Module):
         self.k_proj = nn.Linear(width, width, dtype=torch.bfloat16)
         self.v_proj = nn.Linear(width, width, dtype=torch.bfloat16)
         self.out_proj = nn.Linear(width, width, dtype=torch.bfloat16)
-        # FA4 varlen is CUDA-only; ROCm takes the per-image SDPA path.
-        self.fa4 = not get_platform().is_hip
+        # FA4 varlen is CUDA-only; ROCm and Ascend NPU take the per-image SDPA path.
+        self.fa4 = get_platform().is_cuda
 
     def forward(self, hidden, positions, lengths, cu_seqlens):
         shape = (-1, self.num_heads, self.head_dim)

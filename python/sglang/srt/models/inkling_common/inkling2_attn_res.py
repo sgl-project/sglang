@@ -13,6 +13,18 @@ def block_attn_res(
     normalize_values: bool = False,
     scaled_queries: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
+    if get_platform().is_npu:
+        from sglang.srt.hardware_backend.npu.inkling2.ops import (
+            block_attn_res as block_attn_res_npu,
+        )
+
+        return block_attn_res_npu(
+            blocks,
+            partial_block,
+            queries,
+            normalize_values=normalize_values,
+            scaled_queries=scaled_queries,
+        )
     if queries.ndim == 1:
         queries = queries.unsqueeze(0)
     assert queries.ndim == 2
@@ -180,9 +192,12 @@ class Inkling2AttnResState(msgspec.Struct):
             self.blocks.append(self.partial)
             self.partial = attn_output + mlp_output
         else:
-            from sglang.kernels.ops.elementwise.inkling2_residual_add import (
-                residual_add,
-            )
+            if get_platform().is_npu:
+                from sglang.srt.hardware_backend.npu.inkling2.ops import residual_add
+            else:
+                from sglang.kernels.ops.elementwise.inkling2_residual_add import (
+                    residual_add,
+                )
 
             self.partial = residual_add(self.partial, attn_output, mlp_output)
 

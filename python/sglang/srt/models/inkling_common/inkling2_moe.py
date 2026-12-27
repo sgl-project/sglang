@@ -142,6 +142,10 @@ class Inkling2Gate(nn.Module):
         return linear(x, self.weight, out_dtype=torch.float32)[None]
 
     def forward(self, x):
+        if get_platform().is_npu:
+            from sglang.srt.hardware_backend.npu.inkling2.moe import gate_forward
+
+            return gate_forward(self, x)
         partials = self.partials(x)
         if self.topk == 8:
             _, ids, weights = route_topk(
@@ -180,6 +184,9 @@ class Inkling2Experts(nn.Module):
         )
         self._nvfp4_scale_shapes: dict[str, tuple[int, ...]] = {}
         self.hip = get_platform().is_hip
+        self.npu = get_platform().is_npu
+        self._npu_moe = None
+        self._npu_staged: dict[str, torch.Tensor] = {}
         self.gate_cap, self.up_cap = config.mlp_gate_softcap, config.mlp_up_softcap
         # The ROCm path (uses_hip_path) loads quantized experts in MFMA order, except
         # for AITER's fused MoE, which requantizes the checkpoint layout at load.
@@ -404,6 +411,9 @@ class Inkling2Experts(nn.Module):
         if self.aiter_moe is not None and aiter_name is not None:
             self._stage_aiter_reload(aiter_name, loaded, dim, expert_axis, param.device)
             return
+        if self._npu_moe is not None and aiter_name is not None:
+            self._stage_npu_reload(aiter_name, loaded, dim, expert_axis, param.device)
+            return
         # Reload in place: captured CUDA graphs hold the swizzled buffer address.
         swizzled = (
             checkpoint_shape is not None and tuple(param.shape) != checkpoint_shape
@@ -429,9 +439,21 @@ class Inkling2Experts(nn.Module):
             staged, self.aiter_staged = self.aiter_staged, {}
             inkling2_moe_aiter.reprepare(self, staged)
 
+    def _stage_npu_reload(self, name, loaded, dim, expert_axis, device):
+        shape, dtype = self._aiter_checkpoint[name]
+        staged = torch.empty(shape, dtype=dtype, device=device)
+        self._copy_shard(staged, loaded, dim, expert_axis)
+        self._npu_staged[name] = staged
+        if self._npu_staged.keys() == self._aiter_checkpoint.keys():
+            from sglang.srt.hardware_backend.npu.inkling2.moe import prepare_experts
+
+            staged, self._npu_staged = self._npu_staged, {}
+            prepare_experts(self, staged=staged)
+
     def discard_staged_reload(self):
         """Drop tensors a failed reload staged, so they never pair with the next reload's."""
         self.aiter_staged = {}
+        self._npu_staged = {}
 
     def _copy_shard(self, target, loaded, dim, expert_axis):
         expected = list(target.shape)
@@ -464,7 +486,7 @@ class Inkling2Experts(nn.Module):
         return self.mega is not None and (low > high or self.mega.min_tokens <= low)
 
     def prepare_routed_exchange(self):
-        if self.ep_size == 1 or self.use_marlin or self.hip:
+        if self.ep_size == 1 or self.use_marlin or self.hip or self.npu:
             return
         group, hidden = get_parallel().moe_ep_group, self.w2_weight.shape[1]
         routed_tokens = self.max_routed_ids // self.top_k
@@ -482,7 +504,8 @@ class Inkling2Experts(nn.Module):
         """CUTLASS-layout copies of the MXFP8 weight scales for MegaMoE,
         rewritten in place on reload (captured CUDA graphs hold the addresses)."""
         if not (
-            self.moe_a2a_backend.is_megamoe()
+            not self.npu
+            and self.moe_a2a_backend.is_megamoe()
             and self.ep_size > 1
             and not self.use_marlin
             and self.w13_weight.dtype == self.w2_weight.dtype == torch.float8_e4m3fn
@@ -503,7 +526,8 @@ class Inkling2Experts(nn.Module):
         (`gate_up_interleaved` layout); runs after the NVFP4 scale swizzle and the
         MXFP8 CUTLASS scales."""
         if not (
-            self.moe_a2a_backend.is_megamoe()
+            not self.npu
+            and self.moe_a2a_backend.is_megamoe()
             and self.ep_size > 1
             and not self.use_marlin
             and self._routed_kernels is not None
@@ -677,6 +701,17 @@ class Inkling2Experts(nn.Module):
         and SM120 without the native path, repack NVFP4 and MXFP8 experts for
         Marlin; on ROCm, inkling2_moe_hip.prepare_experts: AITER's layout where its
         fused MoE applies, else the checkpoint or MFMA-order layout as loaded)."""
+        if self.npu:
+            from sglang.srt.hardware_backend.npu.inkling2.moe import prepare_experts
+
+            if self._npu_staged:
+                raise ValueError(
+                    "Inkling2 NPU experts: incomplete reload, still missing "
+                    f"{sorted(self._aiter_checkpoint.keys() - self._npu_staged.keys())}"
+                )
+            if self._npu_moe is None:
+                prepare_experts(self)
+            return
         if self.hip:
             from sglang.srt.models.inkling_common import inkling2_moe_hip
 
@@ -723,6 +758,10 @@ class Inkling2Experts(nn.Module):
         """Whether the experts (and Inkling2MoE's routing) run inkling2_moe_hip."""
         return self.hip and self.quantize_w13 and self.quantize_w2
 
+    def uses_npu_path(self):
+        """Whether the experts (and Inkling2MoE's routing) run the Ascend NPU path."""
+        return self.npu
+
     def _prepare_sm120_scales(self):
         """SM120 GEMM layouts of the loaded weight scales: NVFP4 scales swizzled once
         (_load_shard re-swizzles reloads), MXFP8 scales packed for the CuTe GEMM and
@@ -745,6 +784,10 @@ class Inkling2Experts(nn.Module):
     def forward(self, x, weights, ids, combine=True):
         if x.shape[0] == 0:
             return x
+        if self.uses_npu_path():
+            from sglang.srt.hardware_backend.npu.inkling2.moe import experts_forward
+
+            return experts_forward(self, x, weights, ids, combine)
         if self.uses_hip_path():
             from sglang.srt.models.inkling_common.inkling2_moe_hip import (
                 forward_experts,
@@ -1687,6 +1730,10 @@ class Inkling2MoE(nn.Module):
         With total_tokens, x holds only local_input_rows(total_tokens, combine)."""
         if x.shape[0] == 0:
             return x
+        if self.experts.uses_npu_path():
+            from sglang.srt.hardware_backend.npu.inkling2.moe import moe_forward
+
+            return moe_forward(self, x, combine)
         if self.experts.uses_hip_path():
             from sglang.srt.models.inkling_common.inkling2_moe_hip import moe_forward
 

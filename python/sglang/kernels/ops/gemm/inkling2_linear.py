@@ -9,9 +9,10 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.gemm.sm12x_bf16_gemv import b12x_bf16_gemv
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hip, is_npu
 
 _is_hip = is_hip()
+_is_npu = is_npu()
 # gfx950's 160 KB LDS fits every stage count the router reaches, so when every
 # visible GPU is gfx950 the launch keeps its stages without reading device metadata.
 _all_gfx95 = _is_hip and all(
@@ -297,6 +298,7 @@ def uses_k_groups(
     # The row limit ties a row's sum to its batch: off under deterministic inference.
     return (
         x.is_cuda
+        and not _is_npu
         and torch.cuda.get_device_capability(x.device)[0] in (9, 10)
         and (
             not _is_hip
@@ -322,6 +324,7 @@ def _uses_sm120_gemv(x, weight, bias, out_dtype) -> bool:
     return (
         bias is None
         and x.is_cuda
+        and not _is_npu
         and x.dtype == weight.dtype == torch.bfloat16
         and out_dtype in (torch.bfloat16, torch.float32)
         and weight.shape[0] <= 1024 <= weight.shape[1] == x.shape[-1]
@@ -377,12 +380,17 @@ def linear(
                 enable_fp_fusion=False,
             )
         return out.view(*x.shape[:-1], weight.shape[0])
-    if out_dtype == torch.float32 and x.is_cuda and x.dtype != torch.float32:
-        flat = x.reshape(-1, x.shape[-1])
-        out = (
-            torch.mm(flat, weight.T, out_dtype=torch.float32)
-            if bias is None
-            else torch.addmm(bias, flat, weight.T, out_dtype=torch.float32)
-        )
-        return out.view(*x.shape[:-1], weight.shape[0])
+    if out_dtype == torch.float32 and x.dtype != torch.float32:
+        if _is_npu:
+            return F.linear(
+                x.float(), weight.float(), bias.float() if bias is not None else None
+            )
+        if x.is_cuda:
+            flat = x.reshape(-1, x.shape[-1])
+            out = (
+                torch.mm(flat, weight.T, out_dtype=torch.float32)
+                if bias is None
+                else torch.addmm(bias, flat, weight.T, out_dtype=torch.float32)
+            )
+            return out.view(*x.shape[:-1], weight.shape[0])
     return F.linear(x, weight, bias).to(out_dtype)

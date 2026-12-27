@@ -3,7 +3,11 @@
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
+
+try:
+    from triton.language.extra import libdevice
+except ImportError:
+    libdevice = None
 
 from sglang.srt.utils.device import is_hip
 

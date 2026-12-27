@@ -31,9 +31,7 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
-from sglang.kernels.ops.activation.softcap import (
-    softcap_to_float32_logits,
-)
+from sglang.kernels.ops.activation.softcap import softcap_to_float32_logits
 from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
@@ -1672,6 +1670,7 @@ class LogitsProcessor(nn.Module):
         fuse_cast_softcap = (
             self.final_logit_softcapping
             and logits.is_cuda
+            and not _is_npu
             and logits.dtype in (torch.float16, torch.bfloat16)
         )
         logits = self._copy_logits_to_buffer(
@@ -2169,7 +2168,11 @@ class LogitsProcessor(nn.Module):
             logits.shape
         ):
             assert logits_buffer.dtype == torch.float
-            if logits.is_cuda and logits.dtype in (torch.float16, torch.bfloat16):
+            if (
+                logits.is_cuda
+                and not _is_npu
+                and logits.dtype in (torch.float16, torch.bfloat16)
+            ):
                 # Measured on GB300: torch's dtype-casting copy_ is ~2.8x slower.
                 return cast_to_float32_logits(logits, logits_buffer)
             logits_buffer.copy_(logits)
@@ -2441,7 +2444,8 @@ def _lm_head_uses_mm_out_dtype(
     hidden_states: torch.Tensor, weight: torch.Tensor
 ) -> bool:
     return (
-        hidden_states.is_cuda
+        not _is_npu
+        and hidden_states.is_cuda
         and hidden_states.dtype == weight.dtype
         and hidden_states.dtype in (torch.float16, torch.bfloat16)
     )

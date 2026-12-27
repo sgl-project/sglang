@@ -37,6 +37,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_model,
     get_parallel,
+    get_platform,
     get_spec,
 )
 from sglang.srt.utils import get_current_device_stream_fast
@@ -144,6 +145,7 @@ def _rel_proj_kernel_eligible(r: torch.Tensor) -> bool:
     vector multiple, 16B-aligned base and token stride."""
     return (
         r.is_cuda
+        and not get_platform().is_npu
         and r.dtype == torch.bfloat16
         and r.stride(-1) == 1
         and r.stride(-2) == r.shape[-1]
@@ -212,6 +214,7 @@ class RelLogitsProj(nn.Module):
         rows, inner = r.shape[0], r.shape[1] * r.shape[2]
         if (
             r.is_cuda
+            and not get_platform().is_npu
             and r.dtype == torch.bfloat16
             and r.stride(-1) == 1
             and r.stride(-2) == r.shape[-1]

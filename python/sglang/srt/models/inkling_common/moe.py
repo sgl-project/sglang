@@ -7,7 +7,11 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch import nn
-from triton.language.extra import libdevice
+
+try:
+    from triton.language.extra import libdevice
+except ImportError:
+    libdevice = None
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.moe.gate_topk import gate_topk

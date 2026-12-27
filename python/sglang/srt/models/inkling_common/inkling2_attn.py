@@ -159,6 +159,7 @@ class QKL2Clip(nn.Module):
         self.eps = eps
         self.tp_rank = tp_rank
         self.hip = get_platform().is_hip
+        self.npu = get_platform().is_npu
         if learnable_scale:
             self.scale = nn.Parameter(torch.empty(num_heads, dim), requires_grad=False)
             set_weight_attrs(self.scale, {"weight_loader": self.weight_loader})
@@ -174,6 +175,12 @@ class QKL2Clip(nn.Module):
         param.data.copy_(loaded_weight)
 
     def forward(self, x, *, output_scale=None):
+        if self.npu:
+            from sglang.srt.hardware_backend.npu.inkling2.ops import qk_l2_clip
+
+            return qk_l2_clip(
+                x, self.threshold, self.eps, scale=self.scale, output_scale=output_scale
+            ).view(x.shape)
         if self.hip:
             from sglang.kernels.ops.layernorm.inkling2_norm_hip import l2_clip
 
@@ -213,6 +220,7 @@ class Inkling2Attention(nn.Module):
         self.is_local = is_local
         self.layer_id = layer_id
         self.hip = get_platform().is_hip
+        self.npu = get_platform().is_npu
         self.scaling = self.head_dim**-0.5
         self.rel_extent = config.sliding_window_size if is_local else config.rel_extent
         self.log_scaling_n_floor = config.log_scaling_n_floor
@@ -350,6 +358,7 @@ class Inkling2Attention(nn.Module):
             and self.q_l2_clip.eps == self.k_l2_clip.eps == self.rel_l2_clip.eps
             and self.k_sconv.use_residual
             and self.v_sconv.use_residual
+            and not self.npu
             # ROCm: its decode prologue rounds differently from the prefill route
             and not (
                 self.hip and get_exec().deterministic.enable_deterministic_inference
@@ -382,8 +391,8 @@ class Inkling2Attention(nn.Module):
         self.verify_max_splits = (
             -(-config.sliding_window_size // 128) + 1 if is_local else 128
         )
-        # SM120 has no NVLink multicast.
-        self.group_all_reduce = get_platform().is_sm120
+        # SM120 and Ascend NPU have no NVLink multicast.
+        self.group_all_reduce = get_platform().is_sm120 or self.npu
 
     def _pad_heads(self, x):
         return pad_head_groups(
@@ -404,13 +413,21 @@ class Inkling2Attention(nn.Module):
             forward_batch,
             dynamic_input=None if self.is_local else sources.v,
         )
-        tau = (
-            compute_log_scaling_tau(
-                positions, self.log_scaling_n_floor, self.log_scaling_alpha
-            )
-            if not self.is_local and self.log_scaling_n_floor is not None
-            else None
-        )
+        if not self.is_local and self.log_scaling_n_floor is not None:
+            if self.npu:
+                from sglang.srt.hardware_backend.npu.inkling2.ops import (
+                    compute_log_scaling_tau as npu_compute_log_scaling_tau,
+                )
+
+                tau = npu_compute_log_scaling_tau(
+                    positions, self.log_scaling_n_floor, self.log_scaling_alpha
+                )
+            else:
+                tau = compute_log_scaling_tau(
+                    positions, self.log_scaling_n_floor, self.log_scaling_alpha
+                )
+        else:
+            tau = None
         q = self.q_l2_clip(
             q.reshape(tokens, self.num_tp_heads, self.head_dim), output_scale=tau
         )
@@ -698,9 +715,10 @@ class Inkling2Attention(nn.Module):
             )
 
     def _forward(self, hidden_states, positions, forward_batch, *, attn, attn_padded):
-        assert serving_attention_backend(forward_batch) == (
-            "triton" if self.hip else "fa4"
-        ), "Inkling2 requires FA4 attention (Triton on ROCm)"
+        expected_backend = "ascend" if self.npu else "triton" if self.hip else "fa4"
+        assert serving_attention_backend(forward_batch) == expected_backend, (
+            "Inkling2 requires FA4 attention (Triton on ROCm, Ascend on NPU)"
+        )
         mxfp8 = get_model().kv_cache_dtype == "mxfp8"
         fa4_mxfp8 = mxfp8 and not mxfp8_kv_via_bf16(platform=get_platform())
         sources = (
@@ -711,6 +729,14 @@ class Inkling2Attention(nn.Module):
         mode = forward_batch.forward_mode
         q, k, v, r, gate, sinks = self._project_sources(sources, mode)
         tokens = q.shape[0]
+        if self.npu:
+            from sglang.srt.hardware_backend.npu.inkling2.attention import (
+                forward as npu_forward,
+            )
+
+            return npu_forward(
+                self, attn, q, k, v, r, gate, sinks, sources, positions, forward_batch
+            )
         if self.hip:
             from sglang.srt.models.inkling_common.inkling2_attn_hip import forward
 

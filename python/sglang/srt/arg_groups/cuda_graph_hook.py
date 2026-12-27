@@ -449,9 +449,12 @@ def apply_inkling_prefill_cuda_graph_default(server_args: Any):
     materialize too late to steer cuda-graph resolution. Honors an explicit
     --cuda-graph-backend-prefill / --disable-prefill-cuda-graph."""
 
+    from sglang.srt.runtime_context import get_platform
+
     cfg = resolving_view(server_args)
     if (
-        cfg.cuda_graph_backend_prefill is not None
+        get_platform().is_npu
+        or cfg.cuda_graph_backend_prefill is not None
         or cfg.disable_prefill_cuda_graph
         or parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
     ):

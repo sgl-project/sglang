@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_npu
 
 _PDL = is_arch_support_pdl()
 
@@ -465,7 +465,11 @@ def fused_extend_sconv_metadata(
     cuda-graph-static) destinations instead of fresh allocations.
     """
     is_verify = his_mode == HIS_ONES
-    if (not is_verify and B > _FUSED_EXTEND_MAX_B) or not cache_indices.is_cuda:
+    if (
+        (not is_verify and B > _FUSED_EXTEND_MAX_B)
+        or not cache_indices.is_cuda
+        or is_npu()
+    ):
         return None
     assert cache_indices.shape[0] >= B and cache_indices.stride(0) == 1
     if is_verify:
