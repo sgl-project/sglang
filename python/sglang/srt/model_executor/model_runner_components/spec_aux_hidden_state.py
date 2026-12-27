@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 
+from sglang.srt.configs.loop_plan import LoopPlan, get_full_stack_loop_builder
 from sglang.srt.configs.model_config import ModelConfig, uses_compressed_kv_attention
 from sglang.srt.runtime_context import get_exec, get_spec
 
@@ -116,20 +117,24 @@ def _resolve_capture_only_aux_hidden_state(
         config.is_dspark = method == "dspark"
 
 
+def _capture_depth(model_config: ModelConfig) -> int | None:
+    """Capture IDs index steps, even when passes share KV slots."""
+    text = model_config.hf_text_config
+    depth = getattr(text, "num_hidden_layers", None)
+    if depth is None:
+        return None
+    builder = get_full_stack_loop_builder(model_config.hf_config.architectures)
+    plan = builder(text) if builder is not None else getattr(text, "loop_plan", None)
+    return plan.num_steps if isinstance(plan, LoopPlan) else int(depth)
+
+
 def _check_capture_layer_ids_in_range(layer_ids, model_config: ModelConfig) -> None:
-    num_layers = getattr(model_config.hf_text_config, "num_hidden_layers", None)
+    num_layers = _capture_depth(model_config)
     if num_layers is None:
         raise ValueError(
             "--return-aux-hidden-state-layer-ids requires target num_hidden_layers "
             "in config."
         )
-    # Loop models: target layer ids index layer visits, not physical layers.
-    num_visits = getattr(model_config.hf_text_config, "num_layer_visits", None)
-    if num_visits is None:
-        num_visits = int(num_layers) * int(
-            getattr(model_config.hf_text_config, "num_loops", 1)
-        )
-    num_layers = int(num_visits)
     out_of_range = [layer_id for layer_id in layer_ids if layer_id >= num_layers]
     if out_of_range:
         raise ValueError(
@@ -236,28 +241,19 @@ def _resolve_dflash_aux_hidden_state(
         draft_num_layers = dflash_draft_config.require_num_layers()
         trained_target_layers = dflash_draft_config.num_target_layers
 
-        target_num_layers = getattr(
-            model_config.hf_text_config, "num_hidden_layers", None
-        )
+        target_num_layers = _capture_depth(model_config)
         if target_num_layers is None:
             raise ValueError(
                 "Block-draft-with-target-kv spec requires target num_hidden_layers "
                 f"in config. Got target={target_num_layers}."
             )
-        target_num_layers = int(target_num_layers)
-        # Loop models: target layer ids index layer visits, not physical layers.
-        num_visits = getattr(model_config.hf_text_config, "num_layer_visits", None)
-        if num_visits is None:
-            num_loops = getattr(model_config.hf_text_config, "num_loops", 1)
-            num_visits = target_num_layers * int(num_loops)
-        target_num_layers = int(num_visits)
 
         if (
             trained_target_layers is not None
             and trained_target_layers != target_num_layers
         ):
             logger.warning(
-                "Draft config num_target_layers=%s differs from runtime target num_hidden_layers=%s; "
+                "Draft config num_target_layers=%s differs from runtime target capture depth=%s; "
                 "selecting capture layers based on the runtime target model.",
                 trained_target_layers,
                 target_num_layers,
