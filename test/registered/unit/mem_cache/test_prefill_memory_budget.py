@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.dllm.admission import DllmAdmission, block_quota
+from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -28,6 +30,7 @@ from sglang.srt.mem_cache.kv.advance import retire_window_rows
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
+    PrefillWrite,
     WindowRetirement,
 )
 from sglang.srt.mem_cache.kv.decl import WindowLifetime
@@ -58,6 +61,11 @@ register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 # admission; the scheduler's window retirement is priced in
 # test_request_demand.py.
 RETIRE_AT_ONCE = dict(prefill_retire_lag=0, eviction_interval=1)
+
+
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
 
 
 def setUpModule():
@@ -108,6 +116,7 @@ def _shared_allocator(*, page_size=4, total_bytes=2048, pool_tokens=None, window
 
 def _cache():
     return SimpleNamespace(
+        session=None,
         sliding_window_size=8,
         # The target's window slot retains its own window; a draft window more.
         window_retain_size=lambda name: 8 if name == "window" else 32,
@@ -245,12 +254,33 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
             chunk_limit=16,
         )
 
+    def test_stateless_admission_skips_request_pricing(self):
+        budget = self.budget
+        self.assertFalse(budget.has_state_slots)
+        self.assertEqual(budget.request_held_state_slots(None), 0)
+        self.assertEqual(budget.request_state_slots(None), 0)
+        self.assertEqual(budget.state_slots_with_load_back(None), 0)
+
+    def test_waiting_blocks_protect_all_pools_only_during_admission(self):
+        budget = self.budget
+        with budget.reserve_decode_blocks(count=2, block_size=budget.page_size):
+            held = 2 * budget.page_size
+            self.assertEqual(budget.total_offset, held)
+            self.assertTrue(budget.window_offsets)
+            self.assertEqual(set(budget.window_offsets.values()), {held})
+            self.assertEqual(budget.current_offset, 0)
+            budget.reserve(budget.price(PrefillWrite(12, 4)))
+        expected = create_prefill_budget(self.allocator, self.cache)
+        expected.reserve(expected.price(PrefillWrite(12, 4)))
+        self.assertEqual(budget.total_offset, expected.total_offset)
+        self.assertEqual(budget.window_offsets, expected.window_offsets)
+
     def test_pending_batch_cannot_spend_shared_bytes_twice(self):
         """A request priced beside a pending one is refused when only their
         combined reservation overruns the shared bytes, and pricing allocates
         nothing."""
         self.assertTrue(self.budget.check_prefill(**self.request)[0])
-        self.budget.reserve(12, 4, chunk_limit=16)
+        self.budget.reserve(self.budget.price(PrefillWrite(12, 4, chunk_limit=16)))
         # Each side separately has room, but their combined reservation does not.
         self.assertGreater(
             self.allocator.full_attn_allocator.available_size()
@@ -281,7 +311,7 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
             for decode_tokens in (0, 4)
         ]
         for budget in budgets:
-            budget.reserve(12, 4, chunk_limit=16)
+            budget.reserve(budget.price(PrefillWrite(12, 4, chunk_limit=16)))
         without, mixed = budgets
         self.assertGreater(mixed.total_offset, without.total_offset)
         self.assertGreater(mixed.current_offset, without.current_offset)
@@ -346,6 +376,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
         req.refresh_fill_ids()
 
         cache = SimpleNamespace(
+            session=None,
             sliding_window_size=page_size,
             window_retain_size=lambda component: page_size,
             disable=True,
@@ -463,24 +494,19 @@ def _random_passes(allocator, cache, rng, *, passes=12, steps=8):
                 chunk_align=rng.choice((None, 8)),
                 **shape,
             )
-            shaped = admitted and budget.can_allocate_prefill(
-                paged_input=-(-extend // 4) * 4 + 4 + extra,
-                window_host_hit_lengths=r["hits"],
-                admitted_chunk_limit=limit,
-                cached_tokens=r["cached"],
-                **shape,
-            )
-            trace.append(("admit", admitted, limit, shaped))
-            if shaped:
-                budget.reserve(
-                    extend,
-                    max_new,
+            cost = budget.price(
+                PrefillWrite(
                     extra_tokens=extra,
-                    state_slots=r["state_slots"],
-                    chunk_limit=r["chunk_limit"],
+                    window_host_hit_lengths=r["hits"],
                     admitted_chunk_limit=limit,
                     cached_tokens=r["cached"],
+                    **shape,
                 )
+            )
+            shaped = admitted and budget.can_allocate_prefill(cost)
+            trace.append(("admit", admitted, limit, shaped))
+            if shaped:
+                budget.reserve(cost)
             elif r["chunk_limit"] is not None:
                 trace.append(
                     ("chunk", budget.fit_chunk(_NO_ROW_REQ, chunk_align=8, **shape))
@@ -678,9 +704,10 @@ class TestRunningDecodeReservation(CustomTestCase):
                 result = adder.add_one_req(
                     waiting, has_chunked_req=False, truncation_align_size=None
                 )
+                self.assertEqual(result.admitted, should_admit)
                 self.assertEqual(bool(adder.can_run_list), should_admit)
                 if not should_admit:
-                    self.assertEqual(result, AddReqResult.NO_TOKEN)
+                    self.assertEqual(result.scan_verdict, AddReqResult.NO_TOKEN)
 
     def test_next_pass_reserves_running_window_growth(self):
         # The last pass admitted A, which now decodes. The tree owns A's prompt
@@ -723,7 +750,8 @@ class TestRunningDecodeReservation(CustomTestCase):
                 result = adder(allocator, cache, []).add_one_req(
                     running, has_chunked_req=False, truncation_align_size=None
                 )
-                self.assertEqual(result, AddReqResult.CONTINUE)
+                self.assertTrue(result.admitted)
+                self.assertEqual(result.scan_verdict, AddReqResult.CONTINUE)
                 # A's prefill ran: the tree took its prompt and A sampled a token.
                 self.assertIsNotNone(allocator.alloc(prompt))
                 running.kv.req_pool_idx = 0
@@ -735,9 +763,10 @@ class TestRunningDecodeReservation(CustomTestCase):
                 result = next_pass.add_one_req(
                     request("B"), has_chunked_req=False, truncation_align_size=None
                 )
+                self.assertEqual(result.admitted, should_admit)
                 self.assertEqual(bool(next_pass.can_run_list), should_admit)
                 if not should_admit:
-                    self.assertEqual(result, AddReqResult.NO_TOKEN)
+                    self.assertEqual(result.scan_verdict, AddReqResult.NO_TOKEN)
 
     def test_running_windows_cover_what_retirement_still_adds(self):
         # Each running reservation covers future retirement, with and without a
@@ -904,6 +933,21 @@ class TestDecodeProjection(unittest.TestCase):
         self.assertGreater(bound_admits, 100)
 
 
+def _dllm_admission(allocator, cache, *, block_size):
+    config = DllmConfig("LowConfidence", {}, block_size, 15, 2)
+    adder = PrefillAdder(
+        page_size=allocator.page_size,
+        tree_cache=cache,
+        token_to_kv_pool_allocator=allocator,
+        running_batch=None,
+        new_token_ratio=1.0,
+        rem_input_tokens=2 * block_size,
+        rem_chunk_tokens=None,
+        block_tokens=block_quota(config, input_tokens=2 * block_size),
+    )
+    return DllmAdmission(config, adder)
+
+
 class TestFixedPrefillMemoryBudget(unittest.TestCase):
     def _allocator(self, cls=SWATokenToKVPoolAllocator):
         allocator = object.__new__(cls)
@@ -914,6 +958,168 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         allocator.swa_available_size = lambda: 64
         return allocator
 
+    def test_fresh_block_checks_full_capacity_before_window_capacity(self):
+        allocator = self._allocator()
+        budget = create_prefill_budget(allocator, _cache())
+        with patch.object(allocator, "swa_available_size", return_value=64) as window:
+            self.assertFalse(budget.can_fit_block(None, width=132))
+            window.assert_not_called()
+            self.assertFalse(budget.can_fit_block(None, width=65))
+            self.assertTrue(budget.can_fit_block(None, width=64))
+            self.assertEqual(budget.max_extend_tokens(None, limit=128), 60)
+
+    def test_dllm_window_shortage_blocks_only_fresh_rows(self):
+        """FULL has room, but a fresh block needs a whole window allocation too."""
+        setup_allocator_context()
+        allocator = self._allocator()
+        allocator.swa_available_size = lambda: 4
+        admission = _dllm_admission(allocator, _cache(), block_size=8)
+        adder = admission.adder
+
+        def block(rid):
+            req = Req(
+                rid,
+                None,
+                array("q", range(8)),
+                SamplingParams(max_new_tokens=8),
+                dllm_config=DllmConfig("LowConfidence", {}, 8, 15, 2),
+            )
+            req.refresh_fill_ids()
+            return req
+
+        fresh = block("fresh")
+        self.assertEqual(admission.add_staged(fresh), AddReqResult.NO_TOKEN)
+        self.assertFalse(adder.can_run_list)
+
+        retained = block("retained")
+        retained.dllm_incomplete_ids = retained.origin_input_ids
+        retained.kv.req_pool_idx = 1
+        self.assertEqual(admission.add_staged(retained), AddReqResult.CONTINUE)
+        self.assertEqual(adder.can_run_list, [retained])
+        self.assertEqual(adder.rem_block_tokens, 8)
+        self.assertEqual(adder.memory_budget.remaining_window_tokens, 4)
+
+        allocator.swa_available_size = lambda: 8
+        admission.add_staged(fresh)
+        self.assertEqual(adder.can_run_list, [retained, fresh])
+
+    def test_separate_context_fits_window_before_first_canvas(self):
+        setup_allocator_context()
+        allocator = self._allocator()
+        allocator.page_size = 256
+        allocator._size_full = 4096
+        allocator._size_swa = 1536
+        allocator.full_available_size = lambda: 4096
+        allocator.swa_available_size = lambda: 1536
+        allocator.device = "cpu"
+        cache = RadixCache.create_simulated(page_size=256, mock_allocator=allocator)
+        cache.sliding_window_size = 1023
+        cache.window_evictable_size = lambda component: 0
+        config = DllmConfig(
+            "Gemma4Renoise", {}, 256, 15, 2, requires_separate_context_encoding=True
+        )
+        req = Req(
+            "context",
+            None,
+            array("q", [1] * 2048),
+            SamplingParams(max_new_tokens=1),
+            dllm_config=config,
+        )
+        req.init_next_round_input(cache)
+        adder = PrefillAdder(
+            page_size=256,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=None,
+            new_token_ratio=1.0,
+            rem_input_tokens=2048,
+            rem_chunk_tokens=None,
+            block_tokens=2048,
+        )
+        outcome = DllmAdmission(config, adder).add_incoming(
+            req, truncation_align_size=None
+        )
+        self.assertTrue(outcome.admitted)
+        self.assertGreater(req.extend_end, 0)
+        self.assertLessEqual(req.extend_end, 1280)
+
+    def test_separate_context_cannot_wait_for_more_than_the_whole_window(self):
+        setup_allocator_context()
+        allocator = self._allocator()
+        allocator.page_size = 32
+        allocator._size_full = 4224
+        allocator._size_swa = 1056
+        allocator.full_available_size = lambda: 4224
+        allocator.swa_available_size = lambda: 1056
+        allocator.device = "cpu"
+        cache = RadixCache.create_simulated(page_size=32, mock_allocator=allocator)
+        cache.sliding_window_size = 1023
+        cache.window_evictable_size = lambda component: 0
+        config = DllmConfig(
+            "Gemma4Renoise", {}, 256, 15, 2, requires_separate_context_encoding=True
+        )
+        req = Req(
+            "context",
+            None,
+            array("q", [1] * 3167),
+            SamplingParams(max_new_tokens=769),
+            dllm_config=config,
+        )
+        req.init_next_round_input(cache)
+        adder = PrefillAdder(
+            page_size=32,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=None,
+            new_token_ratio=1.0,
+            rem_input_tokens=4096,
+            rem_chunk_tokens=None,
+            block_tokens=4096,
+        )
+        admission = DllmAdmission(config, adder)
+
+        # Four output blocks leave one token after window headroom.
+        outcome = admission.add_incoming(req, truncation_align_size=None)
+        self.assertFalse(outcome.admitted)
+        self.assertEqual(outcome.scan_verdict, AddReqResult.UNSCHEDULABLE)
+
+        # With the same free space in a larger pool, one page can return.
+        allocator._size_swa = 1088
+        outcome = admission.add_incoming(req, truncation_align_size=None)
+        self.assertFalse(outcome.admitted)
+        self.assertEqual(outcome.scan_verdict, AddReqResult.NO_TOKEN)
+        allocator.swa_available_size = lambda: 1088
+        self.assertTrue(
+            admission.add_incoming(req, truncation_align_size=None).admitted
+        )
+        self.assertEqual(req.extend_end, 32)
+
+    def test_separate_canvas_can_take_the_final_page(self):
+        allocator = self._allocator()
+        allocator.swa_available_size = lambda: 8
+        budget = create_prefill_budget(allocator, _cache())
+        self.assertTrue(budget.can_fit_block(None, width=8, check_current=True))
+        self.assertEqual(budget.max_extend_tokens(None, limit=8), 4)
+
+    def test_dllm_full_only_pool_needs_no_window_rows(self):
+        setup_allocator_context()
+        allocator = TokenToKVPoolAllocator(8, torch.bfloat16, "cpu", None, False)
+        cache = RadixCache.create_simulated(mock_allocator=allocator)
+        budget = create_prefill_budget(allocator, cache)
+        self.assertTrue(budget.can_fit_block(None, width=8))
+        allocator.alloc(1)
+        self.assertFalse(budget.can_fit_block(None, width=8))
+
+    def test_waiting_blocks_protect_both_fixed_pools(self):
+        budget = create_prefill_budget(self._allocator(), _cache())
+        full = budget.remaining_total
+        window = budget.remaining_window_tokens
+        with budget.reserve_decode_blocks(count=2, block_size=5):
+            self.assertEqual(budget.remaining_total, full - 16)
+            self.assertEqual(budget.remaining_window_tokens, window - 16)
+        self.assertEqual(budget.remaining_total, full)
+        self.assertEqual(budget.remaining_window_tokens, window)
+
     def test_ring_slot_is_reserved_once_per_request(self):
         """A chunked continuation takes no second ring slot, and the last
         exact ring slot remains admissible."""
@@ -921,9 +1127,13 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         allocator._swa_req_ring = True
         allocator._swa_ring_cost = 32
         budget = create_prefill_budget(allocator, _cache())
-        budget.reserve(12, 4, chunk_limit=16)
+        budget.reserve(budget.price(PrefillWrite(12, 4, chunk_limit=16)))
         remaining = budget.remaining_window_tokens
-        budget.reserve(12, 4, chunk_limit=16, is_chunked_continuation=True)
+        budget.reserve(
+            budget.price(
+                PrefillWrite(12, 4, chunk_limit=16, is_chunked_continuation=True)
+            )
+        )
         self.assertEqual(budget.remaining_window_tokens, remaining)
         admitted, _ = budget.check_prefill(
             extend_input_len=4,
@@ -951,12 +1161,16 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
                     allocator._swa_ring_cost = 32
                     budget = create_prefill_budget(allocator, _cache())
                     budget.reserve(
-                        8,
-                        0,
-                        chunk_limit=16,
-                        unfinished_input_len=40,
-                        deferred_max_new_tokens=2,
-                        commit_unfinished=commit,
+                        budget.price(
+                            PrefillWrite(
+                                8,
+                                0,
+                                chunk_limit=16,
+                                unfinished_input_len=40,
+                                deferred_max_new_tokens=2,
+                                commit_unfinished=commit,
+                            )
+                        )
                     )
                     offsets.append(
                         (budget.total_offset, budget.swa_offset, budget.current_offset)
@@ -1031,7 +1245,9 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
         request = dict(
             extend_input_len=8, total_tokens=16, max_new_tokens=4, input_tokens=8
         )
-        shape = dict(paged_input=8, extend_input_len=8, max_new_tokens=4)
+        shape = dict(
+            extra_tokens=-budget.page_size, extend_input_len=8, max_new_tokens=4
+        )
         for state_slots, fits in ((2, True), (3, False)):
             with self.subTest(state_slots=state_slots):
                 self.assertEqual(budget.state_slots_fit(state_slots), fits)
@@ -1041,12 +1257,16 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
                 self.assertEqual(admitted, fits)
                 self.assertEqual(
                     budget.can_allocate_prefill(
-                        chunk_limit=16, state_slots=state_slots, **shape
+                        budget.price(
+                            PrefillWrite(
+                                chunk_limit=16, state_slots=state_slots, **shape
+                            )
+                        )
                     ),
                     fits,
                 )
 
-        budget.reserve(8, 4, state_slots=2)
+        budget.reserve(budget.price(PrefillWrite(8, 4, state_slots=2)))
         self.assertFalse(budget.admits_more())
 
     def test_prepare_state_slots_evicts_before_admitting_and_rejects_when_pinned(self):
@@ -1061,7 +1281,7 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
         budget = PrefillBudget(allocator, cache)
         self.assertTrue(budget.prepare_state_slots(1))
 
-        budget.reserve(8, 4, state_slots=1)
+        budget.reserve(budget.price(PrefillWrite(8, 4, state_slots=1)))
         cache.evict_for_alloc = lambda demand: None
         self.assertFalse(budget.prepare_state_slots(1))
 
@@ -1084,39 +1304,28 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
             has_hit=lambda rid: rid == "req-direct",
         )
         budget = PrefillBudget(allocator, cache)
-        adder = object.__new__(PrefillAdder)
-        adder.tree_cache = cache
-        adder.memory_budget = budget
 
         fresh_direct = SimpleNamespace(
             rid="req-direct",
             mamba_host_hit_length=1,
             kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
         )
-        self.assertEqual(
-            adder._state_slots_for_req(fresh_direct, include_host_hit=True), 1
-        )
+        self.assertEqual(budget.state_slots_with_load_back(fresh_direct), 1)
         cache.req_to_token_pool.enable_mamba_extra_buffer = True
-        self.assertEqual(
-            adder._state_slots_for_req(fresh_direct, include_host_hit=True), 3
-        )
+        self.assertEqual(budget.state_slots_with_load_back(fresh_direct), 3)
         cache.req_to_token_pool.enable_mamba_extra_buffer = False
         held_direct = SimpleNamespace(
             rid="req-direct",
             mamba_host_hit_length=1,
             kv=SimpleNamespace(holds_mamba=True, mamba_ping_pong_track_buffer=None),
         )
-        self.assertEqual(
-            adder._state_slots_for_req(held_direct, include_host_hit=True), 1
-        )
+        self.assertEqual(budget.state_slots_with_load_back(held_direct), 1)
         fresh_hicache = SimpleNamespace(
             rid="req-hicache",
             mamba_host_hit_length=1,
             kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
         )
-        self.assertEqual(
-            adder._state_slots_for_req(fresh_hicache, include_host_hit=True), 2
-        )
+        self.assertEqual(budget.state_slots_with_load_back(fresh_hicache), 2)
 
 
 if __name__ == "__main__":

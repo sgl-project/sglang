@@ -33,6 +33,7 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import (
     is_request_cancel_enabled,
     raise_if_cancelled,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.dedup import StageDedupMixin
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
@@ -41,7 +42,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES, media_budget
 
 logger = init_logger(__name__)

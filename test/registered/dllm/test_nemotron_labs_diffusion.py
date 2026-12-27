@@ -134,6 +134,8 @@ class TestNemotronLabsDiffusion(NemotronLabsDiffusionServingMixin, CustomTestCas
             json={
                 "text": CASES[0][0],
                 "sampling_params": {"temperature": 0, "max_new_tokens": 0},
+                "return_logprob": True,
+                "logprob_start_len": 0,
                 "token_indices_to_pool": [0],
             },
             timeout=180,

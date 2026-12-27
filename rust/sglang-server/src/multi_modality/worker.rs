@@ -25,7 +25,7 @@ use crate::message::request::{MmData, Request, RequestKind};
 use crate::message::types::TokenIds;
 use crate::tokenizer_manager::to_scheduler::{Limits, input_length_error};
 use crate::tokenizer_manager::wiring::TmEvent;
-use crate::utils::error::{Error, QueueStage};
+use crate::utils::error::Error;
 use crate::utils::fsm::Event;
 use crate::utils::runtime::Runnable;
 use crate::utils::threads::ThreadPanics;
@@ -1097,7 +1097,7 @@ impl MmWorker {
             Err(error) => return self.hand_on(req, Err(error)),
         };
         let Ok(permit) = permits.clone().try_acquire_owned() else {
-            return self.hand_on(req, Err(Error::QueueFull(QueueStage::Mm)));
+            return self.hand_on(req, Err(Error::MmOffloadFull));
         };
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         mm.cancellation.on_cancel(move || {
@@ -2896,10 +2896,7 @@ mod tests {
         let full = returned(&tm_rx);
         assert_eq!(full.rid.as_str(), "ok");
         assert!(
-            matches!(
-                full.state,
-                RequestState::Failed(Error::QueueFull(QueueStage::Mm))
-            ),
+            matches!(full.state, RequestState::Failed(Error::MmOffloadFull)),
             "{:?}",
             full.state
         );

@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -20,6 +21,8 @@ from sglang.srt.layers.attention.qsa.metadata import (
 )
 from sglang.srt.layers.attention.qsa.mqa import (
     HAS_TILELANG,
+    _qsa_decode_padded_heads,
+    qsa_logits_width,
     qsa_mqa_decode,
     qsa_mqa_prefill,
     qsa_mqa_prefill_relative,
@@ -37,10 +40,11 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_cuda, is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 
 _is_npu = is_npu()
+_is_cuda = is_cuda()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
@@ -51,56 +55,14 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     if rows <= 0 or keys <= 0:
         return max(rows, 1)
     block_q = max(1, 128 // heads)
-    bytes_per_row = keys * torch.float32.itemsize
+    bytes_per_row = qsa_logits_width(keys) * torch.float32.itemsize
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     return min(rows, max_padded_rows)
 
 
-# topk_v2 loads 16-byte vectors of fp32 scores: a logits row stride must be a
-# multiple of this many columns.
-_TOPK_V2_ROW_ALIGNMENT = 4
-
-
-def _exact_block_topk(
-    logits: torch.Tensor, lengths: torch.Tensor, topk: int
-) -> torch.Tensor:
-    """Top-k blocks of each request-relative logits row (-1 padded), from topk_v2.
-    In batch-invariant mode, ties at the k-th score go to the smallest block indices,
-    as qsa_fast_topk breaks them off ROCm."""
-    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_ragged_v2
-
-    block_indices = logits.new_empty((logits.shape[0], topk), dtype=torch.int32)
-    topk_transform_ragged_v2(
-        logits,
-        lengths,
-        out_offsets=torch.zeros_like(lengths),
-        out_indices=block_indices,
-        deterministic=is_batch_invariant_mode_enabled(),
-    )
-    return block_indices
-
-
-def _exact_decode_block_topk(
-    logits: torch.Tensor, lengths: torch.Tensor, topk: int
-) -> torch.Tensor:
-    """Top-k blocks of each decode row's first ``lengths`` scores (-1 padded), from
-    topk_v2's paged entry point without a page table."""
-    from sglang.kernels.ops.attention.dsv4.topk import (
-        plan_topk_v2,
-        topk_transform_paged_v2,
-    )
-
-    block_indices = logits.new_empty((logits.shape[0], topk), dtype=torch.int32)
-    topk_transform_paged_v2(
-        logits, lengths, None, block_indices, 1, plan_topk_v2(lengths)
-    )
-    return block_indices
-
-
-# The fused prefill top-k runs one CTA per 32 rows over their whole key range, so below
-# about this many rows (256 CTAs) it leaves CUs idle: on MI355X it is about as fast as
-# scoring + topk_v2 at 6,144 rows and slower at 4,096.
+# The fused prefill top-k runs one CTA per 32 rows over their whole key range, so fewer
+# rows than this (256 CTAs) leave compute units of an MI355X idle.
 _FUSED_TOPK_MIN_ROWS = 8192
 # It stores a row's columns in 16 bits.
 _FUSED_TOPK_MAX_ROW_KEYS = 1 << 16
@@ -139,9 +101,9 @@ def _select_prefill_tokens_fused(
     compress_ratio: int,
     token_topk: int,
 ) -> torch.Tensor:
-    """select_prefill_tokens' gfx95 relative path without the fp32 logits: the token
-    sets of scoring + topk_v2 + expansion (ties at the k-th score go to the smallest
-    block indices), blocks in ascending order."""
+    """select_prefill_tokens' relative path without the fp32 logits. It ranks the undivided
+    scores (dividing by sqrt(head_dim) never reorders two), gives ties at the k-th score
+    to the smallest block indices (topk_v2's mode 2) and writes blocks in ascending order."""
     from sglang.kernels.ops.attention.qsa_prefill_fused_topk_hip import (
         qsa_prefill_fused_topk,
         qsa_prefill_fused_topk_row_bytes,
@@ -351,6 +313,22 @@ class QSAIndexer(MultiPlatformOp):
                 return q, token_k, True
             q_raw = qk[:, :q_width]
 
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.attention.qsa import (
+                try_fused_norm_rope,
+            )
+
+            # [NPU QSA block path] Fuse Q normalization and RoPE for each token.
+            q = try_fused_norm_rope(
+                q_raw.reshape(-1, self.index_n_heads, self.index_head_dim),
+                positions,
+                self.q_layernorm,
+                self.rotary_emb,
+            )
+            if q is not None:
+                if pool is not None:
+                    q = q.to(pool.qsa_compressed_dtype)
+                return q if query_slice is None else q[query_slice], token_k, False
         q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
             -1, self.index_n_heads, self.index_head_dim
         )
@@ -362,6 +340,20 @@ class QSAIndexer(MultiPlatformOp):
     def normalize_compressed_keys(
         self, compressed_keys: torch.Tensor, block_positions: torch.Tensor
     ) -> torch.Tensor:
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.attention.qsa import (
+                try_fused_norm_rope,
+            )
+
+            # [NPU QSA block path] Apply RoPE to each pooled key at the block's start.
+            k = try_fused_norm_rope(
+                compressed_keys.reshape(-1, self.index_kv_heads, self.index_head_dim),
+                block_positions,
+                self.k_layernorm,
+                self.rotary_emb,
+            )
+            if k is not None:
+                return k
         normalized = self.k_layernorm(
             compressed_keys.reshape(-1, self.index_head_dim)
         ).reshape(-1, self.index_kv_heads, self.index_head_dim)
@@ -391,6 +383,21 @@ class QSAIndexer(MultiPlatformOp):
         if source_rope is None:
             source_rope = pool.qsa_rope_position_buffer
         compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
+        if _is_npu:
+            from sgl_kernel_npu.operators.indexer import qsa_compress_group_slots
+            from sgl_kernel_npu.operators.mem_cache import qsa_store_cache_rows
+
+            # [NPU QSA block path] Pool each group and cache one key per block.
+            pooled, first = qsa_compress_group_slots(
+                source_keys, source_rope, group_locs
+            )
+            k = self.normalize_compressed_keys(pooled, self._rope_from_matrix(first))
+            qsa_store_cache_rows(
+                compressed_buffer.unsqueeze(1),
+                write_locs,
+                k.to(compressed_buffer.dtype),
+            )
+            return
         qsa_index_k_compress_store(
             source_keys.reshape(source_keys.shape[0], -1)
             .contiguous()
@@ -450,12 +457,32 @@ class QSAIndexer(MultiPlatformOp):
                 state_slots = self._pending_ring_slots(
                     metadata, logical_positions, is_extend
                 )
-            pool.set_qsa_key_state_buffer(
-                self.layer_id, state_slots[: token_k.shape[0]], token_k
-            )
-            pool.set_qsa_rope_position_buffer(
-                state_slots[: token_k.shape[0]], rope_positions
-            )
+            if (
+                _is_npu
+                and metadata.npu_qsa is not None
+                and metadata.npu_qsa.direct_ring_store
+                # qsa_store_cache_rows requires keys to match the cache dtype.
+                and token_k.dtype == pool.index_state_dtype
+            ):
+                from sglang.srt.hardware_backend.npu.attention.qsa import (
+                    store_pending_ring,
+                )
+
+                # [NPU QSA block path] Save pending keys and positions once.
+                store_pending_ring(
+                    pool,
+                    self.layer_id,
+                    state_slots[: token_k.size(0)],
+                    token_k,
+                    rope_positions,
+                )
+            else:
+                pool.set_qsa_key_state_buffer(
+                    self.layer_id, state_slots[: token_k.shape[0]], token_k
+                )
+                pool.set_qsa_rope_position_buffer(
+                    state_slots[: token_k.shape[0]], rope_positions
+                )
 
         if metadata.is_cuda_graph:
             self._compress_decode_cuda_graph(metadata)
@@ -496,7 +523,12 @@ class QSAIndexer(MultiPlatformOp):
                 )
             source_keys = pool.get_qsa_key_state_buffer(self.layer_id)
             source_rope = pool.qsa_rope_position_buffer
-        if self._use_fused_compress(pool):
+        if (
+            _is_npu
+            and metadata.npu_qsa is not None
+            # qsa_compress_group_slots averages four BF16 keys per block.
+            and source_keys.dtype == torch.bfloat16
+        ) or self._use_fused_compress(pool):
             self._fused_compress_store(
                 pool,
                 group_locs,
@@ -520,7 +552,12 @@ class QSAIndexer(MultiPlatformOp):
             raise RuntimeError("QSA CUDA graph compression metadata is incomplete")
         pool = metadata.token_to_kv_pool
         group_locs = metadata.graph_ring_group_locs
-        if self._use_fused_compress(pool):
+        if (
+            _is_npu
+            and metadata.npu_qsa is not None
+            # Replay reads the BF16 keys for qsa_compress_group_slots from the cache.
+            and pool.index_state_dtype == torch.bfloat16
+        ) or self._use_fused_compress(pool):
             self._fused_compress_store(
                 pool,
                 group_locs,
@@ -620,16 +657,12 @@ class QSAIndexer(MultiPlatformOp):
             and q.is_cuda
             and HAS_TILELANG
         )
-        # On gfx95 the blocks come from topk_v2, which (unless SGLANG_TOPK_V2_MODE=0) is
-        # exact where fast_topk drops members of an overfull threshold bin (as in
-        # sgl-project/sglang#36807). It only reads the order of the scores, so they stay
-        # unscaled, and it needs the logits row stride to be a multiple of
-        # _TOPK_V2_ROW_ALIGNMENT. Selections _use_fused_prefill_topk accepts take the
-        # fused kernel instead, which selects topk_v2's mode-2 set (ties to the smallest
-        # blocks) whatever SGLANG_TOPK_V2_MODE is.
-        use_topk_v2 = relative and is_gfx95_supported()
-        if use_topk_v2 and _use_fused_prefill_topk(
-            q, compressed_keys, max_row_keys, self.block_topk, self.compress_ratio
+        if (
+            relative
+            and is_gfx95_supported()
+            and _use_fused_prefill_topk(
+                q, compressed_keys, max_row_keys, self.block_topk, self.compress_ratio
+            )
         ):
             return _select_prefill_tokens_fused(
                 q,
@@ -643,14 +676,9 @@ class QSAIndexer(MultiPlatformOp):
                 self.compress_ratio,
                 self.token_topk,
             )
-        score_scale = 1.0 if use_topk_v2 else None
-        logits_width = max_row_keys
-        if use_topk_v2:
-            logits_width = -(-max_row_keys // _TOPK_V2_ROW_ALIGNMENT)
-            logits_width *= _TOPK_V2_ROW_ALIGNMENT
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows,
-            logits_width if relative else compressed_keys.shape[0],
+            max_row_keys if relative else compressed_keys.shape[0],
             q.shape[1],
         )
         for row_start in range(0, rows, row_chunk_size):
@@ -672,20 +700,14 @@ class QSAIndexer(MultiPlatformOp):
                     compressed_keys,
                     chunk_starts,
                     row_ends[chunk_slice],
-                    logits_width,
-                    score_scale,
+                    max_row_keys,
                 )
-                if use_topk_v2:
-                    block_indices = _exact_block_topk(
-                        logits, chunk_lengths, self.block_topk
-                    )
-                else:
-                    block_indices = qsa_fast_topk(
-                        logits,
-                        torch.zeros_like(chunk_starts),
-                        chunk_lengths,
-                        topk=self.block_topk,
-                    )
+                block_indices = qsa_fast_topk(
+                    logits,
+                    torch.zeros_like(chunk_starts),
+                    chunk_lengths,
+                    topk=self.block_topk,
+                )
             else:
                 logits = qsa_mqa_prefill(
                     q[chunk_slice],
@@ -761,12 +783,11 @@ class QSAIndexer(MultiPlatformOp):
         defer_expansion: bool = False,
         rows_per_request: int = 1,
     ) -> torch.Tensor:
-        # fast_topk and topk_v2 (k = 512) write 0..length-1 for rows that fit k
-        # without reading their scores, and ignore scores past a row's length.
-        use_fast_topk = (
+        # Ragged v2 selects every key on short rows without reading their scores.
+        use_topk_v2 = (
             not _is_npu
             and q.is_cuda
-            and self.block_topk == 512
+            and (_is_cuda or self.block_topk == 512)
             and not is_batch_invariant_mode_enabled()
         )
         logits = qsa_mqa_decode(
@@ -775,33 +796,13 @@ class QSAIndexer(MultiPlatformOp):
             compressed_page_table,
             compressed_lengths,
             max_model_len,
-            min_scored_len=self.block_topk if use_fast_topk else 0,
+            min_scored_len=self.block_topk if use_topk_v2 else 0,
             rows_per_request=rows_per_request,
             num_query_heads=self.index_n_heads,
         )
-        # On gfx95 topk_v2 (exact in its default mode) replaces fast_topk, which drops
-        # members of an overfull threshold bin; the logits row stride must be a
-        # multiple of _TOPK_V2_ROW_ALIGNMENT.
-        use_topk_v2 = (
-            use_fast_topk
-            and is_gfx95_supported()
-            and logits.stride(0) % _TOPK_V2_ROW_ALIGNMENT == 0
-        )
         if use_topk_v2:
-            block_indices = _exact_decode_block_topk(
-                logits, compressed_lengths.to(torch.int32), self.block_topk
-            )
-        elif use_fast_topk:
-            # Decode rows start at zero, so compressed lengths double as row lengths;
-            # skip the generic zero-fill + subtract.
-            from sglang.kernels.ops.attention.fast_topk import fast_topk
-
-            block_indices = fast_topk(
-                logits,
-                compressed_lengths.to(torch.int32),
-                topk=self.block_topk,
-                row_starts=None,
-            )
+            # Decode rows start at zero, so compressed lengths double as row lengths.
+            block_indices = topk_unfused_v2(logits, compressed_lengths, self.block_topk)
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
             block_indices = qsa_fast_topk(
@@ -979,11 +980,7 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 indexer_metadata.compress_member_rows is not None,
             )
-        # The tilelang decode MQA kernel needs query heads in multiples of 8.
-        q_heads_padded = ((self.index_n_heads + 7) // 8) * 8
-        if is_gfx95_supported():
-            # Pad to the kernel's 16-wide MFMA here so the decode wrapper need not copy Q.
-            q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
+        q_heads_padded = _qsa_decode_padded_heads(self.index_n_heads)
         layout = indexer_metadata.prefill_tp_layout
         q, token_k, state_stored = self.project_qk(
             hidden_states,
@@ -1005,6 +1002,17 @@ class QSAIndexer(MultiPlatformOp):
             state_slots=state_slots,
             state_stored=state_stored,
         )
+        if _is_npu and indexer_metadata.npu_qsa is not None:
+            from sglang.srt.hardware_backend.npu.attention.qsa import select_blocks
+
+            # [NPU QSA block path] Return block IDs. LightningIndexerV2 ranks them
+            # when needed; short prefill rows keep all visible complete blocks.
+            return select_blocks(
+                q,
+                indexer_metadata.token_to_kv_pool,
+                self.layer_id,
+                indexer_metadata.npu_qsa,
+            )
         if forward_mode.is_decode() or is_target_verify or is_draft_extend:
             compressed_cache, page_table, compressed_lengths, max_model_len = (
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
