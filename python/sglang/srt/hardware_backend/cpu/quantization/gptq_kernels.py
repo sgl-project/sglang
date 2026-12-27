@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import torch.nn.functional as F
 
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
@@ -153,6 +154,7 @@ def _gptq_w8_to_channelwise_w8a8(
 class GPTQIntelAMXLinearKernel:
     def __init__(self, quant_config: GPTQConfig):
         self.quant_config = quant_config
+        self.output_padding = 0
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.quant_config.weight_bits == 8:
@@ -182,6 +184,17 @@ class GPTQIntelAMXLinearKernel:
                 )
             return
 
+        # AMX packs 32 output channels. Pad only after slicing each projection.
+        self.output_padding = -layer.qweight.shape[1] % 32
+        if self.output_padding:
+            pad = (0, self.output_padding)
+            layer.qweight.data = F.pad(layer.qweight.data, pad)
+            layer.scales.data = F.pad(layer.scales.data, pad)
+            packed_width = layer.qweight.shape[1] // self.quant_config.pack_factor
+            layer.qzeros.data = F.pad(
+                layer.qzeros.data, (0, packed_width - layer.qzeros.shape[1])
+            )
+
         _amx_process_weight_after_loading(
             layer,
             ["qweight", "qzeros", "scales"],
@@ -208,13 +221,19 @@ class GPTQIntelAMXLinearKernel:
                 x.dtype,
                 True,
             )
-        return torch.ops.sgl_kernel.int4_scaled_mm_cpu(
+
+        if self.output_padding and bias is not None:
+            bias = F.pad(bias, (0, self.output_padding))
+        output = torch.ops.sgl_kernel.int4_scaled_mm_cpu(
             x,
             layer.qweight,
             layer.qzeros,
             layer.scales,
             bias,
         )
+        if self.output_padding:
+            return output[..., : -self.output_padding].contiguous()
+        return output
 
 
 class GPTQIntelAMXMoEKernel:

@@ -1,5 +1,3 @@
-import re
-
 import torch
 
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
@@ -7,7 +5,7 @@ from sglang.srt.models.midashenglm import MiDashengLMModel
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
-    MultimodalSpecialTokens,
+    _init_audio_tokens,
 )
 
 
@@ -19,21 +17,7 @@ class MiDashengLMMultimodalProcessor(BaseMultimodalProcessor):
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
 
-        self.AUDIO_TOKEN = "<|audio_bos|><|AUDIO|><|audio_eos|>"
-        self.AUDIO_TOKEN_REGEX = re.compile(
-            r"<\|audio_bos\|>(?:<\|AUDIO\|>)+<\|audio_eos\|>"
-        )
-
-        tokenizer = self._processor.tokenizer
-        self.audio_start_id = tokenizer.convert_tokens_to_ids("<|audio_bos|>")
-        self.audio_token_id = tokenizer.convert_tokens_to_ids("<|AUDIO|>")
-        self.audio_end_id = tokenizer.convert_tokens_to_ids("<|audio_eos|>")
-
-        self.mm_tokens = MultimodalSpecialTokens(
-            audio_token=self.AUDIO_TOKEN,
-            audio_token_regex=self.AUDIO_TOKEN_REGEX,
-            audio_token_id=self.audio_token_id,
-        ).build(_processor)
+        _init_audio_tokens(self, _processor)
 
         self.ATTR_NAME_TO_MODALITY.update(
             {

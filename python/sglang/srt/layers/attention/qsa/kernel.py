@@ -9,9 +9,11 @@ import triton
 import triton.language as tl
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
+from sglang.srt.utils import is_cuda, is_hip, is_npu
 
 _is_npu = is_npu()
+_is_cuda = is_cuda()
 
 _FLASHINFER_GVR2_CCS = frozenset({(10, 0), (10, 3), (10, 7)})
 _FLASHINFER_GVR2_SUPPORTED_K = frozenset({512})
@@ -141,12 +143,9 @@ def qsa_fast_topk(
                 dsa_graph_safe=True,
                 row_starts=starts,
             )
-        if topk == 512:
-            # Prefer the JIT kernel: it ships with the sglang python package,
-            # so top-k 512 works regardless of the installed sgl_kernel version.
-            from sglang.kernels.ops.attention.fast_topk import fast_topk
-
-            return fast_topk(logits, lengths, topk=512, row_starts=starts)
+        # ROCm's AOT fast_topk_v2 only supports k=2048.
+        if _is_cuda or topk == 512:
+            return topk_unfused_v2(logits, lengths, topk, row_starts=starts)
 
         from sgl_kernel import top_k as top_k_module
 
@@ -207,10 +206,8 @@ def qsa_fast_topk_zero_start(
             return topk_fn(
                 logits, lengths_i32, topk, compress_ratio=1, backend="gvr_2"
             )[0]
-        if topk == 512:
-            from sglang.kernels.ops.attention.fast_topk import fast_topk
-
-            return fast_topk(logits, lengths_i32, topk=512, row_starts=None)
+        if _is_cuda or topk == 512:
+            return topk_unfused_v2(logits, lengths_i32, topk, row_starts=None)
     return qsa_fast_topk(logits, torch.zeros_like(lengths_i32), lengths_i32, topk=topk)
 
 

@@ -59,11 +59,20 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.auto_loader import AutoWeightsLoader, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.multimodal.packed_pixels import (
+    get_packed_pixel_spec,
+    unpack_pixel_patches,
+)
+from sglang.srt.multimodal.transport.cuda_ipc import (
+    CUDA_IPC_FEATURE_COPY_EVENT_KEY,
+    CudaIpcTensorTransportProxy,
+)
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 from sglang.srt.utils import get_device
 from sglang.srt.utils.custom_op import direct_register_custom_op
 
@@ -117,6 +126,8 @@ def _resolve_attention_backend_model_cls(config: PretrainedConfig):
     )
     if model_cls is not None:
         return model_cls
+    if not get_model().trust_remote_code:
+        return None
 
     auto_map = getattr(config, "auto_map", {}) or {}
     for key in ("AutoModel", "AutoModelForCausalLM"):
@@ -623,7 +634,7 @@ class TransformersBase(nn.Module):
                 self.model: PreTrainedModel = AutoModel.from_config(
                     self.config,
                     torch_dtype=torch.get_default_dtype(),
-                    trust_remote_code=True,
+                    trust_remote_code=get_model().trust_remote_code,
                 )
         else:
             raise ValueError(
@@ -1461,6 +1472,53 @@ class MultiModalMixin:
             output = output.reshape(-1, output.shape[-1])
         return output
 
+    @staticmethod
+    def _prepare_mm_item(
+        item: MultimodalDataItem, target_device: Optional[torch.device]
+    ) -> bool:
+        """Order pending host copies and reconstruct deferred CUDA IPC proxies.
+
+        Returns True only when this call reconstructed ``item.feature`` from a
+        ``CudaIpcTensorTransportProxy``, so callers offload only features owned
+        by this path.
+        """
+        pending_copy = (
+            item.model_specific_data.pop(CUDA_IPC_FEATURE_COPY_EVENT_KEY, None)
+            if isinstance(item.model_specific_data, dict)
+            else None
+        )
+        if pending_copy is not None:
+            pending_copy.synchronize()
+        if not item.has_cuda_ipc_proxy():
+            return False
+        reconstructed_feature = isinstance(item.feature, CudaIpcTensorTransportProxy)
+        if target_device is not None and target_device.type == "cuda":
+            device_index = (
+                target_device.index
+                if target_device.index is not None
+                else torch.cuda.current_device()
+            )
+        else:
+            device_index = (
+                torch.cuda.current_device() if torch.cuda.is_available() else 0
+            )
+        item.reconstruct(device_index)
+        return reconstructed_feature
+
+    @staticmethod
+    def _offload_reconstructed_feature(item: MultimodalDataItem) -> None:
+        """Move a newly reconstructed CUDA feature to host while keeping metadata."""
+        feature = item.feature
+        if not (isinstance(feature, torch.Tensor) and feature.is_cuda):
+            return
+        stream = torch.cuda.current_stream(feature.device)
+        feature.record_stream(stream)
+        item.feature = feature.to("cpu", non_blocking=True)
+        copy_event = torch.cuda.Event()
+        copy_event.record(stream)
+        item.model_specific_data[CUDA_IPC_FEATURE_COPY_EVENT_KEY] = copy_event
+        mm_schedule.host_offload_event = copy_event
+
     def _encode_modality_items(
         self, modality_name: str, items: list[MultimodalDataItem]
     ) -> torch.Tensor:
@@ -1469,16 +1527,35 @@ class MultiModalMixin:
         target_dtype, target_device = self._get_modality_dtype_device(modality_name)
         outputs = []
         for item in items:
-            kwargs = self._cast_mm_value(
-                dict(item.model_specific_data),
-                dtype=target_dtype,
-                device=target_device,
-            )
-            feature = self._cast_mm_value(
-                item.feature,
-                dtype=target_dtype,
-                device=target_device,
-            )
+            reconstructed = self._prepare_mm_item(item, target_device)
+            try:
+                packed_spec = get_packed_pixel_spec(item)
+                kwargs_data = {
+                    key: value
+                    for key, value in item.model_specific_data.items()
+                    if not key.startswith("_sglang_")
+                }
+                kwargs = self._cast_mm_value(
+                    kwargs_data,
+                    dtype=target_dtype,
+                    device=target_device,
+                )
+                if packed_spec is not None:
+                    feature = unpack_pixel_patches(
+                        item.feature,
+                        packed_spec,
+                        device=target_device,
+                        dtype=target_dtype,
+                    )
+                else:
+                    feature = self._cast_mm_value(
+                        item.feature,
+                        dtype=target_dtype,
+                        device=target_device,
+                    )
+            finally:
+                if reconstructed:
+                    self._offload_reconstructed_feature(item)
             if _encoder_accepts_feature_kwarg(encoder, feature_kwarg):
                 kwargs[feature_kwarg] = feature
                 result = encoder(**kwargs)
@@ -1533,35 +1610,51 @@ class MultiModalMixin:
                 if mm_input is None:
                     continue
                 for item in mm_input.mm_items or []:
-                    for key, value in (item.model_specific_data or {}).items():
-                        if isinstance(value, torch.Tensor):
-                            value = value.to(device=target_device)
-                        if key not in kwargs:
-                            kwargs[key] = value
-                        elif isinstance(value, torch.Tensor) and isinstance(
-                            kwargs[key], torch.Tensor
-                        ):
-                            kwargs[key] = torch.cat([kwargs[key], value], dim=0)
-                    if item.feature is not None:
-                        feature_key = self._mm_feature_kwarg.get(
-                            item.modality.name.lower(), "pixel_values"
-                        )
-                        feature = item.feature
-                        if isinstance(feature, torch.Tensor):
-                            feature = feature.to(device=target_device)
-                            if feature.dim() == 5:
-                                pending_5d_features.setdefault(feature_key, []).append(
-                                    feature
-                                )
+                    reconstructed = self._prepare_mm_item(item, target_device)
+                    try:
+                        for key, value in (item.model_specific_data or {}).items():
+                            if key.startswith("_sglang_"):
                                 continue
-                        if feature_key not in kwargs:
-                            kwargs[feature_key] = feature
-                        elif isinstance(feature, torch.Tensor) and isinstance(
-                            kwargs[feature_key], torch.Tensor
-                        ):
-                            kwargs[feature_key] = torch.cat(
-                                [kwargs[feature_key], feature], dim=0
+                            if isinstance(value, torch.Tensor):
+                                value = value.to(device=target_device)
+                            if key not in kwargs:
+                                kwargs[key] = value
+                            elif isinstance(value, torch.Tensor) and isinstance(
+                                kwargs[key], torch.Tensor
+                            ):
+                                kwargs[key] = torch.cat([kwargs[key], value], dim=0)
+                        if item.feature is not None:
+                            feature_key = self._mm_feature_kwarg.get(
+                                item.modality.name.lower(), "pixel_values"
                             )
+                            packed_spec = get_packed_pixel_spec(item)
+                            if packed_spec is not None:
+                                feature = unpack_pixel_patches(
+                                    item.feature,
+                                    packed_spec,
+                                    device=target_device,
+                                )
+                            else:
+                                feature = item.feature
+                            if isinstance(feature, torch.Tensor):
+                                if feature.device != target_device:
+                                    feature = feature.to(device=target_device)
+                                if feature.dim() == 5:
+                                    pending_5d_features.setdefault(
+                                        feature_key, []
+                                    ).append(feature)
+                                    continue
+                            if feature_key not in kwargs:
+                                kwargs[feature_key] = feature
+                            elif isinstance(feature, torch.Tensor) and isinstance(
+                                kwargs[feature_key], torch.Tensor
+                            ):
+                                kwargs[feature_key] = torch.cat(
+                                    [kwargs[feature_key], feature], dim=0
+                                )
+                    finally:
+                        if reconstructed:
+                            self._offload_reconstructed_feature(item)
 
             for feature_key, tensors in pending_5d_features.items():
                 max_patches = max(t.shape[1] for t in tensors)

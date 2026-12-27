@@ -145,14 +145,16 @@ class TestQsaTopkGvr2Dispatch(CustomTestCase):
         self.assertIs(out, exp)
         self.assertEqual((mins, gcalls[0]["backend"]), ([512], "gvr_2"))
 
-    def test_fallbacks_to_jit_fast_topk_when_gvr2_ineligible(self):
+    def test_fallbacks_to_topk_v2_when_gvr2_ineligible(self):
         ln, exp, jcalls = (
             torch.full((4,), 1024, dtype=I32),
             torch.full((4, 512), 7, dtype=I32),
             [],
         )
-        fmod = ModuleType("sglang.kernels.ops.attention.fast_topk")
-        fmod.fast_topk = lambda *a, **k: jcalls.append(k) or exp
+
+        def fake_v2(_logits, _lens, topk, *, row_starts=None):
+            jcalls.append({"topk": topk, "row_starts": row_starts})
+            return exp
 
         def forbid(*a, **k):
             raise AssertionError("gvr_2 unexpected")
@@ -167,12 +169,12 @@ class TestQsaTopkGvr2Dispatch(CustomTestCase):
             ("chk_false", _Fake((4, 1024)), (10, 3), False, lambda *a, **k: False),
             ("no_chk", _Fake((4, 1024)), (10, 3), False, None),
         ]
-        mods = {"sglang.kernels.ops.attention.fast_topk": fmod}
         for name, lg, cc, hip, chk in cases:
             jcalls.clear()
             with (
                 self.subTest(case=name),
-                self._env(cc=cc, hip=hip, gvr2=(forbid, chk), mods=mods),
+                self._env(cc=cc, hip=hip, gvr2=(forbid, chk)),
+                mock.patch.object(qk, "topk_unfused_v2", fake_v2),
             ):
                 self.assertFalse(qk.can_use_flashinfer_gvr2_topk(lg, ln, 512))
                 out = qk.qsa_fast_topk_zero_start(lg, ln, topk=512)
