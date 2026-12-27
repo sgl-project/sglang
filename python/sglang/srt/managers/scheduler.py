@@ -7489,7 +7489,12 @@ class Scheduler(
             return
         if is_prefill:
             self.total_prefill_busy_us += step_us
-            self.total_prefill_uncached_tokens += batch.extend_num_tokens
+            uncached_tokens = batch.extend_num_tokens
+            if mode.is_mixed():
+                # mix_with_running adds one extend token per running decode row;
+                # those are decode work, not uncached prefill input.
+                uncached_tokens -= len(batch.mix_running_indices_cpu)
+            self.total_prefill_uncached_tokens += uncached_tokens
             self.total_prefill_attention_pairs += _prefill_attention_pairs(batch)
             self.total_prefill_steps += 1
         else:
