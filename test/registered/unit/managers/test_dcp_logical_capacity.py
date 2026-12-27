@@ -9,6 +9,7 @@ import torch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
+from sglang.srt.mem_cache.kv.alloc.demand import PrefillWrite
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -28,6 +29,7 @@ def make_configurator(*, is_hybrid_swa=False, is_draft_worker=False):
     configurator = KVCacheConfigurator.__new__(KVCacheConfigurator)
     configurator.is_hybrid_swa = is_hybrid_swa
     configurator.is_draft_worker = is_draft_worker
+    configurator.token_to_kv_pool = None
     configurator.use_mla_backend = False
     configurator.model_config = NS(hf_config=NS(architectures=["LlamaForCausalLM"]))
     return configurator
@@ -80,7 +82,7 @@ def make_worker(dcp_size):
     runner = ModelRunner.__new__(ModelRunner)
     runner.enable_hisparse = False
     runner.server_args = NS(dcp_size=dcp_size)
-    runner.kv_cache_configurator = make_configurator()
+    runner.kv_loc_space_scale = make_configurator().loc_space_scale
     runner.is_hybrid_swa = False
     runner.max_total_num_tokens = PHYSICAL
     runner.max_running_requests = 64
@@ -181,10 +183,13 @@ class TestDcpLogicalCapacity(CustomTestCase):
                 self.assertEqual(info[4:6], expected)
                 self.assertTrue(
                     budget.can_allocate_prefill(
-                        paged_input=budget.ceil_paged_tokens(info[5]) + page_size,
-                        extend_input_len=info[5],
-                        max_new_tokens=0,
-                        chunk_limit=None,
+                        budget.price(
+                            PrefillWrite(
+                                extend_input_len=info[5],
+                                max_new_tokens=0,
+                                chunk_limit=None,
+                            )
+                        )
                     )
                 )
 
@@ -206,10 +211,14 @@ class TestDcpLogicalCapacity(CustomTestCase):
         self.assertEqual(runner.logical_max_total_num_tokens, 64 * 8)
 
         # Draft sizes already carry loc_space_scale; SWA never widens.
-        runner.kv_cache_configurator = make_configurator(is_draft_worker=True)
+        runner.kv_loc_space_scale = make_configurator(
+            is_draft_worker=True
+        ).loc_space_scale
         self.assertEqual(runner.logical_max_total_num_tokens, 64)
         runner.is_hybrid_swa = True
-        runner.kv_cache_configurator = make_configurator(is_hybrid_swa=True)
+        runner.kv_loc_space_scale = make_configurator(
+            is_hybrid_swa=True
+        ).loc_space_scale
         runner.full_max_total_num_tokens = 32
         runner.swa_max_total_num_tokens = 16
         self.assertEqual(runner.logical_max_total_num_tokens, 64)

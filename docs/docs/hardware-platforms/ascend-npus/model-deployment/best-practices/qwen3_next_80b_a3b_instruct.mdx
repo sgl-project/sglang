@@ -98,7 +98,7 @@ export ZBCCL_ENABLE_GRAPH=1
 export ZBCCL_LOCAL_MEM_SIZE=60416
 export ZBCCL_NPU_ALLOC_CONF=use_vmm_for_static_memory:True
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \
@@ -210,7 +210,7 @@ export ZBAL_ENABLE_GRAPH=1
 export ZBAL_HCCL_OP=allreduce,_allgather_base,allgather,broadcast,scatter,reduce_scatter,_reduce_scatter_base,alltoall_base
 export ZBAL_NPU_ALLOC_CONF=use_vmm_for_static_memory:True
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \
@@ -326,7 +326,7 @@ export ZBCCL_ENABLE_GRAPH=1
 export ZBCCL_LOCAL_MEM_SIZE=60416
 export ZBCCL_NPU_ALLOC_CONF=use_vmm_for_static_memory:True
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \

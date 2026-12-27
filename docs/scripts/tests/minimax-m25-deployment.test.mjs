@@ -50,7 +50,7 @@ test('A2 quotes both editable directories and refuses incomplete or multiline pa
   for (const input of [
     { modelPath: '' }, { modelPath: 'relative/model' }, { modelPath: '/models/main\nextra' },
     { tokenizerPath: '' }, { tokenizerPath: 'relative/tokenizer' }, { tokenizerPath: '/models/tokenizer\nextra' },
-  ]) assert.doesNotMatch(build({ hardware: 'a2', ...input }), /python3? -m sglang\.launch_server/);
+  ]) assert.doesNotMatch(build({ hardware: 'a2', ...input }), /(?:python3? -m sglang\.launch_server|sglang serve)/);
 });
 
 test('switching through A2 preserves A3 and restores a valid NVIDIA count', () => {
