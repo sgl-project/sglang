@@ -1,6 +1,6 @@
 """Fast input-logprob path must match the log-softmax reference.
 
-The fast path (SGLANG_ENABLE_FAST_INPUT_LOGPROBS) computes token / top-k /
+The fast path computes token / top-k /
 token-ids logprobs directly from logits with a per-row logsumexp normalizer,
 never materializing the full-vocab log-softmax. Same math, so results must
 agree with the reference path to floating-point tolerance, with identical
@@ -19,11 +19,10 @@ from sglang.srt.layers.logprob_processor import (
     get_token_ids_logprobs_chunk,
 )
 from sglang.srt.utils.device import is_pin_memory_available
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 VOCAB = 11
@@ -85,8 +84,7 @@ def _build_batch(seq_specs, dtype, vocab=VOCAB):
 
 def _run(proc, batch, fast, chunk_size):
     pruned_states, sample_indices, input_logprob_indices, t2s, metadata = batch
-    proc.enable_logprobs_chunk = chunk_size is not None
-    proc.logprobs_chunk_size = chunk_size if chunk_size is not None else 10**9
+    proc.logprobs_chunk_size = chunk_size or 0
     proc.enable_fast_input_logprobs = fast
 
     def get_logits_fn(states, lm_head, logits_metadata, **kwargs):

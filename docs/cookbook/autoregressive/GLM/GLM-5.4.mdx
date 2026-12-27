@@ -1,0 +1,563 @@
+---
+title: GLM-5.4
+description: "Deploy GLM-5.4 with SGLang — Z.ai's 744B LoopLM multimodal Mixture-of-Experts model with 1M context, dual-bank MLA + DSA sparse attention, and built-in MTP on NVIDIA Blackwell and Hopper GPUs, AMD Instinct MI350X and MI355X, Google Cloud TPU7x, and T-HEAD Zhenwu M890 and Zhenwu 810E PPUs."
+canonical: https://cookbook.sglang.io/autoregressive/GLM/GLM-5.4
+tag: NEW
+modalities: [text]
+capabilities: [vlm, mllm, video-understanding, moe, reasoning, tool-calling]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+## Deployment
+
+<a id="install" />
+
+<Accordion title="Install SGLang">
+
+Choose your hardware in the selector. On NVIDIA, AMD, and TPU7x, the **Docker** tab generates a complete `docker run` command for the host. The **Python** tab provides the command to run inside the matching container.
+
+- **NVIDIA Blackwell and Hopper** use `lmsysorg/sglang:glm-5.4` on `linux/amd64` or `linux/arm64`. The image bundles `sgl-router`, FlashInfer `0.7.8`, `transformers >= 5.26.0`, and `sgl-deep-gemm >= 0.3.0` for Blackwell MegaMoE. When upgrading `sgl-deep-gemm` from `0.2.9` to `0.3.0`, set `SGLANG_DG_CACHE_DIR` to a clean directory to recompile cached JIT artifacts.
+- **AMD Instinct MI350X and MI355X** use `lmsysorg/sglang-rocm:glm-5.4`. Select **Single Node** on an eight-GPU host. Both strategies use AITER and Triton DSA.
+- **Google Cloud TPU7x** uses `lmsysorg/sglang-tpu:glm-5.4`. Run the command on both hosts of the `2x2x2` slice with distinct node ranks and the same host 0 address. With a source installation of `sglang-torchtpu` that supports GLM LoopLM, you can also launch directly with `MODEL_PATH=<checkpoint> python3 -m benchmark.tpu.launch_server --config recipe/configs/glm_loop/coloc_c32.py`.
+- **T-HEAD Zhenwu M890 and Zhenwu 810E** use PPU SDK 2.2.2. Pull the image with `docker pull lmsysorg/sglang-ppu:glm-5.4` and launch it with `--privileged --network host --ipc=host --pids-limit=-1`. On Podman, omit `--shm-size` when using host IPC. Mount the [persistent caches](#ppu-caches) and run the **Python** command inside the container.
+
+See [Install SGLang](/docs/get-started/install) for host driver and container toolkit setup.
+
+</Accordion>
+
+Choose your hardware, checkpoint, deployment mode, and strategy. NVIDIA and PPU recipes use automatic parser detection. AMD and TPU7x recipes specify `glm45` for reasoning and `glm47` for tool calls.
+
+- **Low Latency** (`TP8`, `TP4`, `TP16`, or `4D TP4`) — minimizes per-token decode latency (TPOT) for interactive chat, coding, and single-agent reasoning.
+- **High Throughput** (`DEP8`, `DEP4`, `DEP16`, `WideEP16`, or `4D DEP4`) combines DP-Attention and expert parallelism for concurrent requests. On Zhenwu 810E, select DEP16 with DeepEP and EAGLE (3/1/4).
+- **Long Context** uses prefill context parallelism or pipeline parallelism; tested active context depends on hardware HBM and KV dtype (`991K` on Blackwell MXFP8, native `1M` on Blackwell NVFP4, `~256K–320K` on 8x H200 FP8, up to `964K` in `fp8_e4m3` KV or `578K` KV pool in `bfloat16` KV on single-node Zhenwu M890 MXFP4-FP8, `1M` in `1.80M` `bfloat16` KV on two-node M890 FP8 PP3, and up to `100K–120K` input in `128K` `bfloat16` KV on 16x Zhenwu 810E W8A8 INT8).
+- **PD Prefill / PD Decode / PD Router** — disaggregated `4P + 4D` serving behind `sgl-router` on 8x B300 (NIXL for MXFP8, Mooncake for NVFP4) and 2x4 GB300 (cross-tray Mooncake RDMA). On 6x8 Zhenwu M890, choose `4P + 1D WideEP16` or `4P + 2D DEP8` over 400G RoCE with Mooncake.
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/zai-org/glm-5.4.jsx";
+import { benchmarks } from "/src/snippets/configs/zai-org/glm-5.4-benchmarks.jsx";
+
+<Deployment config={config} benchmarks={benchmarks} />
+
+The selector covers **81 recipes** across 11 hardware choices. **60 Verified** and **21 Not Verified** badges reflect checks for each specific recipe and workload.
+
+- **8x B300 and 4x / 2x4 GB300** passed full GSM8K (1,319 questions, 100% natural stop) and P50 throughput and latency checks on a pre-release SGLang build across all 21 MXFP8 recipes. Long Context also passed RULER2 256K and 991K three-needle recall.
+- **NVFP4 on B300 and GB300** adds 21 verified recipes and 17 benchmark cards measured on a pre-release SGLang build (`SGLang pre-release`). The four router selections share the paired workers’ results. Full GSM8K results are available for B300 TP8 and DEP8.
+- **8x H200** passed full GSM8K on TP8 and 256 GSM8K questions on DEP8 with Block-128 FP8 on a pre-release SGLang build. TP8 + PCP8 verification covers serving and latency at 128K and 256K only.
+- **TPU7x** verification covers the colocated DEP16 Python recipe at concurrency 32 and 64. The Docker wrapper has not been validated separately.
+- **Zhenwu M890** verification covers 12 recipes on PPU SDK 2.2.2. Single-node MXFP4-FP8 DEP8 passed full GSM8K (97.42% on 1,319 questions, 100% natural stop) and AIME 2025 (30/30). Checks across the platform included 4K–1M independent-prefix NIAH, 14/14 protocol and image/MP4 video checks, clean-container smoke checks, and a 2,000-request six-node Mooncake PD soak.
+- **Zhenwu 810E** verification covers both W8A8 INT8 recipes on PPU SDK 2.2.2 with real `RadixArk/GLM-5.4-INT8` weights. `DEP16 + DeepEP + EAGLE (3/1/4)` (`1.98M` aggregate BF16 KV) passed full GSM8K (97.57% on 1,319 questions, T=1.0, 100% natural stop, 0 leaks), concurrency 24 and 32 checks, and 14/14 protocol and image/MP4 video checks. `TP16 + EP16 + Interleave CP16 + INT8 MegaMoE` (`128K` BF16 KV pool) passed 14/14 protocol/VLM checks, GSM8K-200 (99.50%), cold 64K/100K/120K prompts (`~28K` output reserve at 100K; `~8K` at 120K), and 32K–120K independent-prefix NIAH (4/4).
+
+**Not Verified** covers the B200, GB200, H100, MI350X, and MI355X recipes.
+
+## Playground
+
+Customize parallelism, MoE dispatch/runner backends, MTP draft depth, CUDA graph capture limits, host HiCache policy, `/v1/responses` state storage, or Prometheus metrics on top of the active Deployment selection. Any non-inherited override switches the command into user-customized (`Not Verified`) mode and highlights added or removed flags:
+
+import { Playground } from "/src/snippets/_playground.jsx";
+
+<Playground config={config} />
+
+## 1. Model introduction
+
+**GLM-5.4** is Z.ai's natively multimodal **LoopLM Mixture-of-Experts (MoE)** model (`GlmLoopForConditionalGeneration`, `model_type: "glm_loop"`), designed for long-horizon reasoning, agentic tool use, coding, and vision-video understanding:
+
+- **LoopLM parameter-shared backbone**: **~744B** target parameters (**~754B** including the built-in 1-layer NextN MTP draft module at physical layer 78), with **~42B** physical active parameters (**~56B** compute-equivalent active parameters across the expanded pass). Its **78 physical decoder layers** (`26` prelude + `28` loop + `24` coda) execute with `loop_cycles = 2` as **106 effective layer slots** (`26 + 2 × 28 + 24`), blending Cycle 1 outputs via learned per-token damp gates.
+- **Dual-bank MLA + DeepSeek Sparse Attention (DSA)**: Multi-head Latent Attention (`64` query heads, `kv_lora_rank = 512`, `q_lora_rank = 2048`, interleaved MRoPE `[8, 12, 12]`, `rope_theta = 8,000,000`) with DSA Top-K (`index_topk = 2,048`) across all layers. Cycle 1 reuses Cycle 0's sparse Top-K indices while attending over both Cycle 0's full-context KV bank and Cycle 1's **128-token sliding-window (`loop_swa_window = 128`)** KV bank.
+- **Sparse MoE & native multimodal encoder**: The first 3 physical layers use dense SwiGLU MLPs (`intermediate_size = 12,288`); the remaining 75 physical layers route each token to **8 of 256 routed experts** plus **1 shared expert** (`moe_intermediate_size = 2,048`, FP32 sigmoid `noaux_tc` routing). A 24-layer vision transformer (`glm_loop_vision`, `image_size = 448`, `patch_size = 14`, `spatial_merge_size = 2`, `temporal_patch_size = 2`) processes both images and video natively.
+- **Context & generation defaults**: Native **1,048,576-token (1M)** context (`vocab_size = 154,880`). Thinking is enabled by default (`reasoning_effort = "max"`), with checkpoint sampling defaults `temperature = 1.0` and `top_p = 0.95`.
+
+<table className="w-full text-sm">
+  <colgroup>
+    <col style={{ width: "28%" }} />
+    <col style={{ width: "16%" }} />
+    <col style={{ width: "16%" }} />
+    <col style={{ width: "40%" }} />
+  </colgroup>
+  <thead>
+    <tr>
+      <th className="text-left">Checkpoint</th>
+      <th className="text-left">Precision</th>
+      <th className="text-right">Footprint</th>
+      <th className="text-left">Target platforms &amp; notes</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><a href="https://huggingface.co/zai-org/GLM-5.4"><code>zai-org/GLM-5.4</code></a></td>
+      <td>MXFP8 (<code>1x32 UE8M0</code>)</td>
+      <td className="text-right">~727 GiB</td>
+      <td>Default checkpoint for NVIDIA Blackwell (B300, GB300, B200, GB200) and AMD Instinct MI350X and MI355X. Includes the NextN MTP head.</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/RadixArk/GLM-5.4-NVFP4"><code>RadixArk/GLM-5.4-NVFP4</code></a></td>
+      <td>NVFP4 (W4A4)</td>
+      <td className="text-right">~434 GiB</td>
+      <td>ModelOpt mixed NVFP4 weights with a built-in NextN MTP head for NVIDIA Blackwell B300, GB300, B200, and GB200. Fits on one 4x GB200 tray.</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/zai-org/GLM-5.4-FP8"><code>zai-org/GLM-5.4-FP8</code></a></td>
+      <td>FP8 (Block-128)</td>
+      <td className="text-right">~705 GiB</td>
+      <td>Recommended for NVIDIA Hopper (8x H200 single node, 2x8 H100 multi-node) with <code>flashmla_sparse</code> and Google Cloud TPU7x (<code>2x2x2</code>, 8 chips / 16 TensorCores) with Pallas sparse MLA; also runs natively on 8x / 2x8 Zhenwu M890.</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/RadixArk/GLM-5.4-MXFP4-FP8"><code>RadixArk/GLM-5.4-MXFP4-FP8</code></a></td>
+      <td>MXFP4 + Per-Channel FP8</td>
+      <td className="text-right">~384 GiB</td>
+      <td>Recommended for T-HEAD Zhenwu M890 (MXFP4 routed experts + offline Per-Channel FP8 dense/attention/indexer/shared experts, <code>-45.5%</code> footprint); includes built-in NextN MTP head.</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/RadixArk/GLM-5.4-INT8"><code>RadixArk/GLM-5.4-INT8</code></a></td>
+      <td>W8A8 Per-Channel INT8</td>
+      <td className="text-right">~705 GiB</td>
+      <td>For 16x Zhenwu 810E with 96 GiB HBM per card. Uses per-channel INT8 weights and dynamic per-token INT8 activations in <code>compressed-tensors</code> format. Includes the NextN MTP head.</td>
+    </tr>
+  </tbody>
+</table>
+
+## 2. Configuration tips
+
+### Automatic GLM-5.4 runtime defaults on NVIDIA
+
+SGLang's `glm_loop` configuration hooks automatically resolve model-specific settings so launch commands stay minimal:
+
+- **Context length & KV layout**: Omit `--context-length` unless intentionally capping memory; SGLang reads `1,048,576` from `config.json`, sets `--attention-backend dsa` and `--page-size 64`, and sizes the Cycle 1 sliding-window pool with `--swa-full-tokens-ratio 0.1` (`0.15` on 4P prefill workers).
+- **Platform KV dtype & DSA kernels**: `--kv-cache-dtype auto` selects `fp8_e4m3` on Blackwell (`SM100`/`SM103`) and non-disaggregated Hopper (`SM90`). Blackwell pairs `fp8_e4m3` KV with `prims_ts` prefill (on `SM103` when rank-local heads `>= 64` outside CP/decode) or `trtllm` prefill/decode, and `flashinfer_trtllm_mxfp8_decode` MoE on MXFP8 with `EP=1`. Hopper pairs `fp8_e4m3` KV with `flashmla_sparse` for both prefill and decode.
+- **MoE DP-Attention flags**: Passing `--moe-a2a-backend megamoe` on Blackwell DP-Attention (`--attn-dp-size > 1`) automatically enables `--moe-runner-backend deep_gemm`, `--moe-dense-tp-size 1`, and `--enable-dp-lm-head`. On Hopper `--moe-a2a-backend deepep`, keep `--moe-dense-tp-size 1 --enable-dp-lm-head` explicit and cap per-rank decode batch size within DeepEP's dispatch token budget (`--cuda-graph-max-bs-decode 20` with `--max-running-requests 160` on 8x H200 `DEP8`, or `320` on 2x8 H100 `DEP16`).
+- **CUDA graph auto-sizing**: For `pp_size = 1`, SGLang enables `breakable` prefill CUDA graphs by default (including interleave `--enable-prefill-cp`) and raises `cuda_graph_max_bs_prefill` to `min(chunked_prefill_size // attn_dp_size, 32768)` and `cuda_graph_max_bs_decode` to `min(ceil(max_running_requests / (attn_dp_size * pp_size)), 512)` unless explicitly overridden (such as `--cuda-graph-max-bs-prefill 8192` on 8x H200 `TP8` to fit 141 GB HBM, or `16384` on selected GB300 `TP8` / `4P` recipes). Keep `max_running_requests <= cuda_graph_max_bs_decode × attn_dp_size` so decode never spills into eager fallback.
+
+### Speculative decoding, caching, routing, and determinism
+
+- **Built-in NextN MTP (`--speculative-algorithm EAGLE`)**: Loads the in-checkpoint draft layer without a separate `--speculative-draft-model-path` and locks `--speculative-eagle-topk 1` (`topk > 1` is rejected by validation). MegaMoE DP-Attention defaults to **5 steps (`5/1/6`)**, which outperforms 3 steps across high-concurrency DP batches; pure TP defaults to **3 steps (`3/1/4`)**, while GB300 `TP4`/`TP8` and long-context recipes explicitly pass `--speculative-num-steps 5` where extra HBM bandwidth favors deeper drafting. Single-tray `4x GB300` MXFP8 Long Context omits EAGLE so full `>= 1M` KV slots (`1.09M` tokens) fit comfortably on 4 GPUs at `--mem-fraction-static 0.89`.
+- **NVFP4 on Blackwell** uses `modelopt_mixed` from the checkpoint configuration. Omit `--quantization`. Verified B300 and GB300 recipes use five MTP steps (`5/1/6`), including single-tray GB300 Long Context. For TP8 NVFP4, optionally set `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1` and measure latency with your workload.
+- **Persistent JIT & autotune caches**: Mount a persistent host directory at `$HOME/.cache/sglang/jit` inside the container (and preserve `SGLANG_CACHE_DIR` across container restarts). Without a warm JIT cache, the first request exceeding `512K` tokens incurs a one-time DeepGEMM kernel compilation pause, and cold FlashInfer autotuning adds `~5–8 min` on initial startup. Warm-JIT `991,232`-token 3-needle exact-recall TTFTs measure `46.93 s` on `2x4 GB300` `TP8 + PCP8`, `49.05 s` on `8x B300` `TP8 + PCP8`, and `59.96 s` on single-tray `4x GB300` `TP4 + PCP4`. Send one warm-up request with `temperature > 0` before latency-sensitive traffic to compile sampling kernels ahead of time.
+- **High-concurrency DP-aware `sgl-router` & PD operational settings**: When fronting high-concurrency `DEP4`/`DEP8` workers (`32K/2K` at `C = 384–512`), pass `--request-timeout-secs 1800 --stream-idle-timeout-secs 1800 --stale-request-timeout-secs 1800 --disable-circuit-breaker` on `sgl-router` so deep prefill queues never trip the default `180 s` stream-idle timeout or circuit breaker; single-node `DEP4`/`DEP8` workers omit `--kv-events-config` by default and require adding `--load-publish-endpoint auto --kv-events-config` if KV-event-driven cache routing is desired. On dual-port InfiniBand hosts where secondary port-1 rails (`ibp*p1`) are inactive, bind active rails via `--disaggregation-ib-device <active-ib-ports>` with `MOONCAKE_LOCAL_HOSTNAME=<host-ip>` and `SGLANG_HOST_IP=<host-ip>`, and export `SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=900` (engine recommends `>= 600`) for heavy `32K` `C >= 512` PD queueing (see [Section 3.4](#3-4-prefill-decode-disaggregation-and-dp-aware-routing)).
+- **Deterministic `> 2,048`-token greedy evaluation**: Default `sgl-kernel` DSA Top-K can exhibit tie-break jitter once sequence length crosses `index_topk = 2,048`. For reproducible greedy evaluations above 2K tokens, set `SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC=1` and pass **both** `--dsa-topk-backend flashinfer` and `--speculative-dsa-topk-backend flashinfer` (resolved independently for target and draft workers).
+- **Optional host HiCache**: Default non-TPU7x recipes keep host HiCache disabled; toggle **HiCache** in [Playground](#playground) (or pass `--enable-hierarchical-cache` manually; see [Section 3.5](#3-5-hierarchical-kv-cache-and-external-linker)). When sizing manually, `--hicache-size` is specified **per rank in decimal GB** (`128` GB/rank = `1,024 GB` across 8 ranks on 8x B300; `144` GB/rank = `576 GB/tray` across 4 ranks on GB300 trays with 955 GiB Grace memory).
+
+### T-HEAD Zhenwu M890 and Zhenwu 810E tuning
+
+- **Mandatory `--page-size 64`**: Keep `--page-size 64` on T-HEAD Zhenwu PPU to avoid `fp8_paged_mqa_logits` corruption at `PAGE_KV=32`.
+- **Zhenwu M890 MegaMoE** — Keep `SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS=3` for SAIL MegaMoE. The image bundles `deep_gemm 1.1.0+v1.2.0` with `global_num_tokens` tiling for uneven prefill. The offline per-channel FP8 weights in `RadixArk/GLM-5.4-MXFP4-FP8` enable `GEMM_NT_F8F8BF16_CHANNEL` and `fused_fp8_down_proj` by default. Set `SGLANG_SAIL_FP8_BLOCK128_TO_CHANNEL=1` only for raw Block-128 FP8 weights.
+- **Zhenwu M890 context, KV choice, and Low Latency modes** — For Long Context (`SP-MoE TP8+EP8 + Interleave PCP8`), choose **`--kv-cache-dtype bfloat16`** (`578K` KV slots; tested up to `256K` input with `>300K` KV headroom, optionally with `--dsa-prefill-backend flashmla_sparse_q8`) as the prefill-latency baseline when the request fits, and **`--kv-cache-dtype fp8_e4m3`** (`992K` KV slots on `SP-MoE + PCP8` or `1.06M` on `TP8 + PCP8`; tested up to `964K` / ~1M input with `~28K` reserved output budget) when capacity or single-node 1M context is the constraint. For Low Latency, use plain **`TP8` + EAGLE** (`SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1`) for single-stream decode interactivity, and **`TP8 + Interleave PCP8`** with `--chunked-prefill-size 8192 --cuda-graph-backend-prefill breakable` and `SGLANG_OPT_DEEPGEMM_MEGA_GATE=1` for short-prompt TTFT. On single-node `DEP8`, use `--kv-cache-dtype fp8_e4m3 --dsa-prefill-backend flashmla_sparse_q8 --dsa-decode-backend flashmla_sparse_q8` for `8.36M` HBM KV tokens, or Decode HiSparse on SDK 2.2.2+ (`--disable-radix-cache --enable-hisparse --hisparse-config '{"top_k":2048,"device_buffer_size":4096,"host_to_device_ratio":6}' --hicache-io-backend direct`) for `15.69M` KV tokens per node.
+- **Zhenwu 810E W8A8 INT8** — Use `RadixArk/GLM-5.4-INT8` with `--quantization w8a8_int8` in `lmsysorg/sglang-ppu:glm-5.4` (SAIL INT8 GEMM `gemm_nt_i8i8bf16`, INT8 DSA indexing, and `flashmla_sparse` with `bfloat16` KV). Keep `--disable-custom-all-reduce --disable-prefill-cuda-graph --disable-overlap-schedule` and `SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0`. For **High Throughput**, `DEP16 + DeepEP + EAGLE (3/1/4)` allocates `123,776` BF16 KV tokens per rank (`1.98M` aggregate) with `--max-running-requests 32` and `--cuda-graph-max-bs-decode 16` (verified on real weights at concurrency `24` and `32`, full `GSM8K 97.57%`, and `14/14` protocol/VLM checks). For **Long Context**, `TP16 + EP16 + Interleave CP16 + INT8 MegaMoE` allocates `128,064` full (`38,976` SWA) BF16 KV tokens with `--chunked-prefill-size 32768` (`2,048` logical rows per rank within the `4,096`-row MegaMoE cap), verified on cold `64K`, `100K` (`~28K` output reserve), and `120K` (`~8K` output reserve) prompts plus `32K–120K` independent-prefix NIAH (`4/4`) and `GSM8K-200` (`99.50%`). For two eight-card hosts, add `--nnodes 2 --node-rank <0|1> --dist-init-addr <node0-ip>:20000` with a distinct rank on each host.
+
+<a id="ppu-caches" />
+
+- **Persistent RTC/JIT caches & Podman**: Mount persistent `/root/.rtccache`, `/usr/local/PPU_SDK/rtccache`, `/root/.cache`, `/root/.triton`, and `/tmp/torchinductor_root` volumes across container restarts and pass `--watchdog-timeout 1800`.
+
+### Hardware coverage summary
+
+<table className="w-full text-sm">
+  <colgroup>
+    <col style={{ width: "20%" }} />
+    <col style={{ width: "22%" }} />
+    <col style={{ width: "20%" }} />
+    <col style={{ width: "38%" }} />
+  </colgroup>
+  <thead>
+    <tr>
+      <th className="text-left">Platform</th>
+      <th className="text-left">Topologies</th>
+      <th className="text-left">Verification status</th>
+      <th className="text-left">Checkpoints &amp; deployment notes</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>8x B300</strong></td>
+      <td>Single Node, 4P+4D PD</td>
+      <td>Verified (MXFP8 &amp; NVFP4 18/18)</td>
+      <td>Both quantizations support TP8, DEP8, TP8+PCP8, and co-hosted 4P+4D. Use NIXL for MXFP8 and Mooncake for NVFP4.</td>
+    </tr>
+    <tr>
+      <td><strong>4x / 2x4 GB300</strong></td>
+      <td>Single Tray (4x), Multi-Node MNNVL (2x4), 4P+4D PD</td>
+      <td>Verified (MXFP8 &amp; NVFP4 24/24)</td>
+      <td>Both quantizations support single-tray TP4, DEP4 and TP4+PCP4, plus two-tray TP8, DEP8, TP8+PCP8 and Mooncake 4P+4D.</td>
+    </tr>
+    <tr>
+      <td><strong>8x H200</strong></td>
+      <td>Single Node (FP8)</td>
+      <td>Verified (FP8 3/3)</td>
+      <td><code>GLM-5.4-FP8</code> Block-128 FP8 verified on a pre-release SGLang build: <code>TP8</code> full <code>GSM8K (n=1,319)</code>, <code>DEP8 + DeepEP</code> <code>GSM8K (n=256)</code>, and <code>TP8+PCP8</code> <code>128K/256K</code> serving/latency gates (speed-only on Long Context). Single-node <code>8x H200</code> supports up to <code>~256K–320K</code> active context (<code>340,544</code> FP8 KV slots/GPU; full <code>1M</code>-token active prompts require sufficient active HBM KV capacity such as <code>8x B300</code>, <code>4x / 2x4 GB300</code>, or higher-capacity multi-node deployments).</td>
+    </tr>
+    <tr>
+      <td><strong>B200, GB200, H100</strong></td>
+      <td>8x B200, 4x GB200, 2x4 GB200, 2x8 H100</td>
+      <td>Not Verified</td>
+      <td>MXFP8 &amp; NVFP4 starters on 8x B200 and 2x4 GB200. For a single 4x GB200 tray, select NVFP4. Other starters cover <code>GLM-5.4-FP8</code> FP8 (2x8 H100 <code>TP16</code> / <code>DEP16</code>; DSA prefill CP requires <code>tp_size &lt;= 8</code>).</td>
+    </tr>
+    <tr>
+      <td><strong>2x2x2 TPU7x</strong></td>
+      <td>Multi-Node (2 hosts, 8 chips / 16 TC)</td>
+      <td>Verified (FP8 DEP16)</td>
+      <td><code>GLM-5.4-FP8</code> Block-128 FP8 via <code>sglang-torchtpu</code>. Default recipe uses the colocated <code>c=32</code> / <code>c=64</code> <code>DEP16</code> configuration (<code>coloc_c32.py</code>: <code>DP16+EP16</code>, 48 GiB Raiden HiCache, MTP <code>3/1/4</code>, block-union FP8 attention, fused EP MoE). Additional per-concurrency recipes (<code>coloc_c1.py</code>, <code>coloc_c4.py</code>, <code>coloc_c8.py</code>, <code>coloc_c16.py</code>, <code>coloc_c64.py</code>) are available in <code>benchmark/tpu/recipe/configs/glm_loop/</code>.</td>
+    </tr>
+    <tr>
+      <td><strong>8x / 2x8 / 6x8 Zhenwu M890</strong></td>
+      <td>Single Node, 2x8 Multi-Node, 6x8 Mooncake PD</td>
+      <td>Verified (12/12, SDK 2.2.2)</td>
+      <td><code>RadixArk/GLM-5.4-MXFP4-FP8</code> verified across single-node <code>TP8</code>, <code>DEP8 + SAIL MegaMoE</code> (full <code>GSM8K 97.42%</code>, opt-in Raw-FP8 Q8 <code>8.36M</code> HBM KV, <code>HiSparse Direct IO 15.69M KV</code>), <code>SP-MoE + PCP8</code> (single-node <code>1M</code> NIAH with <code>fp8_e4m3</code> KV), <code>2N WideEP16-DP16</code> (<code>12.60M</code> pure-HBM KV), and 48-card 400G RoCE Mooncake PD (<code>4P + 1D WideEP16</code> with <code>12.83M</code> pure-HBM KV, <code>4P + 2D DEP8</code> 2,000-req soak). Native <code>zai-org/GLM-5.4-FP8</code> Block-128 FP8 verified on <code>1N TP8</code> and <code>2N PP3(4,8,4)</code> (<code>1M</code> BF16 KV).</td>
+    </tr>
+    <tr>
+      <td><strong>16x Zhenwu 810E</strong></td>
+      <td>Single Node (16x) / 2x8</td>
+      <td>Verified (2/2, SDK 2.2.2)</td>
+      <td><code>RadixArk/GLM-5.4-INT8</code> W8A8 INT8 verified on real weights: <code>DEP16 + DeepEP + EAGLE (3/1/4)</code> (<code>1.98M</code> aggregate BF16 KV, full <code>GSM8K 97.57%</code>, concurrency 24/32, <code>14/14</code> protocol and image/MP4 video checks) and <code>TP16 + EP16 + interleaved CP16 + INT8 MegaMoE</code> (<code>128K</code> BF16 KV pool, <code>GSM8K-200 99.50%</code>, <code>14/14</code> checks, cold <code>64K</code>/<code>100K</code>/<code>120K</code> prompts, and <code>32K–120K</code> independent-prefix NIAH <code>4/4</code>).</td>
+    </tr>
+    <tr>
+      <td><strong>AMD Instinct MI350X and MI355X</strong></td>
+      <td>Single Node (8 GPUs)</td>
+      <td>Supported in the selector (Not Verified)</td>
+      <td>MXFP8 on both GPUs. Select <code>TP8</code> with BF16 KV for low latency (65,536 tokens) or <code>DEP8</code> with FP8 KV for throughput (147,456 tokens). Both use MTP <code>3/1/4</code>.</td>
+    </tr>
+  </tbody>
+</table>
+
+<Accordion title="Reproduce throughput benchmarks">
+
+Where available, click **Reproduce** for full GSM8K, AIME25, Terminal-Bench 2.1, or RULER2 256K commands. For throughput rows, use `sglang.benchmark.server_traffic` (`sglang.benchmark.serving` alias) with the row's `(ISL, OSL, max_concurrency, num_prompts)` values to reproduce speed measurements:
+
+**B300 and GB300 NVFP4 cards** use prose prompts. Match the prefix reuse and sequence lengths shown on each card. Paired PD cards report end-to-end performance through the router.
+
+**B300 and GB300 MXFP8 cards** (`dataset: "random"`, P50 `Median TTFT (ms)` and `Median TPOT (ms)` after a `min(max_concurrency, 16)` warmup batch and `/flush_cache`):
+
+```bash Command
+# Substitute <PORT> (30000 for direct worker, 8000 behind sgl-router) and row parameters:
+python3 -m sglang.benchmark.server_traffic \
+  --backend sglang \
+  --host 127.0.0.1 \
+  --port <PORT> \
+  --model zai-org/GLM-5.4 \
+  --dataset-name random \
+  --random-input-len <ISL> \
+  --random-output-len <OSL> \
+  --random-range-ratio 1.0 \
+  --num-prompts <NUM_PROMPTS> \
+  --max-concurrency <MAX_CONCURRENCY> \
+  --flush-cache
+```
+
+**8x H200 Block-128 FP8 cards** (`--model zai-org/GLM-5.4-FP8`):
+
+- **`random-ids` rows** (`TP8`, `TP8 + PCP8`, and `DEP8` `1K/256`): pass `--model zai-org/GLM-5.4-FP8 --dataset-name random-ids` with `--random-input-len <ISL> --random-output-len <OSL> --random-range-ratio 1.0` (on `TP8 + PCP8`, `num_prompts=2` averages one cold and one warm request).
+- **`shared-prefix (80%)` rows** (`DEP8` `8K/512` at `C=128` and `C=160`): pass `--model zai-org/GLM-5.4-FP8 --dataset-name generated-shared-prefix` with matching 80% prefix / 20% suffix lengths (`--gsp-system-prompt-len 6554 --gsp-question-len 1638 --gsp-output-len 512 --gsp-range-ratio 1.0` and `--gsp-num-groups` × `--gsp-prompts-per-group` equal to `<NUM_PROMPTS>`).
+
+All cards report `tokens_per_sec_per_gpu = (actual_input_tokens + actual_output_tokens) / duration_s / total_gpus`.
+
+</Accordion>
+
+## 3. Advanced usage
+
+All examples below use the OpenAI-compatible endpoint (`http://localhost:30000/v1` for single-endpoint servers, or `http://localhost:8000/v1` when fronting workers with `sgl-router`) and inherit the checkpoint's default sampling parameters (`temperature = 1.0`, `top_p = 0.95`).
+
+### 3.1 Reasoning
+
+The `glm45` reasoning parser runs on all four platforms, separating chain-of-thought into `message.reasoning_content` and the final response into `message.content`. GLM-5.4's `chat_template.jinja` always opens a `<think>` block and does **not** honor `enable_thinking=False`; instead, control thinking depth via `extra_body={"chat_template_kwargs": {"reasoning_effort": "low"}}` (supported values: `"low"`, `"high"`, and default `"max"`; pass `"clear_thinking": True` to prune prior-turn reasoning from multi-turn history).
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+
+response = client.chat.completions.create(
+    model="zai-org/GLM-5.4",
+    messages=[
+        {
+            "role": "user",
+            "content": "A cylindrical tank of radius 3 m is filled at 2.5 m^3/min. How fast is the water level rising?",
+        }
+    ],
+)
+
+msg = response.choices[0].message
+print("Finish reason:", response.choices[0].finish_reason)
+print("Reasoning:\n", msg.reasoning_content)
+print("Answer:\n", msg.content)
+
+# Minimize thinking overhead on the same server with reasoning_effort="low":
+fast = client.chat.completions.create(
+    model="zai-org/GLM-5.4",
+    messages=[{"role": "user", "content": "State the formula for the volume of a cylinder in one line."}],
+    extra_body={"chat_template_kwargs": {"reasoning_effort": "low"}},
+)
+print("Direct reply:", fast.choices[0].message.content)
+```
+
+<Accordion title="Example Output">
+
+```text Output
+Finish reason: stop
+Reasoning:
+ We have a cylindrical tank with radius 3 m. Water is being poured in at a rate of 2.5 m³/min. We need to find how fast the water level (height) is rising.
+
+Volume of cylinder: V = πr²h
+
+Since radius is constant (r = 3 m), we have:
+V = π(3)²h = 9πh
+
+Differentiating with respect to time t:
+dV/dt = 9π (dh/dt)
+
+Given dV/dt = 2.5 m³/min:
+2.5 = 9π (dh/dt)
+
+dh/dt = 2.5/(9π) = 5/(18π) m/min
+
+Let me compute this numerically:
+5/(18π) = 5/(18 × 3.14159...) = 5/56.5487 ≈ 0.0884 m/min
+
+So the water level is rising at 5/(18π) m/min ≈ 0.088 m/min ≈ 8.84 cm/min.
+Answer:
+ # Related Rates: Water Level in a Cylinder
+
+## Setting Up the Problem
+
+**Volume of a cylinder:**
+$$V = \pi r^2 h$$
+
+Since the radius is constant at $r = 3$ m:
+$$V = \pi (3)^2 h = 9\pi h$$
+
+## Differentiating with Respect to Time
+
+Taking the derivative with respect to $t$:
+$$\frac{dV}{dt} = 9\pi \frac{dh}{dt}$$
+
+## Solving for the Rate of Change of Height
+
+We're given $\dfrac{dV}{dt} = 2.5$ m³/min, so:
+
+$$2.5 = 9\pi \frac{dh}{dt}$$
+
+$$\frac{dh}{dt} = \frac{2.5}{9\pi} = \frac{5}{18\pi} \text{ m/min}$$
+
+## Answer
+
+$$\frac{dh}{dt} = \frac{5}{18\pi} \approx 0.088 \text{ m/min}$$
+
+The water level is rising at about **8.8 cm per minute**.
+Direct reply: V = πr²h
+```
+
+</Accordion>
+
+### 3.2 Tool calling and stateful Responses API
+
+The `glm47` tool-call parser runs on all four platforms, populating structured `message.tool_calls` (including forced named `tool_choice`) alongside `message.reasoning_content`. Append the assistant message and matching `tool_call_id` result to complete the round trip. For stateful multi-turn `/v1/responses` workflows chained via `previous_response_id`, enable **Response Store** (`--enable-response-store`) in the [Playground](#playground).
+
+```python
+import json
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_cluster_status",
+            "description": "Return active GPU count and KV cache utilization for a named pool.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pool": {"type": "string", "description": "Cluster pool identifier."},
+                    "include_kv_metrics": {"type": "boolean"},
+                },
+                "required": ["pool"],
+            },
+        },
+    }
+]
+
+messages = [
+    {"role": "user", "content": "Check the status of pool 'west-prod' including KV metrics."}
+]
+
+turn1 = client.chat.completions.create(
+    model="zai-org/GLM-5.4",
+    messages=messages,
+    tools=tools,
+    tool_choice="auto",
+)
+
+choice = turn1.choices[0]
+assistant_msg = choice.message
+print("Turn 1 finish_reason:", choice.finish_reason)
+print("Turn 1 reasoning:", assistant_msg.reasoning_content)
+
+if assistant_msg.tool_calls:
+    call = assistant_msg.tool_calls[0]
+    args = json.loads(call.function.arguments)
+    print("Tool call:", call.function.name, args)
+
+    messages.append(assistant_msg.model_dump(exclude_none=True))
+    messages.append(
+        {
+            "role": "tool",
+            "tool_call_id": call.id,
+            "content": json.dumps({"pool": args["pool"], "active_gpus": 8, "kv_usage_pct": 41.2}),
+        }
+    )
+
+    turn2 = client.chat.completions.create(
+        model="zai-org/GLM-5.4",
+        messages=messages,
+        tools=tools,
+    )
+    print("Turn 2 finish_reason:", turn2.choices[0].finish_reason)
+    print("Turn 2 answer:", turn2.choices[0].message.content)
+```
+
+<Accordion title="Example Output">
+
+```text Output
+Turn 1 finish_reason: tool_calls
+Turn 1 reasoning: The user wants to check the status of pool 'west-prod' including KV metrics. I'll call the tool.
+Tool call: get_cluster_status {'pool': 'west-prod', 'include_kv_metrics': True}
+Turn 2 finish_reason: stop
+Turn 2 answer: Pool **west-prod** status:
+
+- **Active GPUs:** 8
+- **KV cache usage:** 41.2%
+```
+
+</Accordion>
+
+### 3.3 Multimodal vision and video input
+
+GLM-5.4 processes images and video through `Glm4vImageProcessor` (`glm_loop_vision`). Pass standard OpenAI `image_url` or `video_url` content parts (`https://` URLs or base64 `data:` URIs). Non-CP workers replay breakable CUDA graphs after vision encoding, while `--enable-prefill-cp` workers run multimodal prefill eagerly and switch back to CUDA graphs for decode.
+
+<img src="/images/glm-5.4-pd-diagram.png" alt="Disaggregated 4P prefill and 4D decode architecture behind sgl-router with NIXL KV transfer" style={{ maxWidth: "640px", width: "100%", height: "auto", borderRadius: "8px" }} />
+
+```python
+import base64
+from pathlib import Path
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+
+# Save /images/glm-5.4-pd-diagram.png locally as diagram.png before running:
+image_bytes = Path("diagram.png").read_bytes()
+b64_image = base64.b64encode(image_bytes).decode("ascii")
+
+response = client.chat.completions.create(
+    model="zai-org/GLM-5.4",
+    messages=[
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{b64_image}"},
+                },
+                {
+                    "type": "text",
+                    "text": "Summarize the key components and data flow shown in this diagram.",
+                },
+            ],
+        }
+    ],
+)
+
+print("Reasoning:\n", response.choices[0].message.reasoning_content)
+print("Answer:\n", response.choices[0].message.content)
+```
+
+<Accordion title="Example Output">
+
+```text Output
+Reasoning:
+ I need respond to user asks summarize key components and data flow diagram. Should inspect image. Diagram: Client -> sgl-router (:8000), branches to 4P Prefill (:30000) and 4D Decode (:30100). Orange arrow from 4P Prefill down to 4D Decode labeled NIXL KV Transfer. Should explain client requests routed by sgl-router, prefill and decode separate components, KV cache transferred via NIXL from prefill to decode, likely disaggregated serving. I should be accurate not infer too much. Could say components and flow concise. I'll parse visual: Client rectangle left; arrow to sgl-router (:8000); router arrow splits to top 4P Prefill (:30000) and bottom 4D Decode (:30100). Vertical orange arrow between them downward labelled NIXL KV Transfer. I can mention ports. "The diagram shows a disaggregated prefill/decode serving architecture." Data flow: client sends request to sgl-router on port 8000. Router communicates with both 4P Prefill on 30000 and 4D Decode on 30100. Prefill computes initial prompt processing/KV states, decode generates output; KV cache transferred from prefill to decode over NIXL. Is response flow shown? No. Avoid saying decode returns via router if not shown, though likely. Could note arrows show request routing and KV transfer; response path not depicted. Should have no unnecessary detail. User simply asks summarize. I can use bullets and short flow. Perhaps "4P" and "4D" likely four prefill and four decode? Don't expand. "NIXL" perhaps NVIDIA Inference Xfer Library? Don't need. Explain KV transfer enables decode to reuse prefill's KV cache rather than recompute. That's infer but standard. I can say "The orange link indicates that KV cache/state is transferred from prefill to decode using NIXL." Should be clear.
+
+Should consider if router branches simultaneously or either? Diagram shows both connections, not necessarily broadcast. Say routes/orchestrates requests between. "The router connects the client-facing service to separate prefill and decode workers." Good.
+
+Respond perhaps 2 sections. Ensure no false statement about data flow to both for each request. Could phrase "The router fans out to..." exactly. "A client sends traffic to sgl-router (:8000). The router connects to 4P Prefill (:30000) and 4D Decode (:30100). Prefill and decode are disaggregated. NIXL transfers KV cache from prefill to decode, allowing decode to continue generation using prefill-computed context. The diagram does not show the response path." Do I need mention response path? Not necessary unless avoiding inference. Perhaps
+Answer:
+ The diagram depicts a **disaggregated prefill/decode inference architecture**:
+
+- **Client** sends requests to **sgl-router** on port **8000**.
+- The router connects to two separate services:
+  - **4P Prefill** on port **30000**, which processes the input prompt.
+  - **4D Decode** on port **30100**, which handles token generation.
+- The orange arrow labeled **NIXL KV Transfer** shows the prefill service passing its **KV cache** to the decode service. This allows decoding to reuse the computed context without repeating prefill work.
+
+In short: **Client → sgl-router → prefill and decode services**, with **NIXL enabling KV-cache transfer from prefill to decode**.
+```
+
+</Accordion>
+
+### 3.4 Prefill-decode disaggregation and DP-aware routing
+
+Select **PD Prefill**, **PD Decode**, and **PD Router** in [Deployment](#deployment) for `4P + 4D` MXFP8 or NVFP4 on **8x B300** and **2x4 GB300**. Both NVFP4 deployments use Mooncake. On B300, set the routable node IP and select the four InfiniBand adapters nearest each worker’s GPUs using `nvidia-smi topo -m`.
+
+- **MXFP8 only — choosing `4D TP4` (Low Latency) vs `4D DEP4` (High Throughput)**: `4D TP4` (`--max-running-requests 192`) delivers the lowest single-stream and moderate-concurrency TPOT (`2.04 ms` P50 at `1K/256 C=1` and `2.11–2.14 ms` P50 at `128K–256K/512 C=16`), while `4D DEP4` (`--attn-dp-size 4 --ep-size 4 --moe-a2a-backend megamoe --max-running-requests 512`) scales aggregate decode KV capacity and throughput for high-concurrency workloads (`7.90–8.21 ms` P50 TPOT across `384–512` concurrent `8K–32K` streams).
+- **File descriptors, NIXL lifecycle, and dual-port InfiniBand binding**: Run `ulimit -n 65536` before starting `sgl-router` and workers when serving `> 256` concurrent requests (disaggregated transfers hold ~3 file descriptors per in-flight request). On single-node 8x B300 with MXFP8, `--disaggregation-transfer-backend nixl` uses `cuda_ipc` without requiring InfiniBand NICs — restart the paired `4P` worker whenever restarting `4D` (or switch both workers to `mooncake` with `WITH_NVIDIA_PEERMEM=0` if independent decode restarts are needed). On dual-port InfiniBand hosts where secondary port-1 rails (`ibp*p1`) are inactive, bind only active ports on both Mooncake PD workers via `--disaggregation-ib-device <active-ib-ports>` along with `MOONCAKE_LOCAL_HOSTNAME=<host-ip>` and `SGLANG_HOST_IP=<host-ip>` to avoid QP-to-RTR handshake timeouts.
+- **High-concurrency `32K` PD bootstrap timeout**: Under heavy `32K/2K` `C >= 512` disaggregated queueing, tail requests waiting for prefill slots can exceed SGLang's default `300 s` `KVPoll.Bootstrapping` timeout. Export `SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=900` (engine recommends `>= 600`) on both `4P` and `4D` workers for sustained `32K+` saturation benchmarks.
+- **Single-node and multi-node DP-aware `sgl-router`**: When serving **Single Node** (`DEP4` / `DEP8`) or **Multi-Node** `DEP8` (`--attn-dp-size 8`), front the worker with `sgl-router --dp-aware --policy cache_aware` and raise router timeouts plus `--disable-circuit-breaker` so saturated `32K/2K` queues never trip the default `180 s` stream-idle timeout:
+
+```bash Command
+ulimit -n 65536
+sgl-router \
+  --model-id zai-org/GLM-5.4 \
+  --worker-urls http://<worker-host>:30000 \
+  --dp-aware \
+  --policy cache_aware \
+  --request-timeout-secs 1800 \
+  --stream-idle-timeout-secs 1800 \
+  --stale-request-timeout-secs 1800 \
+  --disable-circuit-breaker \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+  On 2x4 GB300 `Multi-Node` `DEP8`, leave `SGLANG_HOST_IP` unset so each tray advertises its own IP in `/server_info` (`dp_rank_hosts`) and add `--max-in-flight 2048` on `sgl-router`. Note that single-node `DEP4`/`DEP8` recipes omit `--kv-events-config` by default; pass `--load-publish-endpoint auto --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:29700"}'` on single-node DEP workers if live KV-event cache-aware routing is desired.
+
+- **Multi-node 400G RoCE Mooncake PD on T-HEAD Zhenwu M890 (`4P + 1D WideEP16` / `4P + 2D DEP8`)**: Select **Zhenwu M890** + **MXFP4-FP8** + **PD Prefill / PD Decode / PD Router** in [Deployment](#deployment). Pure PD Decode workers on SAIL automatically skip loading the vision tower and VLM cache reservation (expanding `2N WideEP16-DP16` pure-HBM BF16 KV to `12.83M` tokens while preserving full image & MP4 video VLM serving via Prefill workers), supporting both `4P + 1D (2N WideEP16-DP16)` and fault-isolated `4P + 2D (1N DEP8)` deployments (verified with a zero-error 2,000-request production soak).
+
+### 3.5 Hierarchical KV cache and external linker
+
+For multi-turn prefix reuse beyond HBM capacity, toggle **HiCache** in [Playground](#playground) (or pass `--enable-hierarchical-cache --hicache-size 128|144 --hicache-write-policy write_back`) to offload evicted L1 KV pages and dual-bank DSA states to host DRAM / Grace memory with zero dropped pages.
+
+- **Decode-side prefix deduplication (`4D`)**: For workloads sharing long system or document prefixes across concurrent disaggregated requests, add `--disaggregation-decode-enable-radix-cache` to the `4D` worker so decode HBM deduplicates shared prefix pages instead of allocating duplicate copies per stream.
+- **Cross-turn `4D -> L3 -> 4P` reuse with Mooncake Direct External Linker**: To reuse tokens generated on `4D` as prefill cache hits on subsequent turns without tying KV pages to a single prefill host's RAM, pass `--enable-unified-cache-external-linker --unified-cache-external-linker-backend mooncake` on `4P` (instead of L2 HiCache flags) and `--disaggregation-decode-enable-radix-cache --enable-unified-cache-external-linker --unified-cache-external-linker-backend mooncake` on `4D`. See [HiCache documentation](/docs/advanced_features/hicache) for Mooncake store setup.
+
+```python
+from openai import OpenAI
+
+# Add `--enable-cache-report` on the server (or inspect Prometheus metrics) if `cached_tokens` is needed.
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+shared_context = "\n".join(
+    f"Entry {i:03d}: subsystem-{i % 7} nominal, checksum REF-540-{i:03d}."
+    for i in range(1, 250)
+)
+
+for turn, question in enumerate(
+    [
+        "What is the checksum for Entry 142?",
+        "Which subsystem number is assigned to Entry 142?",
+    ],
+    start=1,
+):
+    resp = client.chat.completions.create(
+        model="zai-org/GLM-5.4",
+        messages=[{"role": "user", "content": f"{shared_context}\n\nQuestion: {question}"}],
+    )
+    details = getattr(resp.usage, "prompt_tokens_details", None)
+    cached = getattr(details, "cached_tokens", 0) if details else 0
+    print(
+        f"Turn {turn}: prompt_tokens={resp.usage.prompt_tokens}, "
+        f"cached_tokens={cached}, answer={resp.choices[0].message.content!r}"
+    )
+```
+
+<Accordion title="Example Output">
+
+```text Output
+Turn 1: prompt_tokens=4498, cached_tokens=0, answer='The checksum for Entry 142 is **REF-540-142**.'
+Turn 2: prompt_tokens=4499, cached_tokens=4480, answer='Entry 142 is assigned to **subsystem-2**.'
+```
+
+</Accordion>

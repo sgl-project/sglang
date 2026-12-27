@@ -319,7 +319,7 @@ export const config = (() => {
         Object.entries(ascendA3Environment[role]).map(([key, value]) => `${key}=${value}`),
         'export ', 'export ', 80, '',
       ),
-      ...packWords(ascendA3ReferenceFlags[role], 'python3 -m sglang.launch_server ', '  ', 80, ' \\'),
+      ...packWords(ascendA3ReferenceFlags[role], 'sglang serve ', '  ', 80, ' \\'),
     );
     return lines.join('\n');
   };
@@ -342,7 +342,7 @@ export const config = (() => {
         : 'deepseek-ai/DeepSeek-R1-0528';
 
     const notes = [];
-    let command = 'python3 -m sglang.launch_server \\\n';
+    let command = 'sglang serve \\\n';
     command += `  --model-path ${modelPath}`;
 
     if (strategyValues.includes('tp')) {
