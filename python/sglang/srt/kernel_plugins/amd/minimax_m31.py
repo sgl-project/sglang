@@ -128,7 +128,7 @@ def _kernels_ready() -> bool:
 
     reason = unavailable()
     if reason is not None:
-        logger.warning("MiniMax-M3.1 TP4 disabled: %s", reason)
+        logger.warning_once("MiniMax-M3.1 TP4 disabled: %s", reason)
         return False
     return True
 
@@ -136,12 +136,31 @@ def _kernels_ready() -> bool:
 def _enabled(cfg, hf_config, quantization) -> bool:
     from sglang.srt.runtime_context import get_platform
 
-    return (
-        get_platform().is_hip
-        and _environment_compatible()
-        and _compatible(cfg, hf_config, quantization)
-        and _kernels_ready()
+    if not get_platform().is_hip:
+        return False
+    if not _environment_compatible():
+        logger.warning_once(
+            "MiniMax-M3.1 TP4 operators need AITER, NVFP4 target KV, static "
+            "verification, sgl_amd_mono and quick-reduce quantization off"
+        )
+        return False
+    if not _compatible(cfg, hf_config, quantization):
+        logger.warning_once(
+            "MiniMax-M3.1 TP4 operators declined the checkpoint or serving layout "
+            "(quantization=%s, tp=%s, pp=%s, draft=%s, draft KV=%s)",
+            quantization,
+            cfg.tp_size,
+            cfg.pp_size,
+            cfg.speculative_algorithm,
+            cfg.speculative_draft_kv_cache_dtype,
+        )
+        return False
+    if not _kernels_ready():
+        return False
+    logger.info_once(
+        "MiniMax-M3.1 TP4 using sgl_amd_mono operators with packed NVFP4 KV"
     )
+    return True
 
 
 def _runtime_enabled(server_args) -> bool:

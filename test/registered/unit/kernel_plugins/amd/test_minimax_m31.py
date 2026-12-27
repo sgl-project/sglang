@@ -130,19 +130,25 @@ class TestMiniMaxM31TP4(CustomTestCase):
                 self.assertFalse(_kernels_ready())
             self.assertIn("mxfp4_moe: plugin is incomplete", log.output[-1])
 
-    def test_optional_draft_reader_keeps_packed_target(self):
+    def test_optional_fusions_keep_the_packed_target(self):
         from sglang.kernels.plugin_kernels.amd import minimax_m31, operators
-
-        def resolve(name):
-            return "missing reader" if name.endswith(".draft_verify") else self.fail
 
         minimax_m31.draft_prefix.cache_clear()
         self.addCleanup(minimax_m31.draft_prefix.cache_clear)
-        with patch.object(operators, "_resolve", side_effect=resolve):
-            self.assertTrue(_kernels_ready())
-            with self.assertLogs(operators.logger, "WARNING") as log:
-                self.assertIsNone(minimax_m31.draft_prefix())
-            self.assertIn("draft_verify declined: missing reader", log.output[-1])
+        for name, prepare in (
+            ("draft_verify", minimax_m31.draft_prefix),
+            ("sample_rows", lambda: minimax_m31.optional("sample_rows", "cuda")),
+        ):
+            with self.subTest(name=name):
+
+                def resolve(op):
+                    return "unavailable" if op == f"minimax_m31.{name}" else self.fail
+
+                with patch.object(operators, "_resolve", side_effect=resolve):
+                    self.assertTrue(_kernels_ready())
+                    with self.assertLogs(operators.logger, "WARNING") as log:
+                        self.assertIsNone(prepare())
+                    self.assertIn(f"{name} declined: unavailable", log.output[-1])
 
     def test_checkpoint_contract(self):
         args, hf = _args(), _checkpoint()
