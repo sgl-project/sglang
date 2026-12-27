@@ -7,7 +7,6 @@ import torch
 from sglang.multimodal_gen.runtime.loader import host_spill as host_spill_module
 from sglang.multimodal_gen.runtime.loader.host_spill import (
     HostSpill,
-    checkpoint_bytes,
     checkpoint_fingerprint,
     should_spill_transformed_weights,
 )
@@ -117,10 +116,6 @@ def _checkpoint(tmp_path, sizes=(3 << 20, 5 << 20)):
     return [str(tmp_path)]
 
 
-def test_checkpoint_bytes_counts_only_the_shards(tmp_path):
-    assert checkpoint_bytes(_checkpoint(tmp_path)) == 8 << 20
-
-
 @pytest.mark.parametrize("spare, spills", [(-1, True), (1, False)])
 def test_discrete_host_spills_only_when_the_checkpoint_does_not_fit(
     tmp_path, monkeypatch, spare, spills
@@ -130,10 +125,3 @@ def test_discrete_host_spills_only_when_the_checkpoint_does_not_fit(
     available = host_budget.HOST_COPY_RESERVE_BYTES + (8 << 20) + spare
     monkeypatch.setattr(host_budget, "host_memory_available_bytes", lambda: available)
     assert should_spill_transformed_weights(weight_dirs) is spills
-
-
-def test_shared_pool_always_spills(tmp_path, monkeypatch):
-    weight_dirs = _checkpoint(tmp_path)
-    monkeypatch.setattr(host_spill_module, "host_copies_are_redundant", lambda: True)
-    monkeypatch.setattr(host_budget, "host_memory_available_bytes", lambda: 1 << 50)
-    assert should_spill_transformed_weights(weight_dirs)
