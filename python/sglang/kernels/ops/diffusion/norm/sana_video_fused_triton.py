@@ -509,18 +509,15 @@ def can_use_sana_video_linear_attn_fused(
         qkv.dtype in _SUPPORTED_DTYPES
         and qkv.is_contiguous()
         and d3 == 3 * d
-        and head_dim >= 2
+        and 2 <= head_dim <= _MAX_HEAD_DIM
         and head_dim % 2 == 0
-        and head_dim <= _MAX_HEAD_DIM
         and num_heads >= 1
         and wq.is_cuda
         and wk.is_cuda
-        and wq.shape == (d,)
-        and wk.shape == (d,)
+        and wq.shape == wk.shape == (d,)
         and cos.is_cuda
         and sin.is_cuda
-        and cos.shape == (s, head_dim)
-        and sin.shape == (s, head_dim)
+        and cos.shape == sin.shape == (s, head_dim)
         and cos.is_contiguous()
         and sin.is_contiguous()
     )

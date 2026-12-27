@@ -353,32 +353,30 @@ class GLUMBTempConv(nn.Module):
         return packed
 
     def _can_use_fused_forward(self, hidden_states: torch.Tensor) -> bool:
-        return (
+        if not (
             SANA_VIDEO_FUSED_OPS.is_enabled(self)
             and _is_cuda
             and hidden_states.is_cuda
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
             and hidden_states.dtype in (torch.bfloat16, torch.float16)
-            and hidden_states.ndim == 5
-            and type(self.conv_inverted) is nn.Conv2d
-            and type(self.conv_depth) is nn.Conv2d
-            and type(self.conv_point) is nn.Conv2d
-            and type(self.conv_temp) is nn.Conv2d
-            and self.conv_inverted.kernel_size == (1, 1)
-            and self.conv_inverted.bias is not None
-            and self.conv_depth.kernel_size == (3, 3)
-            and self.conv_depth.padding == (1, 1)
-            and self.conv_depth.stride == (1, 1)
-            and self.conv_depth.dilation == (1, 1)
-            and self.conv_depth.bias is not None
-            and self.conv_point.kernel_size == (1, 1)
-            and self.conv_point.bias is None
-            and self.conv_temp.kernel_size == (3, 1)
-            and self.conv_temp.padding == (1, 0)
-            and self.conv_temp.stride == (1, 1)
-            and self.conv_temp.dilation == (1, 1)
-            and self.conv_temp.bias is None
+        ):
+            return False
+
+        inv, depth = self.conv_inverted, self.conv_depth
+        point, temp = self.conv_point, self.conv_temp
+        return (
+            all(type(conv) is nn.Conv2d for conv in (inv, depth, point, temp))
+            and inv.kernel_size == point.kernel_size == (1, 1)
+            and inv.bias is not None
+            and depth.bias is not None
+            and point.bias is None
+            and temp.bias is None
+            and depth.kernel_size == (3, 3)
+            and depth.padding == depth.stride == depth.dilation == (1, 1)
+            and temp.kernel_size == (3, 1)
+            and temp.padding == (1, 0)
+            and temp.stride == temp.dilation == (1, 1)
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
