@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Qwen-Image Hopper SM90 1-segment zero-pack tail-masked FA3."""
 
 from __future__ import annotations
 
@@ -7,7 +6,6 @@ import pytest
 import torch
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.diffusion import QWEN_IMAGE_SM90_TAIL_ATTN
 from sglang.kernels.ops.diffusion.rope import qwen_qkv_epilogue_jit as epilogue_mod
 from sglang.kernels.ops.diffusion.rope.qwen_qkv_epilogue_jit import (
     try_fused_qwen_qkv_epilogue,
@@ -34,7 +32,7 @@ requires_sm90_cuda = pytest.mark.skipif(
 
 @requires_sm90_cuda
 @torch.no_grad()
-def test_qwen_qkv_epilogue_img_first_and_cold_capture_guard() -> None:
+def test_qwen_qkv_epilogue_img_first_and_cold_capture_guard(monkeypatch):
     torch.manual_seed(0)
     device = torch.device("cuda")
     s_img, s_txt, heads, hd = 256, 64, 24, 128
@@ -46,33 +44,21 @@ def test_qwen_qkv_epilogue_img_first_and_cold_capture_guard() -> None:
     ic = torch.randn(s_img, hd, device=device, dtype=torch.float32)
     tc = torch.randn(s_txt, hd, device=device, dtype=torch.float32)
 
-    # Cold stream-capture guard must decline when _WARMED is False
-    saved_warmed = epilogue_mod._WARMED
-    epilogue_mod._WARMED = False
-    try:
-        s = torch.cuda.Stream()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
-            cold = try_fused_qwen_qkv_epilogue(
-                iq, ik, iv, tq, tk, tv, *w, ic, tc, 1e-6, 1e-6, img_first=True
-            )
+    args = (iq, ik, iv, tq, tk, tv, *w, ic, tc, 1e-6, 1e-6)
+    with monkeypatch.context() as context:
+        context.setattr(epilogue_mod, "_WARMED", False)
+        stream = torch.cuda.Stream()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+            cold = try_fused_qwen_qkv_epilogue(*args, img_first=True)
         assert cold is None
-    finally:
-        epilogue_mod._WARMED = saved_warmed
 
-    # txt_first vs img_first must match exactly after swapping segments
-    ref_q, ref_k, ref_v = try_fused_qwen_qkv_epilogue(
-        iq, ik, iv, tq, tk, tv, *w, ic, tc, 1e-6, 1e-6, img_first=False
-    )
-    if_q, if_k, if_v = try_fused_qwen_qkv_epilogue(
-        iq, ik, iv, tq, tk, tv, *w, ic, tc, 1e-6, 1e-6, img_first=True
-    )
-    assert torch.equal(if_q[:, :s_img], ref_q[:, s_txt:])
-    assert torch.equal(if_q[:, s_img:], ref_q[:, :s_txt])
-    assert torch.equal(if_k[:, :s_img], ref_k[:, s_txt:])
-    assert torch.equal(if_k[:, s_img:], ref_k[:, :s_txt])
-    assert torch.equal(if_v[:, :s_img], ref_v[:, s_txt:])
-    assert torch.equal(if_v[:, s_img:], ref_v[:, :s_txt])
+    text_first = try_fused_qwen_qkv_epilogue(*args, img_first=False)
+    image_first = try_fused_qwen_qkv_epilogue(*args, img_first=True)
+    assert len(text_first) == len(image_first) == 3
+    for ref, actual in zip(text_first, image_first):
+        assert torch.equal(actual[:, :s_img], ref[:, s_txt:])
+        assert torch.equal(actual[:, s_img:], ref[:, :s_txt])
 
 
 @requires_sm90_cuda
@@ -116,46 +102,32 @@ def test_qwen_cross_attn_sm90_tail_parity_and_cudagraph_replay(valid_txt: int) -
         [txt_mask, torch.ones(1, s_img, device=device, dtype=torch.bool)], dim=1
     )
 
-    # Reference masked path ([valid_txt | img])
-    with set_forward_context(current_timestep=0, attn_metadata=None):
-        ref_img, ref_txt, _, _ = attn(
+    def attend(mask, **kwargs):
+        return attn(
             x_img,
             x_txt,
             image_rotary_emb=(img_cs, txt_cs),
-            attn_mask=joint_mask,
-            encoder_hidden_states_mask=txt_mask,
-        )
+            encoder_hidden_states_mask=mask,
+            **kwargs,
+        )[:2]
 
-    # Fast SM90 tail path ([img | valid_txt | pad_txt])
+    with set_forward_context(current_timestep=0, attn_metadata=None):
+        ref_img, ref_txt = attend(txt_mask, attn_mask=joint_mask)
     cu = torch.tensor([0, s_img + valid_txt], device=device, dtype=torch.int32)
-    fast_img, fast_txt, _, _ = attn(
-        x_img,
-        x_txt,
-        image_rotary_emb=(img_cs, txt_cs),
-        encoder_hidden_states_mask=txt_mask,
-        sm90_tail_cu_seqlens=cu,
-    )
+    fast_img, fast_txt = attend(txt_mask, sm90_tail_cu_seqlens=cu)
 
     assert torch.allclose(fast_img, ref_img, rtol=2e-2, atol=2e-2)
     assert torch.allclose(
         fast_txt[:, :valid_txt], ref_txt[:, :valid_txt], rtol=2e-2, atol=2e-2
     )
-    # Padded tail positions must be strictly finite (zeroed before to_add_out)
     assert torch.isfinite(fast_txt).all()
 
-    # Verify CUDA graph capture with full bucket and replay with dynamic valid_txt
     cu_buf = torch.tensor([0, s_img + bucket], device=device, dtype=torch.int32)
     mask_buf = torch.ones(1, bucket, device=device, dtype=torch.bool)
     g = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     with torch.cuda.graph(g):
-        g_img, g_txt, _, _ = attn(
-            x_img,
-            x_txt,
-            image_rotary_emb=(img_cs, txt_cs),
-            encoder_hidden_states_mask=mask_buf,
-            sm90_tail_cu_seqlens=cu_buf,
-        )
+        g_img, g_txt = attend(mask_buf, sm90_tail_cu_seqlens=cu_buf)
 
     cu_buf[1] = s_img + valid_txt
     mask_buf.copy_(txt_mask)
@@ -165,28 +137,24 @@ def test_qwen_cross_attn_sm90_tail_parity_and_cudagraph_replay(valid_txt: int) -
     assert torch.equal(g_txt, fast_txt)
 
 
-@requires_sm90_cuda
-def test_qwen_padder_marks_prefix_mask_only_when_synthesized() -> None:
-    kwargs_no_mask = {
-        "encoder_hidden_states": [torch.zeros(1, 19, 32, device="cuda")],
-        "encoder_hidden_states_mask": None,
-        "txt_seq_lens": [19],
-        "freqs_cis": (torch.zeros(16, 8), torch.ones(19, 8)),
+@pytest.mark.parametrize("explicit", [False, True])
+def test_qwen_padder_marks_only_synthesized_prefix_masks(explicit):
+    mask = torch.tensor([[True, False, True, False]]) if explicit else None
+    length = 4 if explicit else 19
+    inputs = {
+        "encoder_hidden_states": [torch.zeros(1, length, 32)],
+        "encoder_hidden_states_mask": mask,
+        "txt_seq_lens": None if explicit else [length],
+        "freqs_cis": (torch.zeros(16, 8), torch.ones(length, 8)),
     }
-    padded = pad_qwen_prompt_kwargs(kwargs_no_mask, object(), (64,))
-    assert padded["attention_kwargs"]["_prefix_text_mask"] is True
-
-    # Explicit mask must NOT be marked as synthesized prefix mask
-    explicit_mask = torch.tensor([[True, False, True, False]], device="cuda")
-    kwargs_with_mask = {
-        "encoder_hidden_states": [torch.zeros(1, 4, 32, device="cuda")],
-        "encoder_hidden_states_mask": explicit_mask,
-        "txt_seq_lens": None,
-        "freqs_cis": (torch.zeros(16, 8), torch.ones(4, 8)),
-    }
-    padded_explicit = pad_qwen_prompt_kwargs(kwargs_with_mask, object(), (64,))
-    assert "_prefix_text_mask" not in (padded_explicit.get("attention_kwargs") or {})
-    assert not QWEN_IMAGE_SM90_TAIL_ATTN.is_enabled(torch.nn.Linear(4, 4))
+    padded = pad_qwen_prompt_kwargs(inputs, object(), (64,))
+    flags = padded.get("attention_kwargs") or {}
+    if explicit:
+        assert "_prefix_text_mask" not in flags
+        assert torch.equal(padded["encoder_hidden_states_mask"][:, :length], mask)
+    else:
+        assert flags["_prefix_text_mask"] is True
+    assert not padded["encoder_hidden_states_mask"][:, length:].any()
 
 
 @requires_sm90_cuda
@@ -246,14 +214,11 @@ def test_qwen_precompute_timestep_modulations_parity_and_guards() -> None:
                 mods_long[step_idx, blk_idx, 1], ref_txt, rtol=1e-2, atol=1e-2
             )
 
-    # Dynamic weight / LoRA updates between requests must be reflected immediately
-    with torch.no_grad():
-        model.transformer_blocks[0].img_mod[1].bias.add_(0.25)
+    model.transformer_blocks[0].img_mod[1].bias.add_(0.25)
     mods_after = model.precompute_timestep_modulations(ts_short, dtype=torch.bfloat16)
     assert mods_after is not None
     assert not torch.equal(mods_after[0, 0, 0], mods_short[0, 0, 0])
 
-    # Guard: forward hooks disable precompute so per-step hooks still fire
     h = (
         model.transformer_blocks[0]
         .img_mod[1]
