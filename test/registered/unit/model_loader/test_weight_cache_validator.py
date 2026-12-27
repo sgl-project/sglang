@@ -305,6 +305,20 @@ class TestFinalState(CustomTestCase):
         with self.assertRaisesRegex(validator.ValidationError, "tensor layout"):
             self.check(a, b)
 
+    def test_storage_order_follows_first_view(self):
+        """A reader can relocate adjacent allocations and see a slice before its base."""
+
+        def build(left, right):
+            model = nn.Module()
+            model.slice = torch.frombuffer(left, dtype=torch.uint8, offset=2, count=4)
+            model.other = torch.frombuffer(right, dtype=torch.uint8)
+            model.base = torch.frombuffer(left, dtype=torch.uint8)
+            return model
+
+        owner = memoryview(bytearray(range(16)))
+        reader = memoryview(bytearray(owner[8:]) + bytearray(owner[:8]))
+        self.check(build(owner[:8], owner[8:]), build(reader[8:], reader[:8]))
+
     def test_scratch_is_private_and_starts_zero(self):
         owner = _Scratch(torch.ones(4))
         reader = _Scratch(torch.zeros(4))

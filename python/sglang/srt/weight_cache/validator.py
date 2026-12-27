@@ -19,6 +19,7 @@ from dataclasses import is_dataclass
 from enum import Enum
 from functools import cache, partial
 from types import FunctionType, MethodType, SimpleNamespace
+from typing import NamedTuple
 
 import blake3
 import msgspec
@@ -85,7 +86,7 @@ def _describe(model, spec, fetched):
         walk.visit(model, "model")
         if spec.role == "target":
             walk.visit(_expert_map(), "expert_map")
-        layout, contents = _tensor_digests(walk.tensors, walk.local, fetched)
+        layout, contents = _tensor_digests(walk.tensors, fetched)
         return walk.state.digest(), layout, contents
     except ValidationError:
         raise
@@ -105,6 +106,15 @@ def _local_fields(cls):
     return names
 
 
+class _TensorView(NamedTuple):
+    """One distinct tensor, indexed by its first visit in the model graph."""
+
+    index: int
+    path: str
+    tensor: torch.Tensor
+    scratch: bool
+
+
 class _Walk:
     """Fingerprint the live object graph in first-visit order.
 
@@ -117,7 +127,7 @@ class _Walk:
         self.handlers = self._HANDLERS | _qwen3_handlers()
         self.state = blake3.blake3()
         self.seen = {}
-        self.tensors = []
+        self.tensors: list[_TensorView] = []
         self.local = set()
         self.root_config = vars(model).get("config")
 
@@ -289,8 +299,9 @@ class _Walk:
 
     def _tensor(self, obj, path, depth):
         # The layout pass handles storage. Tensor attributes still matter.
-        self.emit("tensor", len(self.tensors))
-        self.tensors.append((path, obj))
+        index = len(self.tensors)
+        self.emit("tensor", index)
+        self.tensors.append(_TensorView(index, path, obj, id(obj) in self.local))
         self._fields(obj, path, depth)
 
     def _gatherer(self, obj, path, depth):
@@ -387,131 +398,165 @@ def _qwen3_handlers():
     }
 
 
-def _groups(tensors):
-    """Return groups of (tensor index, displacement in bytes) in stable order.
-
-    A wrapper over a subrange can become a view into the outer storage at
-    install. Collapse containment, reject crossing spans and keep adjacent
-    ranges separate. Addresses never enter a digest.
-    """
-    spans = defaultdict(list)
-    groups = []
-    empty = {}
-    for i, (path, t) in enumerate(tensors):
-        if (
-            t.layout != torch.strided
-            or t.is_quantized
-            or t.is_nested
-            or t.is_meta
-            or t.is_conj()
-            or t.is_neg()
-            or (hasattr(torch.Tensor, "has_names") and t.has_names())
-        ):
-            raise ValidationError(f"{path}: unsupported tensor representation")
-        # A rank can use host memory and its local GPU. Do not bake an
-        # absolute GPU ordinal into a cross-process reference.
-        if t.is_cuda and t.device.index != torch.cuda.current_device():
-            raise ValidationError(f"{path}: tensor on a different CUDA device")
-        storage = t.untyped_storage()
-        if not storage.nbytes():
-            # Unrelated zero-byte allocations all have a null pointer.
-            empty.setdefault(storage, []).append((i, 0))
-        else:
-            start = storage.data_ptr()
-            spans[t.device].append((start, start + storage.nbytes(), i, storage))
-
-    groups.extend(empty.items())
-    for entries in spans.values():
-        end = -1
-        for start, stop, i, storage in sorted(entries, key=lambda v: (v[0], -v[1])):
-            if start >= end:
-                base, end = start, stop
-                members = []
-                groups.append((storage, members))
-            if stop > end:
-                raise ValidationError(f"{tensors[i][0]}: crossing storage ranges")
-            members.append((i, start - base))
-    # Number groups by first occurrence in the graph, never by pointer order.
-    for _, members in groups:
-        members.sort()
-    return sorted(groups, key=lambda group: group[1][0][0])
-
-
-def _tensor_digests(tensors, local, fetched):
+def _tensor_digests(
+    tensors: list[_TensorView], fetched: dict[str, torch.Tensor] | None
+) -> tuple[bytes, bytes]:
+    """Hash every view's layout, but hash each non-scratch allocation only once."""
     layout = blake3.blake3()
-    contents = blake3.blake3()
     weights = []
-    for storage, members in _groups(tensors):
-        group = members[0][0]
-        size = storage.nbytes()
-        scratch = id(tensors[group][1]) in local
-        for index, shift in members:
-            path, t = tensors[index]
-            if (id(t) in local) != scratch:
-                raise ValidationError(f"{path}: scratch aliases model storage")
-            item = t.element_size()
-            offset = shift + t.storage_offset() * item
-            stride = [s * item for s in t.stride()]
-            extent = sum((n - 1) * s for n, s in zip(t.shape, stride)) + item
-            if offset % item or (t.numel() and offset + extent > size):
-                raise ValidationError(f"{path}: invalid tensor range")
-            layout.update(
-                msgspec.msgpack.encode(
-                    (
-                        index,
-                        group,
-                        size,
-                        scratch,
-                        offset,
-                        list(t.shape),
-                        stride,
-                        str(t.dtype),
-                        t.device.type,
-                        t.requires_grad,
-                        t.is_inference(),
-                    )
-                )
-            )
+    for storage, views in _storage_groups(tensors).items():
+        # The first tensor in graph order gives the group a stable ID.
+        first = views[0]
+        for view in views:
+            if view.scratch != first.scratch:
+                raise ValidationError(f"{view.path}: scratch aliases model storage")
+            layout.update(_encode_layout(view, first.index, storage))
+
+        # Cover the entire allocation, including padding outside visible views.
         raw = torch.empty(0, dtype=torch.uint8, device=storage.device).set_(storage)
-        if not scratch:
+        if not first.scratch:
             weights.append(raw)
-        elif fetched is not None and size:
-            start = storage.data_ptr()
-            for data in fetched.values():
-                if (
-                    data.device == storage.device
-                    and data.numel()
-                    and data.data_ptr() < start + size
-                    and start < data.data_ptr() + data.nbytes
-                ):
-                    raise ValidationError(f"{path}: scratch overlaps fetched storage")
-            if torch.count_nonzero(raw).item():
-                raise ValidationError(f"{path}: reader scratch is not zero")
+        elif fetched is not None:
+            # Keep reporting the last alias for storage-wide scratch errors.
+            _check_reader_scratch(views[-1].path, raw, fetched)
+
+    contents = blake3.blake3()
     for digest in _hash_bytes(weights):
         contents.update(digest)
     return layout.digest(), contents.digest()
 
 
+def _checked_storage(view: _TensorView) -> torch.UntypedStorage:
+    tensor = view.tensor
+    if (
+        tensor.layout != torch.strided
+        or tensor.is_quantized
+        or tensor.is_nested
+        or tensor.is_meta
+        or tensor.is_conj()
+        or tensor.is_neg()
+        or (hasattr(torch.Tensor, "has_names") and tensor.has_names())
+    ):
+        raise ValidationError(f"{view.path}: unsupported tensor representation")
+    # Compare device kinds across processes, but require each GPU to be local.
+    if tensor.is_cuda and tensor.device.index != torch.cuda.current_device():
+        raise ValidationError(f"{view.path}: tensor on a different CUDA device")
+    return tensor.untyped_storage()
+
+
+def _storage_groups(
+    tensors: list[_TensorView],
+) -> dict[torch.UntypedStorage, list[_TensorView]]:
+    """Resolve containment by address, then group views in graph order."""
+    storages = [_checked_storage(view) for view in tensors]
+    spans_by_device = defaultdict(list)
+    for index, storage in enumerate(storages):
+        # Empty allocations share a null pointer. Keep their storage identity.
+        if storage.nbytes():
+            start = storage.data_ptr()
+            spans_by_device[storage.device].append(
+                (start, start + storage.nbytes(), index)
+            )
+
+    for spans in spans_by_device.values():
+        # At equal starts, visit the widest range first. A later range is
+        # disjoint (including adjacent), contained, or crosses the outer end.
+        outer_end = -1
+        for start, end, index in sorted(spans, key=lambda span: (span[0], -span[1])):
+            if start >= outer_end:
+                outer = storages[index]
+                outer_end = end
+            elif end <= outer_end:
+                storages[index] = outer
+            else:
+                raise ValidationError(f"{tensors[index].path}: crossing storage ranges")
+
+    # Insertion order keeps both groups and members independent of addresses.
+    groups = defaultdict(list)
+    for view, storage in zip(tensors, storages, strict=True):
+        groups[storage].append(view)
+    return groups
+
+
+def _encode_layout(
+    view: _TensorView, group_id: int, storage: torch.UntypedStorage
+) -> bytes:
+    """Encode one view in bytes relative to its outer allocation."""
+    tensor = view.tensor
+    item_bytes = tensor.element_size()
+    # A contained storage wrapper may become an ordinary view after install.
+    displacement = tensor.untyped_storage().data_ptr() - storage.data_ptr()
+    offset = displacement + tensor.storage_offset() * item_bytes
+    strides = [stride * item_bytes for stride in tensor.stride()]
+    size = storage.nbytes()
+
+    # The last reachable element starts at the far corner of a strided view.
+    last = offset + sum(
+        (dim - 1) * stride for dim, stride in zip(tensor.shape, strides)
+    )
+    if offset % item_bytes or (tensor.numel() and last + item_bytes > size):
+        raise ValidationError(f"{view.path}: invalid tensor range")
+
+    # Field order is part of the attestation format.
+    return msgspec.msgpack.encode(
+        (
+            view.index,
+            group_id,
+            size,
+            view.scratch,
+            offset,
+            list(tensor.shape),
+            strides,
+            str(tensor.dtype),
+            tensor.device.type,
+            tensor.requires_grad,
+            tensor.is_inference(),
+        )
+    )
+
+
+def _check_reader_scratch(
+    path: str, raw: torch.Tensor, fetched: dict[str, torch.Tensor]
+) -> None:
+    """Reader scratch must be private and zeroed before its first use."""
+    if not raw.numel():
+        return
+    start = raw.data_ptr()
+    end = start + raw.nbytes
+    for data in fetched.values():
+        if data.device != raw.device or not data.numel():
+            continue
+        other_start = data.data_ptr()
+        if other_start < end and start < other_start + data.nbytes:
+            raise ValidationError(f"{path}: scratch overlaps fetched storage")
+    if torch.count_nonzero(raw).item():
+        raise ValidationError(f"{path}: reader scratch is not zero")
+
+
 def _hash_bytes(weights: list[torch.Tensor]) -> list[bytes]:
     """BLAKE3 per logical storage. Batch CUDA work and bound host temporaries."""
     results = [b""] * len(weights)
-    devices = defaultdict(list)
+    cuda_indices = defaultdict(list)
     for i, raw in enumerate(weights):
         if raw.is_cuda and raw.numel():
-            devices[raw.device].append(i)
-        else:
-            h = blake3.blake3()
-            for chunk in raw.split(8 << 20):
-                # Exposing the original CPU storage to NumPy disables resizing.
-                h.update(chunk.to("cpu", copy=True).numpy())
-            results[i] = h.digest()
-    if devices:
+            cuda_indices[raw.device].append(i)
+            continue
+
+        digest = blake3.blake3()
+        for chunk in raw.split(8 << 20):
+            # Exposing the original CPU storage to NumPy disables resizing.
+            digest.update(chunk.to("cpu", copy=True).numpy())
+        results[i] = digest.digest()
+
+    if cuda_indices:
         from sglang.kernels.ops.memory.gpu_tensor_hash_blake3 import gpu_tensors_blake3
 
-        for indices in devices.values():
+        # Restore graph order after hashing one batch per device.
+        for indices in cuda_indices.values():
             batch = gpu_tensors_blake3([weights[i] for i in indices])
-            for i, digest in zip(indices, batch, strict=True):
-                results[i] = digest
+            for i, result in zip(indices, batch, strict=True):
+                results[i] = result
+
     if any(len(digest) != _SIZE for digest in results):
         raise ValidationError("Missing or malformed storage digest")
     return results
