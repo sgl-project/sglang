@@ -85,6 +85,7 @@ def fp4_indexer_candidates(
     topk: int,
     *,
     num_ctas: int = 0,
+    max_len: int = 0,
     out: Optional[Fp4IndexerCandidates] = None,
 ) -> Fp4IndexerCandidates:
     """Row ``r`` scores keys ``j`` in ``[ks[r], ke[r])`` exactly as DeepGEMM's
@@ -104,6 +105,8 @@ def fp4_indexer_candidates(
     ``kv_fp4`` ``[keys, 64]`` int8 with ``keys`` a multiple of 4, ``kv_sf``
     ``[keys]`` int32, ``weights`` ``[rows, heads]`` bf16, ``ks`` / ``ke``
     ``[rows]`` int32. ``num_ctas`` 0 launches one persistent CTA per SM.
+    ``max_len`` (optional, 0 = ``keys``) is a host-side upper bound on
+    ``max(ke - ks)`` used for engine dispatch on multi-request ragged batches.
     """
     rows, num_heads = q_sf.shape
     if out is None:
@@ -141,5 +144,6 @@ def fp4_indexer_candidates(
         _sched_workspace(q_fp4.device),
         topk,
         num_ctas,
+        max_len,
     )
     return out

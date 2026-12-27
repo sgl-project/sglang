@@ -62,6 +62,7 @@ def fp4_indexer_topk(
     ke: torch.Tensor,
     topk: int,
     *,
+    max_len: int = 0,
     out_offsets: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
@@ -75,7 +76,9 @@ def fp4_indexer_topk(
         out = torch.empty((q_sf.shape[0], topk), dtype=torch.int32, device=q_fp4.device)
     if q_sf.shape[0] == 0:  # e.g. a dummy run: nothing to launch
         return out
-    cands = fp4_indexer_candidates(q_fp4, q_sf, weights, kv_fp4, kv_sf, ks, ke, topk)
+    cands = fp4_indexer_candidates(
+        q_fp4, q_sf, weights, kv_fp4, kv_sf, ks, ke, topk, max_len=max_len
+    )
     topk_candidates(
         cands.scores,
         cands.indices,

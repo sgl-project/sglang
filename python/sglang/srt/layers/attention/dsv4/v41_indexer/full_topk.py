@@ -40,9 +40,9 @@ if TYPE_CHECKING:
 
 def _lite_topk_wins(num_rows: int, max_len: int) -> bool:
     """Whether LiteTopK beats the dense path on a chunk of ``num_rows`` query rows scored by this rank."""
-    # LiteTopK needs rows x keys to fill the GPU: with few rows a CTA per 4 rows scans the whole key range and the
-    # dense path wins. Rows of at most 6144 keys make every block dense (no sampling), where LiteTopK wins at any size.
-    return (num_rows >= 512 and num_rows * max_len >= 1 << 26) or max_len <= 6144
+    # LiteTopK needs enough rows or rows x keys to fill the GPU: full/half chunks (>= 8192 rows) win at every
+    # context length, and smaller chunks (>= 512 rows) win once rows x keys reaches 64M.
+    return num_rows >= 8192 or (num_rows >= 512 and num_rows * max_len >= 1 << 26)
 
 
 class FullTopKIndexer:
@@ -131,6 +131,14 @@ class FullTopKIndexer:
         kv_fp4, kv_sf = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
             inputs.layer_id, slots
         )
+        max_len = max(
+            (
+                ln
+                for ln, nr in zip(data.lens_per_request, data.rows_per_request)
+                if nr > 0
+            ),
+            default=0,
+        )
         fp4_indexer_topk(
             data.q_fp4,
             data.q_sf,
@@ -140,6 +148,7 @@ class FullTopKIndexer:
             data.request_starts,
             data.request_starts + data.compress_lens,
             out.shape[1],
+            max_len=max_len,
             out=out,
         )
 

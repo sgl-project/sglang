@@ -16,8 +16,9 @@
 // of the two slabs. `meta` holds the banks' counts (clipped to kBankCap) for the top-k. A row whose total exceeds the
 // slab or whose fullest bank exceeds kBankCap is flagged overflow: its slab keeps a subset of the candidates.
 //
-// Short launches where splitting saves a half-block wave (unsplit_waves <= 8): one block stream per CTA, each
-// block's main tiles split over both groups (kSplit, 8 banks per row).
+// Short odd-wave launches where splitting saves a half-block wave: one block stream per CTA, each block's main tiles
+// split over both groups (kSplit, 8 banks per row). For 32 heads, Fp4IndexerH32Impl (3-WG, 1 block/SM, 12 banks)
+// handles wide contexts (> 65536 keys) and medium odd-wave launches where 12-bank staging applies (topk <= 512).
 //
 // Roles (640 threads): warps 0-15 math (8 per group), then per group a TMA warp and a UMMA warp.
 #pragma once
@@ -2011,9 +2012,15 @@ template <uint32_t kNumHeads>
 struct Fp4IndexerKernel {
   using Impl = device::fp4_indexer::Fp4IndexerImpl<kNumHeads, false>;
   using SplitImpl = device::fp4_indexer::Fp4IndexerImpl<kNumHeads, true>;
-  // Split a block over both groups of a CTA when doing so saves a half-block wave and the launch is short enough
-  // that the wave reduction outweighs the duplicated sample tiles and 8-bank top-k (crossover at 8 waves on B300).
+  // Wave-aware dispatch thresholds (SM-count-agnostic via runtime max_ctas):
+  // - SplitImpl (1 block/SM across both groups, 8-bank) always pays off on 1-vs-2 / 3-vs-4 waves (25-50% saving),
+  //   and up to 7-vs-8 waves once eff_kv > kMediumKv amortizes duplicated sample tiles and unstaged 8-bank top-k.
+  // - For 32 heads, Fp4IndexerH32Impl (1 block/SM, 12-bank staged for topk <= 512) dominates wide contexts
+  //   (eff_kv > kPackedMaxLen) and medium odd-wave launches (unsplit_waves in 4..12, topk <= 512).
+  static constexpr uint32_t kMaxShortSplitWaves = 4;
   static constexpr uint32_t kMaxSplitUnsplitWaves = 8;
+  static constexpr uint32_t kMaxH32OddWaves = 12;
+  static constexpr uint32_t kMediumKv = 24576;
 
   static void
   run(tvm::ffi::TensorView q_fp4,
@@ -2033,7 +2040,8 @@ struct Fp4IndexerKernel {
       tvm::ffi::TensorView row_samples,
       tvm::ffi::TensorView sched,
       int64_t topk,
-      int64_t num_ctas) {
+      int64_t num_ctas,
+      int64_t max_len) {
     using namespace host;
     auto R = SymbolicSize{"rows"};
     auto N = SymbolicSize{"keys"};
@@ -2097,6 +2105,7 @@ struct Fp4IndexerKernel {
     const auto num_kv = static_cast<uint32_t>(N.unwrap());
     const DLDevice device = device_.unwrap();
     CHECK_HOST(num_rows > 0 && num_kv > 0 && topk > 0);
+    CHECK_HOST(max_len >= 0) << "max_len must be >= 0, got " << max_len;
     CHECK_HOST(num_rows <= 262144) << "num_rows must be <= 262144, got " << num_rows;
     CHECK_HOST(div_ceil(num_kv, Impl::kTileKeys) <= 65530) << "num_kv must be <= 8387840, got " << num_kv;
     const uint32_t num_blocks = div_ceil(num_rows, Impl::BLOCK_Q);
@@ -2151,8 +2160,16 @@ struct Fp4IndexerKernel {
     params.sched = static_cast<uint32_t*>(sched.data_ptr());
     params.zero = 0;
 
+    const uint32_t max_ctas = num_ctas > 0 ? static_cast<uint32_t>(num_ctas) : runtime::get_sm_count(device.device_id);
+    const uint32_t eff_kv = max_len > 0 ? static_cast<uint32_t>(std::min<int64_t>(max_len, num_kv)) : num_kv;
+    const uint32_t split_waves = div_ceil(num_blocks, max_ctas);
+    const uint32_t unsplit_waves = Impl::kNumGroups * div_ceil(num_blocks, max_ctas * Impl::kNumGroups);
+    const bool odd_wave = split_waves < unsplit_waves;
+
     if constexpr (kNumHeads == 32) {
-      if (num_kv > Impl::kPackedMaxLen) {
+      const bool use_h32 = eff_kv > Impl::kPackedMaxLen || (odd_wave && topk <= 512 && eff_kv > kMediumKv &&
+                                                            unsplit_waves > 2 && unsplit_waves <= kMaxH32OddWaves);
+      if (use_h32) {
         using H32 = device::fp4_indexer::Fp4IndexerH32Impl;
         params.tmap_kv_sf = tma::make_map(
             kv_sf.data_ptr(),
@@ -2162,8 +2179,6 @@ struct Fp4IndexerKernel {
             {H32::kTileKeys, 1});
         constexpr auto kernel = device::fp4_indexer::fp4_indexer_kernel<H32>;
         runtime::set_max_dynamic_smem_per_device<kernel>(device, H32::kSmemBytes);
-        const uint32_t max_ctas =
-            num_ctas > 0 ? static_cast<uint32_t>(num_ctas) : runtime::get_sm_count(device.device_id);
         const uint32_t grid = std::min(max_ctas, num_blocks);
         LaunchKernel(grid, H32::kNumThreads, device, H32::kSmemBytes)(kernel, params);
         return;
@@ -2173,10 +2188,9 @@ struct Fp4IndexerKernel {
     constexpr auto split = device::fp4_indexer::fp4_indexer_kernel<SplitImpl>;
     runtime::set_max_dynamic_smem_per_device<kernel>(device, Impl::kSmemBytes);
     runtime::set_max_dynamic_smem_per_device<split>(device, SplitImpl::kSmemBytes);
-    const uint32_t max_ctas = num_ctas > 0 ? static_cast<uint32_t>(num_ctas) : runtime::get_sm_count(device.device_id);
-    const uint32_t split_waves = div_ceil(num_blocks, max_ctas);
-    const uint32_t unsplit_waves = Impl::kNumGroups * div_ceil(num_blocks, max_ctas * Impl::kNumGroups);
-    if (split_waves < unsplit_waves && unsplit_waves <= kMaxSplitUnsplitWaves) {
+    const bool use_split = odd_wave && (unsplit_waves <= kMaxShortSplitWaves ||
+                                        (eff_kv > kMediumKv && unsplit_waves <= kMaxSplitUnsplitWaves));
+    if (use_split) {
       LaunchKernel(std::min(max_ctas, num_blocks), SplitImpl::kNumThreads, device, SplitImpl::kSmemBytes)(
           split, params);
     } else {
