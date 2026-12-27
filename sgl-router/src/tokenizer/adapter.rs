@@ -504,6 +504,20 @@ fn download_repo_file(repo_id: &str, file: &str) -> Result<std::path::PathBuf> {
         .with_context(|| format!("download {file} for HuggingFace repo {repo_id:?}"))
 }
 
+/// Look up `file` in the local HuggingFace Hub cache without making network
+/// requests or logging warnings on miss.
+fn cached_repo_file(repo_id: &str, file: &str) -> Option<std::path::PathBuf> {
+    let cache = ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"]
+        .iter()
+        .find_map(|var| std::env::var_os(var).filter(|v| !v.is_empty()))
+        .map(|dir| hf_hub::Cache::new(dir.into()))
+        .unwrap_or_else(hf_hub::Cache::from_env);
+    cache
+        .model(repo_id.to_owned())
+        .get(file)
+        .filter(|path| path.is_file())
+}
+
 /// List the files an HF repo ships. `None` (with a warning) when the listing
 /// fails, e.g. offline with a warm cache; callers fall back to the already
 /// cached snapshot directory or individual cache-first downloads.
@@ -596,8 +610,8 @@ impl ModelFiles {
             self.local_dir.as_deref(),
             self.repo_files.as_ref(),
             || {
-                self.path("tokenizer.json")
-                    .or_else(|| self.path("tiktoken.model"))
+                cached_repo_file(&self.source, "tokenizer.json")
+                    .or_else(|| cached_repo_file(&self.source, "tiktoken.model"))
             },
             |name| download_repo_file(&self.source, name),
         )
