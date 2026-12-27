@@ -2,15 +2,6 @@ import functools
 import json
 from typing import AbstractSet, Collection, List, Literal, Union
 
-
-class TiktokenProcessor:
-    def __init__(self, name: str):
-        self.tokenizer = TiktokenTokenizer(name)
-
-    def image_processor(self, image):
-        return {"pixel_values": [image]}
-
-
 RESERVED_TOKEN_TEXTS = [f"<|reserved_{i}|>" for i in range(3, 128)]
 CONTROL_TOKEN_TEXTS = [f"<|control{i}|>" for i in range(1, 705)]
 
@@ -19,7 +10,6 @@ PAD = "<|pad|>"
 EOS = "<|eos|>"
 SEP = "<|separator|>"
 
-DEFAULT_SPECIAL_TOKENS = [PAD, SEP, EOS]
 DEFAULT_CONTROL_TOKENS = {"pad": PAD, "sep": EOS, "eos": SEP}
 
 # default + separate each single digit
@@ -67,10 +57,8 @@ class TiktokenTokenizer:
 
         # Copy from train/xlm/tokenizers/tiktoken_wrapper.py::Encoding::__init__
         default_allowed_special = None
-        control_tokens = DEFAULT_CONTROL_TOKENS
         tokenizer = tiktoken.Encoding(**kwargs)
         tokenizer._default_allowed_special = default_allowed_special or set()
-        tokenizer._control_tokens = control_tokens
 
         def encode_patched(
             self,
@@ -109,7 +97,7 @@ class TiktokenTokenizer:
         # returns before attach_additional_stop_token_ids() runs, so register
         # them here from the same shared list (resolved against the special
         # tokens, as with EOS above); otherwise generation runs to max_tokens.
-        from sglang.srt.utils.hf_transformers.common import (
+        from sglang.srt.hf_transformers.common import (
             _ADDITIONAL_STOP_TOKEN_TEXTS,
         )
 
@@ -151,10 +139,22 @@ class TiktokenTokenizer:
         )
         return self.encode(ret) if tokenize else ret
 
-    def __call__(self, text: List[str], **kwargs):
-        return {
-            "input_ids": [self.encode(x) for x in text],
-        }
+    def __call__(
+        self,
+        text: Union[str, List[str]],
+        return_special_tokens_mask: bool = False,
+        **kwargs,
+    ):
+        # A lone string yields one flat sequence, as with HF tokenizers.
+        is_single = isinstance(text, str)
+        input_ids = [self.encode(x) for x in ([text] if is_single else text)]
+        encoded = {"input_ids": input_ids}
+        if return_special_tokens_mask:
+            # encode() adds no special tokens, so every position is content.
+            encoded["special_tokens_mask"] = [[0] * len(ids) for ids in input_ids]
+        if is_single:
+            return {key: value[0] for key, value in encoded.items()}
+        return encoded
 
     def init_xgrammar(self):
         from xgrammar import TokenizerInfo

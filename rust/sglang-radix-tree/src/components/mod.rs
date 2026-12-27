@@ -5,11 +5,12 @@ use std::collections::HashMap;
 
 use tch::Tensor;
 
+use crate::cache_action::DeviceFrees;
 use crate::node::{ChildKeyType, Node, NodeArena, NodeId, NodeIdx_, TreeCoreRuntimeError};
 use crate::unified_tree_core::{
-    CacheActions, CacheTransferPhase, DecLockRefParams, EvictLayer, IncLockRefResult, InsertParams,
-    InsertResult, LRURefreshPhase, MatchPrefixParams, MatchResult, PoolTransfer,
-    PoolTransferResult, UnifiedTreeCore,
+    CacheActions, CacheTransferPhase, DecLockRefParams, EvictLayer, IncLockRefResult,
+    InsertCommitParams, InsertParams, InsertResult, LRURefreshPhase, MatchPrefixParams,
+    MatchResult, PoolTransfer, PoolTransferResult, UnifiedTreeCore,
 };
 
 mod full;
@@ -72,6 +73,11 @@ pub trait TreeComponent<K: ChildKeyType> {
 
     /// Drop component-owned metadata after the node is removed.
     fn on_node_removed(&self, _node_id: NodeId) {}
+
+    /// Host mamba checkpoints count as a device-prefix match. Default off.
+    fn host_only_checkpoint_counts_as_device(&self) -> bool {
+        false
+    }
 
     /// Return the node's lock-segment UUID, minting and storing one when absent.
     fn get_or_fill_uuid(
@@ -187,7 +193,6 @@ pub trait TreeComponent<K: ChildKeyType> {
     }
 
     /// Called per-node when an insert's key overlaps an existing node.
-    /// `preserve_full_ids` keeps canonical FULL IDs during auxiliary recovery.
     /// Returns the index within `value_slice` from which this component
     /// consumed (took ownership of) the underlying KV pool slots.
     /// Returns `prefix_len` if nothing was consumed (default).
@@ -201,7 +206,6 @@ pub trait TreeComponent<K: ChildKeyType> {
         total_prefix_len: usize,
         value_slice: Tensor,
         params: &InsertParams<'_, K>,
-        preserve_full_ids: bool,
         result: &mut InsertResult,
         cache_actions: &mut CacheActions,
     ) -> usize {
@@ -241,7 +245,7 @@ pub trait TreeComponent<K: ChildKeyType> {
         tree_core: &mut UnifiedTreeCore<K>,
         node_id: NodeIdx_,
         is_new_leaf: bool,
-        params: &InsertParams<'_, K>,
+        params: &InsertCommitParams<'_>,
         result: &mut InsertResult,
         cache_actions: &mut CacheActions,
     ) {
@@ -253,34 +257,23 @@ pub trait TreeComponent<K: ChildKeyType> {
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         tail_node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
     }
 
     /// Redistribute component data between `new_parent` and `child` when a node is
-    /// split; `new_parent` is the newly created prefix node.
-    // Python reference — base.py::TreeComponent.redistribute_on_node_split:
-    //     @abstractmethod
-    //     def redistribute_on_node_split(
-    //         self, new_parent: UnifiedTreeNode, child: UnifiedTreeNode
-    //     ):
-    //         """Redistribute component data between new_parent and child when a
-    //         node is split. new_parent is the newly created prefix node.
-    //         - Full: copies child's lock_ref to new_parent.
-    //         - SWA: slices (or clones) the swa value for new_parent, copies
-    //           lock_ref and component_uuid metadata, then syncs child's swa
-    //           value with its (now-trimmed) full_value.
-    //         - Mamba: sets new_parent's mamba value to None and lock_ref to 0
-    //           (mamba data stays on the original leaf, not on prefix nodes)."""
-    //         ...
+    /// split; `new_parent` is the newly created prefix node. Path components split
+    /// through `Node::split_path_slots`; the default keeps leaf-only state off the
+    /// prefix, which starts with empty slots.
     fn redistribute_on_node_split(
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         new_parent_id: NodeIdx_,
         child_id: NodeIdx_,
-    );
+    ) {
+    }
 
     /// Free this component's KV resources on a node being evicted; returns
     /// (device_freed, host_freed) token counts.
@@ -309,7 +302,7 @@ pub trait TreeComponent<K: ChildKeyType> {
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
@@ -332,7 +325,7 @@ pub trait TreeComponent<K: ChildKeyType> {
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_>;
@@ -408,7 +401,7 @@ pub trait TreeComponent<K: ChildKeyType> {
         _tree_core: &mut UnifiedTreeCore<K>,
         _node_id: NodeIdx_,
         _params: &DecLockRefParams,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
     ) {
@@ -491,7 +484,7 @@ pub trait TreeComponent<K: ChildKeyType> {
         _tree_core: &mut UnifiedTreeCore<K>,
         _num_tokens: usize,
         _tracker: &mut HashMap<ComponentType, usize>,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
     ) {
@@ -505,7 +498,7 @@ pub trait TreeComponent<K: ChildKeyType> {
         _tree_core: &mut UnifiedTreeCore<K>,
         _num_tokens: usize,
         _tracker: &mut HashMap<ComponentType, usize>,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
     ) {

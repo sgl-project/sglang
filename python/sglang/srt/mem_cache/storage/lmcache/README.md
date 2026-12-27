@@ -33,7 +33,7 @@ SGLang uses `LMCacheUnifiedRadixCache` with LMCache's multiprocess connector.
 The standalone LMCache daemon owns the external cache and can survive SGLang
 process restarts. Daemon host and port come from the LMCache YAML config.
 
-Terminal 1 â€” start the LMCache daemon:
+Terminal 1 — start the LMCache daemon:
 
 ```bash
 lmcache server \
@@ -44,7 +44,7 @@ lmcache server \
 
 Use the bundled `example_config_mp.yaml` (or any YAML setting `mp_host` / `mp_port`):
 
-Terminal 2 â€” start SGLang:
+Terminal 2 — start SGLang:
 
 ```bash
 python -m sglang.launch_server \

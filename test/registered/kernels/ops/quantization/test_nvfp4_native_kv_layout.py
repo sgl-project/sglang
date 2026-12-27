@@ -94,6 +94,42 @@ def test_nvfp4_native_layout_matches_flashinfer_reference():
     torch.testing.assert_close(got_vs.float(), ref_vs.float(), rtol=0, atol=0)
 
 
+def _native_kv_cache(k, v, pages, page_size, global_scale):
+    seq_len, kv_heads, head_dim = k.shape
+    method = NVFP4KVCacheMethod(num_layers=1, device="cuda", page_size=page_size)
+    method.configure_attention_backends("trtllm_mha", "trtllm_mha")
+    buffers = method.create_buffers(
+        pages * page_size, kv_heads, head_dim, layer_num=1, device="cuda"
+    )
+    method.quantize_and_store(
+        buffers["k_buffer"][0],
+        buffers["v_buffer"][0],
+        None,
+        None,
+        torch.arange(seq_len, device="cuda"),
+        k,
+        v,
+        k_scale=global_scale,
+        v_scale=global_scale,
+        native_k_scale_buffer=buffers["native_k_scale_buffer"][0],
+        native_v_scale_buffer=buffers["native_v_scale_buffer"][0],
+    )
+
+    kv_cache = (
+        buffers["k_buffer"][0]
+        .view(pages, page_size, kv_heads, head_dim // 2)
+        .permute(0, 2, 1, 3),
+        buffers["v_buffer"][0]
+        .view(pages, page_size, kv_heads, head_dim // 2)
+        .permute(0, 2, 1, 3),
+    )
+    block_scales = (
+        buffers["native_k_scale_buffer"][0].view(torch.float8_e4m3fn),
+        buffers["native_v_scale_buffer"][0].view(torch.float8_e4m3fn),
+    )
+    return kv_cache, block_scales
+
+
 @pytest.mark.parametrize(
     "total_tokens,max_kv_len,page_table_width",
     [
@@ -124,44 +160,12 @@ def test_nvfp4_native_prefill_attention_matches_bf16_reference(
     )
     v = torch.randn_like(k)
 
-    method = NVFP4KVCacheMethod(num_layers=1, device="cuda", page_size=page_size)
-    method.configure_attention_backends("trtllm_mha", "trtllm_mha")
-    buffers = method.create_buffers(
-        pages * page_size, kv_heads, head_dim, layer_num=1, device="cuda"
-    )
-    method.quantize_and_store(
-        buffers["k_buffer"][0],
-        buffers["v_buffer"][0],
-        None,
-        None,
-        torch.arange(total_tokens, device="cuda"),
-        k,
-        v,
-        k_scale=global_scale,
-        v_scale=global_scale,
-        native_k_scale_buffer=buffers["native_k_scale_buffer"][0],
-        native_v_scale_buffer=buffers["native_v_scale_buffer"][0],
-    )
-
-    k_cache = (
-        buffers["k_buffer"][0]
-        .view(pages, page_size, kv_heads, head_dim // 2)
-        .permute(0, 2, 1, 3)
-    )
-    v_cache = (
-        buffers["v_buffer"][0]
-        .view(pages, page_size, kv_heads, head_dim // 2)
-        .permute(0, 2, 1, 3)
-    )
-    block_scales = (
-        buffers["native_k_scale_buffer"][0].view(torch.float8_e4m3fn),
-        buffers["native_v_scale_buffer"][0].view(torch.float8_e4m3fn),
-    )
+    kv_cache, block_scales = _native_kv_cache(k, v, pages, page_size, global_scale)
     q_fp8 = q.to(torch.float8_e4m3fn)
     out = torch.empty_like(q_fp8)
     flashinfer.prefill.trtllm_batch_context_with_kv_cache(
         query=q_fp8,
-        kv_cache=(k_cache, v_cache),
+        kv_cache=kv_cache,
         workspace_buffer=torch.zeros(
             256 * 1024 * 1024, dtype=torch.uint8, device="cuda"
         ),
@@ -220,37 +224,7 @@ def test_nvfp4_native_target_verify_matches_bf16_reference():
     k = torch.randn(seq_len, kv_heads, head_dim, dtype=torch.bfloat16, device="cuda")
     v = torch.randn_like(k)
 
-    method = NVFP4KVCacheMethod(num_layers=1, device="cuda", page_size=page_size)
-    method.configure_attention_backends("trtllm_mha", "trtllm_mha")
-    buffers = method.create_buffers(
-        pages * page_size, kv_heads, head_dim, layer_num=1, device="cuda"
-    )
-    method.quantize_and_store(
-        buffers["k_buffer"][0],
-        buffers["v_buffer"][0],
-        None,
-        None,
-        torch.arange(seq_len, device="cuda"),
-        k,
-        v,
-        k_scale=global_scale,
-        v_scale=global_scale,
-        native_k_scale_buffer=buffers["native_k_scale_buffer"][0],
-        native_v_scale_buffer=buffers["native_v_scale_buffer"][0],
-    )
-
-    kv_cache = (
-        buffers["k_buffer"][0]
-        .view(pages, page_size, kv_heads, head_dim // 2)
-        .permute(0, 2, 1, 3),
-        buffers["v_buffer"][0]
-        .view(pages, page_size, kv_heads, head_dim // 2)
-        .permute(0, 2, 1, 3),
-    )
-    block_scales = (
-        buffers["native_k_scale_buffer"][0].view(torch.float8_e4m3fn),
-        buffers["native_v_scale_buffer"][0].view(torch.float8_e4m3fn),
-    )
+    kv_cache, block_scales = _native_kv_cache(k, v, pages, page_size, global_scale)
     q_fp8 = q.to(torch.float8_e4m3fn)
     out = torch.empty_like(q_fp8)
     flashinfer.decode.trtllm_batch_decode_with_kv_cache(
@@ -295,8 +269,8 @@ def test_nvfp4_native_target_verify_matches_bf16_reference():
 def test_nvfp4_native_scale_move_preserves_logical_rows():
     from sglang.srt.layers.quantization.nvfp4_kv_cache import (
         move_nvfp4_native_scales,
-        nvfp4_v_scale_swizzle_indices,
     )
+    from sglang.test.kernels.nvfp4_kv_reference import nvfp4_v_scale_swizzle_indices
 
     pages, heads, page_size, scale_dim = 3, 2, 16, 8
     k_scale = (

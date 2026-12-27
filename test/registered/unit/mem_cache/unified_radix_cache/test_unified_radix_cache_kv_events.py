@@ -2,6 +2,7 @@ import unittest
 from array import array
 from unittest import mock
 
+import msgspec
 import torch
 
 from sglang.srt.disaggregation.kv_events import (
@@ -9,8 +10,10 @@ from sglang.srt.disaggregation.kv_events import (
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
+from sglang.srt.mem_cache import events
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
+    MatchPrefixParams,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -32,7 +35,7 @@ from sglang.test.kits.unified_radix_cache.kv_events import (
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=5, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=5, suite="stage-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=5, suite="base-b-test-1-gpu-small-amd")
 
 
 class TestUnifiedRadixCacheKVEvents(UnifiedRadixCacheKVEventsFixtures, CustomTestCase):
@@ -54,6 +57,48 @@ class TestUnifiedRadixCacheKVEvents(UnifiedRadixCacheKVEventsFixtures, CustomTes
         removed = self._removed_events(cache, StorageMedium.GPU)
         self.assertEqual(len(removed), 1)
         self.assertEqual(removed[0].block_hashes, stored_hashes)
+
+    def test_mm_routing_spans_match_across_tree_cores(self):
+        """Both tree cores report the same label spans, only in the dynamo format."""
+        label = "9e3779b97f4a7c15"
+        pads = [11_000_000_001, 12_000_000_002, 13_000_000_003, 14_000_000_004]
+        expected = {
+            True: [[], [(0, 2, label)], [(0, 2, label)]],
+            False: [[], [], []],
+        }
+        self.addCleanup(setattr, events, "MM_ROUTING_LABELS", events.MM_ROUTING_LABELS)
+        for backend in ("python", "rust"):
+            for dynamo_format in (True, False):
+                with self.subTest(
+                    tree_core_backend=backend, dynamo_format=dynamo_format
+                ):
+                    events.MM_ROUTING_LABELS = events.MmRoutingLabels()
+                    cache, allocator, _ = build_fixture(
+                        self.cfg,
+                        enable_kv_cache_events=True,
+                        dynamo_kv_event_format=dynamo_format,
+                        tree_core_backend=backend,
+                    )
+                    # Only a dynamo-format recorder turns label registration on.
+                    self.assertEqual(events.MM_ROUTING_LABELS.enabled, dynamo_format)
+                    cache.take_events()
+                    events.MM_ROUTING_LABELS.register(pads, label)
+                    self._insert(cache, allocator, [1, 2] + pads)
+                    stored = self._stored_events(cache, StorageMedium.GPU)
+                    self.assertTrue(stored)
+                    for event in stored:
+                        self.assertIs(
+                            event.request_cache_salt,
+                            msgspec.UNSET,
+                        )
+                    spans = [
+                        block_spans
+                        for event in stored
+                        for block_spans in (
+                            event.mm_routing_spans or [[]] * len(event.block_hashes)
+                        )
+                    ]
+                    self.assertEqual(spans, expected[dynamo_format])
 
     def test_cache_salt_is_included_in_store_and_remove_events(self):
         cache, allocator, _ = build_fixture(self.cfg, enable_kv_cache_events=True)
@@ -80,6 +125,48 @@ class TestUnifiedRadixCacheKVEvents(UnifiedRadixCacheKVEventsFixtures, CustomTes
             self._event_hashes(self._stored_events(unsalted, StorageMedium.GPU)),
             salted_hashes,
         )
+
+    def test_request_cache_salt_survives_host_backup_and_load_back(self):
+        for backend in ("python", "rust"):
+            for user_salt in (None, "tenant-a"):
+                with self.subTest(backend=backend, user_salt=user_salt):
+                    cache, allocator, _ = build_fixture(
+                        self.cfg,
+                        enable_kv_cache_events=True,
+                        dynamo_kv_event_format=True,
+                        tree_core_backend=backend,
+                    )
+                    self._init_hicache(cache)
+                    cache.take_events()
+                    tokens = [1, 2, 3, 4]
+                    internal_salt = "sglang-mm-v1:internal-identity"
+                    self._insert(
+                        cache,
+                        allocator,
+                        tokens,
+                        cache_salt=internal_salt,
+                        request_cache_salt=user_salt,
+                    )
+                    initial = self._stored_events(cache, StorageMedium.GPU)
+                    leaf = cache.match_prefix(
+                        MatchPrefixParams(
+                            key=RadixKey(array("q", tokens), cache_salt=internal_salt)
+                        )
+                    ).last_device_node
+                    self._backup_node(cache, leaf)
+                    host = self._stored_events(cache, StorageMedium.CPU)
+                    cache.evict(EvictParams(num_tokens=len(tokens)))
+                    cache.take_events()
+                    self._load_back_node(cache, leaf)
+                    restored = self._stored_events(cache, StorageMedium.GPU)
+                    for stored in (initial, host, restored):
+                        self.assertTrue(stored)
+                        self.assertEqual(
+                            self._event_hashes(stored), self._event_hashes(initial)
+                        )
+                        for event in stored:
+                            self.assertEqual(event.cache_salt, internal_salt)
+                            self.assertEqual(event.request_cache_salt, user_salt)
 
     def test_session_id_is_attributed_without_changing_block_hash(self):
         cache_a, allocator_a, _ = build_fixture(self.cfg, enable_kv_cache_events=True)

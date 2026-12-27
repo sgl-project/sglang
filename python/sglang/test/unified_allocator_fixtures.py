@@ -9,22 +9,24 @@ import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.kv.alloc.chain import ChainRoles
-from sglang.srt.mem_cache.kv.alloc.pricing import (
-    ChainSnapshot,
-    FloatChain,
-    TokenEnds,
-    snapshot_chain,
-)
+from sglang.srt.mem_cache.kv.alloc.band import Band
+from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
+from sglang.srt.mem_cache.kv.alloc.pricing import ChainSnapshot, snapshot_chain
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_unified_pools
 from sglang.srt.mem_cache.kv.decl import (
+    FullLifetime,
     MHAGeometry,
     MLAGeometry,
     StateGeometry,
+    StateLifetime,
+    WindowLifetime,
     kv_layer_decls,
+    window_sub_pool_name,
 )
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv.memory.arena import ArenaBand, KVArena
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs
@@ -33,9 +35,9 @@ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import mamba_cache_chunk_size, publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.test.tree_slots import tree_slots_of
+from sglang.test.tree_slots import storage_tree_slots, tree_slots_of
 
 
 def chain_snapshot(allocator) -> ChainSnapshot:
@@ -47,21 +49,66 @@ def chain_snapshot(allocator) -> ChainSnapshot:
     )
 
 
-def token_ends(allocator) -> TokenEnds:
-    """The pricing constants of a chain of two token ends."""
-    return allocator._policy._ends(allocator)
+def largest_take(allocator, *sub_pools: str) -> int:
+    """The most units each of ``sub_pools`` (default: the token sub-pool and every
+    window) can take together now, by binary search over `units_fit`; a test oracle."""
+    owner, windows, state = allocator.sub_pool_roles()
+    if not sub_pools:
+        sub_pools = (owner, *windows)
+    low, high = 0, max(band.num_pages for band in allocator.bands)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if allocator.units_fit(dict.fromkeys(sub_pools, mid)):
+            low = mid
+        else:
+            high = mid - 1
+    return low if sub_pools == (state,) else low * allocator.page_size
 
 
-def float_chain(allocator) -> FloatChain:
-    """The roles of a chain whose window floats between two ends."""
-    roles = allocator.roles
-    return FloatChain(owner=roles.owner, window=roles.window, state=roles.state)
+def open_float_side(flt, side: str, min_bytes: int) -> int:
+    """Move a float's live pages, as a planned layout does (`relocate_into`
+    of one packed block), so the gap on ``side`` holds at least ``min_bytes``;
+    return the bytes then open on that side."""
+    epp = flt.entry_bytes_per_page
+    lo, hi = flt._region_bounds_pages()
+    live = flt._live_pages()
+    pages = -(-min_bytes // epp)
+    if side == "low":
+        first = lo + pages
+        end = first + live
+    else:
+        end = hi - pages
+        first = end - live
+    assert lo <= first and end <= hi, "the region cannot open that much"
+    flt.relocate_into(first, end)
+    gap_low, gap_high = flt._gap_pages()
+    return (gap_low if side == "low" else gap_high) * epp
 
 
-def pin_every_band(allocator, busy) -> None:
-    """Register ``busy`` as a pin source over every band of a chain allocator,
-    as PD and HiCache register theirs over every sub-pool."""
-    allocator.add_pin_source(tuple(m.sub_pool_name for m in allocator.members), busy)
+HOLD = "test-hold"
+
+
+def hold_band(band, key=HOLD) -> None:
+    """Keep a band's live pages where they are: none of them moves, and the
+    band's extent keeps covering them, though it still reuses holes and
+    extends."""
+    first, end = band._span_range()
+    p2v = band.ids.physical_to_virtual[first:end].tolist()
+    band.fix_pages(key, [first + i for i, v in enumerate(p2v) if v >= 0])
+
+
+def release_band(band, key=HOLD) -> None:
+    band.unfix_pages(key)
+
+
+def hold_every_band(allocator, key=HOLD) -> None:
+    for band in allocator.members:
+        hold_band(band, key)
+
+
+def release_every_band(allocator, key=HOLD) -> None:
+    for band in allocator.members:
+        release_band(band, key)
 
 
 def setup_allocator_context():
@@ -99,7 +146,9 @@ def build_swa_pool(*, page_size=1, lazy=True, ratio=(1, 1), total_bytes=None):
     return bundle.token_to_kv_pool_allocator
 
 
-def build_tri_pool(*, page_size=1, lazy=True, ratio=(1, 1), temporal=(1, 4, 8)):
+def build_tri_pool(
+    *, page_size=1, lazy=True, ratio=(1, 1), temporal=(1, 4, 8), total_bytes=None
+):
     """Full + SWA + Mamba composite over real CPU pools; returns the pool
     bundle and its allocator."""
     full_layers, swa_layers = ratio
@@ -131,18 +180,22 @@ def build_tri_pool(*, page_size=1, lazy=True, ratio=(1, 1), temporal=(1, 4, 8)):
         mamba2_cache_params=config,
         max_mamba_cache_size=8,
         model_context_len=256 * page_size,
-        extra_max_context_len=1,
+        req_to_token_row_width=256 * page_size + 1,
         max_num_reqs=4,
         enable_mamba_extra_buffer=False,
         enable_mamba_extra_buffer_lazy=False,
         disable_overlap_schedule=True,
         sliding_window_size=32,
+        total_bytes=total_bytes,
     )
     return bundle, bundle.token_to_kv_pool_allocator
 
 
 class FakeKVCache:
     """buf[p] == virtual id stored at physical slot p (-1 free); moves copy it."""
+
+    # A private pool, indexed by the allocator's ids as they are.
+    requires_physical_write_loc = False
 
     def __init__(self, source, name=None):
         # A bare size for a pool no arena moves; else the band of ``source``
@@ -154,6 +207,13 @@ class FakeKVCache:
             source.follow(name, self)
         # buf[p] == virtual id currently stored at physical slot p (-1 if free).
         self.buf = torch.full((size,), -1, dtype=torch.int64)
+        self.allocator = None
+
+    def id_spaces(self):
+        return {IdSpaceKind.FULL: IdSpace(key=(IdSpaceKind.FULL, None))}
+
+    def attach_allocator(self, allocator):
+        self.allocator = allocator
 
     def move_units(
         self, dst_pages: torch.Tensor, src_pages: torch.Tensor, page_size: int
@@ -163,19 +223,24 @@ class FakeKVCache:
         src_loc = (src_pages[:, None] * page_size + slots).flatten()
         self.buf[dst_loc] = self.buf[src_loc].clone()
 
+    def move_kv_cache(self, dst_loc, src_loc):
+        self.buf[dst_loc] = self.buf[src_loc].clone()
+
 
 class FakeUnifiedSWAKVPool:
-    class _SubKV(FakeKVCache):
-        def __init__(self, arena, name):
-            super().__init__(arena, name)
-            self.allocator = None
-
-        def attach_allocator(self, allocator):
-            self.allocator = allocator
-
     def __init__(self, arena: KVArena):
-        self.full_kv_pool = self._SubKV(arena, "full")
-        self.swa_kv_pool = self._SubKV(arena, "swa")
+        self.full_kv_pool = FakeKVCache(arena, "full")
+        self.swa_kv_pool = FakeKVCache(arena, "swa")
+        self.full_to_swa_index_mapping = None
+
+    @property
+    def layer_router(self):
+        # Its sub-pools by name; no sub-pool plays a role under another name.
+        from sglang.srt.mem_cache.kv.router import KVLayerRouter
+
+        return KVLayerRouter.from_layer_maps(
+            self, [("full", self.full_kv_pool, {}), ("swa", self.swa_kv_pool, {})]
+        )
 
 
 class SpecArena(KVArena):
@@ -212,10 +277,10 @@ def arena_of(
     """An arena over hand-built sub-pool specs, as a plan of them lays it out:
     a state sub-pool's unit is one entry, every other one's a page."""
     for s in sub_pool_specs:
-        expected = None if fused_draft is None else fused_draft.region(s.name)
-        assert s.draft_region is expected, (
-            f"sub-pool {s.name!r}: draft_region {s.draft_region} does not match "
-            f"the fused draft placement's {expected}"
+        part = None if fused_draft is None else fused_draft.parts.get(s.name)
+        assert s.draft_part == part, (
+            f"sub-pool {s.name!r}: draft_part {s.draft_part} is not the fused "
+            f"draft placement's part {part}"
         )
     bands = [
         ArenaBand(
@@ -254,7 +319,14 @@ def plan_stand_in(arena: SpecArena, fused_draft=None) -> SimpleNamespace:
     """What draft binding reads of a plan, over a test arena's specs."""
     return SimpleNamespace(
         fused_draft=fused_draft,
-        sub_pool=lambda name: SimpleNamespace(spec=arena.spec(name)),
+        sub_pool=lambda name: SimpleNamespace(
+            spec=arena.spec(name),
+            lifetime=FullLifetime()
+            if name == "full"
+            else StateLifetime()
+            if name == "mamba"
+            else WindowLifetime(window=64),
+        ),
     )
 
 
@@ -267,6 +339,119 @@ def stand_in_views(roles: ChainRoles, kvcache, state=None) -> Dict[str, object]:
     if roles.state is not None:
         views[roles.state] = state
     return views
+
+
+def build_paged_band_pair(
+    *,
+    page_size: int,
+    n_full_pages=16,
+    n_swa_pages=8,
+    full_layer_num=2,
+    swa_layer_num=2,
+):
+    """Peered full (grows up) and SWA (grows down) paged `Band`s over one CPU
+    arena; returns ``(arena, full, swa, full_kv, swa_kv)``."""
+    full_spec = MHASubPoolSpec(
+        name="full",
+        layer_num=full_layer_num,
+        head_num=2,
+        head_dim=4,
+        store_dtype=torch.float16,
+        grow_direction="up",
+    )
+    swa_spec = MHASubPoolSpec(
+        name="swa",
+        layer_num=swa_layer_num,
+        head_num=2,
+        head_dim=4,
+        store_dtype=torch.float16,
+        grow_direction="down",
+    )
+    total = (
+        n_full_pages * page_size * full_spec.entry_bytes()
+        + n_swa_pages * page_size * swa_spec.entry_bytes()
+    )
+    arena = arena_of(
+        total_bytes=total,
+        sub_pool_specs=[full_spec, swa_spec],
+        device="cpu",
+        enable_memory_saver=False,
+        page_size=page_size,
+    )
+    full_kv = FakeKVCache(arena, "full")
+    swa_kv = FakeKVCache(arena, "swa")
+    full = Band(
+        arena=arena,
+        sub_pool_name="full",
+        device="cpu",
+        is_id_owner=True,
+        page_size=page_size,
+    )
+    swa = Band(
+        arena=arena,
+        sub_pool_name="swa",
+        device="cpu",
+        is_id_owner=True,
+        page_size=page_size,
+    )
+    full.bind_peer(swa)
+    swa.bind_peer(full)
+    return arena, full, swa, full_kv, swa_kv
+
+
+def build_window_chain(
+    *,
+    n_full_slots=32,
+    n_swa_slots=16,
+    full_layer_num=4,
+    swa_layer_num=2,
+    head_num=2,
+    head_dim=4,
+    page_size=1,
+):
+    """A full + SWA `ChainAllocator` over a CPU arena and a stand-in KV pool;
+    returns ``(arena, allocator, kvcache)``."""
+    full_spec = MHASubPoolSpec(
+        name="full",
+        layer_num=full_layer_num,
+        head_num=head_num,
+        head_dim=head_dim,
+        store_dtype=torch.float16,
+        grow_direction="up",
+    )
+    swa_spec = MHASubPoolSpec(
+        name="swa",
+        layer_num=swa_layer_num,
+        head_num=head_num,
+        head_dim=head_dim,
+        store_dtype=torch.float16,
+        grow_direction="down",
+    )
+    total = (
+        n_full_slots * full_spec.entry_bytes() + n_swa_slots * swa_spec.entry_bytes()
+    )
+    arena = arena_of(
+        total_bytes=total,
+        sub_pool_specs=[full_spec, swa_spec],
+        device="cpu",
+        enable_memory_saver=False,
+        page_size=page_size,
+    )
+    kvcache = FakeUnifiedSWAKVPool(arena)
+    roles = ChainRoles(owner="full", window="swa")
+    allocator = ChainAllocator(
+        roles=roles,
+        arena=arena,
+        kvcache=kvcache,
+        views=stand_in_views(roles, kvcache),
+        device="cpu",
+        full_max_total_num_tokens=n_full_slots,
+        swa_max_total_num_tokens=n_swa_slots,
+        page_size=page_size,
+        need_sort=False,
+        forward_stream=None,
+    )
+    return arena, allocator, kvcache
 
 
 def tri_sub_pool_specs(
@@ -303,19 +488,23 @@ def tri_sub_pool_specs(
 def build_swa_cache(
     *,
     occupancy=96,
-    lazy=False,
+    lazy=True,
     page_size=1,
     ratio=(1, 1),
     total_bytes=None,
     sessions=False,
     window=None,
 ):
+    if total_bytes is None:
+        # These eviction fixtures reserve 100 pages of byte space including
+        # sinks, leaving 99 joint pages for the pressure-sensitive scenarios.
+        total_bytes = 100 * page_size * sum(ratio) * 32
     allocator = build_swa_pool(
         page_size=page_size, lazy=lazy, ratio=ratio, total_bytes=total_bytes
     )
     req_pool = ReqToTokenPool(
         size=4,
-        max_context_len=256 * page_size,
+        row_width=256 * page_size,
         device="cpu",
         enable_memory_saver=False,
     )
@@ -327,8 +516,8 @@ def build_swa_cache(
             token_to_kv_pool_allocator=allocator,
             page_size=page_size,
             sliding_window_size=128 * page_size if window is None else window,
-            tree_slots=tree_slots_of(
-                (ComponentType.FULL, ComponentType.SWA),
+            tree_slots=storage_tree_slots(
+                allocator.storage,
                 window=128 * page_size if window is None else window,
             ),
         )
@@ -353,9 +542,14 @@ def build_tri_cache(
     ratio=(1, 1),
     sessions=False,
     state_cache=True,
+    total_bytes=None,
 ):
     bundle, a = build_tri_pool(
-        page_size=page_size, lazy=lazy, ratio=ratio, temporal=temporal
+        page_size=page_size,
+        lazy=lazy,
+        ratio=ratio,
+        temporal=temporal,
+        total_bytes=total_bytes,
     )
     c = UnifiedRadixCache(
         CacheInitParams(
@@ -364,13 +558,14 @@ def build_tri_cache(
             token_to_kv_pool_allocator=a,
             page_size=page_size,
             sliding_window_size=128 * page_size,
-            tree_slots=tree_slots_of(
-                (
+            tree_slots=storage_tree_slots(
+                a.storage,
+                window=128 * page_size,
+                components=(
                     (ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA)
                     if state_cache
                     else (ComponentType.FULL, ComponentType.SWA)
                 ),
-                window=128 * page_size,
             ),
             enable_session_radix_cache=sessions,
         )
@@ -383,7 +578,7 @@ class UnifiedGeometry(msgspec.Struct, frozen=True, kw_only=True):
 
     ``chain`` names its kinds: "swa" (full + window), "mamba" (full + state) or
     "tri" (full + window + state); the layer ids given per kind must match.
-    ``byte_budget`` is the token side's byte budget (state slots ride on top);
+    ``byte_budget`` is the complete device-storage budget;
     without it the token capacities size the buffer.
     """
 
@@ -413,11 +608,16 @@ class UnifiedGeometry(msgspec.Struct, frozen=True, kw_only=True):
     # carry the attribute do.
     conv_slice_axis: Optional[int] = None
     fused_draft: Optional[FusedDraftPlacement] = None
+    # Draft tokens a verify step checks; set, state sub-pools keep their verify
+    # scratch in request entries.
+    speculative_num_draft_tokens: Optional[int] = None
     full_tokens: int = 64
     swa_tokens: int = 64
     state_slots: int = 8
     byte_budget: Optional[int] = None
     context_len: int = 256
+    # The request table's row width; unset is context_len + 1.
+    req_to_token_row_width: Optional[int] = None
     max_num_reqs: int = 4
     lazy: bool = True
     # Paged extend and decode launch device kernels; their callers need "cuda".
@@ -468,13 +668,13 @@ def build_test_unified_pools(
     total_bytes=None,
     unified_total_bytes=None,
     model_context_len=None,
-    extra_max_context_len=0,
-    max_num_reqs=0,
+    req_to_token_row_width=0,
+    max_num_reqs=1,
     enable_memory_saver=False,
     post_capture_active=False,
     need_sort=False,
     forward_stream=None,
-    lazy_compaction=False,
+    lazy_compaction=True,
     is_draft_worker=False,
     enable_mamba_extra_buffer=False,
     enable_mamba_extra_buffer_lazy=False,
@@ -517,11 +717,10 @@ def build_test_unified_pools(
         state_geometry=(
             StateGeometry.of(mamba2_cache_params) if mamba_layer_ids else None
         ),
+        checkpoint_interval=mamba_cache_chunk_size() if mamba_layer_ids else None,
     )
     sizing = KVSizingInputs(
-        token_budget_bytes=total_bytes
-        if total_bytes is not None
-        else unified_total_bytes,
+        budget_bytes=total_bytes if total_bytes is not None else unified_total_bytes,
         full_tokens=(
             full_max_total_num_tokens
             if full_max_total_num_tokens is not None
@@ -530,7 +729,9 @@ def build_test_unified_pools(
         window_tokens=swa_max_total_num_tokens,
         state_slots=max_mamba_cache_size,
         context_len=model_context_len,
+        req_to_token_row_width=req_to_token_row_width,
         floor_window=sliding_window_size,
+        alignment=1,
     )
     ctx = UnifiedBuildContext(
         device=device,
@@ -545,13 +746,11 @@ def build_test_unified_pools(
         head_num=head_num,
         head_dim=head_dim,
         max_num_reqs=max_num_reqs,
-        model_context_len=model_context_len or 0,
-        extra_max_context_len=extra_max_context_len,
         state_cache_params=mamba2_cache_params,
         enable_mamba_extra_buffer=enable_mamba_extra_buffer,
         enable_mamba_extra_buffer_lazy=enable_mamba_extra_buffer_lazy,
         speculative_num_draft_tokens=speculative_num_draft_tokens,
-        disable_overlap_schedule=disable_overlap_schedule,
+        launches_before_result=not disable_overlap_schedule,
         decode_pre_alloc_size=decode_pre_alloc_size,
         mamba_full_memory_ratio=mamba_full_memory_ratio,
     )
@@ -602,15 +801,23 @@ def build_unified_bundle(geometry: UnifiedGeometry):
         state_geometry=(
             StateGeometry.of(cache_params) if cache_params is not None else None
         ),
+        checkpoint_interval=mamba_cache_chunk_size() if g.state_layer_ids else None,
     )
     by_tokens = g.byte_budget is None or bool(g.state_layer_ids)
+    req_to_token_row_width = (
+        g.req_to_token_row_width
+        if g.req_to_token_row_width is not None
+        else g.context_len + 1
+    )
     sizing = KVSizingInputs(
-        token_budget_bytes=g.byte_budget,
+        budget_bytes=g.byte_budget,
         full_tokens=g.full_tokens if by_tokens else None,
         window_tokens=g.swa_tokens if by_tokens and g.swa_layer_ids else None,
         state_slots=g.state_slots if g.state_layer_ids else 0,
         context_len=g.context_len,
+        req_to_token_row_width=req_to_token_row_width,
         floor_window=g.window if g.swa_layer_ids else None,
+        alignment=1,
     )
     ctx = UnifiedBuildContext(
         device=g.device,
@@ -622,10 +829,8 @@ def build_unified_bundle(geometry: UnifiedGeometry):
         head_num=g.head_num,
         head_dim=g.head_dim,
         max_num_reqs=g.max_num_reqs,
-        model_context_len=g.context_len,
-        extra_max_context_len=1,
         state_cache_params=cache_params,
-        disable_overlap_schedule=True,
+        speculative_num_draft_tokens=g.speculative_num_draft_tokens,
     )
     return storage_parts(
         build_unified_pools(
@@ -638,7 +843,7 @@ def build_unified_bundle(geometry: UnifiedGeometry):
     )
 
 
-def build_mamba_pool(*, page_size=1, lazy=True, mla=False, ratio=(1, 1)):
+def build_mamba_pool(*, page_size=1, lazy=True, mla=False, ratio=(1, 1), state_slots=8):
     """Full + state composite over real CPU pools; returns the pool bundle and
     its allocator."""
     full_layers, state_layers = ratio
@@ -652,14 +857,17 @@ def build_mamba_pool(*, page_size=1, lazy=True, mla=False, ratio=(1, 1)):
             full_tokens=100 * page_size,
             context_len=256 * page_size,
             lazy=lazy,
+            state_slots=state_slots,
         )
     )
     return bundle, bundle.token_to_kv_pool_allocator
 
 
-def build_mamba_cache(*, page_size=1, lazy=True, mla=False, ratio=(1, 1)):
+def build_mamba_cache(
+    *, page_size=1, lazy=True, mla=False, ratio=(1, 1), state_slots=8
+):
     bundle, allocator = build_mamba_pool(
-        page_size=page_size, lazy=lazy, mla=mla, ratio=ratio
+        page_size=page_size, lazy=lazy, mla=mla, ratio=ratio, state_slots=state_slots
     )
     cache = UnifiedRadixCache(
         CacheInitParams(
@@ -692,9 +900,12 @@ def _sub_pool_summary(arena: KVArena, spec) -> dict:
         "kind": type(spec).__name__,
         "layer_num": spec.layer_num,
         "entry_bytes": spec.entry_bytes(),
-        "host_entry_bytes": spec.host_entry_bytes(),
+        # A request sub-pool's payload never goes to the host.
+        "host_entry_bytes": (
+            None if isinstance(spec, RequestSubPoolSpec) else spec.host_entry_bytes()
+        ),
         "draft_offset": (
-            None if spec.draft_region is None else spec.draft_offset_in_entry()
+            None if spec.draft_part is None else spec.draft_offset_in_entry()
         ),
         "max_slots": arena.num_entries(spec.name),
         "min_slot_index": arena.first_entry(spec.name),
@@ -712,10 +923,36 @@ def _sub_pool_summary(arena: KVArena, spec) -> dict:
             "conv": tuple(_view_summary(v) for v in conv),
             "temporal": _view_summary(temporal),
         }
-        if spec.draft_region is not None:
+        if spec.draft_part is not None:
             d_conv, d_temporal = spec.draft_views(arena)
             out["views"]["draft_conv"] = tuple(_view_summary(v) for v in d_conv)
             out["views"]["draft_temporal"] = _view_summary(d_temporal)
+        return out
+    if isinstance(spec, RequestSubPoolSpec):
+        layout = spec.entry_layout()
+        out["alignment"] = {
+            "base": layout.base_alignment,
+            "offset": layout.alignment,
+            "pitch_multiple": spec.pitch_multiple,
+            "rows": tuple(spec.row_alignments),
+            "offsets": tuple(spec.offset_alignments),
+        }
+        out["parts"] = tuple(
+            (
+                p.name,
+                layout.offsets[p.name],
+                layout.layer_strides[p.name],
+                len(p.layer_ids),
+                tuple(p.shape),
+                str(p.dtype),
+            )
+            for p in spec.parts
+        )
+        layered = {p.name for p in spec.parts if p.layer_ids}
+        out["views"] = {
+            name: _ends_summary(view) if name in layered else _view_summary(view)
+            for name, view in spec.part_views(arena).items()
+        }
         return out
     out["parts"] = tuple(
         (
@@ -734,7 +971,7 @@ def _sub_pool_summary(arena: KVArena, spec) -> dict:
     else:
         assert isinstance(spec, MLASubPoolSpec), type(spec)
         out["views"] = {"kv": _ends_summary(spec.views(arena))}
-    if spec.draft_region is not None:
+    if spec.draft_part is not None:
         d_k, d_v = spec.draft_views(arena)
         out["views"]["draft_k"] = _ends_summary(d_k)
         out["views"]["draft_v"] = _ends_summary(d_v)
@@ -814,7 +1051,7 @@ def _layer_maps(bundle) -> dict:
 def _capacity_summary(bundle) -> dict:
     allocator = bundle.token_to_kv_pool_allocator
     out = {
-        "available": allocator.available_size(),
+        "available": largest_take(allocator),
         "size_full": allocator.size_full,
         "draft_virtual_id_space": allocator.draft_virtual_id_space,
     }
@@ -852,4 +1089,325 @@ def unified_layout_summary(bundle) -> dict:
         # Only a plan without state resizes after capture, where the backing
         # re-checks the stored floor.
         out["bs1_floor_terms"] = tuple(bundle.token_to_kv_pool._bs1_floor_terms)
+    return out
+
+
+# -- fused draft layouts --------------------------------------------------------
+
+
+def build_declared_bundle(
+    decls,
+    *,
+    page_size: int,
+    full_tokens: int,
+    window_tokens: Optional[int] = None,
+    state_slots: int = 0,
+    state_cache_params=None,
+    fused_draft: Optional[FusedDraftPlacement] = None,
+    max_num_reqs: int = 4,
+    context_len: int = 256,
+):
+    """Build the unified pool stack for arbitrary declarations, sized by token
+    and slot counts, through the plan, sizing and builder production uses."""
+    layer_ids = sorted({d.layer_id for d in decls})
+    sizing = KVSizingInputs(
+        full_tokens=full_tokens,
+        window_tokens=window_tokens,
+        state_slots=state_slots,
+        context_len=context_len,
+        req_to_token_row_width=context_len + 1,
+        alignment=1,
+    )
+    ctx = UnifiedBuildContext(
+        device="cpu",
+        start_layer=0,
+        end_layer=max(layer_ids) + 1,
+        enable_memory_saver=False,
+        need_sort=False,
+        lazy_compaction=True,
+        head_num=1,
+        head_dim=8,
+        max_num_reqs=max_num_reqs,
+        state_cache_params=state_cache_params,
+    )
+    return storage_parts(
+        build_unified_pools(
+            decls=decls,
+            page_size=page_size,
+            sizing=sizing,
+            ctx=ctx,
+            fused_draft=fused_draft,
+        )
+    )
+
+
+def draft_part(
+    geometry,
+    *,
+    lanes: int = 1,
+    host: str = "full",
+    lifetime=None,
+    token_replicas: int = 1,
+):
+    """A one-runner fused draft part of ``lanes`` layers, as a placement
+    declares it for ``host``, for a hand-built sub-pool spec."""
+    return FusedDraftPlacement.from_counts(
+        counts={host: [lanes]},
+        geometries={host: geometry},
+        lifetimes=None if lifetime is None else {host: lifetime},
+        token_replicas={host: token_replicas},
+    ).parts[host]
+
+
+def bind_test_draft(
+    bundle,
+    placement: FusedDraftPlacement,
+    runner: int,
+    *,
+    kv_layer_ids,
+    window_layer_ids=(),
+    state_layer_ids=(),
+    num_depths: int = 1,
+):
+    """Bind draft runner ``runner`` to its fused lanes through the production
+    binders, with the draft model's facts the binders read given directly:
+    its attention layer ids, the ids its config routes to the window side and
+    the depth ids that keep recurrent state."""
+    from unittest.mock import patch
+
+    from sglang.srt.mem_cache import unified_draft_pool
+
+    allocator = bundle.token_to_kv_pool_allocator
+    model_config = SimpleNamespace(num_nextn_predict_layers=num_depths)
+    with (
+        patch.object(
+            unified_draft_pool,
+            "draft_kv_layer_ids",
+            lambda model: list(kv_layer_ids),
+        ),
+        patch.object(
+            unified_draft_pool,
+            "draft_swa_layer_ids",
+            lambda mc: tuple(window_layer_ids),
+        ),
+        patch.object(
+            unified_draft_pool,
+            "draft_state_layer_ids",
+            lambda mc, num_depths: tuple(state_layer_ids),
+        ),
+    ):
+        return unified_draft_pool.bind_fused_draft(
+            placement=placement,
+            runner=runner,
+            arena=allocator.arena,
+            plan=allocator.plan,
+            owner=allocator.roles.owner,
+            target_state=allocator.state,
+            model=None,
+            model_config=model_config,
+            req_to_token_pool=bundle.req_to_token_pool,
+            page_size=allocator.page_size,
+        )
+
+
+def _bytes_fact(tensor: Optional[torch.Tensor], raw_base: int):
+    """Where a view sits in the arena and how it walks it: byte offset from
+    the arena's first byte, shape, element strides and dtype."""
+    if tensor is None:
+        return None
+    return (
+        # A view with no elements addresses no byte, so it has no offset.
+        tensor.data_ptr() - raw_base if tensor.numel() else None,
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        str(tensor.dtype),
+    )
+
+
+def _layer_facts(layer, raw_base: int) -> dict:
+    """A routed layer's key (or latent) and value, as its readers take them."""
+    try:
+        value = layer.value()
+    except NotImplementedError:
+        value = None
+    return {
+        "key": _bytes_fact(layer.key(), raw_base),
+        "value": _bytes_fact(value, raw_base),
+    }
+
+
+def _router_facts(router, raw_base: int) -> dict:
+    """Every routed layer of a pool: its sub-pool, its index there and the
+    bytes of its views, then each sub-pool's view facts."""
+    layers = {}
+    for layer_id in router.layer_ids():
+        layer = router.layer(layer_id)
+        layers[layer_id] = {
+            "sub_pool": layer.route.sub_pool,
+            "index": layer.route.index,
+            **_layer_facts(layer, raw_base),
+        }
+    views = {}
+    for sub_pool in router.sub_pools():
+        view = router.view(sub_pool.name)
+        # Facts a view states, where its kind states them (a target view
+        # replicates no tokens, and a latent view has no head count).
+        views[sub_pool.name] = {
+            "layer_ids": tuple(sub_pool.layer_ids),
+            "token_replicas": getattr(view, "token_replicas", 1),
+            "head_num": getattr(view, "head_num", None),
+            "head_dim": getattr(view, "head_dim", None),
+            "dtype": str(view.dtype),
+        }
+    return {"layers": layers, "views": views}
+
+
+def _state_facts(pool, raw_base: int) -> dict:
+    cache = pool.mamba_cache
+    out = {
+        "conv": tuple(_bytes_fact(c, raw_base) for c in cache.conv),
+        "temporal": _bytes_fact(cache.temporal, raw_base),
+    }
+    extra = getattr(pool, "extra_views", None) or {}
+    if extra:
+        out["extra"] = {name: _bytes_fact(v, raw_base) for name, v in extra.items()}
+    return out
+
+
+def _draft_id_facts(bundle, pool) -> dict:
+    """How a fused draft runner's ids name its rows: per sub-pool, the write
+    of a page-spanning run of virtual token ids once virtual pages 1..3 sit on
+    physical pages 5, 3 and 7, and the head of its expanded read table."""
+    from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+
+    allocator = bundle.token_to_kv_pool_allocator
+    runner_ids = RunnerIds(
+        req_to_token=bundle.req_to_token_pool.req_to_token,
+        token_to_kv_pool_allocator=allocator,
+        token_to_kv_pool=pool,
+        page_size=allocator.page_size,
+        device="cpu",
+        is_draft_worker=True,
+    )
+    page = allocator.page_size
+    out = {"is_fused_draft": runner_ids.is_fused_draft}
+    for name, space in sorted(runner_ids._spaces.items()):
+        # Over how many logical tokens each stored row repeats (1: none).
+        key = space.key
+        replicated = isinstance(key, tuple) and len(key) == 3 and key[1] == "replicated"
+        out[name] = {"token_replicas": key[2] if replicated else 1}
+    for name, band in (
+        (allocator.roles.owner, allocator.full_attn_allocator),
+        *allocator.window_allocators.items(),
+    ):
+        ids = band.ids
+        ids.reset()
+        ids.bind(
+            torch.tensor([1, 2, 3], dtype=torch.int64),
+            torch.tensor([5, 3, 7], dtype=torch.int64),
+        )
+    for name, space in sorted(runner_ids._spaces.items()):
+        virtual = torch.arange(page - 2, 3 * page + 2, dtype=torch.int64)
+        if space.prepare_read is not None:
+            space.prepare_read()
+        out[name]["write"] = tuple(space.ids(virtual).tolist())
+        if space.read_v2p is not None:
+            out[name]["read_v2p"] = tuple(space.read_v2p[:8].tolist())
+    for _, band in (
+        ("owner", allocator.full_attn_allocator),
+        *allocator.window_allocators.items(),
+    ):
+        band.ids.reset()
+    return out
+
+
+def _draft_band_fact(lifetime) -> tuple:
+    """A draft-only band as (layer kind, window)."""
+    if isinstance(lifetime, WindowLifetime):
+        return ("window", lifetime.window)
+    return ("state" if isinstance(lifetime, StateLifetime) else "full", None)
+
+
+def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
+    """Plain data pinning every byte a target and its fused draft runners
+    address, read off the built views (offsets from the arena's first byte,
+    shapes, strides, dtypes) rather than off layout specs: the chain, each
+    band, the sink, the placement, the target's routed layers and state, and
+    each draft runner's routed layers, state and id spaces."""
+    arena = bundle.arena
+    allocator = bundle.token_to_kv_pool_allocator
+    plan = allocator.plan
+    raw_base = arena.raw.data_ptr()
+    out = {
+        "chain": tuple((b.name, b.grow_direction) for b in arena.bands),
+        "bands": {
+            b.name: (
+                b.entry_bytes,
+                b.unit_entries,
+                b.grow_direction,
+                b.zero_on_handout,
+                b.copies_whole_units,
+            )
+            for b in arena.bands
+        },
+        "sink_bytes": plan.sink_bytes(),
+        "target": _router_facts(bundle.token_to_kv_pool.layer_router, raw_base),
+    }
+    router = bundle.token_to_kv_pool.layer_router
+    parts = {}
+    for part in sorted(router._part_views):
+        indices = router.part_indices(part)
+        if not indices:
+            continue
+        parts[part] = {
+            layer_id: _bytes_fact(
+                getattr(
+                    router.layer(layer_id, part).view, "get_index_k_with_scale_buffer"
+                )(router.layer(layer_id, part).view_layer_id),
+                raw_base,
+            )
+            for layer_id in indices
+        }
+    if parts:
+        out["target_parts"] = parts
+    if allocator.state is not None:
+        out["target_state"] = _state_facts(allocator.state.pool, raw_base)
+    if placement is not None:
+        out["placement"] = {
+            "regions": {h: placement.parts[h].lane_num for h in placement.hosts()},
+            "runners": tuple(dict(sorted(r.ranges.items())) for r in placement.runners),
+            "new_bands": {
+                n: _draft_band_fact(placement.parts[n].lifetime)
+                for n in sorted(plan.draft_only_names())
+            },
+            "hosted": {
+                n: "window"
+                for n, part in sorted(placement.parts.items())
+                if isinstance(part.lifetime, WindowLifetime)
+                and n not in plan.draft_only_names()
+                and n != window_sub_pool_name(None)
+            },
+        }
+        out["fused_entry_bytes"] = {
+            h: plan.sub_pool(h).spec.entry_bytes() for h in placement.hosts()
+        }
+    drafts = []
+    for binding in bindings:
+        draft = {}
+        pool = binding.token_to_kv_pool
+        draft["kv"] = _router_facts(pool.layer_router, raw_base)
+        draft["pool"] = {
+            "routed": pool
+            is not pool.layer_router.view(pool.layer_router.sub_pools()[0].name),
+            "head_num": pool.head_num,
+            "head_dim": pool.head_dim,
+        }
+        if binding.state is not allocator.state:
+            draft["state"] = {
+                "layer_map": tuple(sorted(binding.state.layer_map.items())),
+                **_state_facts(binding.state.pool, raw_base),
+            }
+        draft["ids"] = _draft_id_facts(bundle, pool)
+        drafts.append(draft)
+    out["drafts"] = tuple(drafts)
     return out

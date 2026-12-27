@@ -12,7 +12,10 @@ from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
 )
-from sglang.srt.utils import set_weight_attrs
+from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_scheme import (
+    register_w4a16_moe_weights,
+)
+from sglang.srt.layers.utils.common import set_weight_attrs
 
 logger = logging.getLogger(__name__)
 
@@ -65,65 +68,16 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
     ):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
-        layer.params_dtype = params_dtype
-        layer.intermediate_size_per_partition = intermediate_size_per_partition
-        layer.hidden_size = hidden_size
-
-        # Gated experts fuse gate and up into w13; non-gated experts have only up.
-        # prepare_moe_nvfp4_layer_for_marlin repacks the same number of shards.
-        w13_num_shards = 2 if layer.moe_runner_config.is_gated else 1
-
-        # Two fp4 items are packed per byte along the input dimension.
-        w13_weight = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                w13_num_shards * intermediate_size_per_partition,
-                hidden_size // 2,
-                dtype=torch.uint8,
-            ),
-            requires_grad=False,
+        w13_num_shards = register_w4a16_moe_weights(
+            self,
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            params_dtype,
+            extra_weight_attrs,
+            scale_dtype=torch.float8_e4m3fn,
         )
-        layer.register_parameter("w13_weight_packed", w13_weight)
-        set_weight_attrs(w13_weight, extra_weight_attrs)
-
-        w2_weight = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                hidden_size,
-                intermediate_size_per_partition // 2,
-                dtype=torch.uint8,
-            ),
-            requires_grad=False,
-        )
-        layer.register_parameter("w2_weight_packed", w2_weight)
-        set_weight_attrs(w2_weight, extra_weight_attrs)
-
-        group_attrs = dict(extra_weight_attrs)
-        group_attrs["quant_method"] = FusedMoeWeightScaleSupported.GROUP.value
-
-        w13_weight_scale = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                w13_num_shards * intermediate_size_per_partition,
-                hidden_size // self.group_size,
-                dtype=torch.float8_e4m3fn,
-            ),
-            requires_grad=False,
-        )
-        layer.register_parameter("w13_weight_scale", w13_weight_scale)
-        set_weight_attrs(w13_weight_scale, group_attrs)
-
-        w2_weight_scale = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                hidden_size,
-                intermediate_size_per_partition // self.group_size,
-                dtype=torch.float8_e4m3fn,
-            ),
-            requires_grad=False,
-        )
-        layer.register_parameter("w2_weight_scale", w2_weight_scale)
-        set_weight_attrs(w2_weight_scale, group_attrs)
 
         tensor_attrs = dict(extra_weight_attrs)
         tensor_attrs["quant_method"] = FusedMoeWeightScaleSupported.TENSOR.value

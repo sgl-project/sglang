@@ -110,15 +110,14 @@ impl PdPoolResolver {
     /// at this layer so the policy never has to re-check.
     ///
     /// Returns `Err(NoHealthyWorkers)` only when the model has zero
-    /// **registered** workers (healthy or not). When the model is
-    /// registered as PD but every PD worker is currently unhealthy
-    /// (any failure path that flips `breaker.allow()` to false),
-    /// returns `Ok(Pd { prefill: [], decode: [] })` so
-    /// `prefill_candidates` / `decode_candidates` can surface the more
-    /// specific `NoPrefillWorkersAvailable` / `NoDecodeWorkersAvailable`
-    /// code — operators alerting on partial-pool failures see the same
-    /// code whether the empty pool is empty by registration or by
-    /// transient health state.
+    /// **registered** workers (healthy or not). When every registered
+    /// worker's breaker is open, `healthy_workers_for` fails open and the
+    /// whole pool comes back. When only one PD tier is breaker-open, its
+    /// pool is empty so `prefill_candidates` / `decode_candidates` surface
+    /// the specific `NoPrefillWorkersAvailable` / `NoDecodeWorkersAvailable`
+    /// code. The all-empty PD branch below still covers a model whose
+    /// eligible workers were all excluded (retries) or are awaiting a
+    /// bootstrap port.
     pub fn resolve(&self, model: &ModelId) -> Result<PdPools, PdResolveError> {
         let mut all = self.workers.healthy_workers_for(model);
         all.retain(|w| !self.excluded.contains(&w.id));
@@ -307,8 +306,7 @@ pub fn select_decode_with_affinity(
     // Rule 1: same-host AND healthy AND not overloaded.
     if let Some(host) = prefill_host.as_deref() {
         let affinity_peer = healthy.iter().find(|w| {
-            host_of(&w.url).as_deref() == Some(host)
-                && (load_tolerance == 0 || w.router_inflight_load() <= load_tolerance)
+            host_of(&w.url).as_deref() == Some(host) && w.router_inflight_load() <= load_tolerance
         });
         if let Some(w) = affinity_peer {
             return Some(Arc::clone(w));
@@ -442,13 +440,11 @@ mod tests {
         assert_eq!(decode.len(), 2);
     }
 
-    /// PD mode where every breaker is open (e.g. the upstream pool went
-    /// hard down) must NOT collapse to the generic `NoHealthyWorkers`
-    /// code. Both `prefill_candidates` and `decode_candidates` should
-    /// still surface the per-pool variant so operators can alert on
-    /// "prefill tier degraded" independently from "model misconfigured".
+    /// PD mode where every breaker is open fails open (see
+    /// `WorkerRegistry::healthy_workers_for`): both tiers come back whole
+    /// instead of every request failing with a per-pool "unavailable" code.
     #[test]
-    fn pd_mode_all_breakers_open_keeps_per_pool_codes() {
+    fn pd_mode_all_breakers_open_fails_open() {
         let r = registry(&[
             spec("p1", WorkerMode::Prefill, "m"),
             spec("d1", WorkerMode::Decode, "m"),
@@ -463,25 +459,15 @@ mod tests {
                 w.breaker.record_failure();
             }
         }
-        // resolve() still returns a PD shape (both pools empty) — the
-        // PD intent is preserved across the breaker-open state.
         match resolver.resolve(&model).unwrap() {
             PdPools::Pd { prefill, decode } => {
-                assert!(prefill.is_empty());
-                assert!(decode.is_empty());
+                assert_eq!(prefill.len(), 1, "prefill tier fails open");
+                assert_eq!(decode.len(), 1, "decode tier fails open");
             }
             other => panic!("expected Pd, got {other:?}"),
         }
-        // prefill dispatch → NoPrefillWorkersAvailable (not NoHealthyWorkers).
-        assert_eq!(
-            resolver.prefill_candidates(&model).unwrap_err(),
-            PdResolveError::NoPrefillWorkersAvailable,
-        );
-        // decode dispatch → NoDecodeWorkersAvailable (not NoHealthyWorkers).
-        assert_eq!(
-            resolver.decode_candidates(&model).unwrap_err(),
-            PdResolveError::NoDecodeWorkersAvailable,
-        );
+        assert_eq!(resolver.prefill_candidates(&model).unwrap().len(), 1);
+        assert_eq!(resolver.decode_candidates(&model).unwrap().len(), 1);
     }
 
     /// Symmetric: PD mode with no decode workers → decode dispatch
@@ -733,6 +719,121 @@ mod tests {
         drop(guards);
     }
 
+    #[test]
+    fn decoder_falls_back_when_median_is_zero_and_affinity_peer_busy() {
+        for busy_load in [1, 20] {
+            let r = registry(&[
+                spec_with_url("p1", "http://host_a:30000", WorkerMode::Prefill, "m"),
+                spec_with_url("d1", "http://host_a:30001", WorkerMode::Decode, "m"),
+                spec_with_url("d2", "http://host_b:30001", WorkerMode::Decode, "m"),
+                spec_with_url("d3", "http://host_c:30001", WorkerMode::Decode, "m"),
+            ]);
+            let resolver = PdPoolResolver::new(r);
+            let pool = resolver
+                .workers
+                .healthy_workers_for(&ModelId("m".into()))
+                .into_iter()
+                .filter(|w| w.mode() == WorkerMode::Decode)
+                .collect::<Vec<_>>();
+            let d1 = pool
+                .iter()
+                .find(|w| w.url == "http://host_a:30001")
+                .unwrap();
+            let guards = (0..busy_load).map(|_| d1.load_guard()).collect::<Vec<_>>();
+
+            let chosen = resolver
+                .decode_with_affinity(&ModelId("m".into()), "http://host_a:30000")
+                .unwrap();
+            assert!(
+                chosen.url == "http://host_b:30001" || chosen.url == "http://host_c:30001",
+                "busy affinity peer must fall back at zero median, got: {}",
+                chosen.url,
+            );
+            drop(guards);
+        }
+    }
+
+    #[test]
+    fn decoder_picks_same_host_when_all_idle_zero_median() {
+        let r = registry(&[
+            spec_with_url("p1", "http://host_a:30000", WorkerMode::Prefill, "m"),
+            spec_with_url("d1", "http://host_a:30001", WorkerMode::Decode, "m"),
+            spec_with_url("d2", "http://host_b:30001", WorkerMode::Decode, "m"),
+            spec_with_url("d3", "http://host_c:30001", WorkerMode::Decode, "m"),
+        ]);
+        let resolver = PdPoolResolver::new(r);
+
+        let chosen = resolver
+            .decode_with_affinity(&ModelId("m".into()), "http://host_a:30000")
+            .unwrap();
+        assert_eq!(chosen.url, "http://host_a:30001");
+    }
+
+    #[test]
+    fn decoder_picks_idle_same_host_peer_over_busy_same_host_peer_at_zero_median() {
+        let r = registry(&[
+            spec_with_url("p1", "http://host_a:30000", WorkerMode::Prefill, "m"),
+            spec_with_url("d1a", "http://host_a:30001", WorkerMode::Decode, "m"),
+            spec_with_url("d1b", "http://host_a:30002", WorkerMode::Decode, "m"),
+            spec_with_url("d2", "http://host_b:30001", WorkerMode::Decode, "m"),
+            spec_with_url("d3", "http://host_c:30001", WorkerMode::Decode, "m"),
+        ]);
+        let resolver = PdPoolResolver::new(r);
+        let pool = resolver
+            .workers
+            .healthy_workers_for(&ModelId("m".into()))
+            .into_iter()
+            .filter(|w| w.mode() == WorkerMode::Decode)
+            .collect::<Vec<_>>();
+        let d1a = pool
+            .iter()
+            .find(|w| w.url == "http://host_a:30001")
+            .unwrap();
+        let guards = (0..20).map(|_| d1a.load_guard()).collect::<Vec<_>>();
+
+        let chosen = resolver
+            .decode_with_affinity(&ModelId("m".into()), "http://host_a:30000")
+            .unwrap();
+        assert_eq!(chosen.url, "http://host_a:30002");
+        drop(guards);
+    }
+
+    #[test]
+    fn decoder_respects_nonzero_median_tolerance_boundary() {
+        for (d1_load, expected_url) in [(2, "http://host_a:30001"), (3, "http://host_c:30001")] {
+            let r = registry(&[
+                spec_with_url("p1", "http://host_a:30000", WorkerMode::Prefill, "m"),
+                spec_with_url("d1", "http://host_a:30001", WorkerMode::Decode, "m"),
+                spec_with_url("d2", "http://host_b:30001", WorkerMode::Decode, "m"),
+                spec_with_url("d3", "http://host_c:30001", WorkerMode::Decode, "m"),
+            ]);
+            let resolver = PdPoolResolver::new(r);
+            let pool = resolver
+                .workers
+                .healthy_workers_for(&ModelId("m".into()))
+                .into_iter()
+                .filter(|w| w.mode() == WorkerMode::Decode)
+                .collect::<Vec<_>>();
+            let d1 = pool
+                .iter()
+                .find(|w| w.url == "http://host_a:30001")
+                .unwrap();
+            let d2 = pool
+                .iter()
+                .find(|w| w.url == "http://host_b:30001")
+                .unwrap();
+            let d1_guards = (0..d1_load).map(|_| d1.load_guard()).collect::<Vec<_>>();
+            let d2_guard = d2.load_guard();
+
+            let chosen = resolver
+                .decode_with_affinity(&ModelId("m".into()), "http://host_a:30000")
+                .unwrap();
+            assert_eq!(chosen.url, expected_url);
+            drop(d1_guards);
+            drop(d2_guard);
+        }
+    }
+
     /// No same-host decode peer exists → fall back to min-load remote.
     #[test]
     fn decoder_falls_back_when_no_same_host_peer() {
@@ -805,19 +906,16 @@ mod tests {
         );
     }
 
-    /// All decode peers' breakers are open → `decode_with_affinity`
-    /// surfaces `NoDecodeWorkersAvailable` (the per-pool variant), not
-    /// the generic `NoHealthyWorkers`. The PD intent is preserved
-    /// through `resolve` so operators alerting on "decode tier down"
-    /// see the same code regardless of whether the pool is empty by
-    /// registration or by breaker state.
+    /// All of the model's breakers are open → the registry fails open
+    /// (`WorkerRegistry::healthy_workers_for`), so `decode_with_affinity`
+    /// still returns a decode peer rather than `NoDecodeWorkersAvailable`.
     ///
     /// The lower-level helper [`select_decode_with_affinity`] is total
     /// even when every candidate's breaker is open (rule 3 in the
     /// docstring): tests that call it directly with breaker-open
     /// candidates get a min-load result.
     #[test]
-    fn decoder_with_affinity_errors_when_all_breakers_open() {
+    fn decoder_with_affinity_fails_open_when_all_breakers_open() {
         let r = registry(&[
             spec_with_url("d1", "http://host_a:30001", WorkerMode::Decode, "m"),
             spec_with_url("d2", "http://host_b:30001", WorkerMode::Decode, "m"),
@@ -836,15 +934,6 @@ mod tests {
                 w.breaker.record_failure();
             }
         }
-        // resolver path: healthy_workers_for returns empty, but the
-        // model is registered as PD (decode peers exist), so resolve()
-        // preserves PD shape and decode_with_affinity surfaces the
-        // per-pool code.
-        let err = resolver
-            .decode_with_affinity(&ModelId("m".into()), "http://host_a:30000")
-            .unwrap_err();
-        assert_eq!(err, PdResolveError::NoDecodeWorkersAvailable);
-
         // helper path with a non-empty (but all-breaker-open) slice
         // returns Some via the last-resort branch — selection function
         // stays total, caller sees `BreakerOpen` on dispatch.
@@ -853,6 +942,16 @@ mod tests {
             any.url == "http://host_a:30001" || any.url == "http://host_b:30001",
             "last-resort path must return some candidate, got: {}",
             any.url,
+        );
+
+        // resolver path: every decode breaker open → the registry fails
+        // open, so the PD pick still lands on an admissible decode peer.
+        let picked = resolver
+            .decode_with_affinity(&ModelId("m".into()), "http://host_a:30000")
+            .expect("all-open decode tier fails open");
+        assert!(
+            picked.breaker.allow(),
+            "fail-open must leave the pick admissible"
         );
     }
 }

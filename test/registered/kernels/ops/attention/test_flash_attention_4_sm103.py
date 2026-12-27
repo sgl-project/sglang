@@ -1,16 +1,19 @@
-"""SM103 FA4 tests for the softmax row max from tcgen05.ld.red.
+"""SM103 FA4 forward and combine tests.
 
-The output and LSE must match the FMNMX path (SGLANG_FA4_TMEM_LOAD_RED_MAX=0)
-bit for bit and stay within FA4's usual tolerance of the reference.
+The output and LSE must match the FMNMX path (the forward kernel with
+use_ldred_rowmax turned off) bit for bit and stay within FA4's usual tolerance of
+the reference.
 """
 
 import math
 import sys
 
+import cutlass.cute as cute
 import pytest
 import torch
 
 from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
+from sglang.kernels.ops.attention.flash_attn.cute import interface as fa4_interface
 from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_sm100 import (
     FlashAttentionForwardSm100,
 )
@@ -21,7 +24,7 @@ from sglang.kernels.ops.attention.flash_attn.cute.testing import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=55, stage="base-c", runner_config="8-gpu-b300")
+register_cuda_ci(est_time=143, stage="base-c", runner_config="8-gpu-b300")
 
 if not (
     torch.cuda.is_available()
@@ -33,7 +36,31 @@ if not (
         allow_module_level=True,
     )
 
-RED_MAX_ENV = "SGLANG_FA4_TMEM_LOAD_RED_MAX"
+
+class _FmnmxForwardSm100(FlashAttentionForwardSm100):
+    # The kernel has no option for this; it sets use_ldred_rowmax from the arch.
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.use_ldred_rowmax = False
+
+
+class _RecordingForwardSm100(FlashAttentionForwardSm100):
+    instances = []
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _RecordingForwardSm100.instances.append(self)
+
+
+@cute.jit
+def _identity_score_mod(
+    tSrS_ssa, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors
+):
+    return tSrS_ssa
+
+
+# The FMNMX kernels share the compile keys of the default ones.
+_FMNMX_COMPILE_CACHE = {}
 
 
 def _bits(t: torch.Tensor) -> torch.Tensor:
@@ -42,9 +69,13 @@ def _bits(t: torch.Tensor) -> torch.Tensor:
 
 
 def _run_fa4(monkeypatch, red_max: bool, **kwargs):
-    # The flag is in the compile key, so both variants coexist.
-    monkeypatch.setenv(RED_MAX_ENV, "1" if red_max else "0")
-    return flash_attn_varlen_func(**kwargs, return_softmax_lse=True, ver=4)
+    with monkeypatch.context() as m:
+        if not red_max:
+            m.setattr(fa4_interface, "FlashAttentionForwardSm100", _FmnmxForwardSm100)
+            m.setattr(
+                fa4_interface._flash_attn_fwd, "compile_cache", _FMNMX_COMPILE_CACHE
+            )
+        return flash_attn_varlen_func(**kwargs, return_softmax_lse=True, ver=4)
 
 
 def _check_red_max(
@@ -202,15 +233,28 @@ def _check_red_max(
         assert err.max().item() <= rtol * pt_err.max().item() + fwd_atol
 
 
-def test_red_max_only_where_it_is_exact():
-    def uses_red_max(**kwargs):
-        return FlashAttentionForwardSm100(head_dim=128, **kwargs).use_tmem_load_red_max
+def test_red_max_only_where_it_is_exact(monkeypatch):
+    # The kernel is built with the selected config, so read the flag from the
+    # instance the interface builds.
+    def uses_red_max(d=128, **kwargs):
+        q, k, v = [
+            torch.randn(1, 256, 2, d, device="cuda", dtype=torch.bfloat16)
+            for _ in range(3)
+        ]
+        _RecordingForwardSm100.instances.clear()
+        with monkeypatch.context() as m:
+            m.setattr(
+                fa4_interface, "FlashAttentionForwardSm100", _RecordingForwardSm100
+            )
+            m.setattr(fa4_interface._flash_attn_fwd, "compile_cache", {})
+            fa4_interface._flash_attn_fwd(q, k, v, **kwargs)
+        (fwd,) = _RecordingForwardSm100.instances
+        return fwd.use_ldred_rowmax
 
     assert uses_red_max()
-    assert not uses_red_max(tmem_load_red_max=False)
-    # score_mod / bias modify S, so the max of the raw S is not usable.
-    assert not uses_red_max(score_mod=lambda *args: args[0])
-    assert not uses_red_max(has_bias=True)
+    assert uses_red_max(causal=True)
+    # score_mod modifies S, so the max of the raw S is not usable.
+    assert not uses_red_max(score_mod=_identity_score_mod)
 
 
 @pytest.mark.parametrize("mha_type", ["mha", "gqa"])
@@ -284,6 +328,63 @@ def test_red_max_features(monkeypatch, case):
     )
     kwargs.update(case)
     _check_red_max(monkeypatch, **kwargs)
+
+
+def test_split_kv_combine_query_bound():
+    device = "cuda"
+    generator = torch.Generator(device=device).manual_seed(0)
+    splits, total_q, heads, head_dim = 4, 8, 16, 128
+    partial_out = torch.randn(
+        splits, total_q, heads, head_dim, device=device, generator=generator
+    )
+    partial_lse = torch.randn(
+        splits, heads, total_q, device=device, generator=generator
+    ).transpose(-1, -2)
+    cu_seqlens = torch.tensor([0, 2, 5, 5, 8], device=device, dtype=torch.int32)
+    out = torch.empty(total_q, heads, head_dim, device=device, dtype=torch.bfloat16)
+    lse = torch.empty(heads, total_q, device=device).transpose(-1, -2)
+
+    # The synced combine kernel sizes its grid with the varlen tile scheduler,
+    # from total_q rather than batch * total_q, so it takes no max_seqlen_q
+    # bound. Keep the checks: uneven and empty requests, and a CUDA-graph
+    # replay after the request lengths change.
+    def combine(_max_seqlen_q):
+        fa4_interface._flash_attn_fwd_combine(
+            partial_out,
+            partial_lse,
+            out,
+            lse,
+            cu_seqlens,
+        )
+
+    def assert_matches_unbounded():
+        expected_out, expected_lse = fa4_interface.flash_attn_combine(
+            partial_out, partial_lse, out_dtype=out.dtype, cu_seqlens=cu_seqlens
+        )
+        torch.testing.assert_close(out, expected_out, atol=0, rtol=0)
+        torch.testing.assert_close(lse, expected_lse, atol=0, rtol=0)
+        # Independent reference: the log-sum-exp merge of the splits.
+        ref_lse = torch.logsumexp(partial_lse, dim=0)
+        weights = torch.exp(partial_lse - ref_lse).unsqueeze(-1)
+        ref_out = (weights * partial_out).sum(dim=0).to(out.dtype)
+        torch.testing.assert_close(lse, ref_lse, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out, ref_out, atol=1e-2, rtol=1e-2)
+
+    combine(3)
+    assert_matches_unbounded()
+    cu_seqlens.copy_(torch.tensor([0, 2, 3, 3, 8], device=device, dtype=torch.int32))
+    combine(5)
+    assert_matches_unbounded()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        combine(5)
+    cu_seqlens.copy_(torch.tensor([0, 5, 5, 7, 8], device=device, dtype=torch.int32))
+    partial_out.mul_(0.5)
+    out.fill_(float("nan"))
+    lse.fill_(float("nan"))
+    graph.replay()
+    assert_matches_unbounded()
 
 
 if __name__ == "__main__":

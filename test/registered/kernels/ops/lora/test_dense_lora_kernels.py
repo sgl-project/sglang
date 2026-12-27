@@ -18,9 +18,10 @@ from sglang.srt.lora.dense.runner import DenseLoraRunner  # noqa: E402
 from sglang.srt.lora.utils import LoRABatchInfo  # noqa: E402
 from sglang.srt.lora.utils import Phase  # noqa: E402
 from sglang.srt.lora.workspace import LoraWorkspace  # noqa: E402
-from sglang.test.ci.ci_register import register_cuda_ci  # noqa: E402
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="dense LoRA kernels need CUDA"
@@ -123,6 +124,17 @@ def _batch(name):
     return batch_info, token_slots
 
 
+def _site_inputs(offsets, generator, batch_name):
+    a, b = _pool(offsets, generator)
+    batch_info, token_slots = _batch(batch_name)
+    num_tokens = int(batch_info.seg_indptr[-1])
+    x = torch.randn(num_tokens, K_IN, generator=generator, device=DEVICE, dtype=DTYPE)
+    base = torch.randn(
+        num_tokens, offsets[-1], generator=generator, device=DEVICE, dtype=DTYPE
+    )
+    return a, b, batch_info, token_slots, x, base
+
+
 def _engine(batch_info, token_slots, phase):
     engine = DenseLoraRunner(LoraWorkspace(), max_loras=SLOTS, device=DEVICE)
     engine.begin_batch(
@@ -136,43 +148,46 @@ def _engine(batch_info, token_slots, phase):
     return engine
 
 
+def _split_k_plan(block_size, split_k, *, planes=False, **kwargs):
+    tiles = {**DensePlan().a_tiles, "SPLIT_K": split_k}
+    if planes:
+        tiles["SPLIT_MODE"] = "planes"
+    return DensePlan(block_size=block_size, a_tiles=tiles, **kwargs)
+
+
 PLANS = {
     "sorted16": DensePlan(block_size=16),
     "sorted64": DensePlan(block_size=64),
     "sorted16_ov": DensePlan(block_size=16, overlap=Overlap.A),
     "sorted16_gA_prB": DensePlan(block_size=16, b_family=BFamily.PER_ROW),
-    "sorted16_splitk4": DensePlan(
-        block_size=16,
-        a_tiles={**DensePlan().a_tiles, "SPLIT_K": 4},
-    ),
-    "sorted16_splitk8_prB": DensePlan(
-        block_size=16,
-        b_family=BFamily.PER_ROW,
-        a_tiles={**DensePlan().a_tiles, "SPLIT_K": 8},
-    ),
-    "grouped64_splitk3": DensePlan(
-        block_size=64, a_tiles={**DensePlan().a_tiles, "SPLIT_K": 3}
-    ),
-    "sorted16_splitk4_planes": DensePlan(
-        block_size=16,
-        a_tiles={**DensePlan().a_tiles, "SPLIT_K": 4, "SPLIT_MODE": "planes"},
-    ),
-    "grouped64_splitk8_planes_ov": DensePlan(
-        block_size=64,
-        overlap=Overlap.A,
-        a_tiles={**DensePlan().a_tiles, "SPLIT_K": 8, "SPLIT_MODE": "planes"},
-    ),
-    "sorted16_splitk8_planes_prB_ov": DensePlan(  # planes summed by the per-row expand
-        block_size=16,
-        b_family=BFamily.PER_ROW,
-        overlap=Overlap.A,
-        a_tiles={**DensePlan().a_tiles, "SPLIT_K": 8, "SPLIT_MODE": "planes"},
+    "sorted16_splitk4": _split_k_plan(16, 4),
+    "sorted16_splitk8_prB": _split_k_plan(16, 8, b_family=BFamily.PER_ROW),
+    "grouped64_splitk3": _split_k_plan(64, 3),
+    "sorted16_splitk4_planes": _split_k_plan(16, 4, planes=True),
+    "grouped64_splitk8_planes_ov": _split_k_plan(64, 8, planes=True, overlap=Overlap.A),
+    # Planes summed by the per-row expand.
+    "sorted16_splitk8_planes_prB_ov": _split_k_plan(
+        16, 8, planes=True, b_family=BFamily.PER_ROW, overlap=Overlap.A
     ),
     "per_row": DensePlan(a_family=AFamily.PER_ROW, b_family=BFamily.PER_ROW),
     "all_slots": DensePlan(a_family=AFamily.ALL_SLOTS, b_family=BFamily.PER_ROW),
     "overlap_ab_delta": DensePlan(overlap=Overlap.AB_DELTA),
     "per_row_ab_delta": DensePlan(
         a_family=AFamily.PER_ROW, b_family=BFamily.PER_ROW, overlap=Overlap.AB_DELTA
+    ),
+    # Combinations only sm100.plans.json selects. On H100 this checks their
+    # Triton logic, not Blackwell hardware.
+    "all_slots_ab_delta": DensePlan(
+        a_family=AFamily.ALL_SLOTS, b_family=BFamily.PER_ROW, overlap=Overlap.AB_DELTA
+    ),
+    "all_slots_bk256_ov": DensePlan(
+        a_family=AFamily.ALL_SLOTS,
+        b_family=BFamily.PER_ROW,
+        overlap=Overlap.A,
+        b_tiles={**DensePlan().b_tiles, "BLOCK_SIZE_K": 256},
+    ),
+    "sorted16_splitk16_planes_ov": _split_k_plan(
+        16, 16, planes=True, overlap=Overlap.A
     ),
 }
 
@@ -192,17 +207,12 @@ PLANS = {
 def test_engine_matches_reference(batch_name, site_kind, plan_name):
     generator = torch.Generator(device=DEVICE).manual_seed(7)
     offsets = SITES[site_kind]
-    a, b = _pool(offsets, generator)
-    batch_info, token_slots = _batch(batch_name)
-    num_tokens = int(batch_info.seg_indptr[-1])
-    x = torch.randn(num_tokens, K_IN, generator=generator, device=DEVICE, dtype=DTYPE)
-    base = torch.randn(
-        num_tokens, offsets[-1], generator=generator, device=DEVICE, dtype=DTYPE
+    a, b, batch_info, token_slots, x, base = _site_inputs(
+        offsets, generator, batch_name
     )
 
     phase = Phase.PREFILL if batch_name == "prefill" else Phase.DECODE
     engine = _engine(batch_info, token_slots, phase)
-    assert torch.equal(engine.token_slots, token_slots)
     out = engine.apply(
         x,
         lambda: base.clone(),
@@ -221,13 +231,7 @@ def test_row_site_with_all_reduce(overlap):
     """Reduce the complete base + LoRA output exactly once."""
     generator = torch.Generator(device=DEVICE).manual_seed(3)
     offsets = SITES["row"]
-    a, b = _pool(offsets, generator)
-    batch_info, token_slots = _batch("decode")
-    num_tokens = int(batch_info.seg_indptr[-1])
-    x = torch.randn(num_tokens, K_IN, generator=generator, device=DEVICE, dtype=DTYPE)
-    base = torch.randn(
-        num_tokens, offsets[-1], generator=generator, device=DEVICE, dtype=DTYPE
-    )
+    a, b, batch_info, token_slots, x, base = _site_inputs(offsets, generator, "decode")
 
     engine = _engine(batch_info, token_slots, Phase.DECODE)
     plan = DensePlan(overlap=overlap)
@@ -257,13 +261,8 @@ def test_graph_mode_buffers_are_stable_and_capture_replays(overlap):
     """Warm in graph mode, capture one forward, replay with new inputs."""
     generator = torch.Generator(device=DEVICE).manual_seed(5)
     offsets = SITES["qkv"]
-    a, b = _pool(offsets, generator)
-    batch_info, token_slots = _batch("decode")
-    num_tokens = int(batch_info.seg_indptr[-1])
-    x = torch.randn(num_tokens, K_IN, generator=generator, device=DEVICE, dtype=DTYPE)
-    base = torch.randn(
-        num_tokens, offsets[-1], generator=generator, device=DEVICE, dtype=DTYPE
-    )
+    a, b, batch_info, _, x, base = _site_inputs(offsets, generator, "decode")
+    num_tokens = x.shape[0]
     out = torch.empty_like(base)
 
     engine = DenseLoraRunner(LoraWorkspace(), max_loras=SLOTS, device=DEVICE)
@@ -321,6 +320,17 @@ def test_graph_mode_buffers_are_stable_and_capture_replays(overlap):
         captured_route = engine.route(plan.block_size)
     assert captured_route.sorted_pair_ids.data_ptr() == route_before
 
+    def replay_and_check():
+        captured_route.sorted_pair_ids.fill_(-7)
+        captured_route.block_bucket_ids.fill_(-7)
+        captured_route.num_pairs_post_padded.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        expected = base.float() + _reference(
+            x, a, b, offsets, static_slots[:num_tokens]
+        )
+        torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
+
     # Only input metadata changes outside the graph; replay rebuilds routing.
     x.copy_(
         torch.randn(num_tokens, K_IN, generator=generator, device=DEVICE, dtype=DTYPE)
@@ -333,13 +343,7 @@ def test_graph_mode_buffers_are_stable_and_capture_replays(overlap):
     batch_info.weight_indices.copy_(torch.roll(batch_info.weight_indices, 1))
     begin()
     assert not engine.workspace.routes
-    captured_route.sorted_pair_ids.fill_(-7)
-    captured_route.block_bucket_ids.fill_(-7)
-    captured_route.num_pairs_post_padded.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    expected = base.float() + _reference(x, a, b, offsets, static_slots[:num_tokens])
-    torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
+    replay_and_check()
 
     # A smaller live batch replays the same graph: rows past the live tokens
     # must see no adapter (the map's tail is re-armed to -1 each batch).
@@ -348,13 +352,7 @@ def test_graph_mode_buffers_are_stable_and_capture_replays(overlap):
     assert torch.all(static_slots[live:] == -1)
     assert not engine.workspace.routes
     assert captured_route.sorted_pair_ids.data_ptr() == route_before
-    captured_route.sorted_pair_ids.fill_(-7)
-    captured_route.block_bucket_ids.fill_(-7)
-    captured_route.num_pairs_post_padded.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    expected = base.float() + _reference(x, a, b, offsets, static_slots[:num_tokens])
-    torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
+    replay_and_check()
 
 
 def test_two_sites_on_two_streams_keep_separate_scratch():

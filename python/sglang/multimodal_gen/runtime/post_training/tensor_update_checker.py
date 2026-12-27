@@ -8,7 +8,7 @@ from collections.abc import Iterable
 import torch
 from torch.distributed.tensor import DTensor
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
     iter_materialized_weights,
 )
 
@@ -26,7 +26,7 @@ def compute_tensor_sha256(tensor: torch.Tensor) -> str:
     hasher = hashlib.sha256()
     hasher.update(str(tensor.dtype).encode("utf-8"))
     hasher.update(repr(tuple(tensor.shape)).encode("utf-8"))
-    hasher.update(tensor.view(torch.uint8).numpy().tobytes())
+    hasher.update(tensor.reshape(-1).view(torch.uint8).numpy().tobytes())
     return hasher.hexdigest()
 
 

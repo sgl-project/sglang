@@ -10,6 +10,6 @@ description: Contributing to SGLang — development setup, benchmarking, and eva
 - [Quantization Contribution Guide](./quantization_contribution_guide)
 - [Layer boundaries](/docs/developer_guide/layer_boundary)
 - [Benchmark and Profiling](./benchmark_and_profiling)
-- [Bench Serving](./bench_serving)
+- [Server Traffic Benchmark](./server_traffic)
 - [Evaluating New Models](./evaluating_new_models)
 - [MSProbe Debugging Guide](./msprobe_debugging_guide)

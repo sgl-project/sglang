@@ -86,7 +86,13 @@ def test_store_orders_indices_and_producer_event_on_forward_stream(
         current_stream=mock.Mock(side_effect=lambda device=None: active[-1]),
         stream=mock.Mock(side_effect=select),
     )
-    req = SimpleNamespace(rid="request", extra_key=None, cache_salt="salt")
+    req = SimpleNamespace(
+        rid="request",
+        extra_key=None,
+        cache_salt="salt",
+        _user_cache_salt="salt",
+        media_prefix_identity=None,
+    )
     matched = MatchResult(
         device_prefix_len=256,
         last_device_node=7,
