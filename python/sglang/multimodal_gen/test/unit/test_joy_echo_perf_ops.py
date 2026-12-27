@@ -1,4 +1,4 @@
-"""Unit tests for JoyEcho block-diagonal varlen, memory caching, lazy PIL, and 2-segment piecewise AdaLN."""
+# SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
 
@@ -66,74 +66,37 @@ def _spec_to_bool_mask(spec, batch_size: int, q_len: int, k_len: int) -> torch.T
 def test_paired_cross_and_audio_self_varlen_specs_match_masks(num_slots: int) -> None:
     device = torch.device("cuda")
     batch_size = 2
-    mv = 390 * num_slots
-    tv = 640
-    ma = 96 * num_slots
-    ta = 121
-    segs = tuple(tuple([96] * num_slots) for _ in range(batch_size))
+    mv, tv = 390 * num_slots, 640
+    ma, ta = 96 * num_slots, 121
+    audio_segments = ((96,) * num_slots,) * batch_size
 
-    a2v_mask = build_paired_memory_cross_mask(
-        batch_size=batch_size,
-        query_memory_seq_len=mv,
-        query_target_seq_len=tv,
-        kv_memory_seq_len=ma,
-        kv_target_seq_len=ta,
-        num_memory_slots=num_slots,
-        device=device,
-        kv_segment_lengths=segs,
-    )
-    a2v_spec = build_paired_memory_cross_varlen_spec(
-        batch_size=batch_size,
-        query_memory_seq_len=mv,
-        query_target_seq_len=tv,
-        kv_memory_seq_len=ma,
-        kv_target_seq_len=ta,
-        num_memory_slots=num_slots,
-        device=device,
-        kv_segment_lengths=segs,
-    )
-    assert a2v_spec is not None
-    assert torch.equal(
-        a2v_mask.cpu(), _spec_to_bool_mask(a2v_spec, batch_size, mv + tv, ma + ta)
-    )
+    for q_mem, q_target, kv_mem, kv_target, segments in (
+        (mv, tv, ma, ta, {"kv_segment_lengths": audio_segments}),
+        (ma, ta, mv, tv, {"query_segment_lengths": audio_segments}),
+    ):
+        cross = dict(
+            batch_size=batch_size,
+            query_memory_seq_len=q_mem,
+            query_target_seq_len=q_target,
+            kv_memory_seq_len=kv_mem,
+            kv_target_seq_len=kv_target,
+            num_memory_slots=num_slots,
+            device=device,
+            **segments,
+        )
+        mask = build_paired_memory_cross_mask(**cross)
+        spec = build_paired_memory_cross_varlen_spec(**cross)
+        assert spec is not None
+        decoded = _spec_to_bool_mask(
+            spec, batch_size, q_mem + q_target, kv_mem + kv_target
+        )
+        assert torch.equal(mask.cpu(), decoded)
 
-    v2a_mask = build_paired_memory_cross_mask(
-        batch_size=batch_size,
-        query_memory_seq_len=ma,
-        query_target_seq_len=ta,
-        kv_memory_seq_len=mv,
-        kv_target_seq_len=tv,
-        num_memory_slots=num_slots,
-        device=device,
-        query_segment_lengths=segs,
+    audio = dict(
+        batch_size=batch_size, memory_seq_len=ma, target_seq_len=ta, device=device
     )
-    v2a_spec = build_paired_memory_cross_varlen_spec(
-        batch_size=batch_size,
-        query_memory_seq_len=ma,
-        query_target_seq_len=ta,
-        kv_memory_seq_len=mv,
-        kv_target_seq_len=tv,
-        num_memory_slots=num_slots,
-        device=device,
-        query_segment_lengths=segs,
-    )
-    assert v2a_spec is not None
-    assert torch.equal(
-        v2a_mask.cpu(), _spec_to_bool_mask(v2a_spec, batch_size, ma + ta, mv + tv)
-    )
-
-    aud_mask = build_memory_self_attention_block_mask(
-        batch_size=batch_size,
-        memory_seq_len=ma,
-        target_seq_len=ta,
-        device=device,
-    )
-    aud_spec = build_memory_self_attention_varlen_spec(
-        batch_size=batch_size,
-        memory_seq_len=ma,
-        target_seq_len=ta,
-        device=device,
-    )
+    aud_mask = build_memory_self_attention_block_mask(**audio)
+    aud_spec = build_memory_self_attention_varlen_spec(**audio)
     assert aud_mask is not None and aud_spec is not None
     assert torch.equal(
         aud_mask.cpu(), _spec_to_bool_mask(aud_spec, batch_size, ma + ta, ma + ta)
@@ -144,8 +107,7 @@ def test_paired_cross_and_audio_self_varlen_specs_match_masks(num_slots: int) ->
 def test_block_diag_varlen_dispatch_and_exact_gate() -> None:
     device = torch.device("cuda")
     mv, tv, ma, ta = 128, 256, 64, 96
-    segs = ((64,),)
-    a2v_mask = build_paired_memory_cross_mask(
+    cross = dict(
         batch_size=1,
         query_memory_seq_len=mv,
         query_target_seq_len=tv,
@@ -153,18 +115,10 @@ def test_block_diag_varlen_dispatch_and_exact_gate() -> None:
         kv_target_seq_len=ta,
         num_memory_slots=1,
         device=device,
-        kv_segment_lengths=segs,
+        kv_segment_lengths=((ma,),),
     )
-    a2v_spec = build_paired_memory_cross_varlen_spec(
-        batch_size=1,
-        query_memory_seq_len=mv,
-        query_target_seq_len=tv,
-        kv_memory_seq_len=ma,
-        kv_target_seq_len=ta,
-        num_memory_slots=1,
-        device=device,
-        kv_segment_lengths=segs,
-    )
+    a2v_mask = build_paired_memory_cross_mask(**cross)
+    a2v_spec = build_paired_memory_cross_varlen_spec(**cross)
     assert a2v_spec is not None
 
     q = torch.randn(1, mv + tv, 8, 64, device=device, dtype=torch.bfloat16)
@@ -176,13 +130,11 @@ def test_block_diag_varlen_dispatch_and_exact_gate() -> None:
 
     batch = Req(height=64, width=64)
     batch.extra["block_diag_varlen_masks"] = {(True, 1, mv + tv, ma + ta): a2v_spec}
-    batch.sampling_params.quality = "exact"
 
-    with set_forward_context(
-        current_timestep=0, attn_metadata=None, forward_batch=batch, quality="exact"
-    ):
-        assert (
-            _maybe_forward_block_diag_varlen(
+    def dispatch(quality):
+        batch.sampling_params.quality = quality
+        with set_forward_context(0, None, batch, quality=quality):
+            return _maybe_forward_block_diag_varlen(
                 impl,
                 is_cross_attention=True,
                 q=q,
@@ -191,22 +143,9 @@ def test_block_diag_varlen_dispatch_and_exact_gate() -> None:
                 attn_mask=a2v_mask,
                 forward_context=get_forward_context(),
             )
-            is None
-        )
 
-    batch.sampling_params.quality = "lossless"
-    with set_forward_context(
-        current_timestep=0, attn_metadata=None, forward_batch=batch, quality="lossless"
-    ):
-        out = _maybe_forward_block_diag_varlen(
-            impl,
-            is_cross_attention=True,
-            q=q,
-            k=k,
-            v=v,
-            attn_mask=a2v_mask,
-            forward_context=get_forward_context(),
-        )
+    assert dispatch("exact") is None
+    out = dispatch("lossless")
     assert out is not None
     ref = F.scaled_dot_product_attention(
         q.double().transpose(1, 2),
@@ -223,10 +162,11 @@ def test_lazy_video_frame_sequence_is_bit_exact_and_lazy() -> None:
     video_f32 = torch.from_numpy(
         rng.uniform(-0.1, 1.1, size=(20, 16, 24, 3)).astype(np.float32)
     )
+    lazy = _LazyVideoFrameSequence(video_f32)
+    # A frame changed after construction must be read at indexing time.
+    video_f32[3].zero_()
     eager_u8 = (video_f32.clamp(0, 1) * 255).to(torch.uint8)
     eager_pils = video_uint8_to_pil_frames(eager_u8)
-
-    lazy = _LazyVideoFrameSequence(video_f32)
     assert len(lazy) == 20
     sliced = lazy[3:12]
     assert len(sliced) == 9
@@ -256,25 +196,14 @@ def test_lazy_video_frame_sequence_is_bit_exact_and_lazy() -> None:
 
 def test_extract_and_collapse_uniform_timesteps() -> None:
     t1d = torch.tensor([0.5, 0.25])
-    assert torch.equal(
-        JoyEchoDMDDenoisingStage._extract_uniform_scalar_timestep(t1d), t1d
-    )
-
-    t2d_exp = t1d.view(2, 1).expand(2, 16)
-    assert torch.equal(
-        JoyEchoDMDDenoisingStage._extract_uniform_scalar_timestep(t2d_exp), t1d
-    )
-
-    t3d_exp = t1d.view(2, 1, 1).expand(2, 16, 1)
-    assert torch.equal(
-        JoyEchoDMDDenoisingStage._extract_uniform_scalar_timestep(t3d_exp), t1d
-    )
+    extract = JoyEchoDMDDenoisingStage._extract_uniform_scalar_timestep
+    t2d_exp = t1d[:, None].expand(2, 16)
+    t3d_exp = t2d_exp.unsqueeze(-1)
+    for steps in (t1d, t2d_exp, t3d_exp):
+        assert torch.equal(extract(steps), t1d)
 
     t3d_nonuniform = torch.arange(32, dtype=torch.float32).view(2, 16, 1)
-    assert (
-        JoyEchoDMDDenoisingStage._extract_uniform_scalar_timestep(t3d_nonuniform)
-        is None
-    )
+    assert extract(t3d_nonuniform) is None
 
     dummy = torch.zeros(2, 16, 4)
     mi = LTX2ModelInputs(
@@ -392,15 +321,7 @@ def test_piecewise_modulate_cpu_fallback() -> None:
     ref_r = x + u * expand_piecewise_mod(g, split, 10)
     ref_n = F.rms_norm(ref_r, (16,), eps=1e-6)
     assert torch.allclose(r, ref_r, atol=1e-5)
-    assert torch.allclose(
-        m1,
-        ref_n * (1 + expand_piecewise_mod(sc, split, 10))
-        + expand_piecewise_mod(sh, split, 10),
-        atol=1e-5,
-    )
-    assert torch.allclose(
-        m2,
-        ref_n * (1 + expand_piecewise_mod(sc2, split, 10))
-        + expand_piecewise_mod(sh2, split, 10),
-        atol=1e-5,
-    )
+    for actual, scale, shift in ((m1, sc, sh), (m2, sc2, sh2)):
+        expected = ref_n * (1 + expand_piecewise_mod(scale, split, 10))
+        expected = expected + expand_piecewise_mod(shift, split, 10)
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
