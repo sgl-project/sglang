@@ -43,6 +43,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
+from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftMode
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
@@ -72,15 +73,15 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    is_pure_pd_decode,
 )
-from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
 from sglang.srt.utils import ceil_align, is_hip, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.tp_worker import BaseTpWorker
+    from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
     from sglang.srt.server_args import ServerArgs
-    from sglang.srt.speculative.base_spec_worker import HiCacheDraftPlan
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
@@ -178,7 +179,8 @@ def prepare_hicache_staging(
                 )
 
     runner = tp_worker.model_runner
-    prepare(runner.token_to_kv_pool, runner.mtp_draft_device_pools)
+    packed_drafts = () if draft_plan is None else draft_plan.packed_device_pools
+    prepare(runner.token_to_kv_pool, packed_drafts)
     if draft_plan is not None and draft_plan.mode == HiCacheDraftMode.SIDECAR:
         for pool in draft_plan.device_pools:
             # A hybrid draft gets one sidecar per component: SWA, plus FULL
@@ -283,17 +285,10 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
             if tp_worker.is_hybrid_swa
             else None
         )
-        draft_pools = tp_worker.model_runner.mtp_draft_device_pools
-        unified_draft_host_pool_supported = (
-            not memory.enable_unified_memory
-            or not draft_pools
-            or tp_worker.model_runner.spec_algorithm.is_dspark()
-        )
         # Host-pool retraction has no recurrent-state sidecar, so a model with
         # recurrent state stays on cpu_tensor.
         supports_host_pool = (
-            unified_draft_host_pool_supported
-            and not unified_hybrid_swa
+            not unified_hybrid_swa
             and not uses_ssm_state(tp_worker.model_runner.model_config)
             and (
                 isinstance(kv_cache, MHATokenToKVPool)
@@ -351,6 +346,31 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
     return backend
 
 
+def register_cpu_retraction_draft_pools(
+    *, allocator, draft_runners, exclude_pools: tuple[object, ...] = ()
+) -> None:
+    from sglang.srt.mem_cache.common import retraction_needs_rebootstrap
+
+    disagg = get_disagg()
+    # Only PD decode with cpu_tensor backup copies KV to CPU; a rebootstrap
+    # pool recomputes it instead.
+    if not (
+        disagg.disaggregation_mode == "decode"
+        and disagg.disaggregation_decode_retraction_backup == "cpu_tensor"
+        and not get_memory().enable_unified_memory
+        and not retraction_needs_rebootstrap(allocator)
+    ):
+        return
+    excluded = {id(pool) for pool in exclude_pools}
+    draft_pools = tuple(
+        runner.token_to_kv_pool
+        for runner in draft_runners
+        if runner.owns_kv_pool and id(runner.token_to_kv_pool) not in excluded
+    )
+    if draft_pools:
+        allocator.register_cpu_retraction_draft_pools(draft_pools)
+
+
 def swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool) -> bool:
     """Whether a prefix match must end where the tree keeps a whole window of SWA."""
     # SWA the tree does not own must not gate prefix matching: a per-request ring,
@@ -366,15 +386,15 @@ def swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool) ->
     # (DecodePreallocQueue._match_prefix_and_lock). Gating such a match on the
     # tree's SWA values hits only where a kept window ends at or before that cap,
     # i.e. only when a turn adds more than a window past the cached end. The cap
-    # exists only with SWA tail prealloc (DecodePreallocQueue._uses_swa_tail_prealloc:
-    # page_size > 1 and alloc_extend_swa_tail); without it the match could end
-    # where decode holds no SWA KV, so the gate stays.
+    # exists only with paged window preallocation. Otherwise the match
+    # could end where decode holds no SWA KV, so the gate stays.
+    from sglang.srt.mem_cache.decode_prealloc import supports_paged_window_tail
+
     disagg = get_disagg()
     decode_caps_match_below_swa_tail = (
         disagg.disaggregation_mode == "decode"
         and disagg.disaggregation_decode_enable_radix_cache
-        and token_to_kv_pool_allocator.page_size > 1
-        and hasattr(token_to_kv_pool_allocator, "alloc_extend_swa_tail")
+        and supports_paged_window_tail(token_to_kv_pool_allocator)
     )
     return not decode_caps_match_below_swa_tail
 
@@ -483,7 +503,12 @@ def build_kv_cache(
     kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).bind_window_retention(
         sliding_window_size, draft_window_reaches
     )
-    mtp_draft_device_pools = tp_worker.model_runner.mtp_draft_device_pools
+    mtp_draft_device_pools = (
+        () if hicache_draft_plan is None else hicache_draft_plan.packed_device_pools
+    )
+    mtp_draft_mamba_pools = (
+        () if hicache_draft_plan is None else hicache_draft_plan.mamba_pools
+    )
     swa_gates_prefix_match = swa_gates_tree_prefix_match(
         token_to_kv_pool_allocator, token_to_kv_pool
     )
@@ -553,7 +578,7 @@ def build_kv_cache(
         sliding_window_size=sliding_window_size,
         swa_gates_prefix_match=swa_gates_prefix_match,
         mtp_draft_device_pools=mtp_draft_device_pools,
-        mtp_draft_mamba_pools=tp_worker.model_runner.mtp_draft_mamba_pools,
+        mtp_draft_mamba_pools=mtp_draft_mamba_pools,
         sidecar_draft_device_pools=(
             hicache_draft_plan.device_pools
             if hicache_draft_plan is not None
@@ -607,9 +632,12 @@ def build_kv_cache(
             )
         tree_cache.validate_retraction_host_capacity()
 
-    embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
-    host_cache_size = envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get()
-    init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
+    if is_pure_pd_decode():
+        init_mm_embedding_cache(0, 0)
+    else:
+        embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
+        host_cache_size = envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get()
+        init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
 
     return KVCacheBuildResult(
         is_hybrid_swa=is_hybrid_swa,

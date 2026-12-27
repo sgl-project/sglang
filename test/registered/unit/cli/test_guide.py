@@ -224,6 +224,7 @@ class TestCliGuide(CustomTestCase):
             ("NVIDIA A100-SXM4-40GB", ()),
             ("NVIDIA A100 80GB PCIe MIG 1g.10gb", ()),
             ("NVIDIA RTX A1000 80GB", ()),
+            ("NVIDIA GeForce RTX 4090", ("rtx4090",)),
         ):
             with self.subTest(device=device):
                 self.assertEqual(guide._hardware_ids(device), expected)

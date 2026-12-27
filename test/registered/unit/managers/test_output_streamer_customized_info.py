@@ -20,10 +20,10 @@ from sglang.srt.managers.incremental_detokenize import DetokenizeState
 from sglang.srt.managers.io_struct import (
     DetokenizeReleaseReq,
     RequestOutputStats,
+    decode_customized_info,
     msgpack_decode,
     msgpack_encode,
     row_output_ids,
-    unwrap_from_pickle,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
@@ -196,7 +196,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
         accumulator.accept(req=_FakeReq("r2", [30], customized_info={"other": [300]}))
 
         payload = accumulator.to_payload(dp_rank=0, is_idle_batch=False)
-        customized_info = unwrap_from_pickle(payload.customized_info)
+        customized_info = decode_customized_info(payload.customized_info)
 
         self.assertEqual(
             [list(row_output_ids(payload, i)) for i in range(3)],
@@ -232,7 +232,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
 
         payload = accumulator.to_payload(dp_rank=0, is_idle_batch=False)
         self.assertEqual(
-            unwrap_from_pickle(payload.customized_info),
+            decode_customized_info(payload.customized_info),
             {key: [[386.25]]},
         )
 
@@ -249,7 +249,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
         first = _accumulator(request_level_keys=frozenset({key}))
         first.accept(req=req)
         self.assertEqual(
-            unwrap_from_pickle(
+            decode_customized_info(
                 first.to_payload(dp_rank=0, is_idle_batch=False).customized_info
             ),
             {key: [[386.25]]},
@@ -282,7 +282,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
         terminal = _accumulator(request_level_keys=frozenset({key}))
         terminal.accept(req=req)
         self.assertEqual(
-            unwrap_from_pickle(
+            decode_customized_info(
                 terminal.to_payload(dp_rank=0, is_idle_batch=False).customized_info
             ),
             {key: [[386.25]]},
@@ -322,7 +322,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
 
         payload = accumulator.to_payload(dp_rank=0, is_idle_batch=False)
         self.assertEqual(
-            unwrap_from_pickle(payload.customized_info),
+            decode_customized_info(payload.customized_info),
             {key: [[], [386.25]]},
         )
 
@@ -373,7 +373,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
 
         self.assertEqual(len(outputs), 1)
         self.assertEqual(
-            unwrap_from_pickle(outputs[0].customized_info),
+            decode_customized_info(outputs[0].customized_info),
             {"request_info": [["r0"]]},
         )
 
@@ -389,7 +389,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
 
         self.assertEqual(outputs[0].rids, ["terminal"])
         self.assertEqual(
-            unwrap_from_pickle(outputs[0].customized_info),
+            decode_customized_info(outputs[0].customized_info),
             {"request_info": [["terminal"]]},
         )
 
@@ -405,7 +405,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
 
         self.assertEqual(outputs[0].rids, ["terminal"])
         self.assertEqual(
-            unwrap_from_pickle(outputs[0].customized_info),
+            decode_customized_info(outputs[0].customized_info),
             {"request_info": [["terminal"]]},
         )
 
@@ -435,6 +435,31 @@ class TestOutputStreamerWeightVersions(unittest.TestCase):
         )
 
 
+def _rust_streamer(
+    rust_server,
+    spec_algorithm,
+    *,
+    tree_cache=None,
+    hierarchical_cache=False,
+    external_linker=False,
+    enable_hicache_storage,
+):
+    return SchedulerOutputStreamer(
+        send_to_detokenizer=None,
+        tree_cache=tree_cache,
+        server_args=SimpleNamespace(
+            enable_hierarchical_cache=hierarchical_cache,
+            enable_lmcache=False,
+            enable_unified_cache_external_linker=external_linker,
+        ),
+        is_generation=True,
+        spec_algorithm=spec_algorithm,
+        skip_tokenizer_init=False,
+        enable_hicache_storage=enable_hicache_storage,
+        rust_server=rust_server,
+    )
+
+
 class TestOutputStreamerDecodeLatency(unittest.TestCase):
     def setUp(self):
         _enter_streamer_scope(self)
@@ -460,19 +485,8 @@ class TestOutputStreamerDecodeLatency(unittest.TestCase):
             return req
 
         rust_server = Mock()
-        streamer = SchedulerOutputStreamer(
-            send_to_detokenizer=None,
-            tree_cache=None,
-            server_args=SimpleNamespace(
-                enable_hierarchical_cache=False,
-                enable_lmcache=False,
-                enable_unified_cache_external_linker=False,
-            ),
-            is_generation=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            skip_tokenizer_init=False,
-            enable_hicache_storage=lambda: False,
-            rust_server=rust_server,
+        streamer = _rust_streamer(
+            rust_server, SpeculativeAlgorithm.NONE, enable_hicache_storage=lambda: False
         )
         with patch("time.perf_counter", return_value=1001.0):
             streamer._stream_output_generation(
@@ -679,21 +693,15 @@ class TestOutputStreamerCachedTokensSplit(unittest.TestCase):
         """The cached-token split and storage backend one Rust egress frame
         carries for a request with cached tokens on every tier."""
         rust_server = Mock()
-        streamer = SchedulerOutputStreamer(
-            send_to_detokenizer=None,
+        streamer = _rust_streamer(
+            rust_server,
+            SpeculativeAlgorithm.NONE,
             tree_cache=SimpleNamespace(
                 cache_controller=SimpleNamespace(storage_backend=storage_backend)
             ),
-            server_args=SimpleNamespace(
-                enable_hierarchical_cache=hierarchical_cache,
-                enable_lmcache=False,
-                enable_unified_cache_external_linker=external_linker,
-            ),
-            is_generation=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            skip_tokenizer_init=False,
+            hierarchical_cache=hierarchical_cache,
+            external_linker=external_linker,
             enable_hicache_storage=lambda: storage_backend is not None,
-            rust_server=rust_server,
         )
         req = _FakeReq("r0", [1])
         req.stream = True
@@ -759,21 +767,10 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         rust_server = Mock()
-        streamer = SchedulerOutputStreamer(
-            send_to_detokenizer=None,
-            tree_cache=None,
-            server_args=SimpleNamespace(
-                enable_hierarchical_cache=False,
-                enable_lmcache=False,
-                enable_unified_cache_external_linker=False,
-            ),
-            is_generation=True,
-            spec_algorithm=(
-                SpeculativeAlgorithm.EAGLE if speculative else SpeculativeAlgorithm.NONE
-            ),
-            skip_tokenizer_init=False,
+        streamer = _rust_streamer(
+            rust_server,
+            SpeculativeAlgorithm.EAGLE if speculative else SpeculativeAlgorithm.NONE,
             enable_hicache_storage=lambda: False,
-            rust_server=rust_server,
         )
         running = _FakeReq("running", [1])
         running.stream = True

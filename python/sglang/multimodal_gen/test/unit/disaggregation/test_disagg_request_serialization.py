@@ -23,9 +23,9 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     RequestUnpickler,
     request_pickle_globals,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
+from sglang.multimodal_gen.runtime.ipc.cuda import CudaIpcRef
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestMetrics
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
 from sglang.srt.observability.trace import TraceReqContext
 from sglang.srt.utils.serialization import safe_pickle_loads
 
@@ -184,7 +184,7 @@ def test_reject_unsafe_globals_including_nested_torch_load(obj):
 
 
 def test_reject_file_references_inside_diffusion_package():
-    payload = b"csglang.multimodal_gen.runtime.ipc_array\nNumpyArrayFileRef\n."
+    payload = b"csglang.multimodal_gen.runtime.ipc.array\nNumpyArrayFileRef\n."
     with pytest.raises(RuntimeError, match="Blocked unsafe global"):
         RequestUnpickler(payload, request_pickle_globals(SamplingParams)).load()
 
