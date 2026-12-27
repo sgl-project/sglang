@@ -464,8 +464,6 @@ def test_qwen4_ple_file_backend_keeps_gathers_in_kernel_with_host_page_tables(
         assert staged == []
 
 
-
-
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_qwen4_ple_head_sharded_tp4_all_gather_parity(monkeypatch, dtype):
     # 8 n-gram heads with uneven boundaries sharded across TP4 (2 heads/rank).
@@ -473,9 +471,10 @@ def test_qwen4_ple_head_sharded_tp4_all_gather_parity(monkeypatch, dtype):
     total_vocab = head_bounds[-1]
     embedding_dim = 16
     tp_size = 4
-    full = torch.randn((total_vocab, embedding_dim), device=DEVICE, dtype=torch.float32).to(dtype)
+    full = torch.randn(
+        (total_vocab, embedding_dim), device=DEVICE, dtype=torch.float32
+    ).to(dtype)
 
-    # Create valid per-head token IDs plus an out-of-range padding row.
     tokens = 12
     ids = torch.empty((tokens, 8), dtype=torch.int64, device=DEVICE)
     for h in range(8):
@@ -483,7 +482,7 @@ def test_qwen4_ple_head_sharded_tp4_all_gather_parity(monkeypatch, dtype):
         ids[:, h] = torch.randint(lo, hi, (tokens,), device=DEVICE)
     ids[-1, :] = -1  # padding row must zero-fill
 
-    # Build 4 TP ranks with head sharding enabled.
+    monkeypatch.setattr(qwen4_exp_module, "is_dp_attention_enabled", lambda: False)
     local_outputs = []
     ranks = []
     for rank in range(tp_size):
@@ -492,7 +491,6 @@ def test_qwen4_ple_head_sharded_tp4_all_gather_parity(monkeypatch, dtype):
             "get_parallel",
             lambda r=rank: SimpleNamespace(tp_rank=r),
         )
-        monkeypatch.setattr(qwen4_exp_module, "is_dp_attention_enabled", lambda: False)
         source = _make_source_embedding(
             dtype=dtype,
             embedding_dim=embedding_dim,
@@ -509,20 +507,25 @@ def test_qwen4_ple_head_sharded_tp4_all_gather_parity(monkeypatch, dtype):
         assert emb.storage_row_end == expected_end
         assert emb.weight.shape == (expected_end - expected_start, embedding_dim)
         _load_rows(emb, full)
-        out = torch.empty((tokens, 2, embedding_dim), dtype=torch.bfloat16, device=DEVICE)
+        out = torch.empty(
+            (tokens, 2, embedding_dim), dtype=torch.bfloat16, device=DEVICE
+        )
         local_outputs.append(emb.gather(ids, out=out))
         ranks.append(emb)
 
-    # Simulate tensor_model_parallel_all_gather across the 4 ranks.
     def fake_all_gather(tensor, dim=-1):
-        gathered = [lo.reshape(tokens, -1) for lo in local_outputs]
-        return torch.cat(gathered, dim=dim)
+        peers = [out.flatten(1) for out in local_outputs[1:]]
+        return torch.cat([tensor, *peers], dim=dim)
 
-    monkeypatch.setattr(qwen4_exp_module, "tensor_model_parallel_all_gather", fake_all_gather)
+    monkeypatch.setattr(
+        qwen4_exp_module, "tensor_model_parallel_all_gather", fake_all_gather
+    )
     reduced = ranks[0].reduce(local_outputs[0])
     assert reduced.shape == (tokens, 8, embedding_dim)
 
-    expected = torch.zeros((tokens, 8, embedding_dim), dtype=torch.bfloat16, device=DEVICE)
+    expected = torch.zeros(
+        (tokens, 8, embedding_dim), dtype=torch.bfloat16, device=DEVICE
+    )
     full_bf16 = full.to(torch.bfloat16)
     valid = (ids >= 0) & (ids < total_vocab)
     expected[valid] = full_bf16[ids[valid]]
@@ -538,27 +541,29 @@ def test_qwen4_ple_head_sharding_fallbacks_and_prefetch_size(monkeypatch):
     )
     monkeypatch.setattr(qwen4_exp_module, "is_dp_attention_enabled", lambda: False)
 
-    # Non-divisible head count (8 heads, TP3) falls back cleanly.
     src_tp3 = _make_source_embedding(
-        embedding_dim=embedding_dim, vocab_start=0, vocab_end=25, org_vocab_size=total_vocab, tp_size=3
+        embedding_dim=embedding_dim,
+        vocab_start=0,
+        vocab_end=25,
+        org_vocab_size=total_vocab,
+        tp_size=3,
     )
     emb_tp3 = Qwen4ExpPinnedHostEmbedding(src_tp3, head_bounds=head_bounds)
     assert not emb_tp3._use_head_sharding
 
-    # DP attention enabled falls back cleanly.
     monkeypatch.setattr(qwen4_exp_module, "is_dp_attention_enabled", lambda: True)
     src_tp4 = _make_source_embedding(
-        embedding_dim=embedding_dim, vocab_start=0, vocab_end=18, org_vocab_size=total_vocab, tp_size=4
+        embedding_dim=embedding_dim,
+        vocab_start=0,
+        vocab_end=18,
+        org_vocab_size=total_vocab,
+        tp_size=4,
     )
     emb_dp = Qwen4ExpPinnedHostEmbedding(src_tp4, head_bounds=head_bounds)
     assert not emb_dp._use_head_sharding
 
-    # Head-sharded TP4 shrinks prefetch buffer by tp_size when input is not scattered.
     monkeypatch.setattr(qwen4_exp_module, "is_dp_attention_enabled", lambda: False)
-    src_tp4_hs = _make_source_embedding(
-        embedding_dim=embedding_dim, vocab_start=0, vocab_end=18, org_vocab_size=total_vocab, tp_size=4
-    )
-    emb_hs = Qwen4ExpPinnedHostEmbedding(src_tp4_hs, head_bounds=head_bounds)
+    emb_hs = Qwen4ExpPinnedHostEmbedding(src_tp4, head_bounds=head_bounds)
     assert emb_hs._use_head_sharding
     layer = SimpleNamespace(
         ple_embed_dim=8 * embedding_dim,
@@ -573,7 +578,6 @@ def test_qwen4_ple_head_sharding_fallbacks_and_prefetch_size(monkeypatch):
     buf = Qwen4ExpPLELayer._allocate_prefetch_buffer(layer, 10, lookup_ids)
     assert buf.shape == (10, 2 * embedding_dim)
 
-    # Sequence-parallel (input_scattered=True) falls back to full width.
     monkeypatch.setattr(
         qwen4_exp_module,
         "get_attn_tp_context",
