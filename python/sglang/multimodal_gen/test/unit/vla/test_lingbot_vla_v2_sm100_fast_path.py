@@ -23,12 +23,23 @@ from sglang.multimodal_gen.runtime.models.vlas.lingbot_vla_v2_core import (
     _attention,
     _pack_linears_zero_copy,
     _PackedKVCache,
+    can_use_lingbot_vla_sm100_fast_path,
 )
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(),
-    reason="CUDA required for LingBot-VLA-2.0 SM100 Triton tests",
+    reason="LingBot tests require a GPU",
 )
+requires_cuda = pytest.mark.skipif(
+    torch.version.cuda is None, reason="LingBot SM100 kernels require NVIDIA CUDA"
+)
+
+
+def test_sm100_dispatch_on_current_device() -> None:
+    sm = torch.cuda.get_device_capability()
+    expected = torch.version.cuda is not None and sm in ((10, 0), (10, 3))
+    enabled = can_use_lingbot_vla_sm100_fast_path("cuda", torch.bfloat16, "lossless")
+    assert enabled == expected
 
 
 def _rmsnorm_fp64(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -40,6 +51,7 @@ def _rms(a: torch.Tensor, b: torch.Tensor) -> float:
     return float(torch.sqrt(torch.mean((a.double() - b.double()) ** 2)).item())
 
 
+@requires_cuda
 @pytest.mark.parametrize("batch", [1, 2])
 def test_qkv_qknorm_rope_and_prefix_causal_gqa(batch: int) -> None:
     torch.manual_seed(0)
@@ -89,6 +101,7 @@ def test_qkv_qknorm_rope_and_prefix_causal_gqa(batch: int) -> None:
         assert _rms(fused_attn[b, vr], ref_attn[b, vr]) < 5e-3
 
 
+@requires_cuda
 def test_add_rmsnorm_and_silu_mul_match_fp64_oracle() -> None:
     torch.manual_seed(1)
     res = torch.randn((1, 129, 2560), device="cuda", dtype=torch.bfloat16)
@@ -111,6 +124,7 @@ def test_add_rmsnorm_and_silu_mul_match_fp64_oracle() -> None:
     assert _rms(sm_fused, sm_fp64) <= _rms(sm_eager, sm_fp64) * 1.02 + 1e-5
 
 
+@requires_cuda
 def test_add_adaptive_rmsnorm_matches_eager() -> None:
     torch.manual_seed(2)
     res = torch.randn((2, 51, 768), device="cuda", dtype=torch.bfloat16)
@@ -130,6 +144,7 @@ def test_add_adaptive_rmsnorm_matches_eager() -> None:
         assert _rms(norm_out, eager) < 2e-3
 
 
+@requires_cuda
 @pytest.mark.parametrize("batch", [1, 2])
 def test_action_rope_split_gqa_attn_matches_eager(batch: int) -> None:
     torch.manual_seed(3)
@@ -170,6 +185,7 @@ def test_action_rope_split_gqa_attn_matches_eager(batch: int) -> None:
     assert (fused.float() - ref.float()).abs().max().item() < 2e-2
 
 
+@requires_cuda
 @pytest.mark.parametrize("tokens", [51, 204])
 def test_router_topk4_and_routed_experts_sm100_bit_exact(tokens: int) -> None:
     torch.manual_seed(4)
