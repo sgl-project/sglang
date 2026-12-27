@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for 2-rank vectorized uint4 IPC A2A split-copy kernels and BCG capture."""
 
 from __future__ import annotations
 
@@ -10,8 +9,10 @@ import torch
 
 from sglang.kernels.ops.communication.ipc_a2a import load_ipc_a2a_sync
 from sglang.multimodal_gen.runtime.layers.attention import layer as attn_layer_mod
+from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
+    CudnnSDPABackend,
+)
 from sglang.multimodal_gen.runtime.layers.attention.parallel import usp
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required"
@@ -64,31 +65,26 @@ def test_split_copy_qkv_2rank_bitexact_and_cudagraph(
     vv = usp._uint4_row_strides(v, h_kv // 2)
     assert vq is not None and vk is not None and vv is not None
 
-    for rank in (0, 1):
-        loc = torch.zeros(n_tot, device="cuda", dtype=torch.bfloat16)
-        peer = torch.zeros(n_tot, device="cuda", dtype=torch.bfloat16)
-
+    def split_copy(local, peer, rank):
         ops.split_copy_qkv_2rank(
             q,
             k,
             v,
-            loc,
+            local,
             peer,
-            vq[0],
-            vq[1],
-            vq[2],
-            vk[0],
-            vk[1],
-            vk[2],
+            *vq,
+            *vk,
             nq // elems_per_vec,
-            vv[0],
-            vv[1],
-            vv[2],
+            *vv,
             (nq + nk) // elems_per_vec,
             rank,
         )
 
-        # Verify bit-exact match for both local and peer destination halves
+    for rank in (0, 1):
+        loc = torch.zeros(n_tot, device="cuda", dtype=torch.bfloat16)
+        peer = torch.zeros(n_tot, device="cuda", dtype=torch.bfloat16)
+
+        split_copy(loc, peer, rank)
         for t, s_l, h_g, off, n_g in (
             (q, s_q, h_q, 0, nq),
             (k, s_kv, h_kv, nq, nk),
@@ -106,53 +102,18 @@ def test_split_copy_qkv_2rank_bitexact_and_cudagraph(
                 t[:, :, (1 - rank) * half : (2 - rank) * half],
             )
 
-        # Verify CUDA Graph capture & replay bit-exactness
         loc_g = torch.zeros_like(loc)
         peer_g = torch.zeros_like(peer)
         g = torch.cuda.CUDAGraph()
         st = torch.cuda.Stream()
+        st.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(st):
-            ops.split_copy_qkv_2rank(
-                q,
-                k,
-                v,
-                loc_g,
-                peer_g,
-                vq[0],
-                vq[1],
-                vq[2],
-                vk[0],
-                vk[1],
-                vk[2],
-                nq // elems_per_vec,
-                vv[0],
-                vv[1],
-                vv[2],
-                (nq + nk) // elems_per_vec,
-                rank,
-            )
+            split_copy(loc_g, peer_g, rank)
             loc_g.zero_()
             peer_g.zero_()
-            with torch.cuda.graph(g):
-                ops.split_copy_qkv_2rank(
-                    q,
-                    k,
-                    v,
-                    loc_g,
-                    peer_g,
-                    vq[0],
-                    vq[1],
-                    vq[2],
-                    vk[0],
-                    vk[1],
-                    vk[2],
-                    nq // elems_per_vec,
-                    vv[0],
-                    vv[1],
-                    vv[2],
-                    (nq + nk) // elems_per_vec,
-                    rank,
-                )
+            with torch.cuda.graph(g, stream=st):
+                split_copy(loc_g, peer_g, rank)
+        torch.cuda.current_stream().wait_stream(st)
         g.replay()
         torch.cuda.synchronize()
         assert torch.equal(loc_g, loc)
@@ -193,56 +154,41 @@ def test_uint4_row_strides_rejects_unaligned():
 
 
 def test_can_capture_2rank_ipc_dense_attention_guards():
-    layer = object.__new__(attn_layer_mod.USPAttention)
-    layer.capture_dense_attention = True
-    layer.backend = AttentionBackendEnum.TORCH_CUDNN_SDPA
-    layer.enable_packed_qkv_input_a2a = False
-    layer.skip_sequence_parallel = False
-    layer.attn_impl = mock.MagicMock()
-    layer.attn_impl.ulysses_qkv_format = None
-
     q = torch.zeros(2, 64, 32, 64, device="cuda", dtype=torch.bfloat16)
     kv = torch.zeros(2, 16, 32, 64, device="cuda", dtype=torch.bfloat16)
-
+    args = (q, kv, kv)
+    can_capture = attn_layer_mod._can_capture_dense_attention
     with (
         mock.patch.object(
-            attn_layer_mod, "_safe_sequence_parallel_world_size", lambda: 2
+            attn_layer_mod, "get_attn_backend", return_value=CudnnSDPABackend
         ),
-        mock.patch.object(attn_layer_mod, "get_ulysses_parallel_world_size", lambda: 2),
-        mock.patch.object(attn_layer_mod, "get_ring_parallel_world_size", lambda: 1),
-        mock.patch.object(usp, "_ipc_ready_group", lambda: object()),
+        mock.patch.object(
+            attn_layer_mod, "_safe_sequence_parallel_world_size", return_value=2
+        ) as sp,
+        mock.patch.object(
+            attn_layer_mod, "get_ulysses_parallel_world_size", return_value=2
+        ) as ulysses,
+        mock.patch.object(
+            attn_layer_mod, "get_ring_parallel_world_size", return_value=1
+        ),
+        mock.patch.object(usp, "_ipc_ready_group", return_value=object()),
     ):
-        assert attn_layer_mod._can_capture_dense_attention(layer, (q, kv, kv), {})
-        # Masked or varlen calls must still break
-        assert not attn_layer_mod._can_capture_dense_attention(
-            layer,
-            (q, kv, kv),
-            {"attn_mask": torch.ones(2, 16, device="cuda", dtype=torch.bool)},
+        layer = attn_layer_mod.USPAttention(
+            num_heads=32, head_size=64, capture_dense_attention=True
         )
-        assert not attn_layer_mod._can_capture_dense_attention(
-            layer, (q, kv, kv), {"seq_lens": [16, 16]}
-        )
-        # Packed QKV side-stream mode must decline
+        assert can_capture(layer, args, {})
+        mask = torch.ones(2, 16, device="cuda", dtype=torch.bool)
+        assert not can_capture(layer, args, {"attn_mask": mask})
+        assert not can_capture(layer, args, {"seq_lens": [16, 16]})
+
         layer.enable_packed_qkv_input_a2a = True
-        assert not attn_layer_mod._can_capture_dense_attention(layer, (q, kv, kv), {})
+        assert not can_capture(layer, args, {})
         layer.enable_packed_qkv_input_a2a = False
 
-    # World size != 2 declines 2-rank IPC capture
-    with (
-        mock.patch.object(
-            attn_layer_mod, "_safe_sequence_parallel_world_size", lambda: 4
-        ),
-        mock.patch.object(attn_layer_mod, "get_ulysses_parallel_world_size", lambda: 4),
-        mock.patch.object(attn_layer_mod, "get_ring_parallel_world_size", lambda: 1),
-        mock.patch.object(usp, "_ipc_ready_group", lambda: object()),
-    ):
-        assert not attn_layer_mod._can_capture_dense_attention(layer, (q, kv, kv), {})
+        local = attn_layer_mod.LocalAttention(
+            num_heads=32, head_size=64, capture_dense_attention="local"
+        )
+        assert can_capture(local, args, {})
 
-    # LocalAttention with capture_dense_attention="local" captures even at sp=2
-    local_layer = object.__new__(attn_layer_mod.LocalAttention)
-    local_layer.capture_dense_attention = "local"
-    local_layer.backend = AttentionBackendEnum.FA
-    with mock.patch.object(
-        attn_layer_mod, "_safe_sequence_parallel_world_size", lambda: 2
-    ):
-        assert attn_layer_mod._can_capture_dense_attention(local_layer, (q, kv, kv), {})
+        sp.return_value = ulysses.return_value = 4
+        assert not can_capture(layer, args, {})
