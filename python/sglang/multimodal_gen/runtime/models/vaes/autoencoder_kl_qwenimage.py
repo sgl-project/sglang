@@ -40,6 +40,9 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
     has_decode_parallel_world,
     should_run_spatial_shard_parallel_decode,
 )
+from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
+    remap_official_wan_vae_state_key,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -877,6 +880,9 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
     This model inherits from [`ModelMixin`]. Check the superclass documentation for it's generic methods implemented
     for all models (such as downloading or saving).
     """
+
+    # Single-file checkpoints (e.g. ComfyUI VAEs) keep the original Wan key layout.
+    checkpoint_key_mapper = staticmethod(remap_official_wan_vae_state_key)
 
     # fmt: off
     def __init__(

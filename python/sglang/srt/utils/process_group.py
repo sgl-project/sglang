@@ -71,6 +71,7 @@ def broadcast_pyobj(
     dist_group: Optional[torch.distributed.ProcessGroup] = None,
     src: int = 0,
     force_cpu_device: bool = True,
+    codec=pickle,
 ):
     """Broadcast inputs from src rank to all other ranks with torch.dist backend.
     The `rank` here refer to the source rank on global process group (regardless
@@ -90,7 +91,7 @@ def broadcast_pyobj(
             tensor_size = torch.tensor([size_code], dtype=torch.long, device=device)
             dist.broadcast(tensor_size, src=src, group=dist_group)
         else:
-            serialized_data = pickle.dumps(data)
+            serialized_data = codec.dumps(data)
             size = len(serialized_data)
 
             tensor_data = torch.ByteTensor(
@@ -112,8 +113,7 @@ def broadcast_pyobj(
         tensor_data = torch.empty(size, dtype=torch.uint8, device=device)
         dist.broadcast(tensor_data, src=src, group=dist_group)
 
-        serialized_data = bytes(tensor_data.cpu().numpy())
-        data = pickle.loads(serialized_data)
+        data = codec.loads(tensor_data.cpu().numpy())
         return data
 
 
@@ -125,6 +125,7 @@ def point_to_point_pyobj(
     dst: int = 1,
     async_send: bool = False,
     tag: int = 0,
+    codec=pickle,
 ):
     """Send data from src to dst in group."""
     from sglang.srt.distributed.parallel_state import P2PWork, isend_outside_profiler
@@ -145,7 +146,7 @@ def point_to_point_pyobj(
             if async_send:
                 p2p_works.append(P2PWork(work, tensor_size))
         else:
-            serialized_data = pickle.dumps(data)
+            serialized_data = codec.dumps(data)
             size = len(serialized_data)
             tensor_data = torch.ByteTensor(
                 np.frombuffer(serialized_data, dtype=np.uint8)
@@ -179,8 +180,7 @@ def point_to_point_pyobj(
         work = dist.irecv(tensor_data, src=src, group=group, tag=tag)
         work.wait()
 
-        serialized_data = bytes(tensor_data.cpu().numpy())
-        data = pickle.loads(serialized_data)
+        data = codec.loads(tensor_data.cpu().numpy())
         return data
 
     # Other ranks in pp_group do nothing
@@ -244,16 +244,35 @@ def init_custom_process_group(
     pg_options_param_name = (
         "backend_options" if torch_release >= (2, 6) else "pg_options"
     )
-    pg, _ = _new_process_group_helper(
-        world_size,
-        rank,
-        [],
-        backend,
-        store,
-        group_name=group_name,
-        **{pg_options_param_name: pg_options},
-        timeout=timeout,
-        device_id=device_id,
+    # Torch splits a new group from the default group when that group is bound to
+    # a device, and a split cannot reach the ranks of another launch. Hide the
+    # binding while creating the group, but keep its device, which NCCL2 would
+    # otherwise guess from the group rank.
+    default_pg = _world.default_pg
+    saved_bound_device_id = (
+        default_pg.bound_device_id if default_pg is not None else None
+    )
+    if saved_bound_device_id is not None:
+        default_pg.bound_device_id = None
+        if device_id is None:
+            device_id = saved_bound_device_id
+    try:
+        pg, _ = _new_process_group_helper(
+            world_size,
+            rank,
+            [],
+            backend,
+            store,
+            group_name=group_name,
+            **{pg_options_param_name: pg_options},
+            timeout=timeout,
+            device_id=device_id,
+        )
+    finally:
+        if saved_bound_device_id is not None:
+            default_pg.bound_device_id = saved_bound_device_id
+    assert pg is not dist.GroupMember.NON_GROUP_MEMBER, (
+        f"rank={rank} is not a member of the custom process group {group_name!r}"
     )
 
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}

@@ -50,7 +50,11 @@ class Fp4Indexer(Indexer):
         return query, None
 
     def _fused_q_quant(
-        self, q: torch.Tensor, weights_raw: torch.Tensor, positions: torch.Tensor
+        self,
+        q: torch.Tensor,
+        weights_raw: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Reached from the merged no-RoPE K / head-gate GEMM only, whose gate is BF16.
         return q, indexer_head_gate(weights_raw, self.softmax_scale)

@@ -1240,7 +1240,6 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         # are not relevant to this test.  SchedulerBatchResultProcessor is
         # @dataclass(slots=True, frozen=True), so patches go on the class.
         noop_stubs = {
-            "_mamba_prefix_cache_update": lambda *a, **k: None,
             "_maybe_collect_routed_experts": lambda *a, **k: None,
             "_maybe_collect_indexer_topk": lambda *a, **k: None,
             "_maybe_collect_customized_info": lambda *a, **k: None,
@@ -1255,22 +1254,23 @@ class TestMlxOverlapScheduler(unittest.TestCase):
             exit_via=None,
             owner_list=None,
             kv=SimpleNamespace(
-                holds_kv=True, holds_mamba=False, retraction_backup=None
+                holds_kv=True,
+                holds_mamba=False,
+                retraction_backup=None,
+                mamba_ping_pong_track_buffer=None,
             ),
             finished=lambda: True,
             finished_reason=None,
             multimodal_inputs=None,
             session=None,
             return_routed_experts=False,
-            mamba_lazy_checkpoint=True,
+            skip_radix_cache_insert=False,
             time_stats=SimpleNamespace(
                 set_completion_time=lambda: events.append(("completion", "r0"))
             ),
         )
         batch = SimpleNamespace(
-            mamba_track_mask_cpu=None,
-            mamba_track_mask_next_cpu=None,
-            mamba_decode_batch_idx_cpu=None,
+            decode_tracking=None,
         )
         result = GenerationBatchResult()
         i = 0
@@ -1284,20 +1284,11 @@ class TestMlxOverlapScheduler(unittest.TestCase):
 
         request_retirer_module.release_kv_cache = fake_release_kv_cache
         batch_result_processor_module.get_global_indexer_capturer = lambda: None
-        # The lazy predicate reads the published bags; publish the non-lazy
-        # strategy instead of stubbing the accessor.
-        from sglang.srt.runtime_context import get_context
-
-        override = get_context().override_server_args(
-            mamba_radix_cache_strategy="extra_buffer"
-        )
-        override.install()
         try:
             SchedulerBatchResultProcessor._handle_finish_state_updated_req(
                 processor, req, batch, result, i, logits_output
             )
         finally:
-            override.restore()
             for name, original in saved.items():
                 setattr(SchedulerBatchResultProcessor, name, original)
             request_retirer_module.release_kv_cache = original_release

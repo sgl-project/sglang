@@ -4,17 +4,21 @@
 
 """Metrics of a serving traffic benchmark run, computed from its request outputs."""
 
+from __future__ import annotations
+
 import importlib.util
 import shutil
 import warnings
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
-from transformers import PreTrainedTokenizerBase
 
-from sglang.benchmark.datasets import DatasetRow
-from sglang.benchmark.traffic_requests import RequestFuncOutput
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+
+    from sglang.benchmark.datasets import DatasetRow
+    from sglang.benchmark.traffic_requests import RequestFuncOutput
 
 TERM_PLOTLIB_AVAILABLE = (importlib.util.find_spec("termplotlib") is not None) and (
     shutil.which("gnuplot") is not None
@@ -78,6 +82,20 @@ class BenchmarkMetrics:
     max_concurrent_requests: int = 0
 
 
+def retokenize_output_len(
+    output: RequestFuncOutput,
+    tokenizer: PreTrainedTokenizerBase,
+) -> int:
+    """Retokenize generated_text and any extra_generated_texts independently."""
+    if not output.success:
+        return 0
+    return len(tokenizer.encode(output.generated_text, add_special_tokens=False)) + sum(
+        len(tokenizer.encode(extra, add_special_tokens=False))
+        for extra in (getattr(output, "extra_generated_texts", None) or ())
+        if extra
+    )
+
+
 def calculate_metrics(
     input_requests: Optional[List[DatasetRow]],
     outputs: List[RequestFuncOutput],
@@ -109,9 +127,7 @@ def calculate_metrics(
         if outputs[i].success:
             output_len = outputs[i].output_len
             output_lens.append(output_len)
-            retokenized_output_len = len(
-                tokenizer.encode(outputs[i].generated_text, add_special_tokens=False)
-            )
+            retokenized_output_len = retokenize_output_len(outputs[i], tokenizer)
             retokenized_output_lens.append(retokenized_output_len)
             if input_requests is not None:
                 total_input += input_requests[i].prompt_len
@@ -120,13 +136,24 @@ def calculate_metrics(
             if output_len > 1:
                 tpots.append((outputs[i].latency - outputs[i].ttft) / (output_len - 1))
             if use_retokenized_itl:
+                pending_itl = 0.0
                 for k, itl in enumerate(outputs[i].itl):
-                    num_tokens = len(
-                        tokenizer.encode(
-                            outputs[i].text_chunks[k], add_special_tokens=False
+                    chunk = outputs[i].text_chunks[k]
+                    if isinstance(chunk, str):
+                        num_tokens = len(
+                            tokenizer.encode(chunk, add_special_tokens=False)
                         )
-                    )
-                    adjusted_itl = itl / num_tokens
+                    else:
+                        num_tokens = sum(
+                            len(tokenizer.encode(segment, add_special_tokens=False))
+                            for segment in chunk
+                            if segment
+                        )
+                    if num_tokens <= 0:
+                        pending_itl += itl
+                        continue
+                    adjusted_itl = (itl + pending_itl) / num_tokens
+                    pending_itl = 0.0
                     retokenized_itls.extend([adjusted_itl] * num_tokens)
             else:
                 itls += outputs[i].itl
@@ -160,20 +187,39 @@ def calculate_metrics(
         tokens_per_second = np.zeros(duration_seconds)
         concurrent_requests_per_second = np.zeros(duration_seconds)
 
-        for output in outputs:
+        for output, retokenized_output_len in zip(outputs, retokenized_output_lens):
             if not output.success:
                 continue
 
-            token_times = [output.start_time + output.ttft]
+            first_token_offset = (
+                output.latency
+                if output.ttft == 0.0 and not output.itl and output.latency > 0.0
+                else output.ttft
+            )
+            token_times = [output.start_time + first_token_offset]
             current_time = token_times[0]
             for itl_value in output.itl:
                 current_time += itl_value
                 token_times.append(current_time)
 
+            # A streaming chunk can bundle multiple tokens (e.g., under
+            # speculative decoding), so estimate the per-second distribution by
+            # weighting each chunk with the request's mean tokens per chunk,
+            # matching steady_state.py. When the server did not report
+            # completion_tokens, output.output_len is the requested max_tokens,
+            # so fall back to the retokenized count to avoid overestimating
+            # early-EOS replies.
+            peak_output_len = (
+                output.output_len
+                if getattr(output, "output_len_reported", True)
+                else retokenized_output_len
+            )
+            tokens_per_chunk = peak_output_len / len(token_times)
+
             for token_time in token_times:
                 second_bucket = int(token_time - min_start_time)
                 if 0 <= second_bucket < duration_seconds:
-                    tokens_per_second[second_bucket] += 1
+                    tokens_per_second[second_bucket] += tokens_per_chunk
 
             request_start_second = int(output.start_time - min_start_time)
             request_end_second = int(
@@ -245,13 +291,13 @@ def calculate_metrics(
         p95_itl_ms=np.percentile(itls or 0, 95) * 1000,
         p99_itl_ms=np.percentile(itls or 0, 99) * 1000,
         max_itl_ms=np.max(itls or 0) * 1000,
-        mean_e2e_latency_ms=np.mean(e2e_latencies) * 1000,
-        median_e2e_latency_ms=np.median(e2e_latencies) * 1000,
-        std_e2e_latency_ms=np.std(e2e_latencies) * 1000,
-        p90_e2e_latency_ms=np.percentile(e2e_latencies, 90) * 1000,
-        p95_e2e_latency_ms=np.percentile(e2e_latencies, 95) * 1000,
-        p99_e2e_latency_ms=np.percentile(e2e_latencies, 99) * 1000,
-        concurrency=np.sum(e2e_latencies) / dur_s,
+        mean_e2e_latency_ms=np.mean(e2e_latencies or 0) * 1000,
+        median_e2e_latency_ms=np.median(e2e_latencies or 0) * 1000,
+        std_e2e_latency_ms=np.std(e2e_latencies or 0) * 1000,
+        p90_e2e_latency_ms=np.percentile(e2e_latencies or 0, 90) * 1000,
+        p95_e2e_latency_ms=np.percentile(e2e_latencies or 0, 95) * 1000,
+        p99_e2e_latency_ms=np.percentile(e2e_latencies or 0, 99) * 1000,
+        concurrency=np.sum(e2e_latencies or 0) / dur_s,
         max_output_tokens_per_s=max_output_tokens_per_s,
         max_concurrent_requests=max_concurrent_requests,
     )

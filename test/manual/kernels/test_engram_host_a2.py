@@ -11,6 +11,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.hardware_backend.npu.dsv4 import engram_host_uva
 from sglang.srt.layers.engram import EngramEmbedding, _e8m0_to_float
 from sglang.srt.layers.offloader import create_offloader
+from sglang.srt.layers.quantization.modelslim.engram import table_dtype
 from sglang.srt.managers.scheduler_components.weight_updater import (
     _export_static_state,
     _import_static_state,
@@ -122,6 +123,7 @@ class TestEngramHostNPU(CustomTestCase):
             weight_shape=[rows, dim],
             scale_shape=[rows, dim // 32],
         )
+        dtype = table_dtype(storage, rows, dim, torch.float8_e4m3fn)
         rng = torch.Generator().manual_seed(14)
         weight = torch.randint(-128, 128, (rows, dim), dtype=torch.int8, generator=rng)
         scale = torch.randint(
@@ -145,7 +147,7 @@ class TestEngramHostNPU(CustomTestCase):
             for rank in range(2):
                 start, end = bounds[rank : rank + 2]
                 with self.subTest(rank=rank), get_parallel().override(tp_rank=rank):
-                    embed = EngramEmbedding(rows, dim, 14, bounds, storage=storage)
+                    embed = EngramEmbedding(rows, dim, 14, bounds, weight_dtype=dtype)
                     self.addCleanup(embed.npu_host_table.close)
                     layer = _LookupLayer(embed, ids.device)
                     (layer,) = create_offloader().wrap_modules(iter([layer]))

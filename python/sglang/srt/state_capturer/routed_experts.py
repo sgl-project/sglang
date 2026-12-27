@@ -28,6 +28,7 @@ from sglang.srt.runtime_context import (
     is_scheduler_io_rank,
 )
 from sglang.srt.state_capturer.base import BaseTopkCapturer, TopkCaptureOutput
+from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import async_d2h
 
 # Key of the routed-expert rows in the tensor dicts pipeline stages exchange.
@@ -64,6 +65,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         stage_start_layer: int,
         stage_end_layer: int,
         device: str,
+        max_decode_tokens: int = 0,
     ) -> Optional["RoutedExpertsCapturer"]:
         if not get_exec().features.enable_return_routed_experts:
             return None
@@ -77,6 +79,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             stage_start_layer=stage_start_layer,
             stage_end_layer=stage_end_layer,
             device=device,
+            max_decode_tokens=max_decode_tokens,
         )
 
     def __init__(
@@ -88,6 +91,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         stage_start_layer: int,
         stage_end_layer: int,
         device: str,
+        max_decode_tokens: int = 0,
     ):
         # Shared-expert columns of a captured row, after the routed ones.
         self.num_shared_columns = num_shared_columns
@@ -103,11 +107,29 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         # _get_local_slice indexes into [attention_dp_rank * cuda_graph_batch, ...)
         # and otherwise overflows on dp_rank > 0 when max_running_requests >
         # chunked_prefill_size.
-        # FIXME: spec decoding's num_verify_tokens is still not accounted for.
-        max_batch_size = max(
-            get_schedule().chunked_prefill_size * get_parallel().num_dp_ranks,
-            max_running_requests * get_parallel().num_dp_ranks,
+        schedule = get_schedule()
+        chunked_prefill_size = schedule.chunked_prefill_size
+        if chunked_prefill_size is not None and chunked_prefill_size > 0:
+            max_prefill_tokens = chunked_prefill_size
+        else:
+            # Chunked prefill disabled (<= 0): an unchunked batch can reach
+            # max_prefill_tokens or a single full-context prompt up to num_tokens.
+            configured_max = getattr(schedule, "max_prefill_tokens", None) or 0
+            context_len = getattr(model_config, "context_len", None) or 0
+            if configured_max or context_len:
+                max_prefill_tokens = min(max(configured_max, context_len), num_tokens)
+            else:
+                max_prefill_tokens = num_tokens
+        max_per_dp_tokens = max(
+            max_prefill_tokens,
+            max_running_requests,
+            max_decode_tokens,
         )
+        if is_dp_attention_enabled() or _is_scattered_a2a_backend():
+            max_per_dp_tokens = ceil_align(
+                max_per_dp_tokens, get_parallel().attn_tp_size
+            )
+        max_batch_size = max_per_dp_tokens * get_parallel().num_dp_ranks
 
         super().__init__(
             num_tokens=num_tokens,

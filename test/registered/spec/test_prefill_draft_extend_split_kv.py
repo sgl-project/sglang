@@ -22,7 +22,7 @@ import torch
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=62, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=62, stage="extra-a", runner_config="1-gpu-large")
 
 # DeepSeek-V3.2's attention and indexer shapes, with a small hidden size and MoE. The
 # target architecture lets the server arguments resolve as for a DSA server.
@@ -195,6 +195,7 @@ def _prefill_batch(runner, extend_lens):
         tree_cache=tree_cache,
         model_config=runner.model_config,
         spec_algorithm=SpeculativeAlgorithm.EAGLE,
+        device=runner.device,
     )
     batch.prepare_for_extend()
     if batch.input_ids is None:

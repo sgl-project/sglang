@@ -537,10 +537,12 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         backend = object.__new__(tm.TRTLLMHAAttnBackend)
         backend.runner_ids = reader
         backend.use_sliding_window_kv_pool = False
+        backend.max_num_pages = 512
         metadata = SimpleNamespace(
             page_table=torch.full((1, 512), -1, dtype=torch.int32, device="cuda"),
             swa_page_table=torch.full((1, 512), -1, dtype=torch.int32, device="cuda"),
         )
+        backend.max_num_pages = metadata.page_table.shape[1]
         backend.draft_extend_metadata = {1: metadata}
         batch = SimpleNamespace(
             batch_size=1,
@@ -881,7 +883,7 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
                 head_dim=8,
                 store_dtype=torch.bfloat16,
                 grow_direction=direction,
-                draft_region=placement.region(name),
+                draft_part=placement.parts.get(name),
             )
             for name, direction in (("full", "up"), ("swa", "down"))
         ]

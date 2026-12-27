@@ -14,7 +14,7 @@ from typing import (
 
 import torch
 
-from sglang.srt.utils import get_device_module, is_hip, is_xpu
+from sglang.srt.utils import get_device_module, is_hip, is_xpu, round_up
 
 if is_xpu():
     from sgl_kernel import (
@@ -107,7 +107,7 @@ def resolve_shared_index_layers(
 
     Mirrors DeepseekV2AttentionMLA's skip_topk derivation (index_topk_pattern /
     index_topk_freq / cli_factor); None when the model has no sharing or the
-    prefetch cannot run (pipeline parallelism or the kill-switch).
+    prefetch conflicts with shared KV layers or pipeline parallelism.
     """
     if not is_deepseek_dsa(hf_text_config):
         return None
@@ -137,12 +137,6 @@ def resolve_shared_index_layers(
         logger.warning(
             "HiSparse shared-index prefetch is unsupported under pipeline "
             "parallelism; falling back to synchronous swap-in."
-        )
-        return None
-    if envs.SGLANG_DISABLE_HISPARSE_PREFETCH.get():
-        logger.info(
-            "HiSparse shared-index prefetch disabled via "
-            "SGLANG_DISABLE_HISPARSE_PREFETCH; using synchronous swap-in."
         )
         return None
     return pattern
@@ -243,13 +237,15 @@ class HiSparseSpecSwapManager:
                 "HiSparse spec request capacity must not exceed device_buffer_size."
             )
 
-        self.scratch_capacity = min(
+        scratch_capacity = min(
             workspace_capacity,
             max(
                 self.MIN_SCRATCH_CAPACITY,
                 workspace_capacity - coordinator.device_buffer_size,
             ),
         )
+        # KPool tails widen the selection, but scratch must span whole KV pages.
+        self.scratch_capacity = round_up(scratch_capacity, coordinator.page_size)
         hash_size = 1 << max(1, (2 * coordinator.device_buffer_size - 1).bit_length())
         self._cache_index = torch.full(
             (layer_num, max_num_req_slots, 2, hash_size),
@@ -267,7 +263,8 @@ class HiSparseSpecSwapManager:
             self.NUM_METADATA_VALUES_PER_OCCURRENCE * workspace_capacity,
         )
         self._scratch_state = torch.full(
-            (max_num_req_slots + 1, metadata_width),
+            # The kernel reads pairs of int32 values as 64-bit hash entries.
+            (max_num_req_slots + 1, round_up(metadata_width, 2)),
             -1,
             dtype=torch.int32,
             device=coordinator.device,
@@ -669,6 +666,16 @@ class HiSparseCoordinator:
                 )
                 self.item_size_bytes = self.mem_pool_device.bytes_per_token_k
             else:
+                tail_slots = self.mem_pool_device.index_kpool - 1
+                if tail_slots and _is_xpu:
+                    raise ValueError(
+                        "HiSparse KPool tail columns are not supported on XPU yet."
+                    )
+                self.top_k += tail_slots
+                if self.device_buffer_size < self.top_k:
+                    raise ValueError(
+                        "HiSparse device_buffer_size must cover top-k and tail columns."
+                    )
                 self.mem_pool_host = MLATokenToKVPoolHost(
                     buffer_info=self.mem_pool_device.get_device_pool_infos()[
                         0
