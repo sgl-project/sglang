@@ -2424,7 +2424,7 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
 
 
 H117_DRAFT_MOE = os.environ.get("SGLANG_OPT_H117_DRAFT_MOE", "0") == "1"
-# H117 ROUTER=1 (default): the kernel computes the router logits itself (bit-identical to tiny_gemm_bf16); the
+# H117 with SGLANG_OPT_H117_DEFS=ROUTER=1: the kernel computes the router logits itself (bit-identical to tiny_gemm_bf16); the
 # MoE block then skips its gate GEMM at M = 1 and registers the gate weight here.
 H117_GATE_WEIGHT: dict = {}
 
