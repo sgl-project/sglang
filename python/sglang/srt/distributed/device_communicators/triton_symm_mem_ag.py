@@ -31,6 +31,12 @@ logger = logging.getLogger(__name__)
 _BLOCK_THREADS = 1024
 _NUMEL_PER_THREAD = 8
 _MIN_BLOCKS = 4
+# H124: SGLANG_OPT_H124_AG_MIN_BLOCKS raises the floor (the B1 verify-logits gather, 6 x V/8 bf16 per rank,
+# runs ~4 serial 16 KB multimem.st rounds per CTA at the stock 4 CTAs). Same bytes, same barriers per block.
+try:
+    _MIN_BLOCKS = max(_MIN_BLOCKS, min(32, int(__import__("os").environ.get("SGLANG_OPT_H124_AG_MIN_BLOCKS", "0") or 0)))
+except ValueError:
+    pass
 _MAX_BLOCKS = 32
 
 
