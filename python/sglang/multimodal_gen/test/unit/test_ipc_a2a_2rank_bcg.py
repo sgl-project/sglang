@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import torch
 
 from sglang.kernels.ops.communication.ipc_a2a import load_ipc_a2a_sync
+from sglang.multimodal_gen.runtime.distributed import parallel_state
 from sglang.multimodal_gen.runtime.layers.attention import layer as attn_layer_mod
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     CudnnSDPABackend,
@@ -162,20 +164,15 @@ def test_can_capture_2rank_ipc_dense_attention_guards():
     kv = torch.empty(2, 16, 32, 64, device=device, dtype=torch.bfloat16)
     args = (q, kv, kv)
     can_capture = attn_layer_mod._can_capture_dense_attention
+    sp = SimpleNamespace(
+        world_size=2, ulysses_world_size=2, ring_world_size=1, ulysses_group=object()
+    )
     with (
         mock.patch.object(
             attn_layer_mod, "get_attn_backend", return_value=CudnnSDPABackend
         ),
-        mock.patch.object(
-            attn_layer_mod, "_safe_sequence_parallel_world_size", return_value=2
-        ) as sp,
-        mock.patch.object(
-            attn_layer_mod, "get_ulysses_parallel_world_size", return_value=2
-        ) as ulysses,
-        mock.patch.object(
-            attn_layer_mod, "get_ring_parallel_world_size", return_value=1
-        ),
-        mock.patch.object(usp, "_ipc_ready_group", return_value=object()),
+        mock.patch.object(parallel_state, "_SP", sp),
+        mock.patch.object(usp, "_ipc_ready_group", return_value=sp.ulysses_group),
     ):
         layer = attn_layer_mod.USPAttention(
             num_heads=32, head_size=64, capture_dense_attention=True
@@ -192,5 +189,5 @@ def test_can_capture_2rank_ipc_dense_attention_guards():
         assert not can_capture(layer, args, {})
         layer.enable_packed_qkv_input_a2a = False
 
-        sp.return_value = ulysses.return_value = 4
+        sp.world_size = sp.ulysses_world_size = 4
         assert not can_capture(layer, args, {})
