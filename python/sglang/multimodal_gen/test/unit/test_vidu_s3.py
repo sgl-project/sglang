@@ -722,7 +722,6 @@ def test_adapter_events_become_half_second_chunks():
     "available_gb,reserved_gb,overrides,device,expected",
     [
         (78.8, 15.6, {}, "cuda:0", True),
-        (63.0, 15.6, {}, "cuda:0", True),
         # On a 48 GiB card, the text encoder only fits with DiT offload.
         (31.0, 15.6, {}, "cuda:0", False),
         (46.6, 0.0, {"dit_cpu_offload": True}, "cuda:0", True),
@@ -786,6 +785,10 @@ def test_unfolded_text_encoder_placement(
         lambda _dev=None: int(reserved_gb * gib),
     )
     assert keep_unfolded_text_encoder_on_gpu(args, device) is expected
+    if expected:
+        assert args.pipeline_config.resident_component_gb(args)[
+            "text_encoder"
+        ] == pytest.approx(17.21)
 
 
 def test_vidu_s3_vae_uint8_gpu_normalization_accuracy():

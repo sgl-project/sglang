@@ -26,41 +26,37 @@ def fold_text_encoder(server_args) -> bool:
     )
 
 
-def keep_unfolded_text_encoder_on_gpu(server_args, device) -> bool:
-    """Keep unfolded T5Gemma-9B resident on GPU when VRAM fits alongside the DiTs.
+def _auto_place_unfolded_encoder(server_args) -> bool:
+    return (
+        not fold_text_encoder(server_args)
+        and server_args.performance_mode != "memory"
+        and server_args.encoder_parallel != "none"
+        and server_args.text_encoder_cpu_offload is not True
+        and server_args.explicit_residency_mode("text_encoder") is None
+        and not server_args.should_configure_layerwise_offload_for_lazy_component(
+            "text_encoder"
+        )
+    )
 
-    When not folded across multiple GPUs, running T5Gemma-9B on the CPU takes
-    multiple seconds per fresh prompt. On single high-VRAM GPUs where the full
-    17.21 GiB encoder fits next to the resident pipeline budget, placing it on
-    the GPU cuts prompt encoding to tens of milliseconds while keeping 32-48 GiB
-    cards safely on the CPU path.
-    """
+
+def keep_unfolded_text_encoder_on_gpu(server_args, device) -> bool:
+    """Check the live device budget before moving T5Gemma next to the DiTs."""
     import torch
 
     device = torch.device(device)
-    if (
-        device.type != "cuda"
-        or fold_text_encoder(server_args)
-        or server_args.performance_mode == "memory"
-        or server_args.encoder_parallel == "none"
-        or server_args.text_encoder_cpu_offload is True
-        or server_args.explicit_residency_mode("text_encoder") is not None
-        or server_args.should_configure_layerwise_offload_for_lazy_component(
-            "text_encoder"
-        )
-    ):
+    if device.type != "cuda" or not _auto_place_unfolded_encoder(server_args):
         return False
     deployment = server_args.pipeline_config.get_model_deployment_config()
     one_dit_gb = deployment.keep_resident_min_available_gb
     if one_dit_gb is None:
         return False
-    extra_dits = tuple(server_args.pipeline_config.extra_dit_components(server_args))
-    if server_args.dit_cpu_offload:
-        pipeline_gb = float(one_dit_gb)
-    else:
-        dit_weight_gb = deployment.dit_weight_gb or 0.0
-        pipeline_gb = float(one_dit_gb) + len(extra_dits) * (
-            dit_weight_gb / (server_args.tp_size or 1)
+    pipeline_gb = one_dit_gb
+    if not server_args.dit_cpu_offload:
+        extra_dits = server_args.pipeline_config.extra_dit_components(server_args)
+        pipeline_gb += (
+            len(extra_dits)
+            * (deployment.dit_weight_gb or 0.0)
+            / (server_args.tp_size or 1)
         )
     # Editing with BCG captures rolling-window graphs across all window depths
     # (~38 GiB extra reserved on 720p clips), so require extra headroom there.
@@ -203,8 +199,12 @@ class ViduS3PipelineConfig(PipelineConfig):
 
     def resident_component_gb(self, server_args):
         if not fold_text_encoder(server_args):
-            # the loader keeps an unfolded T5Gemma on the CPU
-            return {"text_encoder": 0.0}
+            # Budget the full encoder before the loader checks live free memory.
+            return {
+                "text_encoder": _T5GEMMA_TOTAL_GB
+                if _auto_place_unfolded_encoder(server_args)
+                else 0.0
+            }
         # bf16 T5Gemma-9B encoder: folding splits its 15.5 GiB of projections,
         # and every GPU keeps the 1.71 GiB embedding whole
         return {
