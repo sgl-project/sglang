@@ -95,7 +95,7 @@ class TestTileLangDSAZeroRope(CustomTestCase):
             and d_tail == 0
             and torch.cuda.get_device_capability()[0] == 10
         ):
-            # SM10x uses the split kernel through 96 token*head-blocks; use 97 to hit single-pass.
+            # With 64 heads, SM10x switches to single-pass at 97 tokens.
             tokens = 97
         dim = d_v + d_tail
         q = torch.randn(tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
@@ -112,11 +112,10 @@ class TestTileLangDSAZeroRope(CustomTestCase):
                 _use_cuda_bf16_split,
             )
 
-            # Zero-tail cases cover the single-pass v1 kernel; SM10x tail=64 at H=64 uses split.
-            if not (d_tail > 0 and torch.cuda.get_device_capability()[0] == 10):
-                self.assertFalse(
-                    _use_cuda_bf16_split(num_tokens=tokens, num_heads=heads)
-                )
+            expect_split = d_tail > 0 and torch.cuda.get_device_capability()[0] == 10
+            self.assertEqual(
+                _use_cuda_bf16_split(num_tokens=tokens, num_heads=heads), expect_split
+            )
 
         scale = 1.0 / math.sqrt(dim)
         expected = _torch_sparse_attention(reference_q, kv, indices, scale, d_v)
@@ -305,44 +304,25 @@ class TestTileLangDSABatchInvariant(CustomTestCase):
 
 
 class TestTileLangDSACudaBF16Split(CustomTestCase):
-    def test_cuda_bf16_split_picks_divisor_inner_iter_for_small_verify(self):
-        """Low-concurrency 5-step verify (24 rows, 8 heads, topk=2112, ni=33) must pick
-        inner_iter=3 (11 splits instead of 33) on both H200 (132 SMs) and B300 (148 SMs),
-        while keeping inner_iter=1 for single-token decode and C1 verify."""
-        from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
-            _pick_inner_iter,
-        )
+    def test_inner_iter_for_small_verify(self):
+        from sglang.kernels.ops.attention.dsa.tilelang_kernel import _pick_inner_iter
 
+        # 24 verify rows can use 11 splits for 33 blocks instead of one per block.
         for sm_count in (132, 148):
-            with self.subTest(sm_count=sm_count):
-                # C1 normal decode & C1 5-step verify keep 1 block per group
-                self.assertEqual(
-                    _pick_inner_iter(
-                        1, 33, sm_count, 1, any_divisor=True, head_blocks=1
-                    ),
-                    1,
-                )
-                self.assertEqual(
-                    _pick_inner_iter(
-                        6, 33, sm_count, 1, any_divisor=True, head_blocks=1
-                    ),
-                    1,
-                )
-                # C4 5-step verify (24 rows) reduces 33 splits -> 11 splits (inner_iter=3)
-                self.assertEqual(
-                    _pick_inner_iter(
-                        24, 33, sm_count, 1, any_divisor=True, head_blocks=1
-                    ),
-                    3,
-                )
+            for rows, expected in ((1, 1), (6, 1), (24, 3)):
+                with self.subTest(sm_count=sm_count, rows=rows):
+                    self.assertEqual(
+                        _pick_inner_iter(
+                            rows, 33, sm_count, 1, any_divisor=True, head_blocks=1
+                        ),
+                        expected,
+                    )
 
     @unittest.skipUnless(
         torch.cuda.is_available() and not is_hip(),
         "CUDA SM90/SM10x BF16 split test",
     )
-    def test_cuda_bf16_split_verify_24_rows_matches_torch_and_cuda_graph(self):
-        """Verify split inner_iter=3 (24 rows, 8 heads, topk=2112) matches torch reference
-        including masked padding, short rows, all-masked rows, and CUDA Graph replay."""
+    def test_bf16_split_masked_rows_and_graph_replay(self):
         if torch.cuda.get_device_capability()[0] not in (9, 10):
             self.skipTest("CUDA SM90/SM10x BF16 split test")
         from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
