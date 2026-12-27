@@ -196,10 +196,14 @@ class TestDSATransformIndex(CustomTestCase):
     def test_large_prefill_grid(self):
         """A 256K query needs more tiles than CUDA permits along grid.y."""
         length = 262144
-        table = self._make_page_table(1, 2)
-        indices = torch.ones((length, 1), dtype=torch.int32, device=self.device)
+        table = torch.tensor([[23, 47]], dtype=torch.int32, device=self.device)
+        indices = (
+            torch.arange(length, dtype=torch.int32, device=self.device)
+            .remainder(2)
+            .view(-1, 1)
+        )
         result = transform_index_page_table_prefill(table, indices, [length])
-        torch.testing.assert_close(result, indices)
+        torch.testing.assert_close(result, table[0, indices])
 
     def test_large_row_offset(self):
         """A row beyond INT32_MAX elements must read its own slot."""
@@ -210,10 +214,11 @@ class TestDSATransformIndex(CustomTestCase):
         storage = torch.empty(1 + (1 << 32), dtype=torch.int32, device=self.device)
         storage[0] = -2
         table = storage.as_strided((3, 1), (stride, 1), 64)
-        table.fill_(42)
+        expected = storage.new_tensor([[11], [23], [42]])
+        table.copy_(expected)
         indices = torch.zeros((3, 1), dtype=torch.int32, device=self.device)
         result = transform_index_page_table_decode(table, indices)
-        torch.testing.assert_close(result, torch.full_like(indices, 42))
+        torch.testing.assert_close(result, expected)
 
     def test_zero_width_metadata(self):
         """Empty rows with no available dummy column have zero active tokens."""
