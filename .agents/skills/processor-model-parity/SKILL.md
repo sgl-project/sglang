@@ -1,6 +1,6 @@
 ---
 name: processor-model-parity
-description: Add or verify a model's chat prompt rendering and tokenization in rust/sglang-processor so it matches SGLang's Python serving path exactly (same prompt text, same token ids). Use when adding a model to sglang-processor, porting a model's rendering from sgl-router, bumping Dynamo's renderer, or debugging a processor-vs-Python prompt mismatch.
+description: Add or verify Rust sglang-processor chat prompt and token parity vs Python or sgl-router.
 ---
 
 # Processor model parity
@@ -57,7 +57,7 @@ renders the model:
   give the model a dedicated `ChatFormatter` variant and `render_request` arm, like
   DeepSeek-V4. If `selection.rs` already wires the model to a Dynamo
   `PromptFormatter`, replace that branch.
-- **Python calls `apply_chat_template` with standard SGLang Jinja rules** (Jinja, spec `None`, no model-specific context overrides): `ChatFormatter::HuggingFace` with its generic strict `JinjaTemplate` (`src/render/template.rs`, exposed via `prepare_chat` / `PreparedChat::encode`) already handles Draft 2020-12 tool schema validation, `apply_chat_template` kwargs checks (`TokenizationKwargMode::Decline`), folded assistant `thinking`/`reasoning` content parts (via `Option<String>` so empty thinking emits `reasoning_content: ""`), content-format detection, and `continue_final_message` parity (see `tests/fixtures/parity/shared-jinja.json` and `qwen3.5-9b.json`). Plug narrow model-specific effort/tool-order rules (such as Hunyuan or Nemotron effort normalization) into `ModelReasoningHooks` and `ModelEffort` (`src/render/models/mod.rs`) rather than branching on model names in generic code. Add parity cases without creating a new `ChatFormatter` variant.
+- **Python calls `apply_chat_template` with standard SGLang Jinja rules** (Jinja, spec `None`, no model-specific context overrides): `ChatFormatter::HuggingFace` with its generic strict `JinjaTemplate` (`src/render/template.rs`, exposed via `prepare_chat` / `PreparedChat::encode`) already handles Draft 2020-12 tool schema validation, `apply_chat_template` kwargs checks (`TokenizationKwargMode::Decline`), folded assistant `thinking`/`reasoning` content parts (via `Option<String>` so empty thinking emits `reasoning_content: ""`), content-format detection, and `continue_final_message` parity (see `tests/fixtures/parity/shared-jinja.json` and `qwen3.5-9b.json`). Plug narrow model-specific effort/tool-order rules into `ModelReasoningHooks` (`src/render/models/mod.rs`) rather than branching on model names in generic code. Add parity cases without creating a new `ChatFormatter` variant.
 - **Python calls `apply_chat_template` with model-specific context/validation** (Jinja, spec `None`): give the model a
   variant holding Dynamo's Jinja `PromptFormatter`, picked in
   `ChatFormatter::from_tokenizer_config` from the template text (as
@@ -67,7 +67,8 @@ renders the model:
   Jinja helpers in `src/render/models/template_context.rs` (`validate_jinja_kwargs`,
   `TokenizationKwargMode`, `prepare_model_jinja_args`, `template_tools`,
   `render_model_jinja`, `join_text_parts`, `has_negative_zero`,
-  `prints_unlike_python`, `preserve_messages`, `preserve_jinja_context`) and
+  `has_negative_zero_or_huge_int_float`, `prints_unlike_python`, `preserve_messages`,
+  `preserve_jinja_context`) and
   `src/chat_protocol.rs` (`is_media_part_type`, `pydantic_bool`) instead of
   duplicating kwargs validation or formatter tail code.
   Dynamo's formatter rewrites shapes its load-time probes find the template rejects

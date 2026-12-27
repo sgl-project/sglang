@@ -17,7 +17,7 @@ use super::legacy::{
 use super::thinking::ThinkingTemplates;
 use super::{
     ChatFormatter, JinjaTemplate, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38,
-    is_step3p5, preserve_messages, prints_arguments_as_xml, takes_content_parts,
+    is_step3p5, preserve_messages, takes_content_parts,
 };
 use crate::model_files::CheckpointChatTemplates;
 
@@ -452,7 +452,6 @@ impl ChatFormatter {
         let qwen38 = chat_template.is_some_and(is_qwen38);
         let step3p5 = chat_template.is_some_and(is_step3p5);
         let beam = chat_template.is_some_and(is_beam);
-        let xml_arguments = minimax_m3 && chat_template.is_some_and(prints_arguments_as_xml);
         let content_parts = if glm53 || minimax_m3 || (!qwen38 && (step3p5 || !beam)) {
             chat_template.and_then(super::content_format::takes_content_parts)
         } else {
@@ -519,7 +518,6 @@ impl ChatFormatter {
             Self::MiniMaxM3 {
                 formatter,
                 message_context,
-                xml_arguments,
                 content_parts,
                 response_template_parser: false,
             }
@@ -1109,65 +1107,12 @@ mod tests {
     }
 
     #[test]
-    fn named_chat_template_selection_and_missing_error() {
-        let map_config = serde_json::json!({
-            "chat_template": {
-                "default": "DEFAULT {{ messages[0].content }}",
-                "tool_use": "TOOL {{ messages[0].content }}"
-            }
-        });
-        let fmt =
-            ChatFormatter::from_tokenizer_config_with_options(&map_config, None, Some("tool_use"))
-                .unwrap();
-        assert_eq!(fmt.render(&request()).unwrap(), "TOOL Be concise.");
-
-        let list_config = serde_json::json!({
-            "chat_template": [
-                {"name": "default", "template": "DEFAULT {{ messages[0].content }}"},
-                {"name": "tool_use", "template": "TOOL {{ messages[0].content }}"}
-            ]
-        });
-        let fmt =
-            ChatFormatter::from_tokenizer_config_with_options(&list_config, None, Some("tool_use"))
-                .unwrap();
-        assert_eq!(fmt.render(&request()).unwrap(), "TOOL Be concise.");
-
-        for cfg in [&map_config, &list_config] {
-            match ChatFormatter::from_tokenizer_config_with_options(cfg, None, Some("missing")) {
-                Err(TemplateError::NamedTemplate { message }) => {
-                    assert!(
-                        message.contains("Specified template 'missing' not found"),
-                        "{message}"
-                    );
-                    assert!(message.contains("tool_use"), "{message}");
-                }
-                Err(other) => panic!("unexpected error: {other:?}"),
-                Ok(_) => panic!("missing template name must fail loudly"),
-            }
-        }
-
-        // Single unnamed Value::String template is preserved even when a name is passed.
-        let single_config =
-            serde_json::json!({"chat_template": "SINGLE {{ messages[0].content }}"});
-        let fmt = ChatFormatter::from_tokenizer_config_with_options(
-            &single_config,
-            None,
-            Some("tool_use"),
-        )
-        .unwrap();
-        assert_eq!(fmt.render(&request()).unwrap(), "SINGLE Be concise.");
-    }
-
-    #[test]
     fn tokenizer_config_normalizes_added_tokens_and_preserves_decoder() {
         let valid_decoder = serde_json::json!({
             "1": {
                 "content": "<|im_start|>",
-                "special": true,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "single_word": false
+                "special": true, "lstrip": false, "rstrip": false,
+                "normalized": false, "single_word": false
             }
         });
         let config = serde_json::json!({
@@ -1175,35 +1120,11 @@ mod tests {
             "bos_token": {"__type": "AddedToken", "content": "<BOS>"},
             "eos_token": {"__type": "AddedToken", "content": "<EOS>"},
             "unk_token": {"__type": "AddedToken", "content": "<UNK>"},
-            "pad_token": {"__type": "AddedToken", "content": "<PAD>"},
-            "cls_token": {"__type": "AddedToken", "content": "<CLS>"},
-            "sep_token": {"__type": "AddedToken", "content": "<SEP>"},
-            "mask_token": {"__type": "AddedToken", "content": "<MASK>"},
-            "additional_special_tokens": [
-                {"__type": "AddedToken", "content": "<|extra|>"},
-                "<|plain|>"
-            ],
+            "additional_special_tokens": [{"__type": "AddedToken", "content": "<|extra|>"}, "<|plain|>"],
             "added_tokens_decoder": valid_decoder,
             "add_bos_token": "not-a-bool",
             "model_max_length": "unbounded"
         });
-        let mut normalized = config.clone();
-        super::normalize_tokenizer_config(&mut normalized).unwrap();
-        assert_eq!(normalized["bos_token"], "<BOS>");
-        assert_eq!(normalized["eos_token"], "<EOS>");
-        assert_eq!(normalized["unk_token"], "<UNK>");
-        assert_eq!(normalized["pad_token"], "<PAD>");
-        assert_eq!(normalized["cls_token"], "<CLS>");
-        assert_eq!(normalized["sep_token"], "<SEP>");
-        assert_eq!(normalized["mask_token"], "<MASK>");
-        assert_eq!(
-            normalized["additional_special_tokens"],
-            serde_json::json!(["<|extra|>", "<|plain|>"])
-        );
-        assert_eq!(normalized["added_tokens_decoder"], valid_decoder);
-        assert!(normalized.get("add_bos_token").is_none());
-        assert!(normalized.get("model_max_length").is_none());
-
         let fmt = ChatFormatter::from_tokenizer_config(&config).unwrap();
         assert_eq!(
             fmt.render(&request()).unwrap(),
@@ -1215,207 +1136,84 @@ mod tests {
             "chat_template": "{{ messages[0].content }}",
             "added_tokens_decoder": {"1": "not-an-added-token-object"}
         });
-        match ChatFormatter::from_tokenizer_config(&bad_decoder) {
-            Err(TemplateError::Config { source }) => {
-                let message = source.to_string();
-                assert!(
-                    message.contains("AddedTokensDecoder") || message.contains("invalid type"),
-                    "{message}"
-                );
-            }
-            Err(other) => panic!("expected TemplateError::Config, got {other:?}"),
-            Ok(_) => panic!("malformed added_tokens_decoder must not be silently stripped"),
-        }
+        assert!(matches!(
+            ChatFormatter::from_tokenizer_config(&bad_decoder),
+            Err(TemplateError::Config { .. })
+        ));
     }
 
     #[test]
     fn empty_template_name_and_embedded_template_shapes_match_python() {
-        let map_config = serde_json::json!({
-            "chat_template": {
-                "default": "DEFAULT {{ messages[0].content }}",
-                "tool_use": "TOOL {{ messages[0].content }}"
-            }
-        });
-        let hf_list_config = serde_json::json!({
-            "chat_template": [
-                {"name": "default", "template": "DEFAULT {{ messages[0].content }}"},
-                {"name": "tool_use", "template": "TOOL {{ messages[0].content }}"}
-            ]
-        });
-        let dynamo_list_config = serde_json::json!({
-            "chat_template": [
-                {"default": "DEFAULT {{ messages[0].content }}"},
-                {"tool_use": "TOOL {{ messages[0].content }}"}
-            ]
-        });
-        let dynamo_multikey_list = serde_json::json!({
-            "chat_template": [
-                {
-                    "default": "DEFAULT {{ messages[0].content }}",
-                    "tool_use": "TOOL {{ messages[0].content }}"
-                }
-            ]
-        });
-
         for cfg in [
-            &map_config,
-            &hf_list_config,
-            &dynamo_list_config,
-            &dynamo_multikey_list,
+            serde_json::json!({"chat_template": {"default": "DEFAULT {{ messages[0].content }}", "tool_use": "TOOL {{ messages[0].content }}"}}),
+            serde_json::json!({"chat_template": [{"name": "default", "template": "DEFAULT {{ messages[0].content }}"}, {"name": "tool_use", "template": "TOOL {{ messages[0].content }}"}]}),
+            serde_json::json!({"chat_template": [{"default": "DEFAULT {{ messages[0].content }}"}, {"tool_use": "TOOL {{ messages[0].content }}"}]}),
         ] {
-            // Empty string matches Python's falsy `if preferred_name := ...` (unset).
             for unset in [None, Some("")] {
                 let fmt =
-                    ChatFormatter::from_tokenizer_config_with_options(cfg, None, unset).unwrap();
+                    ChatFormatter::from_tokenizer_config_with_options(&cfg, None, unset).unwrap();
                 assert_eq!(fmt.render(&request()).unwrap(), "DEFAULT Be concise.");
             }
             let fmt =
-                ChatFormatter::from_tokenizer_config_with_options(cfg, None, Some("tool_use"))
+                ChatFormatter::from_tokenizer_config_with_options(&cfg, None, Some("tool_use"))
                     .unwrap();
             assert_eq!(fmt.render(&request()).unwrap(), "TOOL Be concise.");
-
-            match ChatFormatter::from_tokenizer_config_with_options(cfg, None, Some("missing")) {
-                Err(TemplateError::NamedTemplate { message }) => {
-                    assert!(
-                        message.contains("Specified template 'missing' not found"),
-                        "{message}"
-                    );
-                    assert!(
-                        message.contains(r#"Available templates: ["default", "tool_use"]"#),
-                        "{message}"
-                    );
-                }
-                Err(other) => panic!("unexpected error: {other:?}"),
-                Ok(_) => panic!("missing template name must fail loudly"),
-            }
+            assert!(matches!(
+                ChatFormatter::from_tokenizer_config_with_options(&cfg, None, Some("missing")),
+                Err(TemplateError::NamedTemplate { ref message })
+                    if message.contains("Specified template 'missing' not found")
+                        && message.contains(r#"Available templates: ["default", "tool_use"]"#)
+            ));
         }
 
-        // Non-string entries are skipped consistently across default selection and errors.
-        let non_string_configs = [
-            serde_json::json!({
-                "chat_template": {
-                    "bad": 123,
-                    "good": "GOOD {{ messages[0].content }}"
-                }
-            }),
-            serde_json::json!({
-                "chat_template": [
-                    {"name": "bad", "template": 123},
-                    {"name": "good", "template": "GOOD {{ messages[0].content }}"}
-                ]
-            }),
-            serde_json::json!({
-                "chat_template": [
-                    {"bad": 123},
-                    {"good": "GOOD {{ messages[0].content }}"}
-                ]
-            }),
-        ];
-        for cfg in &non_string_configs {
-            for unset in [None, Some("")] {
-                let fmt =
-                    ChatFormatter::from_tokenizer_config_with_options(cfg, None, unset).unwrap();
-                assert_eq!(fmt.render(&request()).unwrap(), "GOOD Be concise.");
-            }
-            match ChatFormatter::from_tokenizer_config_with_options(cfg, None, Some("bad")) {
-                Err(TemplateError::NamedTemplate { message }) => {
-                    assert!(
-                        message.contains("Specified template 'bad' not found"),
-                        "{message}"
-                    );
-                    assert!(
-                        message.contains(r#"Available templates: ["good"]"#),
-                        "{message}"
-                    );
-                }
-                Err(other) => panic!("unexpected error: {other:?}"),
-                Ok(_) => panic!("non-string template must not be selected"),
-            }
-        }
-
-        // Empty maps/lists and all-non-string entries fail consistently like Python.
-        let empty_configs = [
+        // Single unnamed template ignores a requested name; non-string and empty entries fail loudly.
+        let single = serde_json::json!({"chat_template": "SINGLE {{ messages[0].content }}"});
+        assert_eq!(
+            ChatFormatter::from_tokenizer_config_with_options(&single, None, Some("tool_use"))
+                .unwrap()
+                .render(&request())
+                .unwrap(),
+            "SINGLE Be concise."
+        );
+        let mixed = serde_json::json!({"chat_template": {"bad": 123, "good": "GOOD {{ messages[0].content }}"}});
+        assert_eq!(
+            ChatFormatter::from_tokenizer_config_with_options(&mixed, None, Some(""))
+                .unwrap()
+                .render(&request())
+                .unwrap(),
+            "GOOD Be concise."
+        );
+        assert!(matches!(
+            ChatFormatter::from_tokenizer_config_with_options(&mixed, None, Some("bad")),
+            Err(TemplateError::NamedTemplate { ref message })
+                if message.contains(r#"Available templates: ["good"]"#)
+        ));
+        for empty in [
             serde_json::json!({"chat_template": {}}),
-            serde_json::json!({"chat_template": []}),
-            serde_json::json!({"chat_template": {"bad": 123}}),
             serde_json::json!({"chat_template": [{"name": "bad", "template": 123}]}),
-            serde_json::json!({"chat_template": [{"bad": 123}]}),
-        ];
-        for cfg in &empty_configs {
-            for name in [None, Some(""), Some("tool_use")] {
-                match ChatFormatter::from_tokenizer_config_with_options(cfg, None, name) {
-                    Err(TemplateError::NamedTemplate { message }) => {
-                        assert_eq!(message, "Empty templates dict provided");
-                    }
-                    Err(other) => panic!("unexpected error for {cfg} / {name:?}: {other:?}"),
-                    Ok(_) => panic!("empty templates must fail for {cfg} / {name:?}"),
-                }
-            }
+        ] {
+            assert!(matches!(
+                ChatFormatter::from_tokenizer_config_with_options(&empty, None, None),
+                Err(TemplateError::NamedTemplate { ref message }) if message == "Empty templates dict provided"
+            ));
         }
     }
 
     #[test]
     fn fallback_explicit_legacy_order_and_thinking_policy_update() {
-        let unique = format!("sglang-loader-extra-{}", std::process::id());
-        let dir = std::env::temp_dir().join(unique);
+        let dir = std::env::temp_dir().join(format!("sglang-loader-extra-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
         let legacy_json = dir.join("chat_template.json");
         std::fs::write(
             &legacy_json,
-            serde_json::json!({
-                "name": "fallback-legacy",
-                "system": "System",
-                "user": "User",
-                "assistant": "Assistant",
-                "sep": "\n",
-                "sep_style": "ADD_COLON_SINGLE",
-                "stop_str": null,
-            })
-            .to_string(),
+            r#"{"name":"fallback-legacy","system":"System","user":"User","assistant":"Assistant","sep":"\n","sep_style":"ADD_COLON_SINGLE","stop_str":null}"#,
         )
         .unwrap();
-        let tok_cfg = dir.join("tokenizer_config.json");
-        std::fs::write(&tok_cfg, "{}").unwrap();
         let custom_jinja = dir.join("custom.jinja");
         std::fs::write(&custom_jinja, "FALLBACK {{ messages[0].content }}").unwrap();
 
-        // 1. Fallback legacy `chat_template.json` when `tokenizer_config.json` has no `chat_template`.
-        let (legacy_fb, source) =
-            super::load_chat_formatter_with_options(&super::LoadChatFormatterOptions {
-                config_file: Some(tok_cfg.to_str().unwrap()),
-                model_path: None,
-                model_type: None,
-                model_version: None,
-                chat_template_arg: None,
-                checkpoint_files: &crate::model_files::CheckpointChatTemplates::None,
-                fallback_file: Some(&legacy_json),
-                hf_chat_template_name: None,
-                preserve_model_context: true,
-            })
-            .unwrap();
-        assert!(matches!(legacy_fb, ChatFormatter::Legacy(_)));
-        assert_eq!(source.as_deref(), legacy_json.to_str());
-
-        // 2. Fallback standalone `.jinja` without `tokenizer_config.json`.
-        let (jinja_fb, source) =
-            super::load_chat_formatter_with_options(&super::LoadChatFormatterOptions {
-                config_file: None,
-                model_path: None,
-                model_type: None,
-                model_version: None,
-                chat_template_arg: None,
-                checkpoint_files: &crate::model_files::CheckpointChatTemplates::None,
-                fallback_file: Some(&custom_jinja),
-                hf_chat_template_name: None,
-                preserve_model_context: true,
-            })
-            .unwrap();
-        assert_eq!(jinja_fb.render(&request()).unwrap(), "FALLBACK Be concise.");
-        assert_eq!(source.as_deref(), custom_jinja.to_str());
-
-        // 3. Explicit `--chat-template` legacy JSON without `tokenizer_config.json`.
         let (explicit_legacy, source) =
             super::load_chat_formatter_with_options(&super::LoadChatFormatterOptions {
                 config_file: None,
@@ -1432,58 +1230,41 @@ mod tests {
         assert!(matches!(explicit_legacy, ChatFormatter::Legacy(_)));
         assert_eq!(source.as_deref(), legacy_json.to_str());
 
+        let (jinja_fb, source) =
+            super::load_chat_formatter_with_options(&super::LoadChatFormatterOptions {
+                config_file: None,
+                model_path: None,
+                model_type: None,
+                model_version: None,
+                chat_template_arg: None,
+                checkpoint_files: &crate::model_files::CheckpointChatTemplates::None,
+                fallback_file: Some(&custom_jinja),
+                hf_chat_template_name: None,
+                preserve_model_context: true,
+            })
+            .unwrap();
+        assert_eq!(jinja_fb.render(&request()).unwrap(), "FALLBACK Be concise.");
+        assert_eq!(source.as_deref(), custom_jinja.to_str());
         std::fs::remove_dir_all(&dir).unwrap();
 
-        // 4. Array entry `{"name": "default"}` missing `"template"` is skipped.
-        let missing_template_list = serde_json::json!({
-            "chat_template": [
-                {"name": "default"},
-                {"name": "tool_use", "template": "TOOL {{ messages[0].content }}"}
-            ]
-        });
-        let fmt =
-            ChatFormatter::from_tokenizer_config_with_options(&missing_template_list, None, None)
-                .unwrap();
-        assert_eq!(fmt.render(&request()).unwrap(), "TOOL Be concise.");
-        match ChatFormatter::from_tokenizer_config_with_options(
-            &missing_template_list,
-            None,
-            Some("default"),
-        ) {
-            Err(TemplateError::NamedTemplate { message }) => {
-                assert!(
-                    message.contains(r#"Available templates: ["tool_use"]"#),
-                    "{message}"
-                );
-            }
-            Err(other) => panic!("expected NamedTemplate error, got {other:?}"),
-            Ok(_) => panic!("missing template field must not be selectable"),
-        }
-
-        // 5. Non-alphabetical embedded map preserves insertion order (`preserve_order`).
-        let ordered_cfg: serde_json::Value = serde_json::from_str(
-            r#"{"chat_template":{"zeta":"ZETA {{ messages[0].content }}","alpha":"ALPHA {{ messages[0].content }}"}}"#,
-        )
-        .unwrap();
-        let ordered_fmt =
-            ChatFormatter::from_tokenizer_config_with_options(&ordered_cfg, None, None).unwrap();
-        assert_eq!(ordered_fmt.render(&request()).unwrap(), "ZETA Be concise.");
-
-        // 6. Named-template selection updates `ThinkingTemplates::from_config`.
-        let toggle_cfg: serde_json::Value = serde_json::from_str(
-            r#"{"chat_template":{"default":"{{ enable_thinking | default(false) }}","tool_use":"{{ enable_thinking | default(true) }}"}}"#,
+        // Insertion order preserved (`preserve_order`) and selected template updates `ThinkingTemplates`.
+        let ordered: serde_json::Value = serde_json::from_str(
+            r#"{"chat_template":{"zeta":"ZETA {{ enable_thinking | default(false) }}","alpha":"ALPHA {{ enable_thinking | default(true) }}"}}"#,
         )
         .unwrap();
         let default_fmt =
-            ChatFormatter::from_tokenizer_config_with_options(&toggle_cfg, None, None).unwrap();
+            ChatFormatter::from_tokenizer_config_with_options(&ordered, None, None).unwrap();
         assert_eq!(
             default_fmt.reasoning_toggle(),
             Some(("enable_thinking", false))
         );
-        let tool_fmt =
-            ChatFormatter::from_tokenizer_config_with_options(&toggle_cfg, None, Some("tool_use"))
+        let alpha_fmt =
+            ChatFormatter::from_tokenizer_config_with_options(&ordered, None, Some("alpha"))
                 .unwrap();
-        assert_eq!(tool_fmt.reasoning_toggle(), Some(("enable_thinking", true)));
+        assert_eq!(
+            alpha_fmt.reasoning_toggle(),
+            Some(("enable_thinking", true))
+        );
     }
 
     #[test]

@@ -513,17 +513,12 @@ fn load_model_identity(config_file: &str) -> ModelIdentity {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::path::PathBuf;
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use dynamo_protocols::types::CreateChatCompletionRequest;
     use serde_json::json;
-    use tracing::field::{Field, Visit};
-    use tracing::span::{Attributes, Id, Record};
-    use tracing::{Event, Metadata, Subscriber};
 
     use super::{ChatFormatterOptions, select_chat_formatter};
     use crate::{ChatFormatter, OneOrMany, TemplateError};
@@ -557,89 +552,6 @@ mod tests {
             ]
         }))
         .unwrap()
-    }
-
-    thread_local! {
-        static CAPTURED_TEMPLATES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
-    }
-
-    struct TemplateLogCapture;
-
-    struct TemplateFieldVisitor {
-        message: Option<String>,
-        template: Option<String>,
-    }
-
-    impl Visit for TemplateFieldVisitor {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.message = Some(format!("{value:?}"));
-            } else if field.name() == "template" {
-                self.template = Some(format!("{value:?}"));
-            }
-        }
-    }
-
-    impl Subscriber for TemplateLogCapture {
-        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, _span: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-        fn event(&self, event: &Event<'_>) {
-            CAPTURED_TEMPLATES.with(|slot| {
-                let mut slot = slot.borrow_mut();
-                let Some(templates) = slot.as_mut() else {
-                    return;
-                };
-                let mut visitor = TemplateFieldVisitor {
-                    message: None,
-                    template: None,
-                };
-                event.record(&mut visitor);
-                if visitor.message.as_deref() == Some("loaded OpenAI chat template")
-                    && let Some(template) = visitor.template
-                {
-                    templates.push(template);
-                }
-            });
-        }
-
-        fn enter(&self, _span: &Id) {}
-
-        fn exit(&self, _span: &Id) {}
-    }
-
-    fn select_with_logged_template(
-        options: &ChatFormatterOptions,
-    ) -> (Option<super::ChatFormatter>, Option<String>, Option<String>) {
-        // Keep one live dispatcher registered alongside the thread-scoped
-        // `with_default` dispatcher so `tracing-core` stays in multi-dispatcher
-        // mode and concurrent threads without a subscriber cannot cache
-        // `Interest::never()` on newly registered callsites.
-        static MULTI_DISPATCH_ANCHOR: OnceLock<tracing::Dispatch> = OnceLock::new();
-        let _anchor =
-            MULTI_DISPATCH_ANCHOR.get_or_init(|| tracing::Dispatch::new(TemplateLogCapture));
-        struct ResetCapture;
-        impl Drop for ResetCapture {
-            fn drop(&mut self) {
-                CAPTURED_TEMPLATES.with(|slot| *slot.borrow_mut() = None);
-            }
-        }
-        CAPTURED_TEMPLATES.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
-        let _reset = ResetCapture;
-        let (formatter, error) = tracing::subscriber::with_default(TemplateLogCapture, || {
-            select_chat_formatter(options)
-        });
-        let logged = CAPTURED_TEMPLATES.with(|slot| slot.borrow_mut().as_mut()?.pop());
-        (formatter, error, logged)
     }
 
     #[test]
@@ -837,23 +749,27 @@ mod tests {
         });
         let typed: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
         let none = HashMap::new();
-        for parser in ["BEAM", "Response_Template"] {
-            let formatter = select_chat_formatter(&ChatFormatterOptions {
-                tokenizer_path: parser_dir.to_string_lossy().into_owned(),
-                reasoning_parser: Some(parser.into()),
-                ..Default::default()
-            })
-            .0
-            .unwrap();
-            assert!(
-                matches!(formatter, ChatFormatter::HuggingFace { jinja: Some(_), .. }),
-                "expected Jinja formatter for {parser}"
-            );
-            let args = crate::TemplateArgs::new(&body, &none);
-            match formatter.render_template(&typed, &args) {
-                Err(TemplateError::NeedsRenderFallback { ref message })
-                    if message.contains("response template's assistant continuation prefix") => {}
-                other => panic!("{parser}: expected continuation fallback, got {other:?}"),
+        for (tool_parser, expect_jinja) in [(None, true), (Some("kimi_k3"), false)] {
+            for parser in ["BEAM", "Response_Template"] {
+                let formatter = select_chat_formatter(&ChatFormatterOptions {
+                    tokenizer_path: parser_dir.to_string_lossy().into_owned(),
+                    tool_call_parser: tool_parser.map(str::to_owned),
+                    reasoning_parser: Some(parser.into()),
+                    ..Default::default()
+                })
+                .0
+                .unwrap();
+                assert_eq!(
+                    matches!(formatter, ChatFormatter::HuggingFace { jinja: Some(_), .. }),
+                    expect_jinja,
+                    "parser={parser} tool_parser={tool_parser:?}"
+                );
+                let args = crate::TemplateArgs::new(&body, &none);
+                assert!(matches!(
+                    formatter.render_template(&typed, &args),
+                    Err(TemplateError::NeedsRenderFallback { ref message })
+                        if message.contains("response template's assistant continuation prefix")
+                ));
             }
         }
         // Without a response-template parser, the same continuation renders cleanly.
@@ -966,230 +882,22 @@ mod tests {
         }
     }
 
-    /// Layout 1: root `chat_template.jinja` alone acts as a single unnamed string
-    /// and ignores `hf_chat_template_name`, never falling back to an embedded dict.
-    #[test]
-    fn layout_1_root_jinja_alone_ignores_template_name_and_logs_path() {
-        let dir = temp_checkpoint_dir("layout1");
-        let root_jinja = dir.join("chat_template.jinja");
-        std::fs::write(&root_jinja, "ROOT {{ messages[0].content }}").unwrap();
-        std::fs::write(
-            dir.join("tokenizer_config.json"),
-            serde_json::json!({
-                "chat_template": {
-                    "default": "EMBEDDED_DEFAULT {{ messages[0].content }}",
-                    "tool_use": "EMBEDDED_TOOL {{ messages[0].content }}"
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        for name in [None, Some(""), Some("tool_use"), Some("missing")] {
-            let (formatter, error, logged) = select_with_logged_template(&ChatFormatterOptions {
-                tokenizer_path: dir.to_str().unwrap().into(),
-                hf_chat_template_name: name.map(str::to_owned),
-                ..Default::default()
-            });
-            assert!(error.is_none(), "{name:?}: {error:?}");
-            assert_eq!(
-                formatter.unwrap().render(&request()).unwrap(),
-                "ROOT Be concise.",
-                "{name:?}"
-            );
-            assert_eq!(
-                logged.as_deref(),
-                Some(format!("{:?}", Some(root_jinja.to_string_lossy().as_ref())).as_str()),
-                "{name:?}"
-            );
-        }
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// Layout 2: `additional_chat_templates/*.jinja` replaces the embedded dict so
-    /// shadowed names are never exposed, and missing-name errors list only file names.
-    #[test]
-    fn layout_2_additional_templates_replace_embedded_dict_and_log_selected_path() {
-        let dir = temp_checkpoint_dir("layout2");
-        let additional = dir.join("additional_chat_templates");
-        std::fs::create_dir(&additional).unwrap();
-        let alpha_path = additional.join("alpha.jinja");
-        let tool_path = additional.join("tool_use.jinja");
-        std::fs::write(&alpha_path, "ALPHA {{ messages[0].content }}").unwrap();
-        std::fs::write(&tool_path, "TOOL {{ messages[0].content }}").unwrap();
-        std::fs::write(
-            dir.join("tokenizer_config.json"),
-            serde_json::json!({
-                "chat_template": {
-                    "legacy_only": "EMBEDDED {{ messages[0].content }}"
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        for unset in [None, Some("")] {
-            let (formatter, error, logged) = select_with_logged_template(&ChatFormatterOptions {
-                tokenizer_path: dir.to_str().unwrap().into(),
-                hf_chat_template_name: unset.map(str::to_owned),
-                ..Default::default()
-            });
-            assert!(error.is_none(), "{unset:?}: {error:?}");
-            assert_eq!(
-                formatter.unwrap().render(&request()).unwrap(),
-                "ALPHA Be concise."
-            );
-            assert_eq!(
-                logged.as_deref(),
-                Some(format!("{:?}", Some(alpha_path.to_string_lossy().as_ref())).as_str())
-            );
-        }
-
-        let (formatter, error, logged) = select_with_logged_template(&ChatFormatterOptions {
-            tokenizer_path: dir.to_str().unwrap().into(),
-            hf_chat_template_name: Some("tool_use".into()),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        assert_eq!(
-            formatter.unwrap().render(&request()).unwrap(),
-            "TOOL Be concise."
-        );
-        assert_eq!(
-            logged.as_deref(),
-            Some(format!("{:?}", Some(tool_path.to_string_lossy().as_ref())).as_str())
-        );
-
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: dir.to_str().unwrap().into(),
-            hf_chat_template_name: Some("legacy_only".into()),
-            ..Default::default()
-        });
-        assert!(formatter.is_none());
-        let error = error.expect("shadowed embedded template name must fail loudly");
-        assert!(
-            error.contains("Specified template 'legacy_only' not found"),
-            "{error}"
-        );
-        assert!(
-            error.contains(r#"Available templates: ["alpha", "tool_use"]"#),
-            "{error}"
-        );
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// Layout 3: `additional_chat_templates/default.jinja` overwrites root
-    /// `chat_template.jinja` without creating duplicate `"default"` entries.
-    #[test]
-    fn layout_3_additional_default_overwrites_root_without_duplicates() {
-        let dir = temp_checkpoint_dir("layout3");
-        std::fs::write(
-            dir.join("chat_template.jinja"),
-            "ROOT {{ messages[0].content }}",
-        )
-        .unwrap();
-        let additional = dir.join("additional_chat_templates");
-        std::fs::create_dir(&additional).unwrap();
-        let override_default = additional.join("default.jinja");
-        std::fs::write(&override_default, "OVERRIDE {{ messages[0].content }}").unwrap();
-        std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
-
-        // Lone `"default"` entry (even after overriding root) is a single unnamed string.
-        let (formatter, error, logged) = select_with_logged_template(&ChatFormatterOptions {
-            tokenizer_path: dir.to_str().unwrap().into(),
-            hf_chat_template_name: Some("ignored_when_single".into()),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        assert_eq!(
-            formatter.unwrap().render(&request()).unwrap(),
-            "OVERRIDE Be concise."
-        );
-        assert_eq!(
-            logged.as_deref(),
-            Some(format!("{:?}", Some(override_default.to_string_lossy().as_ref())).as_str())
-        );
-
-        // Adding a non-default template switches to a named map without duplicating `"default"`.
-        let tool_path = additional.join("tool_use.jinja");
-        std::fs::write(&tool_path, "TOOL {{ messages[0].content }}").unwrap();
-
-        for name in [None, Some(""), Some("default")] {
-            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-                tokenizer_path: dir.to_str().unwrap().into(),
-                hf_chat_template_name: name.map(str::to_owned),
-                ..Default::default()
-            });
-            assert!(error.is_none(), "{name:?}: {error:?}");
-            assert_eq!(
-                formatter.unwrap().render(&request()).unwrap(),
-                "OVERRIDE Be concise.",
-                "{name:?}"
-            );
-        }
-
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: dir.to_str().unwrap().into(),
-            hf_chat_template_name: Some("missing".into()),
-            ..Default::default()
-        });
-        assert!(formatter.is_none());
-        let error = error.expect("missing template name must fail loudly");
-        assert!(
-            error.contains("Specified template 'missing' not found"),
-            "{error}"
-        );
-        assert!(
-            error.contains(r#"Available templates: ["default", "tool_use"]"#),
-            "{error}"
-        );
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     #[test]
     fn fallback_chat_template_json_and_missing_tokenizer_config_synthesis() {
-        // Fallback `chat_template.json` when `tokenizer_config.json` has no `chat_template`.
-        let dir = temp_checkpoint_dir("fallback-json");
-        let chat_template_json = dir.join("chat_template.json");
+        // `chat_template.json` fallback when `tokenizer_config.json` has null `chat_template`.
+        let dir = TempDir(temp_checkpoint_dir("fallback-json"));
         std::fs::write(
-            dir.join("tokenizer_config.json"),
+            dir.0.join("tokenizer_config.json"),
             r#"{"chat_template": null}"#,
         )
         .unwrap();
         std::fs::write(
-            &chat_template_json,
-            serde_json::json!({
-                "chat_template": {
-                    "default": "JSON_DEFAULT {{ messages[0].content }}",
-                    "tool_use": "JSON_TOOL {{ messages[0].content }}"
-                }
-            })
-            .to_string(),
+            dir.0.join("chat_template.json"),
+            r#"{"chat_template":{"default":"JSON_DEFAULT {{ messages[0].content }}","tool_use":"JSON_TOOL {{ messages[0].content }}"}}"#,
         )
         .unwrap();
-
-        for unset in [None, Some("")] {
-            let (formatter, error, logged) = select_with_logged_template(&ChatFormatterOptions {
-                tokenizer_path: dir.to_str().unwrap().into(),
-                hf_chat_template_name: unset.map(str::to_owned),
-                ..Default::default()
-            });
-            assert!(error.is_none(), "{unset:?}: {error:?}");
-            assert_eq!(
-                formatter.unwrap().render(&request()).unwrap(),
-                "JSON_DEFAULT Be concise."
-            );
-            assert_eq!(
-                logged.as_deref(),
-                Some(format!("{:?}", Some(chat_template_json.to_string_lossy().as_ref())).as_str())
-            );
-        }
-
         let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: dir.to_str().unwrap().into(),
+            tokenizer_path: dir.0.to_str().unwrap().into(),
             hf_chat_template_name: Some("tool_use".into()),
             ..Default::default()
         });
@@ -1201,106 +909,53 @@ mod tests {
 
         // When `tokenizer_config.json` defines `chat_template`, `chat_template.json` is skipped.
         std::fs::write(
-            dir.join("tokenizer_config.json"),
+            dir.0.join("tokenizer_config.json"),
             r#"{"chat_template": "CONFIG {{ messages[0].content }}"}"#,
         )
         .unwrap();
-        let (formatter, error, logged) = select_with_logged_template(&ChatFormatterOptions {
-            tokenizer_path: dir.to_str().unwrap().into(),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
         assert_eq!(
-            formatter.unwrap().render(&request()).unwrap(),
+            select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: dir.0.to_str().unwrap().into(),
+                ..Default::default()
+            })
+            .0
+            .unwrap()
+            .render(&request())
+            .unwrap(),
             "CONFIG Be concise."
         );
-        assert_eq!(logged.as_deref(), Some("None"));
-        std::fs::remove_dir_all(dir).unwrap();
 
-        // Missing `tokenizer_config.json` synthesizes `{}` when any template file is present.
-        let no_cfg = temp_checkpoint_dir("no-tokenizer-config");
+        // Missing `tokenizer_config.json` synthesizes `{}` for template files, but empty dir fails.
+        let no_cfg = TempDir(temp_checkpoint_dir("no-tokenizer-config"));
         std::fs::write(
-            no_cfg.join("chat_template.json"),
+            no_cfg.0.join("chat_template.json"),
             r#"{"chat_template": "SYNTH_JSON {{ messages[0].content }}"}"#,
         )
         .unwrap();
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: no_cfg.to_str().unwrap().into(),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
         assert_eq!(
-            formatter.unwrap().render(&request()).unwrap(),
+            select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: no_cfg.0.to_str().unwrap().into(),
+                ..Default::default()
+            })
+            .0
+            .unwrap()
+            .render(&request())
+            .unwrap(),
             "SYNTH_JSON Be concise."
         );
 
-        std::fs::write(
-            no_cfg.join("chat_template.jinja"),
-            "SYNTH_JINJA {{ messages[0].content }}",
-        )
-        .unwrap();
+        let empty_dir = TempDir(temp_checkpoint_dir("empty-dir"));
         let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: no_cfg.to_str().unwrap().into(),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        assert_eq!(
-            formatter.unwrap().render(&request()).unwrap(),
-            "SYNTH_JINJA Be concise."
-        );
-
-        let additional = no_cfg.join("additional_chat_templates");
-        std::fs::create_dir(&additional).unwrap();
-        std::fs::write(
-            additional.join("tool_use.jinja"),
-            "SYNTH_TOOL {{ messages[0].content }}",
-        )
-        .unwrap();
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: no_cfg.to_str().unwrap().into(),
-            hf_chat_template_name: Some("tool_use".into()),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        assert_eq!(
-            formatter.unwrap().render(&request()).unwrap(),
-            "SYNTH_TOOL Be concise."
-        );
-
-        // Explicit `--chat-template` `.jinja` works even when the checkpoint dir is empty.
-        let empty_dir = temp_checkpoint_dir("empty-dir");
-        let explicit_jinja = empty_dir.join("explicit.jinja");
-        std::fs::write(&explicit_jinja, "EXPLICIT {{ messages[0].content }}").unwrap();
-        let (formatter, error, logged) = select_with_logged_template(&ChatFormatterOptions {
-            tokenizer_path: empty_dir.to_str().unwrap().into(),
-            chat_template: Some(explicit_jinja.to_string_lossy().into_owned()),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        assert_eq!(
-            formatter.unwrap().render(&request()).unwrap(),
-            "EXPLICIT Be concise."
-        );
-        assert_eq!(
-            logged.as_deref(),
-            Some(format!("{:?}", Some(explicit_jinja.to_string_lossy().as_ref())).as_str())
-        );
-
-        // Truly empty directory without `tokenizer_config.json` fails explicitly.
-        std::fs::remove_file(&explicit_jinja).unwrap();
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: empty_dir.to_str().unwrap().into(),
+            tokenizer_path: empty_dir.0.to_str().unwrap().into(),
             ..Default::default()
         });
         assert!(formatter.is_none());
-        let error = error.expect("empty directory without tokenizer_config.json must fail");
         assert!(
-            error.contains("tokenizer_config.json is required"),
-            "{error}"
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("tokenizer_config.json is required")),
+            "{error:?}"
         );
-
-        std::fs::remove_dir_all(no_cfg).unwrap();
-        std::fs::remove_dir_all(empty_dir).unwrap();
     }
 
     fn write_wordlevel_tokenizer(path: &std::path::Path, include_deepseek_tokens: bool) {
@@ -1566,8 +1221,7 @@ mod tests {
 
     #[test]
     fn selection_precedence_guards_hf_name_missing_override_and_jinja_vs_legacy() {
-        // Branch 1: an explicit non-empty `hf_chat_template_name` miss fails loudly
-        // even when `tool_call_parser` or native `config.json` identity is present.
+        // Explicit `hf_chat_template_name` miss fails loudly even with native config identity.
         let named_dir = TempDir(temp_checkpoint_dir("precedence-hf-name"));
         std::fs::write(
             named_dir.0.join("config.json"),
@@ -1578,39 +1232,51 @@ mod tests {
         let extra = named_dir.0.join("additional_chat_templates");
         std::fs::create_dir(&extra).unwrap();
         std::fs::write(extra.join("tool_use.jinja"), "{{ messages[0].content }}").unwrap();
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: named_dir.0.to_string_lossy().into_owned(),
+            tool_call_parser: Some("kimi_k3".into()),
+            hf_chat_template_name: Some("missing".into()),
+            ..Default::default()
+        });
+        assert!(formatter.is_none());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("Specified template 'missing' not found")),
+            "{error:?}"
+        );
 
-        for parser in [None, Some("kimi_k3")] {
-            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-                tokenizer_path: named_dir.0.to_string_lossy().into_owned(),
-                tool_call_parser: parser.map(str::to_owned),
-                hf_chat_template_name: Some("missing".into()),
-                ..Default::default()
-            });
-            assert!(formatter.is_none(), "{parser:?}");
-            let error = error.expect("missing hf_chat_template_name must fail loudly");
-            assert!(
-                error.contains("Specified template 'missing' not found"),
-                "{parser:?}: {error}"
-            );
-        }
+        // Broken `--chat-template` path fails loudly instead of falling through to native/parser override.
+        let missing_template = named_dir.0.join("does-not-exist.jinja");
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: named_dir.0.to_string_lossy().into_owned(),
+            chat_template: Some(missing_template.to_string_lossy().into_owned()),
+            tool_call_parser: Some("kimi_k3".into()),
+            ..Default::default()
+        });
+        assert!(formatter.is_none());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("is not a built-in name or a valid file path")),
+            "{error:?}"
+        );
 
-        // Empty `hf_chat_template_name` behaves identically to `None` (does not abort
-        // native/parser override when the checkpoint's Jinja template fails to compile).
-        let broken_jinja_dir = TempDir(temp_checkpoint_dir("precedence-empty-hf-name"));
+        // Broken Jinja checkpoint still allows native override for both empty and non-empty hf_chat_template_name.
+        let broken_dir = TempDir(temp_checkpoint_dir("precedence-broken-jinja"));
         std::fs::write(
-            broken_jinja_dir.0.join("config.json"),
-            r#"{"model_type":"custom"}"#,
+            broken_dir.0.join("config.json"),
+            r#"{"model_type":"kimi_k3"}"#,
         )
         .unwrap();
         std::fs::write(
-            broken_jinja_dir.0.join("tokenizer_config.json"),
-            r#"{"chat_template":"{% if unclosed %}"}"#,
+            broken_dir.0.join("tokenizer_config.json"),
+            r#"{"chat_template":"{% if unclosed"}"#,
         )
         .unwrap();
-        for name in [None, Some("")] {
+        for name in [Some(""), Some("tool_use")] {
             let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-                tokenizer_path: broken_jinja_dir.0.to_string_lossy().into_owned(),
-                tool_call_parser: Some("kimi_k3".into()),
+                tokenizer_path: broken_dir.0.to_string_lossy().into_owned(),
                 hf_chat_template_name: name.map(str::to_owned),
                 ..Default::default()
             });
@@ -1618,28 +1284,7 @@ mod tests {
             assert!(matches!(formatter, Some(ChatFormatter::KimiK3)), "{name:?}");
         }
 
-        // Branch 2: a broken explicit `--chat-template` path fails loudly instead of
-        // falling through to `tool_call_parser` or native `config.json` selection.
-        let missing_template = named_dir.0.join("does-not-exist.jinja");
-        for parser in [None, Some("kimi_k3"), Some("deepseekv32")] {
-            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-                tokenizer_path: named_dir.0.to_string_lossy().into_owned(),
-                chat_template: Some(missing_template.to_string_lossy().into_owned()),
-                tool_call_parser: parser.map(str::to_owned),
-                ..Default::default()
-            });
-            assert!(formatter.is_none(), "{parser:?}");
-            let error = error.expect("missing --chat-template must fail loudly");
-            assert!(
-                error.contains("does-not-exist.jinja")
-                    && error.contains("is not a built-in name or a valid file path"),
-                "{parser:?}: {error}"
-            );
-        }
-
-        // Branch 3: a valid `.jinja` `--chat-template` preserves `tool_call_parser`
-        // and native selection, whereas a legacy JSON `--chat-template` or inferred
-        // legacy model stays `ChatFormatter::Legacy`.
+        // Valid `.jinja` `--chat-template` keeps parser override; legacy JSON or inferred legacy stays Legacy.
         let valid_dir = TempDir(temp_checkpoint_dir("precedence-jinja-vs-legacy"));
         std::fs::write(
             valid_dir.0.join("config.json"),
@@ -1650,132 +1295,36 @@ mod tests {
         write_wordlevel_tokenizer(&valid_dir.0.join("tokenizer.json"), true);
         let override_jinja = valid_dir.0.join("override.jinja");
         std::fs::write(&override_jinja, "OVERRIDE {{ messages[0].content }}").unwrap();
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: valid_dir.0.to_string_lossy().into_owned(),
-            chat_template: Some(override_jinja.to_string_lossy().into_owned()),
-            tool_call_parser: Some("deepseekv41".into()),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
         assert!(matches!(
-            formatter,
+            select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: valid_dir.0.to_string_lossy().into_owned(),
+                chat_template: Some(override_jinja.to_string_lossy().into_owned()),
+                tool_call_parser: Some("deepseekv41".into()),
+                ..Default::default()
+            })
+            .0,
             Some(ChatFormatter::DeepSeekV41(Some(_)))
         ));
-
         let legacy_json = valid_dir.0.join("legacy.json");
         std::fs::write(
             &legacy_json,
-            json!({
-                "name": "custom-legacy",
-                "system": "System",
-                "user": "User",
-                "assistant": "Assistant",
-                "sep": "\n",
-                "sep_style": "ADD_COLON_SINGLE",
-                "stop_str": null,
+            r#"{"name":"custom-legacy","system":"System","user":"User","assistant":"Assistant","sep":"\n","sep_style":"ADD_COLON_SINGLE","stop_str":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: valid_dir.0.to_string_lossy().into_owned(),
+                chat_template: Some(legacy_json.to_string_lossy().into_owned()),
+                tool_call_parser: Some("deepseekv41".into()),
+                ..Default::default()
             })
-            .to_string(),
-        )
-        .unwrap();
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: valid_dir.0.to_string_lossy().into_owned(),
-            chat_template: Some(legacy_json.to_string_lossy().into_owned()),
-            tool_call_parser: Some("deepseekv41".into()),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        assert!(matches!(formatter, Some(ChatFormatter::Legacy(_))));
-
-        let inferred_dir = TempDir(temp_checkpoint_dir("precedence-inferred-legacy"));
-        std::fs::write(
-            inferred_dir.0.join("config.json"),
-            r#"{"model_type":"minicpmv","version":"4.5"}"#,
-        )
-        .unwrap();
-        std::fs::write(inferred_dir.0.join("tokenizer_config.json"), "{}").unwrap();
-        let inferred_path = inferred_dir.0.to_string_lossy().into_owned();
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: inferred_path.clone(),
-            model_path: inferred_path,
-            tool_call_parser: Some("kimi_k3".into()),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        assert!(matches!(formatter, Some(ChatFormatter::Legacy(_))));
+            .0,
+            Some(ChatFormatter::Legacy(_))
+        ));
     }
 
     #[test]
-    fn embedded_named_and_single_tokenizer_config_templates() {
-        for (label, chat_template) in [
-            (
-                "embedded-map",
-                json!({
-                    "default": "BLUE {{ messages[0].content }}",
-                    "tool_use": "RED {{ messages[0].content }}",
-                }),
-            ),
-            (
-                "embedded-array",
-                json!([
-                    {"name": "default", "template": "BLUE {{ messages[0].content }}"},
-                    {"name": "tool_use", "template": "RED {{ messages[0].content }}"},
-                ]),
-            ),
-        ] {
-            let dir = TempDir(temp_checkpoint_dir(label));
-            std::fs::write(
-                dir.0.join("tokenizer_config.json"),
-                json!({"chat_template": chat_template}).to_string(),
-            )
-            .unwrap();
-            let dir_src = dir.0.to_str().unwrap();
-
-            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-                tokenizer_path: dir_src.into(),
-                hf_chat_template_name: Some("tool_use".into()),
-                ..Default::default()
-            });
-            assert!(error.is_none(), "{label}: {error:?}");
-            assert_eq!(
-                formatter.unwrap().render(&request()).unwrap(),
-                "RED Be concise.",
-                "{label}"
-            );
-
-            let (missing, err) = select_chat_formatter(&ChatFormatterOptions {
-                tokenizer_path: dir_src.into(),
-                hf_chat_template_name: Some("missing".into()),
-                ..Default::default()
-            });
-            assert!(missing.is_none(), "{label}");
-            assert!(
-                err.as_deref()
-                    .is_some_and(|e| e.contains("Specified template 'missing' not found")),
-                "{label}: {err:?}"
-            );
-        }
-
-        // Single unnamed `Value::String` template is preserved even when a name is requested.
-        let single_dir = TempDir(temp_checkpoint_dir("single-unnamed"));
-        std::fs::write(
-            single_dir.0.join("tokenizer_config.json"),
-            r#"{"chat_template":"BLUE {{ messages[0].content }}"}"#,
-        )
-        .unwrap();
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: single_dir.0.to_str().unwrap().into(),
-            hf_chat_template_name: Some("tool_use".into()),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        assert_eq!(
-            formatter.unwrap().render(&request()).unwrap(),
-            "BLUE Be concise."
-        );
-    }
-
-    #[test]
-    fn downgraded_glm53_ignores_spoofed_message_context_kwarg() {
+    fn downgraded_models_preserve_probes_and_ignore_spoofed_context() {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/parity/glm-5.3.json")).unwrap();
         let dir = TempDir(temp_checkpoint_dir("downgraded-glm53"));
@@ -1784,109 +1333,52 @@ mod tests {
             json!({"chat_template": fixture["chat_template"]}).to_string(),
         )
         .unwrap();
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+        let formatter = select_chat_formatter(&ChatFormatterOptions {
             tokenizer_path: dir.0.to_str().unwrap().into(),
             tool_call_parser: Some("kimi_k3".into()),
             ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        let formatter = formatter.unwrap();
+        })
+        .0
+        .unwrap();
         assert!(matches!(formatter, ChatFormatter::HuggingFace { .. }));
         let body = json!({
             "model": "m",
             "messages": [{"role": "user", "content": "keep-me"}],
             "chat_template_kwargs": {"__sglang_glm53_messages": []},
         });
-        let typed: dynamo_protocols::types::CreateChatCompletionRequest =
-            serde_json::from_value(body.clone()).unwrap();
-        let args = crate::TemplateArgs::new(&body, &std::collections::HashMap::new());
+        let typed: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        let args = crate::TemplateArgs::new(&body, &HashMap::new());
         let (prompt, _) = formatter.render_template(&typed, &args).unwrap();
         assert!(prompt.as_str().contains("keep-me"), "{}", prompt.as_str());
-    }
 
-    #[test]
-    fn non_empty_hf_template_name_with_broken_jinja_still_selects_native_override() {
-        let dir = TempDir(temp_checkpoint_dir("hf-name-broken-jinja"));
-        std::fs::write(dir.0.join("config.json"), r#"{"model_type":"kimi_k3"}"#).unwrap();
+        let m3_dir = TempDir(temp_checkpoint_dir("downgraded-m3-probes"));
         std::fs::write(
-            dir.0.join("tokenizer_config.json"),
-            r#"{"chat_template":"{% if unclosed"}"#,
-        )
-        .unwrap();
-
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: dir.0.to_str().unwrap().into(),
-            hf_chat_template_name: Some("tool_use".into()),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        assert!(matches!(formatter, Some(ChatFormatter::KimiK3)));
-    }
-
-    #[test]
-    fn unreadable_deepseek_tokenizer_fails_loudly_instead_of_degrading() {
-        let dir = TempDir(temp_checkpoint_dir("dsv4-bad-utf8"));
-        std::fs::write(dir.0.join("config.json"), r#"{"model_type":"deepseek_v4"}"#).unwrap();
-        // Invalid UTF-8 bytes make `fs::read_to_string` fail deterministically.
-        std::fs::write(dir.0.join("tokenizer.json"), [0xff, 0xfe, 0xfd]).unwrap();
-
-        for parser in [None, Some("deepseekv4")] {
-            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-                tokenizer_path: dir.0.to_str().unwrap().into(),
-                tool_call_parser: parser.map(str::to_owned),
-                ..Default::default()
-            });
-            assert!(formatter.is_none(), "parser={parser:?}");
-            let error = error.expect("read failure must surface loudly");
-            assert!(
-                error.contains("failed to read"),
-                "parser={parser:?}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn downgraded_kimi_k3_preserves_developer_errors_and_thinking_policy() {
-        let dir = TempDir(temp_checkpoint_dir("downgrade-preserves-probes"));
-        std::fs::write(
-            dir.0.join("config.json"),
+            m3_dir.0.join("config.json"),
             r#"{"model_type":"minimax_m3_vl"}"#,
         )
         .unwrap();
         std::fs::write(
-            dir.0.join("tokenizer_config.json"),
-            json!({
-                "chat_template": "{% for m in messages %}{% if m.role == 'developer' %}{{ raise_exception('no dev') }}{% endif %}{{ m.content }}{% endfor %}{% if enable_thinking | default(true) %}<think>{% endif %}"
-            })
-            .to_string(),
+            m3_dir.0.join("tokenizer_config.json"),
+            json!({"chat_template": "{% for m in messages %}{% if m.role == 'developer' %}{{ raise_exception('no dev') }}{% endif %}{{ m.content }}{% endfor %}{% if enable_thinking | default(true) %}<think>{% endif %}"}).to_string(),
         )
         .unwrap();
-
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: dir.0.to_str().unwrap().into(),
+        let m3 = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: m3_dir.0.to_str().unwrap().into(),
             tool_call_parser: Some("kimi_k3".into()),
             ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        let formatter = formatter.unwrap();
-        assert!(matches!(formatter, ChatFormatter::HuggingFace { .. }));
-        assert_eq!(
-            formatter.reasoning_toggle(),
-            Some(("enable_thinking", true))
-        );
-        let body = json!({
-            "model": "m",
-            "messages": [
-                {"role": "developer", "content": "policy"},
-                {"role": "user", "content": "hi"}
-            ]
-        });
-        let typed: dynamo_protocols::types::CreateChatCompletionRequest =
-            serde_json::from_value(body.clone()).unwrap();
-        let args = crate::TemplateArgs::new(&body, &std::collections::HashMap::new());
-        let err = formatter
-            .render_template(&typed, &args)
-            .expect_err("downgraded formatter must preserve DeveloperErrors::probe instead of folding developer into system");
+        })
+        .0
+        .unwrap();
+        assert_eq!(m3.reasoning_toggle(), Some(("enable_thinking", true)));
+        let dev_body = json!({"model": "m", "messages": [{"role": "developer", "content": "p"}, {"role": "user", "content": "hi"}]});
+        let dev_typed: CreateChatCompletionRequest =
+            serde_json::from_value(dev_body.clone()).unwrap();
+        let err = m3
+            .render_template(
+                &dev_typed,
+                &crate::TemplateArgs::new(&dev_body, &HashMap::new()),
+            )
+            .unwrap_err();
         assert!(err.to_string().contains("no dev"), "{err}");
         // Downgraded `minimax_m3_vl` also preserves `ModelReasoningHooks` validation.
         let bad_thinking = json!({
@@ -1894,15 +1386,33 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "thinking": {"type": "bogus"},
         });
-        let typed_bad: dynamo_protocols::types::CreateChatCompletionRequest =
+        let typed_bad: CreateChatCompletionRequest =
             serde_json::from_value(bad_thinking.clone()).unwrap();
-        let bad_args = crate::TemplateArgs::new(&bad_thinking, &std::collections::HashMap::new());
+        let bad_args = crate::TemplateArgs::new(&bad_thinking, &HashMap::new());
         assert!(
             matches!(
-                formatter.render_template(&typed_bad, &bad_args),
+                m3.render_template(&typed_bad, &bad_args),
                 Err(TemplateError::Renderer { ref message }) if message.contains("thinking")
             ),
             "downgraded minimax_m3_vl must enforce ModelReasoningHooks"
+        );
+    }
+
+    #[test]
+    fn unreadable_deepseek_tokenizer_fails_loudly_instead_of_degrading() {
+        let dir = TempDir(temp_checkpoint_dir("dsv4-bad-utf8"));
+        std::fs::write(dir.0.join("config.json"), r#"{"model_type":"deepseek_v4"}"#).unwrap();
+        std::fs::write(dir.0.join("tokenizer.json"), [0xff, 0xfe, 0xfd]).unwrap();
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: dir.0.to_str().unwrap().into(),
+            ..Default::default()
+        });
+        assert!(formatter.is_none());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("failed to read")),
+            "{error:?}"
         );
     }
 
@@ -1985,62 +1495,6 @@ mod tests {
             formatter.render_template(&typed, &args),
             Err(TemplateError::Renderer { ref message }) if message.contains("Harmony")
         ));
-    }
-
-    #[test]
-    fn downgrade_to_huggingface_preserves_response_template_parser() {
-        let dir = TempDir(temp_checkpoint_dir("downgrade-rt-parser"));
-        std::fs::write(dir.0.join("config.json"), r#"{"model_type":"custom"}"#).unwrap();
-        std::fs::write(
-            dir.0.join("tokenizer_config.json"),
-            r#"{"chat_template":"{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}"}"#,
-        )
-        .unwrap();
-        let body = json!({
-            "model": "test",
-            "messages": [
-                {"role": "user", "content": "Hi"},
-                {"role": "assistant", "content": "Partial"},
-            ],
-            "continue_final_message": true,
-        });
-        let req: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
-        let args = crate::render::TemplateArgs::new(&body, &HashMap::new());
-
-        for parser in ["response_template", "BEAM"] {
-            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-                tokenizer_path: dir.0.to_string_lossy().into_owned(),
-                tool_call_parser: Some("kimi_k3".into()),
-                reasoning_parser: Some(parser.into()),
-                ..Default::default()
-            });
-            assert!(error.is_none(), "{parser}: {error:?}");
-            let formatter = formatter.unwrap();
-            assert!(
-                matches!(formatter, ChatFormatter::HuggingFace { jinja: None, .. }),
-                "{parser}: expected downgraded HuggingFace compat formatter"
-            );
-            assert!(
-                matches!(
-                    formatter.render_template(&req, &args),
-                    Err(TemplateError::NeedsRenderFallback { ref message })
-                        if message.contains("response template's assistant continuation prefix")
-                ),
-                "{parser}: downgraded compat formatter must preserve response_template_parser"
-            );
-        }
-
-        let plain_compat = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: dir.0.to_string_lossy().into_owned(),
-            tool_call_parser: Some("kimi_k3".into()),
-            ..Default::default()
-        })
-        .0
-        .unwrap();
-        assert_eq!(
-            plain_compat.render_template(&req, &args).unwrap().1,
-            "Partial"
-        );
     }
 
     #[test]

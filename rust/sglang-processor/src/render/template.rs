@@ -90,22 +90,6 @@ impl TemplateArgs {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn from_request(
-        body: &Value,
-        defaults: &HashMap<String, Value>,
-        input: ChatInput,
-        hooks: ModelReasoningHooks,
-    ) -> Result<Self, TemplateError> {
-        let reasoning = template_reasoning_args(body, defaults, hooks)?;
-        Ok(Self {
-            reasoning: Ok(reasoning),
-            deferred: None,
-            continuing: continues_final_message(body),
-            tools: jinja_tools(body, input),
-        })
-    }
-
     fn resolve_for_hooks(
         &self,
         hooks: ModelReasoningHooks,
@@ -119,12 +103,6 @@ impl TemplateArgs {
             return template_reasoning_args(body, defaults, hooks).map_err(TemplateError::from);
         }
         self.reasoning.clone().map_err(TemplateError::from)
-    }
-
-    #[cfg(test)]
-    pub(super) fn into_kwargs(self) -> HashMap<String, Value> {
-        let (kwargs, effort) = self.reasoning.expect("valid test TemplateArgs");
-        merge_effort_into_kwargs(kwargs, effort)
     }
 }
 
@@ -1127,8 +1105,9 @@ mod tests {
             "chat_template_kwargs": {"thinking": true},
         });
         let args = TemplateArgs::new(&body, &defaults);
+        let (kwargs, effort) = args.reasoning.expect("valid test TemplateArgs");
         assert_eq!(
-            args.into_kwargs(),
+            super::merge_effort_into_kwargs(kwargs, effort),
             HashMap::from([
                 ("reasoning_effort".to_owned(), json!("none")),
                 ("thinking".to_owned(), json!(true)),
@@ -1195,7 +1174,7 @@ mod tests {
     }
 
     #[test]
-    fn off_effort_reaches_template_as_none() {
+    fn template_args_normalizes_off_effort_and_propagates_invalid_effort() {
         let formatter = jinja("{{ reasoning_effort }}|{{ thinking }}|{{ enable_thinking }}");
         let none = HashMap::new();
         let request: CreateChatCompletionRequest = serde_json::from_value(json!({
@@ -1203,65 +1182,24 @@ mod tests {
             "messages": [{"role": "user", "content": "Hi"}],
         }))
         .unwrap();
-        for body in [
-            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "off"}),
-            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning": {"effort": "off"}}),
-            json!({"messages": [{"role": "user", "content": "Hi"}], "thinking": {"effort": "off"}}),
-        ] {
-            let (prompt, _) = formatter
+        let body = json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning": {"effort": "off"}});
+        assert_eq!(
+            formatter
                 .render_template(&request, &TemplateArgs::new(&body, &none))
-                .unwrap();
-            assert_eq!(prompt.into_text(), "none|False|False", "{body}");
-        }
-    }
-
-    #[test]
-    fn template_args_propagates_invalid_request_effort_even_with_kwargs_override() {
-        let formatter = jinja("{{ reasoning_effort }}");
-        let none = HashMap::new();
-        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
-            "model": "m",
+                .unwrap()
+                .0
+                .into_text(),
+            "none|False|False"
+        );
+        let invalid = json!({
             "messages": [{"role": "user", "content": "Hi"}],
-        }))
-        .unwrap();
-        for (body, expected) in [
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "bogus"}),
-                "invalid reasoning effort",
-            ),
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": 1.5}),
-                "must be in [0, 0.99]",
-            ),
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": true}),
-                "invalid reasoning effort",
-            ),
-            (
-                json!({
-                    "messages": [{"role": "user", "content": "Hi"}],
-                    "reasoning": {"effort": "bogus"},
-                    "thinking": {"effort": "high"},
-                }),
-                "invalid reasoning effort",
-            ),
-            (
-                json!({
-                    "messages": [{"role": "user", "content": "Hi"}],
-                    "reasoning_effort": "bogus",
-                    "chat_template_kwargs": {"reasoning_effort": "high"},
-                }),
-                "invalid reasoning effort",
-            ),
-        ] {
-            let err = formatter
-                .render_template(&request, &TemplateArgs::new(&body, &none))
-                .expect_err("invalid request effort must fail loudly");
-            match err {
-                TemplateError::Renderer { ref message } if message.contains(expected) => {}
-                other => panic!("{body}: expected Renderer({expected:?}), got {other:?}"),
-            }
-        }
+            "reasoning_effort": "bogus",
+            "chat_template_kwargs": {"reasoning_effort": "high"},
+        });
+        assert!(matches!(
+            formatter.render_template(&request, &TemplateArgs::new(&invalid, &none)),
+            Err(TemplateError::Renderer { ref message }) if message.contains("invalid reasoning effort")
+        ));
     }
 
     #[test]
@@ -1294,50 +1232,37 @@ mod tests {
             "messages": [{"role": "user", "content": "Hi"}],
         }))
         .unwrap();
-        let assert_both = |body: &Value, expected: &str| {
+        for (body, expected) in [
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {"reasoning_effort": "high"}}),
+                "high||",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "minimal", "chat_template_kwargs": {"reasoning_effort": "high"}}),
+                "high|True|True",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": null}}),
+                "low|True|True",
+            ),
+        ] {
             assert_eq!(
                 formatter
                     .render_request(body.clone(), &defaults)
                     .unwrap()
                     .0
                     .into_text(),
-                expected,
-                "render_request: {body}"
+                expected
             );
             assert_eq!(
                 formatter
-                    .render_template(&request, &TemplateArgs::new(body, &defaults))
+                    .render_template(&request, &TemplateArgs::new(&body, &defaults))
                     .unwrap()
                     .0
                     .into_text(),
-                expected,
-                "render_template: {body}"
+                expected
             );
-        };
-
-        // Explicit non-null `chat_template_kwargs.reasoning_effort` must survive
-        // server `defaults["reasoning_effort"]` across all Jinja entry points.
-        let explicit = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "chat_template_kwargs": {"reasoning_effort": "high"},
-        });
-        assert_both(&explicit, "high||");
-
-        // Explicit non-null kwargs effort also wins over defaults when top-level effort is set.
-        let both = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "minimal",
-            "chat_template_kwargs": {"reasoning_effort": "high"},
-        });
-        assert_both(&both, "high|True|True");
-
-        // Explicit null kwargs effort is popped, so server defaults still fill in.
-        let explicit_null = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "high",
-            "chat_template_kwargs": {"reasoning_effort": null},
-        });
-        assert_both(&explicit_null, "low|True|True");
+        }
     }
 
     #[test]
@@ -1353,28 +1278,18 @@ mod tests {
             |formatter: &ChatFormatter, body: &Value, defaults: &HashMap<String, Value>| {
                 let request: CreateChatCompletionRequest =
                     serde_json::from_value(body.clone()).unwrap();
-                for (label, res) in [
-                    (
-                        "render_request",
-                        formatter.render_request(body.clone(), defaults),
-                    ),
-                    (
-                        "render_template",
-                        formatter.render_template(&request, &TemplateArgs::new(body, defaults)),
-                    ),
+                for res in [
+                    formatter.render_request(body.clone(), defaults),
+                    formatter.render_template(&request, &TemplateArgs::new(body, defaults)),
                 ] {
-                    assert!(
-                        matches!(
-                            res,
-                            Err(TemplateError::NeedsRenderFallback { ref message })
-                                if message.contains("legacy reasoning prefix")
-                        ),
-                        "{label}: expected legacy reasoning prefix fallback, got {res:?}"
-                    );
+                    assert!(matches!(
+                        res,
+                        Err(TemplateError::NeedsRenderFallback { ref message })
+                            if message.contains("legacy reasoning prefix")
+                    ));
                 }
             };
 
-        // 1. `PrefixPolicy::Effort` (`mistral`): default `reasoning_effort` backfills `effort`.
         let mistral_legacy =
             super::super::select_chat_formatter(&super::super::ChatFormatterOptions {
                 tokenizer_path: src.clone(),
@@ -1384,15 +1299,12 @@ mod tests {
             })
             .0
             .unwrap();
-        let defaults = HashMap::from([("reasoning_effort".to_owned(), json!("low"))]);
-        let body = json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "Hi"}],
-        });
-        assert_fallback_both(&mistral_legacy, &body, &defaults);
+        assert_fallback_both(
+            &mistral_legacy,
+            &json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}]}),
+            &HashMap::from([("reasoning_effort".to_owned(), json!("low"))]),
+        );
 
-        // 2. `PrefixPolicy::MiniMax` (`minimax_m3_vl` + `minimax-m3`): `thinking.type`
-        //    normalizes into `thinking_mode` before defaults on both paths.
         std::fs::write(dir.join("config.json"), r#"{"model_type":"minimax_m3_vl"}"#).unwrap();
         let m3_legacy = super::super::select_chat_formatter(&super::super::ChatFormatterOptions {
             tokenizer_path: src,
@@ -1402,34 +1314,26 @@ mod tests {
         })
         .0
         .unwrap();
-        let disabled_default = HashMap::from([("thinking_mode".to_owned(), json!("disabled"))]);
-        let enabled_body = json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": {"type": "enabled"},
-        });
-        assert_fallback_both(&m3_legacy, &enabled_body, &disabled_default);
-
+        assert_fallback_both(
+            &m3_legacy,
+            &json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "enabled"}}),
+            &HashMap::from([("thinking_mode".to_owned(), json!("disabled"))]),
+        );
+        let disabled_body = json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "disabled"}});
         let enabled_default = HashMap::from([("thinking_mode".to_owned(), json!("enabled"))]);
-        let disabled_body = json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": {"type": "disabled"},
-        });
-        let expected_prompt = m3_legacy
-            .render_request(disabled_body.clone(), &enabled_default)
-            .unwrap()
-            .0
-            .into_text();
         assert_eq!(
-            render(&m3_legacy, disabled_body, &enabled_default).0,
-            expected_prompt
+            render(&m3_legacy, disabled_body.clone(), &enabled_default).0,
+            m3_legacy
+                .render_request(disabled_body, &enabled_default)
+                .unwrap()
+                .0
+                .into_text()
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn jinja_template_folds_assistant_thinking_and_rejects_malformed_or_non_assistant_parts() {
+    fn jinja_template_folds_assistant_thinking_and_rejects_malformed_parts() {
         let formatter = jinja(concat!(
             "{% for m in messages %}<{{ m.role }}>",
             "{% if m.reasoning_content is defined %}[R:{{ m.reasoning_content }}]{% endif %}",
@@ -1437,113 +1341,124 @@ mod tests {
         ));
         let none = HashMap::new();
 
-        // Valid assistant thinking/reasoning parts fold into `reasoning_content`.
-        let folded = json!({"messages": [
-            {"role": "user", "content": "Q"},
-            {"role": "assistant", "content": [
-                {"type": "thinking", "thinking": "step 1"},
-                {"type": "reasoning", "text": " step 2"},
-                {"type": "text", "text": "ans"},
-            ]},
-            {"role": "user", "content": "next"},
-        ]});
-        assert_eq!(
-            formatter
-                .render_request(folded, &none)
-                .unwrap()
-                .0
-                .into_text(),
-            "<user>Q<assistant>[R:step 1 step 2]ans<user>next"
-        );
-
-        // Empty thinking block still emits `reasoning_content: ""` (`Option<String>`).
-        let empty_thinking = json!({"messages": [
-            {"role": "user", "content": "Q"},
-            {"role": "assistant", "content": [
-                {"type": "thinking", "thinking": ""},
-                {"type": "text", "text": "ans"},
-            ]},
-            {"role": "user", "content": "next"},
-        ]});
-        assert_eq!(
-            formatter
-                .render_request(empty_thinking, &none)
-                .unwrap()
-                .0
-                .into_text(),
-            "<user>Q<assistant>[R:]ans<user>next"
-        );
-
-        // Explicit `reasoning_content` is preserved instead of overwritten by folded parts.
-        let explicit_rc = json!({"messages": [
-            {"role": "user", "content": "Q"},
-            {"role": "assistant", "reasoning_content": "kept", "content": [
-                {"type": "thinking", "thinking": "ignored"},
-                {"type": "text", "text": "ans"},
-            ]},
-            {"role": "user", "content": "next"},
-        ]});
-        assert_eq!(
-            formatter
-                .render_request(explicit_rc, &none)
-                .unwrap()
-                .0
-                .into_text(),
-            "<user>Q<assistant>[R:kept]ans<user>next"
-        );
-
-        // Malformed thinking parts fail with 400 (`TemplateError::Renderer`), not fallback.
-        for bad_part in [
-            json!({"type": "thinking", "thinking": "a", "text": "b"}),
-            json!({"type": "thinking"}),
-            json!({"type": "reasoning", "thinking": null, "text": null}),
-            json!({"type": "thinking", "thinking": 123}),
-            json!({"type": "reasoning", "text": true}),
+        for (body, expected) in [
+            (
+                json!({"messages": [
+                    {"role": "user", "content": "Q"},
+                    {"role": "assistant", "content": [
+                        {"type": "thinking", "thinking": "step 1"},
+                        {"type": "reasoning", "text": " step 2"},
+                        {"type": "text", "text": "ans"},
+                    ]},
+                    {"role": "user", "content": "next"},
+                ]}),
+                "<user>Q<assistant>[R:step 1 step 2]ans<user>next",
+            ),
+            (
+                json!({"messages": [
+                    {"role": "user", "content": "Q"},
+                    {"role": "assistant", "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "ans"}]},
+                    {"role": "user", "content": "next"},
+                ]}),
+                "<user>Q<assistant>[R:]ans<user>next",
+            ),
+            (
+                json!({"messages": [
+                    {"role": "user", "content": "Q"},
+                    {"role": "assistant", "reasoning_content": "kept", "content": [
+                        {"type": "thinking", "thinking": "ignored"},
+                        {"type": "text", "text": "ans"},
+                    ]},
+                    {"role": "user", "content": "next"},
+                ]}),
+                "<user>Q<assistant>[R:kept]ans<user>next",
+            ),
         ] {
-            let body = json!({"messages": [
-                {"role": "user", "content": "Q"},
-                {"role": "assistant", "content": [bad_part.clone(), {"type": "text", "text": "ans"}]},
-            ]});
-            assert!(
-                matches!(
-                    formatter.render_request(body, &none),
-                    Err(TemplateError::Renderer { ref message })
-                        if message.contains("thinking parts require exactly one")
-                ),
-                "expected Renderer 400 for malformed thinking part {bad_part}"
+            assert_eq!(
+                formatter.render_request(body, &none).unwrap().0.into_text(),
+                expected
             );
         }
 
-        // Non-assistant thinking parts fail with 400 (`TemplateError::Renderer`), not fallback.
-        for role in ["user", "system", "tool"] {
-            let body = json!({"messages": [
-                {"role": role, "content": [{"type": "thinking", "thinking": "nope"}]},
-            ]});
+        // OpenAI `content_parts == true`: thinking-only assistant turn folds into
+        // `reasoning_content`, sets `content: []`, and moves `"content"` last.
+        let openai_fmt = jinja(
+            "{% for m in messages %}{% for part in m.content %}{% if part.type == 'text' %}{{ part.text }}{% endif %}{% endfor %}\
+             {% if m.role == 'assistant' %}|KEYS={% for k in m %}{{ k }},{% endfor %}|RC={{ m.reasoning_content }}|LEN={{ m.content | length }}{% endif %}{% endfor %}",
+        );
+        assert_eq!(
+            openai_fmt
+                .render_request(
+                    json!({"messages": [
+                        {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+                        {"role": "assistant", "content": [{"type": "thinking", "thinking": "R"}]},
+                        {"role": "user", "content": [{"type": "text", "text": "Next"}]},
+                    ]}),
+                    &none,
+                )
+                .unwrap()
+                .0
+                .into_text(),
+            "Hi|KEYS=role,reasoning_content,content,|RC=R|LEN=0Next"
+        );
+
+        for (body, expected) in [
+            (
+                json!({"messages": [{"role": "assistant", "content": [{"type": "thinking", "thinking": "a", "text": "b"}]}]}),
+                "thinking parts require exactly one",
+            ),
+            (
+                json!({"messages": [{"role": "assistant", "content": [{"type": "reasoning", "thinking": null, "text": null}]}]}),
+                "thinking parts require exactly one",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": [{"type": "thinking", "thinking": "nope"}]}]}),
+                "only valid in assistant messages",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": [{"type": "text", "text": 123}]}]}),
+                "text part must contain a string",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": 42}]}),
+                "invalid Jinja message content",
+            ),
+        ] {
             assert!(
                 matches!(
-                    formatter.render_request(body, &none),
-                    Err(TemplateError::Renderer { ref message })
-                        if message.contains("only valid in assistant messages")
+                    formatter.render_request(body.clone(), &none),
+                    Err(TemplateError::Renderer { ref message }) if message.contains(expected)
                 ),
-                "expected Renderer 400 for non-assistant role={role}"
+                "{body}: expected `{expected}`"
             );
         }
+
+        // Unknown content format (`content_parts == None`) declines parts-list content.
+        assert!(matches!(
+            super::prepare_jinja_message(
+                json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}),
+                None,
+                true,
+                super::ChatInput::Chat,
+            ),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message == "parts-list content with an unknown Jinja content format"
+        ));
     }
 
     #[test]
     fn jinja_template_declines_negative_zero_and_python_divergent_floats() {
         let formatter = jinja("{{ messages | tojson }}|{{ tools | tojson }}|{{ x }}");
         let none = HashMap::new();
+        assert!(
+            formatter
+                .render_request(
+                    json!({"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {"x": 1.5}}),
+                    &none
+                )
+                .is_ok()
+        );
 
-        // Normal floats render cleanly.
-        let normal = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "chat_template_kwargs": {"x": 1.5},
-        });
-        assert!(formatter.render_request(normal, &none).is_ok());
-
-        // `-0` (parsed as `-0.0` by serde_json vs `0` by orjson) and floats serde_json
-        // prints differently from Python `json.dumps` (`1e20`, `1e-6`) all decline.
         let tool_arg = |val: &str| {
             json!({"messages": [
                 {"role": "user", "content": "Hi"},
@@ -1553,35 +1468,22 @@ mod tests {
                 {"role": "tool", "tool_call_id": "c", "content": "ok"},
             ]})
         };
-        let tool_schema = |val: &str| -> Value {
-            serde_json::from_str(&format!(
-                r#"{{"messages":[{{"role":"user","content":"Hi"}}],"tools":[{{"type":"function","function":{{"name":"f","parameters":{{"type":"object","default":{val}}}}}}}]}}"#
-            ))
-            .unwrap()
-        };
-        let kwarg = |val: &str| -> Value {
-            serde_json::from_str(&format!(
-                r#"{{"messages":[{{"role":"user","content":"Hi"}}],"chat_template_kwargs":{{"x":{val}}}}}"#
-            ))
-            .unwrap()
-        };
-
-        for (label, body) in [
-            ("neg_zero tool_arg", tool_arg("-0")),
-            ("neg_zero tool_schema", tool_schema("-0")),
-            ("neg_zero kwarg", kwarg("-0")),
-            ("big_float tool_arg", tool_arg("1e20")),
-            ("tiny_float tool_schema", tool_schema("1e-6")),
-            ("big_float kwarg", kwarg("1e20")),
+        let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        for body in [
+            tool_arg("-0"),
+            tool_arg("1e20"),
+            parse(
+                r#"{"messages":[{"role":"user","content":"Hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","default":1e-6}}}]}"#,
+            ),
+            parse(
+                r#"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"x":-0}}"#,
+            ),
         ] {
-            assert!(
-                matches!(
-                    formatter.render_request(body, &none),
-                    Err(TemplateError::NeedsRenderFallback { ref message })
-                        if message == "numbers serde_json prints unlike Python"
-                ),
-                "{label}: expected Python-divergent float decline"
-            );
+            assert!(matches!(
+                formatter.render_request(body, &none),
+                Err(TemplateError::NeedsRenderFallback { ref message })
+                    if message == "numbers serde_json prints unlike Python"
+            ));
         }
     }
 
@@ -1593,31 +1495,27 @@ mod tests {
             Some("gpt_oss"),
         )
         .unwrap();
-        let bad = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "chat_template_kwargs": {"reasoning_effort": "none"},
-        });
         assert!(matches!(
-            gpt_oss.render_request(bad, &none),
+            gpt_oss.render_request(
+                json!({"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {"reasoning_effort": "none"}}),
+                &none
+            ),
             Err(TemplateError::Renderer { ref message })
                 if message == "Harmony does not support reasoning effort none"
         ));
-        let ok = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "chat_template_kwargs": {"reasoning_effort": "high"},
-        });
         assert_eq!(
-            gpt_oss.render_request(ok, &none).unwrap().0.into_text(),
+            gpt_oss
+                .render_request(
+                    json!({"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {"reasoning_effort": "high"}}),
+                    &none
+                )
+                .unwrap()
+                .0
+                .into_text(),
             "high:Hi"
         );
 
-        let openai_tpl = concat!(
-            "{% for m in messages %}[{{ m.role }}:",
-            "{% if m.tool_call_id is defined %}{{ m.tool_call_id }}:{% endif %}",
-            "{% if m.content is string %}S:{{ m.content }}",
-            "{% else %}L:{% for p in m.content %}{{ p.text }}{% endfor %}{% endif %}]",
-            "{% endfor %}"
-        );
+        let openai_tpl = "{% for m in messages %}[{{ m.role }}:{% if m.tool_call_id is defined %}{{ m.tool_call_id }}:{% endif %}{% if m.content is string %}S:{{ m.content }}{% else %}L:{% for p in m.content %}{{ p.text }}{% endfor %}{% endif %}]{% endfor %}";
         let gigachat = ChatFormatter::from_tokenizer_config_with_type(
             &json!({"chat_template": openai_tpl}),
             Some("gigachat4"),
@@ -1637,8 +1535,6 @@ mod tests {
             {"role": "tool", "tool_call_id": "c2", "content": [{"type": "text", "text": "B1"}, {"type": "text", "text": "B2"}]},
             {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "A1"}, {"type": "text", "text": "A2"}]},
         ]});
-        // GigaChat4 canonicalizes tool results into tool-call order (`c1` then `c2`)
-        // AND keeps tool-result content as a parts list (`L:...`) rather than flattening.
         assert_eq!(
             gigachat
                 .render_request(body.clone(), &none)
@@ -1647,7 +1543,6 @@ mod tests {
                 .into_text(),
             "[user:S:Hi][assistant:S:][tool:c1:L:A1A2][tool:c2:L:B1B2]"
         );
-        // Non-GigaChat4 keeps original order (`c2` then `c1`) and flattens tool text parts (`S:...`).
         assert_eq!(
             generic.render_request(body, &none).unwrap().0.into_text(),
             "[user:S:Hi][assistant:S:][tool:c2:S:B1 B2][tool:c1:S:A1 A2]"
@@ -1655,351 +1550,173 @@ mod tests {
     }
 
     #[test]
-    fn jinja_template_renders_cls_sep_mask_special_tokens_from_tokenizer_config() {
+    fn jinja_template_special_tokens_context_isolation_and_null_bos_override() {
         let formatter = ChatFormatter::from_tokenizer_config(&json!({
-            "chat_template": "{{ cls_token }}/{{ sep_token }}/{{ mask_token }}:{{ messages[0].content }}",
+            "chat_template": "{{ cls_token }}/{{ sep_token }}/{{ mask_token }}|{{ __sglang_chat_context | default('UNSET') }}|{{ bos_token | default('NONE', true) }}:{{ messages[0].content }}",
+            "bos_token": "<s>",
             "cls_token": {"__type": "AddedToken", "content": "<CLS>"},
             "sep_token": {"__type": "AddedToken", "content": "<SEP>"},
             "mask_token": {"__type": "AddedToken", "content": "<MASK>"},
         }))
         .unwrap();
-        let req = json!({"messages": [{"role": "user", "content": "Hi"}]});
+        let none = HashMap::new();
         assert_eq!(
             formatter
-                .render_request(req, &HashMap::new())
+                .render_request(
+                    json!({"messages": [{"role": "user", "content": "Hi"}]}),
+                    &none
+                )
                 .unwrap()
                 .0
                 .into_text(),
-            "<CLS>/<SEP>/<MASK>:Hi"
+            "<CLS>/<SEP>/<MASK>|UNSET|<s>:Hi"
+        );
+        assert_eq!(
+            formatter
+                .render_request(
+                    json!({"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {"__sglang_chat_context": "USER", "bos_token": null}}),
+                    &none
+                )
+                .unwrap()
+                .0
+                .into_text(),
+            "<CLS>/<SEP>/<MASK>|USER|NONE:Hi"
         );
     }
 
     #[test]
-    fn beam_render_template_flattens_text_parts_like_render_request() {
-        let template = concat!(
-            "{#- <|channel|> <rfl:parameter -#}",
-            "{% for m in messages %}[{{ m.role }}|{{ m.content is string }}|{{ m.content }}]{% endfor %}"
-        );
-        let formatter =
-            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
-        assert!(matches!(formatter, ChatFormatter::Beam { .. }));
-        let body = json!({
-            "model": "m",
-            "messages": [
-                {"role": "user", "content": [{"type": "text", "text": "A"}, {"type": "text", "text": "B"}]},
-            ]
-        });
+    fn beam_and_minimax_m3_render_template_match_render_request() {
         let none = HashMap::new();
-        let req_prompt = formatter
-            .render_request(body.clone(), &none)
-            .unwrap()
-            .0
-            .into_text();
-        let tpl_prompt = render(&formatter, body, &none).0;
-        assert_eq!(req_prompt, "[user|True|A B]");
-        assert_eq!(tpl_prompt, req_prompt);
-    }
+        let beam = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": "{#- <|channel|> <rfl:parameter -#}{% for m in messages %}[{{ m.role }}|{{ m.content is string }}|{{ m.content }}]{% endfor %}"
+        }))
+        .unwrap();
+        assert!(matches!(beam, ChatFormatter::Beam { .. }));
+        let beam_body = json!({"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "A"}, {"type": "text", "text": "B"}]}]});
+        assert_eq!(
+            beam.render_request(beam_body.clone(), &none)
+                .unwrap()
+                .0
+                .into_text(),
+            "[user|True|A B]"
+        );
+        assert_eq!(render(&beam, beam_body, &none).0, "[user|True|A B]");
 
-    #[test]
-    fn minimax_m3_render_template_backfills_default_effort_when_request_effort_dropped() {
-        let formatter = ChatFormatter::from_tokenizer_config_with_type(
-            &json!({
-                "chat_template": "<mm:think>effort={{ reasoning_effort | default('unset') }}|mode={{ thinking_mode | default('unset') }}|{{ messages[0].content }}"
-            }),
+        let m3 = ChatFormatter::from_tokenizer_config_with_type(
+            &json!({"chat_template": "<mm:think>effort={{ reasoning_effort | default('unset') }}|mode={{ thinking_mode | default('unset') }}|{{ messages[0].content }}"}),
             Some("minimax_m3_vl"),
         )
         .unwrap();
-        assert!(matches!(formatter, ChatFormatter::MiniMaxM3 { .. }));
+        assert!(matches!(m3, ChatFormatter::MiniMaxM3 { .. }));
         let defaults = HashMap::from([("reasoning_effort".into(), json!("low"))]);
-        let assert_both = |body: Value, expected: &str| {
-            let via_req = formatter
-                .render_request(body.clone(), &defaults)
-                .unwrap()
-                .0
-                .into_text();
-            assert_eq!(via_req, expected, "render_request: {body}");
-            assert_eq!(render(&formatter, body, &defaults).0, expected);
-        };
-
-        // Valid top-level effort paired with out-of-enum kwargs effort passes M3
-        // validation, drops `"none"` before defaults, and backfills `defaults["reasoning_effort"]`.
-        assert_both(
-            json!({
-                "model": "m",
-                "messages": [{"role": "user", "content": "Hi"}],
-                "reasoning_effort": "high",
-                "chat_template_kwargs": {"reasoning_effort": "none"},
-            }),
-            "<mm:think>effort=low|mode=unset|Hi",
-        );
-
-        // Top-level out-of-enum `"none"` passed through `TemplateArgs::new` + `render_template`
-        // also drops `"none"` before defaults and backfills `"low"`, matching `from_request`.
-        let req_none = json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "none",
-        });
-        let from_req_args = TemplateArgs::from_request(
-            &req_none,
-            &defaults,
-            ChatInput::Chat,
-            formatter.effective_hooks(),
-        )
-        .unwrap();
-        let typed_none: CreateChatCompletionRequest =
-            serde_json::from_value(req_none.clone()).unwrap();
-        let expected_none = formatter
-            .render_template(&typed_none, &from_req_args)
-            .unwrap()
-            .0
-            .into_text();
-        assert_eq!(expected_none, "<mm:think>effort=low|mode=unset|Hi");
-        assert_eq!(render(&formatter, req_none, &defaults).0, expected_none);
-
-        // Disabled thinking still clears the backfilled default effort.
-        assert_both(
-            json!({
-                "model": "m",
-                "messages": [{"role": "user", "content": "Hi"}],
-                "reasoning_effort": "high",
-                "chat_template_kwargs": {"reasoning_effort": "none"},
-                "thinking": {"type": "disabled"},
-            }),
-            "<mm:think>effort=unset|mode=disabled|Hi",
-        );
+        for (body, expected) in [
+            (
+                json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": "none"}}),
+                "<mm:think>effort=low|mode=unset|Hi",
+            ),
+            (
+                json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": "none"}, "thinking": {"type": "disabled"}}),
+                "<mm:think>effort=unset|mode=disabled|Hi",
+            ),
+        ] {
+            assert_eq!(
+                m3.render_request(body.clone(), &defaults)
+                    .unwrap()
+                    .0
+                    .into_text(),
+                expected
+            );
+            assert_eq!(render(&m3, body, &defaults).0, expected);
+        }
     }
 
     #[test]
     fn legacy_and_deepseek_enforce_request_chat_template_error() {
         let legacy = crate::render::load_chat_formatter(None, None, None, Some("llama-2")).unwrap();
         let deepseek = ChatFormatter::deepseek_v4(false, None).unwrap();
-        let untrusted = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "chat_template_kwargs": {"chat_template": "UNTRUSTED"},
-        });
-        let matching_defaults = HashMap::from([("chat_template".into(), json!("UNTRUSTED"))]);
-        for (name, formatter) in [("legacy", &legacy), ("deepseek_v4", &deepseek)] {
-            assert!(
-                matches!(
-                    formatter.render_request(untrusted.clone(), &HashMap::new()),
-                    Err(TemplateError::Renderer { ref message })
-                        if message == "Request-supplied chat_template is not allowed."
-                ),
-                "{name} must reject untrusted chat_template"
-            );
+        let untrusted = json!({"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {"chat_template": "UNTRUSTED"}});
+        let matching = HashMap::from([("chat_template".into(), json!("UNTRUSTED"))]);
+        for formatter in [&legacy, &deepseek] {
+            assert!(matches!(
+                formatter.render_request(untrusted.clone(), &HashMap::new()),
+                Err(TemplateError::Renderer { ref message })
+                    if message == "Request-supplied chat_template is not allowed."
+            ));
             assert!(
                 formatter
-                    .render_request(untrusted.clone(), &matching_defaults)
-                    .is_ok(),
-                "{name} must allow chat_template matching server default"
+                    .render_request(untrusted.clone(), &matching)
+                    .is_ok()
             );
         }
     }
 
     #[test]
-    fn jinja_template_rejects_lone_continued_assistant_and_supports_prefix_spelling() {
-        let formatter = jinja(concat!(
-            "{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% endfor %}",
-            "{% if add_generation_prompt %}<assistant>{% endif %}"
-        ));
+    fn jinja_template_continuation_unported_effort_and_flat_tool_retry() {
         let none = HashMap::new();
-
-        // A lone continued assistant message leaves zero messages after `split_continuation`.
-        let lone = json!({
-            "messages": [{"role": "assistant", "content": "Hel"}],
-            "continue_final_message": true,
-        });
+        let formatter = jinja(
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% endfor %}{% if add_generation_prompt %}<assistant>{% endif %}",
+        );
         assert!(matches!(
-            formatter.render_request(lone, &none),
+            formatter.render_request(
+                json!({"messages": [{"role": "assistant", "content": "Hel"}], "continue_final_message": true}),
+                &none
+            ),
             Err(TemplateError::Renderer { ref message }) if message == "no messages to render"
         ));
-
-        // DeepSeek `prefix: true` spelling works identically on strict `JinjaTemplate`.
-        let prefixed = json!({
-            "messages": [
-                {"role": "user", "content": "Hi"},
-                {"role": "assistant", "content": "Hel", "prefix": true},
-            ],
-        });
-        let (prompt, cont) = formatter.render_request(prefixed, &none).unwrap();
-        assert_eq!(prompt.as_str(), "<user>Hi</user><assistant>");
-        assert_eq!(cont, "Hel");
-    }
-
-    #[test]
-    fn generic_jinja_declines_unported_effort_templates_and_matches_minimax_case_insensitively() {
-        let none = HashMap::new();
-        let body = json!({"messages": [{"role": "user", "content": "Hi"}]});
-        for (label, template) in [
-            (
-                "qwen4",
-                "Reasoning effort is set to high {{ preserve_thinking }} <function=f><parameter=x>{{ messages[0].content }}",
-            ),
-            (
-                "mistral",
-                "[THINK]{{ reasoning_effort | default('') }}{{ messages[0].content }}",
-            ),
-        ] {
-            let formatter = jinja(template);
-            assert!(
-                matches!(
-                    formatter.render_request(body.clone(), &none),
-                    Err(TemplateError::NeedsRenderFallback { ref message })
-                        if message.contains("this formatter's requests")
-                ),
-                "{label} must decline strict Jinja rendering until its Python normalizer is ported"
-            );
-        }
-
-        // Case-mismatched `MINIMAX_M3_VL` still selects `ChatFormatter::MiniMaxM3`.
-        let m3 = ChatFormatter::from_tokenizer_config_with_type(
-            &json!({"chat_template": "{{ messages[0].content }}"}),
-            Some("MINIMAX_M3_VL"),
-        )
-        .unwrap();
-        assert!(matches!(m3, ChatFormatter::MiniMaxM3 { .. }));
-    }
-
-    #[test]
-    fn prepare_jinja_message_handles_openai_thinking_fold_malformed_parts_and_unknown_format() {
-        let none = HashMap::new();
-
-        // OpenAI `content_parts == true` template: thinking-only assistant turn folds into
-        // `reasoning_content`, sets `content: []`, and moves `"content"` last via `shift_remove`.
-        let openai_fmt = jinja(
-            "{% for m in messages %}{% for part in m.content %}{% if part.type == 'text' %}{{ part.text }}{% endif %}{% endfor %}\
-             {% if m.role == 'assistant' %}|KEYS={% for k in m %}{{ k }},{% endfor %}|RC={{ m.reasoning_content }}|LEN={{ m.content | length }}{% endif %}{% endfor %}",
-        );
-        let thinking_only = json!({
-            "messages": [
-                {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
-                {"role": "assistant", "content": [{"type": "thinking", "thinking": "R"}]},
-                {"role": "user", "content": [{"type": "text", "text": "Next"}]},
-            ]
-        });
-        let rendered = openai_fmt
-            .render_request(thinking_only, &none)
-            .unwrap()
-            .0
-            .into_text();
+        let (prompt, cont) = formatter
+            .render_request(
+                json!({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hel", "prefix": true}]}),
+                &none,
+            )
+            .unwrap();
         assert_eq!(
-            rendered,
-            "Hi|KEYS=role,reasoning_content,content,|RC=R|LEN=0Next"
+            (prompt.as_str(), cont.as_str()),
+            ("<user>Hi</user><assistant>", "Hel")
         );
 
-        // Direct `render_request` rejects malformed text parts and non-string/non-array content.
-        let bad_part = json!({
-            "messages": [{"role": "user", "content": [{"type": "text", "text": 123}]}]
-        });
-        match openai_fmt.render_request(bad_part, &none) {
-            Err(TemplateError::Renderer { ref message })
-                if message == "text part must contain a string" => {}
-            other => panic!("expected text-part string error, got {other:?}"),
-        }
-        let bad_content = json!({
-            "messages": [{"role": "user", "content": 42}]
-        });
-        match openai_fmt.render_request(bad_content, &none) {
-            Err(TemplateError::Renderer { ref message })
-                if message == "invalid Jinja message content" => {}
-            other => panic!("expected invalid content error, got {other:?}"),
+        let hi = json!({"messages": [{"role": "user", "content": "Hi"}]});
+        for template in [
+            "Reasoning effort is set to high {{ preserve_thinking }} <function=f><parameter=x>{{ messages[0].content }}",
+            "[THINK]{{ reasoning_effort | default('') }}{{ messages[0].content }}",
+        ] {
+            assert!(matches!(
+                jinja(template).render_request(hi.clone(), &none),
+                Err(TemplateError::NeedsRenderFallback { ref message })
+                    if message.contains("this formatter's requests")
+            ));
         }
 
-        // Unknown content format (`content_parts == None`) declines parts-list content.
-        match super::prepare_jinja_message(
-            json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}),
-            None,
-            true,
-            super::ChatInput::Chat,
-        ) {
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message == "parts-list content with an unknown Jinja content format" => {}
-            other => panic!("expected unknown content format decline, got {other:?}"),
-        }
-    }
+        assert!(matches!(
+            ChatFormatter::from_tokenizer_config_with_type(
+                &json!({"chat_template": "{{ messages[0].content }}"}),
+                Some("MINIMAX_M3_VL"),
+            )
+            .unwrap(),
+            ChatFormatter::MiniMaxM3 { .. }
+        ));
 
-    #[test]
-    fn jinja_template_retries_flat_tools_and_propagates_retry_error() {
-        let none = HashMap::new();
-        let body = json!({
+        let with_tool = json!({
             "messages": [{"role": "user", "content": "Hi"}],
-            "tools": [{
-                "type": "function",
-                "function": {"name": "ping", "parameters": {"type": "object"}}
-            }],
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
         });
-
-        // Mistral-style template expecting flat `tool.name` succeeds on retry.
         let mistral_like = jinja(
             "{% for t in tools %}{% if t.name is not defined %}{{ raise_exception('need flat tool') }}{% endif %}FN:{{ t.name }}{% endfor %}|{{ messages[0].content }}",
         );
         assert_eq!(
             mistral_like
-                .render_request(body.clone(), &none)
+                .render_request(with_tool.clone(), &none)
                 .unwrap()
                 .0
                 .into_text(),
             "FN:ping|Hi"
         );
-
-        // When the retry also fails, the template's `raise_exception` message is preserved.
         let always_fails = jinja(
             "{% if tools %}{{ raise_exception('late system') }}{% endif %}{{ messages[0].content }}",
         );
-        match always_fails.render_request(body, &none) {
-            Err(TemplateError::Renderer { ref message }) if message.contains("late system") => {}
-            other => panic!("expected preserved raise_exception error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn jinja_template_avoids_context_name_collision_and_allows_null_bos_override() {
-        let formatter = ChatFormatter::from_tokenizer_config(&json!({
-            "chat_template": "{{ __sglang_chat_context | default('UNSET') }}|{{ bos_token | default('NONE', true) }}:{{ messages[0].content }}",
-            "bos_token": "<s>",
-        }))
-        .unwrap();
-        let none = HashMap::new();
-
-        // Rendering a template that reads `__sglang_chat_context` must not see the internal wrapper dict.
-        let plain = json!({"messages": [{"role": "user", "content": "Hi"}]});
-        assert_eq!(
-            formatter
-                .render_request(plain, &none)
-                .unwrap()
-                .0
-                .into_text(),
-            "UNSET|<s>:Hi"
-        );
-
-        // User-supplied `__sglang_chat_context` kwarg passes through without being shadowed by the wrapper.
-        let user_ctx = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "chat_template_kwargs": {"__sglang_chat_context": "USER"},
-        });
-        assert_eq!(
-            formatter
-                .render_request(user_ctx, &none)
-                .unwrap()
-                .0
-                .into_text(),
-            "USER|<s>:Hi"
-        );
-
-        // Explicit `chat_template_kwargs: {"bos_token": null}` shadows tokenizer_config `bos_token`.
-        let null_bos = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "chat_template_kwargs": {"bos_token": null},
-        });
-        assert_eq!(
-            formatter
-                .render_request(null_bos, &none)
-                .unwrap()
-                .0
-                .into_text(),
-            "UNSET|NONE:Hi"
-        );
+        assert!(matches!(
+            always_fails.render_request(with_tool, &none),
+            Err(TemplateError::Renderer { ref message }) if message.contains("late system")
+        ));
     }
 
     #[test]

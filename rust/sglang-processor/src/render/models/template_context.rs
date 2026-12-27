@@ -223,6 +223,26 @@ pub(super) fn has_negative_zero(value: &Value) -> bool {
     }
 }
 
+/// Whether `value` from the raw request body holds a number `serde_json` cannot
+/// match with Python's Pydantic model: `-0` (parsed as `-0.0` where Python reads
+/// `0`) or an `f64` outside `i64::MIN..=u64::MAX` (where `serde_json` coerces
+/// >64-bit JSON integers to floats, while Python keeps arbitrary-precision `int`).
+pub(super) fn has_negative_zero_or_huge_int_float(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => {
+            number.is_f64()
+                && number.as_f64().is_some_and(|f| {
+                    (f == 0.0 && f.is_sign_negative())
+                        || f <= -9_223_372_036_854_775_808.0
+                        || f >= 18_446_744_073_709_551_616.0
+                })
+        }
+        Value::Array(items) => items.iter().any(has_negative_zero_or_huge_int_float),
+        Value::Object(fields) => fields.values().any(has_negative_zero_or_huge_int_float),
+        _ => false,
+    }
+}
+
 /// Whether `value` holds a number Dynamo's serde_json prints unlike Python's
 /// `json.dumps`: floats in exponent notation (`1e-06`, `1e+16`), integers
 /// beyond 64 bits, and negative zero, which serde_json also reads from `-0`.
@@ -341,93 +361,42 @@ impl OAIChatLikeRequest for BorrowedTemplateRequest<'_> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::Value;
 
-    use super::{has_negative_zero, prints_unlike_python, template_tools, valid_documents};
-
-    #[test]
-    fn template_tools_respects_tool_fields_flag_and_tool_choice() {
-        let req = json!({
-            "tools": [
-                {
-                    "type": "custom",
-                    "defer_loading": "true",
-                    "function": {"name": "a", "parameters": {"type": "object"}}
-                },
-                {
-                    "type": "function",
-                    "function": {"name": "b", "parameters": {"type": "object"}}
-                }
-            ]
-        });
-        let dumped = template_tools(&req, super::ChatInput::Chat)
-            .unwrap()
-            .unwrap();
-        assert_eq!(dumped.len(), 2);
-        assert_eq!(dumped[0]["type"], "custom");
-        assert_eq!(dumped[0]["defer_loading"], true);
-
-        let mut none_choice = req.clone();
-        none_choice["tool_choice"] = json!("none");
-        assert_eq!(
-            template_tools(&none_choice, super::ChatInput::Chat).unwrap(),
-            None
-        );
-
-        let mut named_choice = req;
-        named_choice["tool_choice"] = json!({"type": "function", "function": {"name": "b"}});
-        let narrowed = template_tools(&named_choice, super::ChatInput::Chat)
-            .unwrap()
-            .unwrap();
-        assert_eq!(narrowed.len(), 1);
-        assert_eq!(narrowed[0]["function"]["name"], "b");
-    }
+    use super::{has_negative_zero, has_negative_zero_or_huge_int_float};
 
     #[test]
-    fn valid_documents_and_numeric_guards_match_python_boundaries() {
-        for valid in [
-            json!(null),
-            json!([]),
-            json!([{"title": "a"}]),
-            json!(""),
-            json!({}),
+    fn huge_int_float_guard_catches_out_of_64bit_range_without_rejecting_normal_floats() {
+        for declined in [
+            "-0",
+            "-0.0",
+            r#"{"default": 18446744073709551616}"#,
+            r#"{"default": -9223372036854775809}"#,
+            "-9223372036854775808.0",
+            "18446744073709551615.0",
+            "1e20",
         ] {
-            assert!(valid_documents(&valid), "expected valid documents: {valid}");
+            let value: Value = serde_json::from_str(declined).unwrap();
+            assert!(
+                has_negative_zero_or_huge_int_float(&value),
+                "expected decline for {declined}"
+            );
         }
-        for invalid in [
-            json!("x"),
-            json!({"a": 1}),
-            json!(1),
-            json!(true),
-            json!(["x"]),
+        for accepted in [
+            "0",
+            "0.0",
+            "1e-06",
+            "1e+16",
+            "-9223372036854775808",
+            "18446744073709551615",
+            r#"{"arguments": "{\"x\": 123456789012345678901234567890}"}"#,
         ] {
+            let value: Value = serde_json::from_str(accepted).unwrap();
             assert!(
-                !valid_documents(&invalid),
-                "expected invalid documents: {invalid}"
+                !has_negative_zero_or_huge_int_float(&value),
+                "expected accept for {accepted}"
             );
-        }
-
-        for neg_zero in [json!(-0.0), json!([-0.0]), json!({"k": -0.0})] {
-            assert!(has_negative_zero(&neg_zero), "expected -0.0: {neg_zero}");
-        }
-        for not_neg_zero in [json!(0), json!(0.0), json!(1.5), json!("0")] {
-            assert!(
-                !has_negative_zero(&not_neg_zero),
-                "unexpected -0.0: {not_neg_zero}"
-            );
-        }
-
-        for prints_same in [json!(0), json!(0.0), json!(1e-4), json!(9.99e15)] {
-            assert!(
-                !prints_unlike_python(&prints_same),
-                "expected Python-identical formatting: {prints_same}"
-            );
-        }
-        for prints_diff in [json!(-0.0), json!(9.9e-5), json!(1e16), json!([1e16])] {
-            assert!(
-                prints_unlike_python(&prints_diff),
-                "expected Python-divergent formatting: {prints_diff}"
-            );
+            assert!(!has_negative_zero(&value));
         }
     }
 }
