@@ -137,18 +137,10 @@ class ConfigManager:
             hw = cls.get_accelerator_info()
             config = cls._get_raw_config()
             platform_config = config.get("platform", {})
-            for field_name in ("disk_capacity_gb", "memory_capacity_gb"):
-                value = platform_config.get(field_name)
-                if value is not None and value <= 0:
-                    raise ValueError(
-                        f"platform.{field_name} must be positive when set, got {value}"
-                    )
             cls._platform_config = PlatformConfig(
                 device=hw,
-                disk_capacity_gb=platform_config.get("disk_capacity_gb"),
                 disk_read_bandwidth_gb=platform_config.get("disk_read_bandwidth_gb"),
                 disk_write_bandwidth_gb=platform_config.get("disk_write_bandwidth_gb"),
-                memory_capacity_gb=platform_config.get("memory_capacity_gb"),
                 memory_read_bandwidth_gb=platform_config.get(
                     "memory_read_bandwidth_gb"
                 ),

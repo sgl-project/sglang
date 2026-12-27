@@ -1,16 +1,18 @@
-"""Cross-process shared L3 key scoping, global LRU eviction, write visibility, and clock frontier invariants."""
+"""Cross-process shared L3 key store, deployment key scoping, and BLOCKING cross-instance KV reuse invariants."""
 
 from __future__ import annotations
 
 import json
 import multiprocessing as mp
 import os
-import time
+import sys
 from pathlib import Path
 
 import pytest
 import torch
-from sglang_simulator.simulation.manager import ConfigManager, StateManager
+from sglang_simulator.dataset import GenericRequest, SimpleDataset
+from sglang_simulator.simulation.benchmark import BenchmarkConfig
+from sglang_simulator.simulation.manager import ConfigManager
 from sglang_simulator.simulation.sglang.hicache_storage import (
     C_StorageBackendFactory,
     MockHiCacheStorage,
@@ -18,6 +20,12 @@ from sglang_simulator.simulation.sglang.hicache_storage import (
 from sglang_simulator.simulation.sglang.hook_bootstrap import (
     install_simulator_runtime_hooks,
 )
+
+ASSETS = Path(__file__).parent / "assets"
+SGLANG_ROOT = Path(__file__).parents[3]
+if str(SGLANG_ROOT) not in sys.path:
+    sys.path.insert(0, str(SGLANG_ROOT))
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 
 install_simulator_runtime_hooks()
 
@@ -147,31 +155,6 @@ def _child_storage_worker(
         store.close()
 
 
-def _delayed_offline_writer(
-    storage_path: str,
-    cfg: HiCacheStorageConfig,
-    inst_dir: str,
-    ready_event: mp.Event,
-) -> None:
-    os.environ["SGLANG_SIMULATOR_OUTPUT_MODE"] = "OFFLINE"
-    store = MockHiCacheStorage(
-        storage_config=cfg, storage_path=storage_path, default_page_bytes=100
-    )
-    try:
-        StateManager.set_global_clock(0.10)
-        store.on_offline_profile_start(inst_dir)
-        ready_event.set()
-        time.sleep(0.05)
-        with store.scheduled_write(free_at=0.10, bandwidth=1000.0):
-            store.set("coord_page")
-        StateManager.set_global_clock(0.60)
-        store.publish_offline_frontier()
-        store.on_offline_profile_stop()
-    finally:
-        store.close()
-        StateManager.reset()
-
-
 def test_cross_process_live_visibility_and_clear(tmp_path: Path):
     storage_path = str(tmp_path / "shared_l3.sqlite")
     cfg = _make_storage_config()
@@ -214,8 +197,7 @@ def test_legacy_plaintext_key_file_migrates_cleanly(tmp_path: Path):
     try:
         assert isinstance(store, HiCacheStorage)
         assert store.batch_exists(["legacy_k0", "legacy_k1", "legacy_k2"]) == 2
-        assert store.get("legacy_k0") is not None
-        assert store.get("legacy_k2") is None
+        assert store.get("legacy_k0") is not None and store.get("legacy_k2") is None
         dst = torch.zeros(4)
         assert store.batch_get(["legacy_k0", "legacy_k2"], [dst, dst]) == [dst, None]
     finally:
@@ -290,8 +272,7 @@ def test_v2_all_pages_trailing_pages_and_block_groups(tmp_path: Path):
             ]
         )
         res = store.batch_exists_v2(pages, queries)
-        assert res.kv_hit_pages == 6
-        assert res.restorable_prefix_pages == [2, 6]
+        assert res.kv_hit_pages == 6 and res.restorable_prefix_pages == [2, 6]
 
         store.clear()
         store.batch_set_v2(
@@ -355,8 +336,7 @@ def test_rank_suffix_isolation_and_folded_tp_parity(tmp_path: Path):
 
         assert unfolded_r0.set("page_b")
         assert unfolded_r0.exists("page_b")
-        assert not unfolded_r1.exists("page_b")
-        assert not folded_writer.exists("page_b")
+        assert not unfolded_r1.exists("page_b") and not folded_writer.exists("page_b")
 
         assert pp0_store.set("page_pp")
         assert pp0_store.exists("page_pp") and not pp1_store.exists("page_pp")
@@ -394,195 +374,115 @@ def test_unified_key_scheme_shares_across_heterogeneous_folded_tp(tmp_path: Path
             r.close()
 
 
-def test_platform_config_wires_and_validates_disk_and_memory_capacity(
+def test_blocking_mode_cross_instance_shared_l3_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    from benchmark.simulator.bench_runner import SGLangBlockingBenchmarkRunner
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.utils.network import get_free_port_below_ephemeral
+
+    l3_path = tmp_path / "blocking_shared_l3.db"
+    table_path = tmp_path / "replay.json"
+    table_path.write_text(
+        json.dumps(
+            {
+                "[[1025, 0]]": 0.250,
+                "[[1, 1024]]": 0.005,
+                "[[1, 1025]]": 0.005,
+            }
+        ),
+        encoding="utf-8",
+    )
     cfg_path = tmp_path / "sim_config.json"
     cfg_path.write_text(
         json.dumps(
             {
                 "platform": {
                     "accelerator": {"name": "a100_sxm", "hbm_capacity_gb": 80},
-                    "disk_capacity_gb": 2.5,
-                    "memory_capacity_gb": 64.0,
-                }
+                    "disk_read_bandwidth_gb": 64.0,
+                    "disk_write_bandwidth_gb": 16.0,
+                    "memory_read_bandwidth_gb": 64,
+                    "memory_write_bandwidth_gb": 64,
+                    "num_device_per_node": 8,
+                },
+                "predictor": {
+                    "name": "replay",
+                    "database_path": str(table_path),
+                    "miss_strategy": "knn",
+                    "miss_knn_k": 1,
+                },
             }
         ),
         encoding="utf-8",
     )
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
     monkeypatch.setenv("SGLANG_SIMULATOR_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("SGLANG_SIMULATOR_HICACHE_STORAGE_KEYS_PATH", str(l3_path))
     ConfigManager.reset_config_cache()
-    try:
-        platform = ConfigManager.get_platform_config()
-        assert platform.disk_capacity == pytest.approx(2.5e9)
-        assert platform.memory_capacity == pytest.approx(64.0e9)
 
-        cfg_path.write_text(
-            json.dumps(
-                {
-                    "platform": {
-                        "accelerator": {"name": "a100_sxm"},
-                        "disk_capacity_gb": -1,
-                    }
-                }
-            ),
-            encoding="utf-8",
+    def _make_args():
+        return ServerArgs(
+            model_path=str(ASSETS / "qwen3-8b"),
+            port=get_free_port_below_ephemeral(),
+            load_format="dummy",
+            device="cpu",
+            enable_hierarchical_cache=True,
+            hicache_ratio=2,
+            hicache_storage_backend="file",
+            hicache_write_policy="write_through",
+            hicache_storage_prefetch_policy="wait_complete",
+            max_total_tokens=4 * 1024,
+            page_size=256,
+            skip_tokenizer_init=True,
         )
+
+    prefix = [100 + (i % 500) for i in range(1024)]
+    engine_a = SGLangBlockingBenchmarkRunner(
+        _make_args(), output_dir=str(tmp_path / "blk_a")
+    )
+    engine_b = SGLangBlockingBenchmarkRunner(
+        _make_args(), output_dir=str(tmp_path / "blk_b")
+    )
+    bench_cfg = BenchmarkConfig(ignore_request_timestamp=False)
+    try:
+        engine_a.clear_hicache_storage()
+        assert (
+            engine_a.benchmark(
+                bench_cfg,
+                SimpleDataset(
+                    reqs=[
+                        GenericRequest(
+                            token_ids=[*prefix, 9401],
+                            input_length=len(prefix) + 1,
+                            output_length=2,
+                            custom_params={"created_time": 0.0},
+                        )
+                    ]
+                ),
+            )["completed"]
+            == 1
+        )
+        ttft_a = engine_a.get_request_stats()[0]["ttft"]
+
+        assert (
+            engine_b.benchmark(
+                bench_cfg,
+                SimpleDataset(
+                    reqs=[
+                        GenericRequest(
+                            token_ids=[*prefix, 9402],
+                            input_length=len(prefix) + 1,
+                            output_length=2,
+                            custom_params={"created_time": 0.0},
+                        )
+                    ]
+                ),
+            )["completed"]
+            == 1
+        )
+        ttft_b = engine_b.get_request_stats()[0]["ttft"]
+        assert ttft_a >= 0.20 and ttft_b < ttft_a * 0.6
+    finally:
+        engine_b.shutdown()
+        engine_a.shutdown()
         ConfigManager.reset_config_cache()
-        with pytest.raises(ValueError, match="platform.disk_capacity_gb"):
-            ConfigManager.get_platform_config()
-    finally:
-        ConfigManager.reset_config_cache()
-
-
-def test_shared_l3_global_lru_eviction_read_touch_and_oversized_rejection(
-    tmp_path: Path,
-):
-    storage_path = str(tmp_path / "lru_shared.db")
-    tp2_folded = _make_storage_config(tp_rank=0, tp_size=2)
-    tp2_folded._sim_folded_configs = (
-        _make_storage_config(tp_rank=0, tp_size=2),
-        _make_storage_config(tp_rank=1, tp_size=2),
-    )
-
-    inst_a = MockHiCacheStorage(
-        tp2_folded,
-        storage_path=storage_path,
-        max_capacity_bytes=600,
-        default_page_bytes=100,
-    )
-    inst_b = MockHiCacheStorage(
-        tp2_folded,
-        storage_path=storage_path,
-        max_capacity_bytes=600,
-        default_page_bytes=100,
-    )
-    idx = torch.arange(1, dtype=torch.int64)
-    try:
-        assert inst_a.batch_set_v1(["p0", "p1"], idx) == [True, True]
-        assert inst_b.batch_set_v1(["p2"], idx) == [True]
-        assert inst_a.get_used_bytes() == 600
-
-        assert inst_b.batch_get_v1(["p0"], idx) == [True]
-        assert inst_a.batch_set_v1(["p3"], idx) == [True]
-        assert inst_b.get_used_bytes() == 600
-        assert inst_b.exists("p0") and not inst_b.exists("p1")
-        assert inst_b.exists("p2") and inst_b.exists("p3")
-
-        oversized_val = torch.empty(350, dtype=torch.uint8, device="meta")
-        assert not inst_a.set("too_big", oversized_val)
-        assert inst_b.get_used_bytes() == 600
-        assert inst_b.exists("p0") and inst_b.exists("p2") and inst_b.exists("p3")
-    finally:
-        inst_a.close()
-        inst_b.close()
-
-
-def test_serialized_write_ready_at_and_snapshot_restore(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
-    storage_path = str(tmp_path / "write_timing.db")
-    cfg = _make_storage_config()
-    writer = MockHiCacheStorage(
-        cfg,
-        storage_path=storage_path,
-        max_capacity_bytes=300,
-        default_page_bytes=100,
-    )
-    reader = MockHiCacheStorage(
-        cfg,
-        storage_path=storage_path,
-        max_capacity_bytes=300,
-        default_page_bytes=100,
-    )
-    idx = torch.arange(2, dtype=torch.int64)
-    try:
-        StateManager.set_global_clock(1.00)
-        with writer.scheduled_write(free_at=0.0, bandwidth=1000.0) as s1:
-            assert writer.batch_set_v1(["w0", "w1"], idx) == [True, True]
-        assert s1.free_at == pytest.approx(1.20)
-
-        StateManager.set_global_clock(1.05)
-        with writer.scheduled_write(free_at=s1.free_at, bandwidth=1000.0) as s2:
-            assert writer.batch_set_v1(["w2"], idx[:1]) == [True]
-        assert s2.free_at == pytest.approx(1.30)
-
-        for ts, expected in ((1.09, 0), (1.10, 1), (1.25, 2), (1.30, 3)):
-            StateManager.set_global_clock(ts)
-            assert reader.batch_exists(["w0", "w1", "w2"]) == expected
-
-        # Re-writing an already-visible page preserves its earlier ready_at.
-        with writer.scheduled_write(free_at=5.0, bandwidth=1000.0):
-            assert writer.set("w0")
-        assert reader.exists("w0")
-
-        writer.on_offline_profile_stop()
-        StateManager.set_global_clock(0.0)
-        assert reader.batch_exists(["w0", "w1", "w2"]) == 3
-
-        # Snapshot/restore preserves both residency and LRU recency order.
-        snapshot = MockHiCacheStorage.snapshot_state(storage_path)
-        assert writer.set("trial_evicts_w1")
-        assert not reader.exists("w1")
-
-        MockHiCacheStorage.restore_state(storage_path, snapshot)
-        assert reader.batch_exists(["w0", "w1", "w2"]) == 3
-        assert writer.set("post_restore")
-        assert reader.exists("w0") and not reader.exists("w1")
-    finally:
-        writer.close()
-        reader.close()
-        StateManager.reset()
-
-
-def test_offline_pass_coordination_synchronizes_clocks_and_excludes_barrier_sleep(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
-    storage_path = str(tmp_path / "frontier_sync.db")
-    cfg = _make_storage_config()
-    inst_writer = str(tmp_path / "inst_writer")
-    inst_reader = str(tmp_path / "inst_reader")
-
-    ctx = mp.get_context("fork")
-    ready_ev = ctx.Event()
-    writer_proc = ctx.Process(
-        target=_delayed_offline_writer,
-        args=(storage_path, cfg, inst_writer, ready_ev),
-    )
-
-    reader: MockHiCacheStorage | None = None
-    try:
-        with MockHiCacheStorage.offline_pass_coordination(
-            storage_path, {inst_writer: 0.10, inst_reader: 0.50}
-        ):
-            writer_proc.start()
-            assert ready_ev.wait(timeout=10)
-
-            reader = MockHiCacheStorage(
-                cfg, storage_path=storage_path, default_page_bytes=100
-            )
-            StateManager.set_global_clock(0.50)
-            reader.on_offline_profile_start(inst_reader)
-            tick_start = time.time()
-            StateManager.set_last_real_time_ts(tick_start)
-
-            reader.wait_for_offline_frontier(timeout_s=10.0)
-            after_wait = time.time()
-
-            assert reader.exists("coord_page")
-            assert StateManager._prediction_time_since_tick > 0.01
-            assert StateManager.elapsed_without_prediction(after_wait) < (
-                after_wait - tick_start
-            )
-            reader.on_offline_profile_stop()
-            writer_proc.join(timeout=10)
-            assert writer_proc.exitcode == 0
-    finally:
-        if writer_proc.is_alive():
-            writer_proc.terminate()
-            writer_proc.join(timeout=5)
-        if reader is not None:
-            reader.close()
-        StateManager.reset()

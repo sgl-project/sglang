@@ -19,7 +19,6 @@ from sglang_simulator.simulation.sglang.forward_timing import (
     SIM_PP_TIMING_KEY,
     ForwardTiming,
 )
-from sglang_simulator.simulation.sglang.hicache_storage import get_controller_storage
 from sglang_simulator.simulation.sglang.parallel import is_pp_rank_zero
 from sglang_simulator.simulation.sglang.req_stats_manager import request_stats_manager
 from sglang_simulator.simulation.sglang.speculative import (
@@ -781,11 +780,6 @@ class C_SchedulerHook(BaseHook):
                         max(StateManager.get_global_clock(), next_created_time + 1e-6)
                     )
                     StateManager.set_last_real_time_ts(now)
-            controller = getattr(
-                getattr(scheduler, "tree_cache", None), "cache_controller", None
-            )
-            if (store := get_controller_storage(controller)) is not None:
-                store.publish_offline_frontier()
 
         def wrapped_get_new_batch_prefill(self, *args, **kwargs):
             start = time.perf_counter()
@@ -1001,22 +995,14 @@ class C_SchedulerHook(BaseHook):
         def override_profile(self, req, *args, **kwargs):
             runner = self.tp_worker.model_runner
             predictor = runner.simulation_predictor
-            was_active = C_SchedulerHook.REQ_DISPATCHER.profile_active
-            # SGLangBenchmarkRunner invokes start_profile() to both start and
-            # flush a pass, while HTTP serving pairs START_PROFILE/STOP_PROFILE.
-            is_starting = req.req_type.name == "START_PROFILE" and not was_active
-            if not is_starting and hasattr(self, "_process_hicache_events"):
-                # Drain final-batch D2H -> L3 backups at the pass completion
-                # clock before StateManager resets the virtual clock.
-                self._process_hicache_events(should_retry_storage_prefetch=False)
-                self._process_hicache_events(should_retry_storage_prefetch=False)
+            is_start_profile = req.req_type.name == "START_PROFILE"
             stats: list[RequestStats] = []
             output_dir = Envs.output_dir()
             error = None
 
             if is_pp_rank_zero():
                 for item in request_stats_manager.get_all_req_stats():
-                    if item.rid and item.input_length > 0 and item.gen_token_latencies:
+                    if item.rid is not None and item.input_length > 0:
                         stats.append(item)
 
                 iterations = C_SchedulerHook.ITERATION_STATS
@@ -1069,25 +1055,15 @@ class C_SchedulerHook(BaseHook):
                         error = str(exc)
 
             result = {"total_request": len(stats), "output_directory": output_dir}
-            controller = getattr(
-                getattr(self, "tree_cache", None), "cache_controller", None
-            )
-            store = get_controller_storage(controller)
-            if controller is not None:
-                controller.sim_disk_write_free_at = 0.0
-                if not is_starting and store is not None:
-                    store.on_offline_profile_stop()
             runner.simulation_ready_at = 0.0
             StateManager.reset()
-            if is_starting and store is not None:
-                store.on_offline_profile_start(output_dir)
             StateManager.set_last_flush_time_ts(time.time())
             request_stats_manager.reset()
             C_SchedulerHook.ITERATION_STATS.clear()
             C_SchedulerHook.PP_STAGE_PREDICTOR_METRICS = None
             C_SchedulerHook.TOTAL_PREDICTOR_TIME_COST = 0
             C_SchedulerHook.REQ_DISPATCHER.reset()
-            C_SchedulerHook.REQ_DISPATCHER.profile_active = is_starting
+            C_SchedulerHook.REQ_DISPATCHER.profile_active = is_start_profile
             if predictor is not None:
                 predictor.reset_metrics()
 

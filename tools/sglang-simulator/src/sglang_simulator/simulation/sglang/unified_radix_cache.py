@@ -1,5 +1,4 @@
 from sglang_simulator.hook import BaseHook
-from sglang_simulator.simulation.sglang.hicache_storage import get_controller_storage
 
 
 class C_UnifiedRadixCacheHook(BaseHook):
@@ -30,8 +29,6 @@ class C_UnifiedRadixCacheHook(BaseHook):
             # Unified allocates host pages while draining its scheduler-side
             # control queues. Process those newly admitted reads immediately.
             handle_pending_operations(controller)
-            if (store := get_controller_storage(controller)) is not None:
-                store.publish_offline_frontier()
             return result
 
         target.check_hicache_events = wrapped_check_hicache_events

@@ -4,14 +4,8 @@ from typing import Optional
 
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager import ConfigManager, Envs, StateManager
-from sglang_simulator.simulation.sglang.hicache_storage import get_controller_storage
 from sglang_simulator.simulation.sglang.parallel import iter_folded_parallel_layouts
 from sglang_simulator.simulation.sglang.req_stats_manager import request_stats_manager
-
-
-def _wait_for_shared_l3_frontier(controller) -> None:
-    if (store := get_controller_storage(controller)) is not None:
-        store.wait_for_offline_frontier()
 
 
 class C_HiCacheController(BaseHook):
@@ -47,7 +41,6 @@ class C_HiCacheController(BaseHook):
 
         def wrapped_init(self, *args, **kwargs):
             self.sim_prefetch_buffer = Queue()
-            self.sim_disk_write_free_at = 0.0
             self.sim_last_prefetch_wall_ts = None
             result = original_init(self, *args, **kwargs)
             # The real IO thread normally creates this queue. The simulator
@@ -81,11 +74,6 @@ class C_HiCacheController(BaseHook):
         def handle_backup_operation(self):
             if not self.enable_storage:
                 return
-            disk_write_bw = (
-                C_HiCacheController.DISK_WRITE_BANDWIDTH_BYTES
-                if C_HiCacheController.DISK_WRITE_BANDWIDTH_BYTES is not None
-                else ConfigManager.get_platform_config().disk_write_bandwidth
-            )
             while True:
                 try:
                     operation = self.backup_queue.get(block=False)
@@ -95,24 +83,11 @@ class C_HiCacheController(BaseHook):
                     if not self.backup_skip or getattr(
                         operation, "pool_transfers", None
                     ):
-                        if (store := get_controller_storage(self)) is not None:
-                            with store.scheduled_write(
-                                free_at=self.sim_disk_write_free_at,
-                                bandwidth=disk_write_bw,
-                            ) as schedule:
-                                self._page_backup_or_log(operation)
-                            self.sim_disk_write_free_at = schedule.free_at
-                        else:
-                            self._page_backup_or_log(operation)
+                        self._page_backup_or_log(operation)
                     self.ack_backup_queue.put(operation)
 
                 except Empty:
                     return
-
-        def _touch_prefetched_pages(self, operation) -> None:
-            if (store := get_controller_storage(self)) is not None:
-                completed_pages = int(operation.completed_tokens) // self.page_size
-                store.touch_operation(operation, completed_pages)
 
         def _has_inflight_prefetch(self) -> bool:
             if not self.prefetch_queue.empty():
@@ -234,7 +209,6 @@ class C_HiCacheController(BaseHook):
                         remain_dur = 0
                     else:
                         operation.completed_tokens = int(storage_hit_count)
-                        _touch_prefetched_pages(self, operation)
                         operation.mark_terminate()
                         remain_dur -= prefetch_dur
                         setattr(self, "chunked_prefetch_operation", None)
@@ -294,7 +268,6 @@ class C_HiCacheController(BaseHook):
                         operation.completed_tokens = int(
                             storage_hit_count // self.page_size * self.page_size
                         )
-                        _touch_prefetched_pages(self, operation)
                         operation.mark_terminate()
                         remain_dur -= prefetch_dur
 
@@ -332,7 +305,6 @@ class C_HiCacheController(BaseHook):
             return result
 
         def wrapped_storage_hit_query(self, operator):
-            _wait_for_shared_l3_frontier(self)
             result = original_storage_hit_query(self, operator)
             # hash_value, storage_query_count = result
             req_stats = request_stats_manager.get_req_stats(operator.request_id)
@@ -365,7 +337,6 @@ class C_HiCacheController(BaseHook):
                 primary._sim_folded_configs = tuple(lane_configs)
             return primary
 
-        target.sim_disk_write_free_at = 0.0
         target.sim_last_prefetch_wall_ts = None
         target.__init__ = wrapped_init
         target.prefetch_thread_func = override_prefetch_thread_func
@@ -421,7 +392,6 @@ class C_HybridCacheController(BaseHook):
             return result
 
         def wrapped_storage_hit_query(self, operator):
-            _wait_for_shared_l3_frontier(self)
             result = original_storage_hit_query(self, operator)
             req_stats = request_stats_manager.get_req_stats(operator.request_id)
             req_stats.recv_storage_hit_len = result[1]
@@ -430,7 +400,6 @@ class C_HybridCacheController(BaseHook):
         def _parked_worker(self, *args, **kwargs):
             self.storage_stop_event.wait()
 
-        target.sim_disk_write_free_at = 0.0
         target.sim_last_prefetch_wall_ts = None
         target.__init__ = wrapped_init
         target._storage_hit_query = wrapped_storage_hit_query
