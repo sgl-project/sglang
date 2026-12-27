@@ -9,7 +9,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
     StagingBuffer,
     _fused_gather_to_staging_kernel,
 )
-from sglang.srt.disaggregation.nixl.transport import NixlHandle, StridedRun
+from sglang.srt.disaggregation.nixl.transport import NixlTransferError, StridedRun
 from sglang.srt.runtime_context import get_device
 from sglang.srt.utils import device_stream_context
 
@@ -30,12 +30,6 @@ def _gather_is_aligned_16(
     )
 
 
-def _raise_failure(handle: NixlHandle, error_msg: str):
-    if handle.error is not None:
-        raise handle.error
-    raise RuntimeError(error_msg)
-
-
 def packed_page_indices(*, num_tensors, dst_pages, dst_num_slots):
     """Prepped-dlist indices of one batch: the gather leaves tensor t's j-th page in
     buffer slot t * len(dst_pages) + j; decode slot = tensor * dst_num_slots + page."""
@@ -49,12 +43,9 @@ def packed_page_indices(*, num_tensors, dst_pages, dst_num_slots):
 
 
 class PackedKVSender:
-    def __init__(
-        self, *, transport, layout, gpu_id, size_bytes, register_memory, await_handles
-    ):
+    def __init__(self, *, transport, layout, gpu_id, size_bytes, register_memory):
         self.transport = transport
         self.gpu_id = gpu_id
-        self.await_handles = await_handles
         # Transfers are built from cached dlists by index, as the unpacked path does:
         # initialize_xfer over raw descriptors costs tens of ms of CPU per batch.
         # The transport keeps them under names prefixed with `layout`, one per worker.
@@ -68,7 +59,6 @@ class PackedKVSender:
         self._buffer_key = register_memory(
             self.buffer.get_ptr(), self.buffer.get_size()
         )
-        self.inflight = None
         self._src_pointers: dict[tuple[int, ...], torch.Tensor] = {}
 
     def _gather(
@@ -150,17 +140,6 @@ class PackedKVSender:
             self.transport.prepare(remote=remote, layout=layout, runs=runs)
         return layout
 
-    def _wait(self, *, raise_on_failure=True):
-        if self.inflight is None:
-            return
-        settled, failed = self.await_handles([self.inflight], failure_seen=False)
-        if not settled:
-            # Keep the handle: subsequent requests must not overwrite NIC input.
-            raise RuntimeError("NIXL packed transfer has not settled")
-        self.inflight = None
-        if failed and raise_on_failure:
-            raise RuntimeError("NIXL packed transfer failed")
-
     def send(
         self,
         *,
@@ -175,13 +154,14 @@ class PackedKVSender:
         page_size,
         head_offset_bytes,
         dst_num_slots,
-        handles,
     ):
         # The gather fills src-shaped bytes; the descriptors address dst-shaped ones.
         if len(src_pages) != len(dst_pages) or len(src_ptrs) != len(dst_keys):
             raise ValueError("NIXL packed transfer requires paired pages and tensors")
         if not len(src_pages):
             return
+        if self.buffer.nixl_poisoned:
+            raise RuntimeError("NIXL packed buffer is unsafe to reuse")
         pages_per_batch = self.buffer.get_size() // (len(src_ptrs) * dst_page_bytes)
         if pages_per_batch == 0:
             raise ValueError(
@@ -193,11 +173,7 @@ class PackedKVSender:
         dst_layout = self._dst_layout(
             remote, target, dst_keys, dst_page_bytes, dst_num_slots
         )
-        # A handle left by an earlier send that failed belongs to that room: wait
-        # until it no longer reads the buffer, but do not fail this room for it.
-        self._wait(raise_on_failure=False)
         for start in range(0, len(src_pages), pages_per_batch):
-            self._wait()
             end = min(start + pages_per_batch, len(src_pages))
             self._gather(
                 src_ptrs=src_ptrs,
@@ -212,19 +188,14 @@ class PackedKVSender:
                 dst_pages=dst_pages[start:end],
                 dst_num_slots=dst_num_slots,
             )
-            # No notification: the transfer worker announces the chunk once its handles settle.
-            (handle,) = self.transport.write_prepared(
-                src_layout=src_layout,
-                src_indices=src_indices,
-                remote=remote,
-                dst_layout=dst_layout,
-                dst_indices=dst_indices,
-            )
-            if handle.xfer is None:
-                _raise_failure(handle, "Failed to create NIXL packed transfer")
-            self.inflight = handle
-            # Let the caller settle posted writes if a later batch fails.
-            handles.append(handle)
-            if handle.result is not None:
-                _raise_failure(handle, "Failed to post NIXL packed transfer")
-        self._wait()
+            try:
+                self.transport.write_prepared(
+                    src_layout=src_layout,
+                    src_indices=src_indices,
+                    remote=remote,
+                    dst_layout=dst_layout,
+                    dst_indices=dst_indices,
+                )
+            except NixlTransferError:
+                self.buffer.nixl_poisoned = True
+                raise
