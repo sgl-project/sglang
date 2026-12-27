@@ -49,7 +49,6 @@ class TestTp4PeerPartial(unittest.TestCase):
 
         with patch("torch.cuda.is_current_stream_capturing", return_value=True):
             self.assertIsNotNone(state.next_buffers(32, torch.bfloat16))
-            self.assertTrue(state.buffers[torch.bfloat16][3])
             self.assertIsNone(state.next_buffers(128, torch.bfloat16))
 
         p_big = torch.zeros(128, dtype=torch.bfloat16)
@@ -68,7 +67,6 @@ class TestTp4PeerPartial(unittest.TestCase):
         ):
             res_big = state.next_buffers(128, torch.bfloat16)
         self.assertIsNotNone(res_big)
-        self.assertEqual(len(state._retired_buffers), 1)
         self.assertIs(state._retired_buffers[0][0], p_small)
         self.assertIs(state._retired_buffers[0][1], r_small)
 

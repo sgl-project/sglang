@@ -425,25 +425,20 @@ def _all_peer_signals_delivered(memops, group, rank: int, world_size: int) -> bo
     """Verify stream writes from every rank arrive in every other rank's IPC memory."""
     import time
 
-    probe = None
-    peers = None
     local_error = None
     try:
         probe = ipc_shareable_zeros(world_size, dtype=torch.int32)
         peers = _open_all_peers(probe, group, rank, world_size)
+        torch.cuda.synchronize()
+        stream = torch.cuda.Stream()
+        for r in range(world_size):
+            if r != rank:
+                memops.write(
+                    stream, peers[r][rank : rank + 1], _PEER_SIGNAL_PROBE_VALUE
+                )
     except Exception as e:
+        # Every rank must join the vote, including one that failed to signal.
         local_error = e
-    if local_error is None:
-        try:
-            torch.cuda.synchronize()
-            stream = torch.cuda.Stream()
-            for r in range(world_size):
-                if r != rank:
-                    memops.write(
-                        stream, peers[r][rank : rank + 1], _PEER_SIGNAL_PROBE_VALUE
-                    )
-        except Exception as e:
-            local_error = e
     delivered = False
     deadline = time.monotonic() + _PEER_SIGNAL_TIMEOUT_S
     while local_error is None and time.monotonic() < deadline:
