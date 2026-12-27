@@ -13,6 +13,7 @@
 # ==============================================================================
 from __future__ import annotations
 
+import copy
 import dataclasses
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
@@ -62,6 +63,11 @@ def _media_payload_len(item: Any) -> int:
     return 0
 
 
+def _parallel_sample_count(obj: Union[GenerateReqInput, EmbeddingReqInput]) -> int:
+    # Only normalized generation requests carry this field.
+    return getattr(obj, "parallel_sample_num", 1)
+
+
 def _summarize_multimodal(
     obj: Union[GenerateReqInput, EmbeddingReqInput],
 ) -> Dict[str, Dict[str, int]]:
@@ -70,7 +76,7 @@ def _summarize_multimodal(
     summary: Dict[str, Dict[str, int]] = {}
     # Normalization repeats the media lists once per parallel sample; count what
     # the client sent.
-    num_samples = getattr(obj, "parallel_sample_num", 1)
+    num_samples = _parallel_sample_count(obj)
     for value, modality in (
         (obj.image_data, "image"),
         (obj.video_data, "video"),
@@ -237,15 +243,28 @@ class RequestLogger:
                 head = budget // 2
                 ids = ids[:head] + ids[-(budget - head) :]
             per_row = budget // len(ids) if budget is not None else None
-            decoded = [decode(row, per_row) for row in ids]
+            # Parallel sampling repeats references to the same rows. Reuse a
+            # preview only within this record, after fixing the per-row budget.
+            if _parallel_sample_count(obj) > 1:
+                previews = {}
+                decoded = []
+                for row in ids:
+                    key = id(row)
+                    if key not in previews:
+                        previews[key] = decode(row, per_row)
+                    decoded.append(previews[key])
+            else:
+                decoded = [decode(row, per_row) for row in ids]
             if omitted:
                 decoded.insert(head, "...")
         else:
             decoded = decode(ids, budget)
 
-        # Tokenization (including multimodal processing) still owns the request.
-        # A truncated logging preview must never become its inference text.
-        return dataclasses.replace(obj, text=decoded)
+        # Keep the sampling count for media summaries without replacing the
+        # inference request's text. dataclasses.replace drops normalized state.
+        preview = copy.copy(obj)
+        preview.text = decoded
+        return preview
 
     def log_openai_received_request(
         self,
