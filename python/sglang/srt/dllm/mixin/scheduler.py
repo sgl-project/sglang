@@ -58,9 +58,15 @@ class SchedulerDllmMixin:
             abort=self._abort_dllm_req,
         )
 
-    def _abort_dllm_req(self: Scheduler, req: Req) -> None:
+    def _abort_dllm_req(
+        self: Scheduler, req: Req, recv_req: Optional[AbortReq] = None
+    ) -> None:
         req.dllm_block = None
-        self.request_retirer.abort(req)
+        # Without the initiator's reason (a timeout's 503) the tokenizer falls
+        # back to a generic abort.
+        self.request_retirer.abort(
+            req, finished_reason=recv_req and recv_req.finished_reason
+        )
         logger.debug(f"Abort dLLM queued request. {req.rid=}")
 
     def validate_dllm_request(self: Scheduler, req: Req) -> Optional[str]:
@@ -562,7 +568,7 @@ class DllmManager:
     def __init__(
         self,
         dllm_config: Optional[DllmConfig],
-        abort: Callable[[Req], None],
+        abort: Callable[[Req, AbortReq], None],
     ):
         self.dllm_config = dllm_config
         self.waiting_queue = IndexedReqList(ListKind.DLLM, abort=self._abort)
@@ -638,4 +644,4 @@ class DllmManager:
 
     def _abort(self, recv_req: AbortReq) -> None:
         for req in [r for r in self.waiting_queue if recv_req.matches(r.rid)]:
-            self._abort_one(req)
+            self._abort_one(req, recv_req)
