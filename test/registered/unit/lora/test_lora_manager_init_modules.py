@@ -252,5 +252,77 @@ class TestAttentionGateTargets(CustomTestCase):
         )
 
 
+class TestFusedQkvAPartialTargets(CustomTestCase):
+    PREFIX = "base_model.model.model.layers.0.self_attn."
+
+    def _adapter(self, target_modules):
+        return LoRAAdapter(
+            uid="fused-qkv-a",
+            config=LoRAConfig.from_dict(
+                dict(
+                    peft_type="LORA",
+                    r=4,
+                    lora_alpha=8,
+                    target_modules=target_modules,
+                )
+            ),
+            base_hf_config=SimpleNamespace(
+                num_hidden_layers=1,
+                hidden_size=64,
+                q_lora_rank=32,
+                kv_lora_rank=16,
+                qk_rope_head_dim=8,
+            ),
+            load_config=None,
+            lora_backend=None,
+        )
+
+    def test_q_a_only_pads_the_kv_a_half_to_its_own_output_width(self):
+        """An adapter targeting only q_a_proj must fill the fused B buffer's
+        kv_a rows (kv_lora_rank + qk_rope_head_dim), not duplicate q's width."""
+        r, hidden, q_out, kv_out = 4, 64, 32, 24
+        q_a, q_b = torch.randn(r, hidden), torch.randn(q_out, r)
+        adapter = self._adapter(["q_a_proj"])
+        adapter.initialize_weights_from_tensors(
+            {
+                self.PREFIX + "q_a_proj.lora_A.weight": q_a,
+                self.PREFIX + "q_a_proj.lora_B.weight": q_b,
+            }
+        )
+        weights = adapter.layers[0].weights
+        fused_a = self.PREFIX + "fused_qkv_a_proj_with_mqa.lora_A.weight"
+        fused_b = self.PREFIX + "fused_qkv_a_proj_with_mqa.lora_B.weight"
+        self.assertEqual(set(weights), {fused_a, fused_b})
+        torch.testing.assert_close(
+            weights[fused_a], torch.cat((q_a, torch.zeros_like(q_a)))
+        )
+        torch.testing.assert_close(
+            weights[fused_b], torch.cat((q_b, torch.zeros(kv_out, r)))
+        )
+
+    def test_kv_a_only_fuses_with_zero_q_a_rows(self):
+        """An adapter targeting only kv_a_proj_with_mqa must still normalize to
+        fused_qkv_a_proj_with_mqa instead of keeping a key no buffer matches."""
+        r, hidden, q_out, kv_out = 4, 64, 32, 24
+        kv_a, kv_b = torch.randn(r, hidden), torch.randn(kv_out, r)
+        adapter = self._adapter(["kv_a_proj_with_mqa"])
+        adapter.initialize_weights_from_tensors(
+            {
+                self.PREFIX + "kv_a_proj_with_mqa.lora_A.weight": kv_a,
+                self.PREFIX + "kv_a_proj_with_mqa.lora_B.weight": kv_b,
+            }
+        )
+        weights = adapter.layers[0].weights
+        fused_a = self.PREFIX + "fused_qkv_a_proj_with_mqa.lora_A.weight"
+        fused_b = self.PREFIX + "fused_qkv_a_proj_with_mqa.lora_B.weight"
+        self.assertEqual(set(weights), {fused_a, fused_b})
+        torch.testing.assert_close(
+            weights[fused_a], torch.cat((torch.zeros_like(kv_a), kv_a))
+        )
+        torch.testing.assert_close(
+            weights[fused_b], torch.cat((torch.zeros(q_out, r), kv_b))
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
