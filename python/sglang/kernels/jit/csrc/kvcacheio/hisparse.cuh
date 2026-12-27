@@ -359,6 +359,10 @@ __device__ __forceinline__ int32_t resolve_selected_token(const int32_t* top_k, 
 // copy_cache_planned_kernel. SkipIO elides only the KV byte movement (timing
 // probe or plan-only replay). PassThroughDeviceLocs preserves pool-resident
 // positions; LateBoundHostBase reads the host address and byte stride on device.
+// HasRetrieveMask enables StrideKV per-row reuse masking: rows with
+// retrieve_row_mask[bid] == 0 skip LRU/host IO and copy cached_device_locs[rid]
+// (plus cached_topk_blocks[rid] when TopKIsBlocks), while active retrieve rows
+// persist their resolved slots into cached_device_locs[rid].
 template <
     int BLOCK_SIZE,
     int NUM_TOP_K,
@@ -371,6 +375,7 @@ template <
     bool SkipIO,
     bool PassThroughDeviceLocs,
     bool LateBoundHostBase,
+    bool HasRetrieveMask,
     typename SeqLensT,
     typename ReqPoolIndicesT>
 __global__ void load_cache_to_device_buffer_kernel(
@@ -405,7 +410,15 @@ __global__ void load_cache_to_device_buffer_kernel(
     int64_t* __restrict__ miss_src_out,
     int32_t* __restrict__ miss_dst_out,
     int32_t* __restrict__ miss_count_out,
-    int64_t plan_stride) {
+    int64_t plan_stride,
+    const uint8_t* __restrict__ retrieve_row_mask,
+    const int32_t* __restrict__ stride_window_offset,
+    int32_t* __restrict__ cached_device_locs,
+    int64_t cached_device_locs_stride,
+    int64_t out_width,
+    int32_t* __restrict__ cached_topk_blocks,
+    int64_t cached_topk_blocks_stride,
+    int32_t* __restrict__ top_k_blocks_out) {
   static_assert(!IsDsv4Layout || IsMLA, "DSv4 page-padded layout is K-only (MLA).");
   static_assert(SPARSE_BLOCK_SIZE > 0, "SPARSE_BLOCK_SIZE must be positive.");
   // Cache residency and LRU replacement remain token-granular even when the
@@ -425,7 +438,8 @@ __global__ void load_cache_to_device_buffer_kernel(
   // CUDA graph pads the batch to a captured size. Keep padded output rows
   // invalid without a separate fill kernel.
   if (bid >= num_real_reqs[0]) {
-    for (int i = tid; i < NUM_TOP_K_TOKENS; i += BLOCK_SIZE) {
+    const int fill_width = HasRetrieveMask ? static_cast<int>(out_width) : NUM_TOP_K_TOKENS;
+    for (int i = tid; i < fill_width; i += BLOCK_SIZE) {
       req_top_k_device_locs[i] = -1;
     }
     return;
@@ -441,6 +455,38 @@ __global__ void load_cache_to_device_buffer_kernel(
   // Calculate offsets for this request
   const int32_t* req_top_k = top_k + bid * top_k_stride;
 
+  if constexpr (HasRetrieveMask) {
+    if (retrieve_row_mask[bid] == 0) {
+      const int32_t* req_cached_locs = cached_device_locs + rid * cached_device_locs_stride;
+      for (int i = tid; i < static_cast<int>(out_width); i += BLOCK_SIZE) {
+        req_top_k_device_locs[i] = req_cached_locs[i];
+      }
+      if constexpr (TopKIsBlocks) {
+        if (cached_topk_blocks != nullptr && top_k_blocks_out != nullptr) {
+          const int32_t* req_cached_blks = cached_topk_blocks + rid * cached_topk_blocks_stride;
+          int32_t* req_top_k_out = top_k_blocks_out + bid * top_k_stride;
+          for (int i = tid; i < NUM_TOP_K; i += BLOCK_SIZE) {
+            req_top_k_out[i] = req_cached_blks[i];
+          }
+        }
+      }
+      if constexpr (RecordMissPlan) {
+        if (tid == 0) {
+          miss_count_out[bid] = 0;
+        }
+      }
+      return;
+    }
+    if constexpr (TopKIsBlocks) {
+      if (cached_topk_blocks != nullptr) {
+        int32_t* req_cached_blks = cached_topk_blocks + rid * cached_topk_blocks_stride;
+        for (int i = tid; i < NUM_TOP_K; i += BLOCK_SIZE) {
+          req_cached_blks[i] = req_top_k[i];
+        }
+      }
+    }
+  }
+
   const int64_t buffer_offset = rid * buffer_stride_0;
   int32_t* req_device_buffer_tokens = device_buffer_tokens + buffer_offset;
   const int32_t* req_device_buffer_locs = device_buffer_locs + buffer_offset;
@@ -451,6 +497,7 @@ __global__ void load_cache_to_device_buffer_kernel(
   // Fast path: short sequences have all tokens in the device buffer in order.
   if (!PassThroughDeviceLocs && seq_len <= HOT_BUFFER_SIZE) {
     const int count = (seq_len < NUM_TOP_K_TOKENS) ? static_cast<int>(seq_len) : NUM_TOP_K_TOKENS;
+    int32_t* req_cached_locs = HasRetrieveMask ? (cached_device_locs + rid * cached_device_locs_stride) : nullptr;
     for (int i = tid; i < NUM_TOP_K_TOKENS; i += BLOCK_SIZE) {
       int32_t device_loc = -1;
       const int32_t token_pos = resolve_selected_token<SPARSE_BLOCK_SIZE, TopKIsBlocks>(req_top_k, i);
@@ -462,6 +509,15 @@ __global__ void load_cache_to_device_buffer_kernel(
         device_loc = req_device_buffer_locs[token_pos];
       }
       req_top_k_device_locs[i] = device_loc;
+      if constexpr (HasRetrieveMask) {
+        req_cached_locs[i] = device_loc;
+      }
+    }
+    if constexpr (HasRetrieveMask) {
+      for (int i = NUM_TOP_K_TOKENS + tid; i < static_cast<int>(out_width); i += BLOCK_SIZE) {
+        req_top_k_device_locs[i] = -1;
+        req_cached_locs[i] = -1;
+      }
     }
     // Short sequences load nothing from host: an empty miss plan for this request.
     if constexpr (RecordMissPlan) {
@@ -510,7 +566,12 @@ __global__ void load_cache_to_device_buffer_kernel(
   }
   __syncthreads();
 
-  const int newest_slot = HOT_BUFFER_SIZE;
+  int newest_slot = HOT_BUFFER_SIZE;
+  if constexpr (HasRetrieveMask) {
+    if (stride_window_offset != nullptr) {
+      newest_slot += stride_window_offset[bid];
+    }
+  }
   const int32_t newest_token = seq_len - 1;
 
   // Insert top-k tokens into shared-memory hash table.
@@ -696,6 +757,16 @@ __global__ void load_cache_to_device_buffer_kernel(
       miss_count_out[bid] = total_misses;
     }
   }
+  if constexpr (HasRetrieveMask) {
+    int32_t* req_cached_locs = cached_device_locs + rid * cached_device_locs_stride;
+    for (int i = tid; i < NUM_TOP_K_TOKENS; i += BLOCK_SIZE) {
+      req_cached_locs[i] = req_top_k_device_locs[i];
+    }
+    for (int i = NUM_TOP_K_TOKENS + tid; i < static_cast<int>(out_width); i += BLOCK_SIZE) {
+      req_top_k_device_locs[i] = -1;
+      req_cached_locs[i] = -1;
+    }
+  }
   // Write back LRU order: evictables at front (LRU), hits at back (MRU).
   {
     const int total_evictable = HOT_BUFFER_SIZE - s_total_hits;
@@ -766,7 +837,8 @@ template <
     bool RecordMissPlan,
     bool SkipIO,
     bool PassThroughDeviceLocs,
-    bool LateBoundHostBase>
+    bool LateBoundHostBase,
+    bool HasRetrieveMask>
 void load_cache_to_device_buffer(
     tvm::ffi::TensorView top_k,
     tvm::ffi::TensorView device_buffer_tokens,
@@ -787,7 +859,12 @@ void load_cache_to_device_buffer(
     int64_t item_size_bytes,
     tvm::ffi::TensorView miss_src_out,
     tvm::ffi::TensorView miss_dst_out,
-    tvm::ffi::TensorView miss_count_out) {
+    tvm::ffi::TensorView miss_count_out,
+    tvm::ffi::TensorView retrieve_row_mask,
+    tvm::ffi::TensorView stride_window_offset,
+    tvm::ffi::TensorView cached_device_locs,
+    tvm::ffi::TensorView cached_topk_blocks,
+    tvm::ffi::TensorView top_k_blocks_out) {
   using namespace host;
 
   constexpr int NUM_TOP_K_TOKENS = NUM_TOP_K * (TopKIsBlocks ? SPARSE_BLOCK_SIZE : 1);
@@ -801,6 +878,29 @@ void load_cache_to_device_buffer(
   if (RecordMissPlan && miss_dst_out.strides()[0] != plan_stride) {
     throw std::runtime_error("load_cache_to_device_buffer: miss_src/miss_dst row strides differ");
   }
+  const uint8_t* const retrieve_row_mask_ptr =
+      HasRetrieveMask ? static_cast<const uint8_t*>(retrieve_row_mask.data_ptr()) : nullptr;
+  const int32_t* const stride_window_offset_ptr =
+      (HasRetrieveMask && stride_window_offset.ndim() > 0)
+          ? static_cast<const int32_t*>(stride_window_offset.data_ptr())
+          : nullptr;
+  int32_t* const cached_device_locs_ptr =
+      HasRetrieveMask ? static_cast<int32_t*>(cached_device_locs.data_ptr()) : nullptr;
+  const int64_t cached_device_locs_stride = HasRetrieveMask ? cached_device_locs.strides()[0] : 0;
+  const int64_t out_width = HasRetrieveMask ? top_k_device_locs.shape()[1] : NUM_TOP_K_TOKENS;
+  if (HasRetrieveMask && (out_width < NUM_TOP_K_TOKENS || cached_device_locs.shape()[1] < out_width)) {
+    throw std::runtime_error("load_cache_to_device_buffer: cached_device_locs width too small for out_width");
+  }
+  int32_t* const cached_topk_blocks_ptr =
+      (HasRetrieveMask && TopKIsBlocks && cached_topk_blocks.ndim() > 0)
+          ? static_cast<int32_t*>(cached_topk_blocks.data_ptr())
+          : nullptr;
+  const int64_t cached_topk_blocks_stride =
+      (cached_topk_blocks_ptr != nullptr) ? cached_topk_blocks.strides()[0] : 0;
+  int32_t* const top_k_blocks_out_ptr =
+      (HasRetrieveMask && TopKIsBlocks && top_k_blocks_out.ndim() > 0)
+          ? static_cast<int32_t*>(top_k_blocks_out.data_ptr())
+          : nullptr;
   // 0-dim sentinel when the caller has no pool source (private-host backing).
   const int32_t* const device_locs_ptr =
       PassThroughDeviceLocs ? static_cast<const int32_t*>(device_locs.data_ptr()) : nullptr;
@@ -859,7 +959,15 @@ void load_cache_to_device_buffer(
         miss_src_ptr,
         miss_dst_ptr,
         miss_count_ptr,
-        plan_stride);
+        plan_stride,
+        retrieve_row_mask_ptr,
+        stride_window_offset_ptr,
+        cached_device_locs_ptr,
+        cached_device_locs_stride,
+        out_width,
+        cached_topk_blocks_ptr,
+        cached_topk_blocks_stride,
+        top_k_blocks_out_ptr);
   };
 
   const auto seq_dtype = seq_lens.dtype();
@@ -881,6 +989,7 @@ void load_cache_to_device_buffer(
             SkipIO,
             PassThroughDeviceLocs,
             LateBoundHostBase,
+            HasRetrieveMask,
             int64_t,
             int64_t>,
         static_cast<const int64_t*>(seq_lens.data_ptr()),
@@ -899,6 +1008,7 @@ void load_cache_to_device_buffer(
             SkipIO,
             PassThroughDeviceLocs,
             LateBoundHostBase,
+            HasRetrieveMask,
             int64_t,
             int32_t>,
         static_cast<const int64_t*>(seq_lens.data_ptr()),
@@ -917,6 +1027,7 @@ void load_cache_to_device_buffer(
             SkipIO,
             PassThroughDeviceLocs,
             LateBoundHostBase,
+            HasRetrieveMask,
             int32_t,
             int64_t>,
         static_cast<const int32_t*>(seq_lens.data_ptr()),
@@ -935,6 +1046,7 @@ void load_cache_to_device_buffer(
             SkipIO,
             PassThroughDeviceLocs,
             LateBoundHostBase,
+            HasRetrieveMask,
             int32_t,
             int32_t>,
         static_cast<const int32_t*>(seq_lens.data_ptr()),

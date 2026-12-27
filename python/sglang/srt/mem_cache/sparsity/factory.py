@@ -59,15 +59,14 @@ def _create_backend_adaptor(
     raise ValueError(f"Unknown attention backend: {backend}")
 
 
-def _parse_sparse_config() -> SparseConfig:
-    """Parse hierarchical sparse config from JSON string.
+def parse_sparse_config_str(extra_config_str: Optional[str]) -> SparseConfig:
+    """Parse hierarchical sparse config from a raw JSON string.
 
     Required fields with defaults: top_k (2048), device_buffer_size (2*top_k),
-    host_to_device_ratio (2), swap_in_block_size (960).
+    host_to_device_ratio (2), swap_in_block_size (960), retrieve_stride (1).
     Optional fields (default None): algorithm, backend, min_sparse_prompt_len,
     page_size. All remaining fields go to sparse_extra_config.
     """
-    extra_config_str = get_memory().hisparse_config
     if extra_config_str is not None:
         try:
             extra_config = json.loads(extra_config_str)
@@ -80,6 +79,7 @@ def _parse_sparse_config() -> SparseConfig:
     device_buffer_size = extra_config.pop("device_buffer_size", 2 * top_k)
     host_to_device_ratio = extra_config.pop("host_to_device_ratio", 2)
     swap_in_block_size = extra_config.pop("swap_in_block_size", 960)
+    retrieve_stride = extra_config.pop("retrieve_stride", 1)
 
     if device_buffer_size < top_k:
         raise ValueError(
@@ -93,6 +93,10 @@ def _parse_sparse_config() -> SparseConfig:
         raise ValueError(
             f"swap_in_block_size ({swap_in_block_size}) must be in the range [1, 1024]"
         )
+    if not isinstance(retrieve_stride, int) or isinstance(retrieve_stride, bool):
+        raise ValueError(f"retrieve_stride must be an integer, got {retrieve_stride!r}")
+    if retrieve_stride < 1:
+        raise ValueError(f"retrieve_stride ({retrieve_stride}) must be >= 1")
 
     algorithm = extra_config.pop("algorithm", None)
     backend = extra_config.pop("backend", None)
@@ -104,12 +108,17 @@ def _parse_sparse_config() -> SparseConfig:
         device_buffer_size=device_buffer_size,
         host_to_device_ratio=host_to_device_ratio,
         swap_in_block_size=swap_in_block_size,
+        retrieve_stride=retrieve_stride,
         algorithm=algorithm,
         backend=backend,
         page_size=page_size,
         min_sparse_prompt_len=min_sparse_prompt_len,
         sparse_extra_config=extra_config,
     )
+
+
+def _parse_sparse_config() -> SparseConfig:
+    return parse_sparse_config_str(get_memory().hisparse_config)
 
 
 def parse_hisparse_config() -> SparseConfig:

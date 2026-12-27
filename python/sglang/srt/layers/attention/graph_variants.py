@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 DSA_DENSE = "dense"
 DSA_SPARSE = "sparse"
+STRIDEKV_REUSE = "stridekv_reuse"
+STRIDEKV_RETRIEVE = "stridekv_retrieve"
 
 
 class AttentionGraphVariants(Protocol):
@@ -26,6 +28,18 @@ class AttentionGraphVariants(Protocol):
     def select(self, forward_batch: ForwardBatch) -> str:
         """Select one of capture_labels for the batch."""
         ...
+
+
+@dataclass(frozen=True)
+class StrideKVGraphVariants:
+    # Reuse comes first: retrieve's peak workspace subsumes it in the shared graph pool.
+    capture_labels: ClassVar[tuple[str, ...]] = (STRIDEKV_REUSE, STRIDEKV_RETRIEVE)
+
+    def select(self, forward_batch: ForwardBatch) -> str:
+        plan = getattr(forward_batch, "stridekv_step_plan", None)
+        if plan is not None and plan.is_pure_reuse:
+            return STRIDEKV_REUSE
+        return STRIDEKV_RETRIEVE
 
 
 @dataclass(frozen=True)

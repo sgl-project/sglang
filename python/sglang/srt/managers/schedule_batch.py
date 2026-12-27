@@ -435,6 +435,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # HiSparse (engine-level coordinator ref, same across batches)
     hisparse_coordinator: Optional[HiSparseCoordinator] = None
+    # Per-step immutable StrideKV decode plan (None when retrieve_stride == 1)
+    stridekv_step_plan: Optional[Any] = None
 
     # === Batch-variant scheduler state (per-batch; not read by ForwardBatch) ===
     # Tell whether the current running batch is full so that we can skip
@@ -1382,7 +1384,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.seq_lens_sum = None
 
         if self.hisparse_coordinator is not None:
-            self.hisparse_coordinator.map_last_loc_to_buffer(
+            self.stridekv_step_plan = self.hisparse_coordinator.map_last_loc_to_buffer(
                 self.seq_lens,
                 self.out_cache_loc,
                 self.req_pool_indices,
@@ -1605,6 +1607,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             dp_step_id=self.dp_step_id,
             dp_gang_decode_reqs=self.dp_gang_decode_reqs,
             extend_num_tokens=self.extend_num_tokens,
+            stridekv_step_plan=self.stridekv_step_plan,
         )
 
     def maybe_evict_swa(self) -> None:

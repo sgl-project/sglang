@@ -12,9 +12,16 @@ from typing import (
     Union,
 )
 
+import msgspec
 import torch
 
+from sglang.srt.layers.attention.graph_variants import STRIDEKV_REUSE
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_capture_attention_variant,
+    get_is_capture_mode,
+)
 from sglang.srt.utils import get_device_module, is_hip, is_xpu, round_up
+from sglang.srt.utils.device import is_pin_memory_available
 
 if is_xpu():
     from sgl_kernel import (
@@ -44,6 +51,10 @@ else:
         load_cache_to_device_buffer_spec_mla,
         SPEC_SWAP_MAX_OCCURRENCES,
         SPEC_SWAP_MAX_STEPS,
+    )
+    from sglang.kernels.ops.kvcache.hisparse_slot_mapping import (
+        gather_stridekv_reuse_locs,
+        update_stridekv_reuse_tail_slots,
     )
 
 from sglang.srt.configs.model_config import (
@@ -97,6 +108,38 @@ class HiSparseTokenStats(NamedTuple):
     device_token_usage: float
     host_tokens: int
     host_token_usage: float
+
+
+_STRIDEKV_PLAN_RING_SIZE = 4
+
+
+class StrideKVStepPlan(msgspec.Struct, frozen=True):
+    """Per-step immutable StrideKV control metadata carried from scheduler to forward."""
+
+    plan_id: int
+    ring_slot: int
+    raw_bs: int
+    is_pure_reuse: bool
+    has_warm_rows: bool
+    retrieve_mask_cpu: torch.Tensor
+    window_offset_cpu: torch.Tensor
+    req_pool_indices_gpu: torch.Tensor
+    seq_lens_gpu: torch.Tensor
+    write_phys_locs_gpu: torch.Tensor
+
+
+class StrideKVStats(msgspec.Struct):
+    """Lightweight CPU-only diagnostic counters for StrideKV periodic reuse."""
+
+    total_decode_steps: int = 0
+    retrieve_steps: int = 0
+    pure_reuse_steps: int = 0
+    active_retrieve_rows: int = 0
+    warm_reuse_rows: int = 0
+    cold_start_snap_rows: int = 0
+    eviction_invalidations: int = 0
+    swap_in_layer_launches: int = 0
+    reuse_gather_layer_launches: int = 0
 
 
 def resolve_shared_index_layers(
@@ -584,6 +627,11 @@ class HiSparseSpecSwapManager:
 
 
 class HiSparseCoordinator:
+    # Class-level defaults keep legacy __new__ unit-test stubs safe when
+    # __init__ is bypassed (zero overhead on normal instances).
+    retrieve_stride: int = 1
+    enable_stridekv: bool = False
+
     def __init__(
         self,
         req_to_token_pool: ReqToTokenPool,
@@ -599,13 +647,25 @@ class HiSparseCoordinator:
         swap_in_block_size: int = 960,
         shared_index_layers: Optional[List[bool]] = None,
         num_draft_tokens: int = 0,
+        retrieve_stride: int = 1,
     ):
+        if (
+            not isinstance(retrieve_stride, int)
+            or isinstance(retrieve_stride, bool)
+            or retrieve_stride < 1
+        ):
+            raise ValueError(
+                f"retrieve_stride must be an integer >= 1, got {retrieve_stride!r}"
+            )
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.top_k = top_k
         self.device_buffer_size = device_buffer_size
         self.device = device
         self.swap_in_block_size = swap_in_block_size
+        self.retrieve_stride: int = retrieve_stride
+        self.enable_stridekv: bool = retrieve_stride > 1
+        self.stridekv_stats = StrideKVStats()
         # Timing probe: skip the host->device KV bytes to measure the "IO is
         # free" floor. Produces garbage output; benchmarking only.
         self.skip_io = envs.SGLANG_DEBUG_HISPARSE_SKIP_IO.get()
@@ -704,16 +764,29 @@ class HiSparseCoordinator:
             ),
         )
 
+        self._m3_sparse_layer_id_mapping: Optional[Dict[int, int]] = (
+            dict(kvcache.sparse_layer_id_mapping) if self.is_m3_hisparse else None
+        )
         max_num_req_slots = req_to_token_pool.req_to_token.shape[0]
         req_to_token_row_width = req_to_token_pool.row_width
         max_compressed_context_len = (
             req_to_token_row_width + self.compress_ratio - 1
         ) // self.compress_ratio
 
-        # to have an extra page for new tokens
-        self.padded_buffer_size = (
-            self.device_buffer_size + self.mem_pool_device.page_size
-        )
+        # Reserve extra page-aligned tail slots for newly generated tokens.
+        # When StrideKV is enabled (S > 1), reserve at least S tail slots
+        # [B .. B + S - 1] so tokens generated within a stride window never
+        # overwrite each other before the next retrieve step.
+        if self.enable_stridekv:
+            extra_tail_slots = round_up(
+                max(self.mem_pool_device.page_size, self.retrieve_stride),
+                self.mem_pool_device.page_size,
+            )
+            self.padded_buffer_size = self.device_buffer_size + extra_tail_slots
+        else:
+            self.padded_buffer_size = (
+                self.device_buffer_size + self.mem_pool_device.page_size
+            )
 
         self.req_to_device_buffer = torch.zeros(
             (max_num_req_slots, self.padded_buffer_size),
@@ -783,11 +856,14 @@ class HiSparseCoordinator:
         # Pre-allocated output buffer for swap-in (CUDA-graph safe). MiniMax
         # selects blocks, so its flattened token-slot output can occupy any
         # prefix up to the full device working-set size.
-        swap_output_width = (
-            self.device_buffer_size if self.is_m3_hisparse else self.top_k
-        )
+        if self.is_m3_hisparse:
+            self.effective_swap_width = self.device_buffer_size
+        elif self.enable_stridekv:
+            self.effective_swap_width = self.top_k + (self.retrieve_stride - 1)
+        else:
+            self.effective_swap_width = self.top_k
         self.top_k_device_locs_buffer = torch.full(
-            (max_num_req_slots, swap_output_width),
+            (max_num_req_slots, self.effective_swap_width),
             -1,
             dtype=torch.int32,
             device=device,
@@ -808,6 +884,353 @@ class HiSparseCoordinator:
             layer_num=layer_num,
             max_num_req_slots=max_num_req_slots,
         )
+        self._init_stridekv_state(
+            layer_num=layer_num,
+            max_num_req_slots=max_num_req_slots,
+        )
+
+    def _init_stridekv_state(
+        self,
+        *,
+        layer_num: int,
+        max_num_req_slots: int,
+    ) -> None:
+        """Initialize StrideKV periodic-reuse state; zero allocations when disabled."""
+        self.global_decode_step: int = 0
+        self._next_plan_id: int = 0
+        self._last_staged_plan_id: int = -1
+        self._active_step_plan: Optional[StrideKVStepPlan] = None
+        self.m3_sparse_block_size: int = 0
+        self.m3_max_topk_blocks: int = 0
+        self.req_cached_device_locs: Optional[torch.Tensor] = None
+        self.req_cached_topk_blocks: Optional[torch.Tensor] = None
+        self.m3_decode_topk_reuse_buf: Optional[torch.Tensor] = None
+        self.retrieve_row_mask_gpu: Optional[torch.Tensor] = None
+        self.stride_window_offset_gpu: Optional[torch.Tensor] = None
+        self.req_cache_valid: Optional[torch.Tensor] = None
+        self.req_stride_offset: Optional[torch.Tensor] = None
+        self.req_last_written_buf_slot: Optional[torch.Tensor] = None
+        self.phys_page_owner: Optional[torch.Tensor] = None
+        self._plan_mask_ring: Optional[torch.Tensor] = None
+        self._plan_offset_ring: Optional[torch.Tensor] = None
+        self._plan_write_slot_ring: Optional[torch.Tensor] = None
+        self._plan_slot_events: List = []
+        self._plan_slot_event_recorded: List[bool] = []
+        if not self.enable_stridekv:
+            return
+        if _is_xpu:
+            raise ValueError(
+                "HiSparse StrideKV (retrieve_stride > 1) is unsupported on XPU."
+            )
+
+        self.req_cache_valid = torch.zeros(
+            max_num_req_slots, dtype=torch.bool, device="cpu"
+        )
+        self.req_stride_offset = torch.zeros(
+            max_num_req_slots, dtype=torch.int32, device="cpu"
+        )
+        self.req_last_written_buf_slot = torch.full(
+            (max_num_req_slots,), -1, dtype=torch.int32, device="cpu"
+        )
+        hisparse_page_size = self.token_to_kv_pool_allocator.hisparse_page_size
+        num_hisparse_pages = (
+            self.token_to_kv_pool_allocator._size_hisparse // hisparse_page_size
+        ) + 2
+        self.phys_page_owner = torch.full(
+            (num_hisparse_pages,), -1, dtype=torch.int32, device="cpu"
+        )
+        self.token_to_kv_pool_allocator.register_eviction_listener(
+            self.invalidate_evicted_slots
+        )
+
+        pin = is_pin_memory_available(self.device)
+        self._plan_mask_ring = torch.zeros(
+            (_STRIDEKV_PLAN_RING_SIZE, max_num_req_slots),
+            dtype=torch.uint8,
+            device="cpu",
+            pin_memory=pin,
+        )
+        self._plan_offset_ring = torch.zeros(
+            (_STRIDEKV_PLAN_RING_SIZE, max_num_req_slots),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=pin,
+        )
+        self._plan_write_slot_ring = torch.zeros(
+            (_STRIDEKV_PLAN_RING_SIZE, max_num_req_slots),
+            dtype=torch.int64,
+            device="cpu",
+            pin_memory=pin,
+        )
+        self._plan_slot_events = [
+            device_module.Event() for _ in range(_STRIDEKV_PLAN_RING_SIZE)
+        ]
+        self._plan_slot_event_recorded = [False] * _STRIDEKV_PLAN_RING_SIZE
+
+        self.retrieve_row_mask_gpu = torch.ones(
+            max_num_req_slots, dtype=torch.uint8, device=self.device
+        )
+        self.stride_window_offset_gpu = torch.zeros(
+            max_num_req_slots, dtype=torch.int32, device=self.device
+        )
+        if not self.is_m3_hisparse:
+            self.req_cached_device_locs = torch.full(
+                (layer_num, max_num_req_slots, self.effective_swap_width),
+                -1,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            footprint = self.stridekv_gpu_memory_bytes()
+            logger.info(
+                "HiSparse StrideKV initialized: retrieve_stride=%d, "
+                "sparse_layers=%d, max_req_slots=%d, cached_width=%d, "
+                "gpu_footprint_bytes=%d (%.2f MiB)",
+                self.retrieve_stride,
+                layer_num,
+                max_num_req_slots,
+                self.effective_swap_width,
+                footprint,
+                footprint / (1024.0 * 1024.0),
+            )
+
+    def configure_m3_stridekv(
+        self,
+        *,
+        sparse_block_size: int,
+        max_topk_blocks: int,
+    ) -> None:
+        """Allocate MiniMax-M3 StrideKV persistent caches tightly over sparse layers only."""
+        if not self.enable_stridekv:
+            return
+        assert self.is_m3_hisparse
+        if (
+            self.req_cached_device_locs is not None
+            and self.m3_sparse_block_size == sparse_block_size
+            and self.m3_max_topk_blocks == max_topk_blocks
+        ):
+            return
+        num_selected_tokens = max_topk_blocks * sparse_block_size
+        assert num_selected_tokens <= self.device_buffer_size, (
+            f"MiniMax M3 StrideKV selected {num_selected_tokens} tokens, "
+            f"exceeding device_buffer_size={self.device_buffer_size}."
+        )
+        layer_num = self.mem_pool_device.layer_num
+        max_num_req_slots = self.req_to_token_pool.req_to_token.shape[0]
+        self.m3_sparse_block_size = sparse_block_size
+        self.m3_max_topk_blocks = max_topk_blocks
+        self.req_cached_device_locs = torch.full(
+            (layer_num, max_num_req_slots, num_selected_tokens),
+            -1,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        self.req_cached_topk_blocks = torch.full(
+            (layer_num, max_num_req_slots, max_topk_blocks),
+            -1,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        self.m3_decode_topk_reuse_buf = torch.full(
+            (1, max_num_req_slots, max_topk_blocks),
+            -1,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        footprint = self.stridekv_gpu_memory_bytes()
+        logger.info(
+            "HiSparse StrideKV initialized (MiniMax-M3): retrieve_stride=%d, "
+            "sparse_layers=%d, max_req_slots=%d, max_topk_blocks=%d, "
+            "cached_width=%d, gpu_footprint_bytes=%d (%.2f MiB)",
+            self.retrieve_stride,
+            layer_num,
+            max_num_req_slots,
+            max_topk_blocks,
+            num_selected_tokens,
+            footprint,
+            footprint / (1024.0 * 1024.0),
+        )
+
+    def stridekv_gpu_memory_bytes(self) -> int:
+        """Exact GPU memory bytes allocated strictly for StrideKV (0 when disabled)."""
+        if not self.enable_stridekv:
+            return 0
+        total = 0
+        for t in (
+            self.retrieve_row_mask_gpu,
+            self.stride_window_offset_gpu,
+            self.req_cached_device_locs,
+            self.req_cached_topk_blocks,
+            self.m3_decode_topk_reuse_buf,
+        ):
+            if t is not None:
+                total += t.nbytes
+        return total
+
+    def reset_stridekv_stats(self) -> None:
+        self.stridekv_stats = StrideKVStats()
+
+    def _resolve_m3_host_layer(self, layer_id: int) -> int:
+        if (
+            self._m3_sparse_layer_id_mapping is not None
+            and layer_id in self._m3_sparse_layer_id_mapping
+        ):
+            return self._m3_sparse_layer_id_mapping[layer_id]
+        return layer_id - self.mem_pool_device.start_layer
+
+    def _reset_stridekv_req_state(
+        self, req_pool_idx: int, *, clear_gpu_cache: bool = True
+    ) -> None:
+        if not self.enable_stridekv:
+            return
+        self.req_cache_valid[req_pool_idx] = False
+        self.req_stride_offset[req_pool_idx] = 0
+        self.req_last_written_buf_slot[req_pool_idx] = -1
+        if clear_gpu_cache:
+            if self.req_cached_device_locs is not None:
+                self.req_cached_device_locs[:, req_pool_idx, :].fill_(-1)
+            if self.req_cached_topk_blocks is not None:
+                self.req_cached_topk_blocks[:, req_pool_idx, :].fill_(-1)
+
+    def _register_stridekv_phys_pages(
+        self, req_pool_idx: int, buffer_indices: torch.Tensor
+    ) -> None:
+        if not self.enable_stridekv or buffer_indices.numel() == 0:
+            return
+        hisparse_page_size = self.token_to_kv_pool_allocator.hisparse_page_size
+        pages = (
+            buffer_indices.detach().to(device="cpu", dtype=torch.int64)
+            // hisparse_page_size
+        )
+        valid_pages = pages[(pages > 0) & (pages < self.phys_page_owner.numel())]
+        if valid_pages.numel() > 0:
+            self.phys_page_owner[valid_pages] = req_pool_idx
+
+    def _clear_stridekv_req_owner_and_state(self, req_pool_idx: int) -> None:
+        if not self.enable_stridekv:
+            return
+        self.phys_page_owner[self.phys_page_owner == req_pool_idx] = -1
+        self._reset_stridekv_req_state(req_pool_idx, clear_gpu_cache=True)
+
+    def invalidate_evicted_slots(self, phys_indices: torch.Tensor) -> None:
+        """Invalidate StrideKV reuse state for any request whose physical hot page is freed."""
+        if not self.enable_stridekv or phys_indices.numel() == 0:
+            return
+        hisparse_page_size = self.token_to_kv_pool_allocator.hisparse_page_size
+        pages = (
+            phys_indices.detach().to(device="cpu", dtype=torch.int64)
+            // hisparse_page_size
+        )
+        valid_pages = pages[(pages > 0) & (pages < self.phys_page_owner.numel())]
+        if valid_pages.numel() == 0:
+            return
+        owners = self.phys_page_owner[valid_pages]
+        active_owners = torch.unique(owners[owners >= 0])
+        for owner in active_owners.tolist():
+            if self.req_cache_valid[owner]:
+                self.req_cache_valid[owner] = False
+                self.stridekv_stats.eviction_invalidations += 1
+        self.phys_page_owner[valid_pages] = -1
+
+    def evict_hot_buffer_slots(
+        self, req_pool_idx: int, slots: Optional[torch.Tensor] = None
+    ) -> None:
+        """Invalidate a request's StrideKV reuse state and mark evicted hot-buffer slots empty."""
+        if slots is None:
+            self.req_device_buffer_tokens[
+                :, req_pool_idx, : self.device_buffer_size
+            ] = -1
+        else:
+            self.req_device_buffer_tokens[:, req_pool_idx, slots] = -1
+        if self.enable_stridekv:
+            if self.req_cache_valid[req_pool_idx]:
+                self.stridekv_stats.eviction_invalidations += 1
+            self.req_cache_valid[req_pool_idx] = False
+
+    def is_current_step_pure_reuse(self, forward_batch=None) -> bool:
+        """Whether the current decode forward skips Top-K and host->device swap-in."""
+        if not self.enable_stridekv:
+            return False
+        if get_is_capture_mode():
+            return get_capture_attention_variant() == STRIDEKV_REUSE
+        plan = (
+            getattr(forward_batch, "stridekv_step_plan", None)
+            if forward_batch is not None
+            else self._active_step_plan
+        )
+        return bool(plan is not None and plan.is_pure_reuse)
+
+    def stage_stridekv_step_plan(self, plan: StrideKVStepPlan) -> None:
+        """Stage a StrideKVStepPlan onto GPU buffers on the active forward stream."""
+        if not self.enable_stridekv:
+            return
+        if self._last_staged_plan_id == plan.plan_id:
+            return
+        self._last_staged_plan_id = plan.plan_id
+        self._active_step_plan = plan
+
+        raw_bs = plan.raw_bs
+        if raw_bs == 0:
+            return
+        stream = device_module.current_stream()
+        self.retrieve_row_mask_gpu[:raw_bs].copy_(
+            plan.retrieve_mask_cpu, non_blocking=True
+        )
+        self.stride_window_offset_gpu[:raw_bs].copy_(
+            plan.window_offset_cpu, non_blocking=True
+        )
+        self._plan_slot_events[plan.ring_slot].record(stream)
+        self._plan_slot_event_recorded[plan.ring_slot] = True
+
+        if plan.has_warm_rows and self.req_cached_device_locs is not None:
+            if plan.write_phys_locs_gpu.is_cuda:
+                plan.write_phys_locs_gpu.record_stream(stream)
+            if plan.req_pool_indices_gpu.is_cuda:
+                plan.req_pool_indices_gpu.record_stream(stream)
+            if plan.seq_lens_gpu.is_cuda:
+                plan.seq_lens_gpu.record_stream(stream)
+            if self.is_m3_hisparse:
+                update_stridekv_reuse_tail_slots(
+                    self.req_cached_device_locs,
+                    plan.req_pool_indices_gpu,
+                    self.retrieve_row_mask_gpu[:raw_bs],
+                    plan.write_phys_locs_gpu,
+                    seq_lens=plan.seq_lens_gpu,
+                    req_cached_topk_blocks=self.req_cached_topk_blocks,
+                    sparse_block_size=self.m3_sparse_block_size,
+                )
+            else:
+                update_stridekv_reuse_tail_slots(
+                    self.req_cached_device_locs,
+                    plan.req_pool_indices_gpu,
+                    self.retrieve_row_mask_gpu[:raw_bs],
+                    plan.write_phys_locs_gpu,
+                    stride_window_offset=self.stride_window_offset_gpu[:raw_bs],
+                    base_top_k=self.top_k,
+                )
+
+    def prepare_decode_forward(
+        self, forward_batch, *, replays_graph: bool = False
+    ) -> None:
+        """Prepare HiSparse device state on forward_stream ahead of a decode forward."""
+        self.wait_for_pending_backup()
+        self.num_real_reqs.fill_(forward_batch.batch_size)
+        plan = None
+        if self.enable_stridekv:
+            plan = getattr(forward_batch, "stridekv_step_plan", None)
+            if plan is not None:
+                self.stage_stridekv_step_plan(plan)
+        if replays_graph and forward_batch.batch_size > 0:
+            if self.enable_stridekv and plan is not None and plan.is_pure_reuse:
+                self.stridekv_stats.reuse_gather_layer_launches += (
+                    self.mem_pool_device.layer_num
+                )
+            else:
+                num_swap_layers = (
+                    sum(1 for x in self._is_shared_index_layer if not x)
+                    if self.enable_prefetch
+                    else self.mem_pool_device.layer_num
+                )
+                self.stridekv_stats.swap_in_layer_launches += num_swap_layers
 
     def _init_shared_index_prefetch(
         self,
@@ -839,6 +1262,10 @@ class HiSparseCoordinator:
         self._prefetch_groups, self._prefetch_slot = _build_prefetch_groups(
             self._is_shared_index_layer
         )
+        self._prefetch_anchor_of_layer = list(range(layer_num))
+        for anchor, skip_layers in self._prefetch_groups.items():
+            for skip_layer in skip_layers:
+                self._prefetch_anchor_of_layer[skip_layer] = anchor
         if not self.enable_prefetch:
             return
 
@@ -880,7 +1307,30 @@ class HiSparseCoordinator:
         for req_pool_idx in req_pool_indices:
             self.spec_swap.allocate_scratch(req_pool_idx)
 
+    def _log_stridekv_stats(self, tag: str) -> None:
+        s = self.stridekv_stats
+        logger.info(
+            "HiSparse StrideKV stats (%s): stride=%d, total_steps=%d, "
+            "retrieve_steps=%d, pure_reuse_steps=%d, "
+            "active_retrieve_rows=%d, warm_reuse_rows=%d, "
+            "cold_start_snap_rows=%d, eviction_invalidations=%d, "
+            "swap_in_layer_launches=%d, reuse_gather_layer_launches=%d",
+            tag,
+            self.retrieve_stride,
+            s.total_decode_steps,
+            s.retrieve_steps,
+            s.pure_reuse_steps,
+            s.active_retrieve_rows,
+            s.warm_reuse_rows,
+            s.cold_start_snap_rows,
+            s.eviction_invalidations,
+            s.swap_in_layer_launches,
+            s.reuse_gather_layer_launches,
+        )
+
     def destroy(self) -> None:
+        if self.enable_stridekv and self.stridekv_stats.total_decode_steps > 0:
+            self._log_stridekv_stats("shutdown")
         # Drain in-flight transfers so the buffer is idle, then unregister it.
         # See HostKVCache.destroy for why the explicit unregister matters.
         self.write_staging_stream.synchronize()
@@ -1056,6 +1506,9 @@ class HiSparseCoordinator:
         )
         self.spec_swap.allocate_scratch(req.kv.req_pool_idx)
         self.spec_swap.reset(req.kv.req_pool_idx)
+        if self.enable_stridekv:
+            self._reset_stridekv_req_state(req.kv.req_pool_idx, clear_gpu_cache=True)
+            self._register_stridekv_phys_pages(req.kv.req_pool_idx, buffer_indices)
 
     def _grow_device_buffers(
         self,
@@ -1126,6 +1579,8 @@ class HiSparseCoordinator:
                         :, req_idx, current_cap:new_cap
                     ] = chunk
                     self.req_device_buffer_size[req_idx] = new_cap
+                    if self.enable_stridekv:
+                        self._register_stridekv_phys_pages(req_idx, chunk)
 
         reserved_positions = (seq_lens - 1).clamp(max=self.device_buffer_size)
         return self.req_to_device_buffer[req_pool_indices, reserved_positions]
@@ -1195,25 +1650,145 @@ class HiSparseCoordinator:
         req_pool_indices: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
         req_pool_indices_cpu: torch.Tensor,
-    ) -> None:
+    ) -> Optional[StrideKVStepPlan]:
         self._eager_backup_previous_token(
             seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
         )
 
-        if not self.is_dsv4_hisparse:
-            # Grow device buffers if needed and resolve the latest-token slot.
-            reserved_buffer_loc = self._grow_device_buffers(
-                seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
+        if not self.enable_stridekv:
+            if not self.is_dsv4_hisparse:
+                # Grow device buffers if needed and resolve the latest-token slot.
+                reserved_buffer_loc = self._grow_device_buffers(
+                    seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
+                )
+                self.req_device_buffer_token_locs[
+                    :, req_pool_indices, self.device_buffer_size
+                ] = reserved_buffer_loc.to(torch.int32)
+
+                compressed_locs = (
+                    self.token_to_kv_pool_allocator.get_last_loc_compressed(
+                        out_cache_loc
+                    )
+                )
+                # Page-size-one allocation creates a temporary slot before remapping
+                # the new token into the request's reserved device-buffer slot.
+                if _is_hip or self.mem_pool_device.page_size == 1:
+                    previous_locs = (
+                        self.mem_pool_device._translate_loc_to_hisparse_device(
+                            compressed_locs
+                        )
+                    )
+                    stale_locs = previous_locs[
+                        (previous_locs > 0) & (previous_locs != reserved_buffer_loc)
+                    ]
+                    if stale_locs.numel() > 0:
+                        self.token_to_kv_pool_allocator.free_hisparse_indices(
+                            stale_locs
+                        )
+
+                self.mem_pool_device.full_to_hisparse_device_index_mapping[
+                    compressed_locs
+                ] = reserved_buffer_loc
+                return None
+
+            active_reqs = seq_lens % self.compress_ratio == 0
+            if not torch.any(active_reqs):
+                return None
+
+            active_seq_lens = seq_lens[active_reqs]
+            active_out_cache_loc = out_cache_loc[active_reqs]
+            active_req_pool_indices = req_pool_indices[active_reqs]
+
+            compressed_seq_lens = active_seq_lens // self.compress_ratio
+            reserved_positions = (compressed_seq_lens - 1).clamp(
+                max=self.device_buffer_size
             )
+            reserved_buffer_loc = self.req_to_device_buffer[
+                active_req_pool_indices, reserved_positions
+            ]
+
             self.req_device_buffer_token_locs[
-                :, req_pool_indices, self.device_buffer_size
+                :, active_req_pool_indices, self.device_buffer_size
             ] = reserved_buffer_loc.to(torch.int32)
 
             compressed_locs = self.token_to_kv_pool_allocator.get_last_loc_compressed(
+                active_out_cache_loc
+            )
+            self.mem_pool_device.full_to_hisparse_device_index_mapping[
+                compressed_locs
+            ] = reserved_buffer_loc
+            return None
+
+        # StrideKV path (retrieve_stride > 1): global clock + stride-window tail
+        # slots [B .. B + S - 1] + per-step immutable pinned-ring plan.
+        raw_bs = len(seq_lens_cpu)
+        if not self.is_dsv4_hisparse:
+            self._grow_device_buffers(
+                seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
+            )
+
+        is_global_retrieve = (self.global_decode_step % self.retrieve_stride) == 0
+        self.global_decode_step += 1
+
+        plan_id = self._next_plan_id
+        self._next_plan_id += 1
+        ring_slot = plan_id % _STRIDEKV_PLAN_RING_SIZE
+        if self._plan_slot_event_recorded[ring_slot]:
+            self._plan_slot_events[ring_slot].synchronize()
+            self._plan_slot_event_recorded[ring_slot] = False
+
+        mask_row = self._plan_mask_ring[ring_slot]
+        offset_row = self._plan_offset_ring[ring_slot]
+        write_slot_row = self._plan_write_slot_ring[ring_slot]
+
+        num_retrieve = 0
+        for b in range(raw_bs):
+            rid = int(req_pool_indices_cpu[b])
+            seq_len = int(seq_lens_cpu[b])
+            compressed_seq_len = seq_len // self.compress_ratio
+            was_cold = not bool(self.req_cache_valid[rid])
+            crossed_hot_boundary = compressed_seq_len == self.device_buffer_size + 1
+            crossed_m3_block = (
+                self.is_m3_hisparse
+                and self.m3_sparse_block_size > 0
+                and ((seq_len - 1) % self.m3_sparse_block_size == 0)
+            )
+            need_retrieve = (
+                is_global_retrieve
+                or was_cold
+                or crossed_hot_boundary
+                or crossed_m3_block
+            )
+            if need_retrieve:
+                w = 0
+                self.req_stride_offset[rid] = 0
+                self.req_cache_valid[rid] = True
+                num_retrieve += 1
+                if (not is_global_retrieve) and was_cold:
+                    self.stridekv_stats.cold_start_snap_rows += 1
+            else:
+                w = int(self.req_stride_offset[rid]) + 1
+                self.req_stride_offset[rid] = w
+
+            mask_row[b] = 1 if need_retrieve else 0
+            offset_row[b] = w
+            if compressed_seq_len <= self.device_buffer_size:
+                write_slot = max(0, compressed_seq_len - 1)
+            else:
+                write_slot = self.device_buffer_size + w
+            write_slot_row[b] = write_slot
+            if (not self.is_dsv4_hisparse) or (seq_len % self.compress_ratio == 0):
+                self.req_last_written_buf_slot[rid] = write_slot
+
+        write_slots_gpu = write_slot_row[:raw_bs].to(self.device, non_blocking=True)
+        reserved_buffer_loc = self.req_to_device_buffer[
+            req_pool_indices, write_slots_gpu
+        ]
+
+        if not self.is_dsv4_hisparse:
+            compressed_locs = self.token_to_kv_pool_allocator.get_last_loc_compressed(
                 out_cache_loc
             )
-            # Page-size-one allocation creates a temporary slot before remapping
-            # the new token into the request's reserved device-buffer slot.
             if _is_hip or self.mem_pool_device.page_size == 1:
                 previous_locs = self.mem_pool_device._translate_loc_to_hisparse_device(
                     compressed_locs
@@ -1223,38 +1798,52 @@ class HiSparseCoordinator:
                 ]
                 if stale_locs.numel() > 0:
                     self.token_to_kv_pool_allocator.free_hisparse_indices(stale_locs)
-
             self.mem_pool_device.full_to_hisparse_device_index_mapping[
                 compressed_locs
             ] = reserved_buffer_loc
-            return
+        else:
+            active_reqs = seq_lens % self.compress_ratio == 0
+            if torch.any(active_reqs):
+                active_out_cache_loc = out_cache_loc[active_reqs]
+                active_reserved = reserved_buffer_loc[active_reqs]
+                compressed_locs = (
+                    self.token_to_kv_pool_allocator.get_last_loc_compressed(
+                        active_out_cache_loc
+                    )
+                )
+                self.mem_pool_device.full_to_hisparse_device_index_mapping[
+                    compressed_locs
+                ] = active_reserved
 
-        active_reqs = seq_lens % self.compress_ratio == 0
-        if not torch.any(active_reqs):
-            return
+        num_warm = raw_bs - num_retrieve
+        is_pure_reuse = raw_bs > 0 and num_retrieve == 0
+        self.stridekv_stats.total_decode_steps += 1
+        if is_pure_reuse:
+            self.stridekv_stats.pure_reuse_steps += 1
+        else:
+            self.stridekv_stats.retrieve_steps += 1
+        self.stridekv_stats.active_retrieve_rows += num_retrieve
+        self.stridekv_stats.warm_reuse_rows += num_warm
+        if self.stridekv_stats.total_decode_steps % 32 == 0:
+            self._log_stridekv_stats("periodic")
 
-        active_seq_lens = seq_lens[active_reqs]
-        active_out_cache_loc = out_cache_loc[active_reqs]
-        active_req_pool_indices = req_pool_indices[active_reqs]
-
-        compressed_seq_lens = active_seq_lens // self.compress_ratio
-        reserved_positions = (compressed_seq_lens - 1).clamp(
-            max=self.device_buffer_size
+        plan = StrideKVStepPlan(
+            plan_id=plan_id,
+            ring_slot=ring_slot,
+            raw_bs=raw_bs,
+            is_pure_reuse=is_pure_reuse,
+            has_warm_rows=num_warm > 0,
+            retrieve_mask_cpu=mask_row[:raw_bs],
+            window_offset_cpu=offset_row[:raw_bs],
+            req_pool_indices_gpu=req_pool_indices,
+            seq_lens_gpu=seq_lens,
+            write_phys_locs_gpu=reserved_buffer_loc.to(torch.int32),
         )
-        reserved_buffer_loc = self.req_to_device_buffer[
-            active_req_pool_indices, reserved_positions
-        ]
-
-        self.req_device_buffer_token_locs[
-            :, active_req_pool_indices, self.device_buffer_size
-        ] = reserved_buffer_loc.to(torch.int32)
-
-        compressed_locs = self.token_to_kv_pool_allocator.get_last_loc_compressed(
-            active_out_cache_loc
-        )
-        self.mem_pool_device.full_to_hisparse_device_index_mapping[compressed_locs] = (
-            reserved_buffer_loc
-        )
+        self._active_step_plan = plan
+        # Standalone unit tests without an overlap forward_stream stage immediately.
+        if self.decode_producer_stream is None:
+            self.stage_stridekv_step_plan(plan)
+        return plan
 
     def _eager_backup_previous_token(
         self,
@@ -1300,12 +1889,29 @@ class HiSparseCoordinator:
         # The previous compressed token's position and its device buffer slot:
         #  compressed_pos = (seq_len - 1) // compress_ratio - 1
         #  - short: slot = compressed_pos          (within the regular buffer)
-        #  - long:  slot = device_buffer_size      (the reserved slot)
+        #  - long:  slot = device_buffer_size      (or B + prev_w under StrideKV)
         prev_seq_lens = seq_lens[backup_indices_gpu] - 1
         compressed_prev_seq_lens = prev_seq_lens // self.compress_ratio
         actual_compressed_pos = compressed_prev_seq_lens - 1
 
-        buffer_slot = actual_compressed_pos.clamp(max=self.device_buffer_size)
+        if self.enable_stridekv:
+            prev_slots = []
+            for i in backup_indices:
+                req_idx = int(req_pool_indices_cpu[i])
+                recorded_slot = int(self.req_last_written_buf_slot[req_idx])
+                if recorded_slot >= 0:
+                    prev_slots.append(recorded_slot)
+                else:
+                    fallback_pos = (int(seq_lens_cpu[i]) - 1) // self.compress_ratio - 1
+                    prev_slots.append(min(fallback_pos, self.device_buffer_size))
+            buffer_slot = torch.tensor(
+                prev_slots,
+                dtype=torch.int64,
+                device="cpu",
+                pin_memory=is_pin_memory_available(self.device),
+            ).to(self.device, non_blocking=True)
+        else:
+            buffer_slot = actual_compressed_pos.clamp(max=self.device_buffer_size)
 
         device_locs = self.req_to_device_buffer[backup_req_indices, buffer_slot]
 
@@ -1382,6 +1988,7 @@ class HiSparseCoordinator:
         self.req_to_host_pool_allocated_len[req.kv.req_pool_idx] = 0
         self._skip_first_backup[req.kv.req_pool_idx] = False
         self.spec_swap.free_unrotated_scratch(req.kv.req_pool_idx)
+        self._clear_stridekv_req_owner_and_state(req.kv.req_pool_idx)
         req.hisparse_staging = False
 
     def release_request(self, req: Req):
@@ -1406,6 +2013,10 @@ class HiSparseCoordinator:
         allocated_locs = self.req_to_token_pool.req_to_token[
             req_pool_idx, :allocated_len
         ]
+
+        # Clear StrideKV ownership before freeing pages so normal request
+        # release does not count as a mid-stride eviction invalidation.
+        self._clear_stridekv_req_owner_and_state(req_pool_idx)
 
         # The spec commit kernel rotates physical locations between each
         # layer's persistent cache and scratch.  Their current union is the
@@ -1489,13 +2100,26 @@ class HiSparseCoordinator:
         if top_k_result.ndim != 2:
             raise ValueError("HiSparse top-k must be two- or three-dimensional.")
 
-        top_k_indices = self.top_k_device_locs_buffer[:num_reqs, : self.top_k]
+        top_k_indices = self.top_k_device_locs_buffer[
+            :num_reqs, : self.effective_swap_width
+        ]
         swap_in_fn = (
             load_cache_to_device_buffer_dsv4_mla
             if self.is_dsv4_hisparse
             else load_cache_to_device_buffer_mla
         )
         skip_io_kwargs = {} if _is_xpu else dict(skip_io=self.skip_io)
+        stridekv_kwargs = (
+            dict(
+                retrieve_row_mask=self.retrieve_row_mask_gpu[:num_reqs],
+                cached_device_locs=self.req_cached_device_locs[layer_id],
+                stride_window_offset=self.stride_window_offset_gpu[:num_reqs],
+            )
+            if self.enable_stridekv
+            else {}
+        )
+        if not get_is_capture_mode():
+            self.stridekv_stats.swap_in_layer_launches += 1
         swap_in_fn(
             top_k_tokens=top_k_result,
             device_buffer_tokens=self.req_device_buffer_tokens[layer_id],
@@ -1514,9 +2138,53 @@ class HiSparseCoordinator:
             block_size=self.swap_in_block_size,
             num_real_reqs=self.num_real_reqs,
             **skip_io_kwargs,
+            **stridekv_kwargs,
             **plan,
         )
         return top_k_indices
+
+    def gather_reuse_topk_blocks(
+        self,
+        req_pool_indices: torch.Tensor,
+        layer_id: int,
+        num_topk_blocks: int,
+    ) -> torch.Tensor:
+        """Gather cached MiniMax-M3 top-k block IDs for a pure reuse decode step."""
+        assert self.is_m3_hisparse and self.enable_stridekv
+        assert self.req_cached_topk_blocks is not None
+        assert self.m3_decode_topk_reuse_buf is not None
+        num_reqs = req_pool_indices.size(0)
+        host_layer = self._resolve_m3_host_layer(layer_id)
+        out_2d = self.m3_decode_topk_reuse_buf[0, :num_reqs, :num_topk_blocks]
+        gather_stridekv_reuse_locs(
+            self.req_cached_topk_blocks[host_layer],
+            req_pool_indices,
+            out_2d,
+            self.num_real_reqs,
+        )
+        return self.m3_decode_topk_reuse_buf[:, :num_reqs, :num_topk_blocks]
+
+    def gather_reuse_selected_blocks(
+        self,
+        req_pool_indices: torch.Tensor,
+        layer_id: int,
+        num_selected_tokens: int,
+    ) -> torch.Tensor:
+        """Gather cached MiniMax-M3 physical device slots for a pure reuse decode step."""
+        assert self.is_m3_hisparse and self.enable_stridekv
+        assert self.req_cached_device_locs is not None
+        num_reqs = req_pool_indices.size(0)
+        host_layer = self._resolve_m3_host_layer(layer_id)
+        out = self.top_k_device_locs_buffer[:num_reqs, :num_selected_tokens]
+        if not get_is_capture_mode():
+            self.stridekv_stats.reuse_gather_layer_launches += 1
+        gather_stridekv_reuse_locs(
+            self.req_cached_device_locs[host_layer],
+            req_pool_indices,
+            out,
+            self.num_real_reqs,
+        )
+        return out
 
     def swap_in_selected_blocks(
         self,
@@ -1534,7 +2202,29 @@ class HiSparseCoordinator:
             f"HiSparse device buffer holds only {self.device_buffer_size}."
         )
         top_k_indices = self.top_k_device_locs_buffer[:num_reqs, :num_selected_tokens]
-        host_layer = layer_id - self.mem_pool_device.start_layer
+        host_layer = self._resolve_m3_host_layer(layer_id)
+        if self.enable_stridekv:
+            if self.req_cached_device_locs is None:
+                self.configure_m3_stridekv(
+                    sparse_block_size=sparse_block_size,
+                    max_topk_blocks=top_k_blocks.size(1),
+                )
+            if self.is_current_step_pure_reuse():
+                return self.gather_reuse_selected_blocks(
+                    req_pool_indices=req_pool_indices,
+                    layer_id=layer_id,
+                    num_selected_tokens=num_selected_tokens,
+                )
+            stridekv_kwargs = dict(
+                retrieve_row_mask=self.retrieve_row_mask_gpu[:num_reqs],
+                cached_device_locs=self.req_cached_device_locs[host_layer],
+                cached_topk_blocks=self.req_cached_topk_blocks[host_layer],
+                stride_window_offset=self.stride_window_offset_gpu[:num_reqs],
+            )
+        else:
+            stridekv_kwargs = {}
+        if not get_is_capture_mode():
+            self.stridekv_stats.swap_in_layer_launches += 1
         load_blocks_to_device_buffer_mha(
             top_k_blocks=top_k_blocks,
             device_buffer_tokens=self.req_device_buffer_tokens[host_layer],
@@ -1555,6 +2245,7 @@ class HiSparseCoordinator:
             block_size=self.swap_in_block_size,
             num_real_reqs=self.num_real_reqs,
             skip_io=self.skip_io,
+            **stridekv_kwargs,
         )
         return top_k_indices
 
@@ -1588,6 +2279,25 @@ class HiSparseCoordinator:
         """
         if self._pool_layer_index is not None:
             layer_id = self._pool_layer_index[layer_id]
+        num_reqs = req_pool_indices.size(0)
+        if self.enable_stridekv and self.is_current_step_pure_reuse():
+            cache_layer = (
+                self._prefetch_anchor_of_layer[layer_id]
+                if self.enable_prefetch
+                else layer_id
+            )
+            out = self.top_k_device_locs_buffer[:num_reqs, : self.effective_swap_width]
+            if not get_is_capture_mode():
+                self.stridekv_stats.reuse_gather_layer_launches += 1
+            if not (self.enable_prefetch and self._is_shared_index_layer[layer_id]):
+                gather_stridekv_reuse_locs(
+                    self.req_cached_device_locs[cache_layer],
+                    req_pool_indices,
+                    out,
+                    self.num_real_reqs,
+                )
+            return out
+
         if not self.enable_prefetch:
             return self._run_swap_in_kernel(
                 req_pool_indices,
@@ -1596,7 +2306,6 @@ class HiSparseCoordinator:
                 layer_id,
             )
 
-        num_reqs = req_pool_indices.size(0)
         if self._is_shared_index_layer[layer_id]:
             # Skip layer: wait for its prefetched copy; the anchor's slot table
             # applies (shared index + lockstep buffers).
@@ -1604,7 +2313,7 @@ class HiSparseCoordinator:
             self._prefetch_events[slot].wait(device_module.current_stream())
             if top_k_result.ndim == 3:
                 return self.spec_swap.output_locs(top_k_result, num_reqs)
-            return self.top_k_device_locs_buffer[:num_reqs, : self.top_k]
+            return self.top_k_device_locs_buffer[:num_reqs, : self.effective_swap_width]
 
         # Anchor: swap in synchronously (recording the plan), then prefetch the
         # skip layers' copies on the side stream.

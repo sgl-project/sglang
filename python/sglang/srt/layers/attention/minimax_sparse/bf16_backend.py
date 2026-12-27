@@ -702,12 +702,26 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             minimax_sparse_decode,
         )
 
-        _cached_topk, _topk_out = self._prepare_decode_topk_reuse(
-            q.shape[0],
-            layer.layer_id,
-            disable_value,
-            attn_fn is not None,
+        is_stridekv_pure_reuse = (
+            self._enable_stridekv
+            and attn_fn is None
+            and not forward_batch.forward_mode.is_target_verify()
+            and self.hisparse_coordinator.is_current_step_pure_reuse(forward_batch)
         )
+        if is_stridekv_pure_reuse:
+            _cached_topk = self.hisparse_coordinator.gather_reuse_topk_blocks(
+                forward_batch.req_pool_indices,
+                layer.layer_id,
+                self._hisparse_max_topk_blocks,
+            )
+            _topk_out = None
+        else:
+            _cached_topk, _topk_out = self._prepare_decode_topk_reuse(
+                q.shape[0],
+                layer.layer_id,
+                disable_value,
+                attn_fn is not None,
+            )
 
         hisparse_swap_in_fn = None
         if self.hisparse_coordinator is not None:
@@ -717,6 +731,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
                     forward_batch=forward_batch,
                     topk_idx=topk_idx,
                     layer_id=layer.layer_id,
+                    is_pure_reuse=is_stridekv_pure_reuse,
                 )
 
         idx_o, o = minimax_sparse_decode(

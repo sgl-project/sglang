@@ -473,9 +473,37 @@ def minimax_sparse_decode(
         if dense_main_attn_fn is None and idx_q.shape[1] == _num_kv_heads(k_cache)
         else None
     )
-    if cached_topk_idx is not None:
+    if cached_topk_idx is not None and disable_index_value:
         idx_o = None
         real_seq_lens = None
+        topk_idx = cached_topk_idx
+        _skip_reduce = True
+    elif cached_topk_idx is not None:
+        # Layers with active index_o_proj(idx_o) still compute GPU-resident idx_o
+        # on StrideKV reuse steps while skipping top-k selection and reduction.
+        idx_o, _, real_seq_lens = flash_decode_with_topk_idx(
+            q=idx_q,
+            sink=idx_sink,
+            k_cache=idx_k_cache,
+            v_cache=idx_v_cache,
+            req_to_token=req_to_token,
+            seq_lens=seq_lens,
+            max_seqlen=max_seqlen,
+            slot_ids=slot_ids,
+            block_size=block_size_k,
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            sm_scale=idx_sm_scale,
+            score_type=score_type,
+            disable_index_value=False,
+            use_dense_main_attn=False,
+            page_size=page_size,
+            q_scale=idx_q_scale,
+            k_scale=idx_k_scale,
+            v_scale=idx_v_scale,
+            skip_topk=True,
+        )
         topk_idx = cached_topk_idx
         _skip_reduce = True
     elif (

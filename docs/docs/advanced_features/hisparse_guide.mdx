@@ -115,6 +115,11 @@ Pass as a JSON string via `--hisparse-config`:
       <td>int / 960</td>
       <td>CUDA thread-block size for the HiSparse swap-in kernel</td>
     </tr>
+    <tr>
+      <td><code>retrieve_stride</code></td>
+      <td>int / 1</td>
+      <td>Decode step period between top-k selections and host→device swap-ins (StrideKV). Default <code>1</code> retrieves every step; <code>2</code> or <code>4</code> reuses cached device selections on intermediate steps</td>
+    </tr>
   </tbody>
 </table>
 
@@ -125,6 +130,12 @@ Example: `--hisparse-config='{"top_k": 2048, "device_buffer_size": 6144, "host_t
 When a model reuses one anchor layer's top-k selection across a run of subsequent "skip" layers (DSA `index_topk_freq` / `index_topk_pattern`; native in GLM-5.2 as IndexShare), the working set of every skip layer is known the moment the anchor's index is computed. HiSparse exploits this automatically: the anchor's swap-in kernel records its miss plan (which host slots go to which device-buffer slots), and each skip layer replays that plan with a copy-only kernel issued ahead on a side stream, so the skip layers' host→device IO overlaps the intervening layers' compute instead of sitting on the decode critical path. The replay kernel uses a small fixed grid to keep its SM footprint low while overlapped.
 
 HiSparse uses synchronous swap-in with pipeline parallelism, on XPU, when a shared-KV provider belongs to a shared-index group, or when the layer pattern does not match the KV pool. Speculative decoding supports prefetch through multi-step swap-in.
+
+### Periodic retrieval reuse (`retrieve_stride`)
+
+Setting `"retrieve_stride"` to `2` or `4` in `--hisparse-config` periodically reuses each request's GPU-resident top-k KV working set across `retrieve_stride - 1` intermediate decode steps on a batch-synchronized step clock (StrideKV), reducing host→device PCIe swap-in traffic and top-k selection overhead during long-context decode while continuing to append newly generated tokens and back them up to host memory.
+
+Cold requests entering decode mid-stride, sequences crossing device-buffer or sparse-block boundaries, and requests whose hot-buffer slots are evicted automatically fall back to retrieval on that step. The default `retrieve_stride: 1` preserves baseline per-step retrieval with zero overhead. Periodic retrieval reuse currently supports non-speculative decode (`--speculative-algorithm` disabled) and is wired end-to-end for MiniMax M3 (DSA and DeepSeek V4 backend wiring will follow).
 
 ## Deployment
 

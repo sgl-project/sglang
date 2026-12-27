@@ -236,6 +236,7 @@ def _jit_sparse_module(
     skip_io: bool = False,
     pass_through_device_locs: bool = False,
     late_bound_host_base: bool = False,
+    has_retrieve_mask: bool = False,
 ) -> Module:
     template_args = make_cpp_args(
         block_size,
@@ -249,6 +250,7 @@ def _jit_sparse_module(
         skip_io,
         pass_through_device_locs,
         late_bound_host_base,
+        has_retrieve_mask,
     )
     cache_args = make_cpp_args(
         item_size_bytes,
@@ -263,6 +265,7 @@ def _jit_sparse_module(
         skip_io,
         pass_through_device_locs,
         late_bound_host_base,
+        has_retrieve_mask,
     )
     return load_jit(
         "sparse_cache",
@@ -359,15 +362,28 @@ def _load_cache_to_device_buffer_mla(
     skip_io: bool,
     device_locs: torch.Tensor | None,
     host_binding: torch.Tensor | None,
+    retrieve_row_mask: torch.Tensor | None = None,
+    cached_device_locs: torch.Tensor | None = None,
+    stride_window_offset: torch.Tensor | None = None,
 ) -> None:
     assert hot_buffer_size >= num_top_k, (
         f"hot_buffer_size ({hot_buffer_size}) must be >= num_top_k ({num_top_k})"
     )
 
+    has_retrieve_mask = retrieve_row_mask is not None
+    width_ok = (
+        top_k_device_locs.ndim == 2
+        and top_k_device_locs.shape[0] == top_k_tokens.shape[0]
+        and (
+            top_k_device_locs.shape[1] >= num_top_k
+            if has_retrieve_mask
+            else top_k_device_locs.shape[1] == num_top_k
+        )
+    )
     if (
         top_k_tokens.ndim != 2
         or top_k_tokens.shape[1] != num_top_k
-        or top_k_device_locs.shape != top_k_tokens.shape
+        or not width_ok
         or top_k_tokens.dtype != torch.int32
         or top_k_device_locs.dtype != torch.int32
         or top_k_tokens.stride(1) != 1
@@ -392,6 +408,7 @@ def _load_cache_to_device_buffer_mla(
         skip_io=skip_io,
         pass_through_device_locs=pass_through_device_locs,
         late_bound_host_base=late_bound_host_base,
+        has_retrieve_mask=has_retrieve_mask,
     )
 
     empty = torch.empty(0, device=top_k_tokens.device)
@@ -410,6 +427,21 @@ def _load_cache_to_device_buffer_mla(
     else:
         # Unused sentinels; the RecordMissPlan=false instantiation never reads them.
         miss_src = miss_dst = miss_count = empty
+
+    if has_retrieve_mask:
+        assert cached_device_locs is not None
+        assert retrieve_row_mask.dtype == torch.uint8
+        assert cached_device_locs.dtype == torch.int32
+        assert cached_device_locs.stride(1) == 1
+        assert cached_device_locs.shape[1] >= top_k_device_locs.shape[1]
+        if stride_window_offset is not None:
+            assert stride_window_offset.dtype == torch.int32
+        else:
+            stride_window_offset = empty
+    else:
+        retrieve_row_mask = empty
+        stride_window_offset = empty
+        cached_device_locs = empty
 
     if pass_through_device_locs:
         assert device_locs.dtype == torch.int32, (
@@ -456,6 +488,11 @@ def _load_cache_to_device_buffer_mla(
         miss_src,
         miss_dst,
         miss_count,
+        retrieve_row_mask,
+        stride_window_offset,
+        cached_device_locs,
+        empty,
+        empty,
     )
 
 
@@ -482,6 +519,9 @@ def load_cache_to_device_buffer_mla(
     skip_io: bool = False,
     device_locs: torch.Tensor | None = None,
     host_binding: torch.Tensor | None = None,
+    retrieve_row_mask: torch.Tensor | None = None,
+    cached_device_locs: torch.Tensor | None = None,
+    stride_window_offset: torch.Tensor | None = None,
 ) -> None:
     """Generic MLA hisparse swap-in: device + host both linear (stride=item_size_bytes).
 
@@ -524,6 +564,9 @@ def load_cache_to_device_buffer_mla(
         miss_dst=miss_dst,
         miss_count=miss_count,
         skip_io=skip_io,
+        retrieve_row_mask=retrieve_row_mask,
+        cached_device_locs=cached_device_locs,
+        stride_window_offset=stride_window_offset,
     )
 
 
@@ -547,6 +590,10 @@ def load_blocks_to_device_buffer_mha(
     block_size: int = 256,
     num_real_reqs: torch.Tensor | None = None,
     skip_io: bool = False,
+    retrieve_row_mask: torch.Tensor | None = None,
+    cached_device_locs: torch.Tensor | None = None,
+    cached_topk_blocks: torch.Tensor | None = None,
+    stride_window_offset: torch.Tensor | None = None,
 ) -> None:
     """Swap block-selected MHA K/V into the HiSparse device pool."""
     num_top_k_blocks = top_k_blocks.size(1)
@@ -564,6 +611,7 @@ def load_blocks_to_device_buffer_mha(
         f"item_size_bytes={item_size_bytes}"
     )
 
+    has_retrieve_mask = retrieve_row_mask is not None
     module = _jit_sparse_module(
         item_size_bytes,
         block_size,
@@ -575,12 +623,37 @@ def load_blocks_to_device_buffer_mha(
         top_k_is_blocks=True,
         record_miss_plan=False,
         skip_io=skip_io,
+        has_retrieve_mask=has_retrieve_mask,
     )
     empty = torch.empty(0, device=top_k_blocks.device)
     if num_real_reqs is None:
         num_real_reqs = torch.tensor(
             [top_k_blocks.size(0)], dtype=torch.int32, device=top_k_blocks.device
         )
+    if has_retrieve_mask:
+        assert cached_device_locs is not None
+        assert retrieve_row_mask.dtype == torch.uint8
+        assert cached_device_locs.dtype == torch.int32
+        assert cached_device_locs.stride(1) == 1
+        assert cached_device_locs.shape[1] >= top_k_device_locs.shape[1]
+        if stride_window_offset is not None:
+            assert stride_window_offset.dtype == torch.int32
+        else:
+            stride_window_offset = empty
+        if cached_topk_blocks is not None:
+            assert cached_topk_blocks.dtype == torch.int32
+            assert cached_topk_blocks.stride(1) == 1
+            assert cached_topk_blocks.shape[1] >= num_top_k_blocks
+            top_k_blocks_out = top_k_blocks
+        else:
+            cached_topk_blocks = empty
+            top_k_blocks_out = empty
+    else:
+        retrieve_row_mask = empty
+        stride_window_offset = empty
+        cached_device_locs = empty
+        cached_topk_blocks = empty
+        top_k_blocks_out = empty
 
     module.load_cache_to_device_buffer(
         top_k_blocks,
@@ -603,6 +676,11 @@ def load_blocks_to_device_buffer_mha(
         empty,
         empty,
         empty,
+        retrieve_row_mask,
+        stride_window_offset,
+        cached_device_locs,
+        cached_topk_blocks,
+        top_k_blocks_out,
     )
 
 
@@ -666,6 +744,9 @@ def load_cache_to_device_buffer_dsv4_mla(
     miss_dst: torch.Tensor | None = None,
     miss_count: torch.Tensor | None = None,
     skip_io: bool = False,
+    retrieve_row_mask: torch.Tensor | None = None,
+    cached_device_locs: torch.Tensor | None = None,
+    stride_window_offset: torch.Tensor | None = None,
 ) -> None:
     """DSv4 hisparse swap-in: page-padded device + page-padded host C4 layout.
 
@@ -696,4 +777,7 @@ def load_cache_to_device_buffer_dsv4_mla(
         miss_dst=miss_dst,
         miss_count=miss_count,
         skip_io=skip_io,
+        retrieve_row_mask=retrieve_row_mask,
+        cached_device_locs=cached_device_locs,
+        stride_window_offset=stride_window_offset,
     )
