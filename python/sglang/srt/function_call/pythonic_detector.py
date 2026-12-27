@@ -2,7 +2,7 @@ import ast
 import json
 import logging
 import re
-from typing import List
+from typing import List, Optional
 
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.environ import envs
@@ -15,6 +15,70 @@ from sglang.srt.function_call.core_types import (
 from sglang.srt.function_call.utils import safe_ast_parse
 
 logger = logging.getLogger(__name__)
+
+_PYTHONIC_CALL_START_RE = re.compile(r"\[[a-zA-Z]\w*\(")
+
+
+def _skip_python_string(text: str, start: int) -> int:
+    quote = text[start]
+    if text[start : start + 3] == quote * 3:
+        delim = quote * 3
+        i = start + 3
+    else:
+        delim = quote
+        i = start + 1
+    n = len(text)
+    delim_len = len(delim)
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text.startswith(delim, i):
+            return i + delim_len
+        i += 1
+    return n
+
+
+def _ends_with_close_paren(text: str, start: int, end: int) -> bool:
+    j = end - 1
+    while j >= start and text[j].isspace():
+        j -= 1
+    return j >= start and text[j] == ")"
+
+
+def _find_tool_call_span(text: str) -> Optional[tuple[int, int]]:
+    """Locate the leftmost balanced ``[func(...)]`` block in linear time."""
+    stack: list[tuple[int, bool]] = []
+    call_depth = 0
+    best_span: Optional[tuple[int, int]] = None
+    i = 0
+    n = len(text)
+
+    while i < n:
+        ch = text[i]
+        # Only parse Python string literals inside a candidate call so prose
+        # apostrophes (e.g. "Here's") do not swallow subsequent brackets.
+        if call_depth > 0 and ch in ("'", '"'):
+            i = _skip_python_string(text, i)
+            continue
+        if ch == "[":
+            is_call = _PYTHONIC_CALL_START_RE.match(text, i) is not None
+            if is_call or call_depth > 0:
+                stack.append((i, is_call))
+                if is_call:
+                    call_depth += 1
+        elif ch == "]" and stack:
+            open_idx, is_call = stack.pop()
+            if is_call:
+                call_depth -= 1
+                if _ends_with_close_paren(text, open_idx, i):
+                    if best_span is None or open_idx < best_span[0]:
+                        best_span = (open_idx, i + 1)
+                    if call_depth == 0:
+                        return best_span
+        i += 1
+
+    return best_span
 
 
 class PythonicDetector(BaseFormatDetector):
@@ -34,10 +98,6 @@ class PythonicDetector(BaseFormatDetector):
 
     def __init__(self):
         super().__init__()
-        self.tool_call_regex = re.compile(
-            r"\[([a-zA-Z]+\w*\(([a-zA-Z]+\w*=.*,\s*)*([a-zA-Z]+\w*=.*\s)?\),\s*)*([a-zA-Z]+\w*\(([a-zA-Z]+\w*=.*,\s*)*([a-zA-Z]+\w*=.*\s*)?\)\s*)+\]",
-            re.DOTALL,
-        )
 
     @staticmethod
     def _text_strip(text: str) -> str:
@@ -48,7 +108,7 @@ class PythonicDetector(BaseFormatDetector):
         return text
 
     def has_tool_call(self, text: str) -> bool:
-        return bool(self.tool_call_regex.search(self._text_strip(text.strip())))
+        return _find_tool_call_span(self._text_strip(text.strip())) is not None
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         # Try parsing the text as a Python list of function calls
@@ -57,13 +117,12 @@ class PythonicDetector(BaseFormatDetector):
         # Remove unexpected <|python_start|> and <|python_end|> for llama4
         text = self._text_strip(text)
 
-        match = self.tool_call_regex.search(text)
-        if match is None:
+        span = _find_tool_call_span(text)
+        if span is None:
             return StreamingParseResult(normal_text=text, calls=[])
 
         # Extract the tool call part and any text before/after it
-        tool_call_start = match.start()
-        tool_call_end = match.end()
+        tool_call_start, tool_call_end = span
 
         normal_text_before = text[:tool_call_start] if tool_call_start > 0 else ""
         tool_call_text = text[tool_call_start:tool_call_end]

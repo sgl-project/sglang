@@ -307,34 +307,6 @@ class HunyuanDetector(BaseFormatDetector):
         if self._has_tool_sep:
             self._structural_tokens.append(self.tool_sep_token)
 
-        tc_end = _close(tool_call)
-        ak_end = _close(arg_key)
-        av_end = _close(arg_value)
-        self.tool_call_regex = re.compile(
-            re.escape(tool_call)
-            + r"(.*?)"
-            + r"(?:"
-            + re.escape(tool_sep)
-            + r"|(?="
-            + re.escape(arg_key)
-            + r"|"
-            + re.escape(tc_end)
-            + r"))"
-            + r"(.*?)"
-            + re.escape(tc_end),
-            re.DOTALL,
-        )
-        self.func_args_regex = re.compile(
-            re.escape(arg_key)
-            + r"(.*?)"
-            + re.escape(ak_end)
-            + r"\s*"
-            + re.escape(arg_value)
-            + r"(.*?)"
-            + re.escape(av_end),
-            re.DOTALL,
-        )
-
         self._markers = (self.bot_token, self.eot_token, self.tool_call_start_token)
         self._marker_regex = re.compile("|".join(map(re.escape, self._markers)))
 
@@ -509,6 +481,59 @@ class HunyuanDetector(BaseFormatDetector):
     # Non-streaming
     # ------------------------------------------------------------------
 
+    def _match_tool_call(self, text: str, start: int) -> Optional[tuple[str, str, int]]:
+        name_start = start + len(self.tool_call_start_token)
+        tc_end_pos = text.find(self.tool_call_end_token, name_start)
+        if tc_end_pos == -1:
+            return None
+
+        sep_pos = text.find(self.tool_sep_token, name_start, tc_end_pos)
+        arg_pos = text.find(self.arg_key_start_token, name_start, tc_end_pos)
+        boundary_pos = tc_end_pos
+        args_start = tc_end_pos
+        if arg_pos != -1 and arg_pos < boundary_pos:
+            boundary_pos = arg_pos
+            args_start = arg_pos
+        if sep_pos != -1 and sep_pos <= boundary_pos:
+            boundary_pos = sep_pos
+            args_start = sep_pos + len(self.tool_sep_token)
+
+        return (
+            text[name_start:boundary_pos],
+            text[args_start:tc_end_pos],
+            tc_end_pos + len(self.tool_call_end_token),
+        )
+
+    def _iter_arg_pairs(self, text: str):
+        cursor = 0
+        n = len(text)
+        ak_start = self.arg_key_start_token
+        ak_end = self.arg_key_end_token
+        av_start = self.arg_value_start_token
+        av_end = self.arg_value_end_token
+
+        while cursor < n:
+            key_start = text.find(ak_start, cursor)
+            if key_start == -1:
+                break
+            key_body_start = key_start + len(ak_start)
+            key_end = text.find(ak_end, key_body_start)
+            if key_end == -1:
+                break
+            pos = key_end + len(ak_end)
+            while pos < n and text[pos].isspace():
+                pos += 1
+            if not text.startswith(av_start, pos):
+                cursor = key_end + len(ak_end)
+                continue
+            val_body_start = pos + len(av_start)
+            val_end = text.find(av_end, val_body_start)
+            if val_end == -1:
+                break
+            end_pos = val_end + len(av_end)
+            yield text[key_body_start:key_end], text[val_body_start:val_end], end_pos
+            cursor = end_pos
+
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text or self.tool_call_start_token in text
 
@@ -540,11 +565,10 @@ class HunyuanDetector(BaseFormatDetector):
 
                 after_bare_call = not in_wrapper
                 has_bare_call = has_bare_call or after_bare_call
-                match = self.tool_call_regex.match(text, marker.start())
-                if match is None:
+                matched = self._match_tool_call(text, marker.start())
+                if matched is None:
                     break  # Do not expose an incomplete call as text.
-                cursor = match.end()
-                function_name, function_args = match.groups()
+                function_name, function_args, cursor = matched
                 function_name = function_name.strip()
                 if function_name not in tool_indices and not forward_unknown:
                     logger.warning(
@@ -553,7 +577,7 @@ class HunyuanDetector(BaseFormatDetector):
                     continue
 
                 arg_dict: Dict[str, Any] = {}
-                for key, value in self.func_args_regex.findall(function_args):
+                for key, value, _ in self._iter_arg_pairs(function_args):
                     key = key.strip()
                     arg_dict[key] = self._parse_value(value, function_name, key, tools)
 
@@ -693,16 +717,15 @@ class HunyuanDetector(BaseFormatDetector):
             args_text = self._buffer
 
         # 1. Absorb closed <arg_key>..<arg_value> pairs, including duplicates.
-        matches = list(self.func_args_regex.finditer(args_text))
-        for m in matches[len(self._completed_arg_pairs) :]:
-            key, value = m.groups()
+        pairs = list(self._iter_arg_pairs(args_text))
+        for key, value, _ in pairs[len(self._completed_arg_pairs) :]:
             key = key.strip()
             parsed_value = self._parse_value(
                 value, self._streaming_tool_name or "", key, tools
             )
             self._completed_arg_pairs.append((key, parsed_value))
             self._completed_args[key] = parsed_value
-        last_closed_end = matches[-1].end() if matches else 0
+        last_closed_end = pairs[-1][2] if pairs else 0
 
         # 2. Detect a partial (unclosed) kv pair at the tail.
         tail = args_text[last_closed_end:]

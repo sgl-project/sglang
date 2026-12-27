@@ -1,6 +1,7 @@
 """Unit tests for Spark25Detector - no server, no model loading."""
 
 import json
+import time
 import unittest
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
@@ -128,6 +129,38 @@ class TestSpark25DetectorDetectAndParse(CustomTestCase):
             ),
             None,
         )
+
+    def test_unmatched_arg_keys_run_in_linear_time(self):
+        """Repeated orphan <arg_key> or unclosed <arg_value> tags caused
+        quadratic regex backtracking in ARG_PAIR_PATTERN (#52090)."""
+        orphan_keys = (
+            "<tool_call>set_state" + "<arg_key>name</arg_key>" * 6000 + "</tool_call>"
+        )
+        unclosed_values = (
+            "<tool_call>set_state"
+            + "<arg_key>name</arg_key><arg_value>x" * 6000
+            + "</tool_call>"
+        )
+
+        start = time.perf_counter()
+        res_keys = self.detector.detect_and_parse(orphan_keys, self.tools)
+        res_values = self.detector.detect_and_parse(unclosed_values, self.tools)
+        self.assertLess(time.perf_counter() - start, 1.0)
+
+        self.assertEqual(len(res_keys.calls), 1)
+        self.assertEqual(json.loads(res_keys.calls[0].parameters), {})
+        self.assertEqual(len(res_values.calls), 1)
+        self.assertEqual(json.loads(res_values.calls[0].parameters), {})
+
+        # A valid pair after an orphan key must still be parsed.
+        mixed = (
+            "<tool_call>set_state"
+            "<arg_key>dangling</arg_key>junk"
+            "<arg_key>count</arg_key><arg_value>7</arg_value>"
+            "</tool_call>"
+        )
+        mixed_result = self.detector.detect_and_parse(mixed, self.tools)
+        self.assertEqual(json.loads(mixed_result.calls[0].parameters), {"count": 7})
 
 
 class TestSpark25DetectorStreaming(CustomTestCase):

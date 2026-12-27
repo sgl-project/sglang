@@ -1,4 +1,5 @@
 import json
+import time
 import unittest
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
@@ -292,6 +293,31 @@ class TestK2V3Detector(CustomTestCase):
             tool_call_parser="k2_horizon",
         )
         self.assertIsInstance(parser.detector, K2V3Detector)
+
+    def test_unclosed_xml_arguments_run_in_linear_time(self):
+        """Unclosed <ifm|arg_value> and orphan <ifm|arg_key> sequences caused
+        cubic/quadratic regex backtracking in _ARG_PATTERN (#52090)."""
+        unclosed_values = (
+            "<ifm|tool_call>get_weather"
+            + "<ifm|arg_key>city</ifm|arg_key><ifm|arg_value>Boston" * 600
+            + "</ifm|tool_call>"
+        )
+        orphan_keys = (
+            "<ifm|tool_call>get_weather"
+            + "<ifm|arg_key>city</ifm|arg_key>" * 5000
+            + "</ifm|tool_call>"
+        )
+        detector = K2V3Detector()
+
+        start = time.perf_counter()
+        res_values = detector.detect_and_parse(unclosed_values, self.tools)
+        res_keys = detector.detect_and_parse(orphan_keys, self.tools)
+        self.assertLess(time.perf_counter() - start, 1.0)
+
+        self.assertEqual(res_values.calls, [])
+        self.assertEqual(res_values.normal_text, unclosed_values)
+        self.assertEqual(res_keys.calls, [])
+        self.assertEqual(res_keys.normal_text, orphan_keys)
 
 
 if __name__ == "__main__":

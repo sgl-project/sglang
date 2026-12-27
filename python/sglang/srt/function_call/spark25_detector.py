@@ -1,5 +1,4 @@
 import json
-import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,11 +18,32 @@ ARG_KEY_END = "</arg_key>"
 ARG_VALUE_BEGIN = "<arg_value>"
 ARG_VALUE_END = "</arg_value>"
 
-ARG_PAIR_PATTERN = re.compile(
-    rf"{re.escape(ARG_KEY_BEGIN)}(.*?){re.escape(ARG_KEY_END)}"
-    rf"{re.escape(ARG_VALUE_BEGIN)}(.*?){re.escape(ARG_VALUE_END)}",
-    re.DOTALL,
-)
+
+def _iter_arg_pairs(body: str):
+    cursor = 0
+    key_begin_len = len(ARG_KEY_BEGIN)
+    key_end_len = len(ARG_KEY_END)
+    val_begin_len = len(ARG_VALUE_BEGIN)
+    val_end_len = len(ARG_VALUE_END)
+
+    while True:
+        key_start = body.find(ARG_KEY_BEGIN, cursor)
+        if key_start < 0:
+            break
+        key_body_start = key_start + key_begin_len
+        key_end = body.find(ARG_KEY_END, key_body_start)
+        if key_end < 0:
+            break
+        after_key = key_end + key_end_len
+        if not body.startswith(ARG_VALUE_BEGIN, after_key):
+            cursor = after_key
+            continue
+        val_body_start = after_key + val_begin_len
+        val_end = body.find(ARG_VALUE_END, val_body_start)
+        if val_end < 0:
+            break
+        yield body[key_body_start:key_end], body[val_body_start:val_end]
+        cursor = val_end + val_end_len
 
 
 @dataclass(frozen=True)
@@ -92,8 +112,7 @@ def _parse_tool_call_xml(tool_xml: str, tools: list[Tool]) -> _Spark2_5ToolCall 
         return None
 
     arguments: dict[str, Any] = {}
-    for match in ARG_PAIR_PATTERN.finditer(body):
-        key, raw_value = match.group(1), match.group(2)
+    for key, raw_value in _iter_arg_pairs(body):
         if not key:
             continue
         arguments[key] = _convert_value(
