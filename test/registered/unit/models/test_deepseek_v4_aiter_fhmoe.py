@@ -1,4 +1,3 @@
-import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -7,6 +6,7 @@ import torch
 
 import sglang.srt.layers.quantization.fp8 as fp8
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
+from sglang.srt.layers.moe import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner.aiter import (
     AiterMoeQuantInfo,
@@ -15,6 +15,7 @@ from sglang.srt.layers.moe.moe_runner.aiter import (
     AiterRunnerInput,
 )
 from sglang.srt.layers.moe.topk import TopKConfig, select_experts
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
@@ -98,32 +99,58 @@ def test_prepare_native_fp8_shared_expert_preserves_precision_and_padding(monkey
     assert set(layer._fhmoe_native_scales) == {"w1", "w2", "w3"}
 
 
-def test_fused_moe_loader_keeps_only_native_fp8_tp_shard():
-    layer = object.__new__(FusedMoE)
-    torch.nn.Module.__init__(layer)
-    layer._has_fused_shared = True
-    layer._num_local_routed = 384
-    layer.quant_config = SimpleNamespace(is_fp4_experts=True)
+def _fhmoe_loader_layer(*, tp_size, tp_rank, presharded):
+    # Only the shared checkpoint tensors need storage. Build the real routed
+    # parameters on meta and omit dispatch, which needs distributed groups.
+    with (
+        get_context().override_server_args(model_path="dummy"),
+        get_flags().moe.override(
+            runner_backend=MoeRunnerBackend.AITER, a2a_backend=MoeA2ABackend.NONE
+        ),
+        get_parallel().override(
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            attn_tp_size=tp_size,
+            attn_tp_rank=tp_rank,
+            moe_tp_size=tp_size,
+            moe_tp_rank=tp_rank,
+            moe_ep_size=1,
+            moe_ep_rank=0,
+        ),
+        patch(
+            "sglang.srt.layers.moe.fused_moe_triton.layer.create_moe_dispatcher",
+            return_value=None,
+        ),
+        torch.device("meta"),
+    ):
+        layer = FusedMoE(
+            num_experts=385,
+            num_fused_shared_experts=1,
+            top_k=7,
+            hidden_size=128,
+            intermediate_size=128 * tp_size,
+            layer_id=0,
+            params_dtype=torch.bfloat16,
+            quant_config=fp8.Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                is_fp4_experts=True,
+                weight_block_size=[128, 128],
+            ),
+            use_presharded_weights=presharded,
+        )
     layer.use_aiter_fhmoe = True
-    layer.moe_tp_size = 8
-    layer.moe_tp_rank = 3
-    layer.use_presharded_weights = False
-    layer._pending_fp8_shared_weights = {}
-    layer._pending_fp8_shared_scales = {}
-    layer._fhmoe_load_lock = threading.Lock()
-    layer._fhmoe_native_weights = {}
-    layer._fhmoe_native_scales = {}
-    layer.fhmoe_shared_w1 = None
-    layer.fhmoe_shared_w2 = None
-    layer.fhmoe_shared_w1_scale = None
-    layer.fhmoe_shared_w2_scale = None
-    layer.w13_weight = torch.nn.Parameter(torch.empty(1, 2))
-    layer.w2_weight = torch.nn.Parameter(torch.empty(1))
-    layer.w13_weight_scale_inv = torch.nn.Parameter(torch.empty(1))
-    layer.w2_weight_scale_inv = torch.nn.Parameter(torch.empty(1))
+    return layer
 
-    weight = torch.zeros((16, 8), dtype=torch.float8_e4m3fn)
-    scale = torch.ones((8, 1), dtype=torch.uint8)
+
+def test_fused_moe_loader_keeps_only_native_fp8_tp_shard():
+    layer = _fhmoe_loader_layer(tp_size=8, tp_rank=3, presharded=False)
+    weight = (
+        torch.arange(8, dtype=torch.float32)
+        .repeat_interleave(128)[:, None]
+        .expand(-1, 128)
+        .to(torch.float8_e4m3fn)
+    )
+    scale = torch.arange(120, 128, dtype=torch.uint8).reshape(8, 1)
     assert layer._maybe_load_fp8_shared_expert_as_fp4(
         layer.w13_weight, weight, "weight", "w1", 384, 0
     )
@@ -136,25 +163,14 @@ def test_fused_moe_loader_keeps_only_native_fp8_tp_shard():
         0,
     )
 
-    assert layer._fhmoe_native_weights["w1"].shape == (2, 8)
-    assert layer._fhmoe_native_scales["w1"].shape == (1, 1)
+    assert torch.equal(layer._fhmoe_native_weights["w1"], weight[3 * 128 : 4 * 128])
+    assert torch.equal(layer._fhmoe_native_scales["w1"], scale[3:4])
     assert layer._fhmoe_native_is_tp_sharded
 
 
 def test_fhmoe_hot_reload_refreshes_derived_shared_tensors():
-    layer = object.__new__(FusedMoE)
-    torch.nn.Module.__init__(layer)
-    layer._has_fused_shared = True
-    layer._num_local_routed = 384
-    layer.quant_config = SimpleNamespace(is_fp4_experts=True)
-    layer.use_aiter_fhmoe = True
-    layer.moe_tp_size = 1
-    layer.moe_tp_rank = 0
-    layer.use_presharded_weights = True
-    layer._pending_fp8_shared_weights = {}
-    layer._pending_fp8_shared_scales = {}
-    layer._fhmoe_load_lock = threading.Lock()
-    old_weight = torch.zeros((2, 2), dtype=torch.float8_e4m3fn)
+    layer = _fhmoe_loader_layer(tp_size=1, tp_rank=0, presharded=True)
+    old_weight = torch.zeros((128, 128), dtype=torch.float8_e4m3fn)
     old_scale = torch.ones((1, 1), dtype=torch.uint8)
     layer._fhmoe_native_weights = {"w2": old_weight, "w3": old_weight}
     layer._fhmoe_native_scales = {"w2": old_scale, "w3": old_scale}
@@ -162,12 +178,8 @@ def test_fhmoe_hot_reload_refreshes_derived_shared_tensors():
     layer.fhmoe_shared_w2 = torch.empty(1)
     layer.fhmoe_shared_w1_scale = torch.empty(1)
     layer.fhmoe_shared_w2_scale = torch.empty(1)
-    layer.w13_weight = torch.nn.Parameter(torch.empty(1, 2))
-    layer.w2_weight = torch.nn.Parameter(torch.empty(1))
-    layer.w13_weight_scale_inv = torch.nn.Parameter(torch.empty(1))
-    layer.w2_weight_scale_inv = torch.nn.Parameter(torch.empty(1))
 
-    new_weight = torch.ones((2, 2), dtype=torch.float8_e4m3fn)
+    new_weight = torch.ones_like(old_weight)
     new_scale = torch.full((1, 1), 0x80, dtype=torch.uint8)
     with patch(
         "sglang.srt.layers.quantization.fp8._prepare_aiter_fhmoe_shared_expert"
@@ -184,7 +196,7 @@ def test_fhmoe_hot_reload_refreshes_derived_shared_tensors():
             0,
         )
 
-    prepare.assert_called_once_with(layer, 1, True)
+    prepare.assert_called_once_with(layer, 128, True)
     assert torch.equal(layer._fhmoe_native_weights["w1"], new_weight)
     assert torch.equal(layer._fhmoe_native_scales["w1"], new_scale)
 

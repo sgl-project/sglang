@@ -191,10 +191,13 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
 
     def test_falls_back_when_aiter_fhmoe_abi_is_missing(self):
         self._publish(enforce=True)
-        with self._fhmoe_environment(), patch.object(
-            deepseek_v4,
-            "aiter_fused_moe_supports_heterogeneous_shared_expert",
-            return_value=False,
+        with (
+            self._fhmoe_environment(),
+            patch.object(
+                deepseek_v4,
+                "aiter_fused_moe_supports_heterogeneous_shared_expert",
+                return_value=False,
+            ),
         ):
             reason = DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason(
                 self._valid_config(), self._valid_quant_config()
