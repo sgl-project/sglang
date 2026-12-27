@@ -2917,6 +2917,8 @@ class BailingMoeV3ForCausalLM(nn.Module):
                     if fuse_qkv_a_proj and (
                         "q_a_proj" in name or "kv_a_proj_with_mqa" in name
                     ):
+                        if is_pp_missing_parameter(name, self):
+                            continue
                         cached_a_proj[name] = loaded_weight
                         q_a_proj_name = (
                             name
@@ -2954,6 +2956,8 @@ class BailingMoeV3ForCausalLM(nn.Module):
                                 )
                             )
                             if param_name not in params_dict:
+                                cached_a_proj.pop(q_a_proj_name, None)
+                                cached_a_proj.pop(kv_a_proj_name, None)
                                 continue
                             param = params_dict[param_name]
                             weight_loader = getattr(

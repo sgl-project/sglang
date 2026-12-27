@@ -177,6 +177,28 @@ class TestBailingMoeV3SharedExpertFusionLayout(CustomTestCase):
         self.assertEqual(fused.num_fused_shared_experts, 1)
         self.assertEqual(standalone.num_fused_shared_experts, 0)
 
+    def test_load_weights_skips_out_of_stage_mla_projections(self):
+        import torch
+
+        config = _config()
+        config.q_lora_rank = 8
+        with (
+            self._model(config=config),
+            patch.object(
+                bailing_moe_v3, "is_pp_missing_parameter", return_value=True
+            ),
+        ):
+            model = BailingMoeV3ForCausalLM(config=config)
+            weights = [
+                ("model.layers.2.attention.q_a_proj.weight", torch.zeros(8, 16)),
+                (
+                    "model.layers.2.attention.kv_a_proj_with_mqa.weight",
+                    torch.zeros(8, 16),
+                ),
+            ]
+            loaded = model.load_weights(weights)
+            self.assertEqual(loaded, set())
+
 
 if __name__ == "__main__":
     unittest.main()
