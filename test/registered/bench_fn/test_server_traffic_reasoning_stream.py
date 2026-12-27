@@ -184,6 +184,7 @@ class TestServerTrafficReasoningStream(CustomTestCase):
         self.assertEqual(out.output_len, 2)
 
     def test_interrupted_choice_stays_failed_after_usage_and_done(self):
+        """An interrupted choice fails the request even after usage and [DONE]."""
         for reason in ("abort", "server_interrupted"):
             with self.subTest(reason=reason):
                 out = self._run(
@@ -249,6 +250,7 @@ class TestServerTrafficReasoningNonStream(CustomTestCase):
             server.server_close()
 
     def test_interrupted_response_is_excluded_from_throughput(self):
+        """Partial text stays available, but its tokens do not count toward throughput."""
         response = _make_response(content="partial", completion_tokens=3)
         response["choices"][0]["finish_reason"] = "server_interrupted"
         interrupted, _ = self._run(response)
