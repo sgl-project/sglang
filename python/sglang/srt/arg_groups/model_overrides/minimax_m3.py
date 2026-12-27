@@ -43,7 +43,6 @@ def _resolve_quant_method(hf_config: Any) -> str | None:
     "MiniMaxM3SparseForConditionalGeneration",
 )
 def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
-
     cfg = resolving_view(server_args)
     overrides: dict[str, Any] = {}
 
