@@ -566,6 +566,12 @@ class SnapshotLoader(BaseModelLoader):
                 draft_model_idx=self.load_config.draft_model_idx,
             )
             raw_only = snapshot_support(spec)
+            # Legacy ModelOpt requests can share an unquantized checkpoint's LoadSpec.
+            if raw_only is None and (
+                getattr(model_config, "modelopt_quant", None)
+                or getattr(self.load_config.modelopt_config, "quant", None)
+            ):
+                raw_only = "ModelOpt quantization requires a raw load"
             source_ids = tuple(_backend_id(s) for s in self.sources)
             if len(set(source_ids)) != len(source_ids):
                 raise ValueError("Snapshot sources need distinct backend_id values")

@@ -131,6 +131,12 @@ The [model walk and manifest format](load_diff/format.py) are shared by the owne
 
 ## Final-state validation (Part E1, draft)
 
+Only unquantized `Qwen3ForCausalLM` targets are eligible for snapshots.
+Legacy ModelOpt requests and other model classes load raw. Before enabling
+another model, exercise its checkpoint loader and post-processing, then
+check export, installation on meta, and validation against the raw model.
+An object can be readable by the validator but impossible to replay.
+
 The owner calls `attest` after post-processing and before export. Only the
 exporter records construction state. The reader checks the format before
 fetching bytes, then calls `validate` after install and evaluation setup.
@@ -161,6 +167,15 @@ It preserves instance field order because a forward pass can iterate
 and the explicit helper types in `validator.py`. Function references include
 their identity in that build, defaults and captured state. Validation never
 calls a model function to discover its value.
+
+The HF config follows the same rules as the load specification. Local
+checkpoint paths and the top-level serving limit (`context_len`) stay local
+to the reader. Derived fields on model layers still participate in validation.
+
+When extending `_Walk`, use `_value` for immutable values whose identity is
+irrelevant. Add a type to `_PLAIN_HOLDERS` only when all of its state lives
+in `vars(obj)`. For other types, register an exact type in `_HANDLERS` and
+call `visit` on its children so aliases and cycles are tracked consistently.
 
 Transformers can set `_is_hf_initialized` on modules during ordinary
 construction and leave it absent on meta. The exporter replays the owner's

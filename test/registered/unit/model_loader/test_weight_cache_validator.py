@@ -197,6 +197,7 @@ class TestFinalState(CustomTestCase):
             b"",
             b"SGV\x01" + data[4:],
             b"SGV\x02" + data[4:],
+            b"SGV\x03" + data[4:],
             data[:-1],
             data + b"x",
             b"SGV\\xff" + data[4:],
@@ -401,6 +402,48 @@ class TestValidatorMembers(CustomTestCase):
     def check(self, owner, reader):
         expected = validator.attest(model=owner, spec=SPEC)
         validator.validate(model=reader, spec=SPEC, storages={}, attestation=expected)
+
+    def test_qwen3_reader_keeps_its_local_config(self):
+        """A valid hit can have a different serving limit and checkpoint path."""
+        from transformers import Qwen3Config
+
+        def build(path, limit):
+            model = nn.Module()
+            model.config = Qwen3Config()
+            model.config._name_or_path = path
+            model.config.context_len = limit
+            # Qwen3 also keeps the same config on the backbone.
+            model.backbone = nn.Module()
+            model.backbone.config = model.config
+            return model
+
+        owner = build("/owner", 8192)
+        reader = build("/reader", 4096)
+        self.check(owner, reader)
+        self.assertEqual(reader.config.context_len, 4096)
+        self.assertEqual(reader.config._name_or_path, "/reader")
+        reader.config.rope_parameters["rope_theta"] *= 2
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(owner, reader)
+
+        # The exception only applies to the HF config, even for the same key.
+        reader = build("/reader", 4096)
+        reader.context_len = 4096
+        owner.context_len = 8192
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(owner, reader)
+
+    def test_amx_packing_options(self):
+        """Untied CPU LM heads retain their packing method after loading."""
+        from sglang.srt.layers.amx_utils import PackWeightMethod
+
+        owner, reader = nn.Module(), nn.Module()
+        for model in (owner, reader):
+            model.quant_method = PackWeightMethod(weight_names=["weight"])
+        self.check(owner, reader)
+        reader.quant_method.transpose_dims = [(0, 1)]
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(owner, reader)
 
     def test_instance_field_order(self):
         owner, reader = _OrderedOps(), _OrderedOps()

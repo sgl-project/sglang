@@ -21,6 +21,7 @@ import sglang.srt.model_loader.loader as loader_mod
 import sglang.srt.model_loader.utils as loader_utils
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadFormat
+from sglang.srt.configs.modelopt_config import ModelOptConfig
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.weight_cache import (
     config,
@@ -1159,6 +1160,8 @@ class TestSnapshotLoader(CustomTestCase):
     def _read(
         self,
         *,
+        model_config=None,
+        load_config=None,
         check_install_error=None,
         fetch_error=None,
         install_error=None,
@@ -1187,13 +1190,15 @@ class TestSnapshotLoader(CustomTestCase):
             name: torch.zeros(meta.nbytes, dtype=torch.uint8)
             for name, meta in manifest.storages.items()
         }
-        self.loader = _loader(_load_config(), found=(manifest, self.transport))
+        self.loader = _loader(
+            load_config or _load_config(), found=(manifest, self.transport)
+        )
         self.sync = _sync_failing_at(
             failing_sync,
             msgspec.msgpack.encode(LoadStatus(maps_shared=True)) if peer_maps else None,
             peer_payload_at=4,  # the load result sync
         )
-        model_config = _model_config()
+        model_config = model_config or _model_config()
 
         def install(*, skeleton, manifest, storages, spec, dry_run=False):
             self.assertTrue(skeleton.proj.weight.is_meta)
@@ -1242,6 +1247,32 @@ class TestSnapshotLoader(CustomTestCase):
             return self.loader.load_model(
                 model_config=model_config, device_config=device_config
             )
+
+    def test_modelopt_reader_skips_matching_unquantized_snapshot(self):
+        for model_config, load_config, raw_loader in (
+            (
+                _model_config(modelopt_quant="fp8"),
+                _load_config(),
+                loader_mod.ModelOptModelLoader,
+            ),
+            (
+                _model_config(),
+                _load_config(modelopt_config=ModelOptConfig(quant="fp8")),
+                loader_mod.DefaultModelLoader,
+            ),
+        ):
+            with (
+                self.subTest(raw_loader=raw_loader),
+                mock.patch.object(raw_loader, "load_model", _load_tiny_model),
+            ):
+                model = self._read(model_config=model_config, load_config=load_config)
+                agree = msgspec.msgpack.decode(
+                    self.sync.calls[0].agree, type=PreLoadAgree
+                )
+                self.assertFalse(agree.eligible)
+                self.assertEqual(self.transport.fetches, 0)
+                self.assertIs(self.loader.origin, snapshot_loader.WeightsOrigin.RAW)
+                self.assertTrue(model.post_processed)
 
     def test_reader_installs_without_post_processing(self):
         model = self._read(zero_copy=True)

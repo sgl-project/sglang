@@ -24,10 +24,11 @@ import blake3
 import msgspec
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 from sglang.srt.weight_cache.schema import LoadSpec
 
-_HEADER = b"SGV\x03"
+_HEADER = b"SGV\x04"
 _PARTS = ("Python state", "tensor layout", "storage bytes")
 _SIZE = 32
 # These helpers only hold ordinary Python fields. Other native/opaque holders
@@ -38,6 +39,7 @@ _GATHERER = (
 )
 _PLAIN_HOLDERS = {
     _GATHERER,
+    "sglang.srt.layers.amx_utils.PackWeightMethod",
     "sglang.srt.layers.dual_gemm.DualGemm",
     "sglang.srt.layers.layer_boundary.construction.StagePlan",
     "sglang.srt.layers.layer_boundary.residual.add_norm.PlainAdd",
@@ -102,7 +104,7 @@ def _expert_map():
 
 def _describe(model, spec, fetched):
     try:
-        walk = _Walk()
+        walk = _Walk(model)
         walk.visit(spec.role, "role")
         walk.visit(model, "model")
         if spec.role == "target":
@@ -128,16 +130,19 @@ def _local_fields(cls):
 
 
 class _Walk:
-    """Walk live instance fields, including registries, in observable order.
+    """Fingerprint the live object graph in first-visit order.
 
-    Never enumerate named modules or replay paths. Ordinals belong to this graph.
+    Add immutable values to _value, exact types with special state to _HANDLERS,
+    and audited helpers fully described by vars() to _PLAIN_HOLDERS. Always
+    recurse through visit so all handlers share the same alias and cycle checks.
     """
 
-    def __init__(self):
+    def __init__(self, model):
         self.state = blake3.blake3()
         self.seen = {}
         self.tensors = []
         self.local = set()
+        self.root_config = vars(model).get("config")
 
     def emit(self, *record):
         self.state.update(msgspec.msgpack.encode(record))
@@ -145,165 +150,116 @@ class _Walk:
     def visit(self, obj, path, depth=0, *, scratch=False):
         if depth > 96:
             raise ValidationError(f"{path}: nesting too deep")
+        if self._value(obj, path, depth):
+            return
+
+        # Assign an ordinal before descending, including for runtime handles.
+        # Repeated references emit that ordinal instead of walking a cycle.
+        cls = type(obj)
+        key = id(obj)
+        if key in self.seen:
+            # Each alias must independently permit discarding scratch bytes.
+            if cls is torch.Tensor and scratch != (key in self.local):
+                raise ValidationError(
+                    f"{path}: Registered tensor or ordinary field aliases scratch"
+                )
+            self.emit("ref", self.seen[key])
+            return
+        self.seen[key] = len(self.seen)
+        self.emit("object", cls.__module__, cls.__qualname__)
+
+        handler = self._HANDLERS.get(cls)
+        if handler is not None:
+            handler(self, obj, path, depth)
+        elif isinstance(obj, msgspec.Struct):
+            self._struct(obj, path, depth)
+        elif f"{cls.__module__}.{cls.__qualname__}" == _GROUP:
+            self._group(obj)
+        else:
+            self._instance(obj, path, depth, scratch)
+
+    def _value(self, obj, path, depth) -> bool:
+        """Compare immutable values by content. Interning can differ by process."""
         cls = type(obj)
         if cls in (type(None), bool, int, float, str, bytes):
             self.emit(cls.__name__, obj)
-            return
-        if cls in (torch.dtype, torch.device, torch.layout):
+        elif cls in (torch.dtype, torch.device, torch.layout):
             self.emit(cls.__name__, str(obj))
-            return
-        if isinstance(obj, Enum):
+        elif isinstance(obj, Enum):
             self.emit("enum", cls.__module__, cls.__qualname__, obj.name)
-            return
-        if obj is torch.nn.functional.gelu:
+        elif cls is range:
+            self.emit("range", obj.start, obj.stop, obj.step)
+        elif cls in (tuple, torch.Size) or (
+            issubclass(cls, tuple)
+            and hasattr(cls, "_fields")
+            and not hasattr(obj, "__dict__")
+        ):
+            self.emit("tuple", cls.__module__, cls.__qualname__, len(obj))
+            self._items(obj, path, depth)
+        elif obj is torch.nn.functional.gelu:
             # Transformers' GELUTanh binds "approximate" via functools.partial.
             self.emit("builtin", "torch.nn.functional.gelu")
-            return
-        if cls is type and issubclass(obj, nn.Module):
+        elif cls is type and issubclass(obj, nn.Module):
             # Packed weight loaders can close over their defining module class.
             module = sys.modules.get(obj.__module__)
             if module is None or vars(module).get(obj.__name__) is not obj:
                 raise ValidationError(f"{path}: unsupported dynamic class")
             self.emit("module_class", obj.__module__, obj.__qualname__)
-            return
-        if cls is range:
-            self.emit("range", obj.start, obj.stop, obj.step)
-            return
-        if cls in (tuple, torch.Size) or (
-            issubclass(cls, tuple)
-            and hasattr(cls, "_fields")
-            and not hasattr(obj, "__dict__")
-        ):
-            # Immutable tuples can be interned differently across processes.
-            self.emit("tuple", cls.__module__, cls.__qualname__, len(obj))
-            for i, value in enumerate(obj):
-                self.visit(value, f"{path}[{i}]", depth + 1)
-            return
-        if id(obj) in self.seen:
-            # Replay promotes every alias of a scratch tensor to scratch. Here
-            # each reference must independently permit discarding its bytes.
-            if cls is torch.Tensor and scratch != (id(obj) in self.local):
-                raise ValidationError(
-                    f"{path}: Registered tensor or ordinary field aliases scratch"
-                )
-            self.emit("ref", self.seen[id(obj)])
-            return
-        self.seen[id(obj)] = len(self.seen)
-        self.emit("object", cls.__module__, cls.__qualname__)
-        if cls is list:
-            self.emit("items", len(obj))
-            for i, value in enumerate(obj):
-                self.visit(value, f"{path}[{i}]", depth + 1)
-            return
-        if cls in (dict, OrderedDict):
-            if cls is OrderedDict and vars(obj):
-                raise ValidationError(f"{path}: unsupported OrderedDict attributes")
-            # Preserve observable iteration order, including module registries.
-            self.emit("mapping", len(obj))
-            for i, (key, value) in enumerate(obj.items()):
-                self.visit(key, f"{path}.key[{i}]", depth + 1)
-                self.visit(value, f"{path}[{i}]", depth + 1)
-            return
-        if cls in (set, frozenset) and (
-            all(type(v) is str for v in obj) or all(type(v) is int for v in obj)
-        ):
-            self.emit("set", sorted(obj))
-            return
+        else:
+            return False
+        return True
 
-        if cls in (set, frozenset) and all(isinstance(v, Enum) for v in obj):
+    def _items(self, obj, path, depth):
+        for i, value in enumerate(obj):
+            self.visit(value, f"{path}[{i}]", depth + 1)
+
+    def _list(self, obj, path, depth):
+        self.emit("items", len(obj))
+        self._items(obj, path, depth)
+
+    def _mapping(self, obj, path, depth):
+        if type(obj) is OrderedDict and vars(obj):
+            raise ValidationError(f"{path}: unsupported OrderedDict attributes")
+        # Module registries and other mappings have observable iteration order.
+        self.emit("mapping", len(obj))
+        for i, (key, value) in enumerate(obj.items()):
+            self.visit(key, f"{path}.key[{i}]", depth + 1)
+            self.visit(value, f"{path}[{i}]", depth + 1)
+
+    def _set(self, obj, path, depth):
+        # Only accept members we can order without process-specific identities.
+        if all(type(v) is str for v in obj) or all(type(v) is int for v in obj):
+            self.emit("set", sorted(obj))
+        elif all(isinstance(v, Enum) for v in obj):
             self.emit(
                 "enum_set",
                 sorted((type(v).__module__, type(v).__qualname__, v.name) for v in obj),
             )
-            return
-        if isinstance(obj, msgspec.Struct):
-            self.emit("fields", len(cls.__struct_fields__))
-            for name in cls.__struct_fields__:
-                self.emit("field", name)
-                self.visit(getattr(obj, name), f"{path}.{name}", depth + 1)
-            if getattr(obj, "__dict__", None):
-                raise ValidationError(f"{path}: unexpected struct attributes")
-            return
-        if cls is partial:
-            for key in ("func", "args", "keywords", "__dict__"):
-                self.visit(getattr(obj, key), f"{path}.{key}", depth + 1)
-            return
-        if cls is FunctionType:
-            self._function(obj, path, depth)
-            return
-        if cls is MethodType:
-            # A weight_loader must be the actual class method bound to this
-            # receiver. Its Python address varies between processes.
-            fn, receiver = obj.__func__, obj.__self__
-            if fn.__closure__ or not any(
-                vars(base).get(fn.__name__) is fn for base in type(receiver).__mro__
-            ):
-                raise ValidationError(f"{path}: unsupported dynamic method")
-            self.emit("method", fn.__module__, fn.__qualname__)
-            self.visit(receiver, f"{path}.__self__", depth + 1)
-            return
+        else:
+            raise ValidationError(f"{path}: unsupported set members")
 
-        kind = f"{cls.__module__}.{cls.__qualname__}"
-        if kind == _GROUP:
-            # Communicators are rebuilt per process. Bind the logical group,
-            # excluding its monotonically assigned local instance number.
-            self.emit(
-                "group",
-                obj.unique_name.rsplit(":", 1)[0],
-                obj.ranks,
-                obj.rank,
-                obj.rank_in_group,
-                obj.world_size,
-                obj.device.type,
-            )
-            return
-        if cls is torch.cuda.Stream:
-            if obj.device.index != torch.cuda.current_device():
-                raise ValidationError(f"{path}: nonlocal stream")
-            self.emit("stream", obj.priority, obj == torch.cuda.default_stream())
-            return
-        if cls is LockType:
-            if obj.locked():
-                raise ValidationError(f"{path}: lock held during snapshot")
-            return
-        if cls in (torch.Tensor, nn.Parameter):
-            if scratch:
-                self.local.add(id(obj))
-            self.emit("tensor", len(self.tensors))
-            self.tensors.append((path, obj))
-            # Continue into attributes, e.g. FP8 scale.format_ue8m0.
-        elif not (
-            isinstance(obj, nn.Module)
-            or cls is SimpleNamespace
-            or is_dataclass(obj)
-            or kind in _PLAIN_HOLDERS
-        ) or isinstance(obj, type):
-            raise ValidationError(f"{path}: unsupported {cls.__qualname__}")
-        if any(vars(base).get("__slots__") for base in cls.__mro__):
-            raise ValidationError(f"{path}: unsupported slots")
-
-        fields = vars(obj)
-        local = _local_fields(cls)
-        self.emit("fields", len(fields))
-        # Forward code can iterate vars(self). Sorting would hide reordering.
-        for name, value in fields.items():
-            where = f"{path}.{name}"
-            if (
-                isinstance(obj, nn.Module)
-                and name.startswith("_")
-                and "hook" in name
-                and value
-            ):
-                raise ValidationError(f"{where}: active hooks are unsupported")
+    def _struct(self, obj, path, depth):
+        names = type(obj).__struct_fields__
+        self.emit("fields", len(names))
+        for name in names:
             self.emit("field", name)
-            if name in local and value is not None:
-                if type(value) is not torch.Tensor:
-                    raise ValidationError(f"{where}: expected a scratch tensor")
-                self.visit(value, where, depth + 1, scratch=True)
-            elif kind == _GATHERER and name == "_state" and value is cls._UNINIT:
-                self.emit("uninitialized")
-            else:
-                self.visit(value, where, depth + 1)
+            self.visit(getattr(obj, name), f"{path}.{name}", depth + 1)
+        if getattr(obj, "__dict__", None):
+            raise ValidationError(f"{path}: unexpected struct attributes")
+
+    def _partial(self, obj, path, depth):
+        for key in ("func", "args", "keywords", "__dict__"):
+            self.visit(getattr(obj, key), f"{path}.{key}", depth + 1)
+
+    def _method(self, obj, path, depth):
+        # A weight loader must be a real method of this receiver's class.
+        fn, receiver = obj.__func__, obj.__self__
+        if fn.__closure__ or not any(
+            vars(base).get(fn.__name__) is fn for base in type(receiver).__mro__
+        ):
+            raise ValidationError(f"{path}: unsupported dynamic method")
+        self.emit("method", fn.__module__, fn.__qualname__)
+        self.visit(receiver, f"{path}.__self__", depth + 1)
 
     def _function(self, fn, path, depth):
         # Resolve code by identity in the trusted common build. Preserve
@@ -322,6 +278,94 @@ class _Walk:
             fn.__code__.co_freevars, fn.__closure__ or (), strict=True
         ):
             self.visit(cell.cell_contents, f"{path}.{name}", depth + 1)
+
+    def _group(self, obj):
+        # Communicators are rebuilt locally. Ignore the local instance counter.
+        self.emit(
+            "group",
+            obj.unique_name.rsplit(":", 1)[0],
+            obj.ranks,
+            obj.rank,
+            obj.rank_in_group,
+            obj.world_size,
+            obj.device.type,
+        )
+
+    def _stream(self, obj, path, depth):
+        if obj.device.index != torch.cuda.current_device():
+            raise ValidationError(f"{path}: nonlocal stream")
+        self.emit("stream", obj.priority, obj == torch.cuda.default_stream())
+
+    def _lock(self, obj, path, depth):
+        if obj.locked():
+            raise ValidationError(f"{path}: lock held during snapshot")
+
+    # Match exact types. A subclass may carry extra state its base handler
+    # cannot see. Unrecognized objects must pass the field checks below.
+    _HANDLERS = {
+        list: _list,
+        dict: _mapping,
+        OrderedDict: _mapping,
+        set: _set,
+        frozenset: _set,
+        partial: _partial,
+        MethodType: _method,
+        FunctionType: _function,
+        torch.cuda.Stream: _stream,
+        LockType: _lock,
+    }
+
+    def _instance(self, obj, path, depth, scratch):
+        cls = type(obj)
+        kind = f"{cls.__module__}.{cls.__qualname__}"
+        if cls in (torch.Tensor, nn.Parameter):
+            if scratch:
+                self.local.add(id(obj))
+            self.emit("tensor", len(self.tensors))
+            self.tensors.append((path, obj))
+            # Continue into attributes, e.g. FP8 scale.format_ue8m0.
+        elif isinstance(obj, type) or not (
+            isinstance(obj, nn.Module)
+            or cls is SimpleNamespace
+            or is_dataclass(obj)
+            or kind in _PLAIN_HOLDERS
+        ):
+            raise ValidationError(f"{path}: unsupported {cls.__qualname__}")
+        if any(vars(base).get("__slots__") for base in cls.__mro__):
+            raise ValidationError(f"{path}: unsupported slots")
+        self._fields(obj, kind, path, depth)
+
+    def _fields(self, obj, kind, path, depth):
+        fields = vars(obj)
+        if isinstance(obj, PretrainedConfig):
+            # Match LoadSpec's HF policy. Keep the reader's local paths and
+            # serving limit, while still checking every derived model field.
+            fields = fields.copy()
+            fields.pop("_name_or_path", None)
+            fields.pop("name_or_path", None)
+            if obj is self.root_config:
+                fields.pop("context_len", None)
+        local = _local_fields(type(obj))
+        self.emit("fields", len(fields))
+        # Forward code can iterate vars(self). Sorting would hide reordering.
+        for name, value in fields.items():
+            where = f"{path}.{name}"
+            if (
+                isinstance(obj, nn.Module)
+                and name.startswith("_")
+                and "hook" in name
+                and value
+            ):
+                raise ValidationError(f"{where}: active hooks are unsupported")
+            self.emit("field", name)
+            if name in local and value is not None:
+                if type(value) is not torch.Tensor:
+                    raise ValidationError(f"{where}: expected a scratch tensor")
+                self.visit(value, where, depth + 1, scratch=True)
+            elif kind == _GATHERER and name == "_state" and value is type(obj)._UNINIT:
+                self.emit("uninitialized")
+            else:
+                self.visit(value, where, depth + 1)
 
 
 def _groups(tensors):
