@@ -154,3 +154,77 @@ def trace_tick(is_decode: bool, rank0: bool) -> None:
         _state["done"] = True
         _remove_patches()
         logger.info("H137 TRACE end at decode batch %d", n)
+
+
+# --------------------------------------------------------------------------------------------
+# SGLANG_OPT_H137_RING_PUBLISH: the step graph's output-ring commit and the FutureMap seq-lens
+# publish (h44_glue.publish_in_graph) in one launch at the end of the step graph
+# --------------------------------------------------------------------------------------------
+
+import triton
+import triton.language as tl
+
+
+def ring_publish_on() -> bool:
+    return _on("SGLANG_OPT_H137_RING_PUBLISH")
+
+
+@triton.jit
+def _ring_publish_kernel(ring_a, ring_b, slot_ptr, a, b, buf, idx, nsl, NA: tl.constexpr, NB: tl.constexpr,
+                         NI: tl.constexpr, SIZE: tl.constexpr, BLOCK: tl.constexpr, IBLOCK: tl.constexpr):
+    """h79_glue._ring_commit_kernel, then buf[idx[i]] = nsl[i] (cast to buf's dtype) for i < NI."""
+    slot = tl.load(slot_ptr)
+    offs = tl.arange(0, BLOCK)
+    va = tl.load(a + offs, mask=offs < NA)
+    tl.store(ring_a + slot * NA + offs, va, mask=offs < NA)
+    vb = tl.load(b + offs, mask=offs < NB)
+    tl.store(ring_b + slot * NB + offs, vb, mask=offs < NB)
+    io = tl.arange(0, IBLOCK)
+    rows = tl.load(idx + io, mask=io < NI, other=0).to(tl.int64)
+    vals = tl.load(nsl + io, mask=io < NI, other=0)
+    tl.store(buf + rows, vals.to(buf.dtype.element_ty), mask=io < NI)
+    tl.debug_barrier()
+    tl.store(slot_ptr, (slot + 1) % SIZE)
+
+
+def ring_commit_publish(ring_a, ring_b, slot, a, b, size, buf, static_indices, new_seq_lens) -> bool:
+    """``h79_glue.ring_commit(...)`` + ``h44_glue.publish_in_graph(fm, static_indices, new_seq_lens)``
+    (``buf`` = fm.new_seq_lens_buf) in one launch. False = not applicable (nothing launched)."""
+    if (
+        not (ring_a.is_contiguous() and ring_b.is_contiguous() and a.is_contiguous() and b.is_contiguous())
+        or ring_a.dtype != a.dtype
+        or ring_b.dtype != b.dtype
+        or ring_a.shape[1:] != a.shape
+        or ring_b.shape[1:] != b.shape
+        or ring_a.shape[0] != size
+        or ring_b.shape[0] != size
+        or slot.dtype != torch.int64
+        or slot.numel() != 1
+        or max(a.numel(), b.numel()) > 4096
+        or buf.dim() != 1
+        or not buf.is_contiguous()
+        or buf.dtype not in (torch.int32, torch.int64)
+        or new_seq_lens.dtype not in (torch.int32, torch.int64)
+        or static_indices.dtype not in (torch.int32, torch.int64)
+        or static_indices.dim() != 1
+        or not static_indices.is_contiguous()
+        or not new_seq_lens.is_contiguous()
+        or new_seq_lens.dim() != 1
+        or new_seq_lens.numel() != static_indices.numel()
+        or static_indices.numel() > 64
+        or static_indices.numel() == 0
+    ):
+        return False
+    block = max(16, triton.next_power_of_2(max(a.numel(), b.numel(), 1)))
+    ni = static_indices.numel()
+    _ring_publish_kernel[(1,)](ring_a, ring_b, slot, a, b, buf, static_indices, new_seq_lens, NA=a.numel(),
+                               NB=b.numel(), NI=ni, SIZE=size, BLOCK=block,
+                               IBLOCK=max(16, triton.next_power_of_2(ni)), num_warps=1)
+    if not _logged_rp:
+        _logged_rp.append(1)
+        logger.info("H137 ring commit + seq-lens publish: one launch (%d + %d elements, %d rows)",
+                    a.numel(), b.numel(), ni)
+    return True
+
+
+_logged_rp = []

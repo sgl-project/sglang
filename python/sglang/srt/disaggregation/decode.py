@@ -4182,7 +4182,7 @@ class SchedulerDisaggregationDecodeMixin:
 
                 h137_glue.trace_tick(
                     bool(batch) and batch.forward_mode.is_decode(),
-                    self.tp_rank == 0,
+                    get_parallel().tp_rank == 0,
                 )
             self._flush_staging_scatters()
 
