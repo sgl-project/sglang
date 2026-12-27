@@ -1039,93 +1039,59 @@ class TestSyncRowExchangeGloo(CustomTestCase):
 
 
 class TestDPPrefillAligner(CustomTestCase):
-    @staticmethod
-    def _word(*, prefillable=False, partial=False, decoding=False, urgent=False) -> int:
-        w = 0
-        if prefillable:
-            w |= dp_attn.PREFILL_ALIGN_PREFILLABLE
-        if partial:
-            w |= dp_attn.PREFILL_ALIGN_PARTIAL
-        if decoding:
-            w |= dp_attn.PREFILL_ALIGN_DECODING
-        if urgent:
-            w |= dp_attn.PREFILL_ALIGN_URGENT
-        return w
+    DECODE = dp_attn.PREFILL_ALIGN_DECODING
+    READY = DECODE | dp_attn.PREFILL_ALIGN_PREFILLABLE
+    PARTIAL = READY | dp_attn.PREFILL_ALIGN_PARTIAL
+    URGENT = READY | dp_attn.PREFILL_ALIGN_URGENT
 
-    def test_pure_decode_gates_arrival_then_aligns_full_wave_immediately(self):
-        aligner = dp_attn.DPPrefillAligner(
+    def setUp(self):
+        super().setUp()
+        self.aligner = dp_attn.DPPrefillAligner(
             max_hold_ticks=16, partial_hold_ticks=8, stall_ticks=4
         )
-        dec = self._word(decoding=True)
-        ready = self._word(prefillable=True, decoding=True)
 
-        # Steady pure decode arms the 1-step wave gate across all 8 busy ranks.
-        self.assertFalse(aligner.observe([dec] * 8, was_extend=False))
+    def test_wait_for_full_wave(self):
+        aligner = self.aligner
+        self.assertFalse(aligner.observe([self.DECODE] * 8, was_extend=False))
         self.assertTrue(aligner.should_hold())
-
-        # Partial arrival (3/8 ranks) holds so peers can reach the wave boundary.
-        self.assertFalse(aligner.observe([ready] * 3 + [dec] * 5, was_extend=False))
+        self.assertFalse(
+            aligner.observe([self.READY] * 3 + [self.DECODE] * 5, was_extend=False)
+        )
         self.assertTrue(aligner.should_hold())
-
-        # Once all 8 busy ranks are prefillable, release immediately in lockstep.
-        self.assertTrue(aligner.observe([ready] * 8, was_extend=False))
+        self.assertTrue(aligner.observe([self.READY] * 8, was_extend=False))
+        self.assertFalse(aligner.should_hold())
+        self.assertTrue(aligner.observe([self.PARTIAL] * 8, was_extend=True))
         self.assertFalse(aligner.should_hold())
 
-        # After the synchronized extend step, keep open while all 8 still have chunks.
-        partial = self._word(prefillable=True, partial=True, decoding=True)
-        self.assertTrue(aligner.observe([partial] * 8, was_extend=True))
-        self.assertFalse(aligner.should_hold())
+    def test_release_tick(self):
+        for rows, release in (
+            ([self.READY] * 6 + [self.DECODE] * 2, 2),
+            ([self.PARTIAL] + [self.DECODE] * 7, 8),
+            ([self.READY] + [self.DECODE] * 7, 16),
+        ):
+            with self.subTest(release=release):
+                self.aligner.reset()
+                for tick in range(1, release):
+                    self.assertFalse(self.aligner.observe(rows, was_extend=False), tick)
+                self.assertTrue(self.aligner.observe(rows, was_extend=False))
 
-    def test_high_fill_and_bounded_hold_limits(self):
-        aligner = dp_attn.DPPrefillAligner(
-            max_hold_ticks=16, partial_hold_ticks=8, stall_ticks=4
+    def test_low_concurrency_and_urgent_release(self):
+        aligner = self.aligner
+        self.assertTrue(aligner.observe([self.READY] + [0] * 7, was_extend=False))
+        self.assertFalse(aligner.should_hold())
+        self.assertFalse(aligner.observe([self.DECODE] * 8, was_extend=False))
+        self.assertTrue(
+            aligner.observe([self.URGENT] + [self.DECODE] * 7, was_extend=False)
         )
-        dec = self._word(decoding=True)
-        ready = self._word(prefillable=True, decoding=True)
-        partial = self._word(prefillable=True, partial=True, decoding=True)
 
-        # >=75% busy ranks ready (6/8) holds at most 2 ticks before releasing.
-        self.assertFalse(aligner.observe([ready] * 6 + [dec] * 2, was_extend=False))
-        self.assertTrue(aligner.observe([ready] * 6 + [dec] * 2, was_extend=False))
-
-        # Skewed single-rank partial chunked prefill releases at partial_hold_ticks.
-        aligner.reset()
-        for _ in range(7):
-            self.assertFalse(aligner.observe([partial] + [dec] * 7, was_extend=False))
-        self.assertTrue(aligner.observe([partial] + [dec] * 7, was_extend=False))
-
-        # Skewed single-rank fresh prefill releases at max_hold_ticks.
-        aligner.reset()
-        for _ in range(15):
-            self.assertFalse(aligner.observe([ready] + [dec] * 7, was_extend=False))
-        self.assertTrue(aligner.observe([ready] + [dec] * 7, was_extend=False))
-
-    def test_idle_urgent_and_low_concurrency_release_immediately(self):
-        aligner = dp_attn.DPPrefillAligner(
-            max_hold_ticks=16, partial_hold_ticks=8, stall_ticks=4
-        )
-        dec = self._word(decoding=True)
-        ready = self._word(prefillable=True, decoding=True)
-        urgent = self._word(prefillable=True, decoding=True, urgent=True)
-        idle = self._word()
-
-        # Fewer than 2 decoding ranks never hold.
-        self.assertTrue(aligner.observe([ready] + [idle] * 7, was_extend=False))
-        self.assertFalse(aligner.should_hold())
-
-        # Urgent signal (health check or high KV pressure) bypasses alignment.
-        self.assertFalse(aligner.observe([dec] * 8, was_extend=False))
-        self.assertTrue(aligner.observe([urgent] + [dec] * 7, was_extend=False))
-
-        # Idle non-prefillable peers bound wait to stall_ticks.
-        aligner.reset()
-        rows = [ready, dec, dec, idle, idle, idle, idle, idle]
+    def test_idle_peers_bound_stall(self):
+        rows = [self.READY, self.DECODE, self.DECODE] + [0] * 5
         for _ in range(4):
-            self.assertFalse(aligner.observe(rows, was_extend=False))
-        self.assertTrue(aligner.observe(rows, was_extend=False))
+            self.assertFalse(self.aligner.observe(rows, was_extend=False))
+        self.assertTrue(self.aligner.observe(rows, was_extend=False))
 
-    def test_mlp_sync_info_packs_prefill_align_column_before_departure(self):
-        word = self._word(prefillable=True, partial=True, decoding=True)
+    def test_mlp_sync_prefill_align_column(self):
+        word = self.PARTIAL
         info = dp_attn.MLPSyncBatchInfo(
             num_dp_ranks=2,
             tp_size=1,
