@@ -614,19 +614,19 @@ class TestCPUGraph(CustomTestCase):
             ),
             patch.object(graph_setup, "CPUGraphRunner", return_value=object()),
         ):
-            prefill_cap = graph_setup.capture_prefill_graph(
+            prefill_runner = graph_setup.capture_prefill_graph(
                 model_runner=model_runner,
                 eager_runner=object(),
             )
-            self.assertIsNotNone(prefill_cap.runner)
-            model_runner.prefill_cuda_graph_runner = prefill_cap.runner
+            self.assertIsNotNone(prefill_runner)
+            model_runner.prefill_cuda_graph_runner = prefill_runner
 
-            decode_cap = graph_setup.capture_decode_graph(
+            decode_runner = graph_setup.capture_decode_graph(
                 model_runner=model_runner,
-                prefill_runner=prefill_cap.runner,
+                prefill_runner=prefill_runner,
             )
             # When decode is disabled, decode runner should be None
-            self.assertIsNone(decode_cap.runner)
+            self.assertIsNone(decode_runner)
 
     def test_cpu_graph_backend_phase_matrix(self):
         class MockCPUGraphRunner(CPUGraphRunner):
@@ -654,26 +654,26 @@ class TestCPUGraph(CustomTestCase):
                     ),
                     patch.object(graph_setup, "CPUGraphRunner", MockCPUGraphRunner),
                 ):
-                    p_cap = graph_setup.capture_prefill_graph(
+                    p_runner = graph_setup.capture_prefill_graph(
                         model_runner=model_runner, eager_runner=object()
                     )
-                    model_runner.prefill_cuda_graph_runner = p_cap.runner
-                    d_cap = graph_setup.capture_decode_graph(
-                        model_runner=model_runner, prefill_runner=p_cap.runner
+                    model_runner.prefill_cuda_graph_runner = p_runner
+                    d_runner = graph_setup.capture_decode_graph(
+                        model_runner=model_runner, prefill_runner=p_runner
                     )
 
                     if prefill_b == Backend.FULL:
-                        self.assertIsInstance(p_cap.runner, MockCPUGraphRunner)
+                        self.assertIsInstance(p_runner, MockCPUGraphRunner)
                     else:
-                        self.assertIsNone(p_cap.runner)
+                        self.assertIsNone(p_runner)
 
                     if decode_b == Backend.FULL:
-                        self.assertIsInstance(d_cap.runner, MockCPUGraphRunner)
+                        self.assertIsInstance(d_runner, MockCPUGraphRunner)
                     else:
-                        self.assertIsNone(d_cap.runner)
+                        self.assertIsNone(d_runner)
 
                     if prefill_b == Backend.FULL and decode_b == Backend.FULL:
-                        self.assertIs(p_cap.runner, d_cap.runner)
+                        self.assertIs(p_runner, d_runner)
 
     def test_cpu_graph_compile_backend_can_be_customized(self):
         from sglang.srt.environ import envs
@@ -709,24 +709,24 @@ class TestCPUGraph(CustomTestCase):
             self._patch_graph_setup_context(),
             patch.object(graph_setup, "CPUGraphRunner", return_value=eager_runner),
         ):
-            capture = graph_setup.capture_prefill_graph(
+            runner = graph_setup.capture_prefill_graph(
                 model_runner=model_runner,
                 eager_runner=object(),
             )
 
-        self.assertIs(capture.runner, eager_runner)
+        self.assertIs(runner, eager_runner)
 
         model_runner._uses_cpu_graph_attention_backend = lambda: False
         with (
             self._patch_graph_setup_context(),
             patch.object(graph_setup, "CPUGraphRunner", return_value=eager_runner),
         ):
-            capture = graph_setup.capture_prefill_graph(
+            runner = graph_setup.capture_prefill_graph(
                 model_runner=model_runner,
                 eager_runner=eager_runner,
             )
 
-        self.assertIsNone(capture.runner)
+        self.assertIsNone(runner)
 
     def test_encoder_decoder_decode_graph_reuses_cpu_runner(self):
         cpu_graph_runner = CPUGraphRunner.__new__(CPUGraphRunner)
@@ -747,12 +747,12 @@ class TestCPUGraph(CustomTestCase):
             prefill_backend=Backend.DISABLED,
             decode_backend=Backend.FULL,
         ):
-            capture = graph_setup.capture_decode_graph(
+            runner = graph_setup.capture_decode_graph(
                 model_runner=model_runner,
                 prefill_runner=cpu_graph_runner,
             )
 
-        self.assertIs(capture.runner, cpu_graph_runner)
+        self.assertIs(runner, cpu_graph_runner)
 
     def test_prefill_padding_bucket_uses_ratio_and_token_limits(self):
         runner = _make_cpu_graph_runner()

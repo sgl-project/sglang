@@ -55,11 +55,6 @@ def _rows(**overrides):
     return rows._replace(**{"facts": SamplingFacts(), **overrides})
 
 
-def _serial_batched_fill(entries, vocab_mask):
-    for entry in entries:
-        entry.grammar.fill_vocab_mask(vocab_mask, entry.row)
-
-
 def _grammar(vocab_mask, apply_vocab_mask):
     """An active grammar whose step mask is `vocab_mask`."""
     grammar = MagicMock(finished=False)
