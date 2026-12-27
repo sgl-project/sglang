@@ -1,5 +1,3 @@
-"""Unit tests for HunyuanImage-3.0 Hopper SM90 & general fast-path optimizations."""
-
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,79 +14,43 @@ from sglang.multimodal_gen.runtime.models.dits.hunyuan_image3_utils import (
     can_fuse_qkv_rope2d_qk_rmsnorm,
     fused_qkv_rope2d_qk_rmsnorm,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hunyuan_image3 import (
-    ar_stage,
-)
 
 
 def _is_sm90_cuda() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
 
 
-def test_auto_flash_segments_respects_quality_tier(monkeypatch):
-    """auto_flash_segments enables FA3 segments for lossless/high but disables for exact."""
-    captured = {}
+def test_sparse_moe_reduces_shared_and_routed_outputs_together(monkeypatch):
+    from unittest.mock import Mock
 
-    class _FakeAR(ar_stage.HunyuanImage3AR):
-        def __init__(self, use_flash_segments: bool, auto_flash_segments: bool):
-            self._use_flash_segments = use_flash_segments
-            self._auto_flash_segments = auto_flash_segments
-
-    def _check(use_flash: bool, auto_flash: bool, qualities: list[str]) -> bool:
-        stage = _FakeAR(use_flash, auto_flash)
-        reqs = [
-            SimpleNamespace(sampling_params=SimpleNamespace(quality=q))
-            for q in qualities
-        ]
-        return stage._use_flash_segments or (
-            stage._auto_flash_segments
-            and all(
-                ar_stage.quality_allows(req.sampling_params.quality, "lossless")
-                for req in reqs
-            )
-        )
-
-    assert _check(False, True, ["lossless"]) is True
-    assert _check(False, True, ["high"]) is True
-    assert _check(False, True, ["exact"]) is False
-    assert _check(False, True, ["lossless", "exact"]) is False
-    assert _check(True, False, ["exact"]) is True
-    assert _check(False, False, ["lossless"]) is False
-    assert captured == {}
-
-
-def test_sparse_moe_single_tp_allreduce_parity(monkeypatch):
-    """Fusing shared_mlp + routed experts into one TP all-reduce produces identical
-    results while issuing half as many collectives."""
-    torch.manual_seed(7)
-    x = torch.randn(16, 32)
-    shared_partial = torch.randn(16, 32)
-    routed_partial = torch.randn(16, 32)
-
-    ar_calls = {"count": 0}
-
-    def _fake_all_reduce(t: torch.Tensor) -> torch.Tensor:
-        ar_calls["count"] += 1
-        return t * 4.0
-
+    config = SimpleNamespace(
+        num_experts=8,
+        moe_topk=2,
+        hidden_size=32,
+        intermediate_size=64,
+        use_mixed_mlp_moe=1,
+        num_shared_expert=1,
+        hidden_act="silu",
+    )
+    # The routed kernel can overwrite its input. The shared MLP needs the original.
+    shared = Mock(return_value=lambda x: x * 2)
+    routed = Mock(return_value=Mock(side_effect=lambda x, _: x.add_(1)))
+    reduce = Mock(side_effect=lambda partial: partial * 4)
+    monkeypatch.setattr(hunyuan_image3, "get_tp_world_size", lambda: 4)
+    monkeypatch.setattr(hunyuan_image3, "HunYuanMLP", shared)
+    monkeypatch.setattr(hunyuan_image3, "FusedMoE", routed)
     monkeypatch.setattr(
-        hunyuan_image3, "tensor_model_parallel_all_reduce", _fake_all_reduce
+        hunyuan_image3, "ReplicatedLinear", lambda *args, **kwargs: lambda x: (x, None)
     )
-
-    block = hunyuan_image3.HunYuanSparseMoeBlock.__new__(
-        hunyuan_image3.HunYuanSparseMoeBlock
-    )
-    nn.Module.__init__(block)
-    block._fuse_tp_allreduce = True
-    block.shared_mlp = lambda h: shared_partial
-    block.gate = lambda h: (h, None)
-    block.topk = lambda h, logits: None
-    block.experts = lambda h, topk_out: routed_partial
-
-    out = block.forward(x)
-    assert ar_calls["count"] == 1
-    expected = (routed_partial + shared_partial) * 4.0
-    assert torch.allclose(out, expected, atol=1e-6, rtol=1e-6)
+    monkeypatch.setattr(hunyuan_image3, "TopK", Mock())
+    monkeypatch.setattr(hunyuan_image3, "tensor_model_parallel_all_reduce", reduce)
+    block = hunyuan_image3.HunYuanSparseMoeBlock(config, layer_id=0)
+    x = torch.arange(2 * 8 * 32, dtype=torch.float32).view(2, 8, 32)
+    expected = (x * 2 + (x + 1)) * 4
+    torch.testing.assert_close(block(x), expected)
+    assert not shared.call_args.kwargs["reduce_results"]
+    assert not routed.call_args.kwargs["reduce_results"]
+    reduce.assert_called_once()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -254,20 +216,19 @@ def test_fused_qkv_rope2d_qk_rmsnorm_oracle_parity(bs, cos_ndim, use_qk_norm, dt
     assert rms_f_q < tol and rms_f_k < tol
 
 
-def test_h200_moe_triton_configs_schema():
-    """H200 Triton 3.9.0 E=64,N=768 up & down MoE configs must exist,
-    contain valid keys, and share matching BLOCK_SIZE_M per M bucket."""
+def _h200_configs():
     cfg_dir = (
         Path(hunyuan_image3.__file__).resolve().parents[4]
         / "srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0"
     )
     up_path = cfg_dir / "E=64,N=768,device_name=NVIDIA_H200.json"
     dn_path = cfg_dir / "E=64,N=768,device_name=NVIDIA_H200_down.json"
-    assert up_path.is_file() and dn_path.is_file()
+    return json.loads(up_path.read_text()), json.loads(dn_path.read_text())
 
-    up_cfg = json.loads(up_path.read_text())
-    dn_cfg = json.loads(dn_path.read_text())
-    assert set(up_cfg.keys()) == set(dn_cfg.keys())
+
+def test_h200_moe_triton_configs_schema():
+    up_cfg, dn_cfg = _h200_configs()
+    assert up_cfg.keys() == dn_cfg.keys()
     required = {
         "BLOCK_SIZE_M",
         "BLOCK_SIZE_N",
@@ -278,8 +239,8 @@ def test_h200_moe_triton_configs_schema():
         "USE_TMA",
     }
     for m_key in up_cfg:
-        assert required.issubset(up_cfg[m_key].keys())
-        assert required.issubset(dn_cfg[m_key].keys())
+        assert required <= up_cfg[m_key].keys()
+        assert required <= dn_cfg[m_key].keys()
         assert up_cfg[m_key]["BLOCK_SIZE_M"] == dn_cfg[m_key]["BLOCK_SIZE_M"]
     assert up_cfg["4096"]["USE_TMA"] is True
     assert dn_cfg["4096"]["USE_TMA"] is True
@@ -288,8 +249,6 @@ def test_h200_moe_triton_configs_schema():
 @pytest.mark.skipif(not _is_sm90_cuda(), reason="requires Hopper SM90 CUDA")
 @torch.inference_mode()
 def test_h200_tma_moe_config_numerical_parity():
-    """Tuned SM90 TMA config (c_sorted + a_use_tma + b_use_tma) matches the
-    non-TMA baseline config accurately on E=64, N=768, K=4096, topk=8."""
     import triton.language as tl
 
     from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
@@ -317,127 +276,50 @@ def test_h200_tma_moe_config_numerical_parity():
         "num_warps": 4,
         "num_stages": 2,
     }
-    st_b, ei_b, ntp_b = moe_align_block_size(ti, 64, e)
-    c1_b = torch.empty((m * topk, 2 * n), device="cuda", dtype=torch.bfloat16)
-    invoke_fused_moe_kernel(
-        x,
-        w1,
-        None,
-        c1_b,
-        None,
-        None,
-        None,
-        tw,
-        ti,
-        st_b,
-        ei_b,
-        ntp_b,
-        False,
-        topk,
-        cfg_base,
-        tl.bfloat16,
-        False,
-        False,
-        False,
-        False,
-        False,
-    )
-    c2i_b = F.silu(c1_b[:, :n].float()).to(torch.bfloat16) * c1_b[:, n:]
-    c2_b = torch.empty((m, topk, k), device="cuda", dtype=torch.bfloat16)
-    invoke_fused_moe_kernel(
-        c2i_b,
-        w2,
-        None,
-        c2_b,
-        None,
-        None,
-        None,
-        tw,
-        ti,
-        st_b,
-        ei_b,
-        ntp_b,
-        True,
-        1,
-        cfg_base,
-        tl.bfloat16,
-        False,
-        False,
-        False,
-        False,
-        False,
-    )
-    out_base = c2_b.sum(dim=1)
 
-    cfg_up = {
-        "BLOCK_SIZE_M": 128,
-        "BLOCK_SIZE_N": 256,
-        "BLOCK_SIZE_K": 64,
-        "GROUP_SIZE_M": 1,
-        "num_warps": 8,
-        "num_stages": 4,
-    }
-    cfg_dn = {
-        "BLOCK_SIZE_M": 128,
-        "BLOCK_SIZE_N": 256,
-        "BLOCK_SIZE_K": 64,
-        "GROUP_SIZE_M": 8,
-        "num_warps": 8,
-        "num_stages": 4,
-    }
-    st_t, ei_t, ntp_t = moe_align_block_size(ti, 128, e)
-    c1_t = torch.empty((st_t.numel(), 2 * n), device="cuda", dtype=torch.bfloat16)
-    invoke_fused_moe_kernel(
-        x,
-        w1,
-        None,
-        c1_t,
-        None,
-        None,
-        None,
-        tw,
-        ti,
-        st_t,
-        ei_t,
-        ntp_t,
-        False,
-        topk,
-        cfg_up,
-        tl.bfloat16,
-        False,
-        False,
-        False,
-        False,
-        False,
-        c_sorted=True,
-        b_use_tma=True,
-    )
-    c2i_t = F.silu(c1_t[:, :n].float()).to(torch.bfloat16) * c1_t[:, n:]
-    c2_t = torch.empty((m, topk, k), device="cuda", dtype=torch.bfloat16)
-    invoke_fused_moe_kernel(
-        c2i_t,
-        w2,
-        None,
-        c2_t,
-        None,
-        None,
-        None,
-        tw,
-        ti,
-        st_t,
-        ei_t,
-        ntp_t,
-        True,
-        1,
-        cfg_dn,
-        tl.bfloat16,
-        False,
-        False,
-        False,
-        False,
-        False,
-        a_use_tma=True,
-        b_use_tma=True,
-    )
-    out_tma = c2_t.sum(dim=1)
-    assert (out_base.float() - out_tma.float()).abs().max().item() < 1e-3
+    def run(up, down, *, tma):
+        routing = moe_align_block_size(ti, up["BLOCK_SIZE_M"], e)
+        rows = routing[0].numel() if tma else m * topk
+        intermediate = x.new_empty((rows, 2 * n))
+        out = x.new_empty((m, topk, k))
+
+        def project(inputs, weights, output, config, *, routed):
+            invoke_fused_moe_kernel(
+                inputs,
+                weights,
+                None,
+                output,
+                None,
+                None,
+                None,
+                tw,
+                ti,
+                *routing,
+                mul_routed_weight=routed,
+                top_k=1 if routed else topk,
+                config=config,
+                compute_type=tl.bfloat16,
+                use_fp8_w8a8=False,
+                use_int8_w8a8=False,
+                use_int8_w8a16=False,
+                use_int4_w4a16=False,
+                per_channel_quant=False,
+                c_sorted=tma and not routed,
+                a_use_tma=tma and routed,
+                b_use_tma=tma,
+            )
+
+        project(x, w1, intermediate, up, routed=False)
+        gate, value = intermediate.chunk(2, dim=-1)
+        hidden = F.silu(gate.float()).to(x.dtype) * value
+        project(hidden, w2, out, down, routed=True)
+        return out.sum(dim=1)
+
+    baseline = run(cfg_base, cfg_base, tma=False)
+    # Exercise the tuned large-batch layout on a smaller allocation.
+    up, down = (configs["4096"].copy() for configs in _h200_configs())
+    up_tma = up.pop("USE_TMA")
+    down_tma = down.pop("USE_TMA")
+    assert up_tma and down_tma
+    actual = run(up, down, tma=True)
+    assert (baseline.float() - actual.float()).abs().max().item() < 1e-3
