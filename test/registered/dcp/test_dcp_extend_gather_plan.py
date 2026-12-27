@@ -301,6 +301,7 @@ class TestBuildDcpExtendGatherPlanDecides(CustomTestCase):
         return SimpleNamespace(
             forward_mode=mode,
             attn_cp_metadata=None,
+            attn_dcp_metadata=None,
             extend_prefix_lens_cpu=[16],
             extend_seq_lens_cpu=None if extend_lens is None else list(extend_lens),
         )

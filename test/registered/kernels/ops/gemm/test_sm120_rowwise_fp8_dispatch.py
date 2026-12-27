@@ -91,6 +91,8 @@ def test_sm120_torch_fp8_max_n_by_arch_and_cuda(
 @contextmanager
 def _sm120_platform(*, max_n: int, tuned_cfg: dict | None = None):
     with (
+        mock.patch.object(fp8_utils, "_is_cuda", True),
+        mock.patch.object(fp8_utils, "use_triton_w8a8_fp8_kernel", False),
         mock.patch.object(gemm_ops, "_platform", return_value=_SM120_PLATFORM),
         mock.patch.object(fused_op, "_platform", return_value=_SM120_PLATFORM),
         mock.patch.object(gemm_ops, "_sm120_torch_fp8_max_n", return_value=max_n),
@@ -118,6 +120,12 @@ def _record_mm_calls(m: int, n: int):
         mock.patch.object(gemm_ops._FP8_SCALED_MM, "forward_aot", side_effect=fake_aot),
     ):
         yield called
+
+
+def _apply_rowwise(x, weight, weight_scale):
+    return fp8_utils.apply_fp8_linear(
+        x, weight, weight_scale, cutlass_fp8_supported=True
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -204,8 +212,6 @@ def test_apply_fp8_linear_sm120_dispatch_and_fallbacks(
     fused_op.enable_fused_op_trace()
     try:
         with (
-            mock.patch.object(fp8_utils, "_is_cuda", True),
-            mock.patch.object(fp8_utils, "use_triton_w8a8_fp8_kernel", False),
             _sm120_platform(max_n=max_n, tuned_cfg=tuned_cfg),
             mock.patch.object(
                 fp8_utils, "sglang_per_token_quant_fp8", side_effect=fake_quant
@@ -251,17 +257,13 @@ def test_force_fused_op_backend_aot_overrides_sm120_torch_route():
     fused_op.set_fused_op_backend(KernelBackend.AOT)
     try:
         with (
-            mock.patch.object(fp8_utils, "_is_cuda", True),
-            mock.patch.object(fp8_utils, "use_triton_w8a8_fp8_kernel", False),
             _sm120_platform(max_n=7936),
             mock.patch.object(
                 fp8_utils, "sglang_per_token_quant_fp8", return_value=(qx, x_scale)
             ),
             _record_mm_calls(m, n) as called,
         ):
-            fp8_utils.apply_fp8_linear(
-                x, weight, weight_scale, cutlass_fp8_supported=True
-            )
+            _apply_rowwise(x, weight, weight_scale)
         records = fused_op.get_fused_op_trace()
     finally:
         fused_op.set_fused_op_backend(prev_backend)
@@ -299,8 +301,6 @@ def test_deterministic_and_batch_invariant_modes_fall_back_to_cutlass(
         )
     )
     with (
-        mock.patch.object(fp8_utils, "_is_cuda", True),
-        mock.patch.object(fp8_utils, "use_triton_w8a8_fp8_kernel", False),
         _sm120_platform(max_n=6656),
         mock.patch.object(
             fp8_utils, "sglang_per_token_quant_fp8", return_value=(qx, x_scale)
@@ -311,12 +311,7 @@ def test_deterministic_and_batch_invariant_modes_fall_back_to_cutlass(
         mock.patch.object(runtime_context, "get_exec", return_value=fake_exec),
         _record_mm_calls(m, n) as called,
     ):
-        fp8_utils.apply_fp8_linear(
-            x,
-            weight,
-            weight_scale,
-            cutlass_fp8_supported=True,
-        )
+        _apply_rowwise(x, weight, weight_scale)
 
     assert called == ["aot"]
 
@@ -329,8 +324,6 @@ def test_static_scalar_input_scale_falls_back_to_cutlass():
     scalar_scale = torch.tensor(0.05, dtype=torch.float32, device="cuda")
     fake_platform = SimpleNamespace(is_sm90=False, is_sm100=False, is_sm120=True)
     with (
-        mock.patch.object(fp8_utils, "_is_cuda", True),
-        mock.patch.object(fp8_utils, "use_triton_w8a8_fp8_kernel", False),
         mock.patch.object(fp8_utils, "get_platform", return_value=fake_platform),
         _sm120_platform(max_n=6656),
         _record_mm_calls(m, n) as called,
@@ -347,6 +340,12 @@ def test_static_scalar_input_scale_falls_back_to_cutlass():
     assert called == ["aot"]
 
 
+def _check_live_width(n):
+    max_n = gemm_ops._sm120_torch_fp8_max_n(torch.device("cuda:0"))
+    if n > max_n:
+        pytest.skip(f"N={n} exceeds SM120 max_n={max_n} on this GPU")
+
+
 @pytest.mark.skipif(
     not _is_live_sm120(), reason="requires CUDA SM120 with CUDA >= 12.8"
 )
@@ -355,21 +354,15 @@ def test_static_scalar_input_scale_falls_back_to_cutlass():
     "m,k,n", [(1, 4096, 4096), (16, 4096, 4096), (128, 5120, 5120)]
 )
 def test_sm120_live_numerics_match_cutlass(m: int, k: int, n: int, dtype: torch.dtype):
-    max_n = gemm_ops._sm120_torch_fp8_max_n(torch.device("cuda:0"))
-    if n > max_n:
-        pytest.skip(f"N={n} exceeds SM120 max_n={max_n} on this GPU")
+    _check_live_width(n)
 
     x, weight, weight_scale, _ = _make_rowwise_inputs(m, k, n, dtype=dtype, seed=7)
     with mock.patch.object(
         fp8_utils, "get_w8a8_channelwise_fp8_config", return_value=None
     ):
-        actual = fp8_utils.apply_fp8_linear(
-            x, weight, weight_scale, cutlass_fp8_supported=True
-        )
+        actual = _apply_rowwise(x, weight, weight_scale)
         with mock.patch.object(gemm_ops, "_sm120_torch_fp8_max_n", return_value=0):
-            expected = fp8_utils.apply_fp8_linear(
-                x, weight, weight_scale, cutlass_fp8_supported=True
-            )
+            expected = _apply_rowwise(x, weight, weight_scale)
 
     rel_l2 = (
         (actual.float() - expected.float()).norm()
@@ -384,9 +377,7 @@ def test_sm120_live_numerics_match_cutlass(m: int, k: int, n: int, dtype: torch.
 )
 def test_sm120_live_cuda_graph_replay():
     m, k, n = 16, 4096, 4096
-    max_n = gemm_ops._sm120_torch_fp8_max_n(torch.device("cuda:0"))
-    if n > max_n:
-        pytest.skip(f"N={n} exceeds SM120 max_n={max_n} on this GPU")
+    _check_live_width(n)
 
     x, weight, weight_scale, _ = _make_rowwise_inputs(
         m, k, n, dtype=torch.bfloat16, seed=13
@@ -396,16 +387,12 @@ def test_sm120_live_cuda_graph_replay():
         fp8_utils, "get_w8a8_channelwise_fp8_config", return_value=None
     ):
         # Warm up before graph capture.
-        _ = fp8_utils.apply_fp8_linear(
-            x, weight, weight_scale, cutlass_fp8_supported=True
-        )
+        _ = _apply_rowwise(x, weight, weight_scale)
         torch.cuda.synchronize()
 
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            out = fp8_utils.apply_fp8_linear(
-                x, weight, weight_scale, cutlass_fp8_supported=True
-            )
+            out = _apply_rowwise(x, weight, weight_scale)
 
         graph.replay()
         first = out.clone()
@@ -413,9 +400,7 @@ def test_sm120_live_cuda_graph_replay():
         torch.manual_seed(29)
         x.copy_(torch.randn_like(x).mul_(0.3))
         graph.replay()
-        expected = fp8_utils.apply_fp8_linear(
-            x, weight, weight_scale, cutlass_fp8_supported=True
-        )
+        expected = _apply_rowwise(x, weight, weight_scale)
 
     assert not torch.equal(out, first)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
