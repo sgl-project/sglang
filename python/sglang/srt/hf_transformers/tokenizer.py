@@ -54,6 +54,23 @@ _FAST_LLAMA_TOKENIZER = "hf-internal-testing/llama-tokenizer"
 _TOKENIZERS_BACKEND = "TokenizersBackend"
 
 
+def _read_tokenizer_config(tokenizer_name, revision):
+    """The parsed tokenizer_config.json, or None if it is absent or unreadable."""
+    try:
+        config_file = _resolve_local_or_cached_file(
+            tokenizer_name, "tokenizer_config.json", revision
+        )
+        with open(config_file) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError) as e:
+        logger.debug(
+            "Failed to read tokenizer_config.json for %s: %s", tokenizer_name, e
+        )
+        return None
+
+
 def _load_tokenizer_by_declared_class(tokenizer_name, *args, **kwargs):
     """Load tokenizer by the class declared in tokenizer_config.json.
 
@@ -64,21 +81,11 @@ def _load_tokenizer_by_declared_class(tokenizer_name, *args, **kwargs):
     """
     import transformers
 
-    try:
-        revision = kwargs.get("revision") or kwargs.get("tokenizer_revision")
-        config_file = _resolve_local_or_cached_file(
-            tokenizer_name, "tokenizer_config.json", revision
-        )
-        with open(config_file) as f:
-            tok_config = json.load(f)
-        tok_class_name = tok_config.get("tokenizer_class")
-    except FileNotFoundError:
+    revision = kwargs.get("revision") or kwargs.get("tokenizer_revision")
+    tok_config = _read_tokenizer_config(tokenizer_name, revision)
+    if tok_config is None:
         return None
-    except (OSError, json.JSONDecodeError) as e:
-        logger.debug(
-            "Failed to read tokenizer_config.json for %s: %s", tokenizer_name, e
-        )
-        return None
+    tok_class_name = tok_config.get("tokenizer_class")
 
     if not tok_class_name:
         return None
@@ -209,6 +216,20 @@ def _auto_tokenizer_from_pretrained(tokenizer_name, *args, **common_kwargs):
             )
             raise RuntimeError(err_msg) from e
         raise
+
+
+def _declares_generic_backend(tokenizer_name, revision):
+    """Whether tokenizer_config.json declares the generic fast tokenizer itself.
+
+    transformers v5 names that class TokenizersBackend, so AutoTokenizer's result
+    already is the declared class and the retries of `_resolve_tokenizers_backend`
+    (each parses tokenizer.json again) return it unchanged.
+    """
+    tok_config = _read_tokenizer_config(tokenizer_name, revision)
+    return tok_config is not None and tok_config.get("tokenizer_class") in (
+        "PreTrainedTokenizerFast",
+        _TOKENIZERS_BACKEND,
+    )
 
 
 def _resolve_tokenizers_backend(tokenizer_name, *args, **common_kwargs):
@@ -643,6 +664,7 @@ def get_tokenizer(
             elif (
                 type(tokenizer).__name__ == _TOKENIZERS_BACKEND
                 and tokenizer_backend != "fastokens"
+                and not _declares_generic_backend(tokenizer_name, revision)
             ):
                 tokenizer = _resolve_tokenizers_backend(
                     tokenizer_name, *args, **common_kwargs
