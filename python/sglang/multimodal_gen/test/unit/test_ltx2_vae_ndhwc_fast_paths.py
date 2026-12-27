@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for LTX-2 3D Video VAE vectorized NDHWC Triton fast paths."""
 
 from __future__ import annotations
 
@@ -24,13 +23,20 @@ from sglang.multimodal_gen.runtime.models.vaes.ltx_2_vae import (
     AutoencoderKLLTX2Video,
 )
 
-skip_no_cuda = pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="Requires NVIDIA CUDA GPU",
 )
 
 
-@skip_no_cuda
+def _reflect_spatial(x, pad_h=1, pad_w=1):
+    return F.pad(
+        x.permute(0, 2, 3, 4, 1),
+        (0, 0, pad_w, pad_w, pad_h, pad_h),
+        mode="reflect",
+    ).permute(0, 4, 1, 2, 3)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize(
     "left,right,pad_h,pad_w", [(1, 1, 1, 1), (2, 0, 1, 1), (0, 0, 1, 2)]
@@ -51,15 +57,10 @@ def test_pad3d_ndhwc_replicate_reflect_bitexact(dtype, left, right, pad_h, pad_w
     if right:
         parts.append(x[:, :, -1:].repeat(1, 1, right, 1, 1))
     ref_t = torch.cat(parts, dim=2)
-    ref = F.pad(
-        ref_t.permute(0, 2, 3, 4, 1),
-        (0, 0, pad_w, pad_w, pad_h, pad_h),
-        mode="reflect",
-    ).permute(0, 4, 1, 2, 3)
+    ref = _reflect_spatial(ref_t, pad_h, pad_w)
     assert torch.equal(out, ref)
 
 
-@skip_no_cuda
 def test_pad3d_ndhwc_streaming_left_pad_and_tiny_guard():
     torch.manual_seed(1)
     x = torch.randn(1, 32, 4, 6, 8, device="cuda", dtype=torch.bfloat16).to(
@@ -70,9 +71,7 @@ def test_pad3d_ndhwc_streaming_left_pad_and_tiny_guard():
     )
     out = pad3d_ndhwc_replicate_reflect(x, 2, 0, 1, 1, left_pad=prev)
     ref_t = torch.cat([prev, x], dim=2)
-    ref = F.pad(
-        ref_t.permute(0, 2, 3, 4, 1), (0, 0, 1, 1, 1, 1), mode="reflect"
-    ).permute(0, 4, 1, 2, 3)
+    ref = _reflect_spatial(ref_t)
     assert torch.equal(out, ref)
 
     tiny = torch.randn(1, 32, 2, 1, 4, device="cuda", dtype=torch.bfloat16).to(
@@ -81,7 +80,6 @@ def test_pad3d_ndhwc_streaming_left_pad_and_tiny_guard():
     assert not can_use_pad3d_ndhwc(tiny, 1, 1, 1, 1)
 
 
-@skip_no_cuda
 @pytest.mark.parametrize("channels", [128, 256, 512])
 def test_pixel_norm_silu_pad3d_ndhwc_accuracy(channels):
     torch.manual_seed(2)
@@ -97,15 +95,12 @@ def test_pixel_norm_silu_pad3d_ndhwc_accuracy(channels):
         torch.bfloat16
     )
     ref_t = torch.cat([y_ref[:, :, :1], y_ref, y_ref[:, :, -1:]], dim=2)
-    ref = F.pad(
-        ref_t.permute(0, 2, 3, 4, 1), (0, 0, 1, 1, 1, 1), mode="reflect"
-    ).permute(0, 4, 1, 2, 3)
+    ref = _reflect_spatial(ref_t)
     diff = (out.float() - ref.float()).abs()
     assert diff.max().item() <= 0.016
     assert diff.mean().item() < 1e-4
 
 
-@skip_no_cuda
 @pytest.mark.parametrize(
     "stride,upscale_factor,residual",
     [
@@ -153,7 +148,6 @@ def test_upsample3d_residual_ndhwc_bitexact(stride, upscale_factor, residual):
     assert torch.equal(out, ref)
 
 
-@skip_no_cuda
 def test_bias_unpatchify_ndhwc_to_ncdhw_bitexact():
     torch.manual_seed(4)
     x_pad = torch.randn(1, 64, 5, 8, 10, device="cuda", dtype=torch.bfloat16).to(
@@ -176,7 +170,6 @@ def test_bias_unpatchify_ndhwc_to_ncdhw_bitexact():
     assert torch.equal(out, ref)
 
 
-@skip_no_cuda
 def test_mini_ltx2_vae_quality_gate_exact_and_lossless():
     torch.manual_seed(5)
     cfg = LTXVideoVAEConfig()
