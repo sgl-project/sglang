@@ -109,7 +109,7 @@ class FakeKVSender(BaseKVSender):
     def get_transfer_metric(self) -> KVTransferMetric:
         return KVTransferMetric()
 
-    def mark_prefill_complete(self) -> None:
+    def signal_decode_readiness(self) -> None:
         # Warmup and health checks use a fake sender even with a real PD manager.
         # They have no decode peer to admit or notify.
         pass
@@ -123,10 +123,6 @@ class FakeKVSender(BaseKVSender):
         logger.debug(
             f"FakeKVSender init with num_kv_indices: {num_kv_indices}, aux_index: {aux_index}"
         )
-
-    def should_send_kv_chunk(self, num_pages: int, last_chunk: bool) -> bool:
-        # A zero-page last chunk must still send: poll() only concludes after send().
-        return num_pages > 0 or last_chunk
 
     def send(
         self,

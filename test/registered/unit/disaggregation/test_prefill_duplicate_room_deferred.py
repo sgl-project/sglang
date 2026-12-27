@@ -2,6 +2,7 @@
 
 import threading
 import unittest
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -21,20 +22,24 @@ ROOM = 1000
 def _prefill_manager():
     # prefill_complete runs only with Mooncake, so the manager is Mooncake's.
     manager = MooncakeKVManager.__new__(MooncakeKVManager)
+    manager.is_mla_backend = False
     manager.is_dummy_cp_rank = False
     manager.request_status = {}
     manager.transfer_infos = {}
     manager.req_to_decode_prefix_len = {}
-    manager.room_owners = {}
-    manager._room_owner_lock = threading.Lock()
+    manager._status_lock = threading.Lock()
+    manager._closed_rooms = OrderedDict()
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
     manager._staging_outstanding = {}
+    manager._staging_lock = threading.Lock()
     manager.failure_records = {}
     manager.failure_lock = threading.Lock()
+    manager.defer_decode_allocation = False
     manager.bootstrap_timeout = 300
     manager.send_kv_status_message = MagicMock()
     manager.server_args = SimpleNamespace(enable_pd_role_switch=False)
+    manager.sender_trace_module = None
     manager.deferred_bootstrap = DeferredBootstrap(timeout=10)
     return manager
 

@@ -17,10 +17,10 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.io_struct import SessionParams, TokenizedGenerateReqInput
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.utils import validate_input_length
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import Session
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -77,6 +77,9 @@ def _fingerprints(decode_req=None, prefill_req=None, is_rebootstrap=False):
     prefill_queue.transfer_backend = TransferBackend.NIXL
     prefill_queue.kv_manager = None
     prefill_queue.bootstrap_port = 8998
+    prefill_queue.scheduler = SimpleNamespace(
+        disaggregation_mode=DisaggregationMode.NULL
+    )
     with (
         patch.object(decode_module, "get_kv_class", return_value=kv_class),
         patch.object(decode_module, "move"),
@@ -207,7 +210,9 @@ def _prefill_req_from_payload(payload, max_req_input_len=1 << 20):
         bootstrap_room=payload["bootstrap_room"],
     )
     req.lora_name = payload.get("lora_path")
-    error = validate_input_length(req, max_req_input_len, allow_auto_truncate=True)
+    error = validate_input_length(
+        req, max_req_input_len, allow_auto_truncate=True, is_multimodal=False
+    )
     assert error is None, error
     return req
 
@@ -229,7 +234,9 @@ class TestRebootstrapFingerprint(CustomTestCase):
     def test_truncated_rebootstrap_within_the_limit_agrees(self):
         # Both servers cut the prompt to 32 tokens; with one output the payload stays at 32.
         decode_req = _real_decode_req(PROMPT * 10, [7])
-        self.assertIsNone(validate_input_length(decode_req, 32, True))
+        self.assertIsNone(
+            validate_input_length(decode_req, 32, True, is_multimodal=False)
+        )
         decode_fp, prefill_fp = self._rebootstrap_fingerprints(decode_req, 32)
         self.assertEqual(decode_fp, prefill_fp)
 
@@ -237,7 +244,9 @@ class TestRebootstrapFingerprint(CustomTestCase):
         # The prefill cuts the 33-token payload back to 32, so the recomputed KV misses a position.
         # The mismatch is intended: the decode must not continue from incomplete KV.
         decode_req = _real_decode_req(PROMPT * 10, [7, 8])
-        self.assertIsNone(validate_input_length(decode_req, 32, True))
+        self.assertIsNone(
+            validate_input_length(decode_req, 32, True, is_multimodal=False)
+        )
         decode_fp, prefill_fp = self._rebootstrap_fingerprints(decode_req, 32)
         self.assertNotEqual(decode_fp, prefill_fp)
 
@@ -250,14 +259,16 @@ class TestSchedulerKeepsLoraName(CustomTestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.session_controller = sessions
         scheduler.enable_session_radix_cache = False
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.model_config = SimpleNamespace(
             hf_eos_token_id=None, vocab_size=128, token_id_vocab_size=128
         )
         scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
-        scheduler.kv_events_publisher = SimpleNamespace(enable_kv_cache_events=False)
+        scheduler.kv_events_publisher = SimpleNamespace(
+            enable_kv_cache_events=False, storage_publishes_kv_events=False
+        )
         scheduler.tokenizer = None
         scheduler.dllm_config = None
+        scheduler._linker_ingress_pending = None
         scheduler._maybe_namespace_elastic_radix_cache = lambda req: None
         scheduler.init_req_max_new_tokens = lambda req: None
         scheduler._add_request_to_queue = queued.append
@@ -290,7 +301,10 @@ class TestSchedulerKeepsLoraName(CustomTestCase):
                     lora_name="adapter-a",
                 )
                 # An mm_input_error stops every path right after construction.
-                with get_parallel().override(tp_rank=0):
+                with (
+                    get_context().override_server_args(disaggregation_mode="null"),
+                    get_parallel().override(tp_rank=0),
+                ):
                     self._scheduler(sessions, queued).handle_generate_request(
                         recv, mm_input_error="stop"
                     )
