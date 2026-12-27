@@ -2583,6 +2583,69 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         self.assertEqual(resolved_view(args).page_size, 128)
 
 
+class TestTrtllmMhaDcpStartupCheck(CustomTestCase):
+    """TRTLLM MHA serves DCP for plain decode only; the rest fails at startup."""
+
+    @staticmethod
+    def _args(prefill="triton", arch="Qwen3_5MoeForCausalLM", kv_heads=8, **overrides):
+        args = ServerArgs(
+            model_path="dummy", **{"tp_size": 4, "dcp_size": 4, **overrides}
+        )
+        args.prefill_attention_backend = prefill
+        args.decode_attention_backend = "trtllm_mha"
+        model_config = MagicMock()
+        model_config.hf_config.architectures = [arch]
+        model_config.get_num_kv_heads = lambda tp, dcp=1: max(
+            1, kv_heads // (tp // dcp)
+        )
+        args._model_config = model_config
+        return args
+
+    def _check(self, **kwargs):
+        handle_attention_backend_compatibility(self._args(**kwargs))
+
+    @override_platform(is_sm100=True)
+    def test_plain_decode_with_a_separate_prefill_backend_starts(self):
+        self._check()
+
+    @override_platform(is_sm100=True)
+    def test_rejects_what_the_decode_kernel_cannot_serve(self):
+        cases = {
+            "trtllm_mha prefill": dict(prefill="trtllm_mha"),
+            "speculative decoding": dict(speculative_algorithm="EAGLE"),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "dcp-size"):
+                self._check(**kwargs)
+
+    def test_rejects_kv_heads_that_differ_across_the_dcp_group(self):
+        # Attention DP2 splits the KV heads of TP16 over 8 ranks, not 16.
+        for overrides in ({}, dict(tp_size=16, attn_dp_size=2, dcp_size=2)):
+            with (
+                self.subTest(**overrides),
+                self.assertRaisesRegex(ValueError, "KV heads"),
+            ):
+                handle_context_parallelism(
+                    self._args(arch="LlamaForCausalLM", **overrides)
+                )
+
+    def test_kv_heads_shared_by_the_dcp_group_under_attention_dp_start(self):
+        handle_context_parallelism(
+            self._args(
+                arch="LlamaForCausalLM",
+                kv_heads=4,
+                tp_size=16,
+                attn_dp_size=2,
+                dcp_size=2,
+            )
+        )
+
+    @override_platform(is_sm100=False, is_sm90=True)
+    def test_rejects_xqa_platforms(self):
+        with self.assertRaisesRegex(ValueError, "SM100"):
+            self._check()
+
+
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
         self.parser = server_args_module.argparse.ArgumentParser()
@@ -3291,6 +3354,83 @@ class TestSSLArgs(unittest.TestCase):
                         self._validate_ssl(
                             enable_http2=True, http2_max_concurrent_streams=0
                         )
+
+    @patch("os.path.isfile", return_value=True)
+    def test_ssl_port_is_the_rust_frontends_tls_listener(self, _mock_isfile):
+        https = dict(
+            ssl_keyfile="server.pem", ssl_certfile="server.pem", ssl_port=31000
+        )
+        mtls = dict(
+            https,
+            ssl_client_auth="required",
+            ssl_ca_certs="ca.pem",
+            ssl_allowed_client_identities=["spiffe://example.org/router"],
+        )
+        with envs.SGLANG_RUST_SERVER.override(False):
+            for kwargs in (https, mtls):
+                with (
+                    self.subTest(kwargs=kwargs),
+                    self.assertRaisesRegex(ValueError, "Rust frontend only for now"),
+                ):
+                    self._validate_ssl(**kwargs)
+        with envs.SGLANG_RUST_SERVER.override(True):
+            # The plaintext --port stays the server's own URL.
+            server_args = self._validate_ssl(
+                **mtls,
+                plaintext_listener_routes="probe",
+                enable_ssl_refresh=True,
+                enable_http2=True,
+            )
+            self.assertEqual(server_args.url(), "http://127.0.0.1:30000")
+            # --ssl-client-auth none (the default): HTTPS without a client CA.
+            self._validate_ssl(**https)
+            # '*' alone: any client certificate from --ssl-ca-certs.
+            self._validate_ssl(**{**mtls, "ssl_allowed_client_identities": ["*"]})
+            for kwargs, error in (
+                ({**mtls, "ssl_ca_certs": None}, "needs --ssl-ca-certs"),
+                (
+                    {**mtls, "ssl_allowed_client_identities": None},
+                    "needs --ssl-allowed-client-identities",
+                ),
+                (
+                    {**mtls, "ssl_allowed_client_identities": []},
+                    "needs --ssl-allowed-client-identities",
+                ),
+                (
+                    {
+                        **mtls,
+                        "ssl_allowed_client_identities": [
+                            "*",
+                            "spiffe://example.org/router",
+                        ],
+                    },
+                    "must be its only entry",
+                ),
+                # Identities, a client CA or probe mode without client auth.
+                (
+                    {**https, "ssl_allowed_client_identities": ["x"]},
+                    "requires --ssl-client-auth required",
+                ),
+                ({**https, "ssl_ca_certs": "ca.pem"}, "would ignore it"),
+                (
+                    {**https, "plaintext_listener_routes": "probe"},
+                    "requires --ssl-port with --ssl-client-auth required",
+                ),
+                ({**mtls, "ssl_port": 30000}, "must differ from --port"),
+                # The encoder server would serve plaintext only.
+                ({**https, "encoder_only": True}, "not supported with --encoder-only"),
+                (
+                    {"ssl_keyfile": "server.pem", "ssl_certfile": "server.pem"},
+                    "serves TLS only on --ssl-port",
+                ),
+                ({"ssl_client_auth": "required"}, "requires --ssl-port"),
+                ({"plaintext_listener_routes": "probe"}, "requires --ssl-port"),
+            ):
+                with (
+                    self.subTest(kwargs=kwargs),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    self._validate_ssl(**kwargs)
 
     @patch("os.path.isfile", return_value=True)
     def test_enable_ssl_refresh_with_ssl_accepted(self, _mock_isfile):
@@ -5348,6 +5488,16 @@ class TestGrpcServerArgs(CustomTestCase):
         with self.assertRaises(ValueError):
             handle_grpc_args(sa)
 
+    def test_native_grpc_rejects_a_probe_only_plaintext_listener(self):
+        # The gRPC listener has no TLS; SGLANG_GRPC_PORT counts as --grpc-port.
+        sa = self._args(plaintext_listener_routes="probe")
+        with (
+            envs.SGLANG_GRPC_PORT.override(45000),
+            envs.SGLANG_RUST_SERVER.override(True),
+            self.assertRaisesRegex(ValueError, "--plaintext-listener-routes probe"),
+        ):
+            handle_grpc_args(sa)
+
     def test_native_grpc_rejects_admin_key_from_env(self):
         sa = self._args(grpc_port=40000)
         with envs.SGLANG_ADMIN_API_KEY.override("secret"):
@@ -6433,11 +6583,7 @@ class TestLazyReexports(CustomTestCase):
 class TestRustServerUnsupportedArgs(CustomTestCase):
     # A non-default CLI setting for every refused argument.
     REFUSED = {
-        "ssl_keyfile": ["--ssl-keyfile", "key.pem"],
-        "ssl_certfile": ["--ssl-certfile", "cert.pem"],
-        "ssl_ca_certs": ["--ssl-ca-certs", "ca.pem"],
         "ssl_keyfile_password": ["--ssl-keyfile-password", "pw"],
-        "enable_ssl_refresh": ["--enable-ssl-refresh"],
         "allowed_local_media_paths": ["--allowed-local-media-paths", "/media"],
         "enable_trace": ["--enable-trace"],
         "completion_template": ["--completion-template", "deepseek_coder"],
