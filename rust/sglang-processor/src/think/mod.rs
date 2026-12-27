@@ -7,10 +7,13 @@ mod models;
 #[cfg(feature = "openai")]
 use serde_json::{Map, Value};
 
+pub use self::models::prompt_starts_in_reasoning;
 pub(crate) use self::models::think_config;
 use self::models::{BeamThinkDetector, KimiK3Detector};
 use crate::beam_format;
 use crate::kimi_k3_format;
+
+pub const GEMMA4_REASONING_START: &str = "<|channel>thought\n";
 
 /// The request settings Python passes its reasoning parser. Dynamo-backed
 /// names only honour `force_reasoning`; `None` keeps the parser's default.
@@ -81,10 +84,13 @@ pub fn continuation_in_reasoning(
     previous_content: &str,
     default_in_reasoning: bool,
 ) -> bool {
-    let Some(config) = think_config(reasoning_parser) else {
+    if let Some(config) = think_config(reasoning_parser) {
+        return config.continuation_in_reasoning(previous_content, default_in_reasoning);
+    }
+    let Some([start, end]) = models::dynamo_think_tokens(reasoning_parser) else {
         return default_in_reasoning;
     };
-    config.continuation_in_reasoning(previous_content, default_in_reasoning)
+    markers_leave_reasoning_open(start, end, previous_content, default_in_reasoning)
 }
 
 pub(crate) fn markers_leave_reasoning_open(
@@ -264,18 +270,22 @@ impl TagDetector {
         while let Some(rest) = processed.strip_prefix(self.start) {
             processed = rest;
         }
-        if !processed.contains(self.end)
-            && (self.in_reasoning || !self.previous_content.contains(self.end))
-        {
-            if let Some(idx) = self.find_tool_start(processed, "") {
+        let end = processed.split_once(self.end);
+        // BaseReasoningFormatDetector.detect_and_parse stops at the first marker.
+        if self.in_reasoning || !self.previous_content.contains(self.end) {
+            if let Some(idx) = self.find_tool_start(processed, "")
+                && end.is_none_or(|(reasoning, _)| idx < reasoning.len())
+            {
                 return (processed[..idx].to_owned(), processed[idx..].to_owned());
             }
-            return (
-                self.strip_partial_tool_start(processed, "").to_owned(),
-                String::new(),
-            );
+            if end.is_none() {
+                return (
+                    self.strip_partial_tool_start(processed, "").to_owned(),
+                    String::new(),
+                );
+            }
         }
-        match processed.split_once(self.end) {
+        match end {
             Some((reasoning, normal)) => (reasoning.to_owned(), normal.to_owned()),
             None => (String::new(), processed.to_owned()),
         }
@@ -310,19 +320,22 @@ impl TagDetector {
             self.stripped_think_start = true;
             self.in_reasoning = true;
         }
-        if self.in_reasoning
-            && let Some(end_idx) = current.find(self.end)
-        {
-            self.buffer.clear();
-            self.in_reasoning = false;
-            let normal = current[end_idx + self.end.len()..].to_owned();
-            return (current[..end_idx].to_owned(), normal);
-        }
         if self.in_reasoning {
-            if let Some(idx) = self.find_tool_start(&current, &self.streamed_reasoning_tail) {
+            let end = current.find(self.end);
+            if let Some(idx) = self.find_tool_start(&current, &self.streamed_reasoning_tail)
+                && end.is_none_or(|end| idx < end)
+            {
                 self.buffer.clear();
                 self.in_reasoning = false;
                 return (current[..idx].to_owned(), current[idx..].to_owned());
+            }
+            if let Some(idx) = end {
+                self.buffer.clear();
+                self.in_reasoning = false;
+                return (
+                    current[..idx].to_owned(),
+                    current[idx + self.end.len()..].to_owned(),
+                );
             }
             if !self.stream_reasoning {
                 return Default::default();
@@ -421,4 +434,116 @@ fn ends_with_partial_token(buffer: &str, token: &str) -> usize {
         .map(|n| starts[starts.len() - n])
         .find(|&start| token.starts_with(&buffer[start..]))
         .map_or(0, |start| buffer.len() - start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream_detector<'a>(
+        config: ThinkConfig,
+        options: &ReasoningOptions,
+        chunks: impl IntoIterator<Item = &'a str>,
+    ) -> (String, String) {
+        let mut detector = ThinkDetector::new(config, options);
+        let (mut reasoning, mut normal) = (String::new(), String::new());
+        for chunk in chunks {
+            let (r, n) = detector.push(chunk);
+            reasoning.push_str(&r);
+            normal.push_str(&n);
+        }
+        let (r, n) = detector.finish();
+        reasoning.push_str(&r);
+        normal.push_str(&n);
+        (reasoning, normal)
+    }
+
+    fn one_char_chunks(text: &str) -> Vec<&str> {
+        let mut bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        bounds.push(text.len());
+        bounds.windows(2).map(|w| &text[w[0]..w[1]]).collect()
+    }
+
+    #[test]
+    fn continuation_in_reasoning_tracks_dynamo_backed_parser_markers() {
+        assert!(continuation_in_reasoning("minimax-m3", "still", true));
+        assert!(!continuation_in_reasoning(
+            "minimax-m3",
+            "done</mm:think>\nAnswer: ",
+            true
+        ));
+        assert!(continuation_in_reasoning(
+            "MINIMAX-M3",
+            "done</mm:think><mm:think>again",
+            false
+        ));
+        assert!(!continuation_in_reasoning("minimax-m3", "plain", false));
+
+        assert!(continuation_in_reasoning(
+            "DeepSeek-V4",
+            "<think>reopened",
+            false
+        ));
+        assert!(!continuation_in_reasoning(
+            "deepseek-v41",
+            "done</think>ok",
+            true
+        ));
+
+        assert!(continuation_in_reasoning(
+            "gemma4",
+            "<|channel>thought\nstep 1",
+            false
+        ));
+        assert!(!continuation_in_reasoning(
+            "gemma4",
+            "<|channel>thought\nstep 1<channel|>answer",
+            true
+        ));
+
+        // Qwen4 uses combined prompt+continuation inline detection; default passes through.
+        assert!(!continuation_in_reasoning("qwen4", "<think>literal", false));
+        assert!(continuation_in_reasoning("qwen4", "still", true));
+    }
+
+    #[test]
+    fn think_end_before_tool_call_splits_at_think_end() {
+        let config = think_config("glm45").unwrap();
+        let forced = ReasoningOptions {
+            force_reasoning: Some(true),
+            stream_reasoning: true,
+            ..Default::default()
+        };
+        let sample = "<think>plan αβγ</think><tool_call>fn()</tool_call>";
+        let expected = (
+            "plan αβγ".to_owned(),
+            "<tool_call>fn()</tool_call>".to_owned(),
+        );
+        assert_eq!(ThinkDetector::new(config, &forced).parse(sample), expected);
+        assert_eq!(stream_detector(config, &forced, [sample]), expected);
+        assert_eq!(
+            stream_detector(config, &forced, one_char_chunks(sample)),
+            expected
+        );
+    }
+
+    #[test]
+    fn kimi_k3_finish_preserves_delayed_think_close_in_tools_passthrough() {
+        let config = think_config("kimi_k3").unwrap();
+        let forced = ReasoningOptions {
+            force_reasoning: Some(true),
+            stream_reasoning: true,
+            ..Default::default()
+        };
+
+        // Inside tools passthrough, finish() flushes a held partial `<|close|>think` intact.
+        let in_tools = "<|close|>response<|sep|>ans<|open|>tools<|sep|>raw<|close|>think";
+        assert_eq!(
+            stream_detector(config, &forced, one_char_chunks(in_tools)),
+            (
+                String::new(),
+                "ans<|open|>tools<|sep|>raw<|close|>think".to_owned()
+            )
+        );
+    }
 }

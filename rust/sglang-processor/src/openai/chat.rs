@@ -168,10 +168,11 @@ impl ChatModel {
             Some("dsv41") => ("deepseek-v41", "deepseekv41"),
             _ => return Ok(false),
         };
-        if reasoning_parser != Some(reasoning) && tool_call_parser != Some(tool) {
+        let is_reasoning = |name: &str| name.eq_ignore_ascii_case(reasoning);
+        if !reasoning_parser.is_some_and(is_reasoning) && tool_call_parser != Some(tool) {
             return Ok(false);
         }
-        match reasoning_parser.is_none_or(|name| name == reasoning)
+        match reasoning_parser.is_none_or(is_reasoning)
             && tool_call_parser.is_none_or(|name| name == tool)
         {
             true => Ok(true),
@@ -203,11 +204,16 @@ impl ChatModel {
 
     /// Match Python chat's detokenization for models whose parsers need special tokens.
     pub fn keeps_special_tokens(&self, reasoning_parser: Option<&str>) -> bool {
-        matches!(
-            self.model_type.as_deref(),
-            Some("gemma4" | "gemma4_unified")
-        ) || self.is_kimi_k3()
-            || matches!(reasoning_parser, Some("kimi_k3" | "beam"))
+        self.model_type.as_deref().is_some_and(|model_type| {
+            ["gemma4", "gemma4_text", "gemma4_unified"]
+                .iter()
+                .any(|name| model_type.eq_ignore_ascii_case(name))
+        }) || self.is_kimi_k3()
+            || reasoning_parser.is_some_and(|name| {
+                ["kimi_k3", "beam", "qwen4", "muse"]
+                    .iter()
+                    .any(|parser| name.eq_ignore_ascii_case(parser))
+            })
     }
 
     /// `_reported_prompt_tokens`: the prompt tokens left out of `usage`.
@@ -586,7 +592,7 @@ pub fn lower_chat_value(
     else {
         unreachable!("one sampling configuration")
     };
-    if reasoning_parser == Some("beam") {
+    if reasoning_parser.is_some_and(|name| name.eq_ignore_ascii_case("beam")) {
         if request.continue_final_message {
             return Err(Unsupported("continue_final_message"));
         }
@@ -607,7 +613,7 @@ pub fn lower_chat_value(
     // processor never drops tools or diverges from Python's structural_tag path.
     let kimi_k3_none_tools = model.is_kimi_k3()
         && tool_call_parser == Some("kimi_k3")
-        && reasoning_parser == Some("kimi_k3")
+        && reasoning_parser.is_some_and(|name| name.eq_ignore_ascii_case("kimi_k3"))
         && tools.is_none()
         && tool_definitions.as_ref().is_some_and(|t| !t.is_empty());
     if tool_call_parser.is_some()
@@ -1555,6 +1561,54 @@ mod tests {
         assert_eq!(dsv4.thinking(Some("deepseek-v4"), &Map::new()), Some(false));
     }
 
+    #[test]
+    fn keeps_special_tokens_matches_reasoning_parsers_case_insensitively() {
+        let plain = ChatModel::default();
+        for parser in ["BEAM", "KIMI_K3", "qwen4", "MUSE"] {
+            assert!(plain.keeps_special_tokens(Some(parser)), "{parser}");
+        }
+        assert!(!plain.keeps_special_tokens(Some("qwen3")));
+        assert!(!plain.keeps_special_tokens(None));
+
+        for model_type in ["gemma4", "GEMMA4_TEXT", "gemma4_unified"] {
+            let gemma = ChatModel {
+                model_type: Some(model_type.into()),
+                ..ChatModel::default()
+            };
+            assert!(gemma.keeps_special_tokens(None), "{model_type}");
+        }
+        let non_gemma4 = ChatModel {
+            model_type: Some("gemma3".into()),
+            ..ChatModel::default()
+        };
+        assert!(!non_gemma4.keeps_special_tokens(None));
+    }
+
+    #[test]
+    fn recipe_parses_output_matches_reasoning_parser_case_insensitively() {
+        let dsv4 = ChatModel {
+            chat_encoding_spec: Some("dsv4".into()),
+            ..ChatModel::default()
+        };
+        let on = Map::from_iter([("thinking".to_owned(), Value::Bool(true))]);
+        assert_eq!(
+            dsv4.recipe_parses_output(Some("DeepSeek-V4"), Some("deepseekv4")),
+            Ok(true)
+        );
+        assert_eq!(
+            dsv4.recipe_parses_output(Some("DEEPSEEK-V4"), Some("qwen3_coder")),
+            Err(DeepSeekOutputError::MixedParsers)
+        );
+        assert_eq!(dsv4.thinking(Some("DEEPSEEK-V4"), &on), Some(true));
+
+        #[cfg(feature = "render")]
+        assert_eq!(
+            dsv4.deepseek_output(Some("DEEPSEEK-V4"), None)
+                .map(|output| output.is_some()),
+            Err(DeepSeekOutputError::NoTokenizer)
+        );
+    }
+
     /// The reason `messages` is not lowered, with a renderer that accepts anything.
     fn unsupported(messages: Value) -> Option<&'static str> {
         let body = serde_json::to_vec(&json!({"model": "m", "messages": messages})).unwrap();
@@ -1854,6 +1908,37 @@ mod tests {
     }
 
     #[test]
+    fn lower_chat_matches_beam_and_kimi_k3_reasoning_parsers_case_insensitively() {
+        let beam_settings = OpenAiSettings {
+            reasoning_parser: Some("BEAM".into()),
+            ..OpenAiSettings::default()
+        };
+        let lowered = lower(json!({}), &beam_settings).unwrap();
+        assert_eq!(lowered.require_reasoning, Some(true));
+        assert_eq!(
+            lower(json!({"continue_final_message": true}), &beam_settings).err(),
+            Some("continue_final_message")
+        );
+        assert_eq!(
+            lower(
+                json!({"response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}}),
+                &beam_settings
+            )
+            .err(),
+            Some("response_format")
+        );
+
+        let kimi_settings = OpenAiSettings {
+            reasoning_parser: Some("KIMI_K3".into()),
+            ..OpenAiSettings::default()
+        };
+        assert_eq!(
+            lower(json!({}), &kimi_settings).unwrap().require_reasoning,
+            Some(true)
+        );
+    }
+
+    #[test]
     fn stream_chunks_repeat_the_stream_created() {
         let body = json!({
             "model": "m",
@@ -1959,26 +2044,28 @@ mod tests {
                 }
             }
         });
-        let settings = OpenAiSettings {
-            tool_call_parser: Some("kimi_k3".into()),
-            reasoning_parser: Some("kimi_k3".into()),
-            ..OpenAiSettings::default()
-        };
         let model = ChatModel {
             chat_encoding_spec: Some("kimi_k3".into()),
             ..ChatModel::default()
         };
-        let err = lower_chat(
-            &serde_json::to_vec(&body).unwrap(),
-            &OpenAiHeaders::default(),
-            &settings,
-            &model,
-            |_: &Value| Some(vec![1]),
-            None,
-        )
-        .err()
-        .expect("expected fallback to Python for kimi_k3 none tools + json_schema");
-        assert_eq!(err.0, "tools_with_json_schema");
+        for parser in ["kimi_k3", "KIMI_K3"] {
+            let settings = OpenAiSettings {
+                tool_call_parser: Some("kimi_k3".into()),
+                reasoning_parser: Some(parser.into()),
+                ..OpenAiSettings::default()
+            };
+            let err = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &model,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .err()
+            .expect("expected fallback to Python for kimi_k3 none tools + json_schema");
+            assert_eq!(err.0, "tools_with_json_schema", "{parser}");
+        }
         // Without --reasoning-parser kimi_k3, Python keeps bare json_schema too.
         let no_rp = OpenAiSettings {
             tool_call_parser: Some("kimi_k3".into()),
