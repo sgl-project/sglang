@@ -74,6 +74,9 @@ class WanAnimate2Transformer3DModel(WanTransformer3DModel):
         self.refer_stride = config.refer_stride
         # Prompt embeddings are padded/truncated to this many tokens.
         self.max_text_len = config.text_len
+        self._rope_cos_sin_caches: OrderedDict[tuple[int, int], torch.Tensor] = (
+            OrderedDict()
+        )
 
         self._block_masks: OrderedDict[tuple[int, int, int, str], BlockMask] = (
             OrderedDict()
@@ -153,10 +156,6 @@ class WanAnimate2Transformer3DModel(WanTransformer3DModel):
         return tables
 
     def _rope_cos_sin_cache(self, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        if not hasattr(self, "_rope_cos_sin_caches"):
-            self._rope_cos_sin_caches: OrderedDict[tuple[int, int], torch.Tensor] = (
-                OrderedDict()
-            )
         key = (cos.data_ptr(), sin.data_ptr())
         cached = self._rope_cos_sin_caches.get(key)
         if cached is not None:

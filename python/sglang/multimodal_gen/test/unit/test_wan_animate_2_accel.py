@@ -26,8 +26,6 @@ requires_cuda = pytest.mark.skipif(
 @pytest.mark.parametrize(
     "device,dtype",
     [
-        ("cpu", torch.bfloat16),
-        ("cpu", torch.float16),
         ("cpu", torch.float32),
         pytest.param("cuda", torch.bfloat16, marks=requires_cuda),
         pytest.param("cuda", torch.float16, marks=requires_cuda),

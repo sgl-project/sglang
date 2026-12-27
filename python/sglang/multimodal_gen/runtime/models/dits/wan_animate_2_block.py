@@ -646,10 +646,7 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
             )[:2]
             return out, lse.transpose(0, 1).contiguous()  # lse [H, N] -> [N, H]
 
-        cu_cache = getattr(layout, "_cu_cache", None)
-        if cu_cache is None:
-            cu_cache = {}
-            layout._cu_cache = cu_cache
+        cu_cache = layout._cu_cache
 
         def whole(n: int) -> torch.Tensor:
             key_c = ("w", n, q.device)
@@ -741,6 +738,7 @@ class _InContextLayout:
         reference_video_grid: tuple[int, int, int],
         full_clip_grid: tuple[int, int, int],
     ) -> None:
+        self._cu_cache: dict[tuple, torch.Tensor] = {}
         f, h, w = generation_video_grid
         reference_video_f, reference_video_h, reference_video_w = reference_video_grid
         full_clip_f, full_clip_h, full_clip_w = full_clip_grid
