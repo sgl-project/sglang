@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Hopper SM90 per-shape FP8 GEMM backend dispatch."""
 
 from __future__ import annotations
+
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,6 +14,35 @@ _IS_SM90 = (
     and torch.version.hip is None
     and torch.cuda.get_device_capability() == (9, 0)
 )
+
+
+requires_sm90 = pytest.mark.skipif(
+    not _IS_SM90, reason="Hopper SM90 (9, 0) CUDA GPU required"
+)
+
+
+def _inputs(m, k, n, *, scale=0.037, lo=0.013, hi=0.271):
+    q = torch.randn(m, k, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    w = (
+        torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+        .to(torch.float8_e4m3fn)
+        .t()
+    )
+    xs = torch.tensor([scale], device="cuda", dtype=torch.float32)
+    ws = torch.linspace(lo, hi, n, device="cuda", dtype=torch.float32)
+    return q, w, xs, ws
+
+
+def _dispatch(q, w, xs, ws, *, bias=None):
+    return mod.maybe_apply_sm90_fp8_linear(
+        qinput=q,
+        weight=w,
+        x_scale=xs,
+        weight_scale=ws,
+        output_dtype=torch.bfloat16,
+        bias=bias,
+        output_shape=[1, q.shape[0], w.shape[1]],
+    )
 
 
 def test_is_hopper_sm90_matches_device_capability():
@@ -49,183 +79,74 @@ def test_ineligible_inputs_return_none():
     )
 
 
-@pytest.mark.skipif(not _IS_SM90, reason="Hopper SM90 (9, 0) CUDA GPU required")
+@requires_sm90
 @pytest.mark.parametrize("shape", [(4096, 1024, 2048), (16896, 6144, 18432)])
 def test_sm90_torch_rc_no_bias_bit_exact_with_cutlass(shape):
-    """Without bias, torch_rc must match cutlass bit-for-bit even for non-pow2 scales."""
-    m, k, n = shape
     torch.manual_seed(42)
-    q = torch.randn((m, k), device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-    w = (
-        torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
-        .to(torch.float8_e4m3fn)
-        .t()
+    args = (*_inputs(*shape), torch.bfloat16, None)
+    assert torch.equal(
+        mod._run_backend("cutlass", *args), mod._run_backend("torch_rc", *args)
     )
-    xs = torch.tensor([0.037], device="cuda", dtype=torch.float32)
-    ws = torch.linspace(0.013, 0.271, n, device="cuda", dtype=torch.float32)
-
-    out_cut = mod._run_backend("cutlass", q, w, xs, ws, torch.bfloat16, None)
-    out_rc = mod._run_backend("torch_rc", q, w, xs, ws, torch.bfloat16, None)
-    assert torch.equal(out_cut, out_rc)
 
 
-@pytest.mark.skipif(not _IS_SM90, reason="Hopper SM90 (9, 0) CUDA GPU required")
+@requires_sm90
 def test_sm90_biased_linear_returns_none_without_caching():
-    """Biased FP8 GEMMs bypass SM90 dispatch immediately with zero cache/warmup overhead."""
     mod.clear_sm90_fp8_dispatch_cache()
     m, k, n = 4096, 3072, 3072
     torch.manual_seed(17)
-    q = torch.randn((m, k), device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-    w = (
-        torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
-        .to(torch.float8_e4m3fn)
-        .t()
-    )
-    xs = torch.tensor([0.037], device="cuda", dtype=torch.float32)
-    ws = torch.linspace(0.013, 0.271, n, device="cuda", dtype=torch.float32)
+    inputs = _inputs(m, k, n)
     bias = torch.randn((n,), device="cuda", dtype=torch.bfloat16)
 
-    out = mod.maybe_apply_sm90_fp8_linear(
-        qinput=q,
-        weight=w,
-        x_scale=xs,
-        weight_scale=ws,
-        output_dtype=torch.bfloat16,
-        bias=bias,
-        output_shape=[1, m, n],
-    )
-    assert out is None
-    assert len(mod._BACKEND_CACHE) == 0
+    assert _dispatch(*inputs, bias=bias) is None
+    assert not mod._BACKEND_CACHE
 
 
-@pytest.mark.skipif(not _IS_SM90, reason="Hopper SM90 (9, 0) CUDA GPU required")
+@requires_sm90
 def test_sm90_non_bit_exact_candidate_stays_on_cutlass(monkeypatch):
-    """A faster candidate that is not torch.equal to cutlass must be rejected."""
     mod.clear_sm90_fp8_dispatch_cache()
     m, k, n = 4096, 2048, 2048
     torch.manual_seed(23)
-    q = torch.randn((m, k), device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-    w = (
-        torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
-        .to(torch.float8_e4m3fn)
-        .t()
-    )
-    xs = torch.tensor([0.05], device="cuda", dtype=torch.float32)
-    ws = torch.linspace(0.02, 0.2, n, device="cuda", dtype=torch.float32)
-    ref = mod._run_backend("cutlass", q, w, xs, ws, torch.bfloat16, None)
+    inputs = _inputs(m, k, n, scale=0.05, lo=0.02, hi=0.2)
+    ref = mod._run_backend("cutlass", *inputs, torch.bfloat16, None)
     shifted = ref.clone()
-    shifted[0, 0] = shifted[0, 0] + torch.tensor(
-        1.0, device="cuda", dtype=torch.bfloat16
-    )
-
-    call_idx = {"i": 0}
-
-    def fake_time_candidate(fn, warmup=3, iters=6):
-        idx = call_idx["i"]
-        call_idx["i"] += 1
-        if idx == 0:
-            return 10.0, ref
-        return 1.0, shifted
-
-    monkeypatch.setattr(mod, "_time_candidate", fake_time_candidate)
-    out = mod.maybe_apply_sm90_fp8_linear(
-        qinput=q,
-        weight=w,
-        x_scale=xs,
-        weight_scale=ws,
-        output_dtype=torch.bfloat16,
-        bias=None,
-        output_shape=[1, m, n],
-    )
-    assert out is not None
+    shifted[0, 0] += 1
+    # The faster candidate differs at a single output element.
+    timings = Mock(side_effect=[(10.0, ref), (1.0, shifted)])
+    monkeypatch.setattr(mod, "_time_candidate", timings)
+    out = _dispatch(*inputs)
+    assert timings.call_count == 2
     assert torch.equal(out, ref.view(1, m, n))
-    assert mod._BACKEND_CACHE[(0, m, k, n, False, torch.bfloat16)] == "cutlass"
+    key = (inputs[0].device.index, m, k, n, False, torch.bfloat16)
+    assert mod._BACKEND_CACHE[key] == "cutlass"
 
 
-@pytest.mark.skipif(not _IS_SM90, reason="Hopper SM90 (9, 0) CUDA GPU required")
+@requires_sm90
 def test_sm90_dispatch_cache_small_m_guard_and_capture():
     mod.clear_sm90_fp8_dispatch_cache()
     torch.manual_seed(7)
 
-    # Small M < _MIN_M falls through to None without touching cache.
-    q_sm = torch.randn((512, 1024), device="cuda", dtype=torch.bfloat16).to(
-        torch.float8_e4m3fn
-    )
-    w_sm = (
-        torch.randn((1024, 1024), device="cuda", dtype=torch.bfloat16)
-        .to(torch.float8_e4m3fn)
-        .t()
-    )
-    xs = torch.tensor([0.25], device="cuda", dtype=torch.float32)
-    ws_sm = torch.ones((1024,), device="cuda", dtype=torch.float32) * 0.2
-    assert (
-        mod.maybe_apply_sm90_fp8_linear(
-            qinput=q_sm,
-            weight=w_sm,
-            x_scale=xs,
-            weight_scale=ws_sm,
-            output_dtype=torch.bfloat16,
-            bias=None,
-            output_shape=[1, 512, 1024],
-        )
-        is None
-    )
-    assert len(mod._BACKEND_CACHE) == 0
+    small = _inputs(512, 1024, 1024, scale=0.25, lo=0.2, hi=0.2)
+    assert _dispatch(*small) is None
+    assert not mod._BACKEND_CACHE
 
-    # Eligible shape populates cache and returns bit-exact 3D output.
     m, k, n = 4096, 2048, 4096
-    q = torch.randn((m, k), device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-    w = (
-        torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
-        .to(torch.float8_e4m3fn)
-        .t()
-    )
-    ws = torch.linspace(0.05, 0.2, n, device="cuda", dtype=torch.float32)
-    out = mod.maybe_apply_sm90_fp8_linear(
-        qinput=q,
-        weight=w,
-        x_scale=xs,
-        weight_scale=ws,
-        output_dtype=torch.bfloat16,
-        bias=None,
-        output_shape=[1, m, n],
-    )
-    assert out is not None and list(out.shape) == [1, m, n]
-    assert (0, m, k, n, False, torch.bfloat16) in mod._BACKEND_CACHE
-
-    ref = mod._run_backend("cutlass", q, w, xs, ws, torch.bfloat16, None).view(1, m, n)
+    inputs = _inputs(m, k, n, scale=0.25, lo=0.05, hi=0.2)
+    out = _dispatch(*inputs)
+    key = (inputs[0].device.index, m, k, n, False, torch.bfloat16)
+    assert key in mod._BACKEND_CACHE
+    ref = mod._run_backend("cutlass", *inputs, torch.bfloat16, None).view(1, m, n)
     assert torch.equal(out, ref)
 
-    # CUDA Graph replay must succeed cleanly on a cached shape and remain bit-exact.
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        out_g = mod.maybe_apply_sm90_fp8_linear(
-            qinput=q,
-            weight=w,
-            x_scale=xs,
-            weight_scale=ws,
-            output_dtype=torch.bfloat16,
-            bias=None,
-            output_shape=[1, m, n],
-        )
-    g.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out_g, ref)
-
-    # Unseen shape inside CUDA Graph capture falls back cleanly without syncing.
-    mod.clear_sm90_fp8_dispatch_cache()
-    g2 = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g2):
-        out_g2 = mod.maybe_apply_sm90_fp8_linear(
-            qinput=q,
-            weight=w,
-            x_scale=xs,
-            weight_scale=ws,
-            output_dtype=torch.bfloat16,
-            bias=None,
-            output_shape=[1, m, n],
-        )
-    g2.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out_g2, ref)
-    assert len(mod._BACKEND_CACHE) == 0
+    for cached in (True, False):
+        if not cached:
+            mod.clear_sm90_fp8_dispatch_cache()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replay = _dispatch(*inputs)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(replay, ref)
+        if cached:
+            assert key in mod._BACKEND_CACHE
+        else:
+            assert not mod._BACKEND_CACHE
