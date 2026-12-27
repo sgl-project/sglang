@@ -137,13 +137,17 @@ class DeploymentServer:
                     self.free_slots[name][index] += 1
                     self.available.notify_all()
 
+        async def wait_for_roles():
+            # On Python 3.10, cancelling wait_for(gather(...)) can leave the
+            # gather future's CancelledError unconsumed. Await it inside a task.
+            await asyncio.gather(*tasks.values())
+
         try:
             # tasks are created topologically; independent branches can run concurrently
             for name in self.plan.order:
                 if name in selected:
                     tasks[name] = asyncio.create_task(run_role(name))
-            async with asyncio.timeout(self.timeout):
-                await asyncio.gather(*tasks.values())
+            await asyncio.wait_for(wait_for_roles(), timeout=self.timeout)
             return {
                 "sources": [
                     {
