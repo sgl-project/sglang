@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
+from sglang.kernels.ops.diffusion.common.sana_cuda import can_use_sana_cuda
 
 
 @triton.jit(do_not_specialize=["tokens"])
@@ -38,10 +39,7 @@ def try_sana_context_scale(
 ) -> torch.Tensor | None:
     """Scale [1, 20, 112, T] by [1, 20, 1, T] and round only on the BF16 store."""
     if (
-        torch.compiler.is_compiling()
-        or torch.is_grad_enabled()
-        or not context.is_cuda
-        or torch.version.cuda is None
+        not can_use_sana_cuda(context)
         or context.dtype != torch.float32
         or normalizer.dtype != torch.bfloat16
         or normalizer.device != context.device
@@ -51,9 +49,7 @@ def try_sana_context_scale(
         or not 8192 <= context.size(-1) < 2**19
         or not context.is_contiguous()
         or not normalizer.is_contiguous()
-        or context.is_neg()
         or normalizer.is_neg()
-        or torch.cuda.get_device_capability(context.device) != (10, 3)
     ):
         return None
     with torch.cuda.device(context.device):

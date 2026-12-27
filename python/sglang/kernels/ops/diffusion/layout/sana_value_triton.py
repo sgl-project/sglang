@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
+from sglang.kernels.ops.diffusion.common.sana_cuda import can_use_sana_cuda
 
 
 @triton.jit
@@ -37,14 +38,9 @@ def _unpack(value: torch.Tensor) -> torch.Tensor:
 def try_unpack_sana_value(value: torch.Tensor) -> torch.Tensor | None:
     """Match value.float() on the [1, 20, 112, tokens] view of packed QKV."""
     if (
-        torch.compiler.is_compiling()
-        or torch.is_grad_enabled()
-        or not value.is_cuda
-        or torch.version.cuda is None
+        not can_use_sana_cuda(value)
         or value.dtype != torch.bfloat16
         or value.shape[:-1] != (1, 20, 112)
-        or value.is_neg()
-        or torch.cuda.get_device_capability(value.device) != (10, 3)
     ):
         return None
     tokens = value.size(-1)

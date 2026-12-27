@@ -12,6 +12,7 @@ from sglang.kernels.ops.diffusion.common.partial_sum import (
     PartialSum,
     split_partials,
 )
+from sglang.kernels.ops.diffusion.common.sana_cuda import can_use_sana_cuda
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -330,10 +331,7 @@ def add_transposed_residual(
 ) -> torch.Tensor:
     """Use the transposed tile for the ungated text residual in SANA-Video."""
     if (
-        not torch.compiler.is_compiling()
-        and not torch.is_grad_enabled()
-        and residual.is_cuda
-        and torch.version.cuda is not None
+        can_use_sana_cuda(residual)
         and residual.dtype == update.dtype == torch.bfloat16
         and residual.device == update.device
         and residual.shape == update.shape
@@ -341,9 +339,7 @@ def add_transposed_residual(
         and residual.shape[0] == 1
         and residual.shape[2] == 2240
         and 8192 <= residual.shape[1] < 2**19
-        and not residual.is_neg()
         and not update.is_neg()
-        and torch.cuda.get_device_capability(residual.device) == (10, 3)
     ):
         with torch.cuda.device(residual.device):
             return _residual_gate_add_transposed(residual, update, None)
