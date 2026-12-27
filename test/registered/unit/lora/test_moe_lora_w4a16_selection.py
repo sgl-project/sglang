@@ -161,7 +161,6 @@ def _cutedsl_nvfp4_layer(*, scale_stride=1, **layer_kwargs):
 
     src = _layer(**layer_kwargs)
     method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
-    method._implicit_cutlass = False
     method._moe_runner_backend = MoeRunnerBackend.LORA_CUTEDSL
     method.quant_config = src.quant_method.quant_config
 

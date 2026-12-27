@@ -21,6 +21,7 @@ limitations under the License.
 #include <sgl_kernel/warp.cuh>
 
 #include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/optional.h>
 
 #include <algorithm>
 #include <type_traits>
@@ -674,7 +675,7 @@ struct MoeAlignBlockSizeKernel {
       tvm::ffi::TensorView sorted_token_ids,
       tvm::ffi::TensorView expert_ids,
       tvm::ffi::TensorView num_tokens_post_pad,
-      tvm::ffi::TensorView cumsum_buffer,
+      tvm::ffi::Optional<tvm::ffi::TensorView> cumsum_buffer,
       bool pad_sorted_token_ids) {
     using namespace host;
 
@@ -706,12 +707,23 @@ struct MoeAlignBlockSizeKernel {
         .with_device(device)
         .ensure_alignment(kWriteInactivePrefixCount ? 8 : 4)
         .verify(num_tokens_post_pad);
-    TensorMatcher({-1})  // cumsum_buffer
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .verify(cumsum_buffer);
-    CHECK_HOST(cumsum_buffer.size(0) > num_experts)
-        << "moe_align_block_size: cumsum_buffer needs num_experts + 1 entries, got " << cumsum_buffer.size(0);
+    const size_t numel = topk_ids.numel();
+    const bool small_batch_expert_mode = (numel < 1024) && (num_experts <= 64);
+    int32_t* cumsum_buffer_ptr = nullptr;
+    if (cumsum_buffer.has_value()) {
+      const tvm::ffi::TensorView cumsum_view = cumsum_buffer.value();
+      TensorMatcher({-1})  // cumsum_buffer
+          .with_dtype<int32_t>()
+          .with_device(device)
+          .verify(cumsum_view);
+      CHECK_HOST(cumsum_view.size(0) > num_experts)
+          << "moe_align_block_size: cumsum_buffer needs num_experts + 1 entries, got " << cumsum_view.size(0);
+      cumsum_buffer_ptr = static_cast<int32_t*>(cumsum_view.data_ptr());
+    } else {
+      RuntimeCheck(
+          small_batch_expert_mode,
+          "moe_align_block_size: cumsum_buffer is required unless numel < 1024 and num_experts <= 64");
+    }
     const cudaStream_t stream = LaunchKernel::resolve_device(device.unwrap());
 
     int threads = 1024;
@@ -733,10 +745,6 @@ struct MoeAlignBlockSizeKernel {
     int32_t* sorted_token_ids_ptr = static_cast<int32_t*>(sorted_token_ids.data_ptr());
     int32_t* expert_ids_ptr = static_cast<int32_t*>(expert_ids.data_ptr());
     int32_t* num_tokens_post_pad_ptr = static_cast<int32_t*>(num_tokens_post_pad.data_ptr());
-    int32_t* cumsum_buffer_ptr = static_cast<int32_t*>(cumsum_buffer.data_ptr());
-    size_t numel = topk_ids.numel();
-
-    bool small_batch_expert_mode = (numel < 1024) && (num_experts <= 64);
 
     if (small_batch_expert_mode) {
       const int32_t num_thread = std::max((int32_t)num_experts, (int32_t)WARP_SIZE);

@@ -106,6 +106,7 @@ def _b_act_kernel(
     rank: tl.constexpr,
     num_slices: tl.constexpr,
     activation_type: tl.constexpr,
+    swiglu_limit: tl.constexpr,
     gate_first: tl.constexpr,
     interleaved: tl.constexpr,
     bridge_token_major: tl.constexpr,
@@ -190,14 +191,16 @@ def _b_act_kernel(
         mask=base_valid[:, None] & w_mask[None, :],
         other=0.0,
     ).to(tl.float32)
-    act = apply_activation(base_gate + delta_gate, activation_type)
     if num_slices == 2:
         base_up = tl.load(
             base_ptr + dst_rows[:, None] * stride_pm + up_cols[None, :] * stride_pn,
             mask=base_valid[:, None] & w_mask[None, :],
             other=0.0,
         ).to(tl.float32)
-        act = act * (base_up + delta_up)
+        up = base_up + delta_up
+    else:
+        up = None
+    act = apply_activation(base_gate + delta_gate, up, activation_type, swiglu_limit)
     value = act.to(act_rows_ptr.dtype.element_ty)
     tl.store(
         act_rows_ptr + dst_rows[:, None] * stride_am + w_offsets[None, :] * stride_an,
@@ -258,6 +261,7 @@ def fused_b_act(
     bridge_gateup: torch.Tensor,
     b_gate_up: torch.Tensor,
     bridge_top_k: int = 1,
+    swiglu_limit: float | None = None,
     act_quant: BlockScaledRows | None = None,
 ) -> None:
     """Fuse gate/up LoRA-B and activation.
@@ -315,6 +319,7 @@ def fused_b_act(
         rank=rank,
         num_slices=slices,
         activation_type=activation,
+        swiglu_limit=swiglu_limit,
         gate_first=gate_first,
         interleaved=interleaved,
         bridge_token_major=bridge_top_k != 1,

@@ -34,21 +34,11 @@ def _device(
     live: MoeRunnerBackend,
     tp_ep: tuple = (1, 1),
     device_0_capability: tuple | None = None,
-    explicitly_set: bool | None = None,
 ):
-    """``_worker_gpu`` with ``live`` as the process-wide backend;
-    ``explicitly_set`` is whether the user passed it, by default whether
-    ``live`` is anything but auto."""
-    if explicitly_set is None:
-        explicitly_set = live is not MoeRunnerBackend.AUTO
+    """``_worker_gpu`` with ``live`` as the process-wide backend."""
     with (
         _worker_gpu(capability, tp_ep, device_0_capability),
         mock.patch.object(modelopt_quant, "get_moe_runner_backend", return_value=live),
-        mock.patch.object(
-            modelopt_quant,
-            "is_moe_runner_backend_explicit",
-            return_value=explicitly_set,
-        ),
     ):
         yield
 
@@ -118,18 +108,15 @@ def _a2a(name: str) -> SimpleNamespace:
 def _create_layer(
     live: MoeRunnerBackend | None,
     intermediate_size_per_partition: int,
-    explicitly_set: bool | None = None,
+    is_gated: bool = True,
+    capability: tuple = (12, 0),
     hidden_size: int = 64,
 ) -> tuple:
-    """Run the real create_weights on SM120 with ``live`` as the process-wide
-    backend (None: the real MoE flags) and return the method and the layer it
-    built."""
+    """Run the real create_weights on ``capability`` (SM120 by default) with
+    ``live`` as the process-wide backend (None: the real MoE flags) and return
+    the method and the layer it built."""
     with (
-        (
-            _worker_gpu((12, 0))
-            if live is None
-            else _device((12, 0), live, explicitly_set=explicitly_set)
-        ),
+        _worker_gpu(capability) if live is None else _device(capability, live),
         mock.patch.object(
             modelopt_quant, "get_offloader", return_value=modelopt_quant.NoopOffloader()
         ),
@@ -141,10 +128,11 @@ def _create_layer(
         )
         layer = torch.nn.Module()
         layer.moe_runner_config = MoeRunnerConfig(
-            is_gated=True,
+            is_gated=is_gated,
             hidden_size=hidden_size,
             intermediate_size_per_partition=intermediate_size_per_partition,
         )
+        method.moe_runner_config = layer.moe_runner_config
         layer.dispatcher = mock.Mock()
         layer.num_experts = layer.num_local_experts = 4
         method.create_weights(
@@ -175,6 +163,26 @@ def _process_until_weight_prep(
         ),
     ):
         method.process_weights_after_loading(layer)
+
+
+def _process_until_marlin_prep(
+    method: ModelOptNvFp4FusedMoEMethod, layer: torch.nn.Module
+) -> mock.Mock:
+    """Run process_weights_after_loading up to the Marlin weight prep, which
+    needs CUDA, and stop there with _ReachedWeightPrep; return the prep mock."""
+    with (
+        mock.patch.object(
+            modelopt_quant, "get_moe_a2a_backend", return_value=_a2a("none")
+        ),
+        mock.patch.object(modelopt_quant, "_use_nvfp4_dispatch", return_value=False),
+        mock.patch.object(
+            modelopt_quant,
+            "prepare_moe_nvfp4_layer_for_marlin",
+            side_effect=_ReachedWeightPrep,
+        ) as prep,
+    ):
+        method.process_weights_after_loading(layer)
+    return prep
 
 
 class TestNvFp4MoeAutoBackend(CustomTestCase):
@@ -335,15 +343,11 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
     def test_cutlass_pads_gated_shards_after_loading(self):
         """Create logical TP shards and preserve both halves through swizzling."""
         cutlass = MoeRunnerBackend.FLASHINFER_CUTLASS
-        backends = ((MoeRunnerBackend.AUTO, False), (cutlass, False), (cutlass, True))
+        backends = (MoeRunnerBackend.AUTO, cutlass)
         sizes = ((96, 128, 128), (352, 2816, 384), (128, 128, 128), (704, 128, 704))
-        for (live, explicit), (size, hidden_size, aligned) in itertools.product(
-            backends, sizes
-        ):
-            with self.subTest(backend=live.value, explicit=explicit, size=size):
-                method, layer = _create_layer(
-                    live, size, explicitly_set=explicit, hidden_size=hidden_size
-                )
+        for live, (size, hidden_size, aligned) in itertools.product(backends, sizes):
+            with self.subTest(backend=live.value, size=size):
+                method, layer = _create_layer(live, size, hidden_size=hidden_size)
                 self.assertTrue(method.enable_flashinfer_cutlass_moe)
                 experts = layer.num_local_experts
                 self.assertEqual(
@@ -380,6 +384,7 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                     columns = torch.arange(1, param.shape[-1] + 1, dtype=torch.int32)
                     param.data.copy_(columns.to(param.dtype))
                 layer.w13_weight_scale_2.data.fill_(0.5)
+                layer.w13_weight_scale_2.data[2, 1] = 0.25
                 layer.w2_weight_scale_2.data.fill_(0.5)
                 weight_ptrs = (layer.w13_weight.data_ptr(), layer.w2_weight.data_ptr())
 
@@ -420,6 +425,9 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                     )
                     expected[:, :size].fill_(markers[0])
                     expected[:, aligned : aligned + size].fill_(markers[1])
+                    if tensor is w13_scale:
+                        # Expert 2 folds its smaller up scale into the first half.
+                        expected[2, :size].fill_(0.5)
                     torch.testing.assert_close(
                         tensor.view(torch.uint8), expected.view(torch.uint8)
                     )
@@ -449,49 +457,79 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                     layer.moe_runner_config.intermediate_size_per_partition, size
                 )
 
-    def test_unrequested_cutlass_refuses_unequal_gate_up_global_scales(self):
-        """flashinfer_cutlass applies one global weight scale per expert to
-        both halves of w13, so on a CUTLASS backend the user did not pass
-        (auto, or flashinfer_cutlass the server args resolved) a layer whose
-        w1 and w3 scales differ stops before any weight is touched; equal
-        scales and an explicit flashinfer_cutlass go on to weight prep."""
+    def test_cutlass_takes_unequal_gate_up_global_scales(self):
+        """flashinfer_cutlass weight prep folds w1 and w3 onto one global
+        scale per expert, so a layer whose w1 and w3 scales differ goes on to
+        weight prep whether or not the user passed the CUTLASS backend."""
         cutlass = MoeRunnerBackend.FLASHINFER_CUTLASS
-        for live, explicitly_set, unequal, raises in (
-            (MoeRunnerBackend.AUTO, False, True, True),
-            (cutlass, False, True, True),
-            (MoeRunnerBackend.AUTO, False, False, False),
-            (cutlass, False, False, False),
-            (cutlass, True, True, False),
+        for live in (MoeRunnerBackend.AUTO, cutlass):
+            with self.subTest(live=live.value):
+                method, layer = _create_layer(live, intermediate_size_per_partition=128)
+                layer.w13_weight_scale_2.data.fill_(0.5)
+                layer.w13_weight_scale_2.data[2, 1] = 0.25
+                with self.assertRaises(_ReachedWeightPrep):
+                    _process_until_weight_prep(method, layer)
+
+    def test_marlin_refuses_padded_gated_shards_with_unequal_global_scales(self):
+        """Marlin applies w1's global scale to both halves of w13, and pads a
+        gated shard whose intermediate size is not a multiple of 64; such a
+        layer whose w1 and w3 scales are not exactly equal stops before any
+        weight is touched, under auto on Hopper and an explicit marlin alike,
+        including scales 2e-9 and 8e-9 that torch.allclose calls equal. Equal
+        scales, an aligned shard (handed to prep with the gate column), a
+        24-wide shard (prep refuses its split block-scale group itself) and
+        non-gated layers go on to weight prep."""
+        marlin = MoeRunnerBackend.MARLIN
+        for live, size, is_gated, (w1, w3), raises in (
+            (MoeRunnerBackend.AUTO, 96, True, (0.5, 0.25), True),
+            (marlin, 96, True, (0.5, 0.25), True),
+            (MoeRunnerBackend.AUTO, 96, True, (2e-9, 8e-9), True),
+            (MoeRunnerBackend.AUTO, 96, True, (0.5, 0.5), False),
+            (MoeRunnerBackend.AUTO, 128, True, (0.5, 0.25), False),
+            (MoeRunnerBackend.AUTO, 24, True, (0.5, 0.25), False),
+            (MoeRunnerBackend.AUTO, 96, False, (0.5, 0.5), False),
         ):
             with self.subTest(
-                live=live.value, explicitly_set=explicitly_set, unequal=unequal
+                live=live.value, size=size, is_gated=is_gated, w1=w1, w3=w3
             ):
                 method, layer = _create_layer(
                     live,
-                    intermediate_size_per_partition=96,
-                    explicitly_set=explicitly_set,
+                    intermediate_size_per_partition=size,
+                    is_gated=is_gated,
+                    capability=(9, 0),
                 )
+                self.assertTrue(method.get_moe_runner_backend(None).is_marlin())
                 for param in layer.parameters():
-                    param.data.copy_(torch.arange(param.numel()).view(param.shape))
-                layer.w13_weight_scale_2.data.fill_(0.5)
-                if unequal:
-                    layer.w13_weight_scale_2.data[2, 1] = 0.25
+                    # Below 448, the largest finite E4M3FN scale.
+                    param.data.copy_(
+                        (torch.arange(param.numel()) % 256).view(param.shape)
+                    )
+                layer.w13_weight_scale_2.data.fill_(w1)
+                if is_gated:
+                    layer.w13_weight_scale_2.data[2, 1] = w3
                 before = {
                     name: param.detach().clone()
                     for name, param in layer.named_parameters()
                 }
                 if raises:
                     with self.assertRaisesRegex(
-                        ValueError, r"^1 of 4 local experts have different w1 and w3"
+                        ValueError, r"size per partition 96 is padded to 128"
                     ):
-                        _process_until_weight_prep(method, layer)
+                        _process_until_marlin_prep(method, layer)
                     after = dict(layer.named_parameters())
                     self.assertEqual(after.keys(), before.keys())
                     for name, value in before.items():
                         self.assertTrue(torch.equal(after[name], value), name)
                 else:
                     with self.assertRaises(_ReachedWeightPrep):
-                        _process_until_weight_prep(method, layer)
+                        _process_until_marlin_prep(method, layer)
+                    self.assertEqual(layer.w13_weight_scale_2.dim(), 1)
+                    self.assertTrue(
+                        torch.equal(
+                            layer.w13_weight_scale_2,
+                            before["w13_weight_scale_2"].reshape(4, -1)[:, 0],
+                        )
+                    )
 
 
 if __name__ == "__main__":

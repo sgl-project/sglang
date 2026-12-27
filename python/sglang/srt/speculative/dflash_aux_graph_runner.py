@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import bisect
-from typing import Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
+from sglang.srt.model_executor.runner_utils.pool import (
+    get_or_create_global_graph_capture_stream,
+)
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.graph_memory_usage import GraphCaptureUsage
 
 # append(target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector_locs)
 AuxAppendFn = Callable[
@@ -23,6 +29,8 @@ AuxAppendFn = Callable[
 
 class DFlashAuxGraphRunner:
     """CUDA graphs of the DFLASH decode draft-KV append, one per decode batch bucket."""
+
+    capture_usage: Optional[GraphCaptureUsage] = None
 
     def __init__(
         self,
@@ -78,7 +86,9 @@ class DFlashAuxGraphRunner:
         # A private pool: the graphs may replay on a side stream beside other graphs.
         self._pool = torch.cuda.graph_pool_handle()
         # Largest first, so smaller buckets reuse the pool's blocks.
-        stream = torch.cuda.Stream(device=self.device)
+        # Warm-up on a fresh stream after the target decode capture
+        # removes PDL overlap from target decode graph replays.
+        stream = get_or_create_global_graph_capture_stream()
         current = torch.cuda.current_stream(self.device)
         for bs in reversed(self.capture_bs):
             stream.wait_stream(current)
@@ -136,3 +146,9 @@ class DFlashAuxGraphRunner:
             if self.corrector_locs is not None:
                 self.corrector_locs[rows:padded_rows].zero_()
         return self.graphs[bucket]
+
+    def cleanup(self) -> None:
+        for graph in self.graphs.values():
+            graph.reset()
+        self.graphs.clear()
+        self._pool = None
