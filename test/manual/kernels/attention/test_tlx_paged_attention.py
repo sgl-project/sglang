@@ -4,8 +4,8 @@ import unittest
 
 import torch
 
-from sglang.kernels.ops.attention.tlx import paged
-from sglang.kernels.ops.attention.tlx.paged import unified_attention
+from sglang.kernels.ops.attention.utlx import paged
+from sglang.kernels.ops.attention.utlx.paged import unified_attention
 from sglang.test.kernels.tlx_attention import make_paged_case, paged_reference
 from sglang.test.test_utils import CustomTestCase
 

@@ -44,7 +44,7 @@ class TlxAttnBackend(AiterAttnBackend):
         try:
             import utlx_plugin
 
-            from sglang.kernels.ops.attention.tlx.paged import (
+            from sglang.kernels.ops.attention.utlx.paged import (
                 _launch_config,
                 layer_unsupported_reason,
                 unified_attention,

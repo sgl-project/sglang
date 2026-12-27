@@ -190,6 +190,9 @@ TLX code lives in the operator groups as `ops/<group>/tlx_<op>.py` (kernels) and
 starts with a line naming its upstream path and commit, and the pre-commit
 config excludes them so their formatting stays upstream's. To re-sync one, diff it against that commit to find its
 local edits (mostly imports of sibling files), copy the new upstream file, and re-apply the header and those edits.
+The gfx1250 paged attention behind `--attention-backend tlx` is written in SGLang rather than copied from `tlx.ops`;
+it is the package `ops/attention/utlx/`. Don't name a package after a sibling `tlx.py`: Python imports the package
+and hides the module.
 
 The runtime requirements (uTLX version, fbtriton-only primitives) are in `jit/utils/tlx_runtime.py` and the
 docstrings of the `tlx.py` wrappers.

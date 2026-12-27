@@ -7,7 +7,7 @@ from unittest.mock import patch
 import torch
 from triton.runtime.errors import OutOfResources
 
-from sglang.kernels.ops.attention.tlx.paged import (
+from sglang.kernels.ops.attention.utlx.paged import (
     _launch_config,
     layer_unsupported_reason,
     unified_attention,

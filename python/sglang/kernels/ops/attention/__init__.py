@@ -81,7 +81,7 @@ register_op(
     "attention.tlx_paged_attention",
     KernelBackend.TLX,
     spec.HIP_ONLY,
-    target="sglang.kernels.ops.attention.tlx.paged:unified_attention",
+    target="sglang.kernels.ops.attention.utlx.paged:unified_attention",
 )
 
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)

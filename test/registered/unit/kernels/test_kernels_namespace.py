@@ -93,7 +93,7 @@ def test_import_stays_metadata_only():
         "import sys, sglang.kernels.ops; "
         "print('DIRTY' if any(m in sys.modules for m in "
         "('sgl_kernel', 'cutlass', 'flydsl', 'aiter', "
-        "'utlx_plugin', 'sglang.kernels.ops.attention.tlx.paged', "
+        "'utlx_plugin', 'sglang.kernels.ops.attention.utlx.paged', "
         "'sglang.kernels.ops.gemm.kimi_k3', "
         "'sglang.kernels.ops.activation.softcap', "
         "'sglang.kernels.ops.activation.kimi_k3_situ_and_mul', "
@@ -112,6 +112,21 @@ def test_import_stays_metadata_only():
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert "CLEAN" in r.stdout
+
+
+def test_utlx_attention_package_leaves_the_tlx_module_importable():
+    """A package named after a sibling module hides the module, so the gfx1250 uTLX
+    attention package must not take the name of the gfx950 ops/attention/tlx.py."""
+    code = (
+        "import importlib.util, sys; "
+        "import sglang.kernels.ops.attention.tlx as tlx; "
+        "paged = importlib.util.find_spec('sglang.kernels.ops.attention.utlx.paged'); "
+        "print(tlx.__file__.endswith('tlx.py'), callable(tlx.paged_attention_decode), "
+        "paged is not None, 'utlx_plugin' in sys.modules)"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split() == ["True", "True", "True", "False"]
 
 
 def test_minicpm_sala_package_exports_the_function_after_its_submodule():
@@ -180,7 +195,7 @@ def test_backend_directories_register_their_backend():
 def test_tlx_kernels_register_the_tlx_backend():
     """TLX kernels need facebookexperimental/triton or uTLX, so they must not take an op's ``TRITON`` slot."""
     for spec in K.registry.all_specs():
-        is_tlx = "tlx" in re.split(r"[.:_]", spec.target)
+        is_tlx = not {"tlx", "utlx"}.isdisjoint(re.split(r"[.:_]", spec.target))
         assert (spec.backend is KernelBackend.TLX) == is_tlx, spec
 
 
