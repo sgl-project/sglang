@@ -100,6 +100,10 @@ struct alignas(128) Semaphore {
   SGL_DEVICE void put_release() {
     ptx::red_add_release_sys(&m_release, 1);
   }
+  /// Increment the acquire counter after a system release fence in this thread.
+  SGL_DEVICE void put_after_fence() {
+    ptx::red_add_relaxed_sys(&m_release, 1);
+  }
   SGL_DEVICE void put_release_multicast() {
     ptx::multimem_red_add_release(&m_release, 1);
   }
@@ -119,7 +123,7 @@ struct alignas(128) Semaphore {
 
  private:
   uint32_t m_relaxed;  // arrivals from put_relaxed*
-  uint32_t m_release;  // arrivals from put_release*
+  uint32_t m_release;  // arrivals for take_acquire
 };
 static_assert(sizeof(Semaphore) == 128, "must match _SEMAPHORE_BYTES in custom_all_reduce_v2.py");
 
@@ -241,6 +245,22 @@ struct Barrier {
         if (tx == m_rank) semaphore->take_relaxed(kWorldSize);
       }
     }
+  }
+
+  /// The preceding copy finished before this grid started. One thread can publish
+  /// all its stores with one fence, provided that thread sends every arrival.
+  SGL_DEVICE void publish_copy() const {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      ptx::fence_release_sys();
+#pragma unroll 1
+      for (uint32_t r = 0; r < kWorldSize; ++r) {
+#pragma unroll 1
+        for (uint32_t b = 0; b < gridDim.x; ++b) {
+          m_semaphores[r][b].put_after_fence();
+        }
+      }
+    }
+    if (threadIdx.x == m_rank) m_semaphores[m_rank][m_idx].take_acquire(kWorldSize);
   }
 
   /// Synchronises only; for an arrival that publishes no data.

@@ -87,6 +87,8 @@ struct AllReducePullParams {
 template <typename V, uint32_t kWorldSize, bool kUseGraph>
 struct LoadStoreImpl {
  public:
+  static constexpr bool kPublishCopy = false;
+
   static constexpr uint32_t size() {
     return kWorldSize;
   }
@@ -127,6 +129,12 @@ struct LoadStoreImpl {
 template <typename V, uint32_t kWorldSize, bool kUseGraph>
 struct MultiCastImpl {
  public:
+#if defined(USE_ROCM) || defined(USE_MUSA)
+  static constexpr bool kPublishCopy = false;
+#else
+  static constexpr bool kPublishCopy = SGL_ARCH_HOPPER_OR_GREATER;
+#endif
+
   static_assert(kUseGraph == false);
   static constexpr uint32_t size() {
     return kWorldSize;
@@ -371,7 +379,11 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   const auto impl = Impl{params, vec_offset};
   PDLWaitPrimary<kUsePDL>();
   const auto barrier = distributed::Barrier<kWorldSize>{params.ws.semaphores.data(), params.rank};
-  barrier.arrive_relaxed();
+  if constexpr (Impl::kPublishCopy) {
+    barrier.publish_copy();
+  } else {
+    barrier.arrive_relaxed();
+  }
   __syncthreads();
 
   const auto num_threads = blockDim.x * gridDim.x;
@@ -393,7 +405,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
 }
 
 template <uint32_t N>
-__global__ void memcpy_kernel(void* __restrict__ dst, const void* __restrict__ src, uint32_t num_vecs) {
+SGL_DEVICE void memcpy_impl(void* dst, const void* src, uint32_t num_vecs) {
   static_assert(N % 4 == 0, "at least 4-bytes aligned for uint32_t load/store");
   using vec_t = device::AlignedVector<uint32_t, N / 4>;
   const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -404,6 +416,17 @@ __global__ void memcpy_kernel(void* __restrict__ dst, const void* __restrict__ s
     vec.load(src, tid);
     vec.store(dst, tid);
   }
+}
+
+template <uint32_t N>
+__global__ void memcpy_kernel(void* __restrict__ dst, const void* __restrict__ src, uint32_t num_vecs) {
+  memcpy_impl<N>(dst, src, num_vecs);
+}
+
+// Keep the multicast path's loads coherent. A restricted const source can compile to ld.global.nc.
+template <uint32_t N>
+__global__ void multicast_memcpy_kernel(void* __restrict__ dst, const void* src, uint32_t num_vecs) {
+  memcpy_impl<N>(dst, src, num_vecs);
 }
 
 inline auto choose_block_size(uint32_t num_threads) -> uint32_t {
@@ -533,17 +556,21 @@ struct AllReduceKernel {
     const auto& ws = params.ws;
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
 
+    using MC = MultiCastImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
+    // Ordinary stream boundaries order the copies and the sum across unicast and multicast aliases.
+    const bool publish_copy = MC::kPublishCopy && use_multicast;
     const auto cuda_memcpy = [&](void* dst, const void* src) {
       if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
         // based on micro benchmark, only enable when batch size is small + aligned
         constexpr int64_t threshold_MB = SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8;
         if (nbytes % device::kMaxVecBytes == 0 && nbytes <= threshold_MB * 1024 * 1024) {
-          const auto copy_kernel = memcpy_kernel<device::kMaxVecBytes>;
+          constexpr auto width = device::kMaxVecBytes;
+          const auto copy_kernel = publish_copy ? multicast_memcpy_kernel<width> : memcpy_kernel<width>;
           const uint32_t num_copy_vecs = nbytes / device::kMaxVecBytes;
           const uint32_t num_copy_threads = 128u;
           const uint32_t num_copy_blocks = div_ceil(num_copy_vecs, num_copy_threads);
           LaunchKernel(num_copy_blocks, num_copy_threads, stream)
-              .enable_pdl(kUsePDL)(copy_kernel, dst, src, num_copy_vecs);
+              .enable_pdl(kUsePDL && !publish_copy)(copy_kernel, dst, src, num_copy_vecs);
           return;
         }
       }
@@ -555,7 +582,6 @@ struct AllReduceKernel {
 
     using LS = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
     using LS_GRAPH = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/true>;
-    using MC = MultiCastImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
     if (algo == "1shot_pull") {
       // first copy to the workspace
       CHECK_HOST(!use_multicast);
@@ -578,7 +604,7 @@ struct AllReduceKernel {
         constexpr uint32_t kMulticastNumThreads = 512u;
         const auto num_blocks = comm.get_pull_multicast_blocks();
         LaunchKernel(num_blocks, kMulticastNumThreads, stream)  //
-            .enable_pdl(kUsePDL)(kernel, params);
+            .enable_pdl(kUsePDL && !publish_copy)(kernel, params);
       } else {
         const auto kernel = use_graph ? all_reduce_2shot_pull_kernel<LS_GRAPH, T, kWorldSize, kUsePDL>
                                       : all_reduce_2shot_pull_kernel<LS, T, kWorldSize, kUsePDL>;
