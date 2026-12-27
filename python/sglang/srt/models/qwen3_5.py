@@ -521,8 +521,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             dt_bias=self.dt_bias,
         )
         if _is_npu:
-            # The NPU backend fills this buffer on the first convolution.
-            self.attn.register_buffer("_conv_weights_t", None, persistent=False)
             conv_loader = self.conv1d.weight.weight_loader
 
             def load_conv_weight(param, loaded_weight):
@@ -582,7 +580,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     @torch.inference_mode()
     def _refresh_npu_conv_weights(self) -> None:
         # Captured graphs keep the address of the [width, channels] copy.
-        cached = self.attn._conv_weights_t
+        cached = getattr(self.attn, "_conv_weights_t", None)
         if cached is not None:
             cached.copy_(self.attn.conv_weights.transpose(0, 1))
 
