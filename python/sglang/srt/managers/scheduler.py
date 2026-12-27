@@ -422,13 +422,6 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     forward_steps_of,
     record_forward_writes,
 )
-from sglang.srt.mem_cache.kv_cache_builder import (
-    agree_on_stage_request_capacity,
-    build_kv_cache,
-    prepare_hicache_staging,
-    register_cpu_retraction_draft_pools,
-    resolve_decode_retraction_backup,
-)
 from sglang.srt.mem_cache.kv_cache_configurator import (
     KVCacheConfigurator,
     allocate_target_memory_pool,
@@ -441,6 +434,13 @@ from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_o
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     MooncakeHbmLender,
     lender_hbm_segment_size,
+)
+from sglang.srt.mem_cache.tree_cache_builder import (
+    agree_on_stage_request_capacity,
+    build_tree_cache,
+    prepare_hicache_staging,
+    register_cpu_retraction_draft_pools,
+    resolve_decode_retraction_backup,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.window_retirement import protect_prefill_windows
@@ -783,7 +783,7 @@ class Scheduler(
         self.maybe_init_hccl_dp_prewarm()
 
         # Init cache and memory pool
-        self.init_kv_cache()
+        self.init_tree_cache()
 
         # Init running status
         self.init_running_status()
@@ -1339,9 +1339,9 @@ class Scheduler(
             )
         return post_capture_configurator
 
-    def init_kv_cache(self) -> None:
+    def init_tree_cache(self) -> None:
         self.init_kv_event_lora_names()
-        result = build_kv_cache(
+        result = build_tree_cache(
             server_args=self.server_args,
             model_config=self.model_config,
             tp_worker=self.tp_worker,

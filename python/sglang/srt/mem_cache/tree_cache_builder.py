@@ -12,7 +12,7 @@ from typing import Optional
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class KVCacheBuildResult:
+class TreeCacheBuildResult:
     is_hybrid_swa: bool
     is_hybrid_ssm: bool
     sliding_window_size: Optional[int]
@@ -341,7 +341,7 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
         else:
             fields["hicache_ratio"] = 2.0
 
-    source = "kv_cache_builder.decode_retraction"
+    source = "tree_cache_builder.decode_retraction"
     get_context().override(source, **fields)
     return backend
 
@@ -457,7 +457,7 @@ def _enable_media_prefix_tree(model_config, model_impl, disable_radix_cache) -> 
     )
 
 
-def build_kv_cache(
+def build_tree_cache(
     *,
     server_args: ServerArgs,
     model_config: ModelConfig,
@@ -471,7 +471,7 @@ def build_kv_cache(
     dynamo_kv_event_format: bool = False,
     kv_event_lora_names: Optional[KvEventLoraNames] = None,
     draft_window_reaches: Optional[dict[str, int]] = None,
-) -> KVCacheBuildResult:
+) -> TreeCacheBuildResult:
     parallel = get_parallel()
     sliding_window_size: Optional[int] = None
     full_tokens_per_layer: Optional[int] = None
@@ -639,7 +639,7 @@ def build_kv_cache(
         host_cache_size = envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get()
         init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
 
-    return KVCacheBuildResult(
+    return TreeCacheBuildResult(
         is_hybrid_swa=is_hybrid_swa,
         is_hybrid_ssm=is_hybrid_ssm,
         sliding_window_size=sliding_window_size,
