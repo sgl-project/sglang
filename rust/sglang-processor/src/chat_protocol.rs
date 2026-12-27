@@ -233,7 +233,9 @@ fn validate_tokenize_response_format(format: &Value) -> Result<(), String> {
 }
 
 /// `protocol.py::StructuralTagResponseFormat`: either `LegacyStructuralTagResponseFormat`
-/// (`structures` + `triggers`) or `xgrammar.StructuralTag` (`format`).
+/// (`structures` + `triggers`) or `xgrammar.StructuralTag` (`format` object with a `type` string).
+/// `/v1/tokenize` does not compile grammars, so keep only the top-level shape check here rather than
+/// mirroring every upstream `xgrammar` format variant.
 #[cfg(feature = "render")]
 fn validate_structural_tag(fields: &Map<String, Value>) -> Result<(), String> {
     let valid_legacy = fields
@@ -258,191 +260,16 @@ fn validate_structural_tag(fields: &Map<String, Value>) -> Result<(), String> {
     let valid_xgrammar = fields
         .get("format")
         .and_then(Value::as_object)
-        .is_some_and(valid_structural_tag_format);
+        .is_some_and(|format| {
+            format
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| !kind.is_empty())
+        });
     if valid_legacy || valid_xgrammar {
         Ok(())
     } else {
         Err("invalid structural_tag response_format".into())
-    }
-}
-
-#[cfg(feature = "render")]
-const MAX_STRUCTURAL_TAG_DEPTH: usize = 64;
-
-#[cfg(feature = "render")]
-fn valid_structural_tag_format(format: &Map<String, Value>) -> bool {
-    valid_structural_tag_format_at(format, 0)
-}
-
-#[cfg(feature = "render")]
-fn is_token_id_or_str(value: &Value) -> bool {
-    value.is_string() || pydantic_int(value).is_some()
-}
-
-#[cfg(feature = "render")]
-fn is_token_format(value: &Value) -> bool {
-    value.as_object().is_some_and(|map| {
-        map.get("type").and_then(Value::as_str) == Some("token")
-            && map.get("token").is_some_and(is_token_id_or_str)
-    })
-}
-
-#[cfg(feature = "render")]
-fn is_string_list(value: &Value) -> bool {
-    value
-        .as_array()
-        .is_some_and(|items| items.iter().all(Value::is_string))
-}
-
-#[cfg(feature = "render")]
-fn is_token_list(value: &Value) -> bool {
-    value
-        .as_array()
-        .is_some_and(|items| items.iter().all(is_token_id_or_str))
-}
-
-#[cfg(feature = "render")]
-fn is_tag_format(value: &Value, depth: usize) -> bool {
-    value.as_object().is_some_and(|map| {
-        map.get("type").and_then(Value::as_str) == Some("tag")
-            && valid_structural_tag_format_at(map, depth)
-    })
-}
-
-#[cfg(feature = "render")]
-fn is_nested_format(value: &Value, depth: usize) -> bool {
-    value
-        .as_object()
-        .is_some_and(|map| valid_structural_tag_format_at(map, depth))
-}
-
-#[cfg(feature = "render")]
-fn valid_structural_tag_format_at(format: &Map<String, Value>, depth: usize) -> bool {
-    if depth >= MAX_STRUCTURAL_TAG_DEPTH {
-        return false;
-    }
-    let opt_bool = |key: &str| format.get(key).is_none_or(|v| pydantic_bool(v).is_ok());
-    let opt_nullable_int = |key: &str| {
-        format
-            .get(key)
-            .is_none_or(|v| v.is_null() || pydantic_int(v).is_some())
-    };
-    match format.get("type").and_then(Value::as_str) {
-        Some("any_text") => {
-            format.get("excludes").is_none_or(is_string_list)
-                && opt_nullable_int("max_tokens")
-                && opt_nullable_int("max_chars")
-        }
-        Some("exclude_token") => format.get("exclude_tokens").is_none_or(is_token_list),
-        Some("any_tokens") => {
-            format.get("exclude_tokens").is_none_or(is_token_list) && opt_nullable_int("max_tokens")
-        }
-        Some("const_string") => format.get("value").is_some_and(Value::is_string),
-        Some("json_schema") => {
-            format
-                .get("json_schema")
-                .is_some_and(|v| v.is_boolean() || v.is_object())
-                && format.get("style").is_none_or(Value::is_string)
-                && opt_bool("any_order")
-                && opt_nullable_int("max_whitespace_cnt")
-        }
-        Some("qwen_xml_parameter") => format
-            .get("json_schema")
-            .is_some_and(|v| v.is_boolean() || v.is_object()),
-        Some("grammar") => format.get("grammar").is_some_and(Value::is_string),
-        Some("regex") => format.get("pattern").is_some_and(Value::is_string),
-        Some("or" | "sequence") => format
-            .get("elements")
-            .and_then(Value::as_array)
-            .is_some_and(|elements| {
-                elements
-                    .iter()
-                    .all(|item| is_nested_format(item, depth + 1))
-            }),
-        Some("tag") => {
-            format
-                .get("begin")
-                .is_some_and(|v| v.is_string() || is_token_format(v))
-                && format
-                    .get("content")
-                    .is_some_and(|v| is_nested_format(v, depth + 1))
-                && format
-                    .get("end")
-                    .is_some_and(|v| v.is_string() || is_string_list(v) || is_token_format(v))
-        }
-        Some("triggered_tags") => {
-            format.get("triggers").is_some_and(is_string_list)
-                && format
-                    .get("tags")
-                    .and_then(Value::as_array)
-                    .is_some_and(|tags| tags.iter().all(|tag| is_tag_format(tag, depth + 1)))
-                && opt_bool("at_least_one")
-                && opt_bool("stop_after_first")
-                && format.get("excludes").is_none_or(is_string_list)
-        }
-        Some("token_triggered_tags") => {
-            format.get("trigger_tokens").is_some_and(is_token_list)
-                && format
-                    .get("tags")
-                    .and_then(Value::as_array)
-                    .is_some_and(|tags| tags.iter().all(|tag| is_tag_format(tag, depth + 1)))
-                && format.get("exclude_tokens").is_none_or(is_token_list)
-                && opt_bool("at_least_one")
-                && opt_bool("stop_after_first")
-        }
-        Some("tags_with_separator") => {
-            format
-                .get("tags")
-                .and_then(Value::as_array)
-                .is_some_and(|tags| tags.iter().all(|tag| is_tag_format(tag, depth + 1)))
-                && format.get("separator").is_some_and(Value::is_string)
-                && opt_bool("at_least_one")
-                && opt_bool("stop_after_first")
-        }
-        Some("optional" | "plus" | "star") => format
-            .get("content")
-            .is_some_and(|v| is_nested_format(v, depth + 1)),
-        Some("token") => format.get("token").is_some_and(is_token_id_or_str),
-        Some("repeat") => {
-            format.get("min").and_then(pydantic_int).is_some()
-                && format.get("max").and_then(pydantic_int).is_some()
-                && format
-                    .get("content")
-                    .is_some_and(|v| is_nested_format(v, depth + 1))
-        }
-        Some("dispatch") => {
-            format
-                .get("rules")
-                .and_then(Value::as_array)
-                .is_some_and(|rules| {
-                    rules.iter().all(|rule| {
-                        rule.as_array().is_some_and(|pair| {
-                            pair.len() == 2
-                                && pair[0].is_string()
-                                && is_nested_format(&pair[1], depth + 1)
-                        })
-                    })
-                })
-                && opt_bool("loop")
-                && format.get("excludes").is_none_or(is_string_list)
-        }
-        Some("token_dispatch") => {
-            format
-                .get("rules")
-                .and_then(Value::as_array)
-                .is_some_and(|rules| {
-                    rules.iter().all(|rule| {
-                        rule.as_array().is_some_and(|pair| {
-                            pair.len() == 2
-                                && is_token_id_or_str(&pair[0])
-                                && is_nested_format(&pair[1], depth + 1)
-                        })
-                    })
-                })
-                && opt_bool("loop")
-                && format.get("exclude_tokens").is_none_or(is_token_list)
-        }
-        _ => false,
     }
 }
 
@@ -691,7 +518,11 @@ mod tests {
                 "invalid response_format.json_schema",
             ),
             (
-                json!({"type": "structural_tag", "format": {"type": "regex"}}),
+                json!({"type": "structural_tag", "format": {}}),
+                "invalid structural_tag response_format",
+            ),
+            (
+                json!({"type": "structural_tag", "format": {"type": ""}}),
                 "invalid structural_tag response_format",
             ),
             (
@@ -736,70 +567,6 @@ mod media_tests {
                 {"type": "tool_reference", "name": "f"},
             ]},
         ])));
-    }
-
-    #[cfg(feature = "render")]
-    #[test]
-    fn structural_tag_format_validates_field_types_and_nested_formats() {
-        use super::validate_tokenize_response_format;
-
-        for valid in [
-            json!({"type": "structural_tag", "format": {"type": "regex", "pattern": "[a-z]+"}}),
-            json!({"type": "structural_tag", "format": {"type": "json_schema", "json_schema": true}}),
-            json!({"type": "structural_tag", "format": {
-                "type": "tag",
-                "begin": {"type": "token", "token": 42},
-                "content": {"type": "or", "elements": [
-                    {"type": "const_string", "value": "ok"},
-                    {"type": "repeat", "min": 1, "max": 3, "content": {"type": "any_text"}}
-                ]},
-                "end": ["</tag>", "</end>"]
-            }}),
-            json!({"type": "structural_tag", "format": {
-                "type": "token_dispatch",
-                "rules": [["<|call|>", {"type": "any_text"}], [7, {"type": "token", "token": 8}]]
-            }}),
-        ] {
-            assert!(
-                validate_tokenize_response_format(&valid).is_ok(),
-                "expected valid structural_tag: {valid}"
-            );
-        }
-
-        for invalid in [
-            json!({"type": "structural_tag", "format": {"type": "regex", "pattern": 123}}),
-            json!({"type": "structural_tag", "format": {"type": "or", "elements": "not-a-list"}}),
-            json!({"type": "structural_tag", "format": {"type": "repeat", "min": "bad", "max": 2, "content": {"type": "any_text"}}}),
-            json!({"type": "structural_tag", "format": {"type": "tag", "begin": "<a>", "content": {"type": "unknown"}, "end": "</a>"}}),
-            json!({"type": "structural_tag", "format": {"type": "triggered_tags", "triggers": ["<a"], "tags": [{"type": "any_text"}]}}),
-            json!({"type": "structural_tag", "format": {"type": "dispatch", "rules": [["only-one"]]}}),
-            json!({"type": "structural_tag", "format": {"type": "json_schema", "json_schema": "not-bool-or-object"}}),
-        ] {
-            assert_eq!(
-                validate_tokenize_response_format(&invalid),
-                Err("invalid structural_tag response_format".to_owned()),
-                "expected invalid structural_tag to fail: {invalid}"
-            );
-        }
-
-        // Exact recursion depth boundary (`MAX_STRUCTURAL_TAG_DEPTH = 64`):
-        // 63 nested `optional` wrappers place the leaf at depth 63 (valid);
-        // 64 wrappers place the leaf at depth 64 (rejected).
-        let nested_optional = |wrappers: usize| {
-            let mut format = json!({"type": "any_text"});
-            for _ in 0..wrappers {
-                format = json!({"type": "optional", "content": format});
-            }
-            json!({"type": "structural_tag", "format": format})
-        };
-        assert_eq!(
-            validate_tokenize_response_format(&nested_optional(63)),
-            Ok(())
-        );
-        assert_eq!(
-            validate_tokenize_response_format(&nested_optional(64)),
-            Err("invalid structural_tag response_format".to_owned())
-        );
     }
 }
 
