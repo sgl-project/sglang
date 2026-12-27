@@ -259,42 +259,30 @@ class TestDevicePoolEntry(CustomTestCase):
 
 class TestDevicePoolGroup(CustomTestCase):
     def test_mla_broadcast_restores_packed_draft_buffers(self):
-        from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
-            LinkerMLADedupBroadcaster,
-        )
+        from contextlib import ExitStack
 
-        buffers = [torch.zeros((4, w), dtype=torch.uint8) for w in (3, 5)]
+        from sglang.srt.mem_cache import mla_host_dedup as mhd
+        from sglang.srt.mem_cache.unified_cache import linker_mla_dedup as lmd
+
+        bufs = [torch.zeros((4, w), dtype=torch.uint8) for w in (3, 5)]
+        meta = [[(4, 1, b.shape[1]) for b in bufs]]
         entry = SimpleNamespace(
-            layer_mapping={0: (0, 1)},
-            components=[buffers],
-            page_size=1,
-            buffer_meta=[[(4, 1, b.shape[1]) for b in buffers]],
+            layer_mapping={0: (0, 1)}, components=[bufs], page_size=1, buffer_meta=meta
         )
-        group = SimpleNamespace(
+        grp = SimpleNamespace(
             rank_replicated=True, entry_map={PoolName.KV: entry}, num_layers=1
         )
-        with (
-            patch("torch.distributed.get_rank", return_value=1),
-            patch(
-                "sglang.srt.mem_cache.mla_host_dedup.mla_dedup_rank_and_size",
-                return_value=(1, 2),
-            ),
-        ):
-            broadcaster = LinkerMLADedupBroadcaster(group, None, 0)
-        vals = iter((7, 11))
-        with patch(
-            "torch.distributed.broadcast",
-            side_effect=lambda chunk, **_: chunk.fill_(next(vals)),
-        ):
-            broadcaster.broadcast_loaded_layer(
-                0, {PoolName.KV: (torch.tensor([2]), None)}
+        bcast = lambda c, vals=iter((7, 11)), **_: c.fill_(next(vals))
+        with ExitStack() as s:
+            s.enter_context(patch("torch.distributed.get_rank", return_value=1))
+            s.enter_context(
+                patch.object(mhd, "mla_dedup_rank_and_size", return_value=(1, 2))
             )
-        self.assertTrue(
-            all(
-                torch.all(b[2] == v) and b[:2].sum().item() == 0
-                for b, v in zip(buffers, (7, 11))
-            )
-        )
+            s.enter_context(patch("torch.distributed.broadcast", side_effect=bcast))
+            bc = lmd.LinkerMLADedupBroadcaster(grp, None, 0)
+            bc.broadcast_loaded_layer(0, {PoolName.KV: (torch.tensor([2]), None)})
+        for b, v in zip(bufs, (7, 11)):
+            assert torch.all(b[2] == v) and b[:2].sum().item() == 0
 
     def test_resolve_transfers_expands_physical_pools(self):
         entries = [
@@ -483,45 +471,34 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
         from sglang.srt.runtime_context import get_parallel
 
-        mla = dict(
-            page_size=64,
-            kv_lora_rank=8,
-            qk_rope_head_dim=8,
-            device="cpu",
-            enable_memory_saver=False,
-        )
+        mla = dict(page_size=64, kv_lora_rank=8, qk_rope_head_dim=8)
+        mla.update(device="cpu", enable_memory_saver=False)
         dsa = dict(**mla, index_head_dim=128, kv_cache_dim=16)
+        skw = dict(
+            full_kv_pool_class=DSATokenToKVPool, swa_kv_pool_class=MLATokenToKVPool
+        )
+        skw["full_kv_pool_kwargs"] = dict(**dsa, skip_topk_layers=[False, True, False])
+        skw["swa_kv_pool_kwargs"] = mla
         with get_parallel().override(attn_dcp_size=1):
             cache = SWAKVPool(
-                size=128,
-                size_swa=128,
-                page_size=64,
-                dtype=torch.bfloat16,
-                head_num=1,
-                head_dim=16,
-                swa_attention_layer_ids=[2],
-                full_attention_layer_ids=[0, 1, 3],
-                device="cpu",
-                full_kv_pool_class=DSATokenToKVPool,
-                swa_kv_pool_class=MLATokenToKVPool,
-                full_kv_pool_kwargs=dict(**dsa, skip_topk_layers=[False, True, False]),
-                swa_kv_pool_kwargs=mla,
+                128, 128, 64, torch.bfloat16, 1, 16, [2], [0, 1, 3], "cpu", **skw
             )
             draft = DSATokenToKVPool(size=128, layer_num=1, dtype=torch.bfloat16, **dsa)
-            group = resolve_hybrid_device_pool_group(
+            gkw = dict(
                 kvcache=cache,
                 page_size=64,
-                params=SimpleNamespace(mtp_draft_device_pools=(draft,)),
                 components={ComponentType.FULL, ComponentType.SWA},
             )
-        self.assertEqual(group.num_layers, 4)
-        self.assertEqual(
-            group.entry_map[PoolName.INDEXER].layer_mapping, {0: (0, 2), 3: 1}
+            gkw["params"] = SimpleNamespace(mtp_draft_device_pools=(draft,))
+            group = resolve_hybrid_device_pool_group(**gkw)
+        assert (group.num_layers, group.entry_map[PoolName.SWA].layer_mapping) == (
+            4,
+            {2: 0},
         )
-        self.assertEqual(group.entry_map[PoolName.SWA].layer_mapping, {2: 0})
-        self.assertEqual(_compact_indexer_key_tag((0, 1, 2), 3), "")
-        self.assertNotEqual(
-            _compact_indexer_key_tag((0, 2), 3), _compact_indexer_key_tag((0, 1), 3)
+        assert group.entry_map[PoolName.INDEXER].layer_mapping == {0: (0, 2), 3: 1}
+        assert _compact_indexer_key_tag((0, 1, 2), 3) == ""
+        assert _compact_indexer_key_tag((0, 2), 3) != _compact_indexer_key_tag(
+            (0, 1), 3
         )
 
     def test_unified_linker_requires_plain_mla(self):

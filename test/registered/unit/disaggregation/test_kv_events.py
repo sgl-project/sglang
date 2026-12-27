@@ -753,125 +753,60 @@ class TestZmqReplayBackpressure(CustomTestCase):
 
 
 class TestMultiNodeKvEventsHostGather(CustomTestCase):
-    """Per-DP-rank host resolution and collective gathering for multi-node ZMQ."""
-
     def test_resolve_advertise_host_and_gather_dp_rank_hosts(self):
-        from types import SimpleNamespace
+        from types import SimpleNamespace as NS
 
-        from sglang.srt.disaggregation.kv_events import (
-            ZmqEventPublisher,
-            _bound_socket_hosts,
-            gather_kv_events_dp_rank_hosts,
-            resolve_kv_events_advertise_host,
-        )
+        from sglang.srt.disaggregation import kv_events as kve
         from sglang.srt.runtime_context import describe_kv_events_publisher
         from sglang.srt.server_args import ServerArgs
         from sglang.srt.utils.network import parse_peer_host_port
 
-        self.assertEqual(parse_peer_host_port("fd00::2"), ("fd00::2", 80))
-        self.assertEqual(parse_peer_host_port("[fd00::1]:20000"), ("fd00::1", 20000))
-        with patch(
-            "sglang.srt.disaggregation.kv_events.get_local_ip_auto",
-            return_value="[fd00::2%eth0]",
-        ):
-            self.assertEqual(
-                resolve_kv_events_advertise_host(
-                    "[fd00::1]:20000", endpoint_host="[::]"
-                ),
-                "[fd00::2]",
+        assert parse_peer_host_port("fd00::2") == ("fd00::2", 80)
+        assert parse_peer_host_port("[fd00::1]:20000") == ("fd00::1", 20000)
+        base = dict(model_path="dummy", attn_dp_size=2, tp_size=4, nnodes=2)
+        base["page_size"] = 64
+        with patch.object(kve, "get_local_ip_auto", return_value="[fd00::2%eth0]"):
+            r_host = kve.resolve_kv_events_advertise_host
+            assert r_host("[fd00::1]:20000", endpoint_host="[::]") == "[fd00::2]"
+            assert r_host("[fd00::1]:20000", endpoint_host="*") is None
+            c1 = '{"publisher":"zmq","endpoint":"tcp://[::]:34720",'
+            c1 += '"snapshot_endpoint":"tcp://*:34724"}'
+            mixed = ServerArgs(
+                **base, kv_events_config=c1, load_publish_endpoint="tcp://[::]:34724"
             )
-            self.assertIsNone(
-                resolve_kv_events_advertise_host("[fd00::1]:20000", endpoint_host="*")
-            )
-            mixed_args = ServerArgs(
-                model_path="dummy",
-                attn_dp_size=2,
-                tp_size=4,
-                nnodes=2,
-                page_size=64,
-                kv_events_config=(
-                    '{"publisher": "zmq", "endpoint": "tcp://[::]:34720", '
-                    '"snapshot_endpoint": "tcp://*:34724"}'
-                ),
-                load_publish_endpoint="tcp://[::]:34724",
-            )
-            mixed_desc = describe_kv_events_publisher(mixed_args)
-            self.assertNotIn("load_endpoint_port_base", mixed_desc)
-            self.assertEqual(_bound_socket_hosts(mixed_args, mixed_desc), ("[::]", "*"))
-            self.assertIsNone(
-                resolve_kv_events_advertise_host(
-                    "[fd00::1]:20000",
-                    bound_hosts=_bound_socket_hosts(mixed_args, mixed_desc),
-                )
-            )
-            self.assertIsNone(
-                resolve_kv_events_advertise_host(
-                    "[fd00::1]:20000",
-                    bound_hosts=("[fd00::2]", "*"),
-                )
-            )
+            desc = describe_kv_events_publisher(mixed)
+            hosts = kve._bound_socket_hosts(mixed, desc)
+            assert "load_endpoint_port_base" not in desc and hosts == ("[::]", "*")
+            for bh in (hosts, ("[fd00::2]", "*")):
+                assert r_host("[fd00::1]:20000", bound_hosts=bh) is None
 
-        ipv6_pub = ZmqEventPublisher(
-            attn_dp_rank=0,
-            endpoint="inproc://kv-events-ipv6-snap-test",
-            snapshot_endpoint="tcp://[::1]:0",
-        )
+        ep, sp = "inproc://kv-events-ipv6-snap-test", "tcp://[::1]:0"
+        pub = kve.ZmqEventPublisher(0, endpoint=ep, snapshot_endpoint=sp)
         try:
-            self.assertEqual(ipv6_pub._snapshot.getsockopt(zmq.IPV6), 1)
+            assert pub._snapshot.getsockopt(zmq.IPV6) == 1
         finally:
-            ipv6_pub.shutdown()
+            pub.shutdown()
 
-        args = ServerArgs(
-            model_path="dummy",
-            attn_dp_size=2,
-            tp_size=4,
-            nnodes=2,
-            page_size=64,
-            kv_events_config='{"publisher": "zmq", "endpoint": "tcp://*:34720"}',
-            load_publish_endpoint="auto",
-        )
+        cfg2 = '{"publisher":"zmq","endpoint":"tcp://*:34720"}'
+        args = ServerArgs(**base, kv_events_config=cfg2, load_publish_endpoint="auto")
         seen = []
-        parallel = SimpleNamespace(
-            pp_rank=0,
-            attn_tp_rank=0,
-            attn_cp_rank=0,
-            attn_dp_size=2,
-            attn_dp_rank=0,
-            dp_rank=None,
-            tp_rank=0,
-            nnodes=2,
-            node_rank=0,
-            dist_init_addr="192.0.2.9:20000",
-            tp_group=SimpleNamespace(
-                all_gather_object=lambda local: (
-                    seen.append(local) or [local, (1, "192.0.2.23", 1)]
-                )
-            ),
-        )
-        with (
-            patch(
-                "sglang.srt.disaggregation.kv_events.get_parallel",
-                return_value=parallel,
-            ),
-            patch(
-                "sglang.srt.disaggregation.kv_events.get_observability",
-                return_value=SimpleNamespace(kv_events_config=args.kv_events_config),
-            ),
-            patch(
-                "sglang.srt.disaggregation.kv_events.get_exec",
-                return_value=SimpleNamespace(moe=SimpleNamespace(is_ep_joiner=False)),
-            ),
-            patch(
-                "sglang.srt.disaggregation.kv_events.resolve_kv_events_advertise_host",
-                return_value="192.0.2.9",
-            ),
-        ):
-            self.assertEqual(
-                gather_kv_events_dp_rank_hosts(args), ["192.0.2.9", "192.0.2.23"]
-            )
-            self.assertEqual(seen, [(0, "192.0.2.9", 0)])
-            parallel.nnodes = 1
-            self.assertIsNone(gather_kv_events_dp_rank_hosts(args))
+        ag = lambda x: seen.append(x) or [x, (1, "192.0.2.23", 1)]
+        par = NS(pp_rank=0, attn_tp_rank=0, attn_cp_rank=0, attn_dp_size=2)
+        par.attn_dp_rank, par.dp_rank, par.tp_rank, par.nnodes = 0, None, 0, 2
+        par.node_rank, par.dist_init_addr = 0, "192.0.2.9:20000"
+        par.tp_group = NS(all_gather_object=ag)
+        pm = dict(get_parallel=lambda: par)
+        pm["get_observability"] = lambda: NS(kv_events_config=cfg2)
+        pm["get_exec"] = lambda: NS(moe=NS(is_ep_joiner=False))
+        pm["resolve_kv_events_advertise_host"] = lambda *_, **__: "192.0.2.9"
+        with patch.multiple(kve, **pm):
+            assert kve.gather_kv_events_dp_rank_hosts(args) == [
+                "192.0.2.9",
+                "192.0.2.23",
+            ]
+            assert seen == [(0, "192.0.2.9", 0)]
+            par.nnodes = 1
+            assert kve.gather_kv_events_dp_rank_hosts(args) is None
 
 
 if __name__ == "__main__":

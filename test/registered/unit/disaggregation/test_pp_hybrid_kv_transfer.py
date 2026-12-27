@@ -917,117 +917,42 @@ class TestDraftBandPairsAcrossPipelineStages(CustomTestCase):
     def test_dsa_tail_state_indices_supports_standalone_npu_and_hybrid_pools(self):
         import torch
 
-        from sglang.srt.disaggregation.utils import (
-            build_dsa_tail_transfer_blocks,
-            get_dsa_tail_state_indices,
-        )
+        from sglang.srt.disaggregation import utils as du
         from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
         from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
         from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
         from sglang.srt.runtime_context import get_context, get_parallel
 
-        expected = [3, 4, 2, 0, 1, 6]
-        ov = get_context().override_server_args(
-            model_path="dummy", disable_radix_cache=True, page_size=256
-        )
+        exp, bf16 = [3, 4, 2, 0, 1, 6], torch.bfloat16
+        mem = dict(page_size=256, device="cpu", enable_memory_saver=False)
+        com = dict(size=256, dtype=bf16, **mem)
+        mla = dict(kv_lora_rank=64, qk_rope_head_dim=8, index_head_dim=128)
+        mla.update(index_kpool=4, index_kpool_compress=True, tail_extra_slots=2)
+        mla["max_running_requests"] = 4
+        ov_kw = dict(model_path="dummy", disable_radix_cache=True, page_size=256)
+        ov = get_context().override_server_args(**ov_kw)
         ov.install()
         try:
             with get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0):
-                dsa_pool = DSATokenToKVPool(
-                    size=256,
-                    page_size=256,
-                    dtype=torch.bfloat16,
-                    kv_lora_rank=64,
-                    qk_rope_head_dim=8,
-                    layer_num=1,
-                    device="cpu",
-                    enable_memory_saver=False,
-                    index_head_dim=128,
-                    kv_cache_dim=72,
-                    index_kpool=4,
-                    index_kpool_compress=True,
-                    tail_extra_slots=2,
-                    max_running_requests=4,
+                dsa = DSATokenToKVPool(layer_num=1, kv_cache_dim=72, **com, **mla)
+                npu = NPUMLATokenToKVPool(layer_num=1, index_size=256, **com, **mla)
+                fk = dict(index_size=256, **mem, **mla)
+                sk = dict(full_kv_pool_class=NPUMLATokenToKVPool)
+                sk["full_kv_pool_kwargs"] = fk
+                swa = SWAKVPool(256, 256, 256, bf16, 1, 16, [0], [1], "cpu", **sk)
+                hk = dict(head_num=1, head_dim=16, full_attention_layer_ids=[0])
+                hk.update(enable_kv_cache_copy=False, mamba_pool=None, use_mla=True)
+                hk.update(use_dsa=True, kv_cache_dim=72)
+                hyb = HybridLinearKVPool(**hk, **com, **mla)
+                for pool in (dsa, npu, swa, hyb):
+                    assert du.get_dsa_tail_state_indices(pool, 3, 19) == exp
+                sp, _, si = npu.get_compress_tail_buf_infos()
+                dp, _, di = swa.full_kv_pool.get_compress_tail_buf_infos()
+                dst_idx = du.get_dsa_tail_state_indices(swa, 2, 19)
+                blks = du.build_dsa_tail_transfer_blocks(
+                    sp, si, dp, exp, dst_idx, dst_item_lens=di
                 )
-                npu_pool = NPUMLATokenToKVPool(
-                    size=256,
-                    page_size=256,
-                    dtype=torch.bfloat16,
-                    kv_lora_rank=64,
-                    qk_rope_head_dim=8,
-                    layer_num=1,
-                    device="cpu",
-                    enable_memory_saver=False,
-                    index_head_dim=128,
-                    index_size=256,
-                    index_kpool=4,
-                    index_kpool_compress=True,
-                    tail_extra_slots=2,
-                    max_running_requests=4,
-                )
-                swa_npu_pool = SWAKVPool(
-                    size=256,
-                    size_swa=256,
-                    page_size=256,
-                    dtype=torch.bfloat16,
-                    head_num=1,
-                    head_dim=16,
-                    swa_attention_layer_ids=[0],
-                    full_attention_layer_ids=[1],
-                    device="cpu",
-                    full_kv_pool_class=NPUMLATokenToKVPool,
-                    full_kv_pool_kwargs={
-                        "page_size": 256,
-                        "enable_memory_saver": False,
-                        "device": "cpu",
-                        "kv_lora_rank": 64,
-                        "qk_rope_head_dim": 8,
-                        "index_head_dim": 128,
-                        "index_size": 256,
-                        "index_kpool": 4,
-                        "index_kpool_compress": True,
-                        "tail_extra_slots": 2,
-                        "max_running_requests": 4,
-                    },
-                )
-                hybrid_dsa_pool = HybridLinearKVPool(
-                    size=256,
-                    dtype=torch.bfloat16,
-                    head_num=1,
-                    head_dim=16,
-                    full_attention_layer_ids=[0],
-                    enable_kv_cache_copy=False,
-                    device="cpu",
-                    mamba_pool=None,
-                    enable_memory_saver=False,
-                    page_size=256,
-                    use_mla=True,
-                    use_dsa=True,
-                    kv_lora_rank=64,
-                    qk_rope_head_dim=8,
-                    index_head_dim=128,
-                    kv_cache_dim=72,
-                    index_kpool=4,
-                    index_kpool_compress=True,
-                    tail_extra_slots=2,
-                    max_running_requests=4,
-                )
-                for pool in (dsa_pool, npu_pool, swa_npu_pool, hybrid_dsa_pool):
-                    self.assertEqual(get_dsa_tail_state_indices(pool, 3, 19), expected)
-                src_ptrs, _, src_items = npu_pool.get_compress_tail_buf_infos()
-                dst_ptrs, _, dst_items = (
-                    swa_npu_pool.full_kv_pool.get_compress_tail_buf_infos()
-                )
-                dst_indices = get_dsa_tail_state_indices(swa_npu_pool, 2, 19)
-                blocks = build_dsa_tail_transfer_blocks(
-                    src_ptrs,
-                    src_items,
-                    dst_ptrs,
-                    expected,
-                    dst_indices,
-                    dst_item_lens=dst_items,
-                )
-                self.assertEqual(len(blocks), 4)
+                assert len(blks) == 4
         finally:
             ov.restore()
 

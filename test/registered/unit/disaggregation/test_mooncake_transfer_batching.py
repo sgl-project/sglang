@@ -215,132 +215,87 @@ class TestMooncakeTransferBatching(unittest.TestCase):
         return manager
 
     @staticmethod
-    def _send(
-        manager,
-        dst_device_data_indices=None,
-        dst_device_entries=None,
-        prefill_data_indices=(0, 1, 2, 3, 4),
-        dst_data_indices=(10, 11, 12, 13, 14),
-    ):
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            return MooncakeKVManager._send_kvcache_generic(
-                manager,
-                peer=manager._peers["session"],
-                item_lens=[10, 20],
-                prefill_data_indices=np.array(prefill_data_indices, dtype=np.int32),
-                dst_data_indices=np.array(dst_data_indices, dtype=np.int32),
-                executor=executor,
-                dst_device_data_indices=dst_device_data_indices,
-                dst_device_entries=dst_device_entries,
-                src_keys=manager._local_keys.kv,
-                dst_keys=manager._peers["session"].keys.kv,
+    def _send(mgr, pre=(0, 1, 2, 3, 4), dst=(10, 11, 12, 13, 14)):
+        peer = mgr._peers["session"]
+        kw = dict(peer=peer, item_lens=[10, 20], src_keys=mgr._local_keys.kv)
+        kw.update(dst_keys=peer.keys.kv, dst_device_data_indices=None)
+        kw.update(dst_device_entries=None)
+        p_a, d_a = np.array(pre, dtype=np.int32), np.array(dst, dtype=np.int32)
+        with concurrent.futures.ThreadPoolExecutor() as ex:
+            fn = MooncakeKVManager._send_kvcache_generic
+            return fn(
+                mgr, prefill_data_indices=p_a, dst_data_indices=d_a, executor=ex, **kw
             )
 
-    def test_splits_descriptors_and_bounds_tcp_queue(self):
-        scattered = dict(
-            prefill_data_indices=(0, 2, 4, 6, 8), dst_data_indices=(10, 12, 14, 16, 18)
-        )
-        manager = self._make_manager(max_batch_descriptors=4)
-        self.assertEqual(self._send(manager, **scattered), 0)
-        self.assertEqual(
-            manager.engine.batch_transfer_sync.call_args_list,
-            [
-                call(
-                    "session",
-                    [1000, 1020, 1040, 1060],
-                    [5100, 5120, 5140, 5160],
-                    [10, 10, 10, 10],
-                    FOREGROUND,
-                ),
-                call(
-                    "session",
-                    [1080, 2000, 2040, 2080],
-                    [5180, 6200, 6240, 6280],
-                    [10, 20, 20, 20],
-                    FOREGROUND,
-                ),
-                call("session", [2120, 2160], [6320, 6360], [20, 20], FOREGROUND),
-            ],
-        )
-        fail_mgr = self._make_manager(side_effect=[0, -1], max_batch_descriptors=4)
-        self.assertEqual(self._send(fail_mgr, **scattered), -1)
-        self.assertEqual(fail_mgr.engine.batch_transfer_sync.call_count, 2)
-
-        for limit, num_senders, expected in (
-            (None, 12, 65535 // 12),
-            ("4096", 4, 1024),
-            ("70000", 4, 256),
-            ("2", 4, 1),
-        ):
-            with patch.dict(os.environ):
-                os.environ.pop(_TCP_QUEUED, None)
-                if limit is not None:
-                    os.environ[_TCP_QUEUED] = limit
-                self.assertEqual(
-                    _sync_batch_descriptor_bound(num_senders=num_senders), expected
-                )
-        self.assertEqual(
-            _sync_batch_descriptor_bound(num_senders=12, uses_tcp=False), 0
-        )
-
-    def test_rdma_keeps_single_submit_while_tcp_and_fallback_bound_batches(self):
+    def test_splits_descriptors_and_gates_tcp_transport(self):
         import sys
         import types
+        from contextlib import ExitStack
 
         from sglang.srt.distributed.device_communicators import (
             mooncake_transfer_engine as mte,
         )
 
-        scattered = dict(
-            prefill_data_indices=(0, 2, 4, 6, 8), dst_data_indices=(10, 12, 14, 16, 18)
-        )
-        rdma_mgr = self._make_manager(
-            max_batch_descriptors=_sync_batch_descriptor_bound(
-                num_senders=12, uses_tcp=False
-            )
-        )
-        self.assertEqual(self._send(rdma_mgr, **scattered), 0)
-        self.assertEqual(rdma_mgr.engine.batch_transfer_sync.call_count, 1)
+        scat = dict(pre=(0, 2, 4, 6, 8), dst=(10, 12, 14, 16, 18))
+        mgr = self._make_manager(max_batch_descriptors=4)
+        assert self._send(mgr, **scat) == 0
+        s1, d1 = [1000, 1020, 1040, 1060], [5100, 5120, 5140, 5160]
+        s2, d2 = [1080, 2000, 2040, 2080], [5180, 6200, 6240, 6280]
+        c1 = call("session", s1, d1, [10] * 4, FOREGROUND)
+        c2 = call("session", s2, d2, [10, 20, 20, 20], FOREGROUND)
+        c3 = call("session", [2120, 2160], [6320, 6360], [20, 20], FOREGROUND)
+        assert mgr.engine.batch_transfer_sync.call_args_list == [c1, c2, c3]
+        fm = self._make_manager(side_effect=[0, -1], max_batch_descriptors=4)
+        assert self._send(fm, **scat) == -1
+        assert fm.engine.batch_transfer_sync.call_count == 2
+        b0 = _sync_batch_descriptor_bound(num_senders=12, uses_tcp=False)
+        rm = self._make_manager(max_batch_descriptors=b0)
+        assert b0 == 0 and self._send(rm, **scat) == 0
+        assert rm.engine.batch_transfer_sync.call_count == 1
 
-        fake_pkg = types.ModuleType("mooncake")
-        fake_mod = types.ModuleType("mooncake.engine")
-        fake_mod.TransferEngine = lambda: SimpleNamespace(
+        b_cases = ((None, 12, 5461), ("4096", 4, 1024), ("70000", 4, 256), ("2", 4, 1))
+        for lim, snd, exp in b_cases:
+            with patch.dict(os.environ):
+                os.environ.pop(_TCP_QUEUED, None)
+                if lim is not None:
+                    os.environ[_TCP_QUEUED] = lim
+                assert _sync_batch_descriptor_bound(num_senders=snd) == exp
+
+        f_pkg, f_mod = types.ModuleType("mooncake"), types.ModuleType("mooncake.engine")
+        f_mod.TransferEngine = lambda: SimpleNamespace(
             initialize=lambda *_: 0, get_rpc_port=lambda: 15000
         )
-        self.assertIs(mte.MooncakeTransferEngine._uses_tcp_transport, False)
-        for env_over, ascend, usable_rdma, expected_tcp in (
-            ({"MOONCAKE_PROTOCOL": "rdma"}, False, True, False),
-            ({"MOONCAKE_PROTOCOL": "efa"}, False, False, False),
-            ({"MOONCAKE_PROTOCOL": "rdma"}, True, False, False),
-            ({"MOONCAKE_PROTOCOL": "rdma", "MC_USE_TENT": "1"}, False, False, False),
-            ({"MOONCAKE_PROTOCOL": "tcp", "MC_USE_TENT": "1"}, False, False, True),
-            (
-                {"MOONCAKE_PROTOCOL": "rdma", "MC_USE_TENT": "1", "MC_FORCE_TCP": "1"},
-                False,
-                False,
-                True,
-            ),
-            ({"MOONCAKE_PROTOCOL": "tcp"}, False, True, True),
-            ({"MOONCAKE_PROTOCOL": "rdma", "MC_FORCE_TCP": "1"}, False, True, True),
-            ({"MOONCAKE_PROTOCOL": "rdma"}, False, False, True),
+        mods = {"mooncake": f_pkg, "mooncake.engine": f_mod}
+        assert mte.MooncakeTransferEngine._uses_tcp_transport is False
+        for proto, ftcp, tent, asc, rdma, exp_tcp in (
+            ("rdma", 0, 0, False, True, False),
+            ("efa", 0, 0, False, False, False),
+            ("rdma", 0, 0, True, False, False),
+            ("rdma", 0, 1, False, False, False),
+            ("tcp", 0, 1, False, False, True),
+            ("rdma", 1, 1, False, False, True),
+            ("tcp", 0, 0, False, True, True),
+            ("rdma", 1, 0, False, True, True),
+            ("rdma", 0, 0, False, False, True),
         ):
-            with (
-                patch.dict(
-                    sys.modules,
-                    {"mooncake": fake_pkg, "mooncake.engine": fake_mod},
-                ),
-                patch.dict(os.environ, env_over, clear=False),
-                envs.ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE.override(ascend),
-                patch.object(mte, "_has_usable_rdma_device", return_value=usable_rdma),
-                patch.object(mte, "get_free_port", return_value=12345),
-            ):
-                for key in ("MC_FORCE_TCP", "MC_USE_TENT"):
-                    if key not in env_over:
-                        os.environ.pop(key, None)
-                engine = mte.MooncakeTransferEngine(
-                    hostname="127.0.0.1", gpu_id=0, ib_device="mlx5_0"
-                )
-                self.assertIs(engine.uses_tcp_transport(), expected_tcp)
+            env = {"MOONCAKE_PROTOCOL": proto}
+            if ftcp:
+                env["MC_FORCE_TCP"] = "1"
+            if tent:
+                env["MC_USE_TENT"] = "1"
+            with ExitStack() as s:
+                ec = s.enter_context
+                ec(patch.dict(sys.modules, mods))
+                ec(patch.dict(os.environ, env, clear=False))
+                ec(envs.ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE.override(asc))
+                ec(patch.object(mte, "_has_usable_rdma_device", return_value=rdma))
+                ec(patch.object(mte, "get_free_port", return_value=12345))
+                if not ftcp:
+                    os.environ.pop("MC_FORCE_TCP", None)
+                if not tent:
+                    os.environ.pop("MC_USE_TENT", None)
+                eng = mte.MooncakeTransferEngine("127.0.0.1", 0, "mlx5_0")
+                assert eng.uses_tcp_transport() is exp_tcp
 
     def test_pending_transport_result_is_not_success(self):
         manager = self._make_manager()
