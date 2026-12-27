@@ -326,7 +326,4 @@ def test_warmup_resolution_aligns_to_the_patch_grid():
 
 
 def test_anima_disables_vae_tiling_by_default():
-    from sglang.multimodal_gen.configs.pipeline_configs.anima import AnimaPipelineConfig
-
-    cfg = AnimaPipelineConfig()
-    assert cfg.vae_tiling is False
+    assert AnimaPipelineConfig().vae_tiling is False
