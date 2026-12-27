@@ -253,12 +253,12 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             self._max_seqlen_q = int(max(extend_lens))
         else:
             self._max_seqlen_q = 1
-        if in_capture and (
+        if (in_capture or forward_batch.seq_lens_cpu is None) and (
             forward_batch.forward_mode.is_decode_or_idle()
             or (self._linear_verify and forward_batch.forward_mode.is_target_verify())
         ):
-            # Capture uses tiny dummy seq_lens; bound by full context so replay
-            # (longer sequences) does not miss KV blocks.
+            # Capture and device-only verification use the request table width.
+            # It already includes space for the draft rows.
             self._max_seqlen_k = self.max_kv_len
         else:
             self._max_seqlen_k = int(forward_batch.seq_lens_cpu.max().item())
