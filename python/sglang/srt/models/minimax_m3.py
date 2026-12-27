@@ -1800,9 +1800,9 @@ class MiniMaxM3Attention(nn.Module):
     ):
         """NPU qkv projection + fused norm/RoPE/split; returns (None, fb, inner_state)."""
         if hidden_states.shape[0] == 0:
-            assert (
-                not self.o_proj.reduce_results
-            ), "short-circuiting allreduce will lead to hangs"
+            assert not self.o_proj.reduce_results, (
+                "short-circuiting allreduce will lead to hangs"
+            )
             return hidden_states, forward_batch, None
 
         qkv, _ = self.qkv_proj(hidden_states)
@@ -2704,9 +2704,9 @@ class MiniMaxM3SparseForCausalLM(MiniMaxDSparkProjection, nn.Module):
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
         """Shared experts fused as routed slots when fusion is on."""
-        assert (
-            hf_config.n_shared_experts == 1
-        ), "Only 1 fused shared expert is supported for MiniMax-M3"
+        assert hf_config.n_shared_experts == 1, (
+            "Only 1 fused shared expert is supported for MiniMax-M3"
+        )
         return hf_config.n_shared_experts
 
     def set_eagle3_layers_to_capture(self, layer_ids: Optional[list[int]] = None):
