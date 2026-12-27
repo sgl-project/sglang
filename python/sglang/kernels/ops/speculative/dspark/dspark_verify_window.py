@@ -771,7 +771,7 @@ def build_out_tokens(
     return out_tokens
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["n_out"])
 def _build_out_tokens_kernel(
     draft_tokens_ptr,
     correct_len_ptr,
