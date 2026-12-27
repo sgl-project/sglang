@@ -718,7 +718,7 @@ class DPExtensionWord:
 
 
 class DPShutdownVoteSent:
-    """Whether a gather has carried this rank's own shutdown vote (the adapter is frozen)."""
+    """Whether a gather has carried a shutdown vote (the adapter is frozen)."""
 
     __slots__ = ("value",)
 
@@ -1062,7 +1062,7 @@ class SchedulerDPAttnAdapter:
     # rank's after each gather (see DPExtensionWord).
     get_extension_word: Callable[[Optional[ScheduleBatch]], int] = lambda batch: 0
     on_extension_word: Optional[Callable[[DPExtensionWord], None]] = None
-    # Set once a gather carried this rank's own shutdown vote.
+    # Set once a gather carried any rank's shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
     )
@@ -1131,7 +1131,7 @@ class SchedulerDPAttnAdapter:
             self.on_drain_rows(drain_column.rows)
         if full_gc_vote.any and self.on_full_gc_vote is not None:
             self.on_full_gc_vote()
-        if shutdown_vote.local:
+        if shutdown_vote.any:
             self.shutdown_vote_sent.value = True
         if (
             shutdown_vote.any

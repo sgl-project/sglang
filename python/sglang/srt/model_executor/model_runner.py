@@ -529,8 +529,6 @@ class ModelRunner:
         self.sampling_params_pool: Optional[SamplingParamsPool] = None
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.token_to_kv_pool: Optional[KVCache] = None
-        self.mtp_draft_device_pools = ()
-        self.mtp_draft_mamba_pools = ()
         self.is_hybrid_swa = model_config.is_hybrid_swa
         self.is_hybrid_swa_compress = model_config.is_hybrid_swa_compress
         self.use_mla_backend = self.model_config.attention_arch == AttentionArch.MLA
@@ -1311,7 +1309,7 @@ class ModelRunner:
         # Set once real decode CUDA graphs are captured (makes on-flip role-switch
         # capture idempotent).
         self.decode_cuda_graph_captured = False
-        # Captured decode bs; exposed via /get_server_info for role-switch queries.
+        # Captured decode bs; exposed via /server_info for role-switch queries.
         self.decode_cuda_graph_capture_bs: list[int] = []
 
     def maybe_init_hisparse_coordinator(self):
@@ -2156,7 +2154,7 @@ class ModelRunner:
         self.decode_cuda_graph_runner = capture_decode_graph(model_runner=self)
         # Bookkeeping for the PD role switch: mark the graphs as captured (makes
         # the on-flip capture idempotent) and record the captured bs so it can be
-        # queried via /get_server_info.
+        # queried via /server_info.
         self.decode_cuda_graph_captured = self.decode_cuda_graph_runner is not None
         self.decode_cuda_graph_capture_bs = list(
             getattr(self.decode_cuda_graph_runner, "capture_bs", []) or []
