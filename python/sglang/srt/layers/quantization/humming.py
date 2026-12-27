@@ -165,6 +165,20 @@ def _convert_humming_tensors(
     return weight_schema, input_schema, weight_tensors | input_tensors
 
 
+def _dense_tensors(tensors):
+    """Dense copies of strided views, such as the column Humming keeps when all
+    stacked shards share one global scale. The weight checker hashes each
+    parameter's bytes, which a strided view cannot give."""
+    return {
+        name: (
+            tensor
+            if tensor.stride() == torch.empty(tensor.shape, device="meta").stride()
+            else tensor.clone(memory_format=torch.contiguous_format)
+        )
+        for name, tensor in tensors.items()
+    }
+
+
 def _replace_humming_parameters(layer, tensors, sublayer_name=""):
     prefix = f"{sublayer_name}_" if sublayer_name else ""
     for name, _ in list(layer.named_parameters(recurse=False)):
@@ -777,6 +791,11 @@ class HummingConfig(QuantizationConfig):
 
 
 class HummingLayerQuantizationConfig(HummingConfig):
+    # The checkpoint's quant_algo ("NVFP4" or "W4A16_NVFP4") for ModelOpt
+    # layers routed here. Their parameters stay dense, as ModelOpt's are, and
+    # the weight checker treats them as it treats the ModelOpt methods.
+    modelopt_nvfp4_algo: str | None = None
+
     def __init__(
         self,
         weight_schema: "BaseWeightSchema",
@@ -800,6 +819,25 @@ class HummingLayerQuantizationConfig(HummingConfig):
         _lazy_import_humming()
         weight_schema = BaseWeightSchema.from_config(config)
         return cls(weight_schema)
+
+    @classmethod
+    def for_modelopt_nvfp4_w4a16(
+        cls, has_input_scale: bool
+    ) -> "HummingLayerQuantizationConfig":
+        """A ModelOpt NVFP4 layer run as W4A16: FP4 weights, 16-bit activations.
+        An NVFP4 (W4A4) checkpoint still loads its ``input_scale``, which the
+        16-bit input schema then drops."""
+        _lazy_import_humming()
+        config = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+        layer_config = cls(
+            weight_schema=BaseWeightSchema.from_config(config),
+            input_schema=(
+                BaseInputSchema.from_config(config) if has_input_scale else None
+            ),
+            force_input_schema=HummingInputSchema() if has_input_scale else None,
+        )
+        layer_config.modelopt_nvfp4_algo = "NVFP4" if has_input_scale else "W4A16_NVFP4"
+        return layer_config
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
@@ -988,6 +1026,8 @@ class HummingLinearMethod(LinearMethodBase):
             force_weight_schema=self.force_weight_schema,
             force_input_schema=self.force_input_schema,
         )
+        if self.quant_config.modelopt_nvfp4_algo is not None:
+            tensors = _dense_tensors(tensors)
 
         # prepare layer config from humming kernel
         HummingMethod.prepare_layer_meta(
