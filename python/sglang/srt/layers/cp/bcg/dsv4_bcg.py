@@ -44,6 +44,9 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
         # The V4.1 adapter prepares embeddings on every rank and requires PP=1.
         return not get_platform().is_hip and resolving_view(server_args).pp_size == 1
 
+    def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
+        return not contains_mm_inputs
+
     def _max_local_tokens(self, extend_seq_lens):
         size = get_parallel().attn_cp_size
         return (sum(int(length) for length in extend_seq_lens) + size - 1) // size

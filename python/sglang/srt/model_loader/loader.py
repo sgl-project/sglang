@@ -406,16 +406,42 @@ def _skipped_vision_weight_prefixes(
     model_config: ModelConfig,
     state_dict: Dict[str, torch.Tensor],
 ) -> tuple[str, ...]:
+    is_lm_only = bool(getattr(model_config, "is_lm_only", False))
+    language_only = bool(
+        getattr(getattr(model_config, "hf_config", None), "language_only", False)
+    )
     prefixes = getattr(type(model), "vision_weight_prefixes", None)
     if prefixes is None:
-        prefixes = ("vision_tower.",) if model_config.is_lm_only else ()
+        prefixes = ("vision_tower.",) if is_lm_only else ()
     if (
         not prefixes
-        or not (model_config.is_lm_only or is_pure_pd_decode())
+        or not (is_lm_only or language_only or is_pure_pd_decode())
         or any(key.startswith(prefixes) for key in state_dict)
     ):
         return ()
     return prefixes
+
+
+def _sharded_weight_skip_predicate(
+    model: nn.Module,
+    model_config: ModelConfig,
+    state_dict: Dict[str, torch.Tensor],
+) -> Optional[Callable[[str], bool]]:
+    hf_config = getattr(model_config, "hf_config", None)
+    if bool(getattr(hf_config, "encoder_only", False)):
+        prefixes = getattr(type(model), "vision_weight_prefixes", None)
+        if (
+            prefixes
+            and state_dict
+            and all(key.startswith(prefixes) for key in state_dict)
+        ):
+            return lambda key: not key.startswith(prefixes)
+    skipped_vision_prefixes = _skipped_vision_weight_prefixes(
+        model, model_config, state_dict
+    )
+    if skipped_vision_prefixes:
+        return lambda key: key.startswith(skipped_vision_prefixes)
+    return None
 
 
 def post_load_weights(model: nn.Module) -> None:
@@ -2030,15 +2056,11 @@ class ShardedStateLoader(BaseModelLoader):
                 f"pre-sharded checkpoints are currently supported!"
             )
         state_dict = self._filter_subtensors(model.state_dict())
-        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
-            model, model_config, state_dict
-        )
+        skip_weight = _sharded_weight_skip_predicate(model, model_config, state_dict)
         for path in filepaths:
             with safe_open(path, framework="pt") as f:
                 for key in f.keys():  # noqa: SIM118
-                    if skipped_vision_prefixes and key.startswith(
-                        skipped_vision_prefixes
-                    ):
+                    if skip_weight is not None and skip_weight(key):
                         continue
                     tensor = f.get_tensor(key)
                     if key in padded_weights and tensor.shape != state_dict[key].shape:
@@ -3937,11 +3959,9 @@ class RemoteModelLoader(BaseModelLoader):
                 quant_method.process_weights_after_loading(module)
         weights_iterator = self._get_weights_iterator_kv(client)
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
-        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
-            model, model_config, state_dict
-        )
+        skip_weight = _sharded_weight_skip_predicate(model, model_config, state_dict)
         for key, tensor in weights_iterator:
-            if skipped_vision_prefixes and key.startswith(skipped_vision_prefixes):
+            if skip_weight is not None and skip_weight(key):
                 continue
             # If loading with LoRA enabled, additional padding may
             # be added to certain parameters. We only load into a

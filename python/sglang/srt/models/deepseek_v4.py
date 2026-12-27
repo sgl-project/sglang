@@ -147,6 +147,8 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     lm_head_vp_group,
 )
 from sglang.srt.managers.mm_utils import (
+    _collect_embedding_pool_leases,
+    _record_embedding_pool_leases,
     embed_mm_inputs,
     pad_mm_tokens,
     require_vision_tower,
@@ -5433,14 +5435,9 @@ class DeepseekV4ForCausalLM(
                     model_specific_data=metadata,
                 )
             )
-        pixel_values = (
-            features
-            if use_gpu_preprocessing
-            else (features[0] if len(features) == 1 else torch.cat(features, dim=0))
-        )
         return EncoderPreprocessOutput(
             {
-                "pixel_values": pixel_values,
+                "pixel_values": features,
                 "image_grid_thw": torch.tensor(grid_rows, dtype=torch.int64),
             },
             mm_items=items,
@@ -5516,19 +5513,26 @@ class DeepseekV4ForCausalLM(
         return spans
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):
-        # Keep scheduler hash IDs intact: the shared embedder clamps its input in place.
-        input_embeds, _ = embed_mm_inputs(
-            mm_inputs_list=[
-                item if item is not None else MultimodalInputs(mm_items=[])
-                for item in forward_batch.mm_inputs
-            ],
-            extend_prefix_lens=forward_batch.extend_prefix_lens_cpu,
-            extend_seq_lens=forward_batch.extend_seq_lens_cpu,
-            input_ids=input_ids.clone(),
-            input_embedding=self.get_input_embeddings(),
-            multimodal_model=self,
-            owner_rids=forward_batch.rids,
-        )
+        mm_inputs_list = [
+            item if item is not None else MultimodalInputs(mm_items=[])
+            for item in forward_batch.mm_inputs
+        ]
+        pool_leases = _collect_embedding_pool_leases(mm_inputs_list)
+        try:
+            # Keep scheduler hash IDs intact: the shared embedder clamps its input in place.
+            input_embeds, _ = embed_mm_inputs(
+                mm_inputs_list=mm_inputs_list,
+                extend_prefix_lens=forward_batch.extend_prefix_lens_cpu,
+                extend_seq_lens=forward_batch.extend_seq_lens_cpu,
+                input_ids=input_ids.clone(),
+                input_embedding=self.get_input_embeddings(),
+                multimodal_model=self,
+                owner_rids=forward_batch.rids,
+            )
+        finally:
+            # Fence even on partial-batch errors where earlier async reads were queued.
+            if pool_leases:
+                _record_embedding_pool_leases(pool_leases)
         forward_batch.mm_input_embeds = input_embeds
         return input_embeds
 
