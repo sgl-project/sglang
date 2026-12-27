@@ -637,5 +637,9 @@ POSITIONAL_FIELD_ORDER = (
     "ssl_allowed_client_identities",
     "plaintext_listener_routes",
     "ssl_client_auth",
+    "prefill_chunk_share_min_tokens",
+    "shortest_prefill_small_bypass_tokens",
+    "shortest_prefill_age_cap_s",
+    "shortest_prefill_hard_age_cap_s",
 )
 # fmt: on
