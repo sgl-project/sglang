@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for SANA-Video 2.0 fused DiT kernels and SM90 FA3 attention."""
 
 from __future__ import annotations
 
@@ -32,43 +31,32 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     toggle_quality_fusions,
 )
 
-requires_cuda = pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.cuda is None,
     reason="SANA-Video 2.0 fused DiT kernels require CUDA",
 )
 
 
-def _make_model(
-    *,
-    hidden_size: int = 256,
-    depth: int = 4,
-    num_heads: int = 4,
-    linear_head_dim: int = 64,
-    softmax_head_dim: int = 128,
-    attn_res_block_size: int = 2,
-    qk_norm: bool = True,
-    cross_norm: bool = True,
-) -> SanaVideo2Transformer3DModel:
+def _make_model() -> SanaVideo2Transformer3DModel:
     cfg = SanaVideo2Config(
         arch_config=SanaVideo2ArchConfig(
-            hidden_size=hidden_size,
-            depth=depth,
-            num_heads=num_heads,
-            linear_head_dim=linear_head_dim,
-            softmax_head_dim=softmax_head_dim,
+            hidden_size=256,
+            depth=4,
+            num_heads=4,
+            linear_head_dim=64,
+            softmax_head_dim=128,
             in_channels=4,
             caption_channels=16,
             model_max_length=16,
             mlp_ratio=2.0,
-            attn_res_block_size=attn_res_block_size,
-            qk_norm=qk_norm,
-            cross_norm=cross_norm,
+            attn_res_block_size=2,
+            qk_norm=True,
+            cross_norm=True,
         )
     )
     return SanaVideo2Transformer3DModel(cfg).eval()
 
 
-@requires_cuda
 @pytest.mark.parametrize(
     "batch,tokens,dim,active_count,has_partial",
     [
@@ -127,7 +115,6 @@ def test_block_attn_residual_matches_fp64_oracle(
     torch.testing.assert_close(fused, oracle.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
 
 
-@requires_cuda
 @pytest.mark.parametrize(
     "batch,tokens,heads,hd,use_qk_norm,use_rope",
     [
@@ -207,11 +194,10 @@ def test_linear_attention_fused_matches_fp64_oracle(
     torch.testing.assert_close(fused, ref, atol=3e-2, rtol=3e-2)
 
 
-@requires_cuda
 @pytest.mark.parametrize("layout_bshd", [True, False])
 @pytest.mark.parametrize("tokens,heads,hd", [(1, 4, 16), (37, 4, 64), (64, 10, 256)])
 @torch.no_grad()
-def test_softmax_qkv_prep_and_elementwise_kernels(layout_bshd, tokens, heads, hd):
+def test_softmax_qkv_prep(layout_bshd, tokens, heads, hd):
     torch.manual_seed(303)
     batch = 2
     dim = heads * hd
@@ -228,40 +214,30 @@ def test_softmax_qkv_prep_and_elementwise_kernels(layout_bshd, tokens, heads, hd
     )
 
     q, k, v = qkv.reshape(batch, tokens, 3, dim).unbind(2)
-    q = (
-        q.float()
-        * (q.float().square().mean(-1, keepdim=True) + 1e-5).rsqrt()
-        * qw.float()
-    ).to(q.dtype)
-    k = (
-        k.float()
-        * (k.float().square().mean(-1, keepdim=True) + 1e-5).rsqrt()
-        * kw.float()
-    ).to(k.dtype)
-    q = q.reshape(batch, tokens, heads, hd).transpose(1, 2)
-    k = k.reshape(batch, tokens, heads, hd).transpose(1, 2)
-    v = v.reshape(batch, tokens, heads, hd).transpose(1, 2)
-    q = (
-        torch.view_as_real(
-            torch.view_as_complex(q.double().unflatten(-1, (-1, 2))) * freqs
-        )
-        .flatten(-2)
-        .type_as(q)
-    )
-    k = (
-        torch.view_as_real(
-            torch.view_as_complex(k.double().unflatten(-1, (-1, 2))) * freqs
-        )
-        .flatten(-2)
-        .type_as(k)
-    )
+
+    def norm_rope(x, weight):
+        xf = x.float()
+        norm = (
+            xf * (xf.square().mean(-1, keepdim=True) + 1e-5).rsqrt() * weight.float()
+        ).to(x.dtype)
+        rows = norm.view(batch, tokens, heads, hd).transpose(1, 2)
+        rotated = torch.view_as_complex(rows.double().unflatten(-1, (-1, 2))) * freqs
+        return torch.view_as_real(rotated).flatten(-2).to(x.dtype)
+
+    q, k = norm_rope(q, qw), norm_rope(k, kw)
+    v = v.view(batch, tokens, heads, hd).transpose(1, 2)
     if layout_bshd:
         q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     torch.testing.assert_close(qo, q, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(ko, k, atol=2e-2, rtol=2e-2)
     assert torch.equal(vo, v)
 
-    # Elementwise fusions
+
+@pytest.mark.parametrize("tokens,dim", [(1, 64), (37, 256), (64, 2560)])
+@torch.no_grad()
+def test_elementwise_fusions(tokens, dim):
+    torch.manual_seed(303)
+    batch = 2
     a = torch.randn(batch, tokens, dim, device="cuda", dtype=torch.bfloat16)
     b = torch.randn_like(a)
     c = torch.randn_like(a)
@@ -284,7 +260,6 @@ def test_softmax_qkv_prep_and_elementwise_kernels(layout_bshd, tokens, heads, hd
     )
 
 
-@requires_cuda
 @torch.no_grad()
 def test_full_model_quality_tiers_masks_and_exact_roundtrip():
     torch.manual_seed(404)
@@ -336,7 +311,6 @@ def test_full_model_quality_tiers_masks_and_exact_roundtrip():
             assert torch.equal(restored, ref)
 
 
-@requires_cuda
 @pytest.mark.parametrize("quality", ["lossless", "high"])
 @torch.no_grad()
 def test_cuda_graph_capture_and_dynamic_mask_replay(quality):
@@ -384,7 +358,6 @@ def test_cuda_graph_capture_and_dynamic_mask_replay(quality):
     assert torch.equal(out_graph, out_graph_prev)
 
 
-@requires_cuda
 @torch.no_grad()
 def test_linear_attention_sp_shard_tail_padding_parity(monkeypatch):
     import sglang.multimodal_gen.runtime.models.dits.sana_video2 as mod
@@ -395,12 +368,14 @@ def test_linear_attention_sp_shard_tail_padding_parity(monkeypatch):
     x = torch.randn(2, 13, dim, device="cuda", dtype=torch.bfloat16)
     ang = torch.randn(13, hd // 2, device="cuda", dtype=torch.float64)
     freqs = torch.polar(torch.ones_like(ang), ang)[None, None]
-    cos_sin_full = (
-        freqs.real.reshape(-1, hd // 2).float().contiguous(),
-        freqs.imag.reshape(-1, hd // 2).float().contiguous(),
-    )
 
-    # 3 ranks, local_len=5 -> orig_len=13: rank 0 has 5, rank 1 has 5, rank 2 has 3 (2 pad)
+    def cos_sin(cache):
+        return tuple(
+            x.reshape(-1, hd // 2).float().contiguous()
+            for x in (cache.real, cache.imag)
+        )
+
+    # The last rank has three live rows and two padding rows.
     pad = x[:, -1:].repeat(1, 2, 1)
     x_pad = torch.cat([x, pad], dim=1)
     f_pad = torch.cat([freqs, freqs[:, :, -1:].repeat(1, 1, 2, 1)], dim=2)
@@ -411,48 +386,33 @@ def test_linear_attention_sp_shard_tail_padding_parity(monkeypatch):
         for r in range(3)
     ]
 
-    partial_kvs = []
-    monkeypatch.setattr(
-        mod,
-        "sequence_model_parallel_all_reduce",
-        lambda kv: partial_kvs.append(kv.clone()) or kv,
-    )
-    for r in range(3):
-        cs = (
-            chunks_f[r].real.reshape(-1, hd // 2).float().contiguous(),
-            chunks_f[r].imag.reshape(-1, hd // 2).float().contiguous(),
-        )
-        attn(
-            chunks_x[r],
-            rotary_emb=chunks_f[r],
-            shard=shards[r],
+    def run_shard(rank):
+        cache = chunks_f[rank]
+        return attn(
+            chunks_x[rank],
+            rotary_emb=cache,
+            shard=shards[rank],
             use_fused=True,
-            cos_sin=cs,
+            cos_sin=cos_sin(cache),
         )
 
-    total_kv = torch.stack(partial_kvs, dim=0).sum(dim=0)
+    partial_kvs = []
+
+    def collect(kv):
+        partial_kvs.append(kv.clone())
+        return kv
+
+    monkeypatch.setattr(mod, "sequence_model_parallel_all_reduce", collect)
+    for rank in range(3):
+        run_shard(rank)
+    assert len(partial_kvs) == 3
+    total_kv = torch.stack(partial_kvs).sum(dim=0)
     monkeypatch.setattr(mod, "sequence_model_parallel_all_reduce", lambda _: total_kv)
-    outs = []
-    for r in range(3):
-        cs = (
-            chunks_f[r].real.reshape(-1, hd // 2).float().contiguous(),
-            chunks_f[r].imag.reshape(-1, hd // 2).float().contiguous(),
-        )
-        outs.append(
-            attn(
-                chunks_x[r],
-                rotary_emb=chunks_f[r],
-                shard=shards[r],
-                use_fused=True,
-                cos_sin=cs,
-            )
-        )
-    sp_out = torch.cat(outs, dim=1)[:, :13]
-    full_out = attn(x, rotary_emb=freqs, use_fused=True, cos_sin=cos_sin_full)
+    sp_out = torch.cat([run_shard(r) for r in range(3)], dim=1)[:, :13]
+    full_out = attn(x, rotary_emb=freqs, use_fused=True, cos_sin=cos_sin(freqs))
     torch.testing.assert_close(sp_out, full_out, atol=2e-2, rtol=2e-2)
 
 
-@requires_cuda
 @pytest.mark.parametrize("quality", ["lossless", "high"])
 def test_full_model_runs_under_inference_mode(quality):
     torch.manual_seed(707)
