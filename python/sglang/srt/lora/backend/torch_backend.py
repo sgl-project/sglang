@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import torch
@@ -9,7 +9,12 @@ from sglang.srt.lora.torch_ops import (
     sgemm_lora_a_fwd,
     sgemm_lora_b_fwd,
 )
-from sglang.srt.lora.utils import LoRABatchInfo, generate_sequence_lengths
+from sglang.srt.lora.utils import (
+    LoRABatchInfo,
+    generate_sequence_lengths,
+    get_lm_head_pruned_lens,
+    merge_and_chunk_segments,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
@@ -69,12 +74,15 @@ class TorchNativeLoRABackend(BaseLoRABackend):
         weights: torch.Tensor,
         stack_num: int = 1,
         *args,
+        pruned_batch_info: Optional[TorchNativeLoRABatchInfo] = None,
         **kwargs,
     ) -> torch.Tensor:
         output_tensor = sgemm_lora_a_fwd(
             inputs=x,
             weights=weights,
-            batch_info=self.batch_info,
+            batch_info=pruned_batch_info
+            if pruned_batch_info is not None
+            else self.batch_info,
             num_slices=stack_num,
         )
 
@@ -87,6 +95,7 @@ class TorchNativeLoRABackend(BaseLoRABackend):
         output_offset_cpu: torch.Tensor,
         base_output: torch.Tensor = None,
         *args,
+        pruned_batch_info: Optional[TorchNativeLoRABatchInfo] = None,
         **kwargs,
     ) -> torch.Tensor:
         _, weight_out_dim, _ = weights.shape
@@ -94,7 +103,9 @@ class TorchNativeLoRABackend(BaseLoRABackend):
         output_tensor = sgemm_lora_b_fwd(
             inputs=x,
             weights=weights,
-            batch_info=self.batch_info,
+            batch_info=pruned_batch_info
+            if pruned_batch_info is not None
+            else self.batch_info,
             slice_offsets=output_offset_cpu,
             base_output=base_output,
         )
@@ -300,3 +311,68 @@ class TorchNativeLoRABackend(BaseLoRABackend):
 
         batch_info = self._add_moe_lora_info(forward_batch, batch_info)
         self.batch_info = batch_info
+        self.lm_head_batch_info, self.lm_head_pass_batch_infos = (
+            self._prepare_lm_head_batch_info(forward_batch, weight_indices, batch_info)
+        )
+
+    def _prepare_lm_head_batch_info(
+        self,
+        forward_batch: ForwardBatch,
+        weight_indices: list[int],
+        batch_info: TorchNativeLoRABatchInfo,
+    ) -> tuple[
+        Optional[TorchNativeLoRABatchInfo], Optional[list[TorchNativeLoRABatchInfo]]
+    ]:
+        pruned_lens = get_lm_head_pruned_lens(forward_batch)
+        if pruned_lens is None:
+            return None, None
+
+        expected_tokens = sum(pruned_lens)
+        lm_head_segments = merge_and_chunk_segments(
+            weight_indices, pruned_lens, chunk_size=max(1, expected_tokens)
+        )
+        lm_head_batch_info = self._build_lm_head_batch_info(
+            lm_head_segments, batch_info, expected_tokens
+        )
+
+        pass_segments = self._get_lm_head_pass_segments(weight_indices, pruned_lens)
+        pass_batch_infos = (
+            [
+                self._build_lm_head_batch_info(segments, batch_info, sum(segments[1]))
+                for segments in pass_segments
+            ]
+            if pass_segments is not None
+            else None
+        )
+        return lm_head_batch_info, pass_batch_infos
+
+    def _build_lm_head_batch_info(
+        self,
+        lm_head_segments: tuple[list[int], list[int]],
+        batch_info: TorchNativeLoRABatchInfo,
+        expected_tokens: int,
+    ) -> TorchNativeLoRABatchInfo:
+        indices, lengths = lm_head_segments
+        seg_lens = torch.tensor(lengths, dtype=torch.int32, device="cpu")
+        weight_indices = torch.tensor(indices, dtype=torch.int32, device="cpu")
+        seg_indptr = torch.zeros(len(lengths) + 1, dtype=torch.int32, device="cpu")
+        seg_indptr[1:] = torch.cumsum(seg_lens, dim=0)
+
+        # Pruned logits are computed outside the captured graph; eager Torch
+        # kernels consume host routing metadata directly.
+        return replace(
+            batch_info,
+            use_cuda_graph=False,
+            bs=len(lengths),
+            num_segments=len(lengths),
+            max_len=max(lengths, default=0),
+            seg_lens=seg_lens,
+            seg_indptr=seg_indptr,
+            weight_indices=weight_indices,
+            lora_ranks=batch_info.lora_ranks_cpu,
+            scalings=batch_info.scalings_cpu,
+            seg_lens_cpu=seg_lens,
+            seg_indptr_cpu=seg_indptr,
+            weight_indices_cpu=weight_indices,
+            expected_tokens=expected_tokens,
+        )
