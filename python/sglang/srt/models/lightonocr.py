@@ -37,6 +37,7 @@ from typing import Iterable, List, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.managers.mm_utils import (
@@ -137,11 +138,18 @@ class LightOnOCRForConditionalGeneration(nn.Module):
                 for _ in range(img.shape[0]):
                     image_sizes_list.append((img.shape[-2], img.shape[-1]))
 
-        # Stack pixel values
-        if len(images) > 1:
-            pixel_values = torch.cat(images, dim=0)
-        else:
-            pixel_values = images[0]
+        # Pages keep their aspect ratio, so concurrent requests bring different
+        # sizes. The encoder drops the padding: it crops the patch grid of each
+        # image to image_sizes.
+        height = max(image.shape[-2] for image in images)
+        width = max(image.shape[-1] for image in images)
+        pixel_values = torch.cat(
+            [
+                F.pad(image, (0, width - image.shape[-1], 0, height - image.shape[-2]))
+                for image in images
+            ],
+            dim=0,
+        )
 
         # Vision encoder forward
         image_features = self.vision_encoder(pixel_values, image_sizes=image_sizes_list)

@@ -46,6 +46,9 @@ class LightOnOCRProcessor(PixtralProcessor):
 
         if hasattr(_processor, "patch_size"):
             _processor.spatial_merge_size = spatial_merge_size
+            # The checkpoint leaves do_pad unset, so stacking two pages of different
+            # sizes fails. PixtralProcessor crops the padding off each page again.
+            _processor.image_processor.do_pad = True
 
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
 
