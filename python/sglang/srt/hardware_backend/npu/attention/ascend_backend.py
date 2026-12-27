@@ -895,14 +895,21 @@ class AscendAttnBackend(AttentionBackend):
         metadata.seq_lens.zero_()
         metadata.seq_lens[:bs].copy_(torch.where(verify_lens > 0, kv_lens, 0))
         metadata.seq_lens[-1].copy_((layout.graph_num_tokens - q_ends[-1]).clamp(min=1))
-        pages = (
-            self.req_to_token[req_pool_indices[:bs], :: self.page_size]
-            // self.page_size
+        self._update_device_block_tables(
+            metadata.block_tables, req_pool_indices[:bs], metadata.seq_lens[:bs]
         )
+
+    def _update_device_block_tables(
+        self,
+        block_tables: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+    ) -> None:
+        pages = self.req_to_token[req_pool_indices, :: self.page_size] // self.page_size
         page_starts = torch.arange(pages.shape[1], device=pages.device) * self.page_size
-        metadata.block_tables.zero_()
-        metadata.block_tables[:bs, : pages.shape[1]].copy_(
-            torch.where(page_starts < metadata.seq_lens[:bs, None], pages, 0)
+        block_tables.zero_()
+        block_tables[: seq_lens.shape[0], : pages.shape[1]].copy_(
+            torch.where(page_starts < seq_lens[:, None], pages, 0)
         )
 
     def _plan_quant_indexer_metadata(self, forward_batch: ForwardBatch) -> None:
@@ -1638,7 +1645,19 @@ class AscendAttnBackend(AttentionBackend):
                 self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc)
             )
         attention_kv_lens_cpu = None
-        if seq_lens_cpu is not None:
+        if (
+            forward_mode.is_decode()
+            and spec_info is None
+            and not self.use_mla
+            and not self.is_hybrid_swa
+            and torch.npu.is_current_stream_capturing()
+        ):
+            # A host-derived slice freezes the page count at capture. Decode can
+            # cross a page boundary without changing the metadata graph key.
+            self._update_device_block_tables(
+                metadata.block_tables, req_pool_indices[:bs], seq_lens[:bs]
+            )
+        elif seq_lens_cpu is not None:
             # Compute the host-side KV lengths visible to this attention step. Target
             # verify adds the draft block except for DFlash, whose seq_lens_cpu already
             # includes it; speculative decode adds tokens through the current draft step.

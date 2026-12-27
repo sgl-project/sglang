@@ -588,8 +588,8 @@ class TestGenerateAlibiBias(CustomTestCase):
         self.assertEqual(result.dtype, torch.bfloat16)
 
 
-class TestPrefillMetadata(CustomTestCase):
-    def test_prefill_metadata_uses_host_lengths(self):
+class TestAttentionMetadata(CustomTestCase):
+    def _make_backend(self):
         from sglang.srt.hardware_backend.npu.attention import ascend_backend as mod
 
         runner = MagicMock(device="cpu", is_draft_worker=True, page_size=64)
@@ -613,8 +613,31 @@ class TestPrefillMetadata(CustomTestCase):
             patch.object(mod, "get_sparse_kv_offload_mode", return_value=None),
             patch.object(mod.DllmConfig, "from_server_args", return_value=None),
         ):
-            backend = AscendAttnBackend(runner)
+            return AscendAttnBackend(runner)
 
+    def test_decode_capture_uses_live_page_count(self):
+        """Decode must refresh newly visible pages and clear inactive rows."""
+        backend = self._make_backend()
+        tables = torch.full((2, 3), -1, dtype=torch.int32)
+        backend.graph_metadata[2] = ForwardMetadata(
+            block_tables=tables, seq_lens=torch.zeros(2, dtype=torch.int32)
+        )
+        batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.DECODE,
+            spec_info=None,
+            req_pool_indices=torch.tensor([1, 0]),
+            seq_lens_cpu=torch.tensor([128, 64], dtype=torch.int32),
+            seq_lens=torch.tensor([129, 0], dtype=torch.int32),
+            out_cache_loc=None,
+        )
+        with patch.object(torch, "npu", create=True) as npu:
+            npu.is_current_stream_capturing.return_value = True
+            backend.init_forward_metadata_out_graph(batch)
+        self.assertEqual(tables.tolist(), [[3, 4, 5], [0, 0, 0]])
+
+    def test_prefill_metadata_uses_host_lengths(self):
+        backend = self._make_backend()
         lengths = torch.tensor([128, 129], dtype=torch.int32)
         device_lengths = MagicMock(wraps=lengths.clone())
         device_lengths.max.side_effect = AssertionError("device scalar read")
