@@ -1102,7 +1102,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     def _layer_kv_dtype(self, layer: RadixAttention) -> torch.dtype:
         """KV storage dtype of ``layer``: the model dtype for the layers that
         --kv-cache-dtype-skip-layers keeps unquantized, else the cache dtype."""
-        if layer.layer_id in getattr(self, "_model_dtype_kv_layer_ids", ()):
+        if layer.layer_id in self._model_dtype_kv_layer_ids:
             return self.q_data_type
         return self.data_type
 
@@ -1636,7 +1636,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             self.dcp_size > 1
             or is_cp_active(forward_batch)
             or forward_batch.out_cache_loc is None
-            or getattr(self, "is_nvfp4_kvcache", False)
+            or self.is_nvfp4_kvcache
             or self._layer_kv_dtype(layer) != torch.float8_e4m3fn
         ):
             return None

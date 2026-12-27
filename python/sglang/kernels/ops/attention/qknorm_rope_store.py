@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -119,12 +120,11 @@ def fused_qknorm_rope_runtime_allowed(
         )
         or nn.modules.module._global_forward_hooks
         or nn.modules.module._global_forward_pre_hooks
-        or getattr(q_norm, "is_torch_compile", False)
-        or getattr(k_norm, "is_torch_compile", False)
-        or getattr(rotary_emb, "is_torch_compile", False)
+        or q_norm.is_torch_compile
+        or k_norm.is_torch_compile
+        or (rotary_emb is not None and rotary_emb.is_torch_compile)
     ):
         return False
-    from sglang.kernels.fused_op import get_fused_op_backend
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
     from sglang.srt.runtime_context import get_context, get_exec
 
