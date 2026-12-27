@@ -1570,6 +1570,68 @@ class TestGenerateRequestCleanupOnDispatchFailure(CustomTestCase):
         for r in rids:
             self.assertNotIn(r, tm.rid_to_state)
 
+    def test_parallel_warmups_finish_before_samples(self):
+        """An out-of-order warmup reply must not unblock the next group or samples."""
+        tm = _make_tm_for_generate(self)
+        override = get_context().override_server_args(
+            enable_deterministic_inference=True, prefill_max_requests=2
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        obj = GenerateReqInput(
+            input_ids=[[1, 2], [3, 4], [5, 6], [7, 8]], sampling_params={"n": 2}
+        )
+        sent = asyncio.Queue()
+
+        async def tokenize(req):
+            tokenized = _tokenized(req.rid)
+            tokenized.input_ids = req.input_ids
+            tokenized.sampling_params = SamplingParams(max_new_tokens=4)
+            tokenized.time_stats = tm.rid_to_state[req.rid].time_stats
+            return tokenized
+
+        async def send(tokenized):
+            tm._mark_state_dispatched(tokenized.rid)
+            sent.put_nowait(tokenized)
+
+        async def drive():
+            tm._tokenize_one_request = tokenize
+            tm._send_one_request = send
+            generator = tm.generate_request(obj)
+            response = asyncio.create_task(anext(generator))
+            try:
+                first = await asyncio.wait_for(sent.get(), timeout=1)
+                self.assertTrue(sent.empty())
+                await tm._handle_batch_output(_make_batch_str_output(first.rid))
+                second = await asyncio.wait_for(sent.get(), timeout=1)
+                third = await asyncio.wait_for(sent.get(), timeout=1)
+                for warmup in (first, second, third):
+                    self.assertEqual(warmup.sampling_params.max_new_tokens, 0)
+                await tm._handle_batch_output(_make_batch_str_output(third.rid))
+                await asyncio.sleep(0)
+                self.assertTrue(sent.empty())
+                await tm._handle_batch_output(_make_batch_str_output(second.rid))
+                last = await asyncio.wait_for(sent.get(), timeout=1)
+                self.assertEqual(last.sampling_params.max_new_tokens, 0)
+                self.assertTrue(sent.empty())
+                await tm._handle_batch_output(_make_batch_str_output(last.rid))
+                for prompt in (first, second, third, last):
+                    for _ in range(2):
+                        sample = await asyncio.wait_for(sent.get(), timeout=1)
+                        self.assertEqual(sample.input_ids, prompt.input_ids)
+                        self.assertEqual(sample.sampling_params.max_new_tokens, 4)
+                        await tm._handle_batch_output(
+                            _make_batch_str_output(sample.rid)
+                        )
+                self.assertEqual(len(await asyncio.wait_for(response, timeout=1)), 8)
+                self.assertFalse(tm.rid_to_state)
+            finally:
+                response.cancel()
+                await asyncio.gather(response, return_exceptions=True)
+                await generator.aclose()
+
+        asyncio.run(drive())
+
     def test_parallel_sampling_failure_cleans_generated_rid(self):
         tm = _make_tm_for_generate(self)
         obj = GenerateReqInput(

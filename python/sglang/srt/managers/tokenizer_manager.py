@@ -4014,6 +4014,29 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         async for response in self._wait_one_response(tmp_obj, request, state=state):
             yield response
 
+    def _parallel_sampling_warmup_limit(self, obj: GenerateReqInput) -> int:
+        # Changing prefill batch shapes can change logits even with a sampling
+        # seed. Only overlap independent prompts under batch-invariant inference.
+        if (
+            obj.batch_size <= 2
+            or not get_exec().deterministic.enable_deterministic_inference
+            or self.mm_processor is not None
+            or self.enable_lora
+            or self.disaggregation_mode != DisaggregationMode.NULL
+            or obj.session_params is not None
+            or obj.session_id is not None
+            or obj.input_embeds is not None
+        ):
+            return 1
+        # A burst can turn a successful warmup into a queue rejection.
+        schedule = get_schedule()
+        if schedule.max_queued_requests is not None:
+            return 1
+        return min(
+            schedule.max_running_requests or obj.batch_size,
+            schedule.prefill_max_requests or obj.batch_size,
+        )
+
     async def _handle_batch_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -4250,7 +4273,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     pool=self.mm_processor.cudaipc_mmfeature_pool,
                 )
 
-            # Cache the common prefix for parallel sampling
+            warmup_limit = self._parallel_sampling_warmup_limit(obj)
+            warmups = []
             for i in range(batch_size):
                 tmp_obj = copy.copy(objs[i])
                 # Warmup borrows the samples' LoRA references; only samples release
@@ -4283,7 +4307,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 await self._send_with_disconnect_monitor(
                     self._send_one_request(tokenized_obj), tmp_obj, request
                 )
-                await self._wait_one_response(tmp_obj, request, state=state).__anext__()
+                warmups.append(self._wait_one_response(tmp_obj, request, state=state))
+
+                # Prime any shared prefix first, then let the scheduler batch
+                # independent prefills. All must finish before sampling starts.
+                if i == 0 or len(warmups) == warmup_limit or i + 1 == batch_size:
+                    for warmup in warmups:
+                        await anext(warmup)
+                    warmups.clear()
 
             initial_req_states = {}
             for initial_rid in obj.rid if isinstance(obj.rid, list) else [obj.rid]:
