@@ -143,6 +143,8 @@ def _attention(q, k, v, mask):
 class ReleaseVisionAttention(Qwen3VLVisionAttention):
     """The release casts only the CUDA vision attention kernel inputs to BF16."""
 
+    _sm100_cudnn_sdpa = False
+
     def forward(
         self, hidden_states, cu_seqlens, position_embeddings, max_seqlen=None, **kwargs
     ):
@@ -173,7 +175,7 @@ class ReleaseVisionAttention(Qwen3VLVisionAttention):
             )
             backend = (
                 SDPBackend.CUDNN_ATTENTION
-                if getattr(self, "_sm100_cudnn_sdpa", False)
+                if self._sm100_cudnn_sdpa
                 else SDPBackend.FLASH_ATTENTION
             )
             with sdpa_kernel(backend):

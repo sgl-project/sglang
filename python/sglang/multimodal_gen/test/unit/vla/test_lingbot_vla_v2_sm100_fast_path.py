@@ -250,8 +250,8 @@ def test_pack_linears_zero_copy_and_packed_kv_cache() -> None:
     k_all = torch.randn((4, 1, 10, 8, 128), device="cuda", dtype=torch.bfloat16)
     v_all = torch.randn((4, 1, 10, 8, 128), device="cuda", dtype=torch.bfloat16)
     cache = _PackedKVCache(k_all, v_all)
-    assert isinstance(cache, tuple)
-    assert len(cache) == 4
-    assert torch.equal(cache[2][0], k_all[2])
-    assert torch.equal(cache[2][1], v_all[2])
+    assert len(cache) == len(k_all)
+    k, v = cache[2]
+    assert k.data_ptr() == k_all[2].data_ptr()
+    assert v.data_ptr() == v_all[2].data_ptr()
     assert cache.k_all is k_all and cache.v_all is v_all
