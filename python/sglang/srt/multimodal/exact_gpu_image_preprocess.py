@@ -729,51 +729,42 @@ def _infer_3d_rgb_geometry(
 
 
 def _inspect_raw_image_geometry(
-    media: Any,
-    *,
-    do_convert_rgb: bool,
-    input_data_format: Any,
+    media: Any, *, do_convert_rgb: bool, input_data_format: Any
 ) -> Optional[tuple[int, int, Literal["hwc", "chw"]]]:
     """Return ``(height, width, layout)`` without copying pixels, or None if ineligible."""
     if isinstance(media, Image.Image):
-        if media.width <= 0 or media.height <= 0:
-            return None
-        if not do_convert_rgb and media.mode != "RGB":
+        if (
+            media.width <= 0
+            or media.height <= 0
+            or (not do_convert_rgb and media.mode != "RGB")
+        ):
             return None
         return media.height, media.width, "hwc"
-
     if isinstance(media, torch.Tensor):
         if (
             media.dtype != torch.uint8
             or media.ndim != 3
-            or media.numel() == 0
-            or media.numel() > _MAX_INDEX
+            or not (0 < media.numel() <= _MAX_INDEX)
         ):
             return None
         return _infer_3d_rgb_geometry(
             tuple(media.shape), input_data_format, prefer_hwc=False
         )
-
     if isinstance(media, np.ndarray):
         if (
             media.dtype != np.uint8
             or media.ndim != 3
-            or media.size == 0
-            or media.size > _MAX_INDEX
+            or not (0 < media.size <= _MAX_INDEX)
         ):
             return None
         return _infer_3d_rgb_geometry(
             tuple(media.shape), input_data_format, prefer_hwc=True
         )
-
     return None
 
 
 def _stage_raw_uint8_rgb(
-    media: Any,
-    *,
-    do_convert_rgb: bool,
-    layout: Literal["hwc", "chw"],
+    media: Any, *, do_convert_rgb: bool, layout: Literal["hwc", "chw"]
 ) -> Optional[torch.Tensor]:
     """Stage ``media`` as a contiguous CPU ``uint8`` RGB tensor in ``layout``."""
     if isinstance(media, Image.Image):
@@ -787,23 +778,17 @@ def _stage_raw_uint8_rgb(
         if array.ndim != 3 or array.shape[2] != 3 or array.size > _MAX_INDEX:
             return None
         return torch.from_numpy(array)
-
     if isinstance(media, torch.Tensor):
-        if media.device.type != "cpu":
-            staged = copy_to_host(media)
-        else:
-            staged = media.detach()
-        staged = staged.contiguous()
-        if layout == "chw" and staged.shape[0] != 3:
-            return None
-        if layout == "hwc" and staged.shape[2] != 3:
+        staged = (
+            copy_to_host(media) if media.device.type != "cpu" else media.detach()
+        ).contiguous()
+        if (layout == "chw" and staged.shape[0] != 3) or (
+            layout == "hwc" and staged.shape[2] != 3
+        ):
             return None
         return staged
-
     if isinstance(media, np.ndarray):
-        array = np.ascontiguousarray(media, dtype=np.uint8).copy()
-        return torch.from_numpy(array)
-
+        return torch.from_numpy(np.ascontiguousarray(media, dtype=np.uint8).copy())
     return None
 
 
@@ -816,14 +801,8 @@ def plan_deferred_exact_gpu_images(
     processor_device: Optional[str],
     transport_dtype: Optional[torch.dtype],
 ) -> list[Optional[tuple[torch.Tensor, torch.Tensor, DeferredTorchvisionResizeSpec]]]:
-    """Stage eligible images for deferred ``mm.resize_rgb`` execution on the vision rank.
-
-    Returns a list aligned with ``images``. Each element is either
-    ``(staged_uint8_cpu_tensor, grid_thw_1d, spec)`` when deferral is valid and
-    ``raw_bytes <= processed_bytes``, or ``None`` when that image should stay on
-    the eager preprocessing path.
-    """
-    none_result: list[
+    """Stage eligible images for deferred ``mm.resize_rgb`` execution on the vision rank."""
+    planned: list[
         Optional[tuple[torch.Tensor, torch.Tensor, DeferredTorchvisionResizeSpec]]
     ] = [None] * len(images)
     if (
@@ -837,11 +816,11 @@ def plan_deferred_exact_gpu_images(
             use_cuda_kernel=True,
         )
     ):
-        return none_result
+        return planned
 
     state = _resolve_exact_deferred_state(image_processor, image_kwargs)
     if state is None:
-        return none_result
+        return planned
     resolved, lut, lut_bytes, resample_filter, canvas_of = state
 
     patch_size = int(resolved["patch_size"])
@@ -854,14 +833,9 @@ def plan_deferred_exact_gpu_images(
         1 if lut is None else (transport_dtype or torch.float32).itemsize
     )
 
-    planned: list[
-        Optional[tuple[torch.Tensor, torch.Tensor, DeferredTorchvisionResizeSpec]]
-    ] = [None] * len(images)
     for index, media in enumerate(images):
         geom = _inspect_raw_image_geometry(
-            media,
-            do_convert_rgb=do_convert_rgb,
-            input_data_format=input_data_format,
+            media, do_convert_rgb=do_convert_rgb, input_data_format=input_data_format
         )
         if geom is None:
             continue
@@ -882,15 +856,12 @@ def plan_deferred_exact_gpu_images(
             or canvas.pad_right < 0
             or canvas_h % block_factor != 0
             or canvas_w % block_factor != 0
+            or canvas_h * canvas_w * 3 * temporal_patch_size > _MAX_INDEX
         ):
             continue
-        if canvas_h * canvas_w * 3 * temporal_patch_size > _MAX_INDEX:
-            continue
-
         processed_bytes = (
             canvas_h * canvas_w * 3 * temporal_patch_size * unpacked_elem_bytes
         )
-
         if not should_defer_gpu_image_preprocess(
             raw_bytes=raw_bytes,
             processed_bytes=processed_bytes,
@@ -899,15 +870,11 @@ def plan_deferred_exact_gpu_images(
             use_cuda_kernel=True,
         ):
             continue
-
         staged = _stage_raw_uint8_rgb(
-            media,
-            do_convert_rgb=do_convert_rgb,
-            layout=layout,
+            media, do_convert_rgb=do_convert_rgb, layout=layout
         )
         if staged is None:
             continue
-
         spec = DeferredTorchvisionResizeSpec(
             height=canvas.height,
             width=canvas.width,
@@ -920,8 +887,7 @@ def plan_deferred_exact_gpu_images(
             lut_bytes=lut_bytes,
             layout=layout,
         )
-        grid = torch.tensor(spec.grid_thw, dtype=torch.long)
-        planned[index] = (staged, grid, spec)
+        planned[index] = (staged, torch.tensor(spec.grid_thw, dtype=torch.long), spec)
 
     return planned
 

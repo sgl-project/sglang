@@ -47,8 +47,15 @@ _host_offload_pending: Dict[int, weakref.ReferenceType[torch.Tensor]] = {}
 def _discard_pending_offload(
     ref: weakref.ReferenceType[torch.Tensor], tensor_id: int
 ) -> None:
+    global host_offload_event, _host_offload_tracked_event
     if _host_offload_pending.get(tensor_id) is ref:
         _host_offload_pending.pop(tensor_id, None)
+        if (
+            not _host_offload_pending
+            and _host_offload_tracked_event is host_offload_event
+        ):
+            host_offload_event = None
+            _host_offload_tracked_event = None
 
 
 def record_host_offload_event(
@@ -56,6 +63,11 @@ def record_host_offload_event(
 ) -> None:
     """Track CPU tensors whose async D2H offload finishes at ``event``."""
     global host_offload_event, _host_offload_tracked_event
+    if not tensors:
+        if not _host_offload_pending:
+            host_offload_event = None
+            _host_offload_tracked_event = None
+        return
     host_offload_event = event
     _host_offload_tracked_event = event
     for tensor in tensors:
@@ -65,8 +77,19 @@ def record_host_offload_event(
         )
 
 
+def _has_pending_host_offload() -> bool:
+    global host_offload_event, _host_offload_tracked_event
+    if host_offload_event is None:
+        return False
+    if _host_offload_tracked_event is host_offload_event and not _host_offload_pending:
+        host_offload_event = None
+        _host_offload_tracked_event = None
+        return False
+    return True
+
+
 def _is_pending_host_offload(tensor: torch.Tensor) -> bool:
-    if host_offload_event is None or not tensor.is_cpu:
+    if not _has_pending_host_offload() or not tensor.is_cpu:
         return False
     if _host_offload_tracked_event is not host_offload_event:
         return True
@@ -157,7 +180,7 @@ def _get_precomputed_embedding(
     If some but not all have precomputed_embeddings, raise NotImplementedError.
     If none have precomputed_embeddings, return None.
     """
-    if host_offload_event is not None and any(
+    if _has_pending_host_offload() and any(
         isinstance(item.precomputed_embeddings, torch.Tensor)
         and _is_pending_host_offload(item.precomputed_embeddings)
         for item in items
@@ -339,8 +362,9 @@ def _move_items_to_device(
     data_embedding_func: DataEmbeddingFunc,
 ) -> None:
     """Wait for feature readiness and upload unless the encoder defers the move."""
+    has_offload = _has_pending_host_offload()
     if _can_skip_pre_embed_feature_move(data_embedding_func):
-        if host_offload_event is not None and any(
+        if has_offload and any(
             isinstance(item.feature, torch.Tensor)
             and _is_pending_host_offload(item.feature)
             for item in items
@@ -348,7 +372,7 @@ def _move_items_to_device(
             _synchronize_host_offload()
         return
 
-    if host_offload_event is None:
+    if not has_offload:
         for item in items:
             feature = item.feature
             if (

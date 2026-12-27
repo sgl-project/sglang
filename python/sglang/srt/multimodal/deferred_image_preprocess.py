@@ -1,19 +1,8 @@
 """Unified deferred GPU image preprocessing protocol.
 
-Instead of resizing, normalizing, and patchifying images eagerly in the
-tokenizer process on GPU 0 (and transporting inflated float/bf16 patch tensors
-through ``/dev/shm``), eligible processors stage raw ``uint8`` pixels plus a
-compact, msgpack-safe resize specification under ``DEFERRED_IMAGE_PREPROCESS_KEY``.
-The owning vision rank materializes the patch tensor on its own GPU only on a
-KV/ViT cache miss, right before the vision tower runs, and frees transient
-buffers immediately.
-
-Covered model families:
-- Qwen2-VL through Qwen3.6-VL and GLM-4.1V/4.5V/4.6V/5-Next/GLM-OCR via
-  ``DeferredTorchvisionResizeSpec`` (bit-exact ``mm.resize_rgb``).
-- DeepSeek-V4.1 via ``DeferredDeepseekV41ResizeSpec`` (opt-in via
-  ``SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=1``).
-- Kimi-K3 / K3.1 via ``KimiK3DeferredPreprocessing``.
+Eligible processors stage raw ``uint8`` pixels plus a compact, msgpack-safe
+resize spec under ``DEFERRED_IMAGE_PREPROCESS_KEY`` so the owning vision rank
+materializes patches on its own GPU only on a KV/ViT cache miss.
 """
 
 from __future__ import annotations
@@ -169,19 +158,7 @@ def should_defer_gpu_image_preprocess(
     use_cuda_kernel: bool = True,
     is_cuda_available: Optional[bool] = None,
 ) -> bool:
-    """Return whether deferring GPU image preprocessing is safe and reduces payload.
-
-    Deferral requires:
-    1. CPU feature transport (``mm_feature_transport == "cpu"``): GPU transports
-       (``cuda_ipc`` / ``cuda_vmm``) already keep features on GPU.
-    2. NVIDIA CUDA execution when ``use_cuda_kernel`` is True, and a CUDA
-       ``processor_device`` when provided (strictly respecting
-       ``--mm-preprocessing-device cpu`` and RL on-policy CPU forcing).
-    3. ``0 < raw_bytes <= processed_bytes``: staged raw ``uint8`` pixels never
-       exceed the transported processed payload (including lossless packed
-       ``uint8`` patches when packing applies), preventing ``/dev/shm`` or H2D
-       regressions.
-    """
+    """Defer only under CPU transport, NVIDIA CUDA, and ``0 < raw_bytes <= processed_bytes``."""
     if mm_feature_transport != "cpu":
         return False
     if use_cuda_kernel:
@@ -338,33 +315,24 @@ def materialize_deferred_torchvision_into(
     resize_rgb = get_kernel("mm.resize_rgb")
 
     if out.dtype in direct_dtypes and out.is_contiguous():
-        resize_rgb(
-            hwc,
-            spec.height,
-            spec.width,
-            filter=spec.resample_filter,
-            reference="torchvision",
-            pad=(spec.pad_bottom, spec.pad_right),
-            lut=lut,
-            patches=patches,
-            out=out,
-        )
+        dst = out
     else:
         kernel_dtype = torch.uint8 if lut is None else torch.float32
-        tmp = torch.empty(expected_shape, dtype=kernel_dtype, device=out.device)
-        resize_rgb(
-            hwc,
-            spec.height,
-            spec.width,
-            filter=spec.resample_filter,
-            reference="torchvision",
-            pad=(spec.pad_bottom, spec.pad_right),
-            lut=lut,
-            patches=patches,
-            out=tmp,
-        )
-        out.copy_(tmp)
-        del tmp
+        dst = torch.empty(expected_shape, dtype=kernel_dtype, device=out.device)
+    resize_rgb(
+        hwc,
+        spec.height,
+        spec.width,
+        filter=spec.resample_filter,
+        reference="torchvision",
+        pad=(spec.pad_bottom, spec.pad_right),
+        lut=lut,
+        patches=patches,
+        out=dst,
+    )
+    if dst is not out:
+        out.copy_(dst)
+        del dst
     del hwc, gpu_raw
 
 

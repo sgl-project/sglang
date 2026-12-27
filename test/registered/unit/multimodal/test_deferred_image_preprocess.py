@@ -5,6 +5,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 import asyncio
+import gc
 import io
 import unittest
 from concurrent.futures import Future
@@ -598,47 +599,42 @@ class TestQwenVLDeferredPreprocess(CustomTestCase):
         exact_ip = with_exact_gpu_image_preprocess(
             SimpleNamespace(image_processor=HfQwen2VLImageProcessor())
         ).image_processor
+
+        def plan(imgs, kw):
+            return plan_deferred_exact_gpu_images(
+                exact_ip,
+                imgs,
+                kw,
+                mm_feature_transport="cpu",
+                processor_device="cuda:0",
+                transport_dtype=torch.bfloat16,
+            )
+
         with patch(
             "sglang.srt.multimodal.deferred_image_preprocess.is_cuda", return_value=True
         ):
             images = [
-                _ramp_image(64, 96, "RGB"),
-                _ramp_image(64, 96, "RGBA"),
-                _ramp_image(64, 96, "L"),
-                _ramp_image(64, 96, "LA"),
-                _ramp_image(64, 96, "P"),
+                *(_ramp_image(64, 96, m) for m in ("RGB", "RGBA", "L", "LA", "P")),
                 torch.randint(0, 256, (3, 64, 96), dtype=torch.uint8),
-                torch.linspace(0, 1, 3 * 64 * 96).view(3, 64, 96),  # non-uint8
+                torch.linspace(0, 1, 3 * 64 * 96).view(3, 64, 96),
             ]
-
-            def plan(imgs, kw):
-                return plan_deferred_exact_gpu_images(
-                    exact_ip,
-                    imgs,
-                    kw,
-                    mm_feature_transport="cpu",
-                    processor_device="cuda:0",
-                    transport_dtype=torch.bfloat16,
-                )
-
             planned = plan(images, {})
             for idx in range(5):
-                self.assertIsNotNone(planned[idx])
                 tensor, _, spec = planned[idx]
-                self.assertEqual(tensor.dtype, torch.uint8)
-                self.assertEqual(tuple(tensor.shape), (64, 96, 3))
-                self.assertEqual(spec.layout, "hwc")
-            self.assertIsNotNone(planned[5])
+                self.assertEqual(
+                    (tensor.dtype, tuple(tensor.shape), spec.layout),
+                    (torch.uint8, (64, 96, 3), "hwc"),
+                )
             self.assertEqual(planned[5][2].layout, "chw")
             self.assertIsNone(planned[6])
             self.assertEqual(
                 plan(images[:1], {"resample": Image.Resampling.LANCZOS}), [None]
             )
-            no_norm = plan(images[:1], {"do_rescale": False, "do_normalize": False})
-            self.assertIsNotNone(no_norm[0])
-            self.assertIsNone(no_norm[0][2].lut_bytes)
-
-        # Subclasses with custom vision consumers opt out cleanly.
+            self.assertIsNone(
+                plan(images[:1], {"do_rescale": False, "do_normalize": False})[0][
+                    2
+                ].lut_bytes
+            )
         self.assertFalse(PaddleOCRVLImageProcessor.supports_deferred_image_preprocess)
         self.assertFalse(POINTSV15ChatProcessor.supports_deferred_image_preprocess)
 
@@ -654,18 +650,19 @@ class TestGlm4vDeferredPreprocess(CustomTestCase):
         mm_preprocessing_device: str = "auto",
         ip_kwargs: dict | None = None,
     ):
-        words = ["[UNK]", "[PAD]", "describe", "and", "click"]
-        specials = [
-            "<|image|>",
-            "<|video|>",
-            "<|begin_of_image|>",
-            "<|end_of_image|>",
-            "<|begin_of_video|>",
-            "<|end_of_video|>",
-        ]
         tok = _make_word_tokenizer(
-            {w: i for i, w in enumerate(words)},
-            specials,
+            {
+                w: i
+                for i, w in enumerate(["[UNK]", "[PAD]", "describe", "and", "click"])
+            },
+            [
+                "<|image|>",
+                "<|video|>",
+                "<|begin_of_image|>",
+                "<|end_of_image|>",
+                "<|begin_of_video|>",
+                "<|end_of_video|>",
+            ],
             "[UNK]",
             unk_token="[UNK]",
             pad_token="[PAD]",
@@ -1007,15 +1004,24 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
                         self.assertEqual(synced, [])
 
                     # Genuinely offloaded buffer read on CPU MUST synchronize once.
-                    offloaded_item = MultimodalDataItem(
-                        modality=Modality.VIDEO, feature=unrelated_video_cpu
-                    )
                     mm_schedule._move_items_to_device(
-                        [offloaded_item],
+                        [
+                            MultimodalDataItem(
+                                modality=Modality.VIDEO, feature=unrelated_video_cpu
+                            )
+                        ],
                         torch.device("cpu"),
                         dp_model.get_image_feature,
                     )
                     self.assertEqual(synced, ["sync"])
+                    self.assertIsNone(mm_schedule.host_offload_event)
+
+                    # Releasing the last tracked offloaded tensor clears host_offload_event.
+                    temp_offload = torch.zeros((2, 2), dtype=torch.bfloat16)
+                    mm_schedule.record_host_offload_event(fake_event, (temp_offload,))
+                    self.assertIs(mm_schedule.host_offload_event, fake_event)
+                    del temp_offload
+                    gc.collect()
                     self.assertIsNone(mm_schedule.host_offload_event)
                 finally:
                     mm_schedule.host_offload_event = None
