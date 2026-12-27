@@ -146,10 +146,30 @@ fn is_qwen4_template(template: &str) -> bool {
 pub(super) fn needs_unported_jinja_normalizer(template: &str) -> bool {
     is_qwen4_template(template)
         || (template.contains("reasoning_effort") && template.contains("[THINK]"))
-        || (template.contains("reasoning_effort")
-            && template.contains("reasoning_mode_token")
-            && template.contains("no_think"))
-        || (template.contains("low_effort") && template.contains("truncate_history_thinking"))
+}
+
+/// Model-specific effort normalizer selected by `template_detection.py` rule order.
+pub(super) fn detect_model_effort(template: &str) -> super::models::ModelEffort {
+    use super::models::{ModelEffort, hunyuan, nemotron};
+
+    if always_thinks(template)
+        || super::models::is_glm53(template)
+        || (template.contains("reasoning_effort") && template.contains("[THINK]"))
+        || is_qwen4_template(template)
+    {
+        return ModelEffort::Default;
+    }
+    if hunyuan::matches_template(template) {
+        return ModelEffort::Hunyuan;
+    }
+    let filters = DefaultFilters::parse(template);
+    if filters.is_some_and(|f| f.has("enable_thinking", false)) {
+        return ModelEffort::Default;
+    }
+    if nemotron::matches_template(template) {
+        return ModelEffort::Nemotron;
+    }
+    ModelEffort::Default
 }
 
 /// Evaluate `parser/template_detection.py::REASONING_MODE_RULES` in exact rule order.
