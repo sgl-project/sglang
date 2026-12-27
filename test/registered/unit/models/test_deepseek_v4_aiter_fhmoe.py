@@ -19,7 +19,7 @@ from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=15, stage="stage-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 pytestmark = pytest.mark.skipif(not is_hip(), reason="AITER FHMoE requires AMD ROCm")
 
