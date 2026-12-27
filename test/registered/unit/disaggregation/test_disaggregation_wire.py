@@ -2122,6 +2122,40 @@ class TestQwen4StateWire(unittest.TestCase):
             )
 
 
+class TestMambaStateSliceGeometry(unittest.TestCase):
+    def test_reject_incompatible_state_byte_layout(self):
+        """A TP slice must never read or write beyond either registered state row."""
+        geometry = dict(
+            src_item_len=32,
+            dst_item_len=16,
+            src_dim=4,
+            dst_dim=2,
+            outer_count=2,
+            src_attn_tp_size=1,
+            dst_attn_tp_size=2,
+            dst_tp_rank_in_group=1,
+            local_tp_rank_in_group=0,
+        )
+        self.assertEqual(
+            compute_mamba_state_slice_byte_blocks(**geometry),
+            [(8, 0, 8), (24, 8, 8)],
+        )
+        # Different state dtypes, non-integral row strides, or a slice that
+        # extends beyond the prefill row cannot be copied as raw byte ranges.
+        for mismatch in (
+            dict(dst_item_len=8),
+            dict(src_item_len=16),
+            dict(src_item_len=33),
+            dict(dst_item_len=17),
+            dict(dst_dim=3, dst_item_len=24),
+        ):
+            with (
+                self.subTest(mismatch=mismatch),
+                self.assertRaisesRegex(ValueError, "Mamba state.*layout"),
+            ):
+                compute_mamba_state_slice_byte_blocks(**(geometry | mismatch))
+
+
 class TestMooncakeDSAReplicatedStateTransfer(unittest.TestCase):
     """Deduplicate replicated DSA and DSA_TAIL sends across heterogeneous attn_tp."""
 

@@ -1560,8 +1560,16 @@ def compute_mamba_state_slice_byte_blocks(
             return []
         return [(0, 0, src_item_len)]
 
-    src_bytes_per_dim = src_item_len // (src_dim * outer_count)
-    dst_bytes_per_dim = dst_item_len // (dst_dim * outer_count)
+    if min(src_dim, dst_dim, outer_count) <= 0:
+        raise ValueError("Invalid Mamba state slice layout dimensions")
+    src_bytes_per_dim, src_remainder = divmod(src_item_len, src_dim * outer_count)
+    dst_bytes_per_dim, dst_remainder = divmod(dst_item_len, dst_dim * outer_count)
+    if src_remainder or dst_remainder or src_bytes_per_dim != dst_bytes_per_dim:
+        raise ValueError(
+            "Mamba state byte layout mismatch: "
+            f"src=({src_item_len}, {src_dim}), dst=({dst_item_len}, {dst_dim}), "
+            f"outer_count={outer_count}"
+        )
     logical_blocks = compute_mamba_state_slice_blocks(
         src_dim=src_dim,
         dst_dim=dst_dim,
@@ -1571,6 +1579,18 @@ def compute_mamba_state_slice_byte_blocks(
         local_tp_rank_in_group=local_tp_rank_in_group,
         conv_shard_groups=conv_shard_groups,
     )
+    if any(
+        src_start < 0
+        or dst_start < 0
+        or num_dims < 0
+        or src_start + num_dims > src_dim
+        or dst_start + num_dims > dst_dim
+        for src_start, dst_start, num_dims in logical_blocks
+    ):
+        raise ValueError(
+            "Mamba state slice layout exceeds registered dimensions: "
+            f"src_dim={src_dim}, dst_dim={dst_dim}, blocks={logical_blocks}"
+        )
 
     blocks = []
     for outer_idx in range(outer_count):
