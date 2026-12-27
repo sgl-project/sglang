@@ -21,6 +21,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 import torch
+from torch.distributed.tensor import DTensor, distribute_tensor
 
 from sglang.multimodal_gen.runtime.layers.linear import (
     LinearMethodBase,
@@ -173,20 +174,46 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
             layer.register_parameter(scale_name, scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        # Diffusion models use single-partition layers (no TP, no fused QKV),
-        # so we just take the max scale directly without the
-        # dequantize-requantize round-trip that the LLM path does (which
-        # requires CUDA kernels that are unavailable during CPU-phase loading).
-        max_w_scale = layer.weight_scale.max()
+        weight = layer.weight.data
+        scales = layer.weight_scale.data
+        if isinstance(scales, DTensor):
+            scales = scales.full_tensor()
+        scales = scales.reshape(-1)
+
+        if scales.numel() not in (1, len(layer.logical_widths)):
+            raise ValueError(
+                f"Expected 1 or {len(layer.logical_widths)} FP8 weight_scale "
+                f"entries, got {scales.numel()}."
+            )
+        if not bool((torch.isfinite(scales) & (scales > 0)).all()):
+            if bool((scales == torch.finfo(torch.float32).min).any()):
+                raise ValueError("Missing FP8 weight_scale for one or more shards.")
+            raise ValueError("FP8 weight_scale values must be finite and positive.")
+
+        has_shard_scales = scales.numel() == len(layer.logical_widths) > 1
+        if self.cutlass_fp8_supported:
+            # CUTLASS accepts per-channel scales; keep each shard's bytes and scale.
+            weight_scale = convert_to_channelwise(
+                scales if has_shard_scales else scales[0], layer.logical_widths
+            )
+        else:
+            weight_scale = scales.max()
+            if has_shard_scales and bool((scales != weight_scale).any()):
+                # Requantize in fp32 so CPU-phase loading needs no CUDA kernels.
+                scale_ratio = convert_to_channelwise(
+                    scales / weight_scale, layer.logical_widths
+                )
+                if isinstance(weight, DTensor):
+                    scale_ratio = distribute_tensor(
+                        scale_ratio, weight.device_mesh, weight.placements
+                    )
+                weight = weight.to(torch.float32).mul_(scale_ratio).to(weight.dtype)
 
         # Transpose weight to [in, out] column-major layout for
         # apply_fp8_linear / CUTLASS fp8_scaled_mm. Do not call .contiguous();
         # the kernel requires column-major stride.
-        layer.weight = torch.nn.Parameter(layer.weight.data.t(), requires_grad=False)
-
-        if self.cutlass_fp8_supported:
-            max_w_scale = convert_to_channelwise(max_w_scale, layer.logical_widths)
-        layer.weight_scale = torch.nn.Parameter(max_w_scale, requires_grad=False)
+        layer.weight = torch.nn.Parameter(weight.t(), requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(weight_scale, requires_grad=False)
         layer.input_scale = torch.nn.Parameter(
             layer.input_scale.max(), requires_grad=False
         )

@@ -171,6 +171,9 @@ def nemotron_diffusion_step(
 __all__ = ["argmax", "cake_softmax", "nemotron_diffusion_step", "softmax"]
 
 
+register_op("sampling.clover_penalty", KernelBackend.TRITON, spec.CUDA_ONLY)
+
+
 # Migrated from srt/layers/utils/hash.py (RFC #29630, Phase 2.5).
 register_op("sampling.murmur_hash32", KernelBackend.TRITON, module="murmur_hash")
 
