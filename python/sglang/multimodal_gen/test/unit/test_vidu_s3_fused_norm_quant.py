@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Vidu S3 fused norm+INT8-quantize kernels, condition KV cache, and StepKV BCG."""
 
 from __future__ import annotations
 
@@ -175,6 +174,13 @@ def test_vidu_refiner_norm_and_residual_quantize_parity(
     )
 
 
+def _init_int8_weights(module, *, limit, scale):
+    for layer in module.modules():
+        if isinstance(layer, Int8Linear):
+            layer.weight.random_(-limit, limit)
+            layer.weight_scale.copy_(torch.rand_like(layer.weight_scale) * scale + 1e-3)
+
+
 def test_int8_linear_and_gated_mlp_forward_quantized_exact():
     torch.manual_seed(2)
     device = torch.device("cuda")
@@ -182,23 +188,9 @@ def test_int8_linear_and_gated_mlp_forward_quantized_exact():
     x = torch.randn(1, m, hidden, device=device, dtype=torch.bfloat16)
 
     lin = Int8Linear(hidden, hidden, group_size=64, bias=False).to(device)
-    lin.weight.copy_(
-        torch.randint(-120, 120, lin.weight.shape, device=device, dtype=torch.int8)
-    )
-    lin.weight_scale.copy_(
-        torch.rand(lin.weight_scale.shape, device=device) * 0.02 + 1e-3
-    )
     mlp = GatedMLP(hidden, ffn, quantized=True, dtype=torch.bfloat16).to(device)
-    for layer in (mlp.linear_fc1, mlp.linear_fc2):
-        layer.weight.copy_(
-            torch.randint(
-                -120, 120, layer.weight.shape, device=device, dtype=torch.int8
-            )
-        )
-        layer.weight_scale.copy_(
-            torch.rand(layer.weight_scale.shape, device=device) * 0.02 + 1e-3
-        )
     container = torch.nn.ModuleList([lin, mlp])
+    _init_int8_weights(container, limit=120, scale=0.02)
     prepare_int8_weights(container, device)
 
     q_lin, s_lin = quantize_rows(
@@ -218,19 +210,20 @@ def test_int8_linear_and_gated_mlp_forward_quantized_exact():
     )
     assert torch.equal(mlp(x), mlp.forward_quantized(q_mlp, s_mlp, x.shape))
 
-    # Also test int8_linear_from_quantized directly with row-major scales
     out_from_q = int8_linear_from_quantized(
         q_lin, s_lin, lin.weight, lin.weight_scale, torch.bfloat16
     )
     assert torch.equal(out_from_q.view_as(x), lin(x))
 
 
-def test_refiner_final_layer_and_cross_block_parity():
+@pytest.fixture
+def forward_context():
     with set_forward_context(0, None, None):
-        _run_refiner_final_layer_and_cross_block_parity()
+        yield
 
 
-def _run_refiner_final_layer_and_cross_block_parity():
+@pytest.mark.usefixtures("forward_context")
+def test_refiner_final_layer_and_cross_block_parity():
     torch.manual_seed(3)
     device = torch.device("cuda")
     hidden, heads, ffn, channels = 512, 4, 256, 48
@@ -242,16 +235,7 @@ def _run_refiner_final_layer_and_cross_block_parity():
             for _ in range(2)
         ]
     )
-    for m in blocks.modules():
-        if isinstance(m, Int8Linear):
-            m.weight.copy_(
-                torch.randint(
-                    -100, 100, m.weight.shape, device=device, dtype=torch.int8
-                )
-            )
-            m.weight_scale.copy_(
-                torch.rand(m.weight_scale.shape, device=device) * 0.01 + 1e-3
-            )
+    _init_int8_weights(blocks, limit=100, scale=0.01)
     prepare_int8_weights(blocks, device)
     embeddings = (
         torch.randn(1, hidden, device=device, dtype=torch.bfloat16),
@@ -307,12 +291,8 @@ def _run_refiner_final_layer_and_cross_block_parity():
     torch.testing.assert_close(out_cb.float(), out_std.float(), atol=5e-2, rtol=5e-2)
 
 
+@pytest.mark.usefixtures("forward_context")
 def test_mini_prepare_conditions_kv_cache_bit_exact():
-    with set_forward_context(0, None, None):
-        _run_mini_prepare_conditions_kv_cache_bit_exact()
-
-
-def _run_mini_prepare_conditions_kv_cache_bit_exact():
     torch.manual_seed(4)
     device = torch.device("cuda")
     hidden, heads, ffn = 256, 4, 128
@@ -329,7 +309,6 @@ def _run_mini_prepare_conditions_kv_cache_bit_exact():
         torch.randn(1, hidden, device=device, dtype=torch.bfloat16) for _ in range(4)
     )
     blk.precompute_adaln(embeddings)
-    # Disable fused ops so prepare_conditions matches exact reference bit-for-bit.
     toggle_quality_fusions([blk], "exact")
 
     cap = torch.randn(9, hidden, device=device, dtype=torch.bfloat16)
@@ -367,12 +346,8 @@ def _run_mini_prepare_conditions_kv_cache_bit_exact():
     assert cond_cached.reference is cond_uncached.reference
 
 
+@pytest.mark.usefixtures("forward_context")
 def test_editing_step_kv_buf_bit_exact():
-    with set_forward_context(0, None, None):
-        _run_editing_step_kv_buf_bit_exact()
-
-
-def _run_editing_step_kv_buf_bit_exact():
     torch.manual_seed(5)
     device = torch.device("cuda")
     hidden, heads, ffn = 256, 4, 128
@@ -456,7 +431,7 @@ def _run_editing_step_kv_buf_bit_exact():
     assert torch.equal(buf.key, sk_ref.key)
     assert torch.equal(buf.value, sk_ref.value)
 
-    # Step 1 reusing buf vs reusing sk_ref must also be bit-identical
+    # Reuse the same buffers on the second editing step.
     target2 = torch.randn_like(target)
     t1_ref, _, kv1_ref, _, _ = blk.forward_editing(
         target2,
