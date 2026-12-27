@@ -1865,6 +1865,14 @@ def _checkpoint_shard_rank() -> int:
     return parallel.pp_rank * parallel.tp_size + parallel.tp_rank
 
 
+def _processed_mxfp4_linear_layout(model: nn.Module) -> Optional[str]:
+    from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
+        processed_mxfp4_linear_layout,
+    )
+
+    return processed_mxfp4_linear_layout(model)
+
+
 class ShardedStateLoader(BaseModelLoader):
     """
     Model loader that directly loads each worker's model state dict, which
@@ -1874,6 +1882,8 @@ class ShardedStateLoader(BaseModelLoader):
     """
 
     DEFAULT_PATTERN = "model-rank-{rank}-part-{part}.safetensors"
+    # safetensors metadata key: layout of the processed Quark MXFP4 linears.
+    FP4_LAYOUT_KEY = "rocm_fp4_gemm_layout"
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
@@ -2033,8 +2043,11 @@ class ShardedStateLoader(BaseModelLoader):
         skipped_vision_prefixes = _skipped_vision_weight_prefixes(
             model, model_config, state_dict
         )
+        fp4_layout = _processed_mxfp4_linear_layout(model)
         for path in filepaths:
             with safe_open(path, framework="pt") as f:
+                if fp4_layout is not None:
+                    self._check_fp4_layout(path, f.metadata(), fp4_layout)
                 for key in f.keys():  # noqa: SIM118
                     if skipped_vision_prefixes and key.startswith(
                         skipped_vision_prefixes
@@ -2109,6 +2122,32 @@ class ShardedStateLoader(BaseModelLoader):
             dst.narrow(split_dim, 0, src.shape[split_dim]).copy_(src)
 
     @staticmethod
+    def _check_fp4_layout(
+        path: str, metadata: Optional[Dict[str, str]], expected: str
+    ) -> None:
+        """Refuse processed Quark MXFP4 linear weights saved in another layout.
+        Between "triton" and "aiter" the bytes would load without an error and
+        give wrong results."""
+        saved = (metadata or {}).get(ShardedStateLoader.FP4_LAYOUT_KEY)
+        # Files saved before the marker existed hold the default layout:
+        # row-major, or bf16 on gfx1250. Only "aiter" has row-major's shapes and
+        # dtypes, so only it can load them silently wrong.
+        if saved == expected or (saved is None and expected != "aiter"):
+            return
+        how = {
+            "aiter": "--fp4-gemm-backend aiter",
+            "triton": "--fp4-gemm-backend triton or auto",
+            "bf16": "on gfx1250, which runs MXFP4 linears in bf16",
+        }
+        raise ValueError(
+            f"{path} holds Quark MXFP4 linear weights processed for the "
+            f"'{saved or 'triton (no layout marker)'}' layout, but this server "
+            f"prepares the '{expected}' layout. Load it as it was saved "
+            f"({how.get(saved or 'triton', saved)}), or save it again with "
+            f"the current settings."
+        )
+
+    @staticmethod
     def save_model(
         model: torch.nn.Module,
         path: str,
@@ -2123,6 +2162,12 @@ class ShardedStateLoader(BaseModelLoader):
         part_idx = 0
         total_size = 0
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
+        fp4_layout = _processed_mxfp4_linear_layout(model)
+        metadata = (
+            None
+            if fp4_layout is None
+            else {ShardedStateLoader.FP4_LAYOUT_KEY: fp4_layout}
+        )
         state_dict_part: Dict[str, torch.Tensor] = {}
         for key, tensor in state_dict.items():
             param_size = tensor.nelement() * tensor.element_size()
@@ -2131,6 +2176,7 @@ class ShardedStateLoader(BaseModelLoader):
                 save_file(
                     state_dict_part,
                     os.path.join(path, filename),
+                    metadata=metadata,
                 )
                 part_idx += 1
                 total_size = 0
@@ -2142,6 +2188,7 @@ class ShardedStateLoader(BaseModelLoader):
             save_file(
                 state_dict_part,
                 os.path.join(path, filename),
+                metadata=metadata,
             )
 
 

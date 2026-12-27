@@ -2,7 +2,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -759,6 +759,173 @@ class TestModelOptFp8ProcessedShards(CustomTestCase):
                 state[key] = state[key][:, :, :-1].contiguous()
                 with self.assertRaisesRegex(ValueError, "processed shard shape"):
                     self._load(model, state)
+
+
+class TestQuarkMxfp4ProcessedShards(CustomTestCase):
+    """Processed Quark MXFP4 linears are row-major for the Triton GEMM and
+    preshuffled for AITER's gemm_a4w4, with the same shapes and dtypes, so a
+    sharded_state checkpoint saved under one --fp4-gemm-backend must not load
+    under the other."""
+
+    N, K = 256, 512  # eligible for the AITER layout
+
+    def setUp(self):
+        from sglang.srt.layers.quantization import fp4_utils
+
+        saved = fp4_utils.FP4_GEMM_RUNNER_BACKEND
+        self.addCleanup(setattr, fp4_utils, "FP4_GEMM_RUNNER_BACKEND", saved)
+        self.directory = self.enterContext(tempfile.TemporaryDirectory())
+
+    def _rocm(self, backend):
+        """Process like gfx950 under ``backend``; the weight shuffle is a stand-in
+        permutation, since AITER is not installed here."""
+        from sglang.srt.layers.quantization import fp4_utils
+        from sglang.srt.layers.quantization.quark.schemes import quark_w4a4_mxfp4
+
+        fp4_utils.FP4_GEMM_RUNNER_BACKEND = backend
+        stack = ExitStack()
+        stack.enter_context(patch.object(quark_w4a4_mxfp4, "_is_hip", True))
+        stack.enter_context(
+            patch.object(
+                quark_w4a4_mxfp4, "_dequant_linear_to_bf16", return_value=False
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                quark_w4a4_mxfp4,
+                "shuffle_weight",
+                side_effect=lambda w, layout: w.flip(-1).contiguous(),
+                create=True,
+            )
+        )
+        return stack
+
+    def _model(self, backend):
+        from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
+            QuarkW4A4MXFP4,
+        )
+
+        with self._rocm(backend):
+            model = torch.nn.Module()
+            proj = model.proj = torch.nn.Module()
+            n, k = self.N, self.K
+            weight = (torch.arange(n * k // 2) % 251).to(torch.uint8)
+            scale = (torch.arange(n * k // 32) % 113 + 7).to(torch.uint8)
+            proj.weight = torch.nn.Parameter(weight.view(n, k // 2), False)
+            proj.weight_scale = torch.nn.Parameter(scale.view(n, k // 32), False)
+            proj.scheme = QuarkW4A4MXFP4({}, {})
+            proj.quant_method = SimpleNamespace(
+                process_weights_after_loading=proj.scheme.process_weights_after_loading
+            )
+        return model
+
+    def _save(self, backend):
+        """A checkpoint of a model processed under ``backend``."""
+        from sglang.srt.runtime_context import get_parallel
+
+        model = self._model(backend)
+        with self._rocm(backend):
+            model.proj.quant_method.process_weights_after_loading(model.proj)
+        with get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0):
+            loader_mod.ShardedStateLoader.save_model(model, self.directory)
+        return model
+
+    def _load(self, backend):
+        from sglang.srt.runtime_context import get_parallel
+
+        model = self._model(backend)
+        config = SimpleNamespace(
+            model_path=self.directory,
+            revision=None,
+            dtype=torch.bfloat16,
+            quantization="quark",
+            is_lm_only=False,
+        )
+        loader = loader_mod.ShardedStateLoader(
+            LoadConfig(load_format=LoadFormat.SHARDED_STATE)
+        )
+        with (
+            self._rocm(backend),
+            get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0),
+            patch.object(loader_mod, "_get_quantization_config", return_value=None),
+            patch.object(loader_mod, "_initialize_model", return_value=model),
+        ):
+            return loader.load_model(
+                model_config=config, device_config=SimpleNamespace(device="cpu")
+            )
+
+    def _marker(self):
+        path = os.path.join(self.directory, "model-rank-0-part-0.safetensors")
+        with safetensors.safe_open(path, framework="pt") as f:
+            return (f.metadata() or {}).get("rocm_fp4_gemm_layout")
+
+    def test_same_backend_round_trips_the_processed_bytes(self):
+        from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
+
+        for backend, layout, preshuffled in (
+            (Fp4GemmRunnerBackend.TRITON, "triton", False),
+            (Fp4GemmRunnerBackend.AITER, "aiter", True),
+        ):
+            with self.subTest(backend=backend):
+                saved = self._save(backend)
+                self.assertEqual(self._marker(), layout)
+                loaded = self._load(backend)
+                self.assertEqual(loaded.proj.use_aiter_asm_fp4_gemm, preshuffled)
+                for name in ("weight", "weight_scale"):
+                    torch.testing.assert_close(
+                        getattr(loaded.proj, name),
+                        getattr(saved.proj, name),
+                        rtol=0,
+                        atol=0,
+                    )
+
+    def test_backend_switch_is_refused(self):
+        """Triton -> AITER and AITER -> Triton would copy the bytes unchanged."""
+        from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
+
+        triton, aiter = Fp4GemmRunnerBackend.TRITON, Fp4GemmRunnerBackend.AITER
+        for saved, loaded, message in (
+            (triton, aiter, "'triton' layout, but this server prepares the 'aiter'"),
+            (aiter, triton, "'aiter' layout, but this server prepares the 'triton'"),
+            (aiter, Fp4GemmRunnerBackend.AUTO, "prepares the 'triton'"),
+        ):
+            with self.subTest(saved=saved, loaded=loaded):
+                self._save(saved)
+                with self.assertRaisesRegex(ValueError, message):
+                    self._load(loaded)
+
+    def test_unmarked_shards_load_only_as_row_major(self):
+        """Shards saved before the marker hold the default row-major layout."""
+        from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
+
+        saved = self._model(Fp4GemmRunnerBackend.TRITON)
+        safetensors.torch.save_file(
+            {k: v.contiguous() for k, v in saved.state_dict().items()},
+            os.path.join(self.directory, "model-rank-0-part-0.safetensors"),
+        )
+        loaded = self._load(Fp4GemmRunnerBackend.TRITON)
+        torch.testing.assert_close(
+            loaded.proj.weight, saved.proj.weight, rtol=0, atol=0
+        )
+        with self.assertRaisesRegex(ValueError, "no layout marker"):
+            self._load(Fp4GemmRunnerBackend.AITER)
+
+    def test_layout_follows_the_processed_layers(self):
+        from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
+        from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
+            processed_mxfp4_linear_layout,
+        )
+
+        self.assertIsNone(processed_mxfp4_linear_layout(torch.nn.Linear(4, 4)))
+        model = self._model(Fp4GemmRunnerBackend.AITER)
+        model.proj.dequantized_bf16 = True
+        self.assertEqual(processed_mxfp4_linear_layout(model), "bf16")
+        # AITER leaves narrow layers row-major; none preshuffled is "triton".
+        self.N = 96
+        narrow = self._save(Fp4GemmRunnerBackend.AITER)
+        self.assertFalse(narrow.proj.use_aiter_asm_fp4_gemm)
+        self.assertEqual(self._marker(), "triton")
+        self._load(Fp4GemmRunnerBackend.TRITON)
 
 
 class TestGGUFConfigIsolation(CustomTestCase):

@@ -1004,6 +1004,28 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
         return y.view(*output_shape) if output_shape is not None else y
 
 
+def processed_mxfp4_linear_layout(model: torch.nn.Module) -> Optional[str]:
+    """Layout of the processed Quark MXFP4 linear weights in ``model``.
+
+    ``process_weights_after_loading`` keeps them row-major for the Triton GEMM
+    ("triton"), preshuffles the eligible layers for AITER's gemm_a4w4 ("aiter")
+    or expands them to bf16 on gfx1250 ("bf16"). "triton" and "aiter" have the
+    same shapes and dtypes, so saved processed weights must record which one
+    they hold. None if the model has no Quark MXFP4 linear layer.
+    """
+    layouts = set()
+    for module in model.modules():
+        if not isinstance(getattr(module, "scheme", None), QuarkW4A4MXFP4):
+            continue
+        if getattr(module, "dequantized_bf16", False):
+            layouts.add("bf16")
+        elif getattr(module, "use_aiter_asm_fp4_gemm", False):
+            layouts.add("aiter")
+        else:
+            layouts.add("triton")
+    return next((x for x in ("bf16", "aiter", "triton") if x in layouts), None)
+
+
 class AiterMxfp4OnlineLinearMethod(LinearMethodBase):
     """MXFP4 GEMM for a loaded BF16 linear that ``quantize_`` converts once.
 
