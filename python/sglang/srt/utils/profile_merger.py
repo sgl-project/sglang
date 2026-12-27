@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, TextIO, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -51,35 +51,44 @@ class ProfileMerger:
 
         logger.info(f"Found {len(trace_files)} trace files to merge")
 
-        merged_trace = {"traceEvents": []}
+        metadata = {}
         all_device_properties = []
+        total_events = 0
+        with gzip.open(self.merged_trace_path, "wt", encoding="utf-8") as f:
+            f.write('{"traceEvents": [')
+            for trace_file in sorted(trace_files, key=self._get_rank_sort_key):
+                rank_info = self._extract_rank_info(trace_file)
+                logger.info(f"Processing {trace_file} with rank info: {rank_info}")
+                output = self._handle_file(trace_file, rank_info)
+                total_events += self._write_events(
+                    f, output.pop("traceEvents"), has_previous=total_events > 0
+                )
 
-        for trace_file in sorted(trace_files, key=self._get_rank_sort_key):
-            rank_info = self._extract_rank_info(trace_file)
-            logger.info(f"Processing {trace_file} with rank info: {rank_info}")
+                all_device_properties.extend(output.pop("deviceProperties", []))
+                for key, value in output.items():
+                    metadata.setdefault(key, value)
 
-            output = self._handle_file(trace_file, rank_info)
+            f.write("]")
+            if all_device_properties:
+                metadata["deviceProperties"] = all_device_properties
+            for key, value in metadata.items():
+                f.write(f", {json.dumps(key)}: {json.dumps(value)}")
+            f.write("}")
 
-            merged_trace["traceEvents"].extend(output["traceEvents"])
-
-            if "deviceProperties" in output:
-                all_device_properties.extend(output["deviceProperties"])
-                del output["deviceProperties"]
-
-            for key, value in output.items():
-                if key != "traceEvents" and key not in merged_trace:
-                    merged_trace[key] = value
-
-        if all_device_properties:
-            merged_trace["deviceProperties"] = all_device_properties
-
-        with gzip.open(self.merged_trace_path, "wb") as f:
-            f.write(json.dumps(merged_trace).encode("utf-8"))
-
-        logger.info(f"Merged profile saved to: {self.merged_trace_path}")
-        logger.info(f"Total events merged: {len(merged_trace['traceEvents'])}")
+        logger.info(f"Merged trace saved to: {self.merged_trace_path}")
+        logger.info(f"Total events merged: {total_events}")
 
         return self.merged_trace_path
+
+    @staticmethod
+    def _write_events(f: TextIO, events: List[Dict], *, has_previous: bool) -> int:
+        # Strip only the outer array brackets so batches share one JSON array.
+        batch_size = 4096
+        for start in range(0, len(events), batch_size):
+            if has_previous or start:
+                f.write(", ")
+            f.write(json.dumps(events[start : start + batch_size])[1:-1])
+        return len(events)
 
     def _discover_trace_files(self) -> List[str]:
         """Discover trace files matching profile_id (supports TP/DP/PP/EP formats)."""
