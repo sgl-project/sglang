@@ -10,11 +10,6 @@ from sglang.srt.hardware_backend.cpu.quantization.gptq_kernels import (
     GPTQIntelAMXMoEKernel,
 )
 from sglang.srt.layers.moe import MoeRunnerConfig
-from sglang.srt.layers.parameter import (
-    GroupQuantScaleParameter,
-    PackedvLLMParameter,
-    RowvLLMParameter,
-)
 from sglang.srt.layers.utils.common import set_weight_attrs
 
 from .gptq_linear import GPTQLinearScheme
@@ -68,83 +63,32 @@ class GPTQIntelAMXLinearScheme(GPTQLinearScheme):
         **kwargs,
     ):
         _check_cpu_amx_support(self.quant_config)
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            params_dtype,
+            weight_loader,
+            **kwargs,
+        )
 
-        if input_size_per_partition % self.quant_config.group_size != 0:
-            raise ValueError(
-                "The input size is not aligned with the quantized "
-                "weight shape. This can be caused by too large "
-                "tensor parallel size."
-            )
-        output_size_per_partition = sum(output_partition_sizes)
-        if output_size_per_partition % self.quant_config.pack_factor.numerator != 0:
-            raise ValueError(
-                "The output size is not aligned with the quantized "
-                "weight shape. This can be caused by too large "
-                "tensor parallel size."
-            )
+    def _is_output_aligned(self, output_partition_sizes: list[int]) -> bool:
+        # Only qzeros packs output channels. Symmetric INT4 regenerates it at load time.
+        if self.quant_config.weight_bits == 4 and self.quant_config.is_sym:
+            return True
 
-        if self.quant_config.group_size != -1:
-            group_size = self.quant_config.group_size
-        else:
+        pack_factor = self.quant_config.pack_factor.numerator
+        return all(size % pack_factor == 0 for size in output_partition_sizes)
+
+    def _scale_and_zero_layout(
+        self, input_size: int, input_size_per_partition: int
+    ) -> tuple[int, int]:
+        # AMX always uses grouped scales and zero points, even for unsharded weights.
+        group_size = self.quant_config.group_size
+        if group_size == -1:
             group_size = input_size
-
-        scale_and_zero_size = input_size_per_partition // group_size
-
-        qweight = PackedvLLMParameter(
-            data=torch.empty(
-                input_size_per_partition // self.quant_config.pack_factor,
-                output_size_per_partition,
-                dtype=torch.int32,
-            ),
-            input_dim=0,
-            output_dim=1,
-            packed_dim=0,
-            packed_factor=self.quant_config.pack_factor,
-            weight_loader=weight_loader,
-        )
-
-        g_idx = RowvLLMParameter(
-            data=torch.tensor(
-                [
-                    i // self.quant_config.group_size
-                    for i in range(input_size_per_partition)
-                ],
-                dtype=torch.int32,
-            ),
-            input_dim=0,
-            weight_loader=weight_loader,
-        )
-        qzeros_args = {
-            "data": torch.empty(
-                scale_and_zero_size,
-                output_size_per_partition // self.quant_config.pack_factor,
-                dtype=torch.int32,
-            ),
-            "weight_loader": weight_loader,
-        }
-        weight_scale_args = {
-            "data": torch.empty(
-                scale_and_zero_size,
-                output_size_per_partition,
-                dtype=params_dtype,
-            ),
-            "weight_loader": weight_loader,
-        }
-        scales = GroupQuantScaleParameter(
-            output_dim=1, input_dim=0, **weight_scale_args
-        )
-        qzeros = PackedvLLMParameter(
-            input_dim=0,
-            output_dim=1,
-            packed_dim=1,
-            packed_factor=self.quant_config.pack_factor,
-            **qzeros_args,
-        )
-
-        layer.register_parameter("qweight", qweight)
-        layer.register_parameter("g_idx", g_idx)
-        layer.register_parameter("qzeros", qzeros)
-        layer.register_parameter("scales", scales)
+        return input_size_per_partition // group_size, 0
 
 
 class GPTQIntelAMXMoEScheme(GPTQMoESchemeBase):

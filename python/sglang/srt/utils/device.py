@@ -117,7 +117,6 @@ __all__ = [
     "is_gfx95_supported",
     "is_gfx942_supported",
     "is_gfx115_supported",
-    "use_gfx115_kernels",
     "is_gfx1250_supported",
     "get_hip_version",
     "get_nvidia_driver_version",
@@ -488,7 +487,23 @@ def get_available_gpu_memory(
             # memory metric instead.
             free_gpu_memory = psutil.virtual_memory().available
         else:
-            free_gpu_memory, _ = torch.cuda.mem_get_info(gpu_id)
+            free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info(gpu_id)
+            if is_hip():
+                # ROCm/KFD accounting can be corrupted so that mem_get_info()
+                # reports MORE free than physically exists: registering the same
+                # GPU buffer as an RDMA MR (ibv_reg_mr / PeerDirect) across
+                # multiple NICs makes KFD under-count used memory by one buffer
+                # per extra NIC, inflating "free" (and underflowing "used").
+                # Downstream KV-pool sizing then over-allocates and OOMs.
+                # Cap free at a physically-sound upper bound: total minus what
+                # this process has actually allocated via torch. This clamps the
+                # inflated value without affecting a healthy driver, where
+                # free <= total - allocated already holds.
+                used_memory = float(torch.cuda.memory_allocated(gpu_id))
+                free_gpu_memory = min(
+                    float(free_gpu_memory),
+                    max(0.0, float(total_gpu_memory) - used_memory),
+                )
 
     elif device == "mlu":
         num_gpus = torch.mlu.device_count()
@@ -917,6 +932,28 @@ def local_worker_gpu_id(
         + ((pp_rank % pp_size_per_node) * tp_size_per_node)
         + (tp_rank % tp_size_per_node) * gpu_id_step
     )
+
+
+def local_worker_rank_ranges(
+    nnodes: int, node_rank: int, pp_size: int, tp_size: int
+) -> Tuple[range, range, int, int]:
+    """The PP and TP ranks the launcher places on `node_rank`, as
+    (pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node)."""
+    pp_size_per_node = max(pp_size // nnodes, 1)
+    nnodes_per_pp_rank = max(nnodes // pp_size, 1)
+    pp_rank_range = range(
+        pp_size_per_node * (node_rank // nnodes_per_pp_rank),
+        pp_size_per_node * (node_rank // nnodes_per_pp_rank + 1),
+    )
+
+    nnodes_per_tp_group = nnodes_per_pp_rank
+    tp_size_per_node = tp_size // nnodes_per_tp_group
+    tp_rank_range = range(
+        tp_size_per_node * (node_rank % nnodes_per_tp_group),
+        tp_size_per_node * (node_rank % nnodes_per_tp_group + 1),
+    )
+
+    return pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node
 
 
 def get_device_sm(device_id: Optional[int] = None):
@@ -1484,15 +1521,6 @@ def is_gfx115_supported():
 
 
 @lru_cache(maxsize=1)
-def use_gfx115_kernels() -> bool:
-    """gfx115x and the gfx115x kernels not turned off (``SGLANG_DISABLE_GFX115_KERNELS``);
-    read once."""
-    from sglang.srt.environ import envs
-
-    return is_gfx115_supported() and not envs.SGLANG_DISABLE_GFX115_KERNELS.get()
-
-
-@lru_cache(maxsize=1)
 def is_gfx1250_supported():
     """
     Returns whether the current platform is AMD RDNA4 (gfx1250).
@@ -1594,9 +1622,13 @@ def parse_lscpu_topology():
         raise RuntimeError(f"Unexpected error running 'lscpu': {e}")
 
     cpu_info = []
+    has_l3 = False
     for line in output.splitlines():
         # Parse only data lines (skip comments)
         if line.startswith("#"):
+            # The column header ends in L3 only when lscpu lists one; some hosts stop at L2.
+            if line.startswith("# CPU,"):
+                has_l3 = line.rstrip().endswith("L3")
             continue
         parts = line.split(",")
         numa_parts = parts[:4]  # CPU, Core, Socket, Node
@@ -1606,7 +1638,7 @@ def parse_lscpu_topology():
         # 5 elements expected: [cpu, core, socket, node, L3]
         for p in numa_parts:
             line_info.append(int(p) if p.isdigit() else 0)
-        l3_cache_index = int(cache_parts[-1]) if cache_parts[-1] else 0
+        l3_cache_index = int(cache_parts[-1]) if has_l3 and cache_parts[-1] else 0
         line_info.append(l3_cache_index)
         cpu_info.append(line_info)
 

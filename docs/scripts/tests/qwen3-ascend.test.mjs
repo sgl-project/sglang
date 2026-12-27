@@ -102,19 +102,12 @@ test('a stale BF16 235B URL resolves to an offered single-node recipe', () => {
   assert.ok(findCell(config.cells, selection));
 });
 
-test('the separate GPU selector retains its default B200 BF16 command', () => {
-  const gpuSource = readSnippet('autoregressive/qwen3-deployment.jsx');
-  const hooksStart = gpuSource.indexOf('  const [values, setValues]');
-  const commandStart = gpuSource.indexOf('  const generateCommand =');
-  const commandEnd = gpuSource.indexOf('  const displayOptions =', commandStart);
-  assert.ok(hooksStart > 0 && commandStart > hooksStart && commandEnd > commandStart);
-  const setup = gpuSource.slice(0, hooksStart).replace(/^export /, '');
-  const { values, command } = new Function(`${setup}
-    const values = getInitialState();
-    ${gpuSource.slice(commandStart, commandEnd)}
-    return { values, command: generateCommand() };
-    }; return Qwen3Deployment();`)();
-  assert.equal(values.hardware, 'b200');
+test('the separate GPU selector retains its default B200 BF16 command', async () => {
+  const gpuSource = readSnippet('configs/Qwen/qwen3.jsx');
+  const { config: gpuConfig } = await import(`data:text/javascript,${encodeURIComponent(gpuSource)}`);
+  const values = gpuConfig.defaultSelection;
+  const command = gpuConfig.resolveCommand(values);
+  assert.equal(values.hw, 'b200');
   assert.equal(values.quantization, 'bf16');
   assert.match(command, /--model Qwen\/Qwen3-235B-A22B(?:\s|$)/);
   assert.match(command, /--tp 8(?:\s|$)/);

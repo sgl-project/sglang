@@ -5,7 +5,8 @@ import hashlib
 import logging
 import time
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any, Optional
+from collections.abc import Callable, Collection
+from typing import TYPE_CHECKING, Any, Iterable, Optional, Protocol, runtime_checkable
 
 import msgspec
 import torch
@@ -18,6 +19,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import XPUGraphRunner
+from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -28,7 +30,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.graph_memory_usage import (
     merge_graph_memory_usage,
     merge_graph_time_usage,
@@ -36,6 +38,8 @@ from sglang.srt.model_executor.graph_memory_usage import (
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.hook_manager import register_forward_hooks
 from sglang.srt.model_executor.runner import (
+    BaseCudaGraphRunner,
+    BaseRunner,
     EagerRunner,
     PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
@@ -57,7 +61,6 @@ from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.runner.base_runner import BaseRunner
 
 logger = logging.getLogger(__name__)
 _deep_gemm_layout_memory_budget_initialized = False
@@ -95,20 +98,33 @@ def has_standard_gqa_for_all_local_layers(
     return attention_layer_count >= end_layer - start_layer
 
 
+# Matches models that list the layer indices with neither attention nor MoE
+# (dense MLP-only layers), so the hybrid prefill graph check does not treat
+# them as missing handlers.
+@runtime_checkable
+class _DeclaresDenseGraphLayers(Protocol):
+    hybrid_prefill_graph_dense_layers: frozenset[int]
+
+
 def has_hybrid_graph_handlers(
     *,
     attention_layers: list[Any],
     moe_layers: list[Any],
     start_layer: int,
     end_layer: int,
+    dense_layers: Collection[int] = (),
 ) -> bool:
-    """Accept pure MoE layers while rejecting gaps in the local decoder range."""
+    """Accept pure MoE layers while rejecting gaps in the local decoder range.
+    ``dense_layers`` are layer ids the model declares as plain MLP blocks, which
+    have nothing to hand to the graph."""
     return (
         0 <= start_layer < end_layer
         and end_layer <= len(attention_layers)
         and end_layer <= len(moe_layers)
         and all(
-            attention_layers[i] is not None or moe_layers[i] is not None
+            attention_layers[i] is not None
+            or moe_layers[i] is not None
+            or i in dense_layers
             for i in range(start_layer, end_layer)
         )
     )
@@ -425,6 +441,39 @@ def release_decode_cuda_graph(
         current_platform.synchronize()
 
 
+@runtime_checkable
+class _CleanableGraphRunner(Protocol):
+    def cleanup(self) -> None: ...
+
+
+def release_graph_runners(
+    *, runners: Iterable[Optional[BaseRunner | _CleanableGraphRunner]]
+) -> int:
+    """Free the captured graphs of every graph runner in ``runners``, once each,
+    and return how many were freed. Eager and CPU runners hold none; anything
+    else is reported, not skipped silently."""
+    cleanups: dict[int, Callable[[], None]] = {}
+    for runner in runners:
+        if isinstance(runner, BaseCudaGraphRunner):
+            cleanups[id(runner)] = runner.backend.cleanup
+        elif isinstance(runner, _CleanableGraphRunner):
+            cleanups[id(runner)] = runner.cleanup
+        elif runner is not None and not isinstance(
+            runner, (BaseRunner, CPUGraphRunner)
+        ):
+            logger.warning(
+                "Not releasing graphs held by %s: not a graph runner",
+                type(runner).__name__,
+            )
+    if not cleanups:
+        return 0
+    current_platform.synchronize()
+    for cleanup in cleanups.values():
+        cleanup()
+    current_platform.synchronize()
+    return len(cleanups)
+
+
 def drop_elastic_cuda_graph_state(
     *, decode_runner: Optional[BaseRunner], eager_runner: EagerRunner
 ) -> None:
@@ -667,6 +716,14 @@ def capture_prefill_graph(
     # each row can contain at most context_length tokens. Their product is
     # therefore the largest aggregate-token bucket capture can represent.
     max_capture_tokens = max_capture_requests * context_length
+    prefill_attn_backend = model_runner.attn_backend.resolve(ForwardMode.EXTEND)
+    token_limit = prefill_attn_backend.prefill_cuda_graph_max_tokens
+    if token_limit is not None:
+        # The runner rounds each capture bucket up to the shard alignment.
+        alignment = get_cuda_graph_batch_size_alignment()
+        max_capture_tokens = min(
+            max_capture_tokens, token_limit - token_limit % alignment
+        )
     capture_num_tokens = sorted(
         num_tokens
         for num_tokens in prefill_config.bs
@@ -736,6 +793,11 @@ def capture_prefill_graph(
             moe_layers=model_runner.moe_layers,
             start_layer=model_runner.layer_info.start_layer,
             end_layer=model_runner.layer_info.end_layer,
+            dense_layers=(
+                layer_model.hybrid_prefill_graph_dense_layers
+                if isinstance(layer_model, _DeclaresDenseGraphLayers)
+                else ()
+            ),
         )
     )
     # A decoder may own fewer attention layers than the runner's layer range,

@@ -148,8 +148,11 @@ def open_for_read(path: str, use_direct_io: bool) -> tuple[int, bool]:
     if use_direct_io:
         try:
             return os.open(path, os.O_RDONLY | os.O_DIRECT), True
-        except OSError:
-            logger.info("O_DIRECT unsupported for %s; using buffered reads", path)
+        except OSError as exc:
+            logger.debug(
+                "O_DIRECT open failed (errno=%s); retrying with buffered reads",
+                exc.errno,
+            )
     return os.open(path, os.O_RDONLY), False
 
 

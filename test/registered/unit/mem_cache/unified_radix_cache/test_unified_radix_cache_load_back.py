@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     RebuildFullToSWAMapping,
@@ -881,7 +882,7 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
         req.origin_input_ids = array("q", [1000, 2000, 3000, 4000])
         host_only, refused_load = self._patch_host_only_refused_loads(cache)
         with host_only, refused_load:
-            req.init_next_round_input(cache, cow_mamba=False)
+            req.init_next_round_input(cache, match_mode=PrefixMatchMode.PROBE)
             self.assertEqual(req.last_node, anchor)
             self.assertEqual(req.best_match_node, leaf)
             self.assertTrue(req.needs_host_load_back())
@@ -894,7 +895,7 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
                     )
                 )
                 self.assertIsNone(loaded)
-                req.init_next_round_input(cache, cow_mamba=False)
+                req.init_next_round_input(cache, match_mode=PrefixMatchMode.PROBE)
 
         # The request now recomputes from root: no host hit, so admission does not
         # reach the load-back again, and the root's zero state is the right one.
@@ -911,7 +912,7 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
         req.origin_input_ids = array("q", [1000, 2000, 3000, 4000])
         host_only, refused_load = self._patch_host_only_refused_loads(cache)
         with host_only, refused_load:
-            req.init_next_round_input(cache, cow_mamba=False)
+            req.init_next_round_input(cache, match_mode=PrefixMatchMode.PROBE)
             self.assertEqual((req.last_node, req.best_match_node), (anchor, leaf))
             decode_req = SimpleNamespace(
                 req=req,
