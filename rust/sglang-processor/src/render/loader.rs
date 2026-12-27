@@ -16,7 +16,7 @@ use super::legacy::{
 use super::thinking::ThinkingTemplates;
 use super::{
     ChatFormatter, GLM53_IMAGE_TOKEN, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38,
-    is_step3p5, preserve_messages, prints_arguments_as_xml, takes_content_parts,
+    is_step3p5, preserve_messages, takes_content_parts,
 };
 
 pub fn load_chat_formatter(
@@ -190,9 +190,6 @@ impl ChatFormatter {
             Self::MiniMaxM3 {
                 formatter,
                 message_context,
-                xml_arguments: config["chat_template"]
-                    .as_str()
-                    .is_some_and(prints_arguments_as_xml),
                 content_parts: config["chat_template"]
                     .as_str()
                     .and_then(super::content_format::takes_content_parts),

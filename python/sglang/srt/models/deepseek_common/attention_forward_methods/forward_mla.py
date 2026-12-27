@@ -60,6 +60,7 @@ from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.layers.quantization.fp8_utils import attach_g128_input
 from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+from sglang.srt.layers.quantization.unquant_hip import a16w16_bmm
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.lora.utils import kv_b_lora_correction
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -184,6 +185,59 @@ def bcg_dcp_extend_kv_gather(
 
 if _is_cuda:
     from sglang.kernels.ops.gemm import bmm_fp8
+
+
+def _can_fuse_mla_qka_rmsnorm(module, q: torch.Tensor, k_nope: torch.Tensor) -> bool:
+    if (
+        not _is_cuda
+        or _is_hip
+        or q.ndim != 2
+        or k_nope.ndim != 2
+        or q.shape[0] == 0
+        or q.shape != (k_nope.shape[0], 1024)
+        or k_nope.shape[1] != 512
+        or q.dtype != torch.bfloat16
+        or k_nope.dtype != torch.bfloat16
+        or q.stride(1) != 1
+        or k_nope.stride(1) != 1
+        or q.stride(0) % 16 != 0
+        or k_nope.stride(0) % 16 != 0
+        or torch.compiler.is_compiling()
+        or q.data_ptr() % 32 != 0
+        or k_nope.data_ptr() % 32 != 0
+    ):
+        return False
+    from sglang.kernels.fused_op import get_fused_op_backend
+    from sglang.kernels.ops.attention.mla_fused_prep import mla_fused_prep_ready
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers.layernorm import RMSNorm
+
+    if (
+        not mla_fused_prep_ready()
+        or is_batch_invariant_mode_enabled()
+        or get_fused_op_backend() is not None
+    ):
+        return False
+    for norm in (module.q_a_layernorm, module.kv_a_layernorm):
+        fwd = norm.__dict__.get("_forward_method")
+        if (
+            type(norm) is not RMSNorm
+            or not norm.use_jit_rmsnorm
+            or not norm.has_weight
+            or norm.cast_x_before_out_mul
+            or norm.override_orig_dtype is not None
+            or norm.variance_size_override is not None
+            or norm._quant_linear is not None
+            or getattr(norm, "is_torch_compile", False)
+            or (
+                fwd is not None
+                and getattr(fwd, "__func__", None) is not RMSNorm.forward_cuda
+            )
+            or norm.weight.dtype != torch.bfloat16
+            or norm.weight.data_ptr() % 32 != 0
+        ):
+            return False
+    return True
 
 
 def _apply_attention_output_gate(module, attn_output, gate):
@@ -416,6 +470,19 @@ class DeepseekMLAForwardMixin:
                 self.kv_a_layernorm.variance_epsilon,
             )
             return q_out, k_out
+        if _can_fuse_mla_qka_rmsnorm(self, q, k_nope):
+            from sglang.kernels.ops.attention.mla_fused_prep import (
+                fused_mla_qka_rmsnorm,
+            )
+
+            return fused_mla_qka_rmsnorm(
+                q,
+                k_nope,
+                self.q_a_layernorm.weight.data,
+                self.kv_a_layernorm.weight.data,
+                self.q_a_layernorm.variance_epsilon,
+                self.kv_a_layernorm.variance_epsilon,
+            )
         from sglang.srt.model_executor.runner_utils.capture_mode import (
             get_is_capture_mode,
         )
@@ -579,12 +646,12 @@ class DeepseekMLAForwardMixin:
         if uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend):
             # The raw-FP8 DSA route concats and casts q itself;
             # a bf16 [nope | rope] buffer adds a q_pe copy.
-            q_nope_out = torch.bmm(q_nope.transpose(0, 1), w_kc).transpose(0, 1)
+            q_nope_out = a16w16_bmm(q_nope.transpose(0, 1), w_kc).transpose(0, 1)
         else:
             q_all = q_nope.new_empty(
                 q_nope.shape[:2] + (self.kv_lora_rank + self.qk_rope_head_dim,)
             )
-            torch.bmm(
+            a16w16_bmm(
                 q_nope.transpose(0, 1),
                 w_kc,
                 out=q_all.transpose(0, 1)[..., : self.kv_lora_rank],
@@ -1112,7 +1179,7 @@ class DeepseekMLAForwardMixin:
             q_nope_out = q_nope_out_alt
         elif q_replicate_active:
             # full-head absorb with the pre-gathered w_kc (q_nope already full-head)
-            q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc_qrep).transpose(
+            q_nope_out = a16w16_bmm(q_nope.transpose(0, 1), self.w_kc_qrep).transpose(
                 0, 1
             )
         elif getattr(self, "_kimi_split_gguf_kv_b", False):
@@ -1374,14 +1441,43 @@ class DeepseekMLAForwardMixin:
                         rotary_emb=self.rotary_emb,
                         positions=positions,
                     )
-                if q_pe_rotated is None:
-                    q_nope_out, q_pe, k_nope, k_pe = self.prepare_mla_qkv(
-                        positions, q_nope_out, q_pe, k_nope, k_pe, forward_batch
-                    )
-                else:
+                if q_pe_rotated is not None:
                     # The KV rows are stored (rotated, e4m3); the backend skips its store.
                     q_pe = q_pe_rotated
                     self._kv_cache_saved_early = True
+                else:
+                    fused_qkv_done = False
+                    if (
+                        _is_cuda
+                        and not _is_hip
+                        and born_q_backend is None
+                        and fusion_plan is None
+                        and llama_4_scaling is None
+                        and cp_overlap is None
+                        and not self.needs_unfused_mla_qkv
+                        and not self._kv_cache_saved_early
+                        and self.dcp_size == 1
+                        and self.current_attention_backend == "dsa"
+                        and getattr(self.prepare_mla_qkv, "__func__", None)
+                        is DeepseekMLAForwardMixin.prepare_mla_qkv
+                    ):
+                        backend = get_attn_backend().resolve(forward_batch.forward_mode)
+                        try_fn = getattr(backend, "try_fused_mla_rope_kv_qpad", None)
+                        if try_fn is not None:
+                            fused_qkv_done = try_fn(
+                                self,
+                                positions,
+                                q_nope_out,
+                                q_pe,
+                                k_nope,
+                                k_pe,
+                                forward_batch,
+                                topk_indices,
+                            )
+                    if not fused_qkv_done:
+                        q_nope_out, q_pe, k_nope, k_pe = self.prepare_mla_qkv(
+                            positions, q_nope_out, q_pe, k_nope, k_pe, forward_batch
+                        )
 
         if born_q_backend is not None:
             # Born-fp8 q (SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q): one fused

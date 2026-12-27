@@ -35,6 +35,10 @@ from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import
     parse_ib_device_config,
 )
 from sglang.srt.environ import REMOVED_ENVS, envs
+from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
+    ShortestPrefillTiers,
+    validate_chunk_share_and_tiers,
+)
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
@@ -139,11 +143,9 @@ def check_watermark_server_args(server_args: Any) -> None:
 # Python frontend (with `--enable-trace`, its request spans; the scheduler's
 # own spans alone would be an incomplete trace).
 RUST_SERVER_UNSUPPORTED_ARGS = (
-    "ssl_keyfile",
-    "ssl_certfile",
-    "ssl_ca_certs",
+    # The other SSL arguments configure the --ssl-port listener
+    # (`handle_ssl_validation`).
     "ssl_keyfile_password",
-    "enable_ssl_refresh",
     "allowed_local_media_paths",
     "enable_trace",
     "completion_template",
@@ -393,6 +395,25 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
     )
 
 
+def _validate_shortest_prefill_tiers(cfg: Any) -> None:
+    tiers = ShortestPrefillTiers.from_args(
+        small_tokens=cfg.shortest_prefill_small_bypass_tokens,
+        soft_age_s=cfg.shortest_prefill_age_cap_s,
+        hard_age_s=cfg.shortest_prefill_hard_age_cap_s,
+    )
+    validate_chunk_share_and_tiers(
+        policy=cfg.schedule_policy,
+        share_min_tokens=cfg.prefill_chunk_share_min_tokens,
+        has_tiers=tiers is not None,
+        aging_factor=cfg.shortest_prefill_aging_factor,
+    )
+    if tiers is not None and (cfg.pp_size > 1 or cfg.dllm_algorithm is not None):
+        raise ValueError(
+            "--shortest-prefill-small-bypass-tokens and --shortest-prefill-age-cap-s "
+            "do not support pipeline parallelism or --dllm-algorithm"
+        )
+
+
 def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 
@@ -607,6 +628,9 @@ def check_server_args(server_args: Any):
     assert cfg.mm_processor_worker_num >= 0, "Multimodal processor worker num must >= 0"
     assert cfg.mm_io_worker_num >= 0, "Multimodal I/O worker num must >= 0"
     assert cfg.mm_decode_slots >= 0, "Multimodal decode slots must >= 0"
+    assert cfg.mm_feature_shm_budget_mb >= -1, (
+        "Multimodal /dev/shm feature budget must >= -1 (-1 disables, 0 is auto)"
+    )
     validate_mm_preprocessing_device(cfg)
     validate_buckets_rule("--prompt-tokens-buckets", cfg.prompt_tokens_buckets)
     validate_buckets_rule("--generation-tokens-buckets", cfg.generation_tokens_buckets)
@@ -664,6 +688,7 @@ def check_server_args(server_args: Any):
         raise ValueError(
             "--retraction-policy priority requires --enable-priority-scheduling"
         )
+    _validate_shortest_prefill_tiers(cfg)
 
     # Check hisparse
     # Moved to the resolution pipeline (arg_groups/overrides.py:

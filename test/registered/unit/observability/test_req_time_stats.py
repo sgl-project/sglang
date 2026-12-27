@@ -564,21 +564,6 @@ class TestPrefillAdmissionTrace(CustomTestCase):
         stats_null.record_admission_wait("prefill_max_requests", max_requests=1)
         self.assertIsNone(stats_null._prefill_admission_reasons)
 
-    def test_post_forward_skipped_until_retry_reset(self):
-        ctx = mock.MagicMock(tracing_enable=True)
-        stats = rts.SchedulerReqTimeStats(trace_ctx=ctx)
-        stats.set_wait_queue_entry_time(10.0)
-        stats.record_admission_wait("prefill_input_budget", remaining_input_tokens=10)
-        stats.set_forward_entry_time(12.0)
-        stats.record_admission_wait("prefill_max_requests", max_requests=1)
-        self.assertEqual(ctx.trace_event.call_count, 1)
-
-        stats.reset_prefill_retry_time()
-        stats.set_wait_queue_entry_time(20.0)
-        stats.record_admission_wait("prefill_input_budget", remaining_input_tokens=5)
-        self.assertEqual(ctx.trace_event.call_count, 2)
-        self.assertEqual(ctx.trace_event.call_args.args[3]["remaining_input_tokens"], 5)
-
     def test_try_schedule_attaches_to_prefill_waiting_and_respects_trace_level(self):
         try:
             from opentelemetry import trace

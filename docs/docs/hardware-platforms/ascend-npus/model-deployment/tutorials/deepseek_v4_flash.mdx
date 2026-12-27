@@ -210,7 +210,7 @@ export SGLANG_SET_CPU_AFFINITY=1
 export DEEPEP_HCCL_BUFFSIZE=2048
 export SGLANG_DSV4_FP4_EXPERTS=False
 
-python3 -m sglang.launch_server \
+sglang serve \
     --served-model-name deepseek-v4-flash \
     --trust-remote-code \
     --model-path "${MODEL_PATH}" \
@@ -311,7 +311,7 @@ MODEL_PATH="${MODEL_PATH:-/path/to/DeepSeek-V4-Flash-0731}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8001}"
 
-python3 -m sglang.launch_server \
+sglang serve \
     --served-model-name deepseek-v4-flash \
     --model-path "$MODEL_PATH" \
     --page-size 128 \

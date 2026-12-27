@@ -170,6 +170,17 @@ class TestModelsWithExplicitDpCompletion(CustomTestCase):
                         half = value.numel() // 2
                         output.copy_(value[:half].repeat(2))
 
+                    def gather(
+                        out,
+                        value,
+                        batch,
+                        cp_shard_counts=None,
+                        *,
+                        attn_tp_replicated=False,
+                    ):
+                        self.assertFalse(attn_tp_replicated)
+                        out.fill_(1)
+
                     def scatter(output, value, batch):
                         trace.append("slice")
                         output.copy_(value[:2])
@@ -244,9 +255,7 @@ class TestModelsWithExplicitDpCompletion(CustomTestCase):
                                 return_value=[2, 2],
                             ),
                             patch.object(
-                                ops,
-                                "dp_gather_replicate",
-                                side_effect=lambda out, value, batch, *a: out.fill_(1),
+                                ops, "dp_gather_replicate", side_effect=gather
                             ),
                             patch.object(ops, "dp_scatter", side_effect=scatter),
                             patch(

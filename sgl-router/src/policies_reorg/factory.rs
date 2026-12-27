@@ -360,6 +360,7 @@ impl Groups<'_> {
             PolicyKind::CacheAware => {
                 let mut policy = CacheAwarePolicy::new(self.source(), load, affinity)?;
                 policy.admission = admission;
+                policy.peers = Some(self.state.peers());
                 Arc::new(policy)
             }
             other => bail!("reorg routing does not implement --policy {other:?}"),

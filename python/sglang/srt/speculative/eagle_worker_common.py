@@ -27,7 +27,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     draft_input_position_shift,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import mamba_track_grid
+from sglang.srt.runtime_context import get_exec, get_schedule, mamba_track_grid
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -152,6 +152,45 @@ def check_draft_branch_tail_copy(token_to_kv_pool, topk: int, page_size: int) ->
             "a draft KV pool with DCP-collapsed rows; run with "
             "--speculative-eagle-topk 1."
         )
+
+
+def build_topk1_chain_buffers(
+    *,
+    topk: int,
+    num_steps: int,
+    num_draft_tokens: int,
+    device: torch.device | str,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    # For topk=1 the tree is a runtime-invariant chain; callers must
+    # rebuild after any change to num_steps / num_draft_tokens.
+    if topk != 1:
+        return None, None
+    # _override_worker_state can set both directly, bypassing the hook that
+    # pins this relation; the fast path is only valid when it holds.
+    assert num_draft_tokens == num_steps + 1, (
+        "topk=1 requires speculative_num_draft_tokens == speculative_num_steps + 1, "
+        f"got {num_draft_tokens} and {num_steps}"
+    )
+    decode_max_bs = (
+        get_exec().graph.cuda_graph_config.decode.max_bs
+        if get_exec().graph.cuda_graph_config is not None
+        else None
+    )
+    max_bs = max(
+        decode_max_bs or 0,
+        get_schedule().max_running_requests or 0,
+        1,
+    )
+    # A single-step chain has no parent entries (slow path drops the last
+    # step). repeat (not expand): the kernel reads these as contiguous.
+    parent_width = num_steps if num_steps > 1 else 0
+    parents_prealloc = torch.arange(
+        -1, parent_width - 1, dtype=torch.long, device=device
+    ).repeat(max_bs, 1)
+    score_indices_prealloc = torch.arange(
+        num_steps, dtype=torch.long, device=device
+    ).repeat(max_bs, 1)
+    return parents_prealloc, score_indices_prealloc
 
 
 def duplicate_prefix_tail_to_draft_branches(
@@ -495,12 +534,14 @@ def build_eagle_verify_input(
     num_draft_tokens: int,
     tree_mask_mode: TreeMaskMode,
     device: str,
+    skip_cache_loc: bool = False,
 ) -> EagleVerifyInput:
     """Shared draft() tail: idle input, tree-mask build, EagleVerifyInput assembly.
 
     ``draft_probs`` is the caller's source of draft distributions (single-layer
     eagle: this round's draft_forward output; multi-layer eagle: the ones the
     draft input carried).
+    Set ``skip_cache_loc`` when the caller supplies the draft's planned verify slots.
     """
     if batch.forward_mode.is_idle():
         return EagleVerifyInput.create_idle_input(
@@ -534,7 +575,7 @@ def build_eagle_verify_input(
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
     if (
-        batch.seq_lens.is_cuda
+        (batch.seq_lens.is_cuda or batch.seq_lens.device.type == "mlu")
         and topk == 1
         and num_draft_tokens == num_steps + 1
         and draft_tokens.shape == (bs, num_steps)
@@ -546,7 +587,9 @@ def build_eagle_verify_input(
             batch.seq_lens,
             tree_mask_buf,
             req_pool_indices=batch.req_pool_indices,
-            req_to_token=batch.req_to_token_pool.req_to_token,
+            req_to_token=(
+                None if skip_cache_loc else batch.req_to_token_pool.req_to_token
+            ),
             with_mrope=target_worker.model_runner.model_config.model_is_mrope
             and all(x is None for x in batch.multimodal_inputs),
         )

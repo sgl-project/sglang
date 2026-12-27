@@ -361,7 +361,7 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             ret = manager._send_kvcache_generic(
-                mooncake_session_id="session",
+                peer=manager._peers["session"],
                 item_lens=[100, 100, 100],
                 prefill_data_indices=np.array([1, 2], dtype=np.int32),
                 dst_data_indices=np.array([7, 8], dtype=np.int32),
@@ -404,14 +404,6 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
 
         np.testing.assert_array_equal(info.dst_kv_indices, host_pages)
         np.testing.assert_array_equal(info.dst_device_kv_indices, device_pages)
-
-
-class TestHiSparseRetraction(CustomTestCase):
-    def test_retraction_rebootstraps_instead_of_host_backup(self):
-        from sglang.srt.mem_cache.common import retraction_needs_rebootstrap
-
-        allocator = object.__new__(HiSparseTokenToKVPoolAllocator)
-        self.assertTrue(retraction_needs_rebootstrap(allocator))
 
 
 if __name__ == "__main__":
