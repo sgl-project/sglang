@@ -83,10 +83,7 @@ class Parallel(msgspec.Struct):
             "prefill server on NVIDIA CUDA with attention TP size 1 when every "
             "pipeline rank reaches the others over NVLink, and NCCL otherwise. It "
             "takes a staging buffer the size of the largest prefill chunk's stage "
-            "message on every rank, before the KV cache is sized. With one GPU per "
-            "stage it raised prefill throughput on long prompts (Qwen3-8B, 32K "
-            "tokens: 9% to 14%) and lowered it by up to 1% on short ones "
-            "(Qwen4-35B-A3B, 4K tokens).",
+            "message on every rank, before the KV cache is sized.",
             choices=["auto", "nccl", "copy_engine"],
         ),
     ] = "auto"
