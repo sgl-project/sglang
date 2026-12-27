@@ -138,6 +138,8 @@ class TestAiterFP8QUnifiedAttention(CustomTestCase):
         # Reuse the decode fixture's FP8-KV backend and layer; prefill needs a
         # longer paged KV and its own extend batch.
         backend, layer, _, _ = self._make_backend_case("unified")
+        # This fixture bypasses startup; exercise the opt-in prefill path.
+        backend._fp8_prefill_q_enabled = True
         batch, num_q_heads, num_kv_heads, head_dim = 2, 2, 1, 8
         query_lens = torch.tensor([2, 3], dtype=torch.int32, device="cuda")
         seq_lens = torch.tensor([4, 6], dtype=torch.int32, device="cuda")
@@ -159,7 +161,7 @@ class TestAiterFP8QUnifiedAttention(CustomTestCase):
             req_pool_indices=torch.arange(batch, dtype=torch.int32, device="cuda"),
             extend_seq_lens=query_lens,
             _attn_output=None,
-            forward_mode=None,
+            forward_mode=aiter_backend.ForwardMode.EXTEND,
             spec_info=None,
         )
         q = torch.randn(
