@@ -9,9 +9,8 @@ RUNTIME=container
 MODEL=Qwen3.5-397B-A17B
 API_URL=http://127.0.0.1:30000/v1
 BATCH=16
-# Verify the deployed thinking switch before use. Do not send both examples.
-# MiniMax M3.1: replace the extra_body value with {"thinking":{"type":"enabled"}}.
-GENERATION='{"temperature":1.0,"top_p":0.95,"max_tokens":65536,"timeout":3600,"extra_body":{"chat_template_kwargs":{"enable_thinking":true}}}'
+# Thinking switches vary by model. Enable it if supported; keep adaptive or unsupported models at their defaults.
+GENERATION='{"temperature":1.0,"top_p":0.95,"max_tokens":65536,"timeout":3600}'
 
 export NO_PROXY=127.0.0.1,localhost
 export no_proxy="$NO_PROXY"

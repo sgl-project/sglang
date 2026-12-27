@@ -42,16 +42,9 @@ E0 checks the bound image's Python and EvalScope entry point, rule judge, report
 - `container`: use the installed CLI with the image Python inside the same verified container. No pip install, extra host mount or tunnel. Copy the verified full E0 receipt unchanged into the private trial, verify its digest and point `RECEIPT` there. Never use another run's binding.
 - `coordinator`: only when the image client is absent or incompatible. Reuse the private `accuracy/venv` beside `e0.json` or install `evalscope==1.16.0` there. Use the original full receipt and a verified loopback-only SSH tunnel (`-N -o ExitOnForwardFailure=yes -L 127.0.0.1:<local-port>:127.0.0.1:<service-port>`) for a remote service. Stop only this tunnel afterward. Never send prompts to an external service. For offline setup pre-stage the pinned file under `accuracy/gpqa_diamond/` and supply a trusted wheelhouse via `PIP_NO_INDEX=1` and `PIP_FIND_LINKS` if needed.
 
-Copy [eval_gpqa.sh](eval/eval_gpqa.sh) to the selected trial's `scripts/<model>/eval/`. Set `RUNTIME`, `ROOT` (parent of `dataset_dir`), `RECEIPT`, `MODEL` (the actual served ID) and `API_URL`. Use **16 concurrent requests, max_tokens 65536, thinking on**. Check that the served context and KV capacity can accommodate the longest prompt plus that output budget. This is an output cap, not a forced length.
+Copy [eval_gpqa.sh](eval/eval_gpqa.sh) to the selected trial's `scripts/<model>/eval/`. Set `RUNTIME`, `ROOT` (parent of `dataset_dir`), `RECEIPT`, `MODEL` (the actual served ID) and `API_URL`. Use **16 concurrent requests, max_tokens 65536**. Check that the served context and KV capacity can accommodate the longest prompt plus that output budget. This is an output cap, not a forced length.
 
-**Adapt `GENERATION` before use.** Read the exact model's cookbook and the deployed tokenizer template or chat handler. Pick only the documented request shape, not both. Examples of EvalScope `extra_body` values:
-
-| Model example | `extra_body` |
-| --- | --- |
-| Qwen template with the thinking toggle | `{"chat_template_kwargs":{"enable_thinking":true}}` |
-| MiniMax M3.1 Flash | `{"thinking":{"type":"enabled"}}` (omitting it can select adaptive mode) |
-
-Default to `temperature=1.0` and `top_p=0.95`. Omit `top_k` rather than sending a placeholder. Keep these defaults unless the user specifies otherwise. Use the model's matching reasoning parser. For always-on models verify that behavior instead of inventing a flag. Verify one normal request with the same parameters produces evidence of thinking and a final answer. An accepted but ignored key is not confirmation; report unsupported or unresolved controls before formal scoring. Keep [G2](../references/gates.md#g2-gpqa-diamond-accuracy) fixed. Run `bash eval_gpqa.sh` without arguments; record its exit and the printed fresh output directory. `G2=pass` with exit 0 is eligible; `G2=fail` with exit 10 means low accuracy. Missing verdicts are invalid even if a subprocess exits 0. Keep the full native report, predictions, reviews and effective configuration private.
+Default to `temperature=1.0` and `top_p=0.95`. Omit `top_k` rather than sending a placeholder. Keep these defaults unless the user specifies otherwise. Keep [G2](../references/gates.md#g2-gpqa-diamond-accuracy) fixed. Run `bash eval_gpqa.sh` without arguments; record its exit and the printed fresh output directory. `G2=pass` with exit 0 is eligible; `G2=fail` with exit 10 means low accuracy. Missing verdicts are invalid even if a subprocess exits 0. Keep the full native report, predictions, reviews and effective configuration private.
 
 ## Adapt the scripts
 
