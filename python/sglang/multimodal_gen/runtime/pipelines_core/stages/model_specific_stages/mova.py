@@ -469,20 +469,19 @@ class MOVADenoisingStage(PipelineStage):
         quality = getattr(
             getattr(batch, "sampling_params", None), "quality", "lossless"
         )
-        if quality == getattr(self, "_mounted_quality", None):
+        if quality == self._mounted_quality:
             return
         modules = [
             m
             for m in (
-                getattr(self, "video_dit", None),
-                getattr(self, "video_dit_2", None),
-                getattr(self, "audio_dit", None),
-                getattr(self, "dual_tower_bridge", None),
+                self.video_dit,
+                self.video_dit_2,
+                self.audio_dit,
+                self.dual_tower_bridge,
             )
             if isinstance(m, nn.Module)
         ]
-        if modules:
-            toggle_quality_fusions(modules, quality)
+        toggle_quality_fusions(modules, quality)
         self._mounted_quality = quality
 
     @torch.no_grad()
@@ -905,7 +904,7 @@ class MOVADenoisingStage(PipelineStage):
         )
         audio_attn_meta = tail_attn_meta(audio_shard, audio_x.shape[0], audio_x.device)
 
-        self_cos_sin = getattr(self, "_self_rope_cos_sin_cache", None) or (None, None)
+        self_cos_sin = self._self_rope_cos_sin_cache or (None, None)
         visual_self_cos_sin, audio_self_cos_sin = self_cos_sin
 
         # Forward through dual-tower DiT
@@ -981,7 +980,7 @@ class MOVADenoisingStage(PipelineStage):
 
         use_fused = (
             MOVA_FUSED_OPS.is_enabled(visual_dit)
-            and not getattr(self, "_torch_compiled", False)
+            and not self._torch_compiled
             and can_use_mova_fused_norm(visual_x, visual_x)
             and can_use_mova_fused_norm(audio_x, audio_x)
         )
