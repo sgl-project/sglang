@@ -540,12 +540,15 @@ def _read_source(
             quant = matched.group(1).upper() if matched else ""
             if quant:
                 fly.append(quant)
+            qualname = f"{module}.{node.name}"
+            if any(_entry_matches(qualname, entry) for entry in SKIP_CLASSES):
+                continue
             if _is_communicator(node, callable_methods, classes, is_fly):
                 methods = _class_methods(node, classes, callable_methods)
                 hip = HIP_QR_METHOD in methods
                 found.append(
                     FoundComm(
-                        f"{module}.{node.name}",
+                        qualname,
                         methods,
                         quant,
                         ctor_quant=_constructor_quant(node),
@@ -662,7 +665,7 @@ def _is_communicator(
     classes: Dict[str, ast.ClassDef],
     is_fly: bool = False,
 ) -> bool:
-    if node.name.startswith("_") or node.name in SKIP_CLASSES:
+    if node.name.startswith("_"):
         return False
     if _class_methods(node, classes, callable_methods):
         return True

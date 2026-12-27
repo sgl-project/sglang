@@ -936,11 +936,16 @@ class GroupCoordinator:
             and self.pymscclpp_comm.should_mscclpp_allreduce(input_)
         )
         should_use_custom_allreduce = (
-            self.ca_comm is not None
-            and not self.ca_comm.disabled
-            and self.ca_comm.should_custom_ar(input_)
-        ) or (
-            self.tlx_ar_comm is not None and self.tlx_ar_comm.should_all_reduce(input_)
+            (
+                self.ca_comm is not None
+                and not self.ca_comm.disabled
+                and self.ca_comm.should_custom_ar(input_)
+            )
+            or (
+                self.tlx_ar_comm is not None
+                and self.tlx_ar_comm.should_all_reduce(input_)
+            )
+            or (self.tuned_ar is not None and self.tuned_ar.accepts(input_))
         )
         if (
             pynccl_comm is not None

@@ -12,6 +12,7 @@ import torch
 from sglang.auto_tune import tuned_allreduce
 from sglang.auto_tune.all_reduce_backends import AllReduceBackend
 from sglang.auto_tune.tuned_allreduce import TunedAllReduce, load_tune_table
+from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -261,6 +262,28 @@ class TunedAllReduceTest(TableTestCase):
         self.assertEqual(group._resolve_outplace_all_reduce_method(inp), "tuned")
         out = group._all_reduce_out_place(inp, "tuned")
         self.assertTrue(torch.equal(out, inp * 3))
+
+    def test_symmetric_memory_does_not_bypass_the_table(self):
+        group = mock.Mock(
+            world_size=8,
+            unique_name="tp",
+            hpu_communicator=None,
+            xpu_communicator=None,
+            pymscclpp_comm=None,
+            ca_comm=None,
+            tlx_ar_comm=None,
+            tuned_ar=mock.Mock(),
+        )
+        group.tuned_ar.accepts.return_value = True
+        group.is_symmetric_memory_enabled.return_value = True
+        group._can_use_flashinfer_allreduce.return_value = False
+        group._resolve_outplace_all_reduce_method.return_value = "tuned"
+        inp = mock.Mock(is_cpu=False)
+        with mock.patch.object(parallel_state, "outplace_all_reduce") as outplace:
+            GroupCoordinator.all_reduce(group, inp)
+        outplace.assert_called_once_with(
+            inp, group_name="tp", outplace_all_reduce_method="tuned"
+        )
 
 
 if __name__ == "__main__":
