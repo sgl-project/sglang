@@ -264,16 +264,20 @@ impl TagDetector {
         while let Some(rest) = processed.strip_prefix(self.start) {
             processed = rest;
         }
-        if !processed.contains(self.end)
-            && (self.in_reasoning || !self.previous_content.contains(self.end))
-        {
-            if let Some(idx) = self.find_tool_start(processed, "") {
+        let end_idx = processed.find(self.end);
+        if !self.previous_content.contains(self.end) {
+            // An earlier tool start ends reasoning before a later think end.
+            if let Some(idx) = self.find_tool_start(processed, "")
+                && end_idx.is_none_or(|end_idx| idx < end_idx)
+            {
                 return (processed[..idx].to_owned(), processed[idx..].to_owned());
             }
-            return (
-                self.strip_partial_tool_start(processed, "").to_owned(),
-                String::new(),
-            );
+            if end_idx.is_none() {
+                return (
+                    self.strip_partial_tool_start(processed, "").to_owned(),
+                    String::new(),
+                );
+            }
         }
         match processed.split_once(self.end) {
             Some((reasoning, normal)) => (reasoning.to_owned(), normal.to_owned()),
@@ -310,16 +314,19 @@ impl TagDetector {
             self.stripped_think_start = true;
             self.in_reasoning = true;
         }
-        if self.in_reasoning
-            && let Some(end_idx) = current.find(self.end)
-        {
-            self.buffer.clear();
-            self.in_reasoning = false;
-            let normal = current[end_idx + self.end.len()..].to_owned();
-            return (current[..end_idx].to_owned(), normal);
-        }
         if self.in_reasoning {
-            if let Some(idx) = self.find_tool_start(&current, &self.streamed_reasoning_tail) {
+            let end_idx = current.find(self.end);
+            let tool_idx = self.find_tool_start(&current, &self.streamed_reasoning_tail);
+            // An earlier tool start ends reasoning before a later think end.
+            if let Some(end_idx) = end_idx
+                && tool_idx.is_none_or(|tool_idx| end_idx < tool_idx)
+            {
+                self.buffer.clear();
+                self.in_reasoning = false;
+                let normal = current[end_idx + self.end.len()..].to_owned();
+                return (current[..end_idx].to_owned(), normal);
+            }
+            if let Some(idx) = tool_idx {
                 self.buffer.clear();
                 self.in_reasoning = false;
                 return (current[..idx].to_owned(), current[idx..].to_owned());
