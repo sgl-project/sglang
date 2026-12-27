@@ -34,7 +34,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4LinearMethod,
     _get_fp4_quantize_op,
     apply_nvfp4_gemm_prequantized,
@@ -91,6 +91,8 @@ def default_exclusion_reason(prefix: str) -> str | None:
 
 class NVFP4OnlineConfig(QuantizationConfig):
     """Quantize BF16/FP16 linears to NVFP4 W4A4 after loading."""
+
+    quantize_weights_on_load = True
 
     def __init__(
         self,

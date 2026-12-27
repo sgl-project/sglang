@@ -16,7 +16,7 @@ from sglang.srt.hardware_backend.mlx.fx_lowering import (
     make_mlx_fx_executor,
     strip_export_guards,
 )
-from sglang.test.ci.ci_register import register_cpu_ci, register_mlx_ci
+from sglang.test.ci.ci_register import register_mlx_ci
 
 
 @torch.library.custom_op("sglang_mlx_fx_test::kv_commit", mutates_args={"cache"})
@@ -38,7 +38,6 @@ def _lower_kv_commit(mx, args, kwargs):
 _KV_COMMIT_LOWERING = MlxLowering(name="kv_commit", fn=_lower_kv_commit)
 
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_mlx_ci(est_time=1, suite="extra-unit-test-mlx")
 
 # The Torch/MLX bridge needs Torch >= 2.13 and MLX on MPS; the parity suite
