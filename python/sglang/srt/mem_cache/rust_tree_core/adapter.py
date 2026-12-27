@@ -1523,6 +1523,12 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         paths = self._binding.collect_path_info(list(end_node_ids))
         return tuple(tuple(TreePathNodeInfo(*node) for node in path) for path in paths)
 
+    def collect_path_token_lens(
+        self, end_node_ids: Sequence[NodeId]
+    ) -> tuple[tuple[tuple[NodeId, int], ...], ...]:
+        paths = self._binding.collect_path_token_lens(end_node_ids)
+        return tuple(map(tuple, paths))
+
     def set_component_device_value(
         self, node_id: NodeId, component_type: ComponentType, value: torch.Tensor
     ) -> None:

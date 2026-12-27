@@ -365,6 +365,15 @@ class UnifiedTreeCoreInterface(ABC):
         """
         ...
 
+    def collect_path_token_lens(
+        self, end_node_ids: Sequence[NodeId]
+    ) -> tuple[tuple[tuple[NodeId, int], ...], ...]:
+        """Locked paths for decode projection. Host-only nodes hold zero device tokens."""
+        return tuple(
+            tuple((node.node_id, node.full_value_len or 0) for node in path)
+            for path in self.collect_path_info(end_node_ids)
+        )
+
     @abstractmethod
     def inc_lock_ref(
         self, node_id: NodeId, skip_lock_components: Sequence[ComponentType] = ()

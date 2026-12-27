@@ -6890,9 +6890,9 @@ class UnifiedRadixCache(BasePrefixCache):
             for i, node in enumerate(nodes)
             if node is not None and not is_virtual_node(node)
         ]
-        infos = self.tree_core.collect_path_info([nodes[i] for i in shown])
-        for i, path in zip(shown, infos):
-            paths[i] = tuple((info.node_id, info.full_value_len or 0) for info in path)
+        lengths = self.tree_core.collect_path_token_lens([nodes[i] for i in shown])
+        for i, path in zip(shown, lengths, strict=True):
+            paths[i] = path
         return paths
 
     def root_node_handle(self, extra_key: Optional[str] = None) -> NodeId:
