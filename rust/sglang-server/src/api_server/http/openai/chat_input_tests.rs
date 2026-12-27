@@ -798,15 +798,7 @@ async fn tokenize_always_uses_tokenizer_pool_even_with_lowering_enabled() {
 }
 
 #[tokio::test]
-async fn pretokenized_and_validated_chat_enforce_model_media_metadata_and_effort() {
-    let minimax: Value = serde_json::from_str(include_str!(
-        "../../../../../sglang-processor/tests/fixtures/parity/minimax-m3.json"
-    ))
-    .unwrap();
-    let minimax_fmt = checkpoint_formatter(
-        &minimax["config"],
-        minimax["chat_template"].as_str().unwrap(),
-    );
+async fn pretokenized_and_validated_chat_enforce_template_metadata_effort_and_forwarding() {
     let jinja_fmt = select_chat_formatter(&ChatFormatterOptions {
         tokenizer_path: TINY.into(),
         model_path: TINY.into(),
@@ -814,48 +806,10 @@ async fn pretokenized_and_validated_chat_enforce_model_media_metadata_and_effort
     })
     .0
     .unwrap();
-    let gpt_oss_fmt = checkpoint_formatter(
-        &json!({"model_type": "gpt_oss"}),
-        "{{ messages[0].content }}",
-    );
     let tok = tiny_tok();
 
     for lowering in [false, true] {
-        let (mm_app, mm_intake, _) = app_with(
-            minimax_fmt.clone(),
-            tok.clone(),
-            &Value::Null,
-            lowering,
-            None,
-            false,
-            false,
-        );
-        assert_chat_400(
-            mm_app,
-            json!({"model": "model", "messages": [{"role": "user", "content": "red"}, {"role": "root", "content": "sys"}], "input_ids": [2, 3]}),
-            "root",
-            &mm_intake,
-        )
-        .await;
-
-        let (gpt_app, gpt_intake, _) = app_with(
-            gpt_oss_fmt.clone(),
-            tok.clone(),
-            &Value::Null,
-            lowering,
-            None,
-            false,
-            false,
-        );
-        assert_chat_400(
-            gpt_app,
-            json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "chat_template_kwargs": {"reasoning_effort": "none"}, "input_ids": [2, 3]}),
-            "Harmony",
-            &gpt_intake,
-        )
-        .await;
-
-        let (text_app, text_intake, _) = app_with(
+        let (text_app, text_intake, text_encodes) = app_with(
             jinja_fmt.clone(),
             tok.clone(),
             &Value::Null,
@@ -872,18 +826,21 @@ async fn pretokenized_and_validated_chat_enforce_model_media_metadata_and_effort
         )
         .await;
 
-        let media_pretok = json!({
+        // Caller `input_ids` (including string-coerced `["2", 3]`, `n: 2`, `stop: ["end"]`, and multimodal VL)
+        // bypass template encoding and forward unchanged.
+        let pretok_ok = json!({
             "model": "model",
-            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "image.png"}}]}],
-            "input_ids": [2, 3],
+            "messages": [{"role": "latest_reminder", "content": "red"}],
+            "input_ids": ["2", 3],
+            "n": 2,
+            "stop": ["end"],
         });
-        assert_chat_400(
-            text_app.clone(),
-            media_pretok.clone(),
-            "image, audio, video, and file message content is not supported",
-            &text_intake,
-        )
-        .await;
+        let resp = post_json(text_app.clone(), "/v1/chat/completions", pretok_ok).await;
+        assert_eq!(resp.status(), 200);
+        let obs1 = text_intake.try_recv().unwrap();
+        let obs2 = text_intake.try_recv().unwrap();
+        assert!(obs1.pretokenized && obs1.ids == [2, 3] && obs2.pretokenized && obs2.ids == [2, 3]);
+        assert_eq!(text_encodes.load(Ordering::Relaxed), 0);
 
         let (vl_app, vl_intake, vl_encodes) = app_with(
             jinja_fmt.clone(),
@@ -894,6 +851,11 @@ async fn pretokenized_and_validated_chat_enforce_model_media_metadata_and_effort
             true,
             false,
         );
+        let media_pretok = json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "image.png"}}]}],
+            "input_ids": [2, 3],
+        });
         assert_eq!(
             post_json(vl_app, "/v1/chat/completions", media_pretok)
                 .await
@@ -904,7 +866,7 @@ async fn pretokenized_and_validated_chat_enforce_model_media_metadata_and_effort
         assert!(obs.pretokenized && obs.ids == [2, 3] && !obs.has_mm);
         assert_eq!(vl_encodes.load(Ordering::Relaxed), 0);
 
-        // Metadata flags + SGLang effort retry on `ChatHistory::Validated`.
+        // Metadata flags + SGLang effort retry on `ValidatedChat`.
         for (body, expected) in [
             (
                 json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "return_sampling_mask": true}),

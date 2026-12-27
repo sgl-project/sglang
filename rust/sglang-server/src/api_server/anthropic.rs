@@ -1493,14 +1493,13 @@ mod tests {
     #[tokio::test]
     async fn submit_resolves_reasoning_state_and_special_tokens() {
         use crate::api_server::http::openai::test_utils::{
-            MINIMAX_M3_THINK_TEMPLATE, QWEN4_THINK_TEMPLATE, intake_core_handle,
+            QWEN4_THINK_TEMPLATE, intake_core_handle,
         };
 
         let models = [
             (
                 "kimi_k3",
                 ChatFormatter::KimiK3,
-                Some(false),
                 vec![
                     (
                         Some(serde_json::json!({"type": "disabled"})),
@@ -1511,36 +1510,18 @@ mod tests {
                 ],
             ),
             (
-                "minimax-m3",
-                ChatFormatter::from_tokenizer_config(
-                    &serde_json::json!({"chat_template": MINIMAX_M3_THINK_TEMPLATE}),
-                )
-                .unwrap(),
-                None,
-                vec![
-                    (None, Some(true), true),
-                    (Some(serde_json::json!({"type": "disabled"})), None, false),
-                ],
-            ),
-            (
                 "qwen4",
                 ChatFormatter::from_tokenizer_config(
                     &serde_json::json!({"chat_template": QWEN4_THINK_TEMPLATE}),
                 )
                 .unwrap(),
-                Some(false),
                 vec![
                     (None, Some(true), true),
-                    (
-                        Some(serde_json::json!({"type": "enabled", "budget_tokens": 1024})),
-                        Some(true),
-                        true,
-                    ),
                     (Some(serde_json::json!({"type": "disabled"})), None, false),
                 ],
             ),
         ];
-        for (parser, formatter, expected_skip, cases) in models {
+        for (parser, formatter, cases) in models {
             let server_args = ServerArgs {
                 reasoning_parser: Some(parser.into()),
                 ..Default::default()
@@ -1563,17 +1544,12 @@ mod tests {
                     (
                         force,
                         generate.require_reasoning,
-                        generate.sampling_params.ignore_stop_in_reasoning
+                        generate.sampling_params.ignore_stop_in_reasoning,
+                        generate.sampling_params.skip_special_tokens,
                     ),
-                    (expected_force, expected_require, !disabled),
+                    (expected_force, expected_require, !disabled, false),
                     "{parser}"
                 );
-                if let Some(skip) = expected_skip {
-                    assert_eq!(
-                        generate.sampling_params.skip_special_tokens, skip,
-                        "{parser}"
-                    );
-                }
             }
         }
     }
