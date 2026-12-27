@@ -47,9 +47,11 @@ from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
+    late_layer_num_tokens,
+)
+from sglang.srt.layers.attention.dsv4.late_layer_tail import (
     LateLayerTail,
     _tail_rows,
-    late_layer_num_tokens,
     late_layer_whole_extend,
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
