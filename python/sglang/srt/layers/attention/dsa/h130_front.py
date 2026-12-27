@@ -163,6 +163,19 @@ def kpool_run(triton_fn, a) -> bool:
 # start (before eh_proj and the attention front) in draft extend; the indexer takes it in place of building it at the
 # indexer start. Same calls, same inputs (the forward's shared metadata): bitwise; only the schedule moves.
 XMETA = _on("SGLANG_OPT_H143_XMETA")
+XMETA_MODE = int(os.environ.get("SGLANG_OPT_H143_XMETA", "0") or 0) if XMETA else 0
+
+
+def xmeta_record_stream(x, stream) -> None:
+    """Eager steps: keep the early-built tensors (allocated on the fork stream) alive for the consumer stream."""
+    if isinstance(x, torch.Tensor):
+        x.record_stream(stream)
+    elif isinstance(x, dict):
+        for v in x.values():
+            xmeta_record_stream(v, stream)
+    elif isinstance(x, (list, tuple)):
+        for v in x:
+            xmeta_record_stream(v, stream)
 
 
 XMETA_CHECK = _on("SGLANG_OPT_H143_XMETA_CHECK")

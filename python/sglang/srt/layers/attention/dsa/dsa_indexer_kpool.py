@@ -1218,6 +1218,13 @@ class IndexerKPool(MultiPlatformOp):
             return False
         cur = torch.cuda.current_stream()
         ms = self.h26_meta_stream
+        if _h130.XMETA_MODE == 2:
+            # XMETA=2: a stream of its own (not the indexer's meta stream), created outside capture
+            ms = getattr(self, "_h143x_stream", None)
+            if ms is None:
+                if torch.cuda.is_current_stream_capturing():
+                    return False
+                ms = self._h143x_stream = torch.cuda.Stream()
         ms.wait_stream(cur)
         with torch.cuda.stream(ms):
             pre = self._h26_topk_meta(forward_batch, metadata)
@@ -2300,6 +2307,8 @@ class IndexerKPool(MultiPlatformOp):
             )
 
         h130_meta = _h130.xmeta_take(metadata, forward_batch) if _h130.XMETA else None
+        if h130_meta is not None and _h130.XMETA_MODE == 2 and not torch.cuda.is_current_stream_capturing():
+            _h130.xmeta_record_stream(h130_meta[0], cur)
         if h130_meta is not None and _h130.XMETA_CHECK and not torch.cuda.is_current_stream_capturing():
             cur.wait_event(h130_meta[1])
             _h130.xmeta_check(h130_meta[0], self._h26_topk_meta(forward_batch, metadata))
