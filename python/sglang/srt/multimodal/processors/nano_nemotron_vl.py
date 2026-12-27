@@ -13,22 +13,20 @@
 
 import logging
 import math
+from collections import deque
 from math import sqrt
 
 import numpy as np
 import torch
 from PIL import Image
+from transformers import ProcessorMixin
 
 from sglang.srt.configs.nano_nemotron_vl import (
     NemotronH_Nano_Omni_Reasoning_V3_Config,
     NemotronH_Nano_VL_V2_Config,
     NemotronH_Omni_Reasoning_V3_Config,
 )
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.nano_nemotron_vl import (
     NemotronH_Nano_Omni_Reasoning_V3,
     NemotronH_Nano_VL_V2,
@@ -44,19 +42,85 @@ from sglang.srt.multimodal.internvl_utils import (
     resize_image_to_pixels,
     video_to_pixel_values,
 )
+from sglang.srt.multimodal.media_io import sample_video_frames
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
 from sglang.srt.runtime_context import get_model
-from sglang.srt.utils.common import sample_video_frames
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_NUM_TILES = 12
 NUM_VIDEO_TILES = 1
-DESIRED_FPS = 2  # TODO: allow desired fps/num frames to be configurable
+DESIRED_FPS = 2
 MAX_FRAMES = 128
+
+
+def _splice_rendered(prompt: str, placeholder: str, renders: list[str]) -> str:
+    head, *tails = prompt.split(placeholder)
+    if len(tails) != len(renders):
+        # Without one placeholder per item, every item stays at the first one.
+        return prompt.replace(placeholder, "".join(renders), 1)
+    # Split before splicing: each render is itself a run of the placeholder.
+    return head + "".join(render + tail for render, tail in zip(renders, tails))
+
+
+def _resolve_video_sizing(*, hf_config, hf_processor) -> tuple[int, bool]:
+    if hf_config.video_target_num_patches > 0 or not isinstance(
+        hf_processor, ProcessorMixin
+    ):
+        return (
+            hf_config.video_target_num_patches,
+            hf_config.video_maintain_aspect_ratio,
+        )
+    # Some checkpoints set the video size only in preprocessor_config.json.
+    preprocessor = hf_processor.image_processor.to_dict()
+    return (
+        preprocessor.get("video_target_num_patches", 0),
+        preprocessor.get("video_maintain_aspect_ratio", True),
+    )
+
+
+def _create_visual_items(
+    *,
+    create_data_items,
+    image_feature: torch.Tensor | list[torch.Tensor] | None,
+    image_offsets: list[tuple[int, int]],
+    num_tokens_per_image: list[int] | None,
+    video_feature: torch.Tensor | None,
+    video_offsets: list[tuple[int, int]],
+    frames_per_video: list[int],
+    input_ids_list: list[int],
+) -> list[MultimodalDataItem]:
+    items = []
+    if num_tokens_per_image is not None:
+        for pv, offset, num_tokens in zip(
+            image_feature, image_offsets, num_tokens_per_image, strict=True
+        ):
+            items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=pv,
+                    offsets=[offset],
+                    model_specific_data={"num_tokens": num_tokens, "is_dynamic": True},
+                )
+            )
+        image_feature = None
+    items.extend(
+        create_data_items(
+            image=image_feature,
+            image_offsets=image_offsets,
+            video=video_feature,
+            video_offsets=video_offsets,
+            input_ids_list=input_ids_list,
+        )
+    )
+    for item in items:
+        if item.is_video():
+            item.set("frames_per_video", frames_per_video)
+    return items
 
 
 class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
@@ -68,6 +132,7 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
     gpu_image_decode = (
         False  # NanoNemotronVL processes loaded image as PIL image explicitly
     )
+    gpu_video_decode = False  # Video frames also go through PIL.Image.fromarray
 
     def __init__(self, hf_config, server_args, _image_processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _image_processor, *args, **kwargs)
@@ -144,12 +209,13 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
         self.video_temporal_patch_size = getattr(
             hf_config, "video_temporal_patch_size", 1
         )
-        self.video_target_num_patches = getattr(
-            hf_config, "video_target_num_patches", 0
+        self.video_target_num_patches, self.video_maintain_aspect_ratio = (
+            _resolve_video_sizing(hf_config=hf_config, hf_processor=self._processor)
         )
-        self.video_maintain_aspect_ratio = getattr(
-            hf_config, "video_maintain_aspect_ratio", True
-        )
+        desired_fps = getattr(hf_config, "desired_fps", None)
+        max_frames = getattr(hf_config, "max_frames", None)
+        self.desired_fps = DESIRED_FPS if desired_fps is None else desired_fps
+        self.max_frames = MAX_FRAMES if max_frames is None else max_frames
 
         self.max_model_len = get_model().context_length or 8192
 
@@ -189,8 +255,8 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
                 frame_indices[0], timestamp=timestamps[0], num_tokens=num_tokens
             )
         parts = " and ".join(
-            f"frame {fi + 1} sampled at {ts:.2f} seconds"
-            for fi, ts in zip(frame_indices, timestamps)
+            f"{'Frame' if j == 0 else 'frame'} {fi + 1} sampled at {ts:.2f} seconds"
+            for j, (fi, ts) in enumerate(zip(frame_indices, timestamps))
         )
         return f"{parts}: {self.PLACEHOLDER}{self.IMG_CONTEXT_TOKEN * num_tokens}{self.IMG_END_TOKEN}"
 
@@ -198,9 +264,14 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
         return f"Frame {frame_index + 1} sampled at {timestamp:.2f} seconds: {self.PLACEHOLDER}{self.IMG_CONTEXT_TOKEN * num_tokens}{self.IMG_END_TOKEN}"
 
     @staticmethod
-    def parse_video(video) -> tuple[np.ndarray, list[float]]:
+    def parse_video(
+        video,
+        *,
+        desired_fps: int = DESIRED_FPS,
+        max_frames: int = MAX_FRAMES,
+    ) -> tuple[np.ndarray, list[float]]:
         frames = sample_video_frames(
-            video, desired_fps=DESIRED_FPS, max_frames=MAX_FRAMES
+            video, desired_fps=desired_fps, max_frames=max_frames
         )
         video_array = video.get_frames_at(frames)
         avg_fps = video.avg_fps
@@ -218,11 +289,80 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
             f"{self.AUDIO_END_TOKEN}"
         )
 
+    def _media_token_ids(self) -> dict[int, str]:
+        """Only placeholders represented by a single token can be spliced."""
+        candidates = {
+            self.mm_tokens.image_token_id: self.IMG_CONTEXT_TOKEN,
+            self.mm_tokens.video_token_id: self.VIDEO_CONTEXT_TOKEN,
+            self.mm_tokens.audio_token_id: self.AUDIO_CONTEXT_TOKEN,
+        }
+        return {
+            tid: text
+            for tid, text in candidates.items()
+            if tid is not None and self.tokenizer.convert_ids_to_tokens(tid) == text
+        }
+
+    def _splice_media(
+        self, token_ids: list[int], renders: dict[int, list[str]]
+    ) -> list[int]:
+        """Replace placeholder IDs without re-tokenizing surrounding text."""
+        pending = {
+            tid: deque(rendered) for tid, rendered in renders.items() if rendered
+        }
+        expanded = []
+        for tid in token_ids:
+            queue = pending.get(tid)
+            if queue:
+                expanded.extend(
+                    self.tokenizer.encode(queue.popleft(), add_special_tokens=False)
+                )
+            else:
+                expanded.append(tid)
+        audio_id = self.mm_tokens.audio_token_id
+        if audio_id is not None:
+            # Audio extracted from video may not have an explicit placeholder.
+            for rendered in pending.pop(audio_id, ()):
+                expanded.extend(
+                    self.tokenizer.encode(rendered, add_special_tokens=False)
+                )
+        if any(pending.values()):
+            raise ValueError("More media items than media placeholders in prompt")
+        return expanded
+
     async def process_mm_data_async(
         self, image_data, audio_data, input_text, request_obj, **kwargs
     ):
+        token_ids = input_text if isinstance(input_text, list) else None
+        if token_ids is not None:
+            # Keep text for the string/video fallback, not final tokenization.
+            input_text = self.tokenizer.decode(token_ids, skip_special_tokens=False)
+        media_tokens = self._media_token_ids()
+        if request_obj.video_data and self.mm_tokens.video_token_id not in media_tokens:
+            # Preserve the text path for tokenizers without a single video token.
+            token_ids = None
+        if token_ids is not None:
+            for token_id, data, modality in (
+                (self.mm_tokens.image_token_id, image_data, "image"),
+                (self.mm_tokens.video_token_id, request_obj.video_data, "video"),
+            ):
+                if token_id not in media_tokens or self._all_mm_data_is_preprocessed(
+                    data
+                ):
+                    continue
+                data_count = (
+                    len(data) if isinstance(data, list) else int(data is not None)
+                )
+                if token_ids.count(token_id) != data_count:
+                    raise ValueError(
+                        f"{modality} placeholder count does not match data count"
+                    )
+        renders: dict[int, list[str]] = {}
         base_output = await self.load_mm_data(
-            prompt=input_text,
+            prompt=(
+                input_text
+                if token_ids is None
+                else "".join(media_tokens.get(tid, "") for tid in token_ids)
+            ),
             image_data=image_data,
             video_data=request_obj.video_data,
             audio_data=audio_data if self.audio_extractor else None,
@@ -233,24 +373,35 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
             ),
         )
 
-        videos = [self.parse_video(video) for video in base_output.videos]
+        videos = [
+            self.parse_video(
+                video, desired_fps=self.desired_fps, max_frames=self.max_frames
+            )
+            for video in base_output.videos
+        ]
 
         T = self.video_temporal_patch_size
 
         if T > 1:
             tubelets_per_video = [math.ceil(len(frames) / T) for frames, _ in videos]
             if self.video_target_num_patches > 0 and videos:
-                frame_h, frame_w = videos[0][0][0].shape[:2]
-                target_w, target_h, tokens_per_tubelet = (
+                video_sizes = {
                     get_video_target_size_and_feature_size(
-                        frame_w,
-                        frame_h,
-                        self.video_target_num_patches,
-                        self.video_maintain_aspect_ratio,
-                        self.patch_size,
-                        self.downsample_ratio,
+                        orig_w=frames[0].shape[1],
+                        orig_h=frames[0].shape[0],
+                        target_num_patches=self.video_target_num_patches,
+                        maintain_aspect_ratio=self.video_maintain_aspect_ratio,
+                        patch_size=self.patch_size,
+                        downsample_ratio=self.downsample_ratio,
                     )
-                )
+                    for frames, _ in videos
+                }
+                if len(video_sizes) > 1:
+                    # All videos of a request share one feature tensor and one EVS grid.
+                    raise ValueError(
+                        "Videos in one request must resize to the same frame size"
+                    )
+                target_w, target_h, tokens_per_tubelet = video_sizes.pop()
                 ds = int(1 / self.downsample_ratio)
                 rows = target_h // self.patch_size // ds
                 cols = target_w // self.patch_size // ds
@@ -279,10 +430,15 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
         if base_output.images and self.dynamic_resolution:
             image_is_dynamic = True
             image_sizes = [(img.width, img.height) for img in base_output.images]
-            text_only = input_text.replace(self.IMG_CONTEXT_TOKEN, "")
-            text_tokens = len(
-                self.tokenizer(text_only, add_special_tokens=False)["input_ids"]
-            )
+            if token_ids is not None:
+                text_tokens = sum(
+                    tid != self.mm_tokens.image_token_id for tid in token_ids
+                )
+            else:
+                text_only = input_text.replace(self.IMG_CONTEXT_TOKEN, "")
+                text_tokens = len(
+                    self.tokenizer(text_only, add_special_tokens=False)["input_ids"]
+                )
             total_token_budget = self.max_model_len - text_tokens
             budgeted_sizes = compute_budgeted_image_sizes(
                 image_sizes,
@@ -308,7 +464,8 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
             rendered_images = [
                 self.render_image_dynamic(num_tokens=nt) for nt in num_tokens_per_image
             ]
-            prompt = prompt.replace(self.IMG_CONTEXT_TOKEN, "".join(rendered_images), 1)
+            renders[self.mm_tokens.image_token_id] = rendered_images
+            prompt = _splice_rendered(prompt, self.IMG_CONTEXT_TOKEN, rendered_images)
             image_feature = preprocessed_images
         elif base_output.images:
             preprocessed_images = [
@@ -318,7 +475,8 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
                 self.render_image(num_tiles=image.shape[0])
                 for image in preprocessed_images
             ]
-            prompt = prompt.replace(self.IMG_CONTEXT_TOKEN, "".join(rendered_images), 1)
+            renders[self.mm_tokens.image_token_id] = rendered_images
+            prompt = _splice_rendered(prompt, self.IMG_CONTEXT_TOKEN, rendered_images)
             image_feature = torch.cat(preprocessed_images, dim=0)
 
         video_feature = None
@@ -366,6 +524,9 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
                                 ti, fi_list, ts_list, num_tokens=tpf[ti]
                             )
                         )
+                    renders.setdefault(self.mm_tokens.video_token_id, []).append(
+                        "\n".join(rendered_parts)
+                    )
                     prompt = prompt.replace(
                         self.VIDEO_CONTEXT_TOKEN, "\n".join(rendered_parts), 1
                     )
@@ -380,6 +541,9 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
                             zip(timestamps, tpf, strict=True)
                         )
                     ]
+                    renders.setdefault(self.mm_tokens.video_token_id, []).append(
+                        "".join(rendered_frames)
+                    )
                     prompt = prompt.replace(
                         self.VIDEO_CONTEXT_TOKEN, "".join(rendered_frames), 1
                     )
@@ -416,6 +580,7 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
             for audio in all_audios:
                 num_tokens = extractor.audio_token_count(len(audio))
                 rendered = self.render_audio(num_tokens=num_tokens)
+                renders.setdefault(self.mm_tokens.audio_token_id, []).append(rendered)
                 if self.AUDIO_CONTEXT_TOKEN in prompt:
                     prompt = prompt.replace(self.AUDIO_CONTEXT_TOKEN, rendered, 1)
                 else:
@@ -446,9 +611,14 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
                     )
                 )
 
-        prompt_ids = self.tokenizer(
-            prompt, add_special_tokens=False, return_tensors="pt"
-        )["input_ids"].flatten()
+        if token_ids is None:
+            prompt_ids = self.tokenizer(
+                prompt, add_special_tokens=False, return_tensors="pt"
+            )["input_ids"].flatten()
+        else:
+            prompt_ids = torch.tensor(
+                self._splice_media(token_ids, renders), dtype=torch.long
+            )
         offsets = self.get_mm_items_offset(prompt_ids, self.mm_tokens.image_token_id)
         img_offsets = [
             (start, end)
@@ -460,8 +630,9 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
             for start, end in offsets
             if prompt_ids[start - 1] == self.PLACEHOLDER_ID
         ]
-        # Cleanup:
-        prompt_ids[prompt_ids == self.PLACEHOLDER_ID] = self.img_start_token_id
+        # Normalize generated video markers, not unknown tokens in client text.
+        for start, _ in video_offsets:
+            prompt_ids[start - 1] = self.img_start_token_id
 
         # Compute audio offsets
         if audio_items:
@@ -472,36 +643,16 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
 
         prompt_ids_list = prompt_ids.tolist()
 
-        if image_is_dynamic and image_feature is not None:
-            items = []
-            for i, (pv, offset) in enumerate(zip(image_feature, img_offsets)):
-                items.append(
-                    MultimodalDataItem(
-                        modality=Modality.IMAGE,
-                        feature=pv,
-                        offsets=[offset],
-                        model_specific_data={
-                            "num_tokens": num_tokens_per_image[i],
-                            "is_dynamic": True,
-                        },
-                    )
-                )
-            if video_feature is not None:
-                items.append(
-                    MultimodalDataItem(
-                        modality=Modality.VIDEO,
-                        feature=video_feature,
-                        offsets=video_offsets,
-                    )
-                )
-        else:
-            items = create_data_items(
-                image=image_feature,
-                image_offsets=img_offsets,
-                video=video_feature,
-                video_offsets=video_offsets,
-                input_ids_list=prompt_ids_list,
-            )
+        items = _create_visual_items(
+            create_data_items=create_data_items,
+            image_feature=image_feature,
+            image_offsets=img_offsets,
+            num_tokens_per_image=num_tokens_per_image if image_is_dynamic else None,
+            video_feature=video_feature,
+            video_offsets=video_offsets,
+            frames_per_video=[len(frames) for frames, _ in videos],
+            input_ids_list=prompt_ids_list,
+        )
         items.extend(audio_items)
 
         return MultimodalProcessorOutput(

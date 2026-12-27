@@ -1,7 +1,7 @@
 //! Configuration and multimodal handles for scheduler intake.
 
-use crate::message::config::ServerArgs;
-use crate::message::request::MmRequest;
+use crate::message::config::{HiddenStatesMode, ServerArgs};
+use crate::message::request::Request;
 
 /// Dispatches multimodal requests onto the MM worker channel.
 #[derive(Clone)]
@@ -10,12 +10,9 @@ pub struct MmDispatch {
     /// ignored, as the Python `TokenizerManager` does with `mm_processor is
     /// None`.
     pub enabled: bool,
-    /// → MM worker pool (spawned via `Server.start_mm_workers`).
-    pub tx: flume::Sender<MmRequest>,
-    /// Parked results. Purged here when a late result arrives for a request
-    /// that is no longer parked; otherwise it would leak, since only the
-    /// scheduler drain pops entries.
-    pub results: crate::multi_modality::result_store::MmResultStore,
+    /// -> MM worker pool (spawned via `Server.start_mm_workers`); carries the
+    /// whole request, like the tokenizer pool's edge.
+    pub tx: flume::Sender<Request>,
 }
 
 /// Resolved once at boot from the scheduler's `server_args`.
@@ -26,14 +23,17 @@ pub struct Limits {
     /// `model_config.vocab_size`; bounds client-supplied token ids. A required
     /// field of the `ServerArgs` schema, so intake can check unconditionally.
     pub vocab_size: u64,
-    /// `model_config.context_len`, the ceiling for input + `max_new_tokens`.
-    pub context_len: u64,
+    /// The scheduler's `max_req_len`: input, reserved slots and `max_new_tokens` together.
+    pub max_req_len: u64,
+    /// The scheduler's `max_req_input_len`, inclusive; reserved slots are already out of it.
+    pub max_req_input_len: u64,
     /// Output slots reserved on top of the input (eagle draft tokens).
     pub num_reserved_tokens: u64,
-    /// Clamp `max_new_tokens` to what fits instead of rejecting the request.
+    /// Truncate a text input and clamp `max_new_tokens` to what fits instead
+    /// of rejecting the request.
     pub allow_auto_truncate: bool,
-    /// Whether the server can produce hidden states at all.
-    pub enable_return_hidden_states: bool,
+    /// The most a request's `return_hidden_states` may ask for.
+    pub return_hidden_states_mode: HiddenStatesMode,
 }
 
 impl From<&ServerArgs> for Limits {
@@ -41,10 +41,11 @@ impl From<&ServerArgs> for Limits {
         Self {
             skip_tokenizer_init: sa.skip_tokenizer_init,
             vocab_size: sa.model_config.vocab_size,
-            context_len: sa.model_config.context_len,
+            max_req_len: sa.max_req_len,
+            max_req_input_len: sa.max_req_input_len,
             num_reserved_tokens: sa.num_reserved_tokens,
             allow_auto_truncate: sa.allow_auto_truncate,
-            enable_return_hidden_states: sa.enable_return_hidden_states,
+            return_hidden_states_mode: sa.hidden_states_mode(),
         }
     }
 }

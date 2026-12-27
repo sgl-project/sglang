@@ -1,24 +1,34 @@
 ---
 title: SenseNova-U1.5-8B-MoT
+description: "Run SenseNova-U1.5-8B-MoT text-to-image generation with SGLang's native multimodal generation runtime."
 metatags:
     description: "Run SenseNova-U1.5-8B-MoT text-to-image generation with SGLang's native multimodal generation runtime."
+modalities: [image]
+use_cases: [image-generation]
+capabilities: [t2i, moe]
+highlights: ["Chinese typography", "poster layouts", "native pipeline"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>Chinese typography</span><span>poster layouts</span><span>native pipeline</span></div>
 
-<DiffusionModelTags tags={["image", "text-to-image", "Chinese typography", "poster layouts", "native pipeline"]} />
+import { Deployment } from '/src/snippets/_deployment.jsx';
+import { config } from '/src/snippets/configs/SenseNova/sensenova-u15.jsx';
 
-## 1. Model Introduction
+## 1. Quick start
+
+Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation) for your GPU platform.
+
+<a id="2-sglang-diffusion-installation" />
+
+<Deployment config={config} />
+
+<a id="1-model-introduction" />
+
+## 2. Model capabilities
 
 [SenseNova-U1.5-8B-MoT](https://huggingface.co/sensenova/SenseNova-U1.5-8B-MoT) is a text-to-image model in the SenseNova-U1 family. It is useful for high-resolution poster, infographic, and enterprise visual-generation workloads where prompt following, layout structure, and Chinese text rendering are important.
 
 Built on [NEO-Unify](https://huggingface.co/blog/sensenova/neo-unify), this release improves composition, color harmony, material rendering, and local visual detail for native high-resolution generation. It also focuses on clearer Chinese and English text rendering, stronger infographic layout structure, and more reliable execution of complex prompts with object counts, spatial relationships, styles, and multiple constraints.
-
-## 2. SGLang-diffusion Installation
-
-SGLang-diffusion offers multiple installation methods. You can choose the most suitable installation method based on your hardware platform and requirements.
-
-Please refer to the [official SGLang-diffusion installation guide](../../../docs/sglang-diffusion/installation) for installation instructions.
 
 ## 3. Model Deployment
 
@@ -96,6 +106,63 @@ Submit requests concurrently so they arrive within the batching delay. Requests
 in one batch must use the same resolution, inference steps, guidance settings,
 and output options. Requests with multiple outputs or `think_mode=true` are
 executed sequentially.
+
+### Text prefill for single images
+
+With CUDA graph warmup enabled, the resident dense BF16 decoder also captures
+text prefill for single-image `lossless` requests. Each graph matches an exact
+token length after chat formatting. It reads the new request's tokens and
+builds a fresh KV cache. An unseen length runs prefill eagerly and can still
+use the image graph.
+
+To warm another common length, add a representative prompt with
+`--bcg-extra-warmup-sampling-params '{"prompt":"A red teapot on blue linen","quality":"lossless","guidance_scale":4.0}'`.
+Each additional length costs startup time and GPU memory.
+
+### CUDA graph warmup
+
+For a single `high` quality image with classifier-free guidance, warm the dense
+BF16 decoder with the same quality and resolution. For example, add these
+options to the server command for 512 × 512 requests.
+
+```bash Command
+--enable-breakable-cuda-graph true --warmup-mode server \
+  --warmup-resolutions 512x512 \
+  --warmup-sampling-params '{"quality":"high","guidance_scale":4.0}'
+```
+
+Send `"quality": "high"` on the image request as well.
+The graph runs the conditional and unconditional branches together during
+guided steps. Each branch reads its own prefix at every attention layer.
+The gate and up projections share a batch, which can change floating-point
+rounding. A missing graph or a step without guidance uses the eager path.
+
+For single-image lossless generation on CUDA, warm the image sizes you serve.
+For example, add `--enable-breakable-cuda-graph true`, `--warmup-mode server`
+and `--warmup-resolutions 1024x1024` to the server command. With this lossless-only
+warmup, the dense BF16 decoder
+captures its image-token layers at startup. Each conditional or unconditional
+prediction uses its own current prefix KV cache. Prompt lengths may vary.
+
+To serve pairs of concurrent requests, enable dynamic batching as above and
+add a second warmup with two prompts at each target resolution. For example,
+append these options to the server command for 512 × 512 images.
+
+```bash Command
+--enable-breakable-cuda-graph true --warmup-mode server \
+  --warmup-resolutions 512x512 \
+  --bcg-extra-warmup-sampling-params '{"prompt":["A teapot","A telescope by an open window"],"seed":1729,"quality":"lossless"}'
+```
+
+For `lossless`, the pair warmup captures separate graphs for the conditional
+and unconditional inputs. For guided `high` requests, set `"quality":"high"`
+and `"guidance_scale":4.0` in both the single and pair warmup parameters.
+The pair graph then runs both guidance branches for both images. Each image
+keeps its own seed, prompt positions and valid text length.
+
+A pair warmup adds startup time and GPU memory. A single-image warmup alone
+leaves pairs on the eager path. Unwarmed image shapes, batches larger than
+two, think mode and routed MoE decoders also run eagerly.
 
 ### 5.2 Ascend NPU optimizations
 

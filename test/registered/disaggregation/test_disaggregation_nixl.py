@@ -1,19 +1,21 @@
 import json
+import math
 import os
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import requests
 
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.run_eval import run_eval
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
     assert_process_healthy,
     configure_nixl_pd_backend,
 )
+from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -22,7 +24,7 @@ from sglang.test.test_utils import (
     try_cached_model,
 )
 
-register_cuda_ci(est_time=350, stage="base-c", runner_config="8-gpu-h20")
+register_cuda_ci(est_time=331, stage="extra-b", runner_config="8-gpu-h20")
 # base-c 8-GPU runner is required for TP4 prefill + TP4 decode.
 
 NIXL_PREFILL_TP_SIZE = 4
@@ -260,15 +262,13 @@ class TestDisaggregationNixlBasic(NixlPDDisaggregationServerBase):
         args = SimpleNamespace(
             base_url=f"http://{self.base_host}:{self.lb_port}",
             eval_name="gsm8k",
-            api="completion",
             max_tokens=512,
             num_examples=200,
-            num_shots=5,
             num_threads=128,
             temperature=0.0,
         )
 
-        metrics = run_eval(args)
+        metrics = run_sgl_eval(args)
         print(f"Evaluation metrics: {metrics}")
         self.assertGreater(
             metrics["score"],
@@ -279,6 +279,109 @@ class TestDisaggregationNixlBasic(NixlPDDisaggregationServerBase):
         assert_process_healthy(self, "load balancer", self.process_lb, self.lb_url)
         assert_process_healthy(self, "prefill", self.process_prefill, self.prefill_url)
         assert_process_healthy(self, "decode", self.process_decode, self.decode_url)
+
+
+@unittest.skipUnless(
+    _HAS_CONFIGURED_NIXL_BACKEND,
+    "NIXL with the configured backend is required for this test.",
+)
+class TestDisaggregationNixlSamplingMask(NixlPDDisaggregationServerBase):
+    @classmethod
+    def setUpClass(cls):
+        _require_configured_nixl_backend()
+        _clear_disagg_failure_env()
+        super().setUpClass()
+        cls.model = try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST)
+        configure_nixl_pd_backend(cls)
+        cls.extra_prefill_env = cls.extra_decode_env = {
+            "SGLANG_ENABLE_DISAGG_SAMPLING_MASK": "1"
+        }
+        cls.extra_prefill_args = cls.extra_decode_args = [
+            "--sampling-mask-max-tokens",
+            "2",
+            "--sampling-backend",
+            "flashinfer",
+        ]
+        cls.launch_all()
+
+    def test_sampling_mask_across_prefill_and_decode(self):
+        def generate(url, biased_ids, mode, tokens, top_k=2, bootstrap=None):
+            # Equal float32 logits give a known distribution on both workers.
+            payload = {
+                "text": "The capital of France is",
+                "sampling_params": {
+                    **({"top_k": top_k} if top_k is not None else {}),
+                    "top_p": 0.95,
+                    "ignore_eos": True,
+                    "max_new_tokens": tokens,
+                    "logit_bias": {str(i): 1e20 for i in biased_ids},
+                },
+                "return_sampling_mask": True,
+                "sampling_logprobs_mode": mode,
+            }
+            if bootstrap is not None:
+                payload.update(bootstrap)
+            return requests.post(url + "/generate", json=payload, timeout=90)
+
+        for top_k in (2, None):
+            # Both finite-k cutoff ties and top-p-only retain all three equal
+            # probabilities. Neither can fit through a two-entry wire row.
+            direct = generate(self.prefill_url, [10, 11, 12], "support", 1, top_k=top_k)
+            self.assertEqual(direct.status_code, 400, direct.text)
+            self.assertIn("Sampling support exceeds", direct.text)
+            # Pair prefill and decode directly so each leg's response is checked
+            # without racing through the router's first-error short-circuit.
+            bootstrap = {
+                "bootstrap_host": self.base_host,
+                "bootstrap_port": int(self.bootstrap_port),
+                "bootstrap_room": uuid.uuid4().int & ((1 << 63) - 1),
+            }
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                prefill_future = pool.submit(
+                    generate,
+                    self.prefill_url,
+                    [10, 11, 12],
+                    "support",
+                    3,
+                    top_k=top_k,
+                    bootstrap=bootstrap,
+                )
+                decode_future = pool.submit(
+                    generate,
+                    self.decode_url,
+                    [10, 11, 12],
+                    "support",
+                    3,
+                    top_k=top_k,
+                    bootstrap=bootstrap,
+                )
+                prefill_overflow = prefill_future.result()
+                decode_overflow = decode_future.result()
+            self.assertEqual(prefill_overflow.status_code, 400, prefill_overflow.text)
+            self.assertIn("Sampling support exceeds", prefill_overflow.text)
+            self.assertNotIn("output_token_sampling_mask", prefill_overflow.text)
+            self.assertEqual(decode_overflow.status_code, 500, decode_overflow.text)
+            self.assertNotIn("output_token_sampling_mask", decode_overflow.text)
+
+            for mode in ("selected", "support"):
+                with self.subTest(mode=mode, top_k=top_k):
+                    response = generate(self.lb_url, [10, 11], mode, 3, top_k=top_k)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    result = response.json()
+                    self.assertEqual(len(result["output_ids"]), 3)
+                    meta = result["meta_info"]
+                    for token, ids, logprobs in zip(
+                        result["output_ids"],
+                        meta["output_token_sampling_mask"],
+                        meta["output_token_sampling_logprobs"],
+                        strict=True,
+                    ):
+                        self.assertCountEqual(ids, [10, 11])
+                        self.assertIn(token, ids)
+                        values = logprobs if mode == "support" else [logprobs]
+                        self.assertEqual(len(values), 2 if mode == "support" else 1)
+                        for value in values:
+                            self.assertAlmostEqual(value, -math.log(2), places=5)
 
 
 @unittest.skipUnless(
@@ -307,7 +410,6 @@ class TestDisaggregationNixlFailure(NixlPDDisaggregationServerBase):
         args = SimpleNamespace(
             base_url=f"http://{self.base_host}:{self.lb_port}",
             eval_name="gsm8k",
-            api="completion",
             max_tokens=512,
             num_examples=50,
             num_threads=128,
@@ -316,7 +418,7 @@ class TestDisaggregationNixlFailure(NixlPDDisaggregationServerBase):
         # Tolerate eval/request errors; the gate is that workers stay healthy
         # after the injected transfer failures, not the score itself.
         try:
-            metrics = run_eval(args)
+            metrics = run_sgl_eval(args)
             print(f"Evaluation metrics: {metrics}")
         except Exception as e:
             print(f"Test encountered expected errors: {e}")

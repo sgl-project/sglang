@@ -22,10 +22,10 @@ if _is_cuda:
     from sglang.kernels.ops.activation.activation import silu_and_mul
 elif _is_hip or _is_xpu:
     from sgl_kernel import silu_and_mul
+elif _is_npu:
+    from sgl_kernel_npu.operators import activation as npu_activation_ops
 
 
-if _is_npu:
-    import torch_npu
 # TODO (will): remove this dependency
 from sglang.multimodal_gen.runtime.layers.custom_op import CustomOp
 
@@ -41,9 +41,6 @@ class SiluAndMul(CustomOp):
         return: (num_tokens, d) or (batch_size, seq_len, d)
     """
 
-    def __init__(self) -> None:
-        super().__init__()
-
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         d = x.shape[-1] // 2
         output_shape = x.shape[:-1] + (d,)
@@ -57,7 +54,7 @@ class SiluAndMul(CustomOp):
         return F.silu(x[..., :d]) * x[..., d:]
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        out = torch_npu.npu_swiglu(x)
+        out = npu_activation_ops.swiglu(x)
         return out
 
     def forward_musa(self, x: torch.Tensor) -> torch.Tensor:
@@ -92,7 +89,7 @@ class GeluAndMul(CustomOp):
         return self.forward_native(*args, **kwargs)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        y_npu, _ = torch_npu.npu_geglu(
+        y_npu, _ = npu_activation_ops.geglu(
             x,
             dim=-1,
             approximate=1 if self.approximate == "tanh" else 0,
@@ -111,9 +108,6 @@ class GeluAndMul(CustomOp):
 
 @CustomOp.register("gelu_new")
 class NewGELU(CustomOp):
-    def __init__(self):
-        super().__init__()
-
     def forward_cuda(self, *args, **kwargs) -> Any:
         return self.forward_native(*args, **kwargs)
 
@@ -129,9 +123,6 @@ class NewGELU(CustomOp):
 @CustomOp.register("quick_gelu")
 class QuickGELU(CustomOp):
     # https://github.com/huggingface/transformers/blob/main/src/transformers/activations.py#L90
-    def __init__(self):
-        super().__init__()
-
     def forward_cuda(self, *args, **kwargs) -> Any:
         return self.forward_native(*args, **kwargs)
 

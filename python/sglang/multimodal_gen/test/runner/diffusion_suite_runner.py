@@ -5,17 +5,19 @@ using LPT so each CI shard has a similar total runtime.
 """
 
 import argparse
-import copy
 import json
 import os
 import random
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import tabulate
+import torch
 
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -53,6 +55,7 @@ else:
         DEFAULT_EST_TIME_SECONDS,
         DEFAULT_STANDALONE_EST_TIME_SECONDS,
         FILE_SUITES,
+        ONE_GPU_B200_CASES,
         ONE_GPU_CASES,
         PARAMETRIZED_CASE_GROUPS,
         STANDALONE_FILE_EST_TIMES,
@@ -61,6 +64,7 @@ else:
         STRICT_SUITES,
         SUITES,
         TWO_GPU_CASES,
+        TWO_GPU_UNIT_NODES,
     )
 
 
@@ -91,24 +95,6 @@ def get_standalone_file_est_time(
     if standalone_file not in suite_est_times:
         return DEFAULT_STANDALONE_EST_TIME_SECONDS, True
     return suite_est_times[standalone_file], False
-
-
-def get_all_standalone_file_est_times() -> dict[str, dict[str, float]]:
-    return copy.deepcopy(STANDALONE_FILE_EST_TIMES)
-
-
-def validate_standalone_file_est_times() -> dict[str, list[str]]:
-    missing_by_suite: dict[str, list[str]] = {}
-    for suite, standalone_files in STANDALONE_FILES.items():
-        suite_est_times = STANDALONE_FILE_EST_TIMES.get(suite, {})
-        missing = [
-            standalone_file
-            for standalone_file in standalone_files
-            if standalone_file not in suite_est_times
-        ]
-        if missing:
-            missing_by_suite[suite] = missing
-    return missing_by_suite
 
 
 def get_suite_files_rel(suite: str, parametrized_only: bool = False) -> list[str]:
@@ -240,6 +226,7 @@ def _run_standalone_file(
     standalone_rel: str,
     target_dir: Path,
     extra_filter: str | None = None,
+    failure_summary: list[str] | None = None,
 ) -> tuple[int, list[str], dict[str, str], dict]:
     if standalone_rel == _UPDATE_WEIGHTS_FROM_DISK_TEST_FILE:
         _maybe_pin_update_weights_model_pair([standalone_rel])
@@ -252,11 +239,24 @@ def _run_standalone_file(
         target_dir / f"junit_results_{suite}_{Path(standalone_rel).stem}.xml"
     )
     start_time = time.perf_counter()
-    exit_code, _, _ = run_pytest(
-        [standalone_file],
-        filter_expr=extra_filter,
-        junit_xml_path=junit_xml_path,
-    )
+    if standalone_rel.partition("::")[0] in FILE_SUITES.get("component-accuracy", ()):
+        # The distributed reference comparisons must run on both ranks.
+        exit_code = run_component_accuracy_files(
+            [standalone_file], filter_expr=extra_filter
+        )
+    else:
+        nodes = TWO_GPU_UNIT_NODES.get(standalone_rel) if suite == "2-gpu" else None
+        targets = (
+            [f"{standalone_file}::{node}" for node in nodes]
+            if nodes
+            else [standalone_file]
+        )
+        exit_code, _, _ = run_pytest(
+            targets,
+            filter_expr=extra_filter,
+            junit_xml_path=junit_xml_path,
+            failure_summary=failure_summary,
+        )
     measured_full_test_time_s = round(time.perf_counter() - start_time, 1)
     standalone_key = _normalize_standalone_key(standalone_rel)
     measurement = {
@@ -365,13 +365,14 @@ def write_execution_report(
 def run_component_accuracy_files(files, filter_expr=None, continue_on_error=False):
     exit_code = 0
     for file_path in files:
-        file_name = Path(file_path).name
+        file_name = Path(file_path).name.partition("::")[0]
         num_gpus = COMPONENT_ACCURACY_FILE_NUM_GPUS.get(file_name, 1)
         if num_gpus > 1:
             cmd = [
                 sys.executable,
                 "-m",
                 "torch.distributed.run",
+                "--standalone",
                 f"--nproc_per_node={num_gpus}",
                 "-m",
                 "pytest",
@@ -387,7 +388,7 @@ def run_component_accuracy_files(files, filter_expr=None, continue_on_error=Fals
 
         print(f"Running command: {' '.join(cmd)}")
         file_exit_code = subprocess.call(cmd)
-        if file_exit_code == 5:
+        if file_exit_code == 5 and filter_expr:
             print(
                 "No tests collected (exit code 5). This is expected when filters "
                 "deselect all tests in a file. Treating as success."
@@ -426,16 +427,64 @@ def _resolve_suite_files(
 ) -> list[str]:
     suite_files_abs = []
     for f_rel in suite_files_rel:
-        f_abs = target_dir / f_rel
-        if not f_abs.exists():
+        # Check the file on disk but pass the complete pytest node ID to the runner.
+        if not (target_dir / f_rel.partition("::")[0]).exists():
             msg = f"Test file {f_rel} not found in {target_dir}."
             if strict:
                 print(f"Error: {msg}")
                 sys.exit(1)
             print(f"Warning: {msg} Skipping.")
             continue
-        suite_files_abs.append(str(f_abs))
+        suite_files_abs.append(str(target_dir / f_rel))
     return suite_files_abs
+
+
+def _run_b200_servers(test_file: str) -> int:
+    """Run two independent pytest sessions inside the existing four-GPU job."""
+    devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
+    case_ids = [case.id for case in ONE_GPU_B200_CASES]
+    if len(case_ids) < 2 or any(
+        case.server_args.num_gpus != 1 for case in ONE_GPU_B200_CASES
+    ):
+        return run_pytest([test_file])[0]
+
+    # reverse one lane so the two H3 cases at the tail load at opposite ends
+    groups = (case_ids[1::2], list(reversed(case_ids[::2])))
+
+    def run_group(index: int) -> int:
+        device = devices[index].strip()
+        port = 11000 + 2000 * index
+        group = groups[index]
+        # stagger the first pair of model loads outside the measured startup
+        if index:
+            time.sleep(15)
+        print(f"B200 GPU {device} on port {port}: {group}", flush=True)
+        with TemporaryDirectory(prefix="diffusion-b200-") as directory:
+            env = dict(
+                os.environ,
+                CUDA_VISIBLE_DEVICES=device,
+                SGLANG_TEST_SERVER_PORT=str(port),
+                SGLANG_TEST_SERVE_ARGS=f"--scheduler-port {port + 2} --master-port {port + 3}",
+                SGLANG_PERF_LOG_DIR=directory,
+                PYTEST_ADDOPTS=f"{os.getenv('PYTEST_ADDOPTS', '')} -o cache_dir={directory}/pytest",
+            )
+            nodes = [
+                f"{test_file}::TestDiffusionServerOneGpuB200::test_diffusion_generation[{case_id}]"
+                for case_id in group
+            ]
+            code, _, results = run_pytest(
+                nodes, junit_xml_path=f"{directory}/junit.xml", env=env
+            )
+            if code:
+                return code
+            if incomplete := [case for case in group if results.get(case) != "pass"]:
+                print(f"B200 GPU {device} missing a passing result for {incomplete}")
+                return 1
+            return 0
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(run_group, range(2))
+    return first or second
 
 
 def _run_file_suite(args, target_dir: Path) -> int:
@@ -449,8 +498,36 @@ def _run_file_suite(args, target_dir: Path) -> int:
         print(f"No valid test files found for suite '{args.suite}'.")
         return 1 if args.suite in STRICT_SUITES else 0
 
+    my_files = partition_items_by_index(
+        suite_files_abs, args.partition_id, args.total_partitions
+    )
+    print(
+        f"Suite: {args.suite} | Partition: {args.partition_id}/{args.total_partitions} "
+        f"| Files: {len(my_files)}/{len(suite_files_abs)}",
+        flush=True,
+    )
+    if not my_files:
+        return 0
+
+    # only the full server suite follows the exclusive multi-GPU pre-tests
+    if (
+        args.suite == "1-gpu-b200"
+        and os.environ.get("SUITE") == "base-b-diffusion-test-4-gpu-b200"
+        and suite_files_rel == ["test_server_b200.py"]
+        and args.total_partitions == 1
+        and not args.filter
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("RUNNER_TEMP")
+        and not os.environ.get("SGLANG_TEST_SERVE_ARGS")
+        and not os.environ.get("SGLANG_TEST_SERVER_PORT")
+        and os.environ.get("SGLANG_GEN_BASELINE") != "1"
+        and os.environ.get("SGLANG_GEN_GT") != "1"
+        and torch.cuda.device_count() >= 2
+    ):
+        return _run_b200_servers(my_files[0])
+
     exit_code, _, _ = run_pytest(
-        suite_files_abs,
+        my_files,
         filter_expr=args.filter,
         junit_xml_path=None,
     )
@@ -507,6 +584,7 @@ def _run_partition_assignment(
     missing_standalone_estimates: list[str] = []
     standalone_measurements: list[dict] = []
     overall_exit_code = 0
+    failure_summary: list[str] = []
 
     if assignment.case_ids:
         case_id_set = set(assignment.case_ids)
@@ -545,6 +623,7 @@ def _run_partition_assignment(
             suite_files,
             filter_expr=filter_expr,
             junit_xml_path=junit_xml_path,
+            failure_summary=failure_summary,
         )
         _merge_execution_results(
             executed_cases, case_results, new_executed_cases, new_case_results
@@ -586,6 +665,7 @@ def _run_partition_assignment(
                     standalone_file,
                     target_dir,
                     extra_filter=args.filter,
+                    failure_summary=failure_summary,
                 )
             )
             if measurement["used_fallback_estimate"]:
@@ -617,12 +697,15 @@ def _run_partition_assignment(
         missing_standalone_estimates=missing_standalone_estimates,
         standalone_measurements=standalone_measurements,
     )
+    if failure_summary:
+        print("\n" + "=" * 24 + " Failed cases and reasons " + "=" * 24, flush=True)
+        print("\n".join(failure_summary), flush=True)
+        print("=" * 74, flush=True)
     return overall_exit_code
 
 
 def main():
     args = parse_args()
-    validate_standalone_file_est_times()
     test_root_dir = Path(__file__).resolve().parents[1]
     target_dir = test_root_dir / args.base_dir
 

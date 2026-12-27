@@ -1,11 +1,12 @@
-"""Unit tests for QuarkConfig — CPU-only, no model loading."""
+"""Unit tests for QuarkConfig and its MoE scheme — CPU-only, no model loading."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
-from unittest.mock import patch
+from copy import deepcopy
+from types import SimpleNamespace
 
 import torch
 
@@ -13,82 +14,13 @@ from sglang.srt.layers.quantization.quark.quark import (
     QuarkConfig,
     _build_mixed_precision_layer_quant_config,
     _mixed_precision_layer_map,
-    _parse_nvfp4_excludes,
 )
-from sglang.srt.layers.quantization.quark.utils import check_equal_or_regex_match
 from sglang.test.test_utils import CustomTestCase
-
-_GET_CAP = "sglang.srt.layers.quantization.quark.quark.get_device_capability"
 
 
 def _bare_config() -> QuarkConfig:
     """Skip __init__ — _check_scheme_supported reads no instance attributes."""
     return QuarkConfig.__new__(QuarkConfig)
-
-
-class TestCheckSchemeSupportedError(CustomTestCase):
-    """Regression for `RuntimeError("a", "b", "c")` being passed three args.
-
-    Bug: `_check_scheme_supported` raised `RuntimeError` with three positional
-    string fragments. `RuntimeError.__str__` formats `self.args` as a tuple
-    when `len(args) != 1`, so the user saw
-        ('Quantization scheme is not supported for ', 'the current GPU…', 'Current capability: 70.')
-    instead of a sentence. Fix: pass one already-joined message.
-    """
-
-    def test_error_is_single_argument(self):
-        # The structural assertion that catches the bug regardless of wording.
-        with patch(_GET_CAP, return_value=(7, 0)):  # capability = 70 < 200
-            with self.assertRaises(RuntimeError) as ctx:
-                _bare_config()._check_scheme_supported(min_capability=200)
-        err = ctx.exception
-        self.assertEqual(
-            len(err.args),
-            1,
-            f"RuntimeError must carry a single joined message, got {err.args!r}",
-        )
-
-    def test_error_message_renders_as_sentence(self):
-        with patch(_GET_CAP, return_value=(7, 0)):
-            with self.assertRaises(RuntimeError) as ctx:
-                _bare_config()._check_scheme_supported(min_capability=200)
-        msg = str(ctx.exception)
-        # Tuple-repr leakage shows up as a leading '(' and quote-comma joins.
-        self.assertFalse(
-            msg.startswith("("),
-            f"error message starts with '(' (tuple repr leaked): {msg!r}",
-        )
-        self.assertNotIn(
-            "', '",
-            msg,
-            f"error message contains tuple-style fragment join: {msg!r}",
-        )
-
-    def test_error_message_content(self):
-        with patch(_GET_CAP, return_value=(7, 0)):
-            with self.assertRaises(RuntimeError) as ctx:
-                _bare_config()._check_scheme_supported(min_capability=200)
-        msg = str(ctx.exception)
-        self.assertIn("Quantization scheme is not supported", msg)
-        self.assertIn("Min capability: 200", msg)
-        self.assertIn("Current capability: 70", msg)
-
-    # ---- Guardrails: unchanged code paths ---------------------------------
-
-    def test_unsupported_returns_false_when_error_disabled(self):
-        with patch(_GET_CAP, return_value=(7, 0)):
-            ok = _bare_config()._check_scheme_supported(min_capability=200, error=False)
-        self.assertFalse(ok)
-
-    def test_supported_returns_true(self):
-        with patch(_GET_CAP, return_value=(8, 0)):  # capability = 80 >= 70
-            ok = _bare_config()._check_scheme_supported(min_capability=70)
-        self.assertTrue(ok)
-
-    def test_no_device_returns_false(self):
-        with patch(_GET_CAP, return_value=None):
-            ok = _bare_config()._check_scheme_supported(min_capability=70)
-        self.assertFalse(ok)
 
 
 class TestMixedPrecisionLayerConfig(CustomTestCase):
@@ -178,33 +110,228 @@ class TestMixedPrecisionLayerConfig(CustomTestCase):
         quark_config = self._build_bare_config()
         self.assertFalse(quark_config.can_fuse_shared_expert())
 
-    def test_mixed_precision_skips_model_type_default_excludes(self):
-        quark_config = self._build_bare_config()
-        self.assertNotIn("re:.*shared_expert", quark_config.exclude_layers)
-        self.assertNotIn("re:.*o_proj", quark_config.exclude_layers)
 
-    def test_non_mixed_config_returns_none(self):
-        self.assertIsNone(_mixed_precision_layer_map({"quant_algo": "NVFP4"}))
+class TestFusedExpertConfig(CustomTestCase):
+    """Per-expert-only entries must not leave a FusedMoE on the global scheme."""
 
+    _FP8 = {
+        "weight": {
+            "dtype": "fp8_e4m3",
+            "qscheme": "per_block",
+            "block_size": [128, 128],
+        },
+        "input_tensors": {
+            "dtype": "fp8_e4m3",
+            "qscheme": "per_group",
+            "group_size": 128,
+        },
+    }
+    _MXFP4 = {
+        "weight": {"dtype": "fp4", "qscheme": "per_group", "group_size": 32},
+        "input_tensors": {"dtype": "fp4", "qscheme": "per_group", "group_size": 32},
+    }
+    _PREFIX = "model.decoder.mlp.experts"
 
-class TestParseNvfp4Excludes(CustomTestCase):
-    """ModelOpt `ignore` lists mix `re:`-prefixed regexes with fnmatch globs."""
+    def _entries(self, num_experts):
+        return {
+            f"{index}.{projection}": deepcopy(self._FP8)
+            for index in range(num_experts)
+            for projection in ("gate_proj", "up_proj", "down_proj")
+        }
 
-    def test_already_regex_entries_pass_through_and_match(self):
-        # wrapping an already-`re:` entry with another `re:` +
-        # fnmatch.translate produced `re:(?s:re:\\..*...)` which never matches,
-        excludes = _parse_nvfp4_excludes(
-            {"ignore": [r"re:.*linear_attn\.in_proj_a$", "mtp*"]}
+    def _config_with(self, layer_quant_config):
+        quark_config = _bare_config()
+        quark_config.quant_config = {
+            "layer_quant_config": layer_quant_config,
+            "layer_type_quant_config": {},
+            "global_quant_config": self._MXFP4,
+        }
+        quark_config.packed_modules_mapping = {}
+        return quark_config
+
+    def _lookup(self, entries):
+        quark_config = self._config_with(
+            {f"{self._PREFIX}.{s}": cfg for s, cfg in entries.items()}
         )
-        self.assertTrue(
-            check_equal_or_regex_match("model.layers.0.linear_attn.in_proj_a", excludes)
+        return quark_config._find_matched_config(self._PREFIX, torch.nn.Module())
+
+    def test_fused_moe_resolves_from_per_expert_entries(self):
+        matched = self._lookup(self._entries(288))
+        self.assertEqual(matched["weight"]["dtype"], "fp8_e4m3")
+
+    def test_incomplete_or_mixed_expert_coverage_raises(self):
+        missing = {s: c for s, c in self._entries(4).items() if not s.startswith("2.")}
+        conflicting = self._entries(4)
+        conflicting["2.up_proj"] = deepcopy(self._MXFP4)
+        partial_projections = self._entries(4)
+        del partial_projections["3.down_proj"]
+        cases = {
+            "missing_expert": (missing, "skip experts"),
+            "conflicting_scheme": (conflicting, "different quantization"),
+            "partial_projections": (partial_projections, "different projections"),
+            "fused_param_name": ({"w13_weight_scale": self._FP8}, "expert index"),
+        }
+        for name, (entries, message) in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                self._lookup(entries)
+
+    def test_experts_without_per_expert_entries_fall_through_to_global(self):
+        self.assertEqual(self._lookup({})["weight"]["dtype"], "fp4")
+
+
+class TestQuarkMxfp4MoEPaddedTpLoading(CustomTestCase):
+    """aiter skips the last intermediate_pad channels of every TP rank, so each
+    rank's real checkpoint channels must load at the head of its padded buffer.
+    Regression: DeepSeek-V4-Pro TP8 (384 -> 512) silently lost 25% of channels."""
+
+    TP, REAL, PADDED, COLS = 8, 384, 512, 3
+
+    def _load_rank(self, rank, loader):
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        moe = SimpleNamespace(
+            moe_runner_config=SimpleNamespace(is_gated=True),
+            quant_method=SimpleNamespace(),
+            quant_config=None,
+            use_padded_loading=True,
+            use_presharded_weights=False,
+            moe_tp_rank=rank,
+            moe_tp_size=self.TP,
         )
-        # fnmatch glob still translated and matches.
-        self.assertTrue(check_equal_or_regex_match("mtp.layers.0.foo", excludes))
-        # A quantized layer stays un-excluded.
-        self.assertFalse(
-            check_equal_or_regex_match("model.layers.0.mlp.experts", excludes)
+
+        def fused_moe_weight_loader(param, w, name, shard_id, expert_id):
+            load = FusedMoE._load_w2 if shard_id == "w2" else FusedMoE._load_w13
+            load(
+                moe,
+                expert_data=param.data[expert_id],
+                shard_dim=1 if shard_id == "w2" else 0,
+                shard_id=shard_id,
+                loaded_weight=w,
+            )
+
+        load = loader(fused_moe_weight_loader)
+        full = self.TP * self.REAL
+        channel = torch.arange(1, full + 1, dtype=torch.float32)
+        gate, up = channel[:, None].repeat(1, self.COLS), -channel[:, None]
+        down = channel[None, :].repeat(self.COLS, 1)
+        w13 = torch.full((1, 2 * self.PADDED, self.COLS), float("nan"))
+        w2 = torch.full((1, self.COLS, self.PADDED), float("nan"))
+        load(w13, gate, "w13_weight", "w1", 0)
+        load(w13, up.repeat(1, self.COLS), "w13_weight", "w3", 0)
+        load(w2, down, "w2_weight", "w2", 0)
+        return w13[0], w2[0]
+
+    def test_each_rank_holds_its_own_channels_then_zero_padding(self):
+        from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
+            _rank_chunk_padding_loader,
         )
+
+        loader = lambda wl: _rank_chunk_padding_loader(wl, tp_size=self.TP)
+        real, padded = self.REAL, self.PADDED
+        for rank in range(self.TP):
+            w13, w2 = self._load_rank(rank, loader)
+            expected = torch.arange(rank * real + 1, (rank + 1) * real + 1).float()
+            with self.subTest(rank=rank):
+                self.assertTrue(torch.equal(w13[:real, 0], expected))
+                self.assertTrue(torch.equal(w13[padded : padded + real, 0], -expected))
+                self.assertTrue(torch.equal(w2[0, :real], expected))
+                self.assertEqual(w13[real:padded].abs().sum().item(), 0)
+                self.assertEqual(w13[padded + real :].abs().sum().item(), 0)
+                self.assertEqual(w2[:, real:].abs().sum().item(), 0)
+
+
+_MXFP4_MOE_SPEC = {
+    "weight": {
+        "dtype": "fp4",
+        "qscheme": "per_group",
+        "group_size": 32,
+        "is_dynamic": False,
+        "scale_format": "e8m0",
+    },
+    "input_tensors": {
+        "dtype": "fp4",
+        "qscheme": "per_group",
+        "group_size": 32,
+        "is_dynamic": True,
+        "scale_format": "e8m0",
+    },
+}
+
+_MXFP8_LINEAR_SPEC = {
+    "weight": {
+        "dtype": "fp8_e4m3",
+        "qscheme": "per_block",
+        "block_size": [1, 32],
+        "is_dynamic": False,
+        "scale_type": "float8_e8m0fnu",
+    },
+    "input_tensors": {
+        "dtype": "fp8_e4m3",
+        "qscheme": "per_group",
+        "group_size": 32,
+        "is_dynamic": True,
+    },
+    "output_tensors": None,
+    "bias": None,
+}
+
+
+class TestSharedExpertFusionGateDenseLeadingLayers(CustomTestCase):
+    """amd/MiniMax-M3.1-Flash-Quark-MXFP4 layout: the leading layers are dense
+    MLPs, the routed experts take the MXFP4 global spec, and every MoE layer
+    names its shared expert MXFP8 in layer_quant_config.
+
+    Layer 0 has neither routed nor shared experts, so both of its lookups fall
+    back to the global spec and agree. Fusing on that answer copies the MXFP8
+    shared expert into the packed MXFP4 slot, which fails at load.
+    """
+
+    _PREFIX = "language_model.model.layers"
+
+    def _config(
+        self,
+        shared_spec_by_layer,
+        prefix=_PREFIX,
+        num_hidden_layers=None,
+        num_nextn_predict_layers=0,
+    ) -> QuarkConfig:
+        config = _bare_config()
+        config.quant_config = {
+            "global_quant_config": deepcopy(_MXFP4_MOE_SPEC),
+            "layer_quant_config": {
+                f"{prefix}.0.self_attn.q_proj": deepcopy(_MXFP8_LINEAR_SPEC),
+                **{
+                    f"{prefix}.{layer}.mlp.shared_experts.{proj}": deepcopy(spec)
+                    for layer, spec in shared_spec_by_layer.items()
+                    for proj in ("gate_proj", "up_proj", "down_proj")
+                },
+            },
+            "layer_type_quant_config": {},
+        }
+        config.exclude_layers = []
+        config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+        config.num_hidden_layers = num_hidden_layers
+        config.num_nextn_predict_layers = num_nextn_predict_layers
+        return config
+
+    def test_shared_expert_in_another_format_blocks_fusion(self):
+        shared = {3: _MXFP8_LINEAR_SPEC, 4: _MXFP8_LINEAR_SPEC}
+        for prefix in (self._PREFIX, "model.layers"):
+            with self.subTest(prefix=prefix):
+                config = self._config(shared, prefix=prefix)
+                self.assertFalse(config.can_fuse_shared_expert())
+
+    def test_shared_expert_in_the_routed_format_still_fuses(self):
+        config = self._config({3: _MXFP4_MOE_SPEC, 4: _MXFP4_MOE_SPEC})
+        self.assertTrue(config.can_fuse_shared_expert())
+
+    def test_one_mismatched_moe_layer_blocks_fusion_in_any_entry_order(self):
+        for shared in (
+            {3: _MXFP4_MOE_SPEC, 4: _MXFP8_LINEAR_SPEC},
+            {4: _MXFP8_LINEAR_SPEC, 3: _MXFP4_MOE_SPEC},
+        ):
+            with self.subTest(order=list(shared)):
+                self.assertFalse(self._config(shared).can_fuse_shared_expert())
 
 
 if __name__ == "__main__":

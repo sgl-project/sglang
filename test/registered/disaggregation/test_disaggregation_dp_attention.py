@@ -1,9 +1,8 @@
 import unittest
-from types import SimpleNamespace
 
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
 )
@@ -14,7 +13,7 @@ from sglang.test.test_utils import (
     try_cached_model,
 )
 
-register_cuda_ci(est_time=140, stage="base-c", runner_config="8-gpu-h20")
+register_cuda_ci(est_time=109, stage="extra-b", runner_config="8-gpu-h20")
 
 
 class TestDisaggregationDPAttention(PDDisaggregationServerBase):
@@ -54,9 +53,8 @@ class TestDisaggregationDPAttention(PDDisaggregationServerBase):
             cls.bootstrap_port,
             "--tp",
             str(cls.PREFILL_DP_SIZE),
-            "--dp",
+            "--attn-dp-size",
             str(cls.PREFILL_DP_SIZE),
-            "--enable-dp-attention",
             "--load-balance-method",
             cls.LOAD_BALANCE_METHOD,
         ]
@@ -80,9 +78,8 @@ class TestDisaggregationDPAttention(PDDisaggregationServerBase):
             cls.bootstrap_port,
             "--tp",
             str(cls.DECODE_DP_SIZE),
-            "--dp",
+            "--attn-dp-size",
             str(cls.DECODE_DP_SIZE),
-            "--enable-dp-attention",
             "--base-gpu-id",
             str(cls.PREFILL_DP_SIZE),
             "--load-balance-method",
@@ -99,15 +96,7 @@ class TestDisaggregationDPAttention(PDDisaggregationServerBase):
         )
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=1400,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model, num_examples=1400)
         metrics = run_eval(args)
         print(f"Evaluation metrics: {metrics}")
 

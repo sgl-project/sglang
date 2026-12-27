@@ -18,11 +18,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, List, Literal, Optional, Union, get_args, get_type_hints
 
+import msgspec
 import torch
 import torch.distributed as dist
 import zmq
 
-from sglang.srt.managers.io_struct import sock_recv, sock_send, wrap_as_pickle
 from sglang.srt.runtime_context import (
     get_parallel,
     get_server_args,
@@ -248,10 +248,10 @@ class _Dumper:
 
     Alternatively, disable at startup and configure via HTTP:
     1. `python ...`
-    2. sglang mode:  `curl -X POST http://localhost:30000/dumper/configure -d '{"enable": true}'`
+    2. sglang mode:  `curl -X POST http://localhost:30000/dumper/configure -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" -d '{"enable": true}'`
        standalone:   `curl -X POST http://localhost:40000/dumper/configure -d '{"enable": true}'`
-    3. `curl -X POST http://localhost:30000/dumper/configure -d '{"enable": true, "filter": "layer_id=[0-3]"}'`
-    4. `curl -X POST http://localhost:30000/dumper/reset`
+    3. `curl -X POST http://localhost:30000/dumper/configure -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" -d '{"enable": true, "filter": "layer_id=[0-3]"}'`
+    4. `curl -X POST http://localhost:30000/dumper/reset -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}"`
 
     Related: `sglang.srt.debug_utils.dump_comparator` for dump comparison
     """
@@ -678,7 +678,7 @@ class _NonIntrusiveDumper:
             pre_hook = self._make_forward_pre_hook(
                 module_name=module_name, is_root=is_root
             )
-            hook = self._make_forward_hook(module_name=module_name, is_root=is_root)
+            hook = self._make_forward_hook(module_name=module_name)
             self._handles += _register_forward_hook_or_replace_fn(
                 module,
                 pre_hook=pre_hook,
@@ -735,7 +735,7 @@ class _NonIntrusiveDumper:
 
         return _hook
 
-    def _make_forward_hook(self, *, module_name: str, is_root: bool):
+    def _make_forward_hook(self, *, module_name: str):
         def _hook(_module, input, output):
             if output is not None:
                 self._dump_value(module_name, output, sub_name="output", is_root=False)
@@ -1249,7 +1249,9 @@ def _calc_rel_diff(x: "torch.Tensor", y: "torch.Tensor"):
     x, y = x.double(), y.double()
     denominator = (x * x + y * y).sum()
     sim = 2 * (x * y).sum() / denominator
-    return 1 - sim
+    # Both all-zero: identical, and 0 / 0 would make the diff NaN. torch.where
+    # keeps this free of a host sync, so it is safe under graph capture.
+    return torch.where(denominator == 0, torch.zeros_like(sim), 1 - sim)
 
 
 def _obj_to_dict(obj):
@@ -1374,7 +1376,7 @@ class _DumperHttpManager:
     # ------------------------------- public ---------------------------------
 
     def handle_request(self, *, method: str, body: dict[str, Any]) -> list[dict]:
-        return self._rpc_broadcast._handle_request_inner(method=method, body=body)
+        return self._rpc_broadcast.call(method=method, body=body)
 
     # ------------------------------- private ---------------------------------
 
@@ -1433,10 +1435,20 @@ def _make_http_handler(*, prefix: str, target):
 # -------------------------------------- zmq rpc ------------------------------------------
 
 
+class _DumperRequest(msgspec.Struct, forbid_unknown_fields=True):
+    method: Literal["get_state", "configure", "reset"]
+    body: dict[str, Any]
+
+
+class _DumperReply(msgspec.Struct, forbid_unknown_fields=True):
+    result: dict[str, Any]
+    error: Optional[str] = None
+
+
 def _create_zmq_rpc_broadcast(
     handler, timeout_seconds: int = 60
 ) -> Optional["_ZmqRpcBroadcast"]:
-    """A general-purpose minimal RPC to support broadcasting executions to multi processes"""
+    """Broadcast dumper control requests to all ranks."""
     rank = _get_rank()
     world_size = dist.get_world_size() if dist.is_initialized() else 1
 
@@ -1449,13 +1461,13 @@ def _create_zmq_rpc_broadcast(
     def serve_loop():
         while True:
             try:
-                req = sock_recv(sock)
-                result = getattr(handler, req["method"])(*req["args"], **req["kwargs"])
-                resp = {"result": result, "error": None}
+                req = msgspec.msgpack.decode(sock.recv(), type=_DumperRequest)
+                result = handler._handle_request_inner(method=req.method, body=req.body)
+                resp = _DumperReply(result)
             except Exception as e:
                 _log(f"[ZmqRpc] error inside handler: {e}")
-                resp = {"result": None, "error": str(e)}
-            sock_send(sock, wrap_as_pickle(resp))
+                resp = _DumperReply({}, error=str(e))
+            sock.send(msgspec.msgpack.encode(resp))
 
     thread = threading.Thread(target=serve_loop, daemon=True)
     thread.start()
@@ -1490,55 +1502,23 @@ class _ZmqRpcHandle:
         self._socket = socket
         self._debug_name = debug_name
 
-    def __getattr__(self, method_name: str):
-        def call(*args, **kwargs):
-            sock_send(
-                self._socket,
-                wrap_as_pickle(
-                    {
-                        "method": method_name,
-                        "args": args,
-                        "kwargs": kwargs,
-                    }
-                ),
-            )
-            response = sock_recv(self._socket)
-            if response["error"]:
-                raise RuntimeError(
-                    f"RPC error on {self._debug_name}: {response['error']}"
-                )
-            return response["result"]
-
-        return call
+    def call(self, payload: bytes) -> dict:
+        self._socket.send(payload)
+        response = msgspec.msgpack.decode(self._socket.recv(), type=_DumperReply)
+        if response.error is not None:
+            raise RuntimeError(f"RPC error on {self._debug_name}: {response.error}")
+        return response.result
 
 
-class _RpcBroadcastBase:
-    """Base for broadcasting method calls to dumper instance(s)."""
-
-    def __getattr__(self, method_name: str):
-        raise NotImplementedError
+class _ZmqRpcBroadcast:
+    """Return one response per rank, in rank order."""
 
     def __init__(self, handles: List[_ZmqRpcHandle]):
         self._handles = handles
 
-
-class _ZmqRpcBroadcast(_RpcBroadcastBase):
-    """Broadcasts method calls to all ZMQ RPC handles.
-
-    Returns a list of results, one per rank (ordered by rank).
-    """
-
-    def __init__(self, handles: List[_ZmqRpcHandle]):
-        self._handles = handles
-
-    def __getattr__(self, method_name: str):
-        def call(*args, **kwargs):
-            return [
-                getattr(handle, method_name)(*args, **kwargs)
-                for handle in self._handles
-            ]
-
-        return call
+    def call(self, *, method: str, body: dict) -> list[dict]:
+        payload = msgspec.msgpack.encode(_DumperRequest(method, body))
+        return [handle.call(payload) for handle in self._handles]
 
 
 # --------------------------------- copied code (avoid dependency) --------------------------------------
@@ -1605,7 +1585,7 @@ def _init_custom_process_group(
     one and any other custom groups (e.g. RLHF weight-update groups). Used by
     the grafter to bridge baseline and target systems.
 
-    Adapted from sglang.srt.utils.common.init_custom_process_group; inlined
+    Adapted from sglang.srt.utils.process_group.init_custom_process_group; inlined
     here to keep dumper.py free of cross-file imports.
     """
     from torch.distributed.distributed_c10d import (
@@ -1633,15 +1613,34 @@ def _init_custom_process_group(
     pg_options_param_name = (
         "backend_options" if torch_major_minor >= (2, 6) else "pg_options"
     )
-    pg, _ = _new_process_group_helper(
-        world_size,
-        rank,
-        [],
-        backend_obj,
-        store,
-        group_name=group_name,
-        **{pg_options_param_name: None},
-        timeout=timeout,
+    # The graft group spans independently launched systems, so it must never
+    # be split from this process's default group. Torch splits from the default
+    # group whenever that group is bound to a device, and NCCL2 (the NCCL
+    # default since Torch 2.15) binds it at init. The split cannot reach the
+    # other system's ranks, so this rank comes back as a non-member and every
+    # graft collective silently no-ops. Hide the binding while creating the group.
+    default_pg = _world.default_pg
+    saved_bound_device_id = (
+        default_pg.bound_device_id if default_pg is not None else None
+    )
+    if saved_bound_device_id is not None:
+        default_pg.bound_device_id = None
+    try:
+        pg, _ = _new_process_group_helper(
+            world_size,
+            rank,
+            [],
+            backend_obj,
+            store,
+            group_name=group_name,
+            **{pg_options_param_name: None},
+            timeout=timeout,
+        )
+    finally:
+        if saved_bound_device_id is not None:
+            default_pg.bound_device_id = saved_bound_device_id
+    assert pg is not dist.GroupMember.NON_GROUP_MEMBER, (
+        f"[Grafter] rank={rank} is not a member of the graft group {group_name!r}"
     )
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
     return pg
@@ -1744,7 +1743,7 @@ class _SGLangPlugin(_FrameworkPlugin):
 
         try:
             parallel = get_parallel()
-            info["enable_dp_attention"] = self._dp_attn.is_dp_attention_enabled()
+            info["attn_dp_enabled"] = self._dp_attn.is_dp_attention_enabled()
             info["attn_tp_rank"] = parallel.attn_tp_rank
             info["attn_tp_size"] = parallel.attn_tp_size
             info["attn_dp_rank"] = parallel.attn_dp_rank
@@ -1779,6 +1778,18 @@ class _SGLangPlugin(_FrameworkPlugin):
             return result
         if isinstance(value, self.PPProxyTensors):
             return {k: v for k, v in value.tensors.items()}
+
+        from sglang.srt.layers.layer_boundary.output import UnreducedOutput
+        from sglang.srt.layers.layer_boundary.residual.stream import OwedOutput
+
+        # Observe rank-local storage without completing the deferred reduction or
+        # consuming the residual stream. Opaque handoffs and consumed handles have
+        # no tensor to dump.
+        if isinstance(value, UnreducedOutput):
+            return {"": value.partial}
+        if isinstance(value, OwedOutput):
+            tensor = value.contribution.value
+            return {"": tensor} if tensor is not None else {}
 
         return None
 
