@@ -28,10 +28,7 @@ from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
     can_use_silu_mul_mxfp8,
     silu_mul_mxfp8,
 )
-from sglang.kernels.ops.activation.swiglu_nvfp4 import (
-    can_use_silu_mul_nvfp4,
-    silu_mul_nvfp4,
-)
+from sglang.kernels.ops.activation.swiglu_nvfp4 import try_silu_mul_nvfp4
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_SWIGLU,
     MINIMAX_H3_NORM_MODULATE,
@@ -527,11 +524,9 @@ def _modulate_rmsnorm_scale_shift(
     return _modulate_scale_shift(norm(x), shift, scale, indices, dtype=dtype, runs=runs)
 
 
-def _accepts_nvfp4_swiglu(linear: nn.Module, hidden: torch.Tensor) -> bool:
-    if (
-        not isinstance(linear, RowParallelLinear)
-        or isinstance(linear.quant_method, UnquantizedLinearMethod)
-        or not can_use_silu_mul_nvfp4(hidden)
+def _accepts_nvfp4_swiglu(linear: nn.Module) -> bool:
+    if not isinstance(linear, RowParallelLinear) or isinstance(
+        linear.quant_method, UnquantizedLinearMethod
     ):
         return False
     from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
@@ -2503,13 +2498,13 @@ class MiniMaxH3MLP(nn.Module):
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))
             return out
-        if _accepts_nvfp4_swiglu(self.fc2, hidden):
-            out, _ = self.fc2(
-                silu_mul_nvfp4(
-                    hidden, self.fc2.input_global_scale_inv, self.fc2.weight_scale_2
-                )
+        if _accepts_nvfp4_swiglu(self.fc2):
+            quantized = try_silu_mul_nvfp4(
+                hidden, self.fc2.input_global_scale_inv, self.fc2.weight_scale_2
             )
-            return out
+            if quantized is not None:
+                out, _ = self.fc2(quantized)
+                return out
         out, _ = self.fc2(self._activate(hidden))
         return out
 

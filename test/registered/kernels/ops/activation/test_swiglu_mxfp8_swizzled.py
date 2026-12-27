@@ -46,8 +46,8 @@ def test_silu_mul_nvfp4_is_byte_exact(width: int) -> None:
         silu_and_mul_with_activation_rounding,
     )
     from sglang.kernels.ops.activation.swiglu_nvfp4 import (
-        can_use_silu_mul_nvfp4,
         silu_mul_nvfp4,
+        try_silu_mul_nvfp4,
     )
 
     g = torch.Generator(device="cuda").manual_seed(19)
@@ -70,7 +70,7 @@ def test_silu_mul_nvfp4_is_byte_exact(width: int) -> None:
     for actual, expected in zip(got, ref, strict=True):
         assert actual.dtype == expected.dtype
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
-    assert not can_use_silu_mul_nvfp4(hidden[:-1])
+    assert try_silu_mul_nvfp4(hidden[:-1], scale, weight_scale) is None
 
 
 def _poison_scale_alloc(monkeypatch: pytest.MonkeyPatch) -> None:

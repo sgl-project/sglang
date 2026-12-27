@@ -93,8 +93,17 @@ def silu_mul_nvfp4(
     x: torch.Tensor, global_scale_inv: torch.Tensor, weight_scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize whole 128-row tiles using standard NVFP4 fast math."""
-    if not can_use_silu_mul_nvfp4(x):
+    result = try_silu_mul_nvfp4(x, global_scale_inv, weight_scale)
+    if result is None:
         raise ValueError("Unsupported SwiGLU NVFP4 shape, dtype or device")
+    return result
+
+
+def try_silu_mul_nvfp4(
+    x: torch.Tensor, global_scale_inv: torch.Tensor, weight_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    if not can_use_silu_mul_nvfp4(x):
+        return None
     for scale in (global_scale_inv, weight_scale):
         if (
             scale.numel() != 1
