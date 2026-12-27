@@ -248,6 +248,34 @@ class TestDiffusionPrecisionConsistency(unittest.TestCase):
         for buffer in (module[0].first, module[0].second, module[1].first):
             self.assertEqual(buffer.dtype, torch.float32)
 
+    def test_temporary_module_dtype_restores_exact_state(self):
+        """A temporary downcast must not leave rounded values or split shared buffers."""
+        module = torch.nn.Linear(2, 2)
+        module.weight.data.copy_(torch.tensor([[0.1, 0.2], [0.3, 0.4]]))
+        module.bias.data.copy_(torch.tensor([0.5, 0.6]))
+        expected_weight = module.weight.detach().clone()
+        expected_bias = module.bias.detach().clone()
+        weight_ptr = module.weight.data_ptr()
+        shared = torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32)
+        expected_shared = shared.clone()
+        module.register_buffer("first", shared)
+        module.register_buffer("second", shared)
+        child = torch.nn.Linear(2, 2)
+        child.register_buffer("shared", shared)
+        module.child = child
+
+        with temporary_module_dtype(module, torch.bfloat16):
+            self.assertEqual(module.weight.dtype, torch.bfloat16)
+            self.assertEqual(module.child.shared.dtype, torch.bfloat16)
+
+        self.assertEqual(module.weight.dtype, torch.float32)
+        self.assertEqual(module.weight.data_ptr(), weight_ptr)
+        self.assertTrue(torch.equal(module.weight, expected_weight))
+        self.assertTrue(torch.equal(module.bias, expected_bias))
+        self.assertIs(module.first, module.second)
+        self.assertIs(module.first, module.child.shared)
+        self.assertTrue(torch.equal(module.first, expected_shared))
+
     def test_temp_fp32_module_handles_mixed_parameter_dtypes(self):
         class MixedDtypeModule(torch.nn.Module):
             def __init__(self):
