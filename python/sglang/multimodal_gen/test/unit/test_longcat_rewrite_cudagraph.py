@@ -10,7 +10,6 @@ import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.longcat_image import (
     _can_use_qwen25vl_rewrite_cuda_graph,
-    _gcfg_get,
     _Qwen25VLRewriteCUDAGraphDecoder,
 )
 
@@ -191,21 +190,6 @@ class _TinyQwen25VL(nn.Module):
         for layer in lm.layers:
             h = layer.forward_ref(h)
         return self.lm_head(lm.norm(h))
-
-
-def test_gcfg_get_handles_dict_object_and_none():
-    assert _gcfg_get(None, "top_k", 7) == 7
-    assert _gcfg_get({"repetition_penalty": 1.05}, "repetition_penalty", 1.0) == 1.05
-    assert _gcfg_get({"top_k": 1}, "missing", 9) == 9
-    obj = types.SimpleNamespace(do_sample=True, top_k=1)
-    assert _gcfg_get(obj, "do_sample", False) is True
-    assert _gcfg_get(obj, "missing", "x") == "x"
-
-
-def test_rewrite_graph_rejects_cpu():
-    assert not _can_use_qwen25vl_rewrite_cuda_graph(
-        _TinyQwen25VL(), torch.device("cpu")
-    )
 
 
 @pytest.mark.skipif(

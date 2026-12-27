@@ -194,8 +194,6 @@ def _normalize_device(device: torch.device) -> torch.device:
 
 
 def _gcfg_get(gcfg, key: str, default):
-    if gcfg is None:
-        return default
     if isinstance(gcfg, dict):
         return gcfg.get(key, default)
     return getattr(gcfg, key, default)
@@ -213,48 +211,32 @@ def _can_use_qwen25vl_rewrite_cuda_graph(
     ):
         return False
     resolved_dev = _normalize_device(device)
-    inner = getattr(text_encoder, "model", None)
-    lm = getattr(inner, "language_model", None) if inner is not None else None
-    lm_head = getattr(text_encoder, "lm_head", None)
-    if lm is None or lm_head is None or not hasattr(lm, "layers"):
+    model = getattr(text_encoder, "model", None)
+    lm = getattr(model, "language_model", None)
+    head = getattr(text_encoder, "lm_head", None)
+    if lm is None or head is None:
         return False
-    if not hasattr(lm, "embed_tokens") or not hasattr(lm, "norm"):
+    if lm.config.hidden_act != "silu" or lm.config.use_sliding_window:
         return False
-    cfg = getattr(lm, "config", None)
-    if cfg is None or getattr(cfg, "hidden_act", "silu") != "silu":
-        return False
-    if getattr(cfg, "use_sliding_window", False):
-        return False
-    # Match generation_config: deterministic top_k=1 (with optional repetition_penalty)
-    # or greedy do_sample=False.
     gcfg = getattr(text_encoder, "generation_config", None)
-    if gcfg is not None:
-        do_sample = _gcfg_get(gcfg, "do_sample", False)
-        top_k = _gcfg_get(gcfg, "top_k", 0)
-        num_beams = _gcfg_get(gcfg, "num_beams", 1) or 1
-        if num_beams != 1:
-            return False
-        if do_sample and top_k != 1:
-            return False
+    if (_gcfg_get(gcfg, "num_beams", 1) or 1) != 1:
+        return False
+    if _gcfg_get(gcfg, "do_sample", False) and _gcfg_get(gcfg, "top_k", 0) != 1:
+        return False
     try:
         import sgl_fa3  # noqa: F401
         import sgl_kernel  # noqa: F401
-    except Exception:
+    except (ImportError, OSError, RuntimeError):
         return False
     if (
-        lm_head.weight.device != resolved_dev
-        or lm_head.weight.dtype is not torch.bfloat16
-        or getattr(lm_head, "bias", None) is not None
+        head.weight.device != resolved_dev
+        or head.weight.dtype is not torch.bfloat16
+        or head.bias is not None
     ):
         return False
     for layer in lm.layers:
-        sa = layer.self_attn
-        mlp = layer.mlp
-        if getattr(sa, "use_tensor_parallel", False):
-            return False
-        if getattr(sa, "sliding_window", None) is not None:
-            return False
-        if not hasattr(mlp, "gate_proj") or not hasattr(mlp, "up_proj"):
+        sa, mlp = layer.self_attn, layer.mlp
+        if getattr(sa, "use_tensor_parallel", False) or sa.sliding_window is not None:
             return False
         for lin in (
             sa.q_proj,
@@ -265,17 +247,16 @@ def _can_use_qwen25vl_rewrite_cuda_graph(
             mlp.up_proj,
             mlp.down_proj,
         ):
-            w = getattr(lin, "weight", None)
             if (
-                w is None
-                or getattr(lin, "quant_config", None) is not None
-                or w.device != resolved_dev
-                or w.dtype is not torch.bfloat16
+                getattr(lin, "quant_config", None) is not None
+                or lin.weight.device != resolved_dev
+                or lin.weight.dtype is not torch.bfloat16
             ):
                 return False
-        if sa.o_proj.bias is not None or mlp.down_proj.bias is not None:
-            return False
-        if mlp.gate_proj.bias is not None or mlp.up_proj.bias is not None:
+        if any(
+            proj.bias is not None
+            for proj in (sa.o_proj, mlp.down_proj, mlp.gate_proj, mlp.up_proj)
+        ):
             return False
     return True
 
