@@ -1400,7 +1400,7 @@ class Scheduler(
         """Allocate KV cache pools for target and draft workers."""
         self.init_target_memory_pool()
         # Lands the retraction backend on the disagg bag before the draft
-        # worker's HiCache plan reads it.
+        # worker's HiCache plan and CPU-retraction registration read it.
         kv_cache_builder.resolve_decode_retraction_backup(tp_worker=self.tp_worker)
         if self.draft_worker is not None:
             pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
@@ -1411,6 +1411,14 @@ class Scheduler(
                 sampling_params_pool=sampling_params_pool,
             )
             self.draft_worker.init_hicache_draft_plan()
+            draft_kv_ring = self.draft_worker.draft_kv_ring
+            kv_cache_builder.register_cpu_retraction_draft_pools(
+                allocator=allocator,
+                draft_runners=self.draft_worker.draft_model_runners(),
+                exclude_pools=(
+                    (draft_kv_ring.pool,) if draft_kv_ring is not None else ()
+                ),
+            )
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
