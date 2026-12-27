@@ -20,13 +20,11 @@ from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     LINGBOT_WORLD_FUSED_OPS,
     BitExactFusionGate,
-    can_use_fused_rmsnorm_interleaved_rope,
     can_use_linear_gelu,
     can_use_lingbot_frame_norm,
     can_use_lingbot_qkv_rmsnorm_rope,
     can_use_modulate_scale_shift_cuda,
     fused_linear_gelu_tanh,
-    fused_rmsnorm_interleaved_rope_,
     lingbot_frame_residual_layernorm_scale_shift,
     lingbot_qkv_rmsnorm_interleaved_rope,
     lingbot_self_attn_cam_layernorm,
@@ -131,6 +129,12 @@ def is_lingbot_block(name: str, _module: object) -> bool:
 
 
 _is_cuda = current_platform.is_cuda()
+
+if _is_cuda:
+    from sglang.kernels.ops.diffusion import (
+        can_use_fused_rmsnorm_interleaved_rope,
+        fused_rmsnorm_interleaved_rope_,
+    )
 
 
 def _safe_tensor_version(tensor: torch.Tensor) -> int:
@@ -1450,10 +1454,14 @@ class CausalLingBotWorldTransformerBlock(CausalWanTransformerBlock):
             b, s, d = query.shape
             q2d = query.view(b * s, d)
             k2d = key.view(b * s, d)
-            if can_use_fused_rmsnorm_interleaved_rope(
-                q2d, self.norm_q.weight, cos_sin_cache, self.dim_head
-            ) and can_use_fused_rmsnorm_interleaved_rope(
-                k2d, self.norm_k.weight, cos_sin_cache, self.dim_head
+            if (
+                _is_cuda
+                and can_use_fused_rmsnorm_interleaved_rope(
+                    q2d, self.norm_q.weight, cos_sin_cache, self.dim_head
+                )
+                and can_use_fused_rmsnorm_interleaved_rope(
+                    k2d, self.norm_k.weight, cos_sin_cache, self.dim_head
+                )
             ):
                 fused_rmsnorm_interleaved_rope_(
                     q2d,
