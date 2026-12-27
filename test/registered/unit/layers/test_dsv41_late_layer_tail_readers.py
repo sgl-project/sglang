@@ -15,8 +15,8 @@ from sglang.srt.layers.attention import deepseek_v4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     DeepseekV4AttnBackend,
-    late_layer_whole_extend,
 )
+from sglang.srt.layers.attention.dsv4.late_layer_tail import late_layer_whole_extend
 from sglang.srt.layers.moe import MoeA2ABackend
 from sglang.srt.model_executor import forward_batch_info
 from sglang.srt.model_executor.cuda_graph_config import (
