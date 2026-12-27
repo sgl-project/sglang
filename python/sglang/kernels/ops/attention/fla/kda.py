@@ -11,6 +11,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 from triton.language.extra import libdevice
 
 from sglang.kernels.ops.attention.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h
@@ -63,6 +64,10 @@ def _prepare_kda_chunk_indices(
     if capacity is None:
         return prepare_chunk_indices(cu_seqlens, chunk_size)
     return prepare_chunk_indices(cu_seqlens, chunk_size, capacity)
+
+
+def _is_small_kda_grid(num_ctas: int) -> bool:
+    return guard_or_false(num_ctas <= 256)
 
 
 def cdiv(a: int, b: int) -> int:
@@ -1139,7 +1144,7 @@ def chunk_kda_fwd(
     )
     _H_pr = q.shape[-2]
     _B = q.shape[0]
-    _small_grid = _B * _NT_pr * _H_pr <= 256
+    _small_grid = _is_small_kda_grid(_B * _NT_pr * _H_pr)
     w, u, _, kg, Aqk, _ = chunk_kda_fwd_intra(
         q=q,
         k=k,
@@ -1168,6 +1173,7 @@ def chunk_kda_fwd(
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
         chunk_offsets=chunk_offsets,
+        **({"inplace_v_new": True} if not is_intel else {}),
     )
     del w, u, kg
 
@@ -1220,8 +1226,18 @@ def chunk_kda(
         scale = k.shape[-1] ** -0.5
 
     if use_qk_l2norm_in_kernel:
-        q = l2norm_fwd(q.contiguous())
-        k = l2norm_fwd(k.contiguous())
+        from sglang.kernels.ops.attention.fla.kda_qkv_pack import (
+            kda_qkv_pack,
+            supports_kda_qkv_pack,
+        )
+
+        if supports_kda_qkv_pack(q, k, v):
+            # Read the conv output's strided Q/K/V directly. Preserve the
+            # l2norm reduction/division, but omit temporary Q/K copies.
+            q, k, v = kda_qkv_pack(q, k, v)
+        else:
+            q = l2norm_fwd(q.contiguous())
+            k = l2norm_fwd(k.contiguous())
 
     # Returns o [B, T, H, V] when output_intermediate_states=False, or (o, h [B, NT, H, V, K]) when output_intermediate_states=True.
     return chunk_kda_fwd(

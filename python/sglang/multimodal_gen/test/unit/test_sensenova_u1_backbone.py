@@ -12,6 +12,7 @@ from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_fm_mod
 )
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 import (
     Qwen3ForCausalLM,
+    _generation_projection,
 )
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3_moe import (
     Qwen3MoeForCausalLM,
@@ -150,6 +151,31 @@ def test_prefix_graph_replays_current_inputs_and_owns_its_cache():
     assert not runner.prefix.entries
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA",
+)
+@torch.inference_mode()
+@pytest.mark.parametrize("width", [64, 128])
+def test_cfg_projection_keeps_branch_order_and_hooks(width):
+    from unittest.mock import patch
+
+    layer = torch.nn.Linear(128, width, bias=False, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(2, 37, 128, device="cuda", dtype=torch.bfloat16)
+    expected = torch.cat([layer(branch) for branch in x.chunk(2)])
+    with patch.object(torch, "cat", side_effect=AssertionError("unexpected cat")):
+        actual = _generation_projection(layer, x, True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    with layer.register_forward_hook(lambda module, args, out: out.neg()):
+        actual = _generation_projection(layer, x, True)
+    torch.testing.assert_close(actual, -expected, rtol=0, atol=0)
+    biased = torch.nn.Linear(128, width, device="cuda", dtype=torch.bfloat16)
+    expected = torch.cat([biased(branch) for branch in x.chunk(2)])
+    torch.testing.assert_close(
+        _generation_projection(biased, x, True), expected, rtol=0, atol=0
+    )
+
+
 @torch.inference_mode()
 def test_sensenova_deep_fm_head_maps_tokens_with_timesteps():
     """Checkpoints with fm_head_layers > 2 build FlowMatchingHead, which must
@@ -164,6 +190,52 @@ def test_sensenova_deep_fm_head_maps_tokens_with_timesteps():
     } <= set(head.state_dict())
     out = head(torch.randn(5, 8), torch.rand(()).repeat(5))
     assert out.shape == (5, 12)
+
+
+def _generation_config():
+    return NEOLLMConfig(
+        vocab_size=32,
+        hidden_size=128,
+        intermediate_size=192,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        max_position_embeddings=32,
+        max_position_embeddings_hw=32,
+    )
+
+
+def _generation_prefix(model, tokens, batch_size):
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_neo_chat import (
+        NEOChatModel,
+        prepare_flash_kv_cache,
+    )
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 import (
+        create_block_causal_mask,
+    )
+
+    ids = torch.atleast_2d(torch.tensor(tokens, device="cuda"))
+    valid = ids != 0
+    lengths = valid.sum(1)
+    positions = torch.arange(ids.size(1), device="cuda").expand_as(ids)
+    zeros = torch.zeros_like(positions)
+    cache = model.model(
+        input_ids=ids,
+        indexes=torch.stack((positions, zeros, zeros), dim=1).squeeze(0),
+        attention_mask={"full_attention": create_block_causal_mask(positions, valid)},
+        use_cache=True,
+    ).past_key_values
+    prepare_flash_kv_cache(
+        cache,
+        current_len=4,
+        batch_size=batch_size,
+        prefix_lengths=lengths if batch_size > 1 else None,
+    )
+    indexes = NEOChatModel._build_t2i_image_indexes(
+        model, 2, 2, lengths if ids.size(0) > 1 else ids.size(1), ids.device
+    )
+    return indexes, cache
 
 
 @pytest.mark.skipif(
@@ -181,53 +253,15 @@ def test_dense_generation_graph_uses_each_requests_prefix():
     from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.generation_graph import (
         generation_graph,
     )
-    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_neo_chat import (
-        NEOChatModel,
-        prepare_flash_kv_cache,
-    )
-    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 import (
-        create_block_causal_mask,
-    )
 
-    config = NEOLLMConfig(
-        vocab_size=32,
-        hidden_size=128,
-        intermediate_size=192,
-        num_hidden_layers=2,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=64,
-        max_position_embeddings=32,
-        max_position_embeddings_hw=32,
-    )
+    config = _generation_config()
     config._attn_implementation = "eager"
     model = Qwen3ForCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
     image = torch.randn(2, 4, 128, device="cuda", dtype=torch.bfloat16)
     runner = model.model.generation_graph_for_request(warmup=True)
 
     def predict(tokens, graph, batch_size=1):
-        ids = torch.atleast_2d(torch.tensor(tokens, device="cuda"))
-        valid = ids != 0
-        lengths = valid.sum(1)
-        positions = torch.arange(ids.size(1), device="cuda").expand_as(ids)
-        zeros = torch.zeros_like(positions)
-        cache = model.model(
-            input_ids=ids,
-            indexes=torch.stack((positions, zeros, zeros), dim=1).squeeze(0),
-            attention_mask={
-                "full_attention": create_block_causal_mask(positions, valid)
-            },
-            use_cache=True,
-        ).past_key_values
-        prepare_flash_kv_cache(
-            cache,
-            current_len=4,
-            batch_size=batch_size,
-            prefix_lengths=lengths if batch_size > 1 else None,
-        )
-        indexes = NEOChatModel._build_t2i_image_indexes(
-            model, 2, 2, lengths if ids.size(0) > 1 else ids.size(1), image.device
-        )
+        indexes, cache = _generation_prefix(model, tokens, batch_size)
         context = generation_graph.set(graph)
         try:
             result = model.model(
@@ -294,3 +328,67 @@ def test_dense_generation_graph_uses_each_requests_prefix():
     for warmup in (True, False):
         actual = predict([8, 9, 7, 4, 1], (new_runner, warmup))
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA graph capture",
+)
+@torch.inference_mode()
+def test_high_cfg_graph_tracks_both_live_prefixes():
+
+    config = _generation_config()
+    config._attn_implementation = "eager"
+    model = Qwen3ForCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
+    image = torch.randn(1, 4, 128, device="cuda", dtype=torch.bfloat16)
+    runner = model.model.generation_graph_for_request(warmup=True)
+
+    def cfg(positive, negative, warmup=False, hidden=image):
+        a, pos = _generation_prefix(model, positive, hidden.shape[0])
+        b, neg = _generation_prefix(model, negative, hidden.shape[0])
+        value = runner.predict_cfg(hidden, a, b, (pos, neg), warmup)
+        assert runner.transformer.cache.get(None) is None
+        return value
+
+    indexes, cache = _generation_prefix(model, [1, 2, 3], 1)
+    single = runner.predict(image, indexes, cache, warmup=True)
+    assert len(runner.entries) == 1
+    # A warm single-branch entry must not serve a paired prediction.
+    short, long = [1, 2, 3], [8, 9, 7, 4, 1]
+    assert cfg(short, long) is None
+    first = cfg(short, long, warmup=True)
+    assert len(runner.entries) == 2
+    assert all(entry.num_segments == 3 for entry in runner.entries.values())
+    assert not torch.equal(first[0], first[1])
+    assert runner.predict_cfg(image, indexes, indexes, (cache,), False) is None
+    torch.testing.assert_close(cfg(long, short), first[::-1], rtol=0, atol=0)
+    # Changing the negative prefix alone must leave the positive lane intact.
+    changed = cfg(short, [2, 3, 4, 5, 6])
+    assert torch.equal(changed[0], first[0])
+    assert not torch.equal(changed[1], first[1])
+    assert not torch.equal(cfg(short, long, hidden=-image)[0], first[0])
+    torch.testing.assert_close(cfg(short, long), first, rtol=0, atol=0)
+    assert len(runner.entries) == 2
+    again = runner.predict(image, indexes, cache, warmup=False)
+    torch.testing.assert_close(again, single, rtol=0, atol=0)
+
+    # A B1 CFG entry cannot serve a pair. Only the positive branch
+    # carries per-request positions and can have padding between text and image.
+    images = torch.cat((image, -image))
+    prompts = [[1, 2, 0], [3, 4, 5]]
+    assert cfg(prompts, short, hidden=images) is None
+    assert runner.predict_cfg(images, indexes, indexes, (cache, cache), True) is None
+    paired = cfg(prompts, short, warmup=True, hidden=images)
+    swapped = cfg(prompts[::-1], short, hidden=images.flip(0))
+    for original, reordered in zip(paired, swapped):
+        torch.testing.assert_close(original.flip(0), reordered, rtol=0, atol=0)
+    changed = cfg([[8, 9, 7, 4], [5, 0, 0, 0]], short, hidden=images)
+    assert not torch.equal(changed[0], paired[0])
+    assert torch.equal(changed[1], paired[1])
+    assert len(runner.entries) == 3
+
+    model.model.release_cuda_graphs()
+    assert not runner.entries
+    assert cfg(short, long) is None
+    assert not runner.entries
+    assert cfg(prompts, short, hidden=images) is None

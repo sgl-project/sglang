@@ -7,7 +7,7 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for Kimi-K2.6 on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [Kimi-K2.6 Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k2_6).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; in PD disaggregation, each role (prefill or decode) has its own `--tp-size`, and the Cards column sums both roles; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
 <Warning>
@@ -19,26 +19,26 @@ The optimal configurations on this page are validated with the image `quay.io/as
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kimi-K2.6 | A3 Series Products | 8 | PD Mixed | 3.5k+1.5k | 20ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-8p-in3k5-out1k5-20ms) |
+| Kimi-K2.6 | A3 Series Products | 8 | PD Mixed | 3.5k+1.5k | 20ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-8cards-in3k5-out1k5-20ms) |
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kimi-K2.6 | A3 Series Products | 16 | PD Mixed | 64k+1k | 100ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-16p-in64k-out1k-100ms) |
-| Kimi-K2.6 | A3 Series Products | 16 | PD Disaggregation | 128k+1k | 100ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-1p1d-16p-in128k-out1k-100ms) |
-| Kimi-K2.6 | A3 Series Products | 16 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 100ms | 5s | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-1p1d-16p-in128k-out1k-prefix90-100ms) |
-| Kimi-K2.6 | A3 Series Products | 16 | PD Disaggregation | 64k+1.5k | 100ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-1p1d-16p-in64k-out1k5-100ms) |
-| Kimi-K2.6 | A3 Series Products | 16 | PD Disaggregation | 64k+1.5k (90% prefix cache hit rate) | 100ms | 3s | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-1p1d-16p-in64k-out1k5-prefix90-100ms) |
-| Kimi-K2.6 | A3 Series Products | 8 | PD Mixed | 1024x1024 (30)+1024 | 50ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-8p-in1024x1024-30-out1024-50ms) |
-| Kimi-K2.6 | A3 Series Products | 8 | PD Mixed | 1080p_30+256 | 50ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-8p-in1080p-30-out256-50ms) |
-| Kimi-K2.6 | A3 Series Products | 8 | PD Mixed | 3.5k+1.5k | 50ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-8p-in3k5-out1k5-50ms) |
+| Kimi-K2.6 | A3 Series Products | 16 | PD Mixed | 64k+1k | 100ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-16cards-in64k-out1k-100ms) |
+| Kimi-K2.6 | A3 Series Products | 16 | PD Disaggregation | 128k+1k | 100ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-1p1d-16cards-in128k-out1k-100ms) |
+| Kimi-K2.6 | A3 Series Products | 16 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 100ms | 5s | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-1p1d-16cards-in128k-out1k-prefix90-100ms) |
+| Kimi-K2.6 | A3 Series Products | 16 | PD Disaggregation | 64k+1.5k | 100ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-1p1d-16cards-in64k-out1k5-100ms) |
+| Kimi-K2.6 | A3 Series Products | 16 | PD Disaggregation | 64k+1.5k (90% prefix cache hit rate) | 100ms | 3s | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-1p1d-16cards-in64k-out1k5-prefix90-100ms) |
+| Kimi-K2.6 | A3 Series Products | 8 | PD Mixed | 1024x1024 (30)+1024 | 50ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-8cards-in1024x1024-30-out1024-50ms) |
+| Kimi-K2.6 | A3 Series Products | 8 | PD Mixed | 1080p_30+256 | 50ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-8cards-in1080p-30-out256-50ms) |
+| Kimi-K2.6 | A3 Series Products | 8 | PD Mixed | 3.5k+1.5k | 50ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k2-6-w4a8-8cards-in3k5-out1k5-50ms) |
 
 ## Optimal Configuration
 
 <a id="multi-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
-### Kimi-K2.6 W4A8 16P IN64K OUT1K 100ms
+### Kimi-K2.6 W4A8 16Cards IN64K OUT1K 100ms
 
 **Model**: Kimi-K2.6
 
@@ -105,7 +105,7 @@ do
     if [[ "$LOCAL_HOST1" == "${NODE_IPS[$i]}" || "$LOCAL_HOST2" == "${NODE_IPS[$i]}" ]];
     then
         echo "${NODE_IPS[$i]}"
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path $MODEL_PATH \
         --host ${NODE_IPS[$i]} --port 6688 \
         --nnodes 2 \
@@ -162,7 +162,7 @@ python -m sglang.benchmark.server_traffic \
 
 <a id="pd-disaggregation" title="Referenced by external docs. Verify before removing."></a>
 
-### Kimi-K2.6 W4A8 1P1D 16P IN128K OUT1K 100ms
+### Kimi-K2.6 W4A8 1P1D 16Cards IN128K OUT1K 100ms
 
 **Model**: Kimi-K2.6
 
@@ -240,7 +240,7 @@ do
         export ZBAL_ENABLE_GRAPH=1
         export ZBAL_NPU_ALLOC_CONF=use_vmm_for_static_memory:True
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -284,7 +284,7 @@ do
         export SGLANG_NPU_USE_MLAPO=1
         export SGLANG_NPU_USE_MULTI_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -357,7 +357,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### Kimi-K2.6 W4A8 1P1D 16P IN128K OUT1K PREFIX90 100ms
+### Kimi-K2.6 W4A8 1P1D 16Cards IN128K OUT1K PREFIX90 100ms
 
 **Model**: Kimi-K2.6
 
@@ -437,7 +437,7 @@ do
         export ZBAL_ENABLE_GRAPH=1
         export ZBAL_NPU_ALLOC_CONF=use_vmm_for_static_memory:True
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -482,7 +482,7 @@ do
         export SGLANG_NPU_USE_MLAPO=1
         export SGLANG_NPU_USE_MULTI_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -538,7 +538,7 @@ sgl-router \
 
 #### Benchmark
 
-We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
+We tested it based on the `generated-shared-prefix` dataset with 90% cache hit:
 `--gsp-system-prompt-len 115200` = `round(128000 * 0.9)` is the shared prefix portion.
 `--gsp-question-len 12800` = `round(128000 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
@@ -559,7 +559,7 @@ python -m sglang.benchmark.server_traffic \
     --request-rate inf
 ```
 
-### Kimi-K2.6 W4A8 1P1D 16P IN64K OUT1K5 100ms
+### Kimi-K2.6 W4A8 1P1D 16Cards IN64K OUT1K5 100ms
 
 **Model**: Kimi-K2.6
 
@@ -632,7 +632,7 @@ do
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_SOCKET_IFNAME=<network-interface>
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -679,7 +679,7 @@ do
         export SGLANG_NPU_USE_MLAPO=1
         export SGLANG_NPU_USE_MULTI_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -752,7 +752,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### Kimi-K2.6 W4A8 1P1D 16P IN64K OUT1K5 PREFIX90 100ms
+### Kimi-K2.6 W4A8 1P1D 16Cards IN64K OUT1K5 PREFIX90 100ms
 
 **Model**: Kimi-K2.6
 
@@ -827,7 +827,7 @@ do
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_SOCKET_IFNAME=<network-interface>
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -872,7 +872,7 @@ do
         export SGLANG_NPU_USE_MLAPO=1
         export SGLANG_NPU_USE_MULTI_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -927,7 +927,7 @@ sgl-router \
 
 #### Benchmark
 
-We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
+We tested it based on the `generated-shared-prefix` dataset with 90% cache hit:
 `--gsp-system-prompt-len 57600` = `round(64000 * 0.9)` is the shared prefix portion.
 `--gsp-question-len 6400` = `round(64000 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
@@ -950,7 +950,7 @@ python -m sglang.benchmark.server_traffic \
 
 <a id="single-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
-### Kimi-K2.6 W4A8 8P IN1024X1024 30 OUT1024 50ms
+### Kimi-K2.6 W4A8 8Cards IN1024X1024 30 OUT1024 50ms
 
 **Model**: Kimi-K2.6
 
@@ -1004,7 +1004,7 @@ export SGLANG_NPU_USE_MULTI_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --quantization modelslim \
@@ -1061,7 +1061,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### Kimi-K2.6 W4A8 8P IN1080P 30 OUT256 50ms
+### Kimi-K2.6 W4A8 8Cards IN1080P 30 OUT256 50ms
 
 **Model**: Kimi-K2.6
 
@@ -1113,7 +1113,7 @@ export SGLANG_NPU_USE_MULTI_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --quantization modelslim \
@@ -1170,7 +1170,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### Kimi-K2.6 W4A8 8P IN3K5 OUT1K5 20ms
+### Kimi-K2.6 W4A8 8Cards IN3K5 OUT1K5 20ms
 
 **Model**: Kimi-K2.6
 
@@ -1228,7 +1228,7 @@ export SGLANG_NPU_USE_MULTI_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \
@@ -1282,7 +1282,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### Kimi-K2.6 W4A8 8P IN3K5 OUT1K5 50ms
+### Kimi-K2.6 W4A8 8Cards IN3K5 OUT1K5 50ms
 
 **Model**: Kimi-K2.6
 
@@ -1339,7 +1339,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \

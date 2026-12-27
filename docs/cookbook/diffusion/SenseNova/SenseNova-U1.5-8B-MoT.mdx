@@ -5,11 +5,11 @@ metatags:
     description: "Run SenseNova-U1.5-8B-MoT text-to-image generation with SGLang's native multimodal generation runtime."
 modalities: [image]
 use_cases: [image-generation]
+capabilities: [t2i, moe]
+highlights: ["Chinese typography", "poster layouts", "native pipeline"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "Chinese typography", "poster layouts", "native pipeline"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>Chinese typography</span><span>poster layouts</span><span>native pipeline</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/SenseNova/sensenova-u15.jsx';
@@ -121,9 +121,26 @@ Each additional length costs startup time and GPU memory.
 
 ### CUDA graph warmup
 
+For a single `high` quality image with classifier-free guidance, warm the dense
+BF16 decoder with the same quality and resolution. For example, add these
+options to the server command for 512 × 512 requests.
+
+```bash Command
+--enable-breakable-cuda-graph true --warmup-mode server \
+  --warmup-resolutions 512x512 \
+  --warmup-sampling-params '{"quality":"high","guidance_scale":4.0}'
+```
+
+Send `"quality": "high"` on the image request as well.
+The graph runs the conditional and unconditional branches together during
+guided steps. Each branch reads its own prefix at every attention layer.
+The gate and up projections share a batch, which can change floating-point
+rounding. A missing graph or a step without guidance uses the eager path.
+
 For single-image lossless generation on CUDA, warm the image sizes you serve.
 For example, add `--enable-breakable-cuda-graph true`, `--warmup-mode server`
-and `--warmup-resolutions 1024x1024` to the server command. The dense BF16 decoder
+and `--warmup-resolutions 1024x1024` to the server command. With this lossless-only
+warmup, the dense BF16 decoder
 captures its image-token layers at startup. Each conditional or unconditional
 prediction uses its own current prefix KV cache. Prompt lengths may vary.
 
@@ -137,10 +154,15 @@ append these options to the server command for 512 × 512 images.
   --bcg-extra-warmup-sampling-params '{"prompt":["A teapot","A telescope by an open window"],"seed":1729,"quality":"lossless"}'
 ```
 
-The pair warmup captures separate graphs for the conditional and shared
-unconditional inputs. It adds startup time and uses additional GPU memory.
-Each real request keeps its own seed. Unwarmed shapes, batches larger than
-two, high quality, think mode and routed MoE decoders run eagerly.
+For `lossless`, the pair warmup captures separate graphs for the conditional
+and unconditional inputs. For guided `high` requests, set `"quality":"high"`
+and `"guidance_scale":4.0` in both the single and pair warmup parameters.
+The pair graph then runs both guidance branches for both images. Each image
+keeps its own seed, prompt positions and valid text length.
+
+A pair warmup adds startup time and GPU memory. A single-image warmup alone
+leaves pairs on the eager path. Unwarmed image shapes, batches larger than
+two, think mode and routed MoE decoders also run eagerly.
 
 ### 5.2 Ascend NPU optimizations
 
