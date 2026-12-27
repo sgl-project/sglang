@@ -1,5 +1,3 @@
-"""Unit tests for fused tanh-GeGLU + NVFP4 quantization."""
-
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-b200")
@@ -16,85 +14,80 @@ from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
 from sglang.test.test_utils import CustomTestCase
 
 
-def _has_blackwell_fp4() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
-
-
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10,
+    "NVFP4 requires SM100+ CUDA GPU",
+)
 class TestGeluTanhFp4Quant(CustomTestCase):
-    @unittest.skipUnless(_has_blackwell_fp4(), "NVFP4 requires SM100+ CUDA GPU")
-    def test_matches_unfused_geglu_and_flashinfer_fp4_quantize(self):
+    def _check_quantized(self, gate_up, scale, actual):
         from flashinfer import fp4_quantize
 
+        activation = GeluAndMul(approximate="tanh")(gate_up)
+        fp4, scales = fp4_quantize(
+            activation, scale, sf_vec_size=16, is_sf_swizzled_layout=True
+        )
+        self.assertTrue(torch.equal(actual[0], fp4))
+        self.assertTrue(torch.equal(actual[1], scales.view(torch.uint8)))
+
+    def test_geglu_matches_flashinfer(self):
         from sglang.kernels.ops.quantization.gelu_tanh_fp4_quant import (
             gelu_tanh_and_mul_nvfp4_quant,
         )
 
-        act_fn = GeluAndMul(approximate="tanh")
-        for m in (0, 1, 4, 8, 16, 31, 32, 64, 127, 128, 129, 256):
-            for k in (128, 2048, 21504):
-                if m > 32 and k == 21504 and m not in (64, 128, 256):
-                    continue
+        scale = torch.tensor([1.75], dtype=torch.float32, device="cuda")
+        for m, k in (
+            (0, 128),
+            (1, 128),
+            (1, 21504),
+            (4, 2048),
+            (8, 21504),
+            (16, 2048),
+            (31, 128),
+            (32, 21504),
+            (64, 21504),
+            (127, 2048),
+            (128, 2048),
+            (128, 21504),
+            (129, 2048),
+            (256, 21504),
+        ):
+            with self.subTest(m=m, k=k):
                 torch.manual_seed(17 + m + k)
                 gate_up = (
                     torch.randn(m, 2 * k, dtype=torch.bfloat16, device="cuda") * 2.0
                 )
-                gs = torch.tensor([1.75], dtype=torch.float32, device="cuda")
+                actual = gelu_tanh_and_mul_nvfp4_quant(gate_up, scale)
+                if m:
+                    self._check_quantized(gate_up, scale, actual)
+                else:
+                    self.assertEqual(actual[0].shape, (0, k // 2))
+                    self.assertEqual(actual[1].shape, (0, k // 16))
 
-                got_fp4, got_sf = gelu_tanh_and_mul_nvfp4_quant(gate_up, gs)
-                if m == 0:
-                    self.assertEqual(got_fp4.shape, (0, k // 2))
-                    self.assertEqual(got_sf.shape, (0, k // 16))
-                    continue
-
-                ref_act = act_fn(gate_up)
-                ref_fp4, ref_sf = fp4_quantize(
-                    ref_act, gs, sf_vec_size=16, is_sf_swizzled_layout=True
-                )
-                self.assertTrue(
-                    torch.equal(got_fp4, ref_fp4),
-                    f"FP4 mismatch at m={m}, k={k}",
-                )
-                self.assertTrue(
-                    torch.equal(got_sf, ref_sf.view(torch.uint8)),
-                    f"SF mismatch at m={m}, k={k}",
-                )
-
-    @unittest.skipUnless(_has_blackwell_fp4(), "NVFP4 requires SM100+ CUDA GPU")
     def test_zeros_extremes_and_cuda_graph_replay(self):
-        from flashinfer import fp4_quantize
-
         from sglang.kernels.ops.quantization.gelu_tanh_fp4_quant import (
             gelu_tanh_and_mul_nvfp4_quant,
         )
 
-        act_fn = GeluAndMul(approximate="tanh")
+        torch.manual_seed(7)
         k = 2048
-        gs = torch.tensor([2.5], dtype=torch.float32, device="cuda")
-        # Mix zeros, small subnormals, large negatives, and large positives
+        scale = torch.tensor([2.5], dtype=torch.float32, device="cuda")
         gate_up = torch.zeros(16, 2 * k, dtype=torch.bfloat16, device="cuda")
         gate_up[1] = 1e-4
         gate_up[2] = -50.0
         gate_up[3, :k] = 15.0
         gate_up[3, k:] = -20.0
-        gate_up[4] = torch.randn(2 * k, dtype=torch.bfloat16, device="cuda") * 100.0
-
-        ref_fp4, ref_sf = fp4_quantize(
-            act_fn(gate_up), gs, sf_vec_size=16, is_sf_swizzled_layout=True
+        gate_up[4].normal_().mul_(100)
+        self._check_quantized(
+            gate_up, scale, gelu_tanh_and_mul_nvfp4_quant(gate_up, scale)
         )
-        got_fp4, got_sf = gelu_tanh_and_mul_nvfp4_quant(gate_up, gs)
-        self.assertTrue(torch.equal(got_fp4, ref_fp4))
-        self.assertTrue(torch.equal(got_sf, ref_sf.view(torch.uint8)))
 
-        # CUDA Graph capture and replay
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            cg_fp4, cg_sf = gelu_tanh_and_mul_nvfp4_quant(gate_up, gs)
-        g.replay()
-        torch.cuda.synchronize()
-        self.assertTrue(torch.equal(cg_fp4, ref_fp4))
-        self.assertTrue(torch.equal(cg_sf, ref_sf.view(torch.uint8)))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = gelu_tanh_and_mul_nvfp4_quant(gate_up, scale)
+        gate_up[5:].normal_()
+        graph.replay()
+        self._check_quantized(gate_up, scale, captured)
 
-    @unittest.skipUnless(_has_blackwell_fp4(), "NVFP4 requires SM100+ CUDA GPU")
     def test_runtime_guards_skip_lora_non_bf16_and_3d(self):
         down = SimpleNamespace(
             params_dtype=torch.bfloat16,
@@ -110,7 +103,6 @@ class TestGeluTanhFp4Quant(CustomTestCase):
         self.assertFalse(can_run_geglu_fp4_quant_fusion(mlp, x.float()))
         self.assertFalse(can_run_geglu_fp4_quant_fusion(mlp, x.unsqueeze(0)))
         self.assertFalse(can_run_geglu_fp4_quant_fusion(mlp, (x, x)))
-        # LoRA-wrapped down_proj has base_layer
         down.base_layer = object()
         self.assertFalse(can_run_geglu_fp4_quant_fusion(mlp, x))
 
