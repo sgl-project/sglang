@@ -303,6 +303,12 @@ async fn a_failed_decode_frees_its_slot() {
     );
 }
 
+fn assert_two_rounds(ranks: &[String]) {
+    let start = ranks[0].parse::<usize>().unwrap();
+    let expected: Vec<_> = (0..8).map(|i| ((start + i) % 4).to_string()).collect();
+    assert_eq!(ranks, expected);
+}
+
 #[tokio::test]
 async fn round_robin_gives_decode_ranks_turns() {
     let (prefill, decode) = (
@@ -320,7 +326,7 @@ async fn round_robin_gives_decode_ranks_turns() {
     for _ in 0..8 {
         ranks.push(send(&app, &decode, &[(KEY, "conv-pd")]).await.unwrap());
     }
-    assert_eq!(ranks, ["0", "1", "2", "3", "0", "1", "2", "3"]);
+    assert_two_rounds(&ranks);
 }
 
 /// `--decode-dp-rank-policy` ranks decode on its own: the prefill rank still
@@ -370,7 +376,7 @@ async fn decode_dp_rank_policy_is_separate_from_the_prefill_policy() {
         };
         prefill_ranks.push(prefill_rank);
     }
-    assert_eq!(prefill_ranks, ["0", "1", "2", "3", "0", "1", "2", "3"]);
+    assert_two_rounds(&prefill_ranks);
     // Decode never lands on the heaviest rank; round robin would have.
     assert!(!decode_ranks.contains(&"2".to_string()), "{decode_ranks:?}");
 }

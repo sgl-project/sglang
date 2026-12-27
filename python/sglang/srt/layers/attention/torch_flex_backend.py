@@ -27,6 +27,11 @@ class TorchFlexAttnBackend(AttentionBackend):
         torch._dynamo.config.cache_size_limit = 1024
         torch._dynamo.config.accumulated_cache_size_limit = 1024
 
+    def get_cuda_graph_seq_len_fill_value(self):
+        # No CUDA graph here; the eager warmup still sizes its dummy decode
+        # buffers with this value.
+        return 1
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
         # TODO: find a more elegant way to save memory
