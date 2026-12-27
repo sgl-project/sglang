@@ -350,7 +350,6 @@ class WhitespaceBeforeToolCallTestCase(CustomTestCase):
         full = self.serving._make_response_output_items(
             self.request,
             text,
-            self.serving.tokenizer_manager.tokenizer,
             require_reasoning=True,
         )
         return events, find_completed_event(events)["response"]["output"], full
