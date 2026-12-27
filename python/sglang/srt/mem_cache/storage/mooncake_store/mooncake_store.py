@@ -2317,7 +2317,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
     def _split_metadata_call(self, call, key_strs: List[str]) -> List[int]:
         """``call(key_strs)`` as parallel calls of ``METADATA_KEYS_PER_CALL`` keys:
-        the master serves a call on one thread, a few us per stored object."""
+        the master serves a call on one thread, 0.3 to 1.5 us per key."""
         if len(key_strs) <= METADATA_KEYS_PER_CALL:
             return list(call(key_strs))
         context = _REQUEST_CONTEXT.get()

@@ -610,10 +610,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             }
             keys = [key for pool_keys, _ in batches.values() for key in pool_keys]
             # Ranged reads need a get session, like the layer-wise path.
-            if self.storage.start_get_sessions(keys) != [0] * len(keys):
-                self.storage.store.batch_get_session_end(keys)
-                return False
             try:
+                if self.storage.start_get_sessions(keys) != [0] * len(keys):
+                    return False
                 self._load_staged(batches)
             finally:
                 self.storage.store.batch_get_session_end(keys)
