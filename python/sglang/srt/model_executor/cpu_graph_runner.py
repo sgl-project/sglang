@@ -605,11 +605,35 @@ def register_fake_ops(tp_size: int):
         "gemma_rmsnorm_cpu",
         "gemma3_rmsnorm_cpu",
         "gemma4_rmsnorm_cpu",
+        "sparse_attention_cpu",
     ]:
 
         @register_cpu_compile_fake(op)
         def _(input, *args, **kwargs):
             return torch.empty_like(input)
+
+    @register_cpu_compile_fake("fp4_indexer_logits_cpu")
+    def _(q, weights, index_k_cache, slots, page_size):
+        return q.new_empty((q.shape[0], slots.numel()), dtype=torch.float32)
+
+    @register_cpu_compile_fake("indexer_select_topk_cpu")
+    def _(
+        scores,
+        slots,
+        lengths,
+        topk,
+        candidate_blocks,
+        candidate_block_size,
+        candidate_topk_blocks,
+    ):
+        t = scores.shape[0]
+        selected = scores.new_empty((t, topk), dtype=torch.long)
+        published = (
+            scores.new_empty((t, candidate_topk_blocks), dtype=torch.int32)
+            if candidate_topk_blocks > 0
+            else scores.new_empty((0, 0), dtype=torch.int32)
+        )
+        return selected, published
 
     @register_cpu_compile_fake("fused_qk_rmsnorm_cpu")
     def _(q, k, *args, **kwargs):
