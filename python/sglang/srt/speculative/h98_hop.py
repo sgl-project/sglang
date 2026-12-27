@@ -210,7 +210,8 @@ def take(model, input_ids: Optional[torch.Tensor], forward_batch) -> Optional[to
             st, emb=model.embed_tokens.weight, prev_hidden=prev, enorm_w=model.enorm.weight,
             hnorm_w=model.hnorm.weight, eps=model.enorm.variance_epsilon, logits=logits,
             vocab_size=int(model.vocab_size), topk_p=sink.topk_p, topk_index=sink.topk_index,
-            positions=sink.positions, draft_tokens=sink.draft_tokens, draft_token_column=sink.column)
+            positions=sink.positions, draft_tokens=sink.draft_tokens, draft_token_column=sink.column,
+            h143_trig=True)
         return out
     if not FRONT or not ok or not 0 < rows <= MAX_ROWS:
         return None
@@ -222,4 +223,4 @@ def take(model, input_ids: Optional[torch.Tensor], forward_batch) -> Optional[to
     _log_once("front%s" % mode, "front-only hop in use (%s, rows %d)", mode, rows)
     return _kernels().draft_hop(
         st, emb=model.embed_tokens.weight, prev_hidden=prev, enorm_w=model.enorm.weight,
-        hnorm_w=model.hnorm.weight, eps=model.enorm.variance_epsilon, ids=ids)
+        hnorm_w=model.hnorm.weight, eps=model.enorm.variance_epsilon, ids=ids, h143_trig=mode.is_decode())

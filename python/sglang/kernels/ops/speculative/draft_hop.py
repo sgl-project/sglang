@@ -428,6 +428,7 @@ def draft_hop(
     draft_tokens: Optional[torch.Tensor] = None,
     draft_token_column: int = 0,
     ts: Optional[torch.Tensor] = None,
+    h143_trig: bool = False,
 ) -> torch.Tensor:
     """eh_proj(eh_norm(embed[token], prev_hidden)) for every row, the token from ``ids`` (front-only) or from the
     LM-head shard ``logits`` through the top-1 exchange (full mode; also writes the sink)."""
@@ -461,6 +462,6 @@ def draft_hop(
     P.ts = ts.data_ptr() if ts is not None else 0
     P.rank, P.rows, P.pstride, P.ostride = state.rank, rows, prev_hidden.stride(0), out.stride(0)
     P.eps, P.slot_bytes = float(eps), state.plane.slot_bytes
-    trig = int(_H143_HOP_TRIG and rows == 1)
+    trig = int(_H143_HOP_TRIG and h143_trig and rows == 1)  # draft decode only (the H143 DFRONT front follows)
     jit.launch(_kernel(state.world, trig), (GRID + 1, 1, 1), [P], torch.cuda.current_stream().cuda_stream)
     return out
