@@ -362,6 +362,7 @@ def test_native_move_slot_views():
 def test_nvfp4_store_views_and_padding():
     """Scatter only valid rows and leave interleaved destination padding alone."""
     from sglang.srt.layers.quantization.nvfp4_kv_cache import store_nvfp4_kv_cache
+    from sglang.test.kernels.nvfp4_kv_reference import nvfp4_v_scale_swizzle_indices
 
     def source(width):
         return torch.randint(1, 256, (3, 3, width), dtype=torch.uint8, device="cuda")[
@@ -380,14 +381,23 @@ def test_nvfp4_store_views_and_padding():
         expected[1, :, ::2] = src[2]
         expected[3, :, ::2] = src[0]
         torch.testing.assert_close(result, expected)
-    for buf in native:
-        assert not buf[0].any()
+    k_scale, v_scale = native
+    logical_k, logical_v = (buf[1:, :, ::2].transpose(0, 1) for buf in outputs[2:])
+    torch.testing.assert_close(k_scale[1], logical_k)
+    tokens = torch.arange(4, device="cuda")[:, None]
+    scales = torch.arange(8, device="cuda")[None, :]
+    sw_t, sw_s = nvfp4_v_scale_swizzle_indices(tokens, scales, 8)
+    torch.testing.assert_close(v_scale[1, :, sw_t, sw_s], logical_v)
+    assert not k_scale[0].any()
+    assert not v_scale[0].any()
 
 
 def test_nvfp4_large_source_offset():
     """Slot index offsets beyond INT32_MAX must not wrap into earlier storage."""
     from sglang.srt.layers.quantization.nvfp4_kv_cache import store_nvfp4_kv_cache
 
+    if torch.cuda.mem_get_info()[0] < 18 << 30:
+        pytest.skip("The strided index needs 16 GiB of free memory")
     # A wrapped third index lands on the leading guard.
     stride = (1 << 31) - 32
     storage = torch.empty(1 + (1 << 32), dtype=torch.int32, device="cuda")
