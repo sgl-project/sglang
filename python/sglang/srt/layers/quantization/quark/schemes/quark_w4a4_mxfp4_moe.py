@@ -1529,9 +1529,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             if interleave:
                 data = _interleave_gate_up(data)
                 scales = _interleave_gate_up(scales)
-            weight, flex, scale = _swizzle_mxfp4(
-                data, scales, _TRITON_W4A16_NUM_WARPS
-            )
+            weight, flex, scale = _swizzle_mxfp4(data, scales, _TRITON_W4A16_NUM_WARPS)
             return weight, PrecisionConfig(
                 b_mx_scale=scale,
                 b_microblock_size=OCP_MX_BLOCK_SIZE,
