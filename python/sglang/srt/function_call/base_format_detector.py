@@ -569,6 +569,7 @@ class InvokeFormatDetector(BaseFormatDetector):
 
     def __init__(self):
         super().__init__()
+        self.tool_call_end_token: str = ""
         self.tool_call_function_regex = re.compile(
             r"<invoke name=\"(.*?)</invoke>|<invoke name=\"(.*)$", re.DOTALL
         )
@@ -582,8 +583,19 @@ class InvokeFormatDetector(BaseFormatDetector):
     ) -> Any: ...
 
     @staticmethod
-    def _find_outside_parameter(text: str, token: str, start: int = 0) -> int:
-        """Find token after start, skipping occurrences inside a parameter block."""
+    def _find_outside_parameter(
+        text: str,
+        token: str,
+        start: int = 0,
+        *,
+        block_end_token: str = "",
+        complete: bool = False,
+    ) -> int:
+        """Find token after start, skipping tokens inside closed parameter values.
+
+        A missing </parameter> still ends at token instead of consuming into the
+        next invoke or block.
+        """
         pos = start
         while True:
             token_pos = text.find(token, pos)
@@ -596,8 +608,18 @@ class InvokeFormatDetector(BaseFormatDetector):
             if tag_end == -1 or tag_end >= token_pos:
                 return token_pos
             close_pos = text.find("</parameter>", tag_end + 2)
+            next_invoke = text.find('<invoke name="', token_pos + len(token))
             if close_pos == -1:
+                if complete or token == block_end_token or next_invoke != -1:
+                    return token_pos
+                if (
+                    block_end_token
+                    and block_end_token in text[token_pos + len(token) :]
+                ):
+                    return token_pos
                 return -1
+            if next_invoke != -1 and next_invoke < close_pos:
+                return token_pos
             pos = close_pos + len("</parameter>")
 
     def _parse_block(self, block: str, tools: List[Tool]) -> List[ToolCallItem]:
@@ -614,7 +636,13 @@ class InvokeFormatDetector(BaseFormatDetector):
                 break
             fname = block[start + len(invoke_open) : name_end].strip()
             body_start = name_end + 2
-            body_end = self._find_outside_parameter(block, "</invoke>", body_start)
+            body_end = self._find_outside_parameter(
+                block,
+                "</invoke>",
+                body_start,
+                block_end_token=self.tool_call_end_token,
+                complete=True,
+            )
             if body_end == -1:
                 body = block[body_start:]
                 pos = len(block)

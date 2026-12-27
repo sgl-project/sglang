@@ -169,7 +169,9 @@ class MinimaxM2Detector(InvokeFormatDetector):
                 # Look for function name pattern: <invoke name=name>, only before
                 # the section end; the text after it is content.
                 section_end = self._find_outside_parameter(
-                    self._buf, self.tool_call_end_token
+                    self._buf,
+                    self.tool_call_end_token,
+                    block_end_token=self.tool_call_end_token,
                 )
                 section = self._buf if section_end == -1 else self._buf[:section_end]
                 function_match = re.search(r"<invoke name=\"([^>]+)\">", section)
@@ -215,6 +217,7 @@ class MinimaxM2Detector(InvokeFormatDetector):
                             section,
                             self.tool_call_function_end_token,
                             function_match.end(),
+                            block_end_token=self.tool_call_end_token,
                         )
                         if invoke_end != -1:
                             logger.warning(f"Invalid function name: {function_name}")
@@ -239,7 +242,9 @@ class MinimaxM2Detector(InvokeFormatDetector):
             if self._function_name_sent:
                 # Parse only this invoke; the next one may already be buffered.
                 end_pos = self._find_outside_parameter(
-                    self._buf, self.tool_call_function_end_token
+                    self._buf,
+                    self.tool_call_function_end_token,
+                    block_end_token=self.tool_call_end_token,
                 )
                 invoke_text = self._buf if end_pos == -1 else self._buf[:end_pos]
                 parameter_calls = self._parse_and_stream_parameters(invoke_text, tools)
@@ -386,7 +391,11 @@ class MinimaxM2Detector(InvokeFormatDetector):
                 break
             normal_parts.append(text[cursor:s])
             e = self._find_outside_parameter(
-                text, self.tool_call_end_token, s + len(self.tool_call_start_token)
+                text,
+                self.tool_call_end_token,
+                s + len(self.tool_call_start_token),
+                block_end_token=self.tool_call_end_token,
+                complete=True,
             )
             if e == -1:
                 normal_parts.append(text[s:])

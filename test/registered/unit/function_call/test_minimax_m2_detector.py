@@ -39,6 +39,20 @@ class TestMinimaxM2DetectorStreaming(CustomTestCase):
                     parameters={"type": "object", "properties": {}},
                 ),
             ),
+            Tool(
+                type="function",
+                function=Function(
+                    name="write_file",
+                    description="Write a text file",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "text": {"type": "string"},
+                        },
+                    },
+                ),
+            ),
         ]
 
     def _stream(self, chunks):
@@ -87,6 +101,58 @@ class TestMinimaxM2DetectorStreaming(CustomTestCase):
                     [("get_weather", {"city": f"see {marker} here"})],
                 )
                 self.assert_stream_matches_final(text)
+
+    def test_missing_parameter_end_keeps_calls_separate(self):
+        """An unclosed parameter ends at </invoke> without absorbing the next call."""
+        two_calls = (
+            f'{TOOL_CALL_START}<invoke name="write_file">'
+            '<parameter name="path">a.txt</parameter>'
+            '<parameter name="text">hello\n</invoke>'
+            '<invoke name="write_file">'
+            '<parameter name="path">b.txt</parameter>'
+            '<parameter name="text">bye</parameter></invoke>'
+            f"{TOOL_CALL_END}"
+        )
+        reference = MinimaxM2Detector().detect_and_parse(two_calls, self.tools)
+        self.assertEqual(
+            [(c.name, json.loads(c.parameters)) for c in reference.calls],
+            [
+                ("write_file", {"path": "a.txt", "text": "hello"}),
+                ("write_file", {"path": "b.txt", "text": "bye"}),
+            ],
+        )
+        tokens = []
+        for part in re.split(f"({TOOL_CALL_START}|{TOOL_CALL_END})", two_calls):
+            tokens.extend([part] if part in (TOOL_CALL_START, TOOL_CALL_END) else part)
+        for chunks in ([two_calls], tokens):
+            got, normal = self._stream(chunks)
+            self.assertEqual(
+                [(name, json.loads(args)) for name, args in got],
+                [
+                    ("write_file", {"path": "a.txt"}),
+                    ("write_file", {"path": "b.txt", "text": "bye"}),
+                ],
+            )
+            self.assertEqual(normal, "")
+
+        single = (
+            f'{TOOL_CALL_START}<invoke name="write_file">'
+            '<parameter name="path">a.txt</parameter>'
+            '<parameter name="text">hello\n</invoke>'
+            f"{TOOL_CALL_END} after"
+        )
+        reference = MinimaxM2Detector().detect_and_parse(single, self.tools)
+        self.assertEqual(
+            [(c.name, json.loads(c.parameters)) for c in reference.calls],
+            [("write_file", {"path": "a.txt", "text": "hello"})],
+        )
+        self.assertEqual(reference.normal_text, " after")
+        got, normal = self._stream([single])
+        self.assertEqual(
+            [(name, json.loads(args)) for name, args in got],
+            [("write_file", {"path": "a.txt"})],
+        )
+        self.assertEqual(normal, " after")
 
     def test_two_calls_keep_their_own_arguments(self):
         self.assert_stream_matches_final(
