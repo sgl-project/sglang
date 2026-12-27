@@ -315,6 +315,8 @@ class UnifiedRadixCache(BasePrefixCache):
     _heals_storage_swa_gap: bool = False
     # Set by defer_device_frees: device frees collect here instead.
     _deferred_free_sink: Optional[list] = None
+    # Deferred unpublished BackupKV node ids; initialized to a set in __init__.
+    _deferred_backup_nodes: Optional[set[NodeId]] = None
     # Joins the per-shard residency of a backend that publishes KV events;
     # set by _init_storage_kv_events for a backend configured at launch.
     _storage_event_reducer: Optional[StorageEventReducer] = None
@@ -351,9 +353,12 @@ class UnifiedRadixCache(BasePrefixCache):
         # points, the lowest such point: the branch cleanup keeps its window.
         self._swa_branch_frontier: Optional[int] = None
         # Inside `_deferring_backups`: BackupKV actions are dropped (an unpublished
-        # request's tree insert keeps the L3 backup off its bootstrap path).
+        # request's tree insert keeps the L3 backup off its bootstrap path), and
+        # their node ids stay here so a publish that adds no new node flushes
+        # their backup chain.
         self._defer_backups = False
         self._deferred_publish_end: Optional[int] = None
+        self._deferred_backup_nodes: set[NodeId] = set()
         self._checkpoint_keeps_window = False
         self._keep_window_end: Optional[int] = None
         # Inside `_l1_only_insert`: the radix-key length the insert ends at; the
@@ -641,6 +646,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.ongoing_write_through: dict[int, _OngoingWriteThrough] = {}
         # Locked write-through nodes awaiting flush_pending_backups, in queue order.
         self.queued_backups: dict[NodeId, Optional[DecLockRefParams]] = {}
+        self._deferred_backup_nodes.clear()
         self._fenced_write_acks: deque[HiCacheAck] = deque()
         self.ongoing_load_back: dict[
             int, _OngoingLoadBack | list[_OngoingLoadBack]
@@ -1014,8 +1020,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 if result is not None:
                     # Walk actions flow through the steps; the result is action-free.
                     assert not result.cache_actions
-                    if self.linker is not None and not result.rotation_tail_declined:
-                        self.linker.publish_inserted_kv(result.last_device_node)
+                    if not result.rotation_tail_declined:
+                        self._flush_deferred_backups(result.last_device_node)
+                        if self.linker is not None:
+                            self.linker.publish_inserted_kv(result.last_device_node)
                     return result
                 step = self.tree_core.resume_insert()
         finally:
@@ -1435,6 +1443,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # A write-back request keeps the node resident until demotion.
         with scope if result.backup_kv is None else nullcontext():
             self._apply_eviction_result(result)
+        if result.backup_kv is None and self._deferred_backup_nodes:
+            self._deferred_backup_nodes.discard(node_id)
         if self._tracks_write_through_unbacked_evictions():
             self._record_dropped_tokens(
                 result.unbacked_tokens,
@@ -1449,6 +1459,8 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.tree_core.demote(node_id)
         with scope:
             self._apply_eviction_result(result)
+        if self._deferred_backup_nodes:
+            self._deferred_backup_nodes.discard(node_id)
         self._accumulate_tracker(tracker, result.tracker)
 
     def _drop_subtree_no_host(
@@ -1458,6 +1470,8 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.tree_core.drop_subtree_no_host(node_id)
         self._apply_eviction_result(result)
         if result.is_dropped:
+            if self._deferred_backup_nodes:
+                self._deferred_backup_nodes.discard(node_id)
             self._record_dropped_tokens(
                 result.tracker.get(BASE_COMPONENT_TYPE, 0), reason="host_pressure"
             )
@@ -2087,6 +2101,27 @@ class UnifiedRadixCache(BasePrefixCache):
             yield
         finally:
             self._checkpoint_keeps_window = saved
+
+    def _flush_deferred_backups(self, node_id: Optional[NodeId]) -> None:
+        if (
+            not self._deferred_backup_nodes
+            or self._defer_backups
+            or node_id is None
+            or node_id == self.root_node_handle()
+        ):
+            return
+        (path,) = self.tree_core.collect_path_info([node_id])
+        target: Optional[NodeId] = None
+        for info in path:
+            if info.node_id not in self._deferred_backup_nodes:
+                continue
+            if self.tree_core.is_backuped(info.node_id):
+                self._deferred_backup_nodes.discard(info.node_id)
+                continue
+            target = info.node_id
+        if target is None:
+            return
+        self._apply_cache_action(self.tree_core.build_backup_kv_action(target))
 
     @contextmanager
     def _deferring_backups(self, publish_end: int):
@@ -2779,18 +2814,21 @@ class UnifiedRadixCache(BasePrefixCache):
         # Component actions route to their component class; the rest are
         # cache-owned and handled here by type.
         if isinstance(action, ComponentAction):
-            if (
-                isinstance(action, UpdatePendingBackupOnNodeSplit)
-                and action.ack_id is not None
-            ):
-                node_ids = [action.new_node_id, action.new_child_node_id]
-                self._replace_pending_write_through_node(
-                    action.ack_id, action.old_node_id, node_ids
-                )
-                if self.linker is not None:
-                    self.linker.replace_pending_offload_node(
+            if isinstance(action, UpdatePendingBackupOnNodeSplit):
+                if (
+                    self._deferred_backup_nodes
+                    and action.old_node_id in self._deferred_backup_nodes
+                ):
+                    self._deferred_backup_nodes.add(action.new_node_id)
+                if action.ack_id is not None:
+                    node_ids = [action.new_node_id, action.new_child_node_id]
+                    self._replace_pending_write_through_node(
                         action.ack_id, action.old_node_id, node_ids
                     )
+                    if self.linker is not None:
+                        self.linker.replace_pending_offload_node(
+                            action.ack_id, action.old_node_id, node_ids
+                        )
             self.components[action.component_type].apply_component_action(action)
         elif isinstance(action, FreeDeviceKV):
             # tree values are page-aligned copies of a kv row: page-exact segments
@@ -2807,6 +2845,7 @@ class UnifiedRadixCache(BasePrefixCache):
             if self._defer_backups:
                 # Unpublished insert: the publishing insert's backup chain runs
                 # to the root over these never-backed-up nodes.
+                self._deferred_backup_nodes.update(action.node_ids)
                 return
             if (
                 self._keep_window_end is not None
@@ -2814,6 +2853,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 and action.node_ids
             ):
                 action = self._unmark_l1_only_window(action)
+            if self._deferred_backup_nodes and action.node_ids:
+                self._deferred_backup_nodes.difference_update(action.node_ids)
             if self.linker is not None:
                 self.linker.offload_nodes(action.node_ids)
             elif self.buffer_pipeline is None and not self.is_write_back:
