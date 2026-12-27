@@ -2128,6 +2128,23 @@ def _data_parallelism_defaults(view: Any) -> dict:
 
 
 @register_post_process
+def _npu_dsa_stream_weights_replicate(view: Any) -> dict:
+    """Map --npu-dsa-stream-weights=replicate-q-proj onto --dcp-replicate-q-proj.
+
+    The explicit --dcp-replicate-q-proj / --no-dcp-replicate-q-proj flag always
+    wins (it is non-None when set); a model override may already have enabled
+    replication. Only an unset field is filled in, then the usual DCP
+    validation (dcp_size > 1, a2a/fi_a2a) applies.
+    """
+    if (
+        view.npu_dsa_stream_weights == "replicate-q-proj"
+        and view.dcp_replicate_q_proj is None
+    ):
+        return {"dcp_replicate_q_proj": True}
+    return {}
+
+
+@register_post_process
 def _dcp_comm_backend_default(view: Any) -> dict:
     if view.dcp_comm_backend is not None:
         return {}

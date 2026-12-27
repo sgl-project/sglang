@@ -786,6 +786,12 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--npu-dsa-stream-weights`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Ascend NPU DSA attention weight strategy. <code>auto</code> keeps the model-specific <code>--dcp-replicate-q-proj</code> default and disables streaming. <code>replicate-q-proj</code> forces the <code>--dcp-replicate-q-proj</code> path. <code>stream-qb-wkc</code> streams the full-head <code>q_b</code>/<code>w_kc</code> pair one layer ahead for token-sharded prefill. <code>stream-qb-wkc-wvc-oproj</code> (reserved) will additionally stream the <code>w_vc</code>/<code>o_proj</code> weights after SFA. <code>--dcp-replicate-q-proj</code> remains an independent override.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>auto</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>replicate-q-proj</code>, <code>stream-qb-wkc</code>, <code>stream-qb-wkc-wvc-oproj</code></td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--moe-data-parallel-size`<br/>`--moe-dp-size`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The moe data parallelism size.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`1`</td>

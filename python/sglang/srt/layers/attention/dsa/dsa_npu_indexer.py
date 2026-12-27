@@ -843,9 +843,10 @@ class DSANPUIndexerMixin:
         bs = q_lora.shape[0]
         # The attention layer may hand us an already token-sharded input (the
         # boundary skipped its ATTN_TP hidden-states gather, see
-        # SGLANG_NPU_DSA_STREAM_QB_WKC): x/q_lora carry this rank's rows only,
-        # while positions and the KV metadata stay full width. Only the narrow
-        # index-K is all-gathered below, not the full-width hidden states.
+        # --npu-dsa-stream-weights stream-qb-wkc): x/q_lora carry this rank's
+        # rows only, while positions and the KV metadata stay full width. Only
+        # the narrow index-K is all-gathered below, not the full-width hidden
+        # states.
         plan = get_dsa_token_shard_plan(forward_batch) if is_prefill else None
         input_already_sharded_by_tokens = (
             plan is not None

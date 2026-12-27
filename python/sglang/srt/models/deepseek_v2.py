@@ -2712,7 +2712,7 @@ class DeepseekV2AttentionMLA(
         # on every group head before the DCP a2a, so the wire carries v_head_dim.
         self.w_vc_qrep = None
         # Local q_b / w_kc shards for ahead-streamed full-head pair on DSA
-        # token-sharded extend (SGLANG_NPU_DSA_STREAM_QB_WKC).
+        # token-sharded extend (--npu-dsa-stream-weights stream-qb-wkc).
         self.q_b_stream_shard = None
         self.q_b_stream_full_scale = None
         self.w_kc_stream_shard = None

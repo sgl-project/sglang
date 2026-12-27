@@ -155,6 +155,27 @@ class Parallel(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    npu_dsa_stream_weights: A[
+        Optional[str],
+        Arg(
+            help="NPU DSA attention weight strategy. 'auto' keeps the "
+            "model-specific --dcp-replicate-q-proj default and disables "
+            "streaming. 'replicate-q-proj' forces the --dcp-replicate-q-proj "
+            "path (sets dcp_replicate_q_proj=True). 'stream-qb-wkc' streams the "
+            "full-head q_b/w_kc pair one layer ahead on a side stream for "
+            "token-sharded prefill instead of standing a permanent replica. "
+            "'stream-qb-wkc-wvc-oproj' (reserved) will additionally stream the "
+            "w_vc/o_proj weights after SFA. --dcp-replicate-q-proj remains an "
+            "independent override.",
+            choices=[
+                "auto",
+                "replicate-q-proj",
+                "stream-qb-wkc",
+                "stream-qb-wkc-wvc-oproj",
+            ],
+            resolvable=True,
+        ),
+    ] = "auto"
     enable_prefill_cp: A[
         bool,
         "Enable context parallelism for the prefill phase. Select the compute strategy with --cp-strategy.",

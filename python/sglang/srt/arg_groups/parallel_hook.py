@@ -20,6 +20,7 @@ from sglang.srt.arg_groups.overrides import (
     _data_parallelism_defaults,
     _dcp_comm_backend_default,
     _dp_lm_head_validation,
+    _npu_dsa_stream_weights_replicate,
     _tp_lm_head_all_to_all_default,
     declare_resolution,
     run_post_process_pass,
@@ -418,6 +419,9 @@ def _validate_dwdp(server_args: Any, *, flag: str, size: int) -> int:
 
 def handle_decode_context_parallelism(server_args: Any):
     run_post_process_pass(server_args, _dcp_comm_backend_default)
+    # --npu-dsa-stream-weights=replicate-q-proj resolves onto
+    # --dcp-replicate-q-proj before the DCP validation below runs.
+    run_post_process_pass(server_args, _npu_dsa_stream_weights_replicate)
     cfg = resolving_view(server_args)
     if cfg.dcp_size < 1:
         raise ValueError(

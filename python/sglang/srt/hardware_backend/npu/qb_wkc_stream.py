@@ -28,7 +28,6 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import get_dsa_gather_stream
 from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -51,7 +50,13 @@ class TokenShardedDsaQuery(NamedTuple):
 
 
 def qb_wkc_stream_requested() -> bool:
-    return envs.SGLANG_NPU_DSA_STREAM_QB_WKC.get()
+    # Controlled by --npu-dsa-stream-weights (see arg_groups/fields/parallel.py).
+    # 'stream-qb-wkc-wvc-oproj' is reserved for the future w_vc/o_proj
+    # streaming and already activates the q_b/w_kc pair streaming.
+    return get_parallel().npu_dsa_stream_weights in (
+        "stream-qb-wkc",
+        "stream-qb-wkc-wvc-oproj",
+    )
 
 
 def qb_wkc_stream_enabled(m, shard_plan, forward_batch: ForwardBatch) -> bool:
