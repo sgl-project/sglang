@@ -79,14 +79,14 @@ struct TopKCandidatesFP32Impl {
   static constexpr uint32_t kMaxCands = 12288;
   static constexpr uint32_t kStageElems = 2048;  // 8 KB per stage, 8 elements (2 float4) per thread
   static constexpr uint32_t kNumStages = 3;      // 24 KB total -> resident up to 6144 candidates, 6 CTAs/SM
-  static constexpr uint32_t kResidentElems = kNumStages * kStageElems;
-  static constexpr uint32_t kStageBytes = kStageElems * sizeof(float);
+  static constexpr uint32_t kMaxStages = host::div_ceil(kMaxCands, kStageElems);
   static constexpr uint32_t kElemsPerThread = kStageElems / kBlockSize;  // 8
   static constexpr uint32_t kGroups = kElemsPerThread / 4;               // 2
   static constexpr uint32_t kBinShift = kTopK == 512 ? 5 : 4;
   static constexpr uint32_t kNumBins = 1u << (15 - kBinShift);
   static constexpr uint32_t kTieCap = 256;  // one tie per thread in radix_ties
   static_assert(kTopK == 512 || kTopK == 1024 || kTopK == 2048);
+  static_assert(kBlockSize == 256);
   static_assert(kElemsPerThread == 8 && kGroups == 2);
   static_assert(kMaxCands < 0x10000);
   static_assert(kTieCap <= kBlockSize);
@@ -193,7 +193,7 @@ struct TopKCandidatesFP32Impl {
   // Classify one stage `s` in `smem.data[buf]` into an 8-bit `gt` and 8-bit `eq` mask.
   SGL_DEVICE void classify_stage(uint32_t buf, uint32_t s, uint32_t& gt_out, uint32_t& eq_out) const {
     const uint32_t n_s = stage_len(s);
-    const float* data = smem.data[buf];
+    const auto data = smem.data[buf];
     uint32_t gt_mask = 0, ge_mask = 0;
 #pragma unroll
     for (uint32_t g = 0; g < kGroups; ++g) {
@@ -265,7 +265,7 @@ struct TopKCandidatesFP32Impl {
         topk_cands::warp_reserve(__popc(gt_mask) | (__popc(eq_mask) << 16), &smem.emit_counter, lane_id);
     uint32_t gt_slot = before & 0xFFFFu;
     uint32_t eq_slot = before >> 16;
-    const float* data = smem.data[buf];
+    const auto data = smem.data[buf];
 #pragma unroll
     for (uint32_t g = 0; g < kGroups; ++g) {
       const uint32_t nib = (gt_mask >> (4 * g)) & 0xFu;
@@ -375,7 +375,7 @@ struct TopKCandidatesFP32Impl {
 #pragma unroll
     for (uint32_t round = 0; round < 4; ++round) {
       const uint32_t shift = 24 - 8 * round;
-      uint32_t* hist = r.hist[round % 2];
+      const auto hist = r.hist[round % 2];
       if (active) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
       r.hist[(round + 1) % 2][tx] = 0;
       __syncthreads();
@@ -406,7 +406,6 @@ struct TopKCandidatesFP32Impl {
   }
 
   SGL_DEVICE void select_row(int32_t* ids) {
-    static_assert(kBlockSize == 256);
     auto& r = smem.radix;
     uint32_t prefix = 0, remain = kTopK, total = n;
     r.hist[0][tx] = 0;
@@ -416,7 +415,7 @@ struct TopKCandidatesFP32Impl {
     for (uint32_t round = 0; round < 4; ++round) {
       const uint32_t shift = 24 - 8 * round;
       const uint32_t matched = round == 0 ? 0u : ~0u << (shift + 8);
-      uint32_t* hist = r.hist[round % 2];
+      const auto hist = r.hist[round % 2];
       for (uint32_t i = tx; i < n; i += kBlockSize) {
         const uint32_t key = order_key(row[i]);
         if (((key ^ prefix) & matched) == 0) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
@@ -478,17 +477,15 @@ struct TopKCandidatesFP32Impl {
     }
     PDLWaitPrimary<true>();
     row = assume_global(params.scores) + bx * params.scores_stride;
-    const int32_t* const indices_row = assume_global(params.indices) + bx * params.indices_stride;
-    int32_t* const out = assume_global(params.out) + bx * params.out_stride;
+    const auto indices_row = assume_global(params.indices) + bx * params.indices_stride;
+    const auto out = assume_global(params.out) + bx * params.out_stride;
     n = min(static_cast<uint32_t>(max(assume_global(params.count)[bx], 0)), params.cap);
     thr = assume_global(params.thr)[bx];
     const int32_t off = params.out_offsets != nullptr ? assume_global(params.out_offsets)[bx] : 0;
     __syncthreads();
 
     if (n <= kTopK) {
-      static_loop<kTopK, kBlockSize>(tx, [&](uint32_t t) {
-        out[t] = t < n ? indices_row[t] + off : -1;  //
-      });
+      static_loop<kTopK, kBlockSize>(tx, [&](uint32_t t) { out[t] = t < n ? indices_row[t] + off : -1; });
       if (warp_id == 0 && warp::elect_one_lane()) {
         ptx::mbar_wait_parity(&smem.full_bar[0], 0);
       }
@@ -496,7 +493,7 @@ struct TopKCandidatesFP32Impl {
     }
 
     const uint32_t num_stages = div_ceil(n, kStageElems);
-    __builtin_assume(num_stages >= 1 && num_stages <= 6);
+    __builtin_assume(num_stages >= 1 && num_stages <= kMaxStages);
     if (warp_id == 0 && warp::elect_one_lane()) {
       if (num_stages > 1) load_stage(1, 1);
       if (num_stages > 2) load_stage(2, 2);
@@ -588,7 +585,7 @@ struct TopKCandidatesFP32Impl {
 
     // ---- rank the tie buffer by exact score ----
     const uint32_t num_ties = smem.emit_counter >> 16;
-    int32_t* const tie_ids = smem.sel.ids + count_above;
+    const auto tie_ids = smem.sel.ids + count_above;
     if (num_ties > kTieCap) {
       select_row(smem.sel.ids);
     } else if (num_ties <= quota) {
@@ -661,19 +658,16 @@ struct TopKCandidatesFP32Kernel {
     using namespace host;
     auto R = SymbolicSize{"rows"};
     auto L = SymbolicSize{"cap"};
-    auto S = SymbolicSize{"scores_stride"};
-    auto SI = SymbolicSize{"indices_stride"};
-    auto O = SymbolicSize{"out_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLCUDA>();
     TensorMatcher({R, L})  // scores
-        .with_strides({S, 1})
+        .with_strides({-1, 1})
         .with_dtype<fp32_t>()
         .with_device(device_)
         .ensure_alignment(16)
         .verify(scores);
     TensorMatcher({R, L})  // indices
-        .with_strides({SI, 1})
+        .with_strides({-1, 1})
         .with_dtype<int32_t>()
         .with_device(device_)
         .ensure_alignment(16)
@@ -687,38 +681,38 @@ struct TopKCandidatesFP32Kernel {
         .with_device(device_)
         .verify(thr);
     TensorMatcher({R, kTopK})  // out
-        .with_strides({O, 1})
+        .with_strides({-1, 1})
         .with_dtype<int32_t>()
         .with_device(device_)
         .ensure_alignment(16)
         .verify(out);
-    CHECK_HOST(
-        L.unwrap() >= 4 && L.unwrap() <= C::kMaxCands && L.unwrap() % 4 == 0 && S.unwrap() % 4 == 0 &&
-        SI.unwrap() % 4 == 0)
-        << "cap must be in [4, " << C::kMaxCands << "] and scores/indices rows 16-byte aligned";
-    if (R.unwrap() == 0) return;
-    auto params = TopKCandidatesFP32Params{
-        .scores = static_cast<const float*>(scores.data_ptr()),
-        .indices = static_cast<const int32_t*>(indices.data_ptr()),
-        .count = static_cast<const int32_t*>(count.data_ptr()),
-        .thr = static_cast<const float*>(thr.data_ptr()),
-        .out_offsets = nullptr,
-        .out = static_cast<int32_t*>(out.data_ptr()),
-        .scores_stride = S.unwrap(),
-        .indices_stride = SI.unwrap(),
-        .out_stride = O.unwrap(),
-        .cap = static_cast<uint32_t>(L.unwrap()),
-    };
     if (out_offsets.has_value()) {
       TensorMatcher({R})  // out_offsets
           .with_dtype<int32_t>()
           .with_device(device_)
           .verify(out_offsets.value());
-      params.out_offsets = static_cast<const int32_t*>(out_offsets.value().data_ptr());
     }
+    const auto cap = L.unwrap();
+    // cp.async.bulk stage copies require 16-byte multiple sizes and stay within [0, cap).
+    CHECK_HOST(cap >= 4 && cap <= C::kMaxCands && cap % 4 == 0)
+        << "cap must be a multiple of 4 in [4, " << C::kMaxCands << "], got " << cap;
+    const auto num_rows = R.unwrap();
+    if (num_rows == 0) return;
+    const auto params = TopKCandidatesFP32Params{
+        .scores = static_cast<const float*>(scores.data_ptr()),
+        .indices = static_cast<const int32_t*>(indices.data_ptr()),
+        .count = static_cast<const int32_t*>(count.data_ptr()),
+        .thr = static_cast<const float*>(thr.data_ptr()),
+        .out_offsets = out_offsets.has_value() ? static_cast<const int32_t*>(out_offsets.value().data_ptr()) : nullptr,
+        .out = static_cast<int32_t*>(out.data_ptr()),
+        .scores_stride = scores.stride(0),
+        .indices_stride = indices.stride(0),
+        .out_stride = out.stride(0),
+        .cap = static_cast<uint32_t>(cap),
+    };
     const auto device = device_.unwrap();
     runtime::set_max_dynamic_smem_per_device<kernel>(device, C::kSmemBytes);
-    LaunchKernel(static_cast<uint32_t>(R.unwrap()), C::kBlockSize, device, C::kSmemBytes)
+    LaunchKernel(static_cast<uint32_t>(num_rows), C::kBlockSize, device, C::kSmemBytes)
         .config({.use_pdl = true})(kernel, params);
   }
 };
