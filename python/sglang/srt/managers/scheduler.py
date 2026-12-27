@@ -444,7 +444,6 @@ from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
 from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
-from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
@@ -3528,19 +3527,14 @@ class Scheduler(
                 attn_dp_enabled=self.attn_dp_enabled,
                 mm_feature_transport=get_mm().mm_feature_transport,
             )
-        mm_request_processor = (
-            MultimodalRequestProcessor(
-                mm_receiver=self.mm_receiver,
-                mm_input_validator=resolve_mm_input_validator(self.model_config),
-            )
-            if self.model_config.is_multimodal or self.mm_receiver is not None
-            else None
-        )
         self.request_receiver = receiver_factory(
             recv_from_tokenizer=self.recv_from_tokenizer,
             recv_skipper=self.recv_skipper,
             input_blocker=self.input_blocker,
-            mm_request_processor=mm_request_processor,
+            mm_request_processor=MultimodalRequestProcessor.from_config(
+                model_config=self.model_config,
+                mm_receiver=self.mm_receiver,
+            ),
             max_recv_per_poll=self.max_recv_per_poll,
             get_last_batch=lambda: self.last_batch,
             rust_server_mode=envs.SGLANG_RUST_SERVER.get(),

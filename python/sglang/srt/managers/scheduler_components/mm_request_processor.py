@@ -17,9 +17,11 @@ from sglang.srt.managers.mm_utils import (
     unwrap_shm_features,
 )
 from sglang.srt.managers.req_types import MultimodalInputs, MultimodalProcessorOutput
+from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.disaggregation.encoder.receiver import MMReceiverBase
     from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 
@@ -44,6 +46,20 @@ def _shm_consensus_groups(parallel) -> List:
 class MultimodalRequestProcessor:
     mm_receiver: Optional[MMReceiverBase] = None
     mm_input_validator: Optional[MultimodalInputValidator] = None
+
+    @classmethod
+    def from_config(
+        cls,
+        *,
+        model_config: ModelConfig,
+        mm_receiver: Optional[MMReceiverBase] = None,
+    ) -> Optional[MultimodalRequestProcessor]:
+        if not model_config.is_multimodal and mm_receiver is None:
+            return None
+        return cls(
+            mm_receiver=mm_receiver,
+            mm_input_validator=resolve_mm_input_validator(model_config),
+        )
 
     @property
     def keeps_input_text(self) -> bool:
