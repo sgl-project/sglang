@@ -334,6 +334,8 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1) h117_draft_moe(const __
       if (b == 0) {
 #if WF == 1
         const float w = mysg * p.scale / ssum;
+#elif WF == 2
+        const float w = __fdividef(mysg * p.scale, ssum + 1e-20f);   // trtllm routing's fast-math division
 #else
         const float w = mysg / ssum * p.scale;
 #endif
@@ -465,7 +467,9 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1) h117_draft_moe(const __
 }
 """
 
-_DEFAULT_DEFS = dict(NS=5, CH_KB=4, TMAT=1, ROUTER=0, SIG=1, WSUM=1, WF=1, ACT=0, EVF=1, DKM=1, LGB=0)
+# FM=1: compile with --use_fast_math, as flashinfer builds trtllm's routing kernel: expert ids and routing weights
+# are then bitwise equal to the served trtllm_bf16_moe routing (120000/120000 rows, audit-32 F3).
+_DEFAULT_DEFS = dict(NS=5, CH_KB=4, TMAT=1, ROUTER=0, SIG=1, WSUM=1, WF=1, ACT=0, EVF=1, DKM=1, LGB=0, FM=1)
 
 
 @functools.lru_cache(maxsize=None)
@@ -478,6 +482,7 @@ def _kernel(bias_bf16: bool, wout_bf16: bool, defs: tuple):
     major, minor = torch.cuda.get_device_capability()
     opts = ["-std=c++17", f"-DTHREADS={THREADS}", f"-DBIAS_BF16={int(bias_bf16)}", f"-DWOUT_BF16={int(wout_bf16)}"]
     opts += [f"-D{k}={v}" for k, v in sorted(d.items())]
+    if d.get("FM"): opts.append("--use_fast_math")
     name = "h117_draft_moe_v7_b%d%d_%s" % (int(bias_bf16), int(wout_bf16), "_".join(f"{k}{v}" for k, v in sorted(d.items())))
     cubin = jit.compile_source(SOURCE, name, f"sm_{major}{minor}a", tuple(opts))
     dyn = 4 * 32768 + d["NS"] * d["CH_KB"] * 4096 + HID * 2
