@@ -92,6 +92,16 @@ This document provides a list of commonly used environment variables and aims to
       <td>Under DCP, a DSA extend with more new tokens than this gathers <br/> the prefix KV whatever the byte comparison says, because the <br/> query path's FP32 merge grows with the new tokens.</td>
       <td><code>4096</code></td>
     </tr>
+    <tr>
+      <td><code>SGLANG_NPU_BITPACK_LSE</code></td>
+      <td>Bit-packs exact FP32 LSE (4 bytes = 2 BF16 slots) onto BF16 attention outputs in <code>cp_lse_ag_out_rs_mla_npu</code> for a single BF16 <code>all_to_all_single</code> with 50% lower communication volume, 60%–65% lower peak temporary memory, and 0-bit LSE precision loss.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_BITPACK_LSE_MIN_BS</code></td>
+      <td>Minimum token batch size to activate <code>SGLANG_NPU_BITPACK_LSE</code>. Smaller decode batches fall back to the default path.</td>
+      <td><code>64</code></td>
+    </tr>
   </tbody>
 </table>
 
