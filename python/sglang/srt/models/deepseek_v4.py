@@ -151,6 +151,7 @@ from sglang.srt.managers.mm_utils import (
     require_vision_tower,
 )
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
+from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -415,6 +416,8 @@ _use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
+# Store the verify kv from the strided qkv_a slice. TODO: try gfx950/gfx942.
+_VERIFY_KV_STRIDED = _is_gfx1250_supported
 
 
 if _use_aiter:
@@ -1220,9 +1223,19 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
+        # The tables (freqs_cis, and the flashmla_mega cos/sin cache built from
+        # the same kwargs) are indexed by token position with no clamp. Decode
+        # runs ahead of the committed length -- speculative verify places draft
+        # tokens at seq_len .. seq_len + num_draft_tokens - 1 -- so a request
+        # that reaches context_len == max_position_embeddings reads rows past a
+        # table of exactly max_position_embeddings rows (illegal memory access
+        # in the fused norm/rope kernel). Size the tables like the req_to_token
+        # row, which already covers the decode-ahead. The frequencies depend on
+        # original_seq_len, not seqlen, so rows below max_position_embeddings
+        # are unchanged.
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=get_req_to_token_row_width(config.max_position_embeddings),
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),
@@ -2462,16 +2475,15 @@ class MQALayer(MqaAttentionBase):
                 # store run unchanged; we fuse just the norm+RoPE. swa_loc is not
                 # computed -- it only addresses the kernel store this path drops.
                 #
-                # kv is a strided slice of qkv_a and the ring store requires a
-                # contiguous buffer, so materialise it before the kernel norms
-                # it in place. The unfused path pays the same copy inside
-                # _compute_kv_bf16.
+                # kv stays the strided slice of qkv_a when the ring store takes
+                # the row stride: the kernel norms it in place.
                 #
                 # Under fp8, verify takes the decode arm below instead: the ring
                 # rows are per token (swa_loc is built for verify too) and are
                 # written before attention either way, so the kernel stores them
                 # itself, off the strided kv.
-                kv = kv.contiguous()
+                if not _VERIFY_KV_STRIDED:
+                    kv = kv.contiguous()
                 swa_cache, swa_loc = None, None
                 swa_page_size, bf16_store = 1, True
             elif unified and fuse_prefill:
