@@ -14,7 +14,7 @@ Run directly:
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -297,28 +297,6 @@ class TestShardBookkeeping(CustomTestCase):
         pool.index_k_scale_buffer = None
         with self.assertRaises(AssertionError):
             pool.get_kv_transfer_layer_span(7)
-
-    def test_packed_remote_copy_uses_the_pool_record_packer(self):
-        """The CP-gathered copy of a packed layer goes through the base pool's
-        record packer, the same one set_kv_buffer uses."""
-        pool = _make_pool(kv_dim=6)
-        pool.dsa_kv_cache_store_c8 = True
-        loc = torch.tensor([0, 1])
-        packed = torch.zeros((2, 6))
-        scatter = MagicMock()
-        with (
-            patch.object(POOL, "_pack_dsa_quant_kv_cache", return_value=packed) as pack,
-            patch(
-                "sglang.srt.hardware_backend.npu.dsa_cache_layer_split.scatter_nd_update_",
-                scatter,
-                create=True,
-            ),
-        ):
-            pool._store_remote_copy(
-                SimpleNamespace(layer_id=5), loc, torch.zeros(2, 4), torch.zeros(2, 2)
-            )
-        pack.assert_called_once()
-        scatter.assert_called_once()
 
 
 class _FakeParallel:

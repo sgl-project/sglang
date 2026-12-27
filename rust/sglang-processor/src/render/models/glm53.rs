@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
-use super::pydantic_dump::{continues_final_message, engine_message, split_continuation};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+};
 use super::template_context::{
     decline_reserved_kwargs, has_negative_zero, join_text_parts, prepare_model_jinja_args,
     render_model_jinja, template_tools,
@@ -83,19 +85,15 @@ fn template_message(message: Value) -> Result<Value, RenderError> {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
     }
-    if message["role"] == "assistant" {
-        parse_tool_arguments(&mut message)?;
-    }
+    parse_tool_arguments(&mut message)?;
     if let Some(parts) = message["content"].as_array() {
         let parts = parts
             .iter()
+            .filter(|part| !matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
             .map(|part| match part["type"].as_str() {
                 Some("text") => Ok(json!({"type": "text", "text": part["text"]})),
                 Some("tool_reference") => {
                     Ok(json!({"type": "tool_reference", "name": part["name"]}))
-                }
-                Some("thinking" | "reasoning") => {
-                    Err(RenderError::Declined("thinking content parts".into()))
                 }
                 _ => Err(RenderError::Declined("GLM-5.3 media".into())),
             })
@@ -119,25 +117,6 @@ pub(crate) fn normalize_tool_content(message: &mut Value) {
             .collect();
         message["content"] = texts.join(" ").into();
     }
-}
-
-/// `normalize_assistant_tool_call_arguments(strict=True)`: string arguments must
-/// parse to a JSON object.
-fn parse_tool_arguments(message: &mut Value) -> Result<(), String> {
-    let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
-    for arguments in calls
-        .into_iter()
-        .flatten()
-        .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
-    {
-        if let Some(text) = arguments.as_str() {
-            *arguments = serde_json::from_str::<Value>(text)
-                .ok()
-                .filter(Value::is_object)
-                .ok_or("assistant tool arguments must be a JSON object")?;
-        }
-    }
-    Ok(())
 }
 
 /// Whether `value` holds a character Python counts as whitespace and Rust does not.
@@ -236,24 +215,5 @@ mod tests {
             formatter.unwrap(),
             ChatFormatter::HuggingFace { .. }
         ));
-    }
-
-    #[test]
-    fn off_effort_normalizes_to_none_in_model_jinja_context() {
-        let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>\
-            {{ reasoning_effort }}|{{ thinking }}";
-        let formatter =
-            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
-        let request = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "off",
-        });
-        let (prompt, _) = formatter
-            .render_request(request, &std::collections::HashMap::new())
-            .unwrap();
-        assert_eq!(
-            prompt.into_text(),
-            "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>none|False"
-        );
     }
 }

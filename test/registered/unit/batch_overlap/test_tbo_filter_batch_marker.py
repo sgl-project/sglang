@@ -72,6 +72,27 @@ class TestTboFilterBatchMarker(CustomTestCase):
         self.assertEqual(second.extend_is_final_cpu, [True, False])
         self.assertEqual(parent.extend_is_final_cpu, [False, False, True, False])
 
+    def test_deferred_state_init_stays_on_parent(self):
+        """Splitting before the deferred copy must leave the work on the parent."""
+        parent = _make_target_verify_batch(4)
+        parent.forward_mode = ForwardMode.EXTEND
+        parent.extend_num_tokens = 4
+        parent.mamba_cow_rows = (1,)
+        parent.mamba_cow_src_indices = src = torch.tensor([5])
+        parent.mamba_cow_dst_indices = dst = torch.tensor([6])
+        parent.mamba_clear_indices = clear = torch.tensor([7])
+
+        for child in (_filter(parent, lo=0, hi=2), _filter(parent, lo=2, hi=4)):
+            self.assertEqual(child.mamba_cow_rows, ())
+            self.assertIsNone(child.mamba_cow_src_indices)
+            self.assertIsNone(child.mamba_cow_dst_indices)
+            self.assertIsNone(child.mamba_clear_indices)
+
+        self.assertEqual(parent.mamba_cow_rows, (1,))
+        self.assertIs(parent.mamba_cow_src_indices, src)
+        self.assertIs(parent.mamba_cow_dst_indices, dst)
+        self.assertIs(parent.mamba_clear_indices, clear)
+
     def test_a_rebound_parent_hands_its_mark_to_the_child(self):
         parent = _make_target_verify_batch(8)
         parent.out_cache_loc_is_physical = True

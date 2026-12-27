@@ -586,6 +586,7 @@ class PagedDecodeScores(msgspec.Struct, frozen=True):
     ratio: int
     plan: Optional[torch.Tensor]  # None when the caller skips the top-k v2 plan
     has_candidate_mask: bool
+    row_shard: Optional[RowShard] = None
 
 
 def decode_scores(
@@ -596,6 +597,7 @@ def decode_scores(
     candidate_mask: Optional[torch.Tensor] = None,
     workspace: Optional[VerifyWorkspace] = None,
     compute_topk_plan: bool = True,
+    row_shard: Optional[RowShard] = None,
 ) -> Optional[DecodeScores | PagedDecodeScores]:
     """None when there is no row, or nothing visible yet."""
     pool = token_to_kv_pool
@@ -622,6 +624,13 @@ def decode_scores(
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
     if paged:
+        # Keep projection shapes unchanged. The source and consumers score
+        # the same local rows, so the candidate mask stays local.
+        if row_shard is not None:
+            rows = row_shard.local_rows(bs)
+            q, weights = q[rows], weights[rows]
+            req, lens = req[rows], lens[rows]
+            bs = req.shape[0]
         lens = lens.to(torch.int32)
         # Prepare the device-side plan before scoring, away from its top-k consumer.
         plan = plan_topk_v2(lens) if compute_topk_plan else None
@@ -654,6 +663,7 @@ def decode_scores(
             ratio=ratio,
             plan=plan,
             has_candidate_mask=candidate_mask is not None,
+            row_shard=row_shard,
         )
     inputs.reset_outputs()
     j = torch.arange(lmax, device=pos.device)
@@ -677,17 +687,35 @@ def select_decode(
     if isinstance(d, PagedDecodeScores):
         idx = torch.empty((d.bs, k), dtype=torch.int32, device=d.scores.device)
         selector.raw(d.scores, d.lens, out=idx, plan=d.plan)
+        pages = inputs.out_page_indices
+        shard = d.row_shard
+        raw = None
+        if shard is not None:
+            rows = inputs.req_rows.numel()
+            # The finish kernel pads a short final share with -1.
+            pages = pages[: shard.rows_per_rank(rows)]
+            raw = torch.empty_like(pages)
         finish_paged_indexer_topk(
             idx,
             d.scores,
             d.lens,
             d.req,
             d.req_to_token,
-            inputs.out_page_indices,
-            None,
+            pages,
+            raw,
             d.ratio,
             d.has_candidate_mask,
         )
+        if shard is not None:
+            # Gather logical indices. Each peer has its own physical KV slots.
+            starts = inputs.req_rows.long() * d.req_to_token.stride(0)
+            flat_selection_slots(
+                shard.gather(raw, rows),
+                starts,
+                d.req_to_token.view(-1),
+                inputs.out_page_indices,
+            )
+            inputs.out_page_indices[rows:].fill_(-1)
     else:
         write_decode(inputs, d, selector.dense(d.scores, k)[1])
 

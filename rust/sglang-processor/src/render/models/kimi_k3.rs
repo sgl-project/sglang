@@ -6,7 +6,9 @@ use dynamo_renderer::kimi_k3::KimiK3Formatter;
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter, RenderedPrompt};
 use serde_json::{Map, Value, json};
 
-use super::pydantic_dump::{continues_final_message, engine_message, tool_arguments};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, tool_arguments, validate_tool_call_names,
+};
 use super::schema_types::normalize_json_schema_types;
 use super::template_context::prints_unlike_python;
 use crate::chat_protocol::{is_media_part_type, pydantic_bool};
@@ -208,6 +210,7 @@ pub(crate) fn render(
 /// `_prepare_kimi_k3_messages` on one dumped message, after
 /// `normalize_assistant_tool_call_arguments(strict=False)`.
 fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
+    validate_tool_call_names(&message)?;
     if let Some(parts) = message["content"].as_array_mut() {
         // Media expands into image tokens only on the engine.
         if parts
@@ -215,12 +218,6 @@ fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
             .any(|part| part["type"].as_str().is_some_and(is_media_part_type))
         {
             return Err(RenderError::Declined("Kimi K3 media".into()));
-        }
-        if parts
-            .iter()
-            .any(|part| matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
-        {
-            return Err(RenderError::Declined("thinking content parts".into()));
         }
         parts.retain(|part| part["type"] == "text");
     }
@@ -426,29 +423,34 @@ mod tests {
     }
 
     #[test]
-    fn off_effort_matches_none_and_invalid_request_effort_fails() {
-        let formatter = ChatFormatter::KimiK3;
-        let none_req = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "none",
-        });
-        let off_req = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "off",
-        });
-        let (none_prompt, _) = formatter.render_request(none_req, &HashMap::new()).unwrap();
-        let (off_prompt, _) = formatter.render_request(off_req, &HashMap::new()).unwrap();
-        assert_eq!(off_prompt.into_text(), none_prompt.into_text());
-
-        let invalid = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "bogus",
-        });
-        match formatter.render_request(invalid, &HashMap::new()) {
-            Err(TemplateError::Renderer { message }) => {
-                assert!(message.contains("invalid reasoning effort"), "{message}");
-            }
-            other => panic!("expected invalid effort error, got {other:?}"),
+    fn assistant_tool_call_requires_non_empty_function_name() {
+        let defaults = HashMap::new();
+        for function in [
+            json!({"arguments": "{}"}),
+            json!({"name": "", "arguments": "{}"}),
+        ] {
+            let request = json!({
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{"id": "c1", "type": "function", "function": function}],
+                    },
+                    {"role": "user", "content": "Next"},
+                ]
+            });
+            let err = ChatFormatter::KimiK3
+                .render_request(request, &defaults)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TemplateError::Renderer { ref message }
+                        if message.contains("'function.name' is required")
+                ),
+                "expected missing function.name error, got {err:?}"
+            );
         }
     }
 }

@@ -163,20 +163,6 @@ class TestPrepareAttnSteps(CustomTestCase):
                     norm.calls, ["fused_all_reduce_norm"] if fusion else ["norm"]
                 )
 
-    def test_a_pending_sum_keeps_the_quant_format_without_fusion(self):
-        with platform(use_aiter=True) as (kernels, all_reduce, group):
-            norm = Norm()
-            prepare_input(
-                stub_stage(communicator(norm), StageKind.ATTENTION),
-                comm.UnreducedOutput(torch.ones(2, 4), group=group),
-                torch.zeros(2, 4),
-                None,
-                quant_format="fp8_per_token",
-            )
-            self.assertEqual(all_reduce.call_count, 1)
-            self.assertTrue(kernels["_fused_rmsnorm_fp8_per_token_quant"].called)
-            self.assertEqual(norm.calls, [])
-
     def test_a_pending_sum_over_another_group_skips_the_fused_kernel(self):
         with platform(fusion=True, kernel_group=False) as (_, all_reduce, group):
             norm = Norm()

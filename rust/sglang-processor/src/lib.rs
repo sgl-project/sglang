@@ -9,6 +9,10 @@
 mod beam_format;
 #[cfg(any(feature = "render", feature = "openai"))]
 mod chat_protocol;
+#[cfg(any(feature = "render", feature = "openai"))]
+pub use chat_protocol::{MEDIA_PART_TYPES, has_media_parts, is_media_part_type};
+#[cfg(feature = "render")]
+pub use chat_protocol::{normalize_tokenize_chat_options, parse_chat_input_ids, pydantic_bool};
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
 mod error;
