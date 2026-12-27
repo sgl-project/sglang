@@ -218,10 +218,7 @@ class AsyncShmMaterializerTest(CustomTestCase):
             recv_from_tokenizer=None,
             recv_skipper=None,
             input_blocker=None,
-            mm_receiver=None,
-            model_config=None,
             max_recv_per_poll=-1,
-            request_retirer=Mock(),
             get_last_batch=lambda: None,
             rust_server_mode=False,
             async_shm_materializer=coordinator,
@@ -230,7 +227,7 @@ class AsyncShmMaterializerTest(CustomTestCase):
         limit = coordinator.max_recv_per_poll
         self.assertFalse(limit_reached(receiver, limit - 1))
         self.assertTrue(limit_reached(receiver, limit))
-        object.__setattr__(receiver, "async_shm_materializer", None)
+        receiver.async_shm_materializer = None
         self.assertFalse(limit_reached(receiver, 10_000))
 
 

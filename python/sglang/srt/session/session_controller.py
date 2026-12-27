@@ -33,6 +33,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import MultimodalInputs, MultimodalProcessorOutput
 from sglang.srt.multimodal.transport.cuda_ipc import (
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
     CudaIpcTensorTransportProxy,
@@ -172,7 +173,7 @@ class Session:
         ):
             return
         req.input_ids = req.input_ids[1:]
-        if req.mm_inputs:
+        if isinstance(req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)):
             padded = req.mm_inputs.padded_input_ids
             if padded is not None:
                 # A pre-padded turn is another representation of the same tokens.

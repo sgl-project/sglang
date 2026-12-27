@@ -42,7 +42,7 @@ def make_ngram_backend(
         page_size=page_size,
         model_config=model_config,
         kv_cache_dtype=dtype,
-        kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+        modelslim_cache_layout=None,
         req_to_token_pool=SimpleNamespace(
             row_width=row_width,
             req_to_token=torch.arange(bs * row_width, device=device).view(
