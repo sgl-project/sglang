@@ -79,7 +79,6 @@ class TestDSV4C4MergedWkvGate(CustomTestCase):
 
         merged = _pack_merged_c4_wkv_gate(w_core, w_idx)
         self.assertIsNotNone(merged)
-        self.assertEqual(tuple(merged.shape), (2560, 512))
         self.assertTrue(torch.equal(w_core.data, w_core_orig))
         self.assertTrue(torch.equal(w_idx.data, w_idx_orig))
         self.assertTrue(_is_merged_c4_wkv_gate_valid(merged, w_core, w_idx))

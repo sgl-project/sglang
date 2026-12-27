@@ -1032,12 +1032,9 @@ def _pack_merged_c4_wkv_gate(
         not isinstance(w_core, torch.Tensor)
         or not isinstance(w_idx, torch.Tensor)
         or not w_core.is_cuda
-        or not w_idx.is_cuda
         or w_core.device != w_idx.device
-        or w_core.dtype != torch.bfloat16
-        or w_idx.dtype != torch.bfloat16
-        or w_core.ndim != 2
-        or w_idx.ndim != 2
+        or not (w_core.dtype == w_idx.dtype == torch.bfloat16)
+        or not (w_core.ndim == w_idx.ndim == 2)
         or w_core.shape[1] != w_idx.shape[1]
     ):
         return None
@@ -1049,8 +1046,7 @@ def _pack_merged_c4_wkv_gate(
         and existing.shape == (core_rows + idx_rows, w_core.shape[1])
         and existing.device == w_core.device
         and existing.dtype == w_core.dtype
-        and w_core.data_ptr() == existing.data_ptr()
-        and w_idx.data_ptr() == existing.data_ptr() + w_core.nbytes
+        and _is_merged_c4_wkv_gate_valid(existing, w_core, w_idx)
     ):
         return existing
 
@@ -1455,13 +1451,7 @@ class MqaAttentionBase(nn.Module):
 
         if (
             not _is_cuda
-            or _is_hip
-            or _is_npu
-            or _is_xpu
-            or _use_aiter
             or self.compress_ratio != 4
-            or not isinstance(self.compressor, Compressor)
-            or not isinstance(self.indexer, C4Indexer)
             or is_batch_invariant_mode_enabled()
         ):
             self._merged_c4_wkv_gate = None
@@ -1496,9 +1486,11 @@ class MqaAttentionBase(nn.Module):
             and x.shape[0] > self._MERGED_C4_WKV_GATE_MAX_TOKENS_PRE_BLACKWELL
         ):
             return None
-        w_core = getattr(self.compressor.wkv_gate, "weight", None)
-        w_idx = getattr(self.indexer.compressor.wkv_gate, "weight", None)
-        if not _is_merged_c4_wkv_gate_valid(merged, w_core, w_idx):
+        if not _is_merged_c4_wkv_gate_valid(
+            merged,
+            self.compressor.wkv_gate.weight,
+            self.indexer.compressor.wkv_gate.weight,
+        ):
             return None
         return merged
 
