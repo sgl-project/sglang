@@ -1,7 +1,8 @@
 """JIT-compiled Mamba KV cache transfer kernel.
 
-Provides ``transfer_kv_mamba_pf_lf`` (load: page_first -> layer_first)
-and ``transfer_kv_mamba_lf_pf`` (backup: layer_first -> page_first).
+Provides ``transfer_kv_mamba_pf_lf`` (load: page_first -> layer_first),
+``transfer_kv_mamba_lf_pf`` (backup: layer_first -> page_first) and
+``transfer_mamba_tiles`` (page_unified, both directions, by tile table).
 
 Uses the shared ``load_jit`` + ``cache_once`` infrastructure from
 ``sglang.kernels.jit.utils`` — the same mechanism used by ``hicache.py``
@@ -33,6 +34,7 @@ def _jit_transfer_mamba_module() -> Module:
         cuda_wrappers=[
             ("transfer_kv_mamba_pf_lf", "&TransferMambaKernel::run_pf_lf"),
             ("transfer_kv_mamba_lf_pf", "&TransferMambaKernel::run_lf_pf"),
+            ("transfer_mamba_tiles", "&TransferMambaKernel::run_tiles"),
         ],
     )
 
@@ -80,4 +82,28 @@ def transfer_kv_mamba_lf_pf(
         item_size,
         dst_layout_dim,
         num_layers,
+    )
+
+
+@debug_kernel_api
+def transfer_mamba_tiles(
+    tiles: torch.Tensor,
+    host: torch.Tensor,
+    host_indices: torch.Tensor,
+    device_indices: torch.Tensor,
+    to_host: bool,
+):
+    """Copy precomputed tiles with rows (device base, stride, host offset, vectors).
+
+    All addresses and strides are in bytes. One vector is 16 bytes, and each
+    tile contains 1 to 128 vectors. The table is built once by MambaPoolHost.
+    """
+    module = _jit_transfer_mamba_module()
+    module.transfer_mamba_tiles(
+        tiles,
+        host,
+        host_indices,
+        device_indices,
+        host.stride(0) * host.element_size(),
+        int(to_host),
     )
