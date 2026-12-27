@@ -1448,6 +1448,8 @@ class Scheduler(
             tp_worker=self.tp_worker,
             draft_worker=self.draft_worker,
         )
+        # Before KV sizing, whose free-memory reading must exclude the staging.
+        self.maybe_init_pp_copy_engine()
         tic = time.perf_counter()
         self.init_memory_pools(kv_cache_builder)
         self.kv_cache_allocation_time = time.perf_counter() - tic
