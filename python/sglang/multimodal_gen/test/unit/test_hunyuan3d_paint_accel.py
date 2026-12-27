@@ -91,7 +91,13 @@ def test_set_texture_and_save_mesh_fast_path_exact():
     np.testing.assert_array_equal(out_u8, tex_u8)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+requires_cuda_rasterizer = pytest.mark.skipif(
+    torch.version.cuda is None or not torch.cuda.is_available(),
+    reason="Hunyuan3D rasterization builds a CUDA extension",
+)
+
+
+@requires_cuda_rasterizer
 def test_render_normal_and_position_multiview_matches_separate():
     renderer = _textured_renderer("cuda", 128)
     elevs, azims = [0, 20], [0, 90]
@@ -108,7 +114,7 @@ def test_render_normal_and_position_multiview_matches_separate():
             np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_cuda_rasterizer
 def test_back_project_fused_matches_with_and_without_boundary():
     renderer = _textured_renderer("cuda", 128)
     rng = np.random.default_rng(12)
