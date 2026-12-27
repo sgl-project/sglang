@@ -6,7 +6,9 @@ from types import SimpleNamespace
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
 )
-from sglang.multimodal_gen.runtime.launch_server import _ulysses_peer_devices
+from sglang.multimodal_gen.runtime.entrypoints.launch_server import (
+    _ulysses_peer_devices,
+)
 from sglang.multimodal_gen.runtime.managers import worker_bootstrap
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
