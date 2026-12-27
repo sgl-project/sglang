@@ -18,13 +18,13 @@ processor classes yet. This processor keeps serving unblocked by applying the
 checkpoint's SigLIP2-style image/video patchification directly in SGLang.
 """
 
-import math
 from typing import Any, List, Optional, Union
 
 import numpy as np
 import torch
 from PIL import Image
 
+from sglang.media_input.vision_geometry import resize_to_pixel_budget
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.cosmos3_edge import Cosmos3EdgeForConditionalGeneration
@@ -34,11 +34,6 @@ from sglang.srt.multimodal.processors.base_processor import (
 )
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
-)
-from sglang.srt.multimodal.qwen_vl_media_processing import (
-    ceil_by_factor,
-    floor_by_factor,
-    round_by_factor,
 )
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -70,17 +65,11 @@ def _smart_resize(
             f"{MAX_RATIO}, got {max(height, width) / min(height, width)}"
         )
 
-    h_bar = max(factor, round_by_factor(height, factor))
-    w_bar = max(factor, round_by_factor(width, factor))
-    if num_frames * h_bar * w_bar > max_pixels:
-        beta = math.sqrt((num_frames * height * width) / max_pixels)
-        h_bar = max(factor, floor_by_factor(height / beta, factor))
-        w_bar = max(factor, floor_by_factor(width / beta, factor))
-    elif num_frames * h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (num_frames * height * width))
-        h_bar = ceil_by_factor(height * beta, factor)
-        w_bar = ceil_by_factor(width * beta, factor)
-    return h_bar, w_bar
+    h_bar, w_bar = resize_to_pixel_budget(
+        height, width, factor, min_pixels, max_pixels, num_frames=num_frames
+    )
+    # Keep at least one patch on each axis even under a tight video budget.
+    return max(factor, h_bar), max(factor, w_bar)
 
 
 def _as_pil_image(image: Any) -> Image.Image:

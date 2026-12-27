@@ -263,6 +263,7 @@ class TestPostCaptureTransient(CustomTestCase):
         )
         runner = SimpleNamespace(
             replay_post_capture_shape=_replay,
+            token_to_kv_pool=None,
             prefill_cuda_graph_runner=prefill_runner,
             decode_cuda_graph_runner=None,
             post_capture_transient_bytes=0,

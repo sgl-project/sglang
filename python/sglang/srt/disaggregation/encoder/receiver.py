@@ -30,6 +30,7 @@ from sglang.srt.disaggregation.encoder.wire import (
     decode_embedding_metadata,
     encode_embedding_metadata,
 )
+from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_processor
@@ -2523,9 +2524,19 @@ class MMReceiverBase(ABC):
                 continue
             waiting_req.consume_parts(parts, recv_obj=recv_obj)
 
+    def _retire_aborted_request(self, recv_req, error_msg, error_code) -> None:
+        req = self.create_req(recv_req)
+        if error_code is None:
+            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+        elif isinstance(error_code, HTTPStatus):
+            status_code = error_code
+        else:
+            status_code = HTTPStatus(int(error_code))
+        prepare_abort(req, error_msg, status_code=status_code)
+        self.scheduler.request_retirer.retire_unadmitted(req)
+
     def _process_waiting_requests(self, recv_reqs, waiting_cls, **extra_kwargs):
         new_recv_reqs = []
-        abort_reqs = []
         for recv_req in recv_reqs:
             if isinstance(recv_req, EncoderDispatchErrorReq):
                 waiting_req = self.waiting_by_rid.get(recv_req.rid)
@@ -2616,12 +2627,10 @@ class MMReceiverBase(ABC):
                                 waiting_req.rid,
                             )
                         self.waiting_by_rid.pop(waiting_req.rid, None)
-                    abort_reqs.append(
-                        (
-                            self.create_req(recv_req),
-                            error_msg,
-                            HTTPStatus.INTERNAL_SERVER_ERROR,
-                        )
+                    self._retire_aborted_request(
+                        recv_req,
+                        error_msg,
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
                     )
                     continue
 
@@ -2630,7 +2639,7 @@ class MMReceiverBase(ABC):
                 new_recv_reqs.append(recv_req)
 
         if len(self.waiting_list) == 0:
-            return new_recv_reqs, abort_reqs
+            return new_recv_reqs
 
         self._drain_scheduler_embeddings()
         current_time = time.time()
@@ -2672,24 +2681,20 @@ class MMReceiverBase(ABC):
                 # A peer's FAIL can force-abort this locally PENDING/SUCCESS
                 # rank, so release any buffer/slot it still holds.
                 waiting_req.release_resources()
-                abort_reqs.append(
-                    (
-                        self.create_req(waiting_req.recv_req),
-                        waiting_req.error_msg,
-                        waiting_req.error_code,
-                    )
+                self._retire_aborted_request(
+                    waiting_req.recv_req,
+                    waiting_req.error_msg,
+                    waiting_req.error_code,
                 )
             elif status_value == WaitingMMRequestStatus.TIMEOUT:
                 logger.error(
                     f"Timed out waiting for image embeddings for request {waiting_req.rid}"
                 )
                 waiting_req.release_resources()
-                abort_reqs.append(
-                    (
-                        self.create_req(waiting_req.recv_req),
-                        f"Timeout waiting for image embedding after {self.recv_timeout}s",
-                        HTTPStatus.REQUEST_TIMEOUT,
-                    )
+                self._retire_aborted_request(
+                    waiting_req.recv_req,
+                    f"Timeout waiting for image embedding after {self.recv_timeout}s",
+                    HTTPStatus.REQUEST_TIMEOUT,
                 )
             else:  # status_value == WaitingMMRequestStatus.PENDING
                 new_waiting.append(waiting_req)
@@ -2698,7 +2703,7 @@ class MMReceiverBase(ABC):
             self.waiting_by_rid.pop(waiting_req.rid, None)
 
         self.waiting_list = new_waiting
-        return new_recv_reqs, abort_reqs
+        return new_recv_reqs
 
     def _run_encode_in_thread(
         self,
