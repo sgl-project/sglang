@@ -2,11 +2,11 @@
 """2D L2-resident tiled attention for 512-wide KL VAE mid-block bottlenecks.
 
 PyTorch's SDPA falls back to an SM80 memory-efficient FMHA kernel for
-``head_dim=512`` (cuDNN FlashAttention caps at ``head_dim <= 256``). On SM100+
-GPUs, tiling Q and K into ``4096 x 4096`` blocks keeps the FP32 logits and BF16
-unnormalized attention weights resident in L2 cache while executing both
-``Q @ K^T`` and ``P @ V`` on native Tensor Core GEMMs with FP32 accumulation
-and FP32 post-GEMM row normalization.
+``head_dim=512`` (cuDNN FlashAttention caps at ``head_dim <= 256``). On SM90+
+GPUs, tiling Q and K into large blocks (``8192 x 8192`` on Hopper SM90 for
+``tokens >= 16384``, ``4096 x 4096`` otherwise) executes both ``Q @ K^T`` and
+``P @ V`` on native Tensor Core GEMMs with FP32 accumulation and FP32 post-GEMM
+row normalization.
 """
 
 from __future__ import annotations
@@ -21,6 +21,16 @@ _MIN_TOKENS = 4096
 _SUPPORTED_WIDTH = 512
 _Q_TILE = 4096
 _K_TILE = 4096
+_SM90_LARGE_MIN_TOKENS = 16384
+_SM90_LARGE_TILE = 8192
+
+
+def _select_tile_shape(tokens: int) -> tuple[int, int]:
+    from sglang.kernels.arch import current_arch
+
+    if current_arch().is_sm(9, 0) and tokens >= _SM90_LARGE_MIN_TOKENS:
+        return min(_SM90_LARGE_TILE, tokens), min(_SM90_LARGE_TILE, tokens)
+    return min(_Q_TILE, tokens), min(_K_TILE, tokens)
 
 
 @triton.jit
@@ -136,22 +146,32 @@ def try_flux2_vae_attention(
         return None
 
     batch, tokens, width = query.shape
-    q_tile = min(_Q_TILE, tokens)
-    k_tile = min(_K_TILE, tokens)
-    block_n = triton.next_power_of_2(k_tile)
     device = query.device
+    preferred_q, preferred_k = _select_tile_shape(tokens)
+    tile_candidates = [(preferred_q, preferred_k)]
+    fallback_pair = (min(_Q_TILE, tokens), min(_K_TILE, tokens))
+    if fallback_pair != (preferred_q, preferred_k):
+        tile_candidates.append(fallback_pair)
 
-    try:
-        output = torch.empty_like(query)
-        logits = torch.empty((q_tile, k_tile), device=device, dtype=torch.float32)
-        probs = torch.empty((q_tile, k_tile), device=device, dtype=torch.bfloat16)
-        acc = torch.empty((q_tile, width), device=device, dtype=torch.float32)
-        pv = torch.empty((q_tile, width), device=device, dtype=torch.float32)
-        m_buf = torch.empty((q_tile,), device=device, dtype=torch.float32)
-        l_buf = torch.empty((q_tile,), device=device, dtype=torch.float32)
-        alpha_buf = torch.empty((q_tile,), device=device, dtype=torch.float32)
-    except torch.OutOfMemoryError:
+    output = logits = probs = acc = pv = m_buf = l_buf = alpha_buf = None
+    q_tile = k_tile = 0
+    for q_cand, k_cand in tile_candidates:
+        try:
+            output = torch.empty_like(query)
+            logits = torch.empty((q_cand, k_cand), device=device, dtype=torch.float32)
+            probs = torch.empty((q_cand, k_cand), device=device, dtype=torch.bfloat16)
+            acc = torch.empty((q_cand, width), device=device, dtype=torch.float32)
+            pv = torch.empty((q_cand, width), device=device, dtype=torch.float32)
+            m_buf = torch.empty((q_cand,), device=device, dtype=torch.float32)
+            l_buf = torch.empty((q_cand,), device=device, dtype=torch.float32)
+            alpha_buf = torch.empty((q_cand,), device=device, dtype=torch.float32)
+            q_tile, k_tile = q_cand, k_cand
+            break
+        except torch.OutOfMemoryError:
+            output = logits = probs = acc = pv = m_buf = l_buf = alpha_buf = None
+    if output is None:
         return None
+    block_n = triton.next_power_of_2(k_tile)
 
     scale = 1.0 / math.sqrt(width)
     num_k = (tokens + k_tile - 1) // k_tile

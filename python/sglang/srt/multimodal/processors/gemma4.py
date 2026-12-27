@@ -20,8 +20,8 @@ import torch
 from transformers.video_utils import VideoMetadata, make_batched_metadata
 
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
-from sglang.srt.models.gemma4_audio import _SSCP_CONV_STRIDE_SIZES
 from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
+from sglang.srt.models.gemma_common.gemma4_audio import _SSCP_CONV_STRIDE_SIZES
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,

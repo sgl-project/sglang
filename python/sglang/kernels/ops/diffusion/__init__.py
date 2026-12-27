@@ -65,6 +65,12 @@ _EXPORTS: dict[str, str] = {
     "moss_gated_resnorm_modulate_raw": "norm.moss_image_fusions_jit",
     "moss_norm_modulate_raw": "norm.moss_image_fusions_jit",
     "moss_qk_rmsnorm_rope_raw": "norm.moss_image_fusions_jit",
+    "can_use_ltx2_gated_resnorm": "norm.ltx2_resnorm_fusions_jit",
+    "can_use_ltx2_gated_resnorm_modulate": "norm.ltx2_resnorm_fusions_jit",
+    "can_use_ltx2_res_rmsnorm_dual_modulate": "norm.ltx2_resnorm_fusions_jit",
+    "ltx2_gated_resnorm": "norm.ltx2_resnorm_fusions_jit",
+    "ltx2_gated_resnorm_modulate": "norm.ltx2_resnorm_fusions_jit",
+    "ltx2_res_rmsnorm_dual_modulate": "norm.ltx2_resnorm_fusions_jit",
     "can_use_fused_scale_residual_norm_scale_shift_sycl": "norm.scale_residual_norm_scale_shift_sycl",
     "can_use_fused_scale_residual_norm_scale_shift_triton": "norm.scale_residual_norm_scale_shift_triton",
     "flydsl_norm_supports": "norm.fused_residual_norm_flydsl",
@@ -142,7 +148,9 @@ _EXPORTS: dict[str, str] = {
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "can_use_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
+    "can_use_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
     "zimage_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
+    "zimage_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
     "conv1d_fp64acc": "conv.conv1d_fp64acc_triton",
     "conv1d_depthwise_fma": "conv.depthwise_conv1d_triton",
     "conv_transpose1d_depthwise": "conv.depthwise_conv1d_triton",
@@ -201,6 +209,7 @@ _EXPORTS: dict[str, str] = {
     "can_use_fused_rmsnorm_interleaved_rope": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_rmsnorm_interleaved_rope_": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_rmsnorm_interleaved_rope_into_blocks": "rope.rmsnorm_interleaved_rope_cutedsl",
+    "fused_rmsnorm_interleaved_rope_into_head_blocks": "rope.rmsnorm_interleaved_rope_cutedsl",
     "rmsnorm_interleaved_rope_block_cols": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_qknorm_rope_pack_kv": "rope.qknorm_rope_jit",
     "try_fused_qwen_qkv_epilogue": "rope.qwen_qkv_epilogue_jit",
@@ -317,6 +326,9 @@ _EXPORTS: dict[str, str] = {
     "FUSED_LINEAR_GELU": "sites.fused_linear_gelu_site",
     "can_use_linear_gelu": "sites.fused_linear_gelu_site",
     "fused_linear_gelu_tanh": "sites.fused_linear_gelu_site",
+    "FUSED_LINEAR_SWIGLU": "sites.fused_linear_swiglu_site",
+    "can_use_linear_swiglu": "sites.fused_linear_swiglu_site",
+    "fused_linear_swiglu": "sites.fused_linear_swiglu_site",
     "FUSED_LN_MODULATE": "sites.fused_ln_modulate_site",
     "can_use_ln_modulate": "sites.fused_ln_modulate_site",
     "fused_ln_modulate": "sites.fused_ln_modulate_site",
@@ -468,6 +480,11 @@ _register(
 _register("fused_layernorm_modulate", KernelBackend.KDA, op="layernorm_modulate")
 _register("fused_qk_head_layernorm", KernelBackend.KDA, op="qk_head_layernorm")
 _register("zimage_qk_rmsnorm_native", KernelBackend.TRITON, op="qk_rmsnorm_native")
+_register(
+    "zimage_qk_rmsnorm_rope_native",
+    KernelBackend.TRITON,
+    op="qk_rmsnorm_rope_native",
+)
 for _symbol in (
     "aten_rms_norm_rocm",
     "aten_rms_norm_neox_rope_qk_rocm",
@@ -563,6 +580,12 @@ _register(
 _register("fused_bias_silu", KernelBackend.TRITON, op="bias_silu")
 _register("fused_bias_glu", KernelBackend.TRITON, op="bias_glu")
 _register("fused_linear_gelu_tanh", KernelBackend.AOT, op="linear_gelu_tanh")
+_register(
+    "fused_linear_swiglu",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM10X,
+    op="linear_swiglu",
+)
 _register("_attn_fwd", KernelBackend.TRITON, op="sparse_linear_attn_fwd")
 _register("fused_bigdn_func", KernelBackend.TRITON, op="bigdn")
 for _symbol in (
