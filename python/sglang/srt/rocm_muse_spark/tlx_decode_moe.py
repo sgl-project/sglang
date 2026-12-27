@@ -225,13 +225,17 @@ def prepare(model) -> None:
     rank = dist.get_rank(group.device_group)
     cpu = group.cpu_group
     hidden = model.config.hidden_size
-    aligned = (
-        world == 8
-        and par.moe_ep_size == world
-        and par.moe_ep_rank == rank
-        and par.attn_tp_size == world
+    aligned = world == 8 and par.moe_ep_size == world and par.moe_ep_rank == rank
+    collectives, tpmoe, fb, aligned, shared_attention = _all_ranks(
+        _runtime_flags() + (aligned, par.attn_tp_size == world), cpu
     )
-    collectives, tpmoe, fb, aligned = _all_ranks(_runtime_flags() + (aligned,), cpu)
+    # DP ranks own different rows and idle ranks skip attention entirely.
+    if not shared_attention:
+        _workspaces.pop("all_reduce", None)
+        logger.warning(
+            "Muse TLX decode collectives require attention TP equal to TP, leaving them off"
+        )
+        return
     if not collectives:
         logger.warning(
             "SGLANG_USE_TLX_TP_MOE / SGLANG_USE_TLX_ATTN_BOUNDARY_ROUTE / SGLANG_USE_TLX_ALL_REDUCE_BOUNDARY need "
