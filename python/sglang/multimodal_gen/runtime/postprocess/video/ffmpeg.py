@@ -114,8 +114,8 @@ def save_video_ffmpeg(
 ) -> None:
     if not frames:
         raise ValueError("video output requires at least one frame")
-    if not 1 <= quality <= 10:
-        raise ValueError("video quality must be between 1 and 10")
+    if not 0 <= quality <= 10:
+        raise ValueError("video quality must be between 0 and 10")
     first_frame = np.asarray(frames[0])
     height, width = first_frame.shape[:2]
     channels = first_frame.shape[2] if first_frame.ndim == 3 else 1

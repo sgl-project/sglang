@@ -215,7 +215,7 @@ def test_saved_video_decodes_to_every_frame(tmp_path):
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
 @pytest.mark.parametrize("with_audio", [False, True])
-@pytest.mark.parametrize("compression", [10, 100])
+@pytest.mark.parametrize("compression", [0, 10, 100])
 def test_materialized_video_uses_ffmpeg(tmp_path, monkeypatch, with_audio, compression):
     def reject_imageio(*args, **kwargs):
         raise AssertionError("video output must use ffmpeg directly")

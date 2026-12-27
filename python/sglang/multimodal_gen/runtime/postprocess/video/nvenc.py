@@ -162,7 +162,7 @@ class NvencVideoEncoder:
         ):
             return None
         quality = output_compression / 10 if output_compression is not None else 5
-        if not 1 <= quality <= 10:
+        if not 0 <= quality <= 10:
             return None
         cq = int((1 - quality / 10) * 51)
         if cq == 0:  # NVENC CQ=0 is automatic quality, not x264 lossless CRF=0.
