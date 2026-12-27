@@ -2417,21 +2417,35 @@ class ModelConfig:
             # example: https://huggingface.co/Barrrrry/DeepSeek-R1-W4AFP8/tree/main
             is_local = os.path.exists(self.model_path)
             if not is_local:
+                # Imported here, not at module scope, to keep model_config light.
+                import huggingface_hub.constants
+                import huggingface_hub.errors
+
+                use_modelscope = envs.SGLANG_USE_MODELSCOPE.get()
                 # Conditional import based on SGLANG_USE_MODELSCOPE environment variable
-                if envs.SGLANG_USE_MODELSCOPE.get():
+                if use_modelscope:
                     from modelscope import HubApi, model_file_download
 
                     hf_api = HubApi()
                 else:
-                    import huggingface_hub
                     from huggingface_hub import HfApi, hf_hub_download
 
                     hf_api = HfApi()
                 try:
                     # In offline mode, skip file_exists check to avoid OfflineModeIsEnabled error
                     # Instead, directly try to download/read from cache with local_files_only
-                    file_exists = False  # Initialize to avoid UnboundLocalError
-                    if not huggingface_hub.constants.HF_HUB_OFFLINE:
+                    if use_modelscope:
+                        # ModelScope's HubApi has no file_exists(); list the repo root.
+                        file_exists = any(
+                            (entry.get("Path") if isinstance(entry, dict) else entry)
+                            == "hf_quant_config.json"
+                            for entry in hf_api.get_model_files(
+                                self.model_path,
+                                revision=self.revision,
+                                recursive=False,
+                            )
+                        )
+                    elif not huggingface_hub.constants.HF_HUB_OFFLINE:
                         # Online mode: check if file exists before attempting download (optimization)
                         file_exists = retry(
                             lambda: hf_api.file_exists(
@@ -2441,12 +2455,14 @@ class ModelConfig:
                             initial_delay=1.0,
                             max_delay=5.0,
                         )
-                        if not file_exists:
-                            # File doesn't exist on hub, no need to try downloading
-                            return quant_cfg  # None
+                    else:
+                        file_exists = True
+                    if not file_exists:
+                        # File doesn't exist on hub, no need to try downloading
+                        return quant_cfg  # None
 
                     # Download (online mode) or read from cache (offline mode)
-                    if envs.SGLANG_USE_MODELSCOPE.get():
+                    if use_modelscope:
                         quant_config_file = model_file_download(
                             model_id=self.model_path,
                             file_path="hf_quant_config.json",
