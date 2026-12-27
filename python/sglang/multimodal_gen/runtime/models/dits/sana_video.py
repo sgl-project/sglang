@@ -165,6 +165,7 @@ class SanaVideoRotaryPosEmbed(nn.Module):
         self.patch_size = patch_size
         self.max_seq_len = max_seq_len
         self.theta = theta
+        self._fp32_cos_sin_cache = None
         self._init_freqs_buffers()
 
     def _init_freqs_buffers(self) -> None:
@@ -248,7 +249,7 @@ class SanaVideoRotaryPosEmbed(nn.Module):
             self.freqs_cos.device,
             _safe_tensor_version(self.freqs_cos),
         )
-        cache = getattr(self, "_fp32_cos_sin_cache", None)
+        cache = self._fp32_cos_sin_cache
         if cache is not None and cache[0] == key:
             return cache[1]
         cos, sin = self.forward(hidden_states)
@@ -267,6 +268,7 @@ class GLUMBTempConv(nn.Module):
     def __init__(self, channels: int, expand_ratio: float) -> None:
         super().__init__()
         hidden_channels = int(expand_ratio * channels)
+        self._conv_temp_folded_cache = None
         self.conv_inverted = nn.Conv2d(channels, hidden_channels * 2, 1)
         self.conv_depth = nn.Conv2d(
             hidden_channels * 2,
@@ -334,7 +336,7 @@ class GLUMBTempConv(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         w = self.conv_temp.weight
         key = (w.data_ptr(), _safe_tensor_version(w), w.dtype, w.device)
-        cache = getattr(self, "_conv_temp_folded_cache", None)
+        cache = self._conv_temp_folded_cache
         if cache is not None and cache[0] == key:
             return cache[1]
         c = w.shape[0]
