@@ -233,11 +233,11 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --skip aiter.ops.flydsl.quick_allreduce.QuickAllReduceInt4 \
   --aiter-dir /sgl-workspace/aiter \
   --sglang-dir /sgl-workspace/sglang/python \
-  --modes graph \
+  --modes graph eager\
   --n-rounds 4 \
   --n-iter 256 \
   --allow-lossy \
-  --output-dir /workspace/tune_tp8_n256_r4_graph
+  --output-dir /workspace/tune_tp8_n256_r4
 ```
 
 ```bash
