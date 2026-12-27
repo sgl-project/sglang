@@ -177,10 +177,6 @@ from sglang.srt.model_executor.forward_context import (
     has_forward_context,
 )
 from sglang.srt.model_executor.forward_observer import ForwardObserver
-from sglang.srt.model_executor.graph_memory_usage import (
-    replace_graph_memory_usage,
-    replace_graph_time_usage,
-)
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.model_runner_components import misc_utils
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
@@ -429,6 +425,7 @@ class ModelRunner:
     # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
     prefill_cuda_graph_runner: Optional[BaseRunner] = None
     decode_cuda_graph_runner: Optional[BaseRunner] = None
+    elastic_graph_recapture_hook: Optional[Callable[[], None]] = None
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:
@@ -664,8 +661,6 @@ class ModelRunner:
 
     def init_startup_observability(self) -> None:
         self.weight_load_time = 0.0
-        self.graph_memory_usage: dict[str, float] = {}
-        self.graph_time_usage: dict[str, float] = {}
 
     def _announce_recover_join_width(self) -> None:
         """Publish a recover joiner's width ahead of weight load; grows plan from it."""
@@ -1656,15 +1651,13 @@ class ModelRunner:
             defer_distributed_setup=defer_decode_capture,
         )
         self.eager_runner = capture.eager_runner
-        self.prefill_cuda_graph_runner = capture.prefill.runner
-        self.decode_cuda_graph_runner = capture.decode.runner
+        self.prefill_cuda_graph_runner = capture.prefill_runner
+        self.decode_cuda_graph_runner = capture.decode_runner
         # Reuse startup decode graphs on a subsequent PD role switch.
         self.decode_cuda_graph_captured = self.decode_cuda_graph_runner is not None
         self.decode_cuda_graph_capture_bs = list(
             getattr(self.decode_cuda_graph_runner, "capture_bs", []) or []
         )
-        self.graph_memory_usage = capture.memory_usage
-        self.graph_time_usage = capture.time_usage
 
         # Must match the joiner init's predicate exactly: a second post waits forever.
         if self._joiner_ready_is_deferred():
@@ -2160,18 +2153,7 @@ class ModelRunner:
             decode_runner=self.decode_cuda_graph_runner, eager_runner=self.eager_runner
         )
         self.decode_cuda_graph_runner = None
-        capture = capture_decode_graph(model_runner=self)
-        self.decode_cuda_graph_runner = capture.runner
-        self.graph_memory_usage = replace_graph_memory_usage(
-            self.graph_memory_usage,
-            capture.memory_usage,
-            phases=("decode", "target_verify", "draft_decode"),
-        )
-        self.graph_time_usage = replace_graph_time_usage(
-            self.graph_time_usage,
-            capture.time_usage,
-            phases=("decode", "target_verify", "draft_decode"),
-        )
+        self.decode_cuda_graph_runner = capture_decode_graph(model_runner=self)
         # Bookkeeping for the PD role switch: mark the graphs as captured (makes
         # the on-flip capture idempotent) and record the captured bs so it can be
         # queried via /get_server_info.
@@ -2234,21 +2216,10 @@ class ModelRunner:
     @_in_model_scope
     def init_prefill_cuda_graph(self, force_for_draft_worker: bool = False):
         self.prefill_cuda_graph_runner = None
-        capture = capture_prefill_graph(
+        self.prefill_cuda_graph_runner = capture_prefill_graph(
             model_runner=self,
             eager_runner=self.eager_runner,
             force_for_draft_worker=force_for_draft_worker,
-        )
-        self.prefill_cuda_graph_runner = capture.runner
-        self.graph_memory_usage = replace_graph_memory_usage(
-            self.graph_memory_usage,
-            capture.memory_usage,
-            phases=("prefill", "draft_prefill"),
-        )
-        self.graph_time_usage = replace_graph_time_usage(
-            self.graph_time_usage,
-            capture.time_usage,
-            phases=("prefill", "draft_prefill"),
         )
 
     def apply_torch_tp(self):
@@ -2960,19 +2931,13 @@ class ModelRunner:
             eager_runner=self.eager_runner,
         )
         self.decode_cuda_graph_runner = None
-        capture = recapture_elastic_cuda_graph(model_runner=self)
-        self.decode_cuda_graph_runner = capture.runner
-        self.decode_cuda_graph_capture_bs = list(capture.runner.capture_bs)
-        self.graph_memory_usage = replace_graph_memory_usage(
-            self.graph_memory_usage,
-            capture.memory_usage,
-            phases=("decode", "target_verify", "draft_decode"),
-        )
-        self.graph_time_usage = replace_graph_time_usage(
-            self.graph_time_usage,
-            capture.time_usage,
-            phases=("decode", "target_verify", "draft_decode"),
-        )
+        try:
+            runner = recapture_elastic_cuda_graph(model_runner=self)
+            self.decode_cuda_graph_runner = runner
+            self.decode_cuda_graph_capture_bs = list(runner.capture_bs)
+        finally:
+            if self.elastic_graph_recapture_hook is not None:
+                self.elastic_graph_recapture_hook()
         logger.info(
             "[Elastic EP] decode CUDA graphs rebuilt in %.2f s",
             time.perf_counter() - tic,
