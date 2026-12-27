@@ -89,7 +89,10 @@ renders the model:
      explicit non-null `chat_template_kwargs.reasoning_effort` is preserved over
      server `--default-chat-template-kwargs`, while server defaults override
      top-level `reasoning_effort` and backfill unset effort. Callers use
-     `TemplateArgs::new` (or `render_request`).
+     `TemplateArgs::new` (or `render_request`). Model-specific effort hooks
+     (`ModelEffort` / `ModelReasoningHooks`) also handle Hunyuan
+     (`models/hunyuan.rs`, including `_hunyuan_supports_low_effort`) and Nemotron
+     3 (`models/nemotron.rs`, `low_effort = true` injection).
    - `chat_encoding.resolve_chat_encoding_spec`: which branch renders the model
      (a spec such as `dsv41`, `dsv4`, `dsv32`, `kimi_k3`, `inkling`, `inkling2`,
      or `None` for Jinja). It reads `hf_config`, whether `tokenizer.chat_template`

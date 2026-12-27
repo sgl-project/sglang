@@ -171,7 +171,9 @@ fn detect_reasoning_mode_inner(template: &str, legacy_fallback: bool) -> Detecte
     if super::models::hunyuan::matches_template(template) {
         return DetectedReasoningMode {
             policy: ThinkingPolicy::Unknown,
-            effort: ModelEffort::Hunyuan,
+            effort: ModelEffort::Hunyuan {
+                supports_low_effort: default_filters::hunyuan_supports_low_effort(template),
+            },
         };
     }
     let filters = DefaultFilters::parse(template);
@@ -645,9 +647,52 @@ mod tests {
             detect_reasoning_mode(hunyuan),
             DetectedReasoningMode {
                 policy: ThinkingPolicy::Unknown,
-                effort: ModelEffort::Hunyuan,
+                effort: ModelEffort::Hunyuan {
+                    supports_low_effort: true,
+                },
             }
         );
+        // `_hunyuan_supports_low_effort`: Hy4.1-flash restricts `reasoning_effort not in ['no_think', 'high']`.
+        for (template, supports_low_effort) in [
+            (
+                "{% set reasoning_mode_token = 'no_think' %}{% if reasoning_effort not in ['no_think', 'high'] %}{{ raise_exception('bad') }}{% endif %}",
+                false,
+            ),
+            (
+                "{% set reasoning_mode_token = 'no_think' %}{% if reasoning_effort not in ['high', 'low', 'no_think'] %}{{ raise_exception('bad') }}{% endif %}",
+                true,
+            ),
+            (
+                // `not reasoning_effort in [...]` is `Not(Compare(In))` in Jinja2, not `Compare(notin)`.
+                "{% set reasoning_mode_token = 'no_think' %}{% if not reasoning_effort in ['no_think', 'high'] %}{{ raise_exception('bad') }}{% endif %}",
+                true,
+            ),
+            (
+                // Tuple literals parse as `jinja2.nodes.Tuple`, not `List`.
+                "{% set reasoning_mode_token = 'no_think' %}{% if reasoning_effort not in ('no_think', 'high') %}{{ raise_exception('bad') }}{% endif %}",
+                true,
+            ),
+            (
+                // Parenthesized operands around `not in` still match Python Jinja2's `Compare(notin, List)`.
+                "{% set reasoning_mode_token = 'no_think' %}{% if (reasoning_effort) not in (['no_think', 'high']) %}{{ raise_exception('bad') }}{% endif %}",
+                false,
+            ),
+            (
+                "{% set reasoning_mode_token = 'no_think' %}{% if (reasoning_effort) not in (('no_think', 'high')) %}{{ raise_exception('bad') }}{% endif %}",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                detect_reasoning_mode(template),
+                DetectedReasoningMode {
+                    policy: ThinkingPolicy::Unknown,
+                    effort: ModelEffort::Hunyuan {
+                        supports_low_effort,
+                    },
+                },
+                "{template}"
+            );
+        }
         // Rule 6 precedes toggle rules (qwen4, default(false), default(true)).
         for template in [
             format!("{hunyuan}{{{{ enable_thinking | default(false) }}}}"),
@@ -659,7 +704,9 @@ mod tests {
                 detect_reasoning_mode(&template),
                 DetectedReasoningMode {
                     policy: ThinkingPolicy::Unknown,
-                    effort: ModelEffort::Hunyuan,
+                    effort: ModelEffort::Hunyuan {
+                        supports_low_effort: true,
+                    },
                 },
                 "{template}"
             );
@@ -814,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_template_toggle_distinguishes_do_tags_from_malformed_block_tags() {
+    fn detect_legacy_reasoning_mode_distinguishes_do_tags_from_malformed_block_tags() {
         let legacy_policy = |template| detect_legacy_reasoning_mode(template).policy;
 
         // `{% do %}` returns `PreprocessedJinja::DoTag` (matching Python's omitted `do`

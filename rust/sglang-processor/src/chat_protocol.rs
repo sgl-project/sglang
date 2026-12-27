@@ -31,15 +31,13 @@ pub fn has_media_parts(messages: &Value) -> bool {
 }
 
 /// `ChatCompletionMessageParam`, allowing the content parts the caller supports.
-pub(crate) fn valid_message(message: &Value, valid_part: fn(&Value) -> bool) -> bool {
+pub(crate) fn valid_message(message: &Value, valid_part: fn(&Value, bool) -> bool) -> bool {
     let Some(message) = message.as_object() else {
         return false;
     };
-    let content = |value: &Value, allow_thinking: bool| match value {
+    let content = |value: &Value, is_assistant: bool| match value {
         Value::String(_) => true,
-        Value::Array(parts) => parts
-            .iter()
-            .all(|part| valid_part(part) || (allow_thinking && thinking_part(part))),
+        Value::Array(parts) => parts.iter().all(|part| valid_part(part, is_assistant)),
         _ => false,
     };
     let Some(role) = message.get("role").and_then(Value::as_str) else {
@@ -96,6 +94,11 @@ pub(crate) fn thinking_part_text(part: &Value) -> Option<&str> {
 /// (`protocol.py::ChatCompletionMessageContentThinkingPart`).
 pub(crate) fn thinking_part(part: &Value) -> bool {
     thinking_part_text(part).is_some()
+}
+
+/// Text, `tool_reference`, or (for assistant turns) `thinking`/`reasoning` content part.
+pub(crate) fn text_or_assistant_thinking_part(part: &Value, is_assistant: bool) -> bool {
+    text_part(part) || (is_assistant && thinking_part(part))
 }
 
 /// `ToolCall` and the assistant history validator in `ChatCompletionMessageGenericParam`.
@@ -818,7 +821,7 @@ mod message_tests {
             // Non-assistant messages do not require a non-empty `function.name`.
             json!({"role": "tool", "content": "ok", "tool_calls": [{"function": {"name": "", "arguments": null}}]}),
         ] {
-            assert!(valid_message(&valid, text_part), "{valid}");
+            assert!(valid_message(&valid, |part, _| text_part(part)), "{valid}");
         }
 
         for invalid in [
@@ -829,7 +832,10 @@ mod message_tests {
             json!({"role": "assistant", "content": null, "tool_calls": [{"function": {"name": "f", "arguments": [1, 2]}}]}),
             json!({"role": "assistant", "content": "hi", "phase": "other"}),
         ] {
-            assert!(!valid_message(&invalid, text_part), "{invalid}");
+            assert!(
+                !valid_message(&invalid, |part, _| text_part(part)),
+                "{invalid}"
+            );
         }
     }
 }

@@ -459,6 +459,8 @@ fn host_parity_deepseek_explicit_format_and_encode_modes() {
         Err(TemplateError::NeedsRenderFallback { ref message })
             if message.contains("DeepSeek prompts without the checkpoint tokenizer")
     ));
+    // `chat_encoding_spec != None` formatters (`kimi_k3` downgrade, `deepseekv32`, etc.)
+    // reject explicit `add_generation_prompt` with 400 on both strict and compat entry points.
     let downgraded = select_chat_formatter(&ChatFormatterOptions {
         tokenizer_path: tiny.into(),
         tool_call_parser: Some("kimi_k3".into()),
@@ -466,19 +468,36 @@ fn host_parity_deepseek_explicit_format_and_encode_modes() {
     })
     .0
     .unwrap();
-    assert!(matches!(
+    let typed: CreateChatCompletionRequest = serde_json::from_value(text_req.clone()).unwrap();
+    for result in [
         downgraded.prepare_chat_format(&text_req, &empty, false, false, Default::default()),
+        downgraded.prepare_chat_format_compat(&typed, &text_req, &empty, false, false),
+    ] {
+        assert!(matches!(
+            result,
+            Err(TemplateError::Renderer { ref message })
+                if message == "add_generation_prompt is supported only with a Jinja chat template."
+        ));
+    }
+
+    // Unported HF Jinja templates (`CompatJinja`) decline `prepare_chat_format` and render
+    // through `prepare_chat_format_compat`.
+    let unported_jinja = ChatFormatter::from_tokenizer_config(&json!({
+        "chat_template": "[THINK]{{ reasoning_effort | default('') }}:{{ messages[0].content }}"
+    }))
+    .unwrap();
+    assert!(matches!(
+        unported_jinja.prepare_chat_format(&text_req, &empty, false, false, Default::default()),
         Err(TemplateError::NeedsRenderFallback { ref message })
             if message.contains("explicit formatting")
     ));
-    let typed: CreateChatCompletionRequest = serde_json::from_value(text_req.clone()).unwrap();
-    assert!(
-        downgraded
+    assert_eq!(
+        unported_jinja
             .prepare_chat_format_compat(&typed, &text_req, &empty, false, false)
             .unwrap()
             .prompt
-            .as_str()
-            .contains("red")
+            .as_str(),
+        "[THINK]:red"
     );
 
     // `PreparedChat::encode`: special-tokens BOS strip, KimiK3 segment chunking, legacy MM flag.
@@ -537,4 +556,29 @@ fn host_parity_deepseek_explicit_format_and_encode_modes() {
             .unwrap(),
         vec![17]
     );
+
+    // Cross-tool regex policy: a definite invalid regex in a later tool rejects with 400
+    // ahead of any Python-only decline regardless of `allow_unverified_schema_regex`.
+    let cross_tool_bad_regex = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {"type": "function", "function": {"name": "t0", "parameters": {"type": "string", "pattern": "^(?=a)a"}}},
+            {"type": "function", "function": {"name": "t1", "parameters": {"type": "string", "pattern": "[unclosed"}}},
+        ]
+    });
+    for allow_unverified_schema_regex in [false, true] {
+        let opts = ChatPrepareOptions {
+            allow_unverified_schema_regex,
+        };
+        assert!(matches!(
+            ValidatedTokenizeChat::new(cross_tool_bad_regex.clone(), &empty, opts),
+            Err(TemplateError::Renderer { ref message })
+                if message == "Tool 1 function has invalid 'parameters' schema: '[unclosed' is not a 'regex'"
+        ));
+        assert!(matches!(
+            ValidatedChat::with_tools(cross_tool_bad_regex.clone(), &empty, opts),
+            Err(TemplateError::Renderer { ref message })
+                if message == "Tool 1 function has invalid 'parameters' schema: '[unclosed' is not a 'regex'"
+        ));
+    }
 }

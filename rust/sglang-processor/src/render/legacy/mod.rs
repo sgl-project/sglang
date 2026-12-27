@@ -1,6 +1,5 @@
 //! Native port of Python's `conversation.py` legacy chat templates.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -15,7 +14,7 @@ use serde_json::Value;
 
 use super::models::ModelEffort;
 use super::thinking::{DetectedReasoningMode, ThinkingPolicy, detect_legacy_reasoning_mode};
-use super::{OneOrMany, TemplateError, requested_thinking};
+use super::{OneOrMany, TemplateError};
 
 mod builtins;
 
@@ -147,7 +146,7 @@ impl PrefixPolicy {
                 };
                 return Self::Hunyuan {
                     default_enabled: detected
-                        .is_some_and(|mode| mode.effort == ModelEffort::Hunyuan),
+                        .is_some_and(|mode| matches!(mode.effort, ModelEffort::Hunyuan { .. })),
                 };
             }
             _ => {}
@@ -168,7 +167,7 @@ impl PrefixPolicy {
                         default_enabled,
                     };
                 }
-                ThinkingPolicy::Unknown if mode.effort == ModelEffort::Hunyuan => {
+                ThinkingPolicy::Unknown if matches!(mode.effort, ModelEffort::Hunyuan { .. }) => {
                     return Self::Never;
                 }
                 _ => {}
@@ -269,7 +268,6 @@ impl LegacyFormatter {
     pub(super) fn render_raw_with_continuation(
         &self,
         body: &Value,
-        default_kwargs: &std::collections::HashMap<String, Value>,
         continuing: bool,
         add_generation_prompt: bool,
     ) -> Result<String, TemplateError> {
@@ -338,20 +336,13 @@ impl LegacyFormatter {
             }
         }
         let continuing = continuing && last_is_assistant;
-        // Python precedence (`protocol.py::normalize_reasoning_inputs` +
-        // `serving_chat.py::_apply_request_defaults`): explicit kwargs (including
-        // null), then request-derived thinking, then server defaults.
-        let enable_thinking = body["chat_template_kwargs"]
-            .get("enable_thinking")
-            .map(Cow::Borrowed)
-            .or_else(|| requested_thinking(body).map(|value| Cow::Owned(Value::Bool(value))))
-            .or_else(|| default_kwargs.get("enable_thinking").map(Cow::Borrowed));
+        // `render_legacy_request` already enforced `may_append_reasoning_prefix`.
         self.finalize_prompt(
             &system_message,
             &mut messages,
             continuing,
             add_generation_prompt,
-            enable_thinking.as_deref(),
+            None,
         )
     }
 
@@ -1893,8 +1884,20 @@ mod tests {
             ),
             ("hunyuan", None, &empty, None, false),
             ("hunyuan", Some(hunyuan_ckpt), &empty, None, true),
-            ("hunyuan", Some(hunyuan_ckpt), &empty, Some(&effort_none), false),
-            ("hunyuan", Some(hunyuan_ckpt), &empty, Some(&effort_no_think), false),
+            (
+                "hunyuan",
+                Some(hunyuan_ckpt),
+                &empty,
+                Some(&effort_none),
+                false,
+            ),
+            (
+                "hunyuan",
+                Some(hunyuan_ckpt),
+                &empty,
+                Some(&effort_no_think),
+                false,
+            ),
             (
                 "qwen3",
                 Some("{{ enable_thinking | default(true) }}"),

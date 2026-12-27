@@ -850,7 +850,10 @@ fn validate(
         return invalid;
     }
     if !request.messages.iter().all(|message| {
-        crate::chat_protocol::valid_message(message, crate::chat_protocol::text_part)
+        crate::chat_protocol::valid_message(
+            message,
+            crate::chat_protocol::text_or_assistant_thinking_part,
+        )
     }) {
         return invalid;
     }
