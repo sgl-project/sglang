@@ -15,7 +15,14 @@ from sglang.benchmark import traffic_requests
 from sglang.benchmark.datasets.common import DatasetRow
 from sglang.benchmark.server_traffic import benchmark
 from sglang.benchmark.traffic_args import TrafficArgs
-from sglang.benchmark.traffic_requests import server_accept_length, set_global_args
+from sglang.benchmark.traffic_requests import (
+    RequestFuncInput,
+    async_request_openai_chat_completions,
+    async_request_openai_completions,
+    async_request_trt_llm,
+    server_accept_length,
+    set_global_args,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -38,6 +45,25 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.arrivals.append((body["messages"][0]["content"], arrival))
+        if body.get("stream"):
+            framed = self.headers.get("x-sglext-ids-framed") == "1"
+            sglext_prefix = "event: sglext_ids\n" if framed else ""
+            stream_body = (
+                'data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'
+                'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                'data: {"choices":[],"sglext":{"cached_tokens_details":'
+                '{"device":2,"host":1,"storage":0}}}\n\n'
+                + sglext_prefix
+                + 'data: {"choices":[],"sglext":{"output_ids":[[7]]}}\n\n'
+                'data: {"choices":[],"usage":'
+                '{"prompt_tokens":4,"completion_tokens":1}}\n\n'
+                "data: [DONE]\n\n"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(stream_body)
+            return
         message = {"role": "assistant", "content": "hi"}
         choice = {"index": 0, "message": message, "finish_reason": "length"}
         usage = {"completion_tokens": 1, "prompt_tokens": 1}
@@ -198,6 +224,126 @@ class TestServerTrafficDeprecatedGlobalArgs(_BenchmarkRunTestCase):
             result = self._benchmark([row], args=None)
         self.assertEqual(result["completed"], 1)
         self.assertTrue(os.path.exists(output_file))
+
+
+class TestServerTrafficSseFraming(_BenchmarkRunTestCase):
+    def test_framed_sglext_ids_stream_passes_warmup_and_cache_report(self):
+        """Named sglext_ids SSE events must not break streaming warmup or overwrite
+        earlier sglext cache details."""
+        args = TrafficArgs(
+            backend="sglang-oai-chat",
+            dataset_name="custom",
+            num_prompts=1,
+            warmup_requests=1,
+            cache_report=True,
+            header=["x-sglext-ids-framed=1"],
+            disable_tqdm=True,
+            disable_stream=False,
+            disable_ignore_eos=True,
+            output_file=os.path.join(self.output_dir.name, "framed.jsonl"),
+        )
+        row = DatasetRow(prompt="hello", prompt_len=2, output_len=8)
+        result = asyncio.run(
+            benchmark(
+                api_url=f"http://127.0.0.1:{self.server.server_port}/v1/chat/completions",
+                base_url=f"http://127.0.0.1:{self.server.server_port}",
+                model_id="dummy-model",
+                tokenizer=_Tokenizer(),
+                input_requests=[row],
+                extra_request_body={
+                    "return_output_ids_in_sglext": True,
+                    "stream_options": {"include_usage": True},
+                },
+                args=args,
+            )
+        )
+        self.assertEqual(len(self.server.arrivals), 2)
+        self.assertEqual(result["completed"], 1)
+        self.assertEqual(result["generated_texts"], ["hi"])
+        self.assertEqual(result["input_lens"], [4])
+        self.assertEqual(result["output_lens"], [1])
+        self.assertEqual(result["cached_tokens"], [3])
+
+    def test_sse_metadata_comments_and_non_sse_fallbacks(self):
+        """SSE comment, event, id, retry, and empty data lines are skipped while
+        raw JSON responses and non-SSE error text remain intact."""
+        raw_response = {"content_type": "text/event-stream", "body": b""}
+
+        class _RawHandler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Content-Type", raw_response["content_type"])
+                self.end_headers()
+                self.wfile.write(raw_response["body"])
+
+            def log_message(self, fmt, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _RawHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        def make_req(path, *, disable_stream=False):
+            return RequestFuncInput(
+                prompt="hello",
+                api_url=base + path,
+                prompt_len=1,
+                output_len=8,
+                model="dummy-model",
+                lora_name="",
+                image_data=None,
+                extra_request_body={},
+                args=TrafficArgs(
+                    disable_stream=disable_stream, disable_ignore_eos=True
+                ),
+            )
+
+        raw_response["body"] = (
+            b": keep-alive\n:\n"
+            b"id: 1\nid\n"
+            b"retry: 1000\nretry\n"
+            b"data:\ndata: \ndata\n"
+            b"event:sglext_ids\nevent\n"
+            b'data:{"choices":[{"index":0,"delta":{"content":"hi "}}]}\n\n'
+            b'data: {"choices":[{"index":0,"delta":{"content":"there"}}]}\n\n'
+            b"event: sglext_ids\r\n"
+            b'data: {"choices":[],"sglext":{"output_ids":[[7]]}}\r\n\r\n'
+            b'data: {"choices":[],"usage":{"completion_tokens":2}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        chat_out = asyncio.run(
+            async_request_openai_chat_completions(make_req("/v1/chat/completions"))
+        )
+        self.assertTrue(chat_out.success, chat_out.error)
+        self.assertEqual(chat_out.generated_text, "hi there")
+        self.assertEqual(chat_out.output_len, 2)
+        self.assertGreater(chat_out.ttft, 0.0)
+        self.assertEqual(len(chat_out.itl), 1)
+
+        raw_response["content_type"] = "application/json"
+        raw_response["body"] = (
+            b'{"choices":[{"index":0,"text":"ok"}],"usage":{"completion_tokens":1}}'
+        )
+        comp_out = asyncio.run(
+            async_request_openai_completions(
+                make_req("/v1/completions", disable_stream=True)
+            )
+        )
+        self.assertTrue(comp_out.success, comp_out.error)
+        self.assertEqual(comp_out.generated_text, "ok")
+        self.assertEqual(comp_out.output_len, 1)
+
+        raw_response["content_type"] = "text/plain"
+        raw_response["body"] = b"Error: upstream unavailable\n"
+        for fn, path in (
+            (async_request_openai_chat_completions, "/v1/chat/completions"),
+            (async_request_trt_llm, "/v2/models/ensemble/generate_stream"),
+        ):
+            err_out = asyncio.run(fn(make_req(path)))
+            self.assertFalse(err_out.success)
 
 
 if __name__ == "__main__":
