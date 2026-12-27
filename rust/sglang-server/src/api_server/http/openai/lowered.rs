@@ -21,7 +21,7 @@ use sglang_processor::{DynamoTokenizer, TemplateArgs, TemplateError};
 
 use super::super::request_headers::apply_header_overrides;
 use super::chat::ChatBody;
-use super::pd_routing::HintRoute;
+use super::pd_routing::{HintRoute, PDRoutingFields};
 use super::template::RenderedChat;
 use super::{AppState, ChatFormatter, batch_n_error};
 use crate::api_server::core::{CoreError, OpenAiRequest, ReceivedAs};
@@ -30,7 +30,9 @@ use crate::api_server::http::native_api::{
     generation_event_stream_with,
 };
 use crate::message::config::ServerArgs;
-use crate::message::request::{check_prompt_copies, max_batch_reqs_per_http_req};
+use crate::message::request::{
+    check_prompt_copies, derive_parallel_sample_bootstrap_room, max_batch_reqs_per_http_req,
+};
 use crate::utils::error::Error;
 
 /// The server facts and tokenizer the processor's chat layer reads.
@@ -176,10 +178,7 @@ pub(super) async fn chat(
     if let Some(message) = batch_n_error(n, max_batch_reqs_per_http_req()) {
         return Some(error_response(StatusCode::BAD_REQUEST, &message));
     }
-    if let Err(error) = copy_prompt_per_choice(&mut generate) {
-        return Some(error_response(StatusCode::BAD_REQUEST, &error.to_string()));
-    }
-    // Python's `adapted_request` takes the router's override headers.
+    // Python's `adapted_request` takes the router's override headers before normalization.
     if state.server_args.enable_request_header_overrides
         && let Err(error) = apply_header_overrides(&mut generate, headers)
     {
@@ -195,6 +194,35 @@ pub(super) async fn chat(
         Err(error) => {
             return Some(typed_error_response(StatusCode::BAD_REQUEST, "400", &error));
         }
+    }
+    let choices_per_prompt = usize::try_from(n).unwrap_or(usize::MAX);
+    let base_room = if choices_per_prompt > 1 {
+        let routing = match PDRoutingFields::deserialize(&generate)
+            .map_err(|error| error.to_string())
+            .and_then(|fields| {
+                fields
+                    .normalize(1, choices_per_prompt)
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(routing) => routing,
+            Err(error) => return Some(error_response(StatusCode::BAD_REQUEST, &error)),
+        };
+        if let Err(error) = routing.validate_for_state(choices_per_prompt, state).await {
+            return Some(error_response(StatusCode::BAD_REQUEST, &error));
+        }
+        routing.bootstrap.bootstrap_rooms[0]
+    } else {
+        None
+    };
+    if let Err(error) = copy_prompt_per_choice(&mut generate) {
+        return Some(error_response(StatusCode::BAD_REQUEST, &error.to_string()));
+    }
+    if let Some(base_room) = base_room {
+        generate["bootstrap_room"] = Value::Array(
+            (0..choices_per_prompt)
+                .map(|sample| Value::from(derive_parallel_sample_bootstrap_room(base_room, sample)))
+                .collect(),
+        );
     }
     // Failures before the first frame answer unary even for a stream: Python
     // awaits the first chunk before it starts the stream.
@@ -1003,6 +1031,100 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let value = body_json(response).await;
         assert_eq!(value["choices"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn lowered_pd_parallel_samples_derive_rooms_and_honor_live_role() {
+        let rooms = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = rooms.clone();
+        let mut args = ServerArgs {
+            served_model_name: "model".into(),
+            disaggregation_mode: crate::message::config::DisaggregationMode::Prefill,
+            ..Default::default()
+        };
+        args.deployment_info.dp_size = 2;
+        args.deployment_info.dp_rank = Some(0);
+        let tokenizer_json = std::fs::read_to_string(tokenizer_path()).unwrap();
+        let formatter = ChatFormatter::deepseek_v4(true, Some(&tokenizer_json)).unwrap();
+        let state = answering_app_state_with_request(
+            Arc::new(args),
+            formatter,
+            Some(tokenizer()),
+            move |request| {
+                if let RequestKind::Generate(req) = &request.kind {
+                    seen.lock().unwrap().push(req.bootstrap_room);
+                }
+                chunk(request.rid.as_str(), "ok", true)
+            },
+        );
+        let app = super::super::routes().with_state(state.clone());
+
+        for room_json in [json!(100), json!([100])] {
+            rooms.lock().unwrap().clear();
+            let res = post_json(
+                app.clone(),
+                "/v1/chat/completions",
+                json!({
+                    "model": "model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "n": 2,
+                    "bootstrap_host": "10.0.0.1",
+                    "bootstrap_room": room_json,
+                }),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                *rooms.lock().unwrap(),
+                vec![Some(100), Some(7826182628348269668)]
+            );
+        }
+
+        // FAKE_BOOTSTRAP_HOST ("2.2.2.2") with room=0 is accepted on real backend.
+        let fake_res = post_json(
+            app.clone(),
+            "/v1/chat/completions",
+            json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "n": 2,
+                "bootstrap_host": "2.2.2.2",
+                "bootstrap_room": 0,
+            }),
+        )
+        .await;
+        assert_eq!(fake_res.status(), StatusCode::OK);
+
+        // Prefill listener rank 0 rejects unpinned room=101 (maps to rank 1), then
+        // accepts it after a live P -> D role switch.
+        let prefill_bad = post_json(
+            app.clone(),
+            "/v1/chat/completions",
+            json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "n": 2,
+                "bootstrap_host": "10.0.0.1",
+                "bootstrap_room": 101,
+            }),
+        )
+        .await;
+        assert_eq!(prefill_bad.status(), StatusCode::BAD_REQUEST);
+
+        state.core.note_role_switch_for_test("decode");
+        let decode_ok = post_json(
+            app,
+            "/v1/chat/completions",
+            json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "n": 2,
+                "bootstrap_host": "10.0.0.1",
+                "bootstrap_room": 101,
+            }),
+        )
+        .await;
+        assert_eq!(decode_ok.status(), StatusCode::OK);
     }
 
     /// A large list field counts toward the copy budget, so `n` choices cannot

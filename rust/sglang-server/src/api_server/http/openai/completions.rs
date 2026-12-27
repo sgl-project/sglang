@@ -190,9 +190,7 @@ async fn completions(
     ) {
         return openai_error(StatusCode::BAD_REQUEST, error, false);
     }
-    if let Err(error) =
-        routing.validate_parallel_sample_rooms(choices_per_prompt, &state.server_args)
-    {
+    if let Err(error) = routing.validate_for_state(choices_per_prompt, &state).await {
         return openai_error(StatusCode::BAD_REQUEST, error, false);
     }
     let response_id = format!("cmpl-{}", uuid::Uuid::new_v4().simple());

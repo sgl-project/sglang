@@ -252,36 +252,17 @@ def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
             )
 
 
-_MASK64 = (1 << 64) - 1
-_SAMPLE_ROOM_SALT = 0x9E3779B97F4A7C15
-_DP_ALIGN_BITS = 10
-_DP_ALIGN_MASK = (1 << _DP_ALIGN_BITS) - 1
-_UPPER_ROOM_MASK = ((1 << (63 - _DP_ALIGN_BITS)) - 1) << _DP_ALIGN_BITS
-
-
 def derive_parallel_sample_bootstrap_room(base_room: int, sample_index: int) -> int:
-    """Derive a deterministic, distinct 63-bit room for parallel sample fan-out.
-
-    Sample 0 keeps ``base_room`` unchanged. Subsequent samples mix
-    ``(base_room, sample_index)`` into bits ``[10..62]`` via SplitMix64 while
-    preserving the low 10 bits of ``base_room`` so all samples of a prompt map
-    to the same DP rank for power-of-two DP sizes without colliding with
-    adjacent caller-allocated room IDs. Must stay bit-identical to Rust
-    ``derive_parallel_sample_bootstrap_room``.
-    """
+    # SplitMix64 on bits [10..62] preserving low 10 bits for power-of-two DP; matches Rust request.rs.
     if sample_index == 0:
         return base_room
-    x = (base_room & _MASK64) ^ (
-        ((sample_index & _MASK64) * _SAMPLE_ROOM_SALT) & _MASK64
-    )
-    x = (x + _SAMPLE_ROOM_SALT) & _MASK64
-    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
-    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _MASK64
-    x = (x ^ (x >> 31)) & _MASK64
-    derived = (x & _UPPER_ROOM_MASK) | (base_room & _DP_ALIGN_MASK)
-    if derived == base_room or derived == 0:
-        derived ^= 1 << _DP_ALIGN_BITS
-    return derived
+    m, s = (1 << 64) - 1, 0x9E3779B97F4A7C15
+    x = (((base_room & m) ^ (((sample_index & m) * s) & m)) + s) & m
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & m
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & m
+    x ^= x >> 31
+    derived = (x & (((1 << 53) - 1) << 10)) | (base_room & 0x3FF)
+    return derived ^ 0x400 if derived in (base_room, 0) else derived
 
 
 @dataclass
@@ -1169,6 +1150,10 @@ class GenerateReqInput:
         elif not isinstance(self.bootstrap_host, list):
             self.bootstrap_host = [self.bootstrap_host] * num
         elif isinstance(self.bootstrap_host, list):
+            if len(self.bootstrap_host) != self.batch_size:
+                raise ValueError(
+                    "The length of bootstrap_host should be equal to the batch size."
+                )
             self.bootstrap_host = self.bootstrap_host * self.parallel_sample_num
 
         # Normalize bootstrap_port
@@ -1184,21 +1169,22 @@ class GenerateReqInput:
             self.bootstrap_room = [None] * num
         else:
             if isinstance(self.bootstrap_room, list):
+                if len(self.bootstrap_room) != self.batch_size:
+                    raise ValueError(
+                        "The length of bootstrap_room should be equal to the batch size."
+                    )
                 prompt_rooms = list(self.bootstrap_room)
             else:
                 prompt_rooms = [self.bootstrap_room + i for i in range(self.batch_size)]
-            if self.parallel_sample_num > 1:
-                self.bootstrap_room = [
-                    (
-                        derive_parallel_sample_bootstrap_room(room, sample)
-                        if room is not None
-                        else None
-                    )
-                    for sample in range(self.parallel_sample_num)
-                    for room in prompt_rooms
+            self.bootstrap_room = (
+                [
+                    None if r is None else derive_parallel_sample_bootstrap_room(r, s)
+                    for s in range(self.parallel_sample_num)
+                    for r in prompt_rooms
                 ]
-            else:
-                self.bootstrap_room = prompt_rooms
+                if self.parallel_sample_num > 1
+                else prompt_rooms
+            )
 
         # Normalize bootstrap_pair_key
         if self.bootstrap_pair_key is None:

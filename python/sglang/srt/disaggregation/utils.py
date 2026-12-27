@@ -40,6 +40,7 @@ from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_parallel,
     get_spec,
 )
 from sglang.srt.utils import is_npu
@@ -443,6 +444,77 @@ def lacks_decode_peer(
         and disaggregation_mode == DisaggregationMode.PREFILL
         and transfer_backend != TransferBackend.FAKE
     )
+
+
+def needs_pd_kv_handshake(
+    bootstrap_host: Optional[str],
+    *,
+    disaggregation_mode: DisaggregationMode,
+) -> bool:
+    if disaggregation_mode not in (
+        DisaggregationMode.PREFILL,
+        DisaggregationMode.DECODE,
+    ):
+        return False
+    if (
+        TransferBackend(get_disagg().disaggregation_transfer_backend)
+        == TransferBackend.FAKE
+    ):
+        return False
+    return not (
+        bootstrap_host is None and disaggregation_mode == DisaggregationMode.PREFILL
+    )
+
+
+def validate_pd_parallel_sample_rooms(
+    obj: GenerateReqInput,
+    *,
+    disaggregation_mode: DisaggregationMode,
+) -> None:
+    if obj.parallel_sample_num <= 1 or not needs_pd_kv_handshake(
+        "", disaggregation_mode=disaggregation_mode
+    ):
+        return
+    parallel = get_parallel()
+    check_dp_pin = (
+        disaggregation_mode == DisaggregationMode.PREFILL
+        and parallel.num_dp_ranks > 1
+        and parallel.load_balance_method == "follow_bootstrap_room"
+        and not envs.SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK.get()
+        and obj.routed_dp_rank is not None
+        and obj.disagg_prefill_dp_rank is None
+    )
+    seen_rooms: set[int] = set()
+    for prompt_index in range(obj.batch_size):
+        # Read normalized bootstrap_host directly so obj[i] is not cached before traceparent injection.
+        if not needs_pd_kv_handshake(
+            obj.bootstrap_host[prompt_index], disaggregation_mode=disaggregation_mode
+        ):
+            continue
+        for sample_index in range(obj.parallel_sample_num):
+            room = obj.bootstrap_room[prompt_index + sample_index * obj.batch_size]
+            if room is None:
+                continue
+            if room == 0:
+                raise ValueError(
+                    "bootstrap_room=0 is reserved as the unwritten metadata "
+                    "sentinel for real PD transfers; pass a non-zero bootstrap_room."
+                )
+            if room in seen_rooms:
+                raise ValueError(
+                    f"Duplicate bootstrap_room={room} in parallel PD batch; "
+                    "pass distinct per-prompt rooms."
+                )
+            seen_rooms.add(room)
+            if check_dp_pin and (room % parallel.num_dp_ranks) != obj.routed_dp_rank:
+                raise ValueError(
+                    f"Parallel sampling under follow_bootstrap_room cannot pin "
+                    f"routed_dp_rank={obj.routed_dp_rank} when derived bootstrap_room={room} "
+                    f"maps to dp_rank={room % parallel.num_dp_ranks} "
+                    f"(num_dp_ranks={parallel.num_dp_ranks}). Set "
+                    "SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1 or "
+                    "pass disagg_prefill_dp_rank to allow mixed routing."
+                )
 
 
 def answered_by_prefill(

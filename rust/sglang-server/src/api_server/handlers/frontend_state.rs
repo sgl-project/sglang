@@ -120,11 +120,19 @@ impl FrontendState {
         cache.generation = cache.generation.wrapping_add(1);
     }
 
-    /// Record a committed `/pd_role_switch`: bump generation and sync metrics
-    /// under the cache lock so a racing refresh cannot overwrite `metrics.set_prefill`
-    /// or clear the stale state.
-    pub(super) fn note_role_switch(&self, new_role: &str) {
+    /// Record a committed `/pd_role_switch`: update the cached role, bump
+    /// generation, and sync metrics under the cache lock so a racing refresh
+    /// cannot overwrite `metrics.set_prefill` or clear the stale state.
+    pub(crate) fn note_role_switch(&self, new_role: &str) {
         let mut cache = self.cache.lock().unwrap();
+        if let Some(mode) = match new_role {
+            "prefill" => Some(DisaggregationMode::Prefill),
+            "decode" => Some(DisaggregationMode::Decode),
+            "null" => Some(DisaggregationMode::Null),
+            _ => None,
+        } {
+            Arc::make_mut(&mut cache.facts).disaggregation_mode = mode;
+        }
         cache.generation = cache.generation.wrapping_add(1);
         if let Some(metrics) = &self.metrics {
             metrics.set_prefill(new_role == "prefill");

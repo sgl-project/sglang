@@ -13,7 +13,7 @@ use crate::api_server::core::{CoreError, CoreEvent, HealthStatus, ReceivedAs};
 
 /// Sentinel host that makes the KV connector no-op. Parity with
 /// `sglang.srt.disaggregation.utils.FAKE_BOOTSTRAP_HOST`.
-const FAKE_BOOTSTRAP_HOST: &str = "2.2.2.2";
+pub(crate) const FAKE_BOOTSTRAP_HOST: &str = "2.2.2.2";
 
 /// A VLM's startup warmup (Python `_execute_server_warmup`): its image, and
 /// the prompt of a user message with that image and "Describe the image.",

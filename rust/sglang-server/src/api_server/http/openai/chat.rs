@@ -287,9 +287,7 @@ async fn chat_completions(
     ) {
         return openai_error(StatusCode::BAD_REQUEST, error, false);
     }
-    if let Err(error) =
-        routing.validate_parallel_sample_rooms(choices_per_prompt, &state.server_args)
-    {
+    if let Err(error) = routing.validate_for_state(choices_per_prompt, &state).await {
         return openai_error(StatusCode::BAD_REQUEST, error, false);
     }
     // Chat normalizes one prompt, so each bootstrap column has one entry.
