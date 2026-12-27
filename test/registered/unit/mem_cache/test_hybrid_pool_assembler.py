@@ -1118,8 +1118,8 @@ def _unified_params(storage, drafts=()):
 class TestMtpMhaPhysicalConstruction(CustomTestCase):
     def test_full_token_draft_swa_preserves_capacity_and_physical_rows(self):
         """MTP sidecars keep their capacity override and both draft allocations."""
-        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
         from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
         original_init = MHATokenToKVPoolHost.__init__
         allocated = []
@@ -1129,25 +1129,30 @@ class TestMtpMhaPhysicalConstruction(CustomTestCase):
             original_init(host, *args, **kwargs)
             allocated.append(host)
 
-        def pool(size, layers, start, heads):
-            return MHATokenToKVPool(
-                size=size,
+        def hybrid_pool(full_layers, window_layers):
+            layers = full_layers + window_layers
+            return SWAKVPool(
+                size=32,
+                size_swa=16,
                 page_size=4,
                 dtype=torch.float16,
-                head_num=heads,
+                head_num=2,
+                swa_head_num=1,
                 head_dim=8,
-                layer_num=layers,
+                full_attention_layer_ids=full_layers,
+                swa_attention_layer_ids=window_layers,
                 device="cpu",
-                enable_memory_saver=False,
-                start_layer=start,
-                end_layer=start + layers,
+                start_layer=min(layers),
+                end_layer=max(layers) + 1,
             )
 
         for layout in ("layer_first", "page_first"):
             with self.subTest(layout=layout):
-                full = pool(32, 2, 20, 2)
-                swa = pool(16, 1, 20, 1)
-                first, second = pool(16, 1, 23, 1), pool(16, 1, 24, 1)
+                target = hybrid_pool([20, 22], [21])
+                drafts = (hybrid_pool([], [23]), hybrid_pool([], [24]))
+                for draft in drafts:
+                    draft.swa_uses_full_indices = True
+                first, second = (draft.swa_kv_pool for draft in drafts)
                 first.host_capacity_tokens = 32
                 try:
                     with (
@@ -1175,11 +1180,11 @@ class TestMtpMhaPhysicalConstruction(CustomTestCase):
                     ):
                         group = build_hybrid_swa_group(
                             page_size=4,
-                            full_kv_pool=full,
-                            swa_kv_pool=swa,
+                            full_kv_pool=target.full_kv_pool,
+                            swa_kv_pool=target.swa_kv_pool,
                             full_layer_mapping={0: 0, 2: 1},
                             swa_layer_mapping={1: 0},
-                            mtp_swa_full_device_pools=(first, second),
+                            mtp_draft_device_pools=drafts,
                             transfer_layer_id_max=3,
                         )
                     host = group.get_pool(PoolName.DRAFT_SWA)
