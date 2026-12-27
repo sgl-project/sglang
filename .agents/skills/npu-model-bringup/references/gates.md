@@ -102,7 +102,7 @@ Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, probe scr
 | CANN/RTS error | First failing operation, installed version and error signature | Rank logs, CANN diagnostics and KBs |
 | Hang / HCCL timeout | Last collective per rank, device health, process group | Rank logs, `docker top`, `npu-smi info` |
 | Model load / missing keys | Exact unresolved projection and shard | G1, collector evidence, loader source |
-| NaN / precision divergence | First divergent layer or slice | G2 reference and saved tensor comparisons |
+| NaN / precision divergence / inconsistent output | [Localize the first differing operation](precision-debugging.md) before attributing a cause | Fixed token history, aligned layer traces, isolated replay |
 | Graph capture failure | Unsupported op, graph buckets, stream joins | Eager control, capture and replay logs |
 | OOM | Per-device HBM, KV pool and workspace | `npu-smi info`, allocation logs |
 | Server not ready | Startup errors, PID, port | `docker top`, `ss -ltnp`, health endpoint |

@@ -71,6 +71,8 @@ Reproduce, patch and retest. Verify the combined changes with a real text reques
 
 Keep the [service owner](references/adaptation.md#s3-acceptance-and-baseline) and reuse the verified S2 service and matching evidence. Launch only if needed. PM formally checks [G1–G4](references/gates.md#g1-loader--config), fills gaps and records an unprofiled baseline. A smoke test is not acceptance. Latency misses are tuning inputs, not correctness failures.
 
+**On numerical or repeatability failures in S2/S3:** assign one [precision debugging owner](references/precision-debugging.md) the smallest failing pair and the locked criteria. Require the first differing boundary and a replay, or the narrowest unverified interval and next test. Do not keep cycling service flags once the same-shape fresh case fails.
+
 **S4/S5 entry check, including resume:** before delegating or starting any tuning probe, verify baseline G1, G3 and G4 pass, and G2 passes or is `unverifiable` with explicit user acceptance recorded for this run. Check `reports/gates.md` and the raw verdict, not just the stage label. Otherwise stay in S3. G2 `fail` means diagnose, repair and rerun the locked comparison. Never relabel a failed comparison as a missing reference, waive it or tune in parallel. Record the decision and evidence in `STATE.md`.
 
 ### Measurement contract (S3–S5)
