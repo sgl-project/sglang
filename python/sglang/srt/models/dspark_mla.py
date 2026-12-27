@@ -983,13 +983,21 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         block_size = self.gamma if self.sample_from_anchor else self.gamma + 1
         return self.embed_blocks(input_ids, block_size)
 
-    def embed_blocks(self, input_ids: torch.Tensor, block_size: int) -> torch.Tensor:
+    def _check_mask_block_size(self, block_size: int) -> None:
         if self.mask_embedding.ndim == 2 and block_size != len(self.mask_embedding) + 1:
             raise ValueError(
                 "The DSpark checkpoint has position-specific masks for "
                 f"{len(self.mask_embedding) + 1}-token blocks, got {block_size}; "
-                "do not override --speculative-num-draft-tokens."
+                "do not override --speculative-num-draft-tokens or "
+                "--speculative-dspark-block-size."
             )
+
+    def set_block_size(self, block_size: int) -> None:
+        self._check_mask_block_size(block_size)
+        super().set_block_size(block_size)
+
+    def embed_blocks(self, input_ids: torch.Tensor, block_size: int) -> torch.Tensor:
+        self._check_mask_block_size(block_size)
         blocks = input_ids.view(-1, block_size)
         anchors = self.embed_tokens(blocks[:, 0].contiguous())
         mask = self.mask_embedding

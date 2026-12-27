@@ -26,6 +26,7 @@ from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
+from sglang.srt.models.dspark import DSparkDraftMixin
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -386,6 +387,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.verify_num_draft_tokens = runtime_config.verify_num_draft_tokens
         self.sample_from_anchor = bool(self.draft_model.sample_from_anchor)
         self.query_token_num = self.gamma if self.sample_from_anchor else self.gamma + 1
+        if isinstance(self.draft_model, DSparkDraftMixin):
+            with draft_model_scope():
+                self.draft_model.set_block_size(self.query_token_num)
         self.speculative_num_draft_tokens = self.verify_num_draft_tokens
         self._mask_token_id = runtime_config.mask_token_id
 

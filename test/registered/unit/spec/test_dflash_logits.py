@@ -939,13 +939,19 @@ def test_selector_broadcasts_sampled_decision_before_commit(with_cutoff):
 
 def test_grouped_conv_supports_runtime_block_sizes():
     """The conv indexes a position inside the block, so it must follow whatever
-    block size the worker resolved -- including one that is not a power of two."""
+    block size the worker resolved -- including one that is not a power of two, or
+    a batch with fewer rows than the conv has taps."""
     torch.manual_seed(0)
-    groups, group_size, taps = 3, 2, 2
+    groups, group_size = 3, 2
     hidden_size = groups * group_size
-    batch_size = 2
 
-    for block_size in (5, 8, 16):
+    for block_size, batch_size, taps in (
+        (5, 2, 2),
+        (8, 2, 2),
+        (16, 2, 2),
+        (2, 3, 4),
+        (1, 1, 3),
+    ):
         hidden = torch.randn(batch_size * block_size, hidden_size)
         delta = torch.randn(batch_size * block_size, taps, groups)
         base = torch.randn(taps, hidden_size)

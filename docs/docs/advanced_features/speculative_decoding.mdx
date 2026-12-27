@@ -757,6 +757,21 @@ Draft execution stays eager; eligible target verify batches can use CUDA graphs.
 The scheduler separates prefill and verify rounds across DP ranks. Keep the
 experimental `SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION` setting disabled.
 
+### Shorter DSpark drafts
+
+A DSpark draft proposes `gamma` tokens per step, and the target verifies a window of
+`gamma + 1` tokens. SGLang reads `gamma` from the draft checkpoint. To propose fewer
+tokens, set `--speculative-num-draft-tokens` to a value from 2 up to the checkpoint's
+`gamma + 1`. For example, `--speculative-num-draft-tokens 4` proposes three tokens per
+step. This can help when each verified token is expensive, such as when the target
+offloads MoE experts to the CPU.
+
+`--speculative-dspark-block-size` sets `gamma` directly. If you set both flags,
+`--speculative-num-draft-tokens` must equal `--speculative-dspark-block-size + 1`. Use
+`--speculative-dspark-block-size` to draft more tokens than the checkpoint was trained
+on. Mistral Large 4 drafts with position-specific masks support only the checkpoint's
+length.
+
 ### DSpark with DP attention and DeepEP
 
 On NVIDIA Hopper (SM90), DSpark can use attention DP with DeepEP when the draft

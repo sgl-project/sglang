@@ -708,6 +708,10 @@ class DSparkDraftMixin:
         # that convention for dense DSpark drafts.
         self.num_stages = int(config.num_hidden_layers)
 
+    def set_block_size(self, block_size: int) -> None:
+        super().set_block_size(block_size)
+        self.gamma = self.block_size if self.sample_from_anchor else self.block_size - 1
+
     def attach_shared_modules(
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:
