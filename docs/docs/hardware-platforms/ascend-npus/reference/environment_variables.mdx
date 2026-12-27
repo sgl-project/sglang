@@ -104,7 +104,7 @@ This document provides a list of commonly used environment variables and aims to
     </tr>
     <tr>
       <td><code>SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE</code></td>
-      <td>Opt-in approximate cross-layer DSA top-k reuse stride during prefill (extend/mixed). <br/> Active only when equal to <code>SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE</code> (<code>&gt; 1</code>), <br/> enforcing <code>S_prefill &lt;= S_decode</code> so decode never reads uninitialized <code>index_k_buffer</code> rows.</td>
+      <td>Enable approximate DSA top-k reuse during extend and mixed batches on unified workers. <br/> Set this to the same stride as <code>SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE</code> (greater than 1). <br/> Disaggregated prefill always computes index-K because the decode peer can use a different stride or guard. Decode and target verification can still reuse indices.</td>
       <td><code>0</code></td>
     </tr>
     <tr>

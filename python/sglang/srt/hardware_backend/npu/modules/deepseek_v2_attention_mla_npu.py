@@ -57,73 +57,41 @@ if TYPE_CHECKING:
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
 
 
-def _npu_mla_layer_bounds() -> Optional[Tuple[int, int]]:
-    """Return ``(start_layer, last_layer)`` inclusive for the active KV pool."""
-    try:
-        pool = get_token_to_kv_pool()
-    except Exception:
-        return None
-    if pool is None:
-        return None
-    start_layer = int(getattr(pool, "start_layer", 0) or 0)
-    end_layer = getattr(pool, "end_layer", None)
-    if end_layer is not None:
-        return start_layer, int(end_layer)
-    layer_num = getattr(pool, "layer_num", None)
-    if layer_num is not None and layer_num > 0:
-        return start_layer, start_layer + int(layer_num) - 1
-    return None
-
-
 def _is_npu_skip_topk_layer(
     layer_id: int,
     is_nextn: bool,
     forward_batch: "ForwardBatch",
 ) -> bool:
-    """Return True if ``layer_id`` should reuse the previous layer's DSA top-k
-    indices on Ascend NPU.
-
-    Enforces the strict subset safety invariant ``S_prefill <= S_decode``:
-    prefill skipping is enabled only when decode skips at least the exact same
-    layers (matching stride and ``pguard >= dguard``), preventing decode or
-    target-verify steps from ever reading uninitialized ``index_k_buffer`` rows.
-    """
+    """Reuse an anchor's indices only when decode can skip this layer too."""
     if is_nextn:
         return False
-    dstride = envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE.get()
-    if dstride <= 1:
-        return False
-    bounds = _npu_mla_layer_bounds()
-    if bounds is None:
-        return False
-    start_layer, last_layer = bounds
-    if layer_id <= start_layer:
-        return False
-    dguard = max(0, envs.SGLANG_NPU_DECODE_SKIP_GUARD.get())
-    if last_layer < 2 * dguard:
+    stride = envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE.get()
+    if stride <= 1:
         return False
 
     fm = forward_batch.forward_mode
+    decode_guard = max(0, envs.SGLANG_NPU_DECODE_SKIP_GUARD.get())
     if fm in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
-        return (
-            dguard <= layer_id <= (last_layer - dguard)
-            and (layer_id - dguard) % dstride != 0
-        )
-
-    is_extend_fn = getattr(fm, "is_extend_or_draft_extend_or_mixed", None)
-    if is_extend_fn is not None and is_extend_fn():
-        pstride = envs.SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE.get()
-        if pstride <= 1 or pstride != dstride:
+        guard = decode_guard
+    elif fm.is_extend_or_draft_extend_or_mixed():
+        # PD bootstrap does not negotiate the peer's skip policy. Populate
+        # every index-K row that a remote decoder might need.
+        if get_disagg().disaggregation_mode != "null":
             return False
-        pguard = max(dguard, envs.SGLANG_NPU_PREFILL_SKIP_GUARD.get())
-        if last_layer < 2 * pguard:
+        if envs.SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE.get() != stride:
             return False
-        return (
-            pguard <= layer_id <= (last_layer - pguard)
-            and (layer_id - dguard) % pstride != 0
-        )
+        guard = max(decode_guard, envs.SGLANG_NPU_PREFILL_SKIP_GUARD.get())
+    else:
+        return False
 
-    return False
+    pool = get_token_to_kv_pool()
+    # The first layer on each PP stage has no local predecessor. Both
+    # phases use the decode anchor offset even with a wider prefill guard.
+    return (
+        layer_id > pool.start_layer
+        and guard <= layer_id < pool.start_layer + pool.layer_num - guard
+        and (layer_id - decode_guard) % stride != 0
+    )
 
 
 def _dsa_dcp_extend_gathers_kv(forward_batch: "ForwardBatch") -> bool:
@@ -1074,11 +1042,11 @@ def forward_dsa_core_npu(
     if gate is not None:
         attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
     output, _ = m.o_proj(attn_bmm_output)
-    dyn_next_skip = _is_npu_skip_topk_layer(m.layer_id + 1, m.is_nextn, forward_batch)
-    if not m.next_skip_topk and not dyn_next_skip:
-        return output, None
-    else:
+    if m.next_skip_topk or _is_npu_skip_topk_layer(
+        m.layer_id + 1, m.is_nextn, forward_batch
+    ):
         return output, topk_indices
+    return output, None
 
 
 def npu_mla_preprocess(

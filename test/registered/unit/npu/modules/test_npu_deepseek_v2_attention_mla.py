@@ -739,7 +739,7 @@ class TestForwardMlaCore(CustomTestCase):
 
 
 class TestForwardDsaPrepare(CustomTestCase):
-    def _run(self, m, prev_topk: Any = None):
+    def _run(self, m, prev_topk: Any = None, **batch_attrs):
         with (
             patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
             patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
@@ -767,7 +767,7 @@ class TestForwardDsaPrepare(CustomTestCase):
                 m,
                 positions=torch.arange(_TOKENS),
                 hidden_states=_zeros(_TOKENS, 8),
-                forward_batch=_forward_batch(),
+                forward_batch=_forward_batch(**batch_attrs),
                 zero_allocator="zero",
                 input_on_attn_tp_slices=False,
                 prev_topk_indices=prev_topk,
@@ -799,6 +799,35 @@ class TestForwardDsaPrepare(CustomTestCase):
         self.assertEqual(zero_allocator, "zero")
         self.assertFalse(mla_preprocess_used)
         m.indexer.assert_called_once()
+
+    def test_disaggregated_prefill_runs_indexer_for_remote_decode(self):
+        # With guard 4, layer 13 reuses at local stride 2 but is an anchor
+        # for a decode peer at stride 3. It needs its own index-K rows.
+        m = _module(layer_id=13)
+        m.indexer = MagicMock(return_value="fresh")
+        role = SimpleNamespace(disaggregation_mode="prefill")
+        pool = SimpleNamespace(start_layer=0, end_layer=61, layer_num=61)
+        with (
+            patch.object(mod, "get_disagg", return_value=role),
+            patch.object(mod, "get_token_to_kv_pool", return_value=pool),
+            mod.envs.SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE.override(2),
+            mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE.override(2),
+            mod.envs.SGLANG_NPU_PREFILL_SKIP_GUARD.override(8),
+            mod.envs.SGLANG_NPU_DECODE_SKIP_GUARD.override(4),
+        ):
+            for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+                with self.subTest(mode=mode):
+                    m.indexer.reset_mock()
+                    out = self._run(m, prev_topk="previous", forward_mode=mode)
+                    m.indexer.assert_called_once()
+                    self.assertEqual(out[4], "fresh")
+
+            role.disaggregation_mode = "decode"
+            with mod.envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE.override(3):
+                for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+                    batch = _forward_batch(forward_mode=mode)
+                    self.assertFalse(mod._is_npu_skip_topk_layer(13, False, batch))
+                    self.assertTrue(mod._is_npu_skip_topk_layer(14, False, batch))
 
     def test_skip_topk_reuses_previous_indices(self):
         m = _module(skip_topk=True)
@@ -1004,12 +1033,13 @@ class TestForwardDsaCore(CustomTestCase):
         self.assertEqual(tuple(result[0].shape), (_TOKENS, 6))
 
 
+@patch.object(mod, "get_disagg", lambda: SimpleNamespace(disaggregation_mode="null"))
 class TestCrossLayerTopkReuse(CustomTestCase):
     def _pool(self, layer_num: int, start_layer: int = 0):
         return SimpleNamespace(
             start_layer=start_layer,
             layer_num=layer_num,
-            end_layer=start_layer + layer_num - 1,
+            end_layer=start_layer + layer_num,
         )
 
     def test_disabled_by_default(self):

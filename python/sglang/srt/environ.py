@@ -1554,9 +1554,8 @@ class Envs:
     # top-k on middle odd layers outside the shallow/deep guard bands.
     SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE = EnvInt(0)
     SGLANG_NPU_DECODE_SKIP_GUARD = EnvInt(4)
-    # Prefill top-k reuse is only active when SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE
-    # matches it (> 1), enforcing S_prefill <= S_decode so decode never reads an
-    # uninitialized index_k_buffer entry.
+    # Unified workers can reuse a subset of the decode layers. Disaggregated
+    # prefill must write index-K for every possible decode peer.
     SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE = EnvInt(0)
     SGLANG_NPU_PREFILL_SKIP_GUARD = EnvInt(8)
     # Enable int4x2 weights loading
