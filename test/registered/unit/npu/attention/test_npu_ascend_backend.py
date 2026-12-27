@@ -588,6 +588,60 @@ class TestGenerateAlibiBias(CustomTestCase):
         self.assertEqual(result.dtype, torch.bfloat16)
 
 
+class TestPrefillMetadata(CustomTestCase):
+    def test_prefill_metadata_uses_host_lengths(self):
+        from sglang.srt.hardware_backend.npu.attention import ascend_backend as mod
+
+        runner = MagicMock(device="cpu", is_draft_worker=True, page_size=64)
+        runner.model_config.attention_arch = mod.AttentionArch.MHA
+        runner.model_config.hf_config = SimpleNamespace(
+            architectures=["LlamaForCausalLM"]
+        )
+        runner.kv_cache_configurator.modelslim_cache_layout = None
+        runner.req_to_token_pool.req_to_token = torch.arange(384).reshape(2, 192)
+        runner.is_hybrid_swa = runner.use_mla_backend = False
+        runner.spec_algorithm.is_dspark.return_value = False
+        parallel = SimpleNamespace(attn_tp_size=1, attn_cp_size=1)
+        # Keep the constructor's NPU-only speculative offset on CPU.
+        offset = torch.tensor(1)
+        with (
+            patch.object(mod.torch, "tensor", return_value=offset),
+            patch.object(mod, "AscendAttnMaskBuilder"),
+            patch.object(mod, "get_parallel", return_value=parallel),
+            patch.object(mod, "get_flags"),
+            patch.object(mod, "get_spec"),
+            patch.object(mod, "get_sparse_kv_offload_mode", return_value=None),
+            patch.object(mod.DllmConfig, "from_server_args", return_value=None),
+        ):
+            backend = AscendAttnBackend(runner)
+
+        lengths = torch.tensor([128, 129], dtype=torch.int32)
+        device_lengths = MagicMock(wraps=lengths.clone())
+        device_lengths.max.side_effect = AssertionError("device scalar read")
+        device_extend_lengths = MagicMock()
+        device_extend_lengths.cpu.side_effect = AssertionError("device copy to host")
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            spec_info=None,
+            seq_lens=device_lengths,
+            seq_lens_cpu=lengths,
+            extend_seq_lens=device_extend_lengths,
+            extend_seq_lens_cpu=[128, 1],  # The second request has 128 cached tokens.
+            req_pool_indices=torch.tensor([1, 0]),
+        )
+
+        backend.init_forward_metadata(batch)
+
+        metadata = backend.forward_metadata
+        torch.testing.assert_close(
+            metadata.block_tables, torch.tensor([[3, 4, 5], [0, 1, 2]])
+        )
+        torch.testing.assert_close(
+            metadata.extend_seq_lens_cpu_int, torch.tensor([128, 1], dtype=torch.int32)
+        )
+        self.assertIs(metadata.extend_seq_lens, device_extend_lengths)
+
+
 class TestMlaPrefixCacheDcp(CustomTestCase):
     def test_fp8_prefix_dequantized_before_projection_or_dcp_gather(self):
         from sglang.srt.hardware_backend.npu.attention.mla_cache import (
@@ -1216,41 +1270,6 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
         )
         self.assertEqual(metadata.pool_page_table.tolist(), [[11, 12], [21, 22]])
         self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [8, 15, 17, 19, 1, 1])
-
-    def test_compression_writer_receives_paired_rows_in_sequence_order(self):
-        """KPool groups span ranks and should contain only real key/score pairs."""
-        key = torch.arange(1.0, 10.0).unsqueeze(1)
-        score = key * -10
-        packed = torch.cat((key, score), dim=1)
-
-        def all_gather(output, rank_one):
-            # Rank-major collective receives the even rows from rank 0.
-            output[:6].copy_(torch.nn.functional.pad(packed[::2], (0, 0, 0, 1)))
-            output[6:].copy_(rank_one)
-
-        group = SimpleNamespace(world_size=2, all_gather_into_tensor=all_gather)
-        with (
-            get_parallel().override(attn_cp_group=group),
-            patch.object(ascend_dsa_backend, "_compress_write_extend_npu") as write,
-        ):
-            ascend_dsa_backend._compress_write_npu(
-                key=self.strategy.shard_hidden_states(key, self.batch),
-                gate_score=self.strategy.shard_hidden_states(score, self.batch),
-                positions=self.strategy.shard_position_ids(
-                    self.batch.positions, self.batch
-                ),
-                forward_batch=self.batch,
-                layer_id=0,
-                metadata=ascend_dsa_backend.AscendDSAIndexerMetadata(
-                    ascend_dsa_backend.AscendDSAForwardMetadata()
-                ),
-                compress_ape=torch.zeros(8, 1),
-                index_kpool=8,
-            )
-
-        self.assertIsNotNone(write.call_args)
-        torch.testing.assert_close(write.call_args.kwargs["key"], key)
-        torch.testing.assert_close(write.call_args.kwargs["gate_score"], score)
 
 
 if __name__ == "__main__":

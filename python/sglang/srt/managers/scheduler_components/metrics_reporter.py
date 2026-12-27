@@ -7,7 +7,8 @@ import tempfile
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from http import HTTPStatus
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple, Union
 
 import msgspec
 
@@ -363,12 +364,8 @@ class SchedulerMetricsReporter:
         timer = self.forward_pass_device_timer
         self.scheduler.tp_worker.model_runner.device_timer = timer
         if self.scheduler.draft_worker is not None:
-            dw = getattr(self.scheduler.draft_worker, "draft_worker", None)
-            if dw is not None:
-                if hasattr(dw, "draft_runner"):
-                    dw.draft_runner.device_timer = timer
-                for r in getattr(dw, "draft_runner_list", []):
-                    r.device_timer = timer
+            for runner in self.scheduler.draft_worker.draft_model_runners():
+                runner.device_timer = timer
 
     def _init_fpm(self):
         """Initialize Forward Pass Metrics (FPM) publisher if configured."""
@@ -547,6 +544,28 @@ class SchedulerMetricsReporter:
             "num_steps": num_steps or 0,
             "num_draft_tokens": num_draft_tokens or 0,
         }
+
+    def record_retractions(
+        self, reqs: Sequence[Req], *, aborted: Sequence[Req] = ()
+    ) -> None:
+        """Count resumed rows separately from retractions without a recovery path."""
+        self.num_retracted_reqs = len(reqs)
+        if not self.enable_metrics:
+            return
+        num_unresumable = sum(
+            req.to_finish.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+            for req in aborted
+        )
+        if num_unresumable:
+            self.metrics_collector.increment_retraction_aborts(num_unresumable)
+        if reqs:
+            self.metrics_collector.increment_retracted_reqs(
+                num_retracted_reqs=len(reqs),
+                num_retracted_input_tokens=sum(
+                    len(req.origin_input_ids) for req in reqs
+                ),
+                num_retracted_output_tokens=sum(len(req.output_ids) for req in reqs),
+            )
 
     def update_spec_metrics(
         self,
@@ -1013,12 +1032,11 @@ class SchedulerMetricsReporter:
                 msg += f"cap len: {spec_cap_length:.2f}, "
             if spec_block_accept_length > 0:
                 msg += f"block accept len: {spec_block_accept_length:.2f}, "
-            if self.scheduler.spec_algorithm.is_dspark():
-                draft_worker = self.scheduler.draft_worker
-                if draft_worker is not None:
-                    estimate_suffix = draft_worker.block_accept_estimate_log_suffix()
-                    if estimate_suffix:
-                        msg += f"{estimate_suffix}, "
+            draft_worker = self.scheduler.draft_worker
+            if draft_worker is not None:
+                spec_suffix = draft_worker.spec_metrics_log_suffix()
+                if spec_suffix:
+                    msg += f"{spec_suffix}, "
 
             if self.current_scheduler_metrics_enabled:
                 spec_snapshot = self._active_spec_config_snapshot()
