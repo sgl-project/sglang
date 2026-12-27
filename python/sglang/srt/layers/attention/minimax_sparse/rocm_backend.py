@@ -73,6 +73,43 @@ def dense_metadata_unused(sparse_backend) -> bool:
     return is_gfx95_supported() and not sparse_backend.dense_layer_ids
 
 
+def _warmup_cache_store(attn, caches):
+    """Compile both index formats before the first prefill waits on peers.
+
+    ROCm Triton specializes on the storage range of each pointer. Small
+    scratch pages miss the wide-address variants of the live KV slabs.
+    Compile against their views without issuing stores.
+    """
+    from sglang.kernels.ops.attention.minimax_m3_qk_norm_rope import (
+        sparse_qk_index_gemma_rmsnorm_rope_cache,
+    )
+
+    device = attn.q_norm.weight.device
+    qkv = torch.empty((512, 2560), dtype=torch.bfloat16, device=device)
+    slots = torch.empty(512, dtype=torch.int64, device=device)
+    # The tiled kernel changes its wave count above 256 tokens.
+    for n in (16, 512):
+        for fp8 in (False, True):
+            sparse_qk_index_gemma_rmsnorm_rope_cache(
+                *qkv[:n].split((2048, 128, 128, 128, 128), dim=1),
+                *caches,
+                slots[:n],
+                attn.q_norm.weight,
+                attn.k_norm.weight,
+                attn.index_q_norm.weight,
+                attn.index_k_norm.weight,
+                slots[:n],
+                attn.rotary_emb.cos_sin_cache,
+                attn.q_norm.variance_epsilon,
+                attn.head_dim,
+                attn.rotary_dim,
+                attn.rotary_emb.is_neox_style,
+                idx_q_fp8=fp8,
+                fp32_norm_rope=True,
+                compile_only=True,
+            )
+
+
 class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
     """ROCm sparse attention backend extending the Triton pipeline with gfx950 optimizations."""
 
@@ -103,6 +140,9 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
 
         from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
+        attn = runner.model.model.layers[0].self_attn
+        caches = self._get_layer_caches(attn.attn.layer_id, disable_value=True)
+        _warmup_cache_store(attn, caches[:3])
         group = self.indexer_cp.group
         self._tp4_batches = {}
         self._m31_sparse = mono.prepare("sparse_attention", group.device, Nvfp4Cache)

@@ -1291,6 +1291,8 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
     v_scale: Optional[float] = None,
     idx_q_fp8: bool = False,
     fp32_norm_rope: bool = False,
+    *,
+    compile_only: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse sparse Q/K/index norm+RoPE with main KV and index-K cache stores.
 
@@ -1299,9 +1301,12 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
     also be ``Nvfp4Cache`` (all three), quantized from the rounded K/V/index K.
     On that path, ``fp32_norm_rope`` keeps the normalized activations in FP32
     through RoPE with BF16 trig values. ``idx_q_fp8`` stores the rounded index
-    query as E4M3 for the TP4 page scorer.
+    query as E4M3 for the TP4 page scorer. The compile-only mode warms the
+    tiled NVFP4 specialization without launching it. Its outputs are unused.
     """
     nvfp4 = isinstance(k_cache, Nvfp4Cache)
+    if compile_only and not nvfp4:
+        raise ValueError("Cache store warmup requires NVFP4 pages")
     if idx_q_fp8:
         assert nvfp4, "Direct E4M3 index query output requires the tiled NVFP4 path"
     if nvfp4:
@@ -1444,9 +1449,7 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
     num_warps = max(head_rows // 16, 4 if num_tokens <= 256 else 1)
     programs_per_block = q_heads_p2 + k_heads_p2 + idx_q_heads_p2 + 1
 
-    _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel[
-        (triton.cdiv(num_tokens, head_rows) * programs_per_block,)
-    ](
+    _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel.run(
         q,
         k,
         v,
@@ -1495,6 +1498,8 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
         NV_PAGE=nv_page,
         FP32_NORM_ROPE=fp32_norm_rope and nvfp4 and q.dtype == torch.bfloat16,
         num_warps=num_warps,
+        grid=(triton.cdiv(num_tokens, head_rows) * programs_per_block,),
+        warmup=compile_only,
         # Contraction would change the roundings; the fma calls above are explicit.
         enable_fp_fusion=False,
     )
