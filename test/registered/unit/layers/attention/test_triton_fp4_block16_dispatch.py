@@ -356,19 +356,22 @@ def test_flat_fp4_mx_uses_fast_paths_across_page_sizes(page_size):
     assert extend_calls[0][1]["identity_kv_indices"] is True
     assert pool.plain_read_calls == 0
 
-    # Two requests share 768 slots in the 1024-slot pool.
+    # Shared prefixes can exceed the pool in both prefill and mixed batches.
     shared_ids = torch.arange(768, dtype=torch.int32).repeat(2)
-    pk, pv, ids, ps, identity = backend._read_extend_kv_for_indices(
-        0,
-        shared_ids,
-        ForwardMode.EXTEND,
-        kv_indptr=torch.tensor([0, 768, 1536], dtype=torch.int32),
-        allow_identity_indices=True,
-    )
-    assert pool.plain_read_calls == 0
-    assert pk.shape == pv.shape == (1024, 4, 64)
-    assert ids is shared_ids and ps == page_size and not identity
-    assert gather_calls[-1][0] is None
+    shared_indptr = torch.tensor([0, 768, 1536], dtype=torch.int32)
+    for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+        gather_calls.clear()
+        pk, pv, ids, ps, identity = backend._read_extend_kv_for_indices(
+            0,
+            shared_ids,
+            mode,
+            kv_indptr=shared_indptr,
+            allow_identity_indices=True,
+        )
+        assert pool.plain_read_calls == 0
+        assert pk.shape == pv.shape == (1024, 4, 64)
+        assert ids is shared_ids and ps == page_size and not identity
+        assert len(gather_calls) == 1 and gather_calls[0][0] is None
 
 
 def test_e4m3_block16_is_not_dispatched_on_triton_backend():

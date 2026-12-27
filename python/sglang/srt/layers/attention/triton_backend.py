@@ -2562,7 +2562,7 @@ class TritonAttnBackend(AttentionBackend):
             return compact_k, compact_v, compact_indices, 1, False
         if (
             raw_fp4 is not None
-            and forward_mode == ForwardMode.EXTEND
+            and forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
             and allow_identity_indices
         ):
             # A shared prefix can have more references than physical slots.
