@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for LingBot-World fused Triton kernels and quality-gated DiT fusions."""
 
 from __future__ import annotations
 
@@ -21,20 +20,27 @@ from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     apply_flashinfer_rope_qk_inplace,
 )
-from sglang.multimodal_gen.runtime.models.dits.lingbot_world import (
-    CausalLingBotWorldTransformerBlock,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     toggle_quality_fusions,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
-requires_cuda = pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="LingBot-World Triton kernels require CUDA"
 )
 
 
-@requires_cuda
+def _normalize(x):
+    centered = x - x.mean(dim=-1, keepdim=True)
+    return centered * torch.rsqrt(centered.square().mean(dim=-1, keepdim=True) + 1e-6)
+
+
+def _check_rms(fused, eager, reference):
+    fused_rms = (fused.double() - reference).square().mean().sqrt()
+    eager_rms = (eager.double() - reference).square().mean().sqrt()
+    assert fused_rms <= eager_rms * 1.05 + 1e-6
+
+
 @pytest.mark.parametrize("dim,num_heads", [(256, 2), (1536, 12), (5120, 40)])
 @torch.no_grad()
 def test_lingbot_qkv_rmsnorm_interleaved_rope_vs_fp64_oracle(dim: int, num_heads: int):
@@ -84,13 +90,10 @@ def test_lingbot_qkv_rmsnorm_interleaved_rope_vs_fp64_oracle(dim: int, num_heads
             ],
             dim=-1,
         ).view(b, s, num_heads, head_dim)
-        got_rms = (got.double() - o64).pow(2).mean().sqrt().item()
-        ref_rms = (ref.double() - o64).pow(2).mean().sqrt().item()
-        assert got_rms <= ref_rms * 1.05 + 1e-6
+        _check_rms(got, ref, o64)
         torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2)
 
 
-@requires_cuda
 @pytest.mark.parametrize("dim", [256, 1536, 5120])
 @pytest.mark.parametrize("has_cam", [True, False])
 @torch.no_grad()
@@ -123,20 +126,11 @@ def test_lingbot_self_attn_cam_layernorm_vs_fp64_oracle(dim: int, has_cam: bool)
         gate.double() * attn.view(b, f_frames, tpf, dim).double()
     ).flatten(1, 2)
     h2_64 = ((1.0 + cam_s.double()) * h1_64 + cam_sh.double()) if has_cam else h1_64
-    m64 = h2_64.mean(dim=-1, keepdim=True)
-    n64 = (h2_64 - m64) * torch.rsqrt(
-        ((h2_64 - m64) ** 2).mean(dim=-1, keepdim=True) + 1e-6
-    ) * ln_w.double() + ln_b.double()
-
-    assert (h_got.double() - h2_64).pow(2).mean().sqrt().item() <= (
-        (h2_e.double() - h2_64).pow(2).mean().sqrt().item() * 1.05 + 1e-6
-    )
-    assert (norm_got.double() - n64).pow(2).mean().sqrt().item() <= (
-        (n_e.double() - n64).pow(2).mean().sqrt().item() * 1.05 + 1e-6
-    )
+    n64 = _normalize(h2_64) * ln_w.double() + ln_b.double()
+    _check_rms(h_got, h2_e, h2_64)
+    _check_rms(norm_got, n_e, n64)
 
 
-@requires_cuda
 @pytest.mark.parametrize("dim", [256, 5120])
 @pytest.mark.parametrize(
     "mode", ["norm_only", "unit_res", "gated_res", "gated_no_res_out"]
@@ -179,25 +173,21 @@ def test_lingbot_frame_residual_layernorm_scale_shift(dim: int, mode: str):
         r64 = r.double() + (
             gate.double() * x.view(b, f_frames, tpf, dim).double()
         ).flatten(1, 2)
-    m64 = r64.mean(dim=-1, keepdim=True)
-    n64 = (
-        (
-            (r64 - m64)
-            * torch.rsqrt(((r64 - m64) ** 2).mean(dim=-1, keepdim=True) + 1e-6)
-        ).view(b, f_frames, tpf, dim)
-        * (1.0 + scale.double())
-        + shift.double()
-    ).flatten(1, 2)
+    normalized = _normalize(r64).view(b, f_frames, tpf, dim)
+    n64 = (normalized * (1.0 + scale.double()) + shift.double()).flatten(1, 2)
 
     assert (norm_got.double() - n64).pow(2).mean().sqrt().item() < 5e-3
     if res_got is not None:
         torch.testing.assert_close(res_got, r64.to(dtype), rtol=1e-2, atol=2e-2)
 
 
-@requires_cuda
 @pytest.mark.usefixtures("single_process_model_parallel")
 @torch.no_grad()
 def test_lingbot_world_quality_gate_toggle_and_ffn():
+    from sglang.multimodal_gen.runtime.models.dits.lingbot_world import (
+        CausalLingBotWorldTransformerBlock,
+    )
+
     torch.manual_seed(3)
     device = torch.device("cuda")
     dtype = torch.bfloat16
