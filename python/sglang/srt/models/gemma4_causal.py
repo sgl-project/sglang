@@ -1346,6 +1346,9 @@ class Gemma4TextModel(PreTrainedModel):
 
 class Gemma4ForCausalLM(PreTrainedModel):
     config_class = Gemma4TextConfig
+    # Linear weights are not read or rewritten before process_weights_after_loading
+    # (QuantizationConfig.model_quantize_while_loading).
+    quantize_while_loading = True
     base_model_prefix = "language_model"
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_rep"}
