@@ -495,6 +495,16 @@ def build_kv_cache(
         model_config.is_multimodal and uses_transformers_backend
     )
     if disable_radix_cache and not get_memory().disable_radix_cache:
+        if get_memory().enable_lmcache:
+            raise ValueError(
+                "--enable-lmcache requires radix cache to be enabled, which is "
+                "disabled for multimodal models with the Transformers backend."
+            )
+        if enable_hierarchical_cache:
+            raise ValueError(
+                "--enable-hierarchical-cache requires radix cache to be enabled, "
+                "which is disabled for multimodal models with the Transformers backend."
+            )
         logger.warning(
             "Radix cache is disabled for multimodal models with the "
             "Transformers backend to avoid multimodal prefix-cache mismatches."
