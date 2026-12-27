@@ -841,21 +841,22 @@ class DSANPUIndexerMixin:
         use_fp8_lim = use_fused_lim and backend.sparse_kv_manager.budget.uses_fp8_kv
 
         bs = q_lora.shape[0]
+        plan = get_dsa_token_shard_plan(forward_batch) if is_prefill else None
         # The attention layer may hand us an already token-sharded input (the
         # boundary skipped its ATTN_TP hidden-states gather, see
-        # --npu-dsa-stream-weights stream-qb-wkc): x/q_lora carry this rank's
-        # rows only, while positions and the KV metadata stay full width. Only
-        # the narrow index-K is all-gathered below, not the full-width hidden
-        # states.
-        plan = get_dsa_token_shard_plan(forward_batch) if is_prefill else None
+        # --npu-dsa-stream-weights stream-qb-wkc). The boundary recorded that
+        # decision on the batch at layer entry; trust it over widths, because
+        # positions may arrive unpadded while x/q_lora carry this rank's rows
+        # only. The shape terms stay as defensive checks: a mismatch here
+        # would corrupt the KV cache silently. Only the narrow index-K is
+        # all-gathered below, not the full-width hidden states.
         input_already_sharded_by_tokens = (
             plan is not None
+            and getattr(forward_batch, "npu_dsa_token_sharded_input", False)
             and bs == plan.rows
             and x.shape[0] == plan.rows
-            and positions.shape[0] == plan.num_tokens_pad
             and not (_use_ag_after_qlora and input_on_attn_tp_slices)
         )
-
         # A rank that scores only its own rows projects only those: wq_b is
         # 25.2 MFLOP per token. k stays full width -- every rank writes the whole
         # index-K, which is what lets any of them score a subset. Neox only: the
@@ -867,7 +868,10 @@ class DSANPUIndexerMixin:
         shard = (
             _get_indexer_query_shard(
                 forward_batch,
-                positions.shape[0] if input_already_sharded_by_tokens else bs,
+                # The range check wants the batch width: the plan's padded
+                # width for token-sharded input, never the local bs nor raw
+                # positions (which may be unpadded).
+                plan.num_tokens_pad if input_already_sharded_by_tokens else bs,
             )
             if is_prefill and not uses_prefill_cp
             else None
@@ -886,6 +890,10 @@ class DSANPUIndexerMixin:
         can_try_fuse = not (
             (_use_ag_after_qlora and input_on_attn_tp_slices)
             or (is_prefill and uses_prefill_cp)
+            # The fused helper shards q_lora/x with the query shard, which
+            # expects full-width rows; a token-sharded input is already local.
+            # Exclude it here until the helper understands this layout.
+            or input_already_sharded_by_tokens
         )
         fused = (
             _try_fused_prep_qwk(
@@ -957,7 +965,19 @@ class DSANPUIndexerMixin:
 
         elif self.rotary_emb.is_neox_style:
             if not hasattr(forward_batch, "npu_indexer_sin_cos_cache"):
-                cos_sin = self.rotary_emb.cos_sin_cache[positions]
+                # Full-width positions for the token-sharded path: the
+                # gathered index-K rotates at num_tokens_pad, while positions
+                # themselves may cover the real tokens only.
+                if (
+                    input_already_sharded_by_tokens
+                    and positions.shape[0] < plan.num_tokens_pad
+                ):
+                    positions_full = torch.nn.functional.pad(
+                        positions, (0, plan.num_tokens_pad - positions.shape[0])
+                    )
+                else:
+                    positions_full = positions
+                cos_sin = self.rotary_emb.cos_sin_cache[positions_full]
                 cos, sin = cos_sin.chunk(2, dim=-1)
                 cos = cos.repeat(1, 2).view(-1, 1, 1, self.rope_head_dim)
                 sin = sin.repeat(1, 2).view(-1, 1, 1, self.rope_head_dim)
@@ -1072,12 +1092,14 @@ class DSANPUIndexerMixin:
 
             k_pe = k_pe.unsqueeze(1)
 
-            # positions arrive unpadded on this stack while q/k are padded to
-            # num_tokens_pad; build a rope-width copy so the preselected
-            # sin_cos_cache and the rope calls match the padded activations.
-            if positions.shape[0] < bs:
+            # positions arrive unpadded on this stack while q/k are padded;
+            # build a rope-width copy so the preselected sin_cos_cache and the
+            # rope calls match the padded activations. Token-sharded input
+            # gathers k to num_tokens_pad; full-width input is at bs.
+            rope_width = plan.num_tokens_pad if input_already_sharded_by_tokens else bs
+            if positions.shape[0] < rope_width:
                 positions_rope = torch.nn.functional.pad(
-                    positions, (0, bs - positions.shape[0])
+                    positions, (0, rope_width - positions.shape[0])
                 )
             else:
                 positions_rope = positions
@@ -1350,10 +1372,6 @@ class DSANPUIndexerMixin:
                 )
             else:
                 query = q.view(-1, self.n_heads, self.head_dim)
-            # The full width for the gather, NOT query.shape[0] (already cut).
-            num_query_tokens = (
-                positions.shape[0] if input_already_sharded_by_tokens else bs
-            )
             if shard is not None:
                 if not q_sliced_early and not input_already_sharded_by_tokens:
                     query = shard.take(query)
@@ -1536,6 +1554,11 @@ class DSANPUIndexerMixin:
                     sparse_mode=3,
                 )[0].squeeze(1)
             if shard is not None:
+                # The full width for the gather, NOT query.shape[0] (already
+                # cut).
+                num_query_tokens = (
+                    plan.num_tokens_pad if input_already_sharded_by_tokens else bs
+                )
                 topk_indices = shard.resolve(
                     topk_indices, num_query_tokens, forward_batch
                 )

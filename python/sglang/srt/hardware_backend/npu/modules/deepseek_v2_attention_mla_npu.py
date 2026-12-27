@@ -512,17 +512,15 @@ def forward_dsa_prepare_npu(
         )
     else:
         stream_qb_wkc = qb_wkc_stream_enabled(m, shard_plan, forward_batch)
-        # When the previous MegaMoE layer left activations token-sharded, the
-        # boundary skipped its ATTN_TP hidden-states gather; q_lora is already
-        # local, and only the narrow KV latent is all-gathered below.
+        # The boundary recorded at layer entry whether it skipped its ATTN_TP
+        # hidden-states gather (DeepseekV2DecoderLayer.forward), after checking
+        # every condition this predicate used to re-derive from widths. Trust
+        # it: with positions arriving unpadded, the width checks can disagree
+        # with each other and slice the local rows a second time.
         pre_sharded_by_tokens = (
             stream_qb_wkc
             and shard_plan is not None
-            and hidden_states.shape[0] == shard_plan.rows
-            and (
-                (m.skip_topk and not m.is_nextn)
-                or getattr(m.indexer, "supports_token_sharded_input", False)
-            )
+            and getattr(forward_batch, "npu_dsa_token_sharded_input", False)
         )
         w_qb = s_qb = w_kc = None
         if stream_qb_wkc:

@@ -3367,14 +3367,19 @@ class DeepseekV2DecoderLayer(nn.Module):
         next_full_attention_layer_id: Optional[int] = None,
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
+        skip_attn_tp_gather = self._skip_attn_tp_input_gather(
+            hidden_states, forward_batch, captured_last_layer_outputs
+        )
+        # Record the boundary's decision where the DSA indexer and the NPU
+        # attention prepare read it: positions can arrive unpadded, so neither
+        # can re-derive "the input is this rank's token rows" from widths.
+        forward_batch.npu_dsa_token_sharded_input = skip_attn_tp_gather
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
             capture_gathered=captured_last_layer_outputs,
             quant_format=self._resolve_gfx95_quant_format(),
-            skip_attn_tp_gather=self._skip_attn_tp_input_gather(
-                hidden_states, forward_batch, captured_last_layer_outputs
-            ),
+            skip_attn_tp_gather=skip_attn_tp_gather,
         )
 
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
