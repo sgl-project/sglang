@@ -82,7 +82,7 @@ export const config = (() => {
     const tp = modelCfg.tpByHardware[hardware];
     if (!tp) return `# Error: Unknown hardware platform: ${hardware}`;
 
-    let cmd = 'python -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model ${modelCfg.modelId}`;
 
     if (tp > 1) {
