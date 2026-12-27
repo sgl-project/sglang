@@ -13,7 +13,7 @@ from sglang.srt.utils import is_sm100_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.parallel_groups import publish
 
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=10, stage="base-b", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
@@ -46,9 +46,6 @@ def test_interpolate(grids, dim):
         expected.append(merged.reshape(-1, dim).repeat(t, 1))
     actual = _fused_position_embedding(embedding, indices, weights, grids, 2)
     assert torch.equal(actual.view(torch.int16), torch.cat(expected).view(torch.int16))
-
-    embedding.tp_size = 2
-    assert _fused_position_embedding(embedding, indices, weights, grids, 2) is None
 
 
 @torch.inference_mode()

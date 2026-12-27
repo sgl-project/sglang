@@ -466,9 +466,7 @@ class Qwen3_VisionBlock(nn.Module):
         return self._apply_mlp(x)
 
     def _apply_mlp(self, x: torch.Tensor) -> torch.Tensor:
-        # Bound the FC1 buffer to 101 MiB on large images. LayerNorm and
-        # the MLP are row-local, so each chunk can update its own residual.
-        # A short tail can select a different GEMM reduction order.
+        # Short tails can change the GEMM reduction order. Use the full MLP there.
         chunk_size = 12288
         if (
             self.mlp.can_chunk
@@ -565,8 +563,7 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
 
 
 def _can_fuse_position_embedding(embedding, indices, weights):
-    # The four gathered planes alone cost 288 MiB at 4K. Keep sharded
-    # tables on the embedding path that performs the required collective.
+    # Sharded embeddings need the collective in VocabParallelEmbedding.forward.
     return (
         indices.shape[1] >= 8192
         and indices.is_cuda
