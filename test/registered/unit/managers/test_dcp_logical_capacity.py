@@ -29,6 +29,7 @@ def make_configurator(*, is_hybrid_swa=False, is_draft_worker=False):
     configurator = KVCacheConfigurator.__new__(KVCacheConfigurator)
     configurator.is_hybrid_swa = is_hybrid_swa
     configurator.is_draft_worker = is_draft_worker
+    configurator.token_to_kv_pool = None
     configurator.use_mla_backend = False
     configurator.model_config = NS(hf_config=NS(architectures=["LlamaForCausalLM"]))
     return configurator

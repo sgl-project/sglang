@@ -1,180 +1,108 @@
-"""Unit tests for IQuestLoopCoder gate weight loading and fused BF16 gate blend."""
-
-from sglang.test.ci.ci_register import register_cuda_ci
-
-register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
-
 import unittest
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.loop_gate_blend import fused_loop_gate_blend
-from sglang.srt.models.iquest_loopcoder import IQuestLoopCoderForCausalLM
-from sglang.test.test_utils import CustomTestCase
+from sglang.srt.models.iquest_loopcoder import (
+    IQuestLoopCoderForCausalLM,
+    LoopGateProjection,
+)
+from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import CustomTestCase, published_topology
+
+register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 
-class _ColumnShardedGateProj(nn.Module):
-    def __init__(self, num_heads: int, head_dim: int, tp_rank: int, tp_size: int):
-        super().__init__()
-        local_heads = num_heads // tp_size
-        self.weight = nn.Parameter(torch.zeros(local_heads, head_dim))
-        self.bias = nn.Parameter(torch.zeros(local_heads))
-
-        def _col_loader(param: nn.Parameter, loaded_weight: torch.Tensor):
-            shard = loaded_weight.shape[0] // tp_size
-            param.data.copy_(loaded_weight[tp_rank * shard : (tp_rank + 1) * shard])
-
-        self.weight.weight_loader = _col_loader
-        self.bias.weight_loader = _col_loader
-
-
-class _LoopGateHolder(nn.Module):
-    def __init__(
-        self, num_layers: int, num_heads: int, head_dim: int, tp_rank: int, tp_size: int
-    ):
-        super().__init__()
-        self.model = nn.Module()
-        self.model.gate_projections = nn.ModuleList(
-            [nn.Module() for _ in range(num_layers)]
-        )
-        for layer in self.model.gate_projections:
-            layer.gate_proj = _ColumnShardedGateProj(
-                num_heads, head_dim, tp_rank, tp_size
-            )
-
-
-def _hf_reference_gate_blend(
-    q, global_attn, local_attn, weight, bias, num_heads, head_dim
-):
-    num_tokens = q.shape[0]
-    q_4d = q.view(1, num_tokens, num_heads, head_dim).transpose(1, 2)
-    gate_logits = torch.einsum("bhsd,hd->bhs", q_4d, weight) + bias[None, :, None]
-    gate = torch.sigmoid(gate_logits).unsqueeze(-1)
-    g_4d = global_attn.view(1, num_tokens, num_heads, head_dim).transpose(1, 2)
-    l_4d = local_attn.view(1, num_tokens, num_heads, head_dim).transpose(1, 2)
+def _hf_reference_gate_blend(q, global_attn, local_attn, weight, bias):
+    heads, dim = weight.shape
+    query = q.view(-1, heads, dim)
+    gate = torch.sigmoid(torch.einsum("thd,hd->th", query, weight) + bias)
+    gate = gate.unsqueeze(-1)
     return (
-        (g_4d * gate + l_4d * (1 - gate))
-        .transpose(1, 2)
-        .reshape(num_tokens, num_heads * head_dim)
-    )
-
-
-def _eager_loop_gate_blend(
-    q, global_attn, local_attn, weight, bias, num_heads, head_dim
-):
-    num_tokens = q.shape[0]
-    q_reshaped = q.view(num_tokens, num_heads, head_dim).transpose(0, 1)
-    gate_logits = F.linear(q_reshaped.reshape(-1, head_dim), weight, bias).reshape(
-        num_heads, num_tokens, num_heads
-    )
-    gate_logits = (
-        torch.diagonal(gate_logits, dim1=0, dim2=2).transpose(0, 1).unsqueeze(-1)
-    )
-    gate = (
-        torch.sigmoid(gate_logits)
-        .transpose(0, 1)
-        .expand(-1, -1, head_dim)
-        .reshape(num_tokens, num_heads * head_dim)
-    )
-    return global_attn * gate + local_attn * (1 - gate)
+        global_attn.view_as(query) * gate + local_attn.view_as(query) * (1 - gate)
+    ).flatten(1)
 
 
 class TestIQuestLoopGate(CustomTestCase):
-    def test_load_weights_maps_model_gate_projections_tp1_and_tp2(self):
-        """HF checkpoints store model.gate_projections.{i}.{weight,bias}; verify loading and TP sharding."""
-        num_heads, head_dim, num_layers = 40, 128, 2
-        for tp_size in (1, 2):
-            for tp_rank in range(tp_size):
-                holder = _LoopGateHolder(
-                    num_layers, num_heads, head_dim, tp_rank, tp_size
-                )
-                torch.manual_seed(100 + tp_size)
-                hf_weights = []
-                expected = {}
-                shard = num_heads // tp_size
-                for layer_idx in range(num_layers):
-                    full_w = torch.randn(num_heads, head_dim)
-                    full_b = torch.randn(num_heads)
-                    prefix = "model." if layer_idx == 0 else ""
-                    hf_weights.append(
-                        (f"{prefix}gate_projections.{layer_idx}.weight", full_w)
-                    )
-                    hf_weights.append(
-                        (f"{prefix}gate_projections.{layer_idx}.bias", full_b)
-                    )
-                    expected[f"model.gate_projections.{layer_idx}.gate_proj.weight"] = (
-                        full_w[tp_rank * shard : (tp_rank + 1) * shard]
-                    )
-                    expected[f"model.gate_projections.{layer_idx}.gate_proj.bias"] = (
-                        full_b[tp_rank * shard : (tp_rank + 1) * shard]
-                    )
+    def test_load_gate_shards(self):
+        heads, dim = 40, 128
+        torch.manual_seed(0)
+        weights = [(torch.randn(heads, dim), torch.randn(heads)) for _ in range(2)]
+        checkpoint = {}
+        for i, (weight, bias) in enumerate(weights):
+            prefix = "model." if i == 0 else ""
+            checkpoint[f"{prefix}gate_projections.{i}.weight"] = weight
+            checkpoint[f"{prefix}gate_projections.{i}.bias"] = bias
 
-                IQuestLoopCoderForCausalLM.load_weights(holder, hf_weights)
-
-                params = dict(holder.named_parameters())
-                for name, exp in expected.items():
-                    self.assertTrue(
-                        torch.equal(params[name], exp),
-                        f"Mismatch for {name} at tp_size={tp_size}, tp_rank={tp_rank}",
+        for size, rank in ((1, 0), (2, 0), (2, 1)):
+            with (
+                self.subTest(size=size, rank=rank),
+                published_topology(tp_size=size, ranks={"world_rank": rank}),
+            ):
+                model = nn.Module()
+                model.model = nn.Module()
+                gates = nn.ModuleList(LoopGateProjection(heads, dim) for _ in weights)
+                model.model.gate_projections = gates
+                IQuestLoopCoderForCausalLM.load_weights(model, checkpoint.items())
+                for layer, (weight, bias) in zip(gates, weights):
+                    torch.testing.assert_close(
+                        layer.gate_proj.weight, weight.chunk(size)[rank], rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(
+                        layer.gate_proj.bias, bias.chunk(size)[rank], rtol=0, atol=0
                     )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_fused_gate_blend_matches_hf_and_eager_with_cuda_graph(self):
-        for num_heads in (40, 20):
-            head_dim = 128
-            for num_tokens in (0, 1, 16, 32, 64, 65):
-                torch.manual_seed(42 + num_heads + num_tokens)
-                q = torch.randn(
-                    num_tokens,
-                    num_heads * head_dim,
-                    dtype=torch.bfloat16,
-                    device="cuda",
-                )
-                ga = torch.randn_like(q)
-                la = torch.randn_like(q)
-                w = (
-                    torch.randn(
-                        num_heads, head_dim, dtype=torch.bfloat16, device="cuda"
-                    )
-                    * 0.1
-                )
-                b = torch.randn(num_heads, dtype=torch.bfloat16, device="cuda") * 0.1
-
-                got = fused_loop_gate_blend(q, ga, la, w, b, num_heads, head_dim)
-                if num_tokens == 0:
-                    self.assertEqual(got.shape, ga.shape)
-                    continue
-
-                ref_hf = _hf_reference_gate_blend(q, ga, la, w, b, num_heads, head_dim)
-                ref_eager = _eager_loop_gate_blend(q, ga, la, w, b, num_heads, head_dim)
-                torch.testing.assert_close(got, ref_hf, atol=4e-2, rtol=2e-2)
-                torch.testing.assert_close(got, ref_eager, atol=4e-2, rtol=2e-2)
-
-                ref_fp32 = _hf_reference_gate_blend(
-                    q.float(),
-                    ga.float(),
-                    la.float(),
-                    w.float(),
-                    b.float(),
-                    num_heads,
-                    head_dim,
-                ).to(torch.bfloat16)
-                self.assertLessEqual(
-                    (got.float() - ref_fp32.float()).abs().max().item(),
-                    (ref_eager.float() - ref_fp32.float()).abs().max().item() + 2e-2,
-                )
-
-                if num_tokens in (1, 16, 64):
-                    g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g):
-                        cg_out = fused_loop_gate_blend(
-                            q, ga, la, w, b, num_heads, head_dim
+    @torch.no_grad()
+    def test_gate_blend(self):
+        torch.manual_seed(42)
+        dim = 128
+        with published_topology():
+            for heads in (40, 20):
+                layer = LoopGateProjection(heads, dim).to("cuda", torch.bfloat16)
+                w, b = layer.gate_proj.weight, layer.gate_proj.bias
+                w.normal_(std=0.1)
+                b.normal_(std=0.1)
+                for tokens in (0, 1, 16, 32, 64, 65):
+                    with self.subTest(heads=heads, tokens=tokens):
+                        q = torch.randn(
+                            tokens, heads * dim, dtype=w.dtype, device=w.device
                         )
-                    g.replay()
-                    torch.cuda.synchronize()
-                    self.assertTrue(torch.equal(cg_out, got))
+                        global_attn, local_attn = (
+                            torch.randn_like(q),
+                            torch.randn_like(q),
+                        )
+                        args = (q, global_attn, local_attn, w, b)
+                        got = fused_loop_gate_blend(*args, heads, dim)
+                        if not tokens:
+                            self.assertEqual(got.shape, q.shape)
+                            continue
+
+                        gate = layer(q.view(tokens, heads, dim).transpose(0, 1))
+                        eager = global_attn * gate + local_attn * (1 - gate)
+                        hf = _hf_reference_gate_blend(*args)
+                        torch.testing.assert_close(got, hf, atol=4e-2, rtol=2e-2)
+                        torch.testing.assert_close(got, eager, atol=4e-2, rtol=2e-2)
+                        fp32 = _hf_reference_gate_blend(*(t.float() for t in args)).to(
+                            w.dtype
+                        )
+                        self.assertLessEqual(
+                            (got.float() - fp32.float()).abs().max().item(),
+                            (eager.float() - fp32.float()).abs().max().item() + 2e-2,
+                        )
+                        if tokens in (1, 16, 64):
+                            graph = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(graph):
+                                captured = layer.blend_attention(
+                                    q, global_attn, local_attn
+                                )
+                            q.normal_()
+                            graph.replay()
+                            expected = fused_loop_gate_blend(*args, heads, dim)
+                            torch.testing.assert_close(
+                                captured, expected, rtol=0, atol=0
+                            )
 
 
 if __name__ == "__main__":
