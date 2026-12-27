@@ -225,16 +225,20 @@ def test_sana_video_block_quality_toggle_and_cfg_prefix(
 
     def set_quality(quality):
         toggle_quality_fusions([block], quality)
+        enabled = quality == "lossless" and torch.version.cuda is not None
         for module in (block, block.attn1, block.ff):
-            assert SANA_VIDEO_FUSED_OPS.is_enabled(module) == (quality == "lossless")
+            assert SANA_VIDEO_FUSED_OPS.is_enabled(module) == enabled
 
+    inputs = (x, enc, mask, ts, f, h, w, rot64)
     set_quality("exact")
-    exact = block(x, enc, mask, ts, f, h, w, rot64)
+    exact = block(*inputs)
     set_quality("lossless")
     valid = enc[:, :10].contiguous()
     kv = block.attn2.project_kv(valid)
 
-    def fused(prefix=None):
+    def run(prefix=None):
+        if not SANA_VIDEO_FUSED_OPS.is_enabled(block):
+            return block(*inputs, cfg_prefix=prefix)
         out, _ = block.forward_fused(
             x,
             valid,
@@ -250,16 +254,16 @@ def test_sana_video_block_quality_toggle_and_cfg_prefix(
         )
         return out
 
-    baseline = fused()
+    baseline = run()
     assert (
         F.cosine_similarity(baseline.float().flatten(), exact.float().flatten(), dim=0)
         > 0.999
     )
     handoff = []
-    assert torch.equal(fused(handoff), baseline)
+    assert torch.equal(run(handoff), baseline)
     assert len(handoff) == 1
-    assert torch.equal(fused(handoff), baseline)
+    assert torch.equal(run(handoff), baseline)
     assert not handoff
 
     set_quality("exact")
-    assert torch.equal(block(x, enc, mask, ts, f, h, w, rot64), exact)
+    assert torch.equal(block(*inputs), exact)
