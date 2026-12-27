@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for HunyuanVideo VAE NDHWC Triton kernels and quality-gated decoder."""
 
 import math
 
@@ -21,7 +20,6 @@ from sglang.multimodal_gen.runtime.models.vaes.hunyuan_vae_cuda_opt import (
 )
 from sglang.multimodal_gen.runtime.models.vaes.hunyuanvae import (
     AutoencoderKLHunyuanVideo,
-    HunyuanVideoUpsampleCausal3D,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -65,8 +63,6 @@ def test_causal_nearest_upsample3d_pad_ndhwc_bitexact(dtype, factor, num_frames)
     x = torch.randn(2, 96, num_frames, 5, 7, device="cuda", dtype=dtype).contiguous(
         memory_format=torch.channels_last_3d
     )
-    up = HunyuanVideoUpsampleCausal3D(96, upsample_factor=factor).cuda().to(dtype)
-    # Reference: exact split + interpolate + cat + replicate pad (before conv)
     first, rest = x.split((1, num_frames - 1), dim=2)
     first = F.interpolate(
         first.squeeze(2), scale_factor=factor[1:], mode="nearest"
@@ -79,15 +75,16 @@ def test_causal_nearest_upsample3d_pad_ndhwc_bitexact(dtype, factor, num_frames)
     ref = F.pad(ref, (1, 1, 1, 1, 2, 0), mode="replicate").contiguous(
         memory_format=torch.channels_last_3d
     )
-    actual = causal_nearest_upsample3d_pad_ndhwc(x, up.upsample_factor)
+    actual = causal_nearest_upsample3d_pad_ndhwc(x, factor)
     assert actual.is_contiguous(memory_format=torch.channels_last_3d)
     assert torch.equal(actual, ref)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("channels", [64, 96, 128])
-@pytest.mark.parametrize("with_conv_bias", [False, True])
-@pytest.mark.parametrize("with_precomputed", [False, True])
+@pytest.mark.parametrize(
+    "with_conv_bias,with_precomputed", [(False, False), (True, False), (False, True)]
+)
 def test_group_norm_silu_causal_replicate_pad3d_ndhwc(
     dtype, channels, with_conv_bias, with_precomputed
 ):
@@ -95,9 +92,6 @@ def test_group_norm_silu_causal_replicate_pad3d_ndhwc(
         conv_bias_epilogue_gn_stats_5d,
         group_norm_silu_causal_replicate_pad3d_ndhwc,
     )
-
-    if with_conv_bias and with_precomputed:
-        pytest.skip("precomputed stats already include boundary conv_bias")
 
     torch.manual_seed(2)
     gn = nn.GroupNorm(32, channels, eps=1e-6, affine=True).cuda().to(dtype)
@@ -150,23 +144,27 @@ def test_group_norm_silu_causal_replicate_pad3d_ndhwc(
     torch.testing.assert_close(actual, ref, atol=tol, rtol=tol)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("use_autocast", [False, True])
-def test_hunyuan_vae_cuda_opt_quality_gating_and_accuracy(dtype, use_autocast):
-    torch.manual_seed(7)
-    config = HunyuanVAEConfig(
+def _vae_config(channels, *, attention=True):
+    return HunyuanVAEConfig(
         arch_config=HunyuanVAEArchConfig(
             latent_channels=4,
-            block_out_channels=(32, 64, 64, 64),
+            block_out_channels=channels,
             down_block_types=("HunyuanVideoDownBlock3D",) * 4,
             up_block_types=("HunyuanVideoUpBlock3D",) * 4,
             layers_per_block=1,
             norm_num_groups=32,
             temporal_compression_ratio=4,
-            mid_block_add_attention=True,
+            mid_block_add_attention=attention,
         ),
         load_encoder=False,
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("use_autocast", [False, True])
+def test_hunyuan_vae_cuda_opt_quality_gating_and_accuracy(dtype, use_autocast):
+    torch.manual_seed(7)
+    config = _vae_config((32, 64, 64, 64))
     vae_ref = AutoencoderKLHunyuanVideo(config).cuda().to(dtype).eval()
     vae_opt = AutoencoderKLHunyuanVideo(config).cuda().to(dtype).eval()
     vae_opt.load_state_dict(vae_ref.state_dict(), strict=True)
@@ -183,7 +181,7 @@ def test_hunyuan_vae_cuda_opt_quality_gating_and_accuracy(dtype, use_autocast):
         with use_vae_decode_quality(vae_ref, "exact"):
             ref_exact = vae_ref._decode(z)
 
-        # Run lossless fast path first to ensure subsequent exact call restores layout bit-identically.
+        # Exact mode must restore the original layout after a lossless decode.
         with use_vae_decode_quality(vae_opt, "lossless"):
             opt_lossless = vae_opt._decode(z)
             assert vae_opt.decoder._sgl_channels_last_3d is True
@@ -198,21 +196,8 @@ def test_hunyuan_vae_cuda_opt_quality_gating_and_accuracy(dtype, use_autocast):
 
 
 def test_hunyuan_vae_cuda_opt_wide_head_bmm_attention():
-    """Exercise the SM90+ single-head wide-dim (dim_head > 256) BMM attention path."""
     torch.manual_seed(11)
-    config = HunyuanVAEConfig(
-        arch_config=HunyuanVAEArchConfig(
-            latent_channels=4,
-            block_out_channels=(32, 64, 128, 320),
-            down_block_types=("HunyuanVideoDownBlock3D",) * 4,
-            up_block_types=("HunyuanVideoUpBlock3D",) * 4,
-            layers_per_block=1,
-            norm_num_groups=32,
-            temporal_compression_ratio=4,
-            mid_block_add_attention=True,
-        ),
-        load_encoder=False,
-    )
+    config = _vae_config((32, 64, 128, 320))
     vae_ref = AutoencoderKLHunyuanVideo(config).cuda().half().eval()
     vae_opt = AutoencoderKLHunyuanVideo(config).cuda().half().eval()
     vae_opt.load_state_dict(vae_ref.state_dict(), strict=True)
@@ -233,19 +218,7 @@ def test_hunyuan_vae_cuda_opt_wide_head_bmm_attention():
 
 def test_hunyuan_vae_cuda_opt_preserves_autograd_fallback():
     torch.manual_seed(9)
-    config = HunyuanVAEConfig(
-        arch_config=HunyuanVAEArchConfig(
-            latent_channels=4,
-            block_out_channels=(32, 32, 32, 32),
-            down_block_types=("HunyuanVideoDownBlock3D",) * 4,
-            up_block_types=("HunyuanVideoUpBlock3D",) * 4,
-            layers_per_block=1,
-            norm_num_groups=32,
-            temporal_compression_ratio=4,
-            mid_block_add_attention=False,
-        ),
-        load_encoder=False,
-    )
+    config = _vae_config((32,) * 4, attention=False)
     vae = AutoencoderKLHunyuanVideo(config).cuda().eval()
     vae = maybe_optimize_hunyuan_vae(vae)
     z = torch.randn(1, 4, 2, 4, 4, device="cuda", requires_grad=True)
@@ -257,19 +230,7 @@ def test_hunyuan_vae_cuda_opt_preserves_autograd_fallback():
 
 def test_hunyuan_vae_cuda_opt_falls_back_on_layerwise_offload_hooks():
     torch.manual_seed(11)
-    config = HunyuanVAEConfig(
-        arch_config=HunyuanVAEArchConfig(
-            latent_channels=4,
-            block_out_channels=(32, 32, 32, 32),
-            down_block_types=("HunyuanVideoDownBlock3D",) * 4,
-            up_block_types=("HunyuanVideoUpBlock3D",) * 4,
-            layers_per_block=1,
-            norm_num_groups=32,
-            temporal_compression_ratio=4,
-            mid_block_add_attention=False,
-        ),
-        load_encoder=False,
-    )
+    config = _vae_config((32,) * 4, attention=False)
     vae = AutoencoderKLHunyuanVideo(config).cuda().to(torch.float16).eval()
     vae = maybe_optimize_hunyuan_vae(vae)
     z = torch.randn(1, 4, 2, 4, 4, device="cuda", dtype=torch.float16)
@@ -285,17 +246,13 @@ def test_hunyuan_vae_cuda_opt_falls_back_on_layerwise_offload_hooks():
         target_conv.weight.data = saved_weight
 
     def _post_hook(_mod, _inp, _out):
-        target_conv.weight.data = torch.empty(
-            0, device=saved_weight.device, dtype=saved_weight.dtype
-        )
+        target_conv.weight.data = saved_weight.new_empty(0)
 
     h1 = up0.register_forward_pre_hook(_pre_hook)
     h2 = up0.register_forward_hook(_post_hook)
     try:
-        # Simulate layerwise offload replacing up_block conv weight with a 1D empty placeholder.
-        target_conv.weight.data = torch.empty(
-            0, device=saved_weight.device, dtype=saved_weight.dtype
-        )
+        # Offloaded weights are empty until the block's pre-hook runs.
+        target_conv.weight.data = saved_weight.new_empty(0)
         with torch.inference_mode(), use_vae_fast_path(vae, True):
             out = vae._decode(z)
         assert hook_called
