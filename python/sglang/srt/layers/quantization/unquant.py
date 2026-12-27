@@ -59,6 +59,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_gfx115_supported,
+    is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
     is_mlu,
@@ -107,6 +108,9 @@ def aiter_unquantized_moe_preshuffle_enabled(runner_backend=None) -> bool:
 
 # Only the row-major small-M GEMM has a gfx1250 tuning table.
 _rowmajor_ok = _is_gfx95 or _is_gfx1250
+# gfx942 has row-major launches of its own up to this many rows; the wider ones are gfx950's.
+_is_gfx942 = _is_hip and is_gfx942_supported()
+_GFX942_ROWMAJOR_MAX_M = 32
 
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
@@ -122,7 +126,7 @@ _use_tlx_gemm = _is_gfx95 and envs.SGLANG_USE_TLX_GEMM.get()
 if _use_tlx_gemm:
     from sglang.kernels.ops.gemm import tlx as tlx_gemm
 
-if _rowmajor_ok:
+if _rowmajor_ok or _is_gfx942:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         flydsl_gemm,
         flydsl_gemm_applies,
@@ -1146,7 +1150,7 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             # Remade on every weight load, from the loaded values.
             layer.small_m_tiled_weight = prepare_tiled_weight(layer.weight.data)
         layer.small_m_rowmajor = (
-            _rowmajor_ok
+            (_rowmajor_ok or _is_gfx942)
             and type(layer.weight.data) is torch.Tensor
             and tuple(layer.weight.shape) in _gfx950_rowmajor_weight_shapes
         )
@@ -1178,6 +1182,7 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
         if (
             getattr(layer, "small_m_rowmajor", False)
             and bias is None
+            and not (_is_gfx942 and x.shape[0] > _GFX942_ROWMAJOR_MAX_M)
             and rowmajor_gemm_applies(x, layer.weight)
         ):
             return rowmajor_gemm(x, layer.weight)

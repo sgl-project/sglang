@@ -1,0 +1,97 @@
+"""gfx942's row-major BF16 launches at Muse Spark's TP4 decode shapes (bf16_tiled_small_m_gemm): every launch
+against an FP32 reference, the joint router + pooler GEMM against the separate one, and the linear layers' dispatch."""
+
+import sys
+
+import pytest
+import torch
+
+from sglang.kernels.arch import current_arch
+from sglang.test.ci.ci_register import register_amd_ci
+
+register_amd_ci(est_time=60, stage="base-a-jit-kernel-unit", runner_config="amd")
+
+QKV, O_PROJ, UNPOOLER = (4608, 8192), (8192, 2048), (8192, 4096)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _gfx942_only():
+    hip = current_arch().hip
+    if hip is None or hip.gcn_arch != "gfx942":
+        pytest.skip("requires gfx942")
+
+
+def _bf16(*shape, seed: int, scale: float = 1.0) -> torch.Tensor:
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    return (torch.randn(shape, device="cuda", generator=g) * scale).to(torch.bfloat16)
+
+
+def _error(got: torch.Tensor, want: torch.Tensor) -> float:
+    return float((got.float() - want).norm() / want.norm())
+
+
+@pytest.mark.parametrize(
+    "shape,rows",
+    [(QKV, m) for m in (1, 7, 16, 17, 32)]
+    + [(O_PROJ, m) for m in (1, 7, 16, 17, 32)]
+    + [(UNPOOLER, m) for m in (17, 25, 32)],
+)
+def test_launch_matches_an_fp32_reference(shape, rows):
+    from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
+
+    n, k = shape
+    weight, x = _bf16(n, k, seed=1, scale=0.02), _bf16(rows, k, seed=rows)
+    assert gemm.rowmajor_gemm_applies(x, weight)
+    want = x.float() @ weight.float().T
+    out = gemm.rowmajor_gemm(x, weight)
+    assert out.dtype == torch.bfloat16 and out.shape == (rows, n)
+    assert _error(out, want) < 3e-3  # BF16 rounding of the output
+    partials = gemm.rowmajor_gemm_partials(x, weight)
+    assert partials.shape[0] == gemm.rowmajor_gemm_partials_split(rows, n, k) > 1
+    assert _error(partials.sum(0), want) < 1e-5
+
+
+@pytest.mark.parametrize("rows", [1, 2, 7, 9, 16, 17, 31, 32])
+def test_joint_router_pooler_matches_the_separate_gemms(rows):
+    from sglang.kernels.ops.moe import router_pooler_topk as rp
+
+    g = torch.Generator(device="cuda").manual_seed(3)
+    router = torch.randn((8192, 256), device="cuda", generator=g) * 0.02
+    pooler, x = _bf16(4096, 8192, seed=4, scale=0.02), _bf16(rows, 8192, seed=rows)
+    bias = torch.zeros(256, device="cuda")
+    norm = torch.ones(4096, dtype=torch.bfloat16, device="cuda")
+    packed = rp.pack_joint_router_pooler_weight(router, pooler)
+    assert rp.joint_router_pooler_applies(x, packed)
+    args = bias, norm, 1.0, 1.0, 1e-6
+    scores, ids, y = rp.joint_router_pooler_topk(x, packed, *args)[:3]
+    want_scores, want_ids, want_y = rp.router_pooler_topk(x, router, pooler, *args)[:3]
+    assert torch.equal(ids, want_ids)
+    assert _error(scores, want_scores.float()) < 1e-5
+    assert _error(y, want_y.float()) < 3e-3
+
+
+@pytest.mark.parametrize("shape", [QKV, O_PROJ])
+def test_linear_layers_use_the_launches_up_to_32_rows(shape, monkeypatch):
+    from sglang.srt.layers.quantization import unquant
+
+    monkeypatch.setattr(unquant, "_gfx950_rowmajor_weight_shapes", {shape})
+    calls, run = [], unquant.rowmajor_gemm
+
+    def record(x, weight):
+        calls.append(x.shape[0])
+        return run(x, weight)
+
+    monkeypatch.setattr(unquant, "rowmajor_gemm", record)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(_bf16(*shape, seed=5, scale=0.02), False)
+    method = unquant.UnquantizedLinearMethod()
+    method.process_weights_after_loading(layer)
+    for rows in (1, 32, 33, 64):
+        x = _bf16(rows, shape[1], seed=rows)
+        out = method.apply(layer, x)
+        assert _error(out, x.float() @ layer.weight.float().T) < 3e-3
+    assert calls == [1, 32]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

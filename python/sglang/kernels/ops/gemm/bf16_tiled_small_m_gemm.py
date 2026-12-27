@@ -112,6 +112,19 @@ ROW_MAJOR_ROT = {
 }
 
 
+# gfx942: row-major launches tuned on MI325X at the Muse TP4 decode shapes, up to 32 rows (HBM-resident weights, us
+# with the sum, vs hipBLASLt at 1 / 8 / 16 / 32 rows). Two stages: three do not fit its 64 KiB LDS at most tiles.
+_GFX942_ROW_MAJOR = {
+    # QKV, and the joint pooler + split router (20.1 / 21.6 / 22.5 / 24.1 vs 23.9 / 24.8 / 24.2 / 25.7)
+    (4608, 8192, 16): (64, 64, 8, 4, 2),
+    (4608, 8192, 32): (128, 128, 8, 8, 2),
+    # attention O projection (10.9 / 12.0 / 12.3 / 13.3 vs 13.6 / 13.7 / 13.7 / 14.1)
+    (8192, 2048, 16): (64, 128, 4, 4, 2),
+    (8192, 2048, 32): (64, 256, 2, 8, 2),
+    # MoE unpooler at 17..32 rows (21.8 vs 24.9)
+    (8192, 4096, 32): (64, 128, 4, 8, 2),
+}
+_GFX942_ROW_MAJOR_ROT = {(4608, 8192, 16): 3}
 # gfx1250 (wave32): row-major launches tuned at the Muse TP8 decode / verify shapes (M 8 / 32 / 64 / 128).
 _GFX1250_ROW_MAJOR = {
     (8192, 4096, 16): (64, 256, 1, 4, 3),
@@ -198,12 +211,17 @@ _GFX1250_FLYDSL = {
     ),
 }
 try:
-    if (
-        torch.cuda.is_available()
-        and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
-    ):
+    _arch = (
+        torch.cuda.get_device_properties(0).gcnArchName
+        if torch.cuda.is_available()
+        else ""
+    )
+    if "gfx1250" in _arch:
         ROW_MAJOR.update(_GFX1250_ROW_MAJOR)
         FLYDSL.update(_GFX1250_FLYDSL)
+    elif "gfx942" in _arch:
+        ROW_MAJOR.update(_GFX942_ROW_MAJOR)
+        ROW_MAJOR_ROT.update(_GFX942_ROW_MAJOR_ROT)
 except Exception:
     pass
 
