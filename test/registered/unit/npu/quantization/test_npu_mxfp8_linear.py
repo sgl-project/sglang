@@ -116,13 +116,36 @@ class TestNPUW8A8BlockFP8Linear(CustomTestCase):
         self.assertIs(matmul_call.kwargs["bias"], bias)
         self.assertEqual(matmul_call.kwargs["group_sizes"], (1, 1, 32))
 
-    def test_rejects_noncontiguous_input(self):
+    def test_handles_noncontiguous_input(self):
+        """Flatten non-contiguous inputs via reshape without view errors."""
         input_tensor = torch.randn(2, 3, 128, dtype=torch.bfloat16).transpose(0, 1)
         weight = torch.empty(128, 64, dtype=torch.float8_e4m3fn)
         weight_scale = torch.empty(2, 64, 2, dtype=torch.uint8)
+        quantized = torch.empty(6, 128, dtype=torch.float8_e4m3fn)
+        input_scale = torch.empty(6, 2, 2, dtype=torch.uint8)
+        matmul_output = torch.randn(6, 64, dtype=torch.bfloat16)
 
-        with self.assertRaisesRegex(RuntimeError, "view size is not compatible"):
-            npu_w8a8_mxfp8_linear(input_tensor, weight, [64, 128], weight_scale)
+        npu_ops = MagicMock()
+        npu_ops.dynamic_mx_quant.return_value = (quantized, input_scale)
+        npu_ops.quant_matmul.return_value = matmul_output
+        with patch.multiple(
+            "sglang.srt.hardware_backend.npu.quantization.linear_method_npu",
+            npu_quant_ops=npu_ops,
+            npu_matmul_ops=npu_ops,
+            create=True,
+        ):
+            output = npu_w8a8_mxfp8_linear(
+                input_tensor,
+                weight,
+                [64, 128],
+                weight_scale,
+            )
+
+        self.assertEqual(output.shape, (3, 2, 64))
+        quant_input = npu_ops.dynamic_mx_quant.call_args.args[0]
+        self.assertTrue(quant_input.is_contiguous())
+        self.assertEqual(quant_input.shape, (6, 128))
+        self.assertTrue(torch.equal(quant_input, input_tensor.reshape(-1, 128)))
 
     def test_converts_bias_to_float32(self):
         input_tensor = torch.randn(2, 128, dtype=torch.bfloat16)

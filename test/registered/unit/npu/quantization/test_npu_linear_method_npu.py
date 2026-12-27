@@ -127,11 +127,13 @@ class TestBaseInit(CustomTestCase):
 
 class TestW8A8Int8(CustomTestCase):
     def test_process_weights(self):
+        """Track reciprocal input scale as a non-persistent module buffer."""
         method = lm.NPUW8A8Int8LinearMethod()
-        layer = _layer(
-            weight=SimpleNamespace(data=torch.zeros(2, 4)),
-            input_scale=SimpleNamespace(data=torch.tensor([2.0])),
-            input_offset=SimpleNamespace(data=torch.tensor([3.0])),
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(torch.zeros(2, 4), requires_grad=False)
+        layer.input_scale = torch.nn.Parameter(torch.tensor([2.0]), requires_grad=False)
+        layer.input_offset = torch.nn.Parameter(
+            torch.tensor([3.0]), requires_grad=False
         )
         with (
             patch.object(lu, "npu_format_cast", side_effect=lambda t: t),
@@ -143,11 +145,18 @@ class TestW8A8Int8(CustomTestCase):
             torch.equal(layer.aclnn_input_scale.data, torch.full((4,), 2.0))
         )
         self.assertTrue(
-            torch.equal(layer.aclnn_input_scale_reciprocal.data, torch.full((4,), 0.5))
+            torch.equal(layer.aclnn_input_scale_reciprocal, torch.full((4,), 0.5))
         )
         self.assertTrue(
             torch.equal(layer.aclnn_input_offset.data, torch.full((4,), 3.0))
         )
+        self.assertIn("aclnn_input_scale_reciprocal", dict(layer.named_buffers()))
+        self.assertNotIn("aclnn_input_scale_reciprocal", dict(layer.named_parameters()))
+        self.assertNotIn("aclnn_input_scale_reciprocal", layer.state_dict())
+
+        layer.to(device="meta")
+        self.assertEqual(layer.aclnn_input_scale.device.type, "meta")
+        self.assertEqual(layer.aclnn_input_scale_reciprocal.device.type, "meta")
 
     def test_apply_quantizes(self):
         method = lm.NPUW8A8Int8LinearMethod()

@@ -82,9 +82,10 @@ class NPUW8A8Int8LinearMethod(_NPULinearMethodBase):
             layer.input_scale.data.repeat(expanding_factor).to(device="npu"),
             requires_grad=False,
         )
-        layer.aclnn_input_scale_reciprocal = 1 / torch.nn.Parameter(
-            layer.input_scale.data.repeat(expanding_factor).to(device="npu"),
-            requires_grad=False,
+        layer.register_buffer(
+            "aclnn_input_scale_reciprocal",
+            1 / layer.aclnn_input_scale,
+            persistent=False,
         )
         layer.aclnn_input_offset = torch.nn.Parameter(
             layer.input_offset.data.repeat(expanding_factor).to(device="npu"),
@@ -366,7 +367,7 @@ def npu_w8a8_mxfp8_linear(
         original_dtype = torch.bfloat16
 
     orig_shape = input.shape
-    input_2d = input.view(-1, orig_shape[-1]).contiguous()
+    input_2d = input.reshape(-1, orig_shape[-1]).contiguous()
 
     x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(
         input_2d, dst_type=torch.float8_e4m3fn
