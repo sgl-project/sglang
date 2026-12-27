@@ -61,8 +61,6 @@ def prepare(model):
         return
     if envs.SGLANG_DSPARK_STACKED_CTX_KV.get():
         model._mxfp8_ctx_kv_cache = _stacked_kv(projections)
-    qknr = mono.prepare("draft_qkv", model.layers[0].self_attn.q_norm.weight.device)
-    qknr.warm_up()
     for layer in model.layers:
         attn = layer.self_attn
         mlp = layer.decoder_layer.mlp
@@ -72,16 +70,6 @@ def prepare(model):
         attn.qkv_proj._m31_accepts_prequant = True
         mlp.gate_up_proj._m31_accepts_prequant = True
         mlp.down_proj._m31_accepts_prequant = True
-        if (
-            isinstance(attn.q_norm, GemmaRMSNorm)
-            and isinstance(attn.k_norm, GemmaRMSNorm)
-            and attn.rotary_emb.is_neox_style
-            and attn.rotary_emb.rotary_dim == 64
-            and attn.num_heads == 16
-            and attn.num_kv_heads == 1
-        ):
-            attn._m31_fly_qknr_fn = qknr
-            attn._m31_fly_qknr_cs = attn.rotary_emb.cos_sin_cache_as(torch.bfloat16)
     model._m31_draft_ready = True
 
 
