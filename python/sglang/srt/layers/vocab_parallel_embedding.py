@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
 import torch
+
+from sglang.srt.speculative import h124_glue as _h124_glue
 from torch.nn.parameter import Parameter, UninitializedParameter
 
 from sglang.kernels.ops.embeddings.vocab_parallel_embedding import (
@@ -473,7 +475,15 @@ class VocabParallelEmbedding(torch.nn.Module):
         )
         if self.tp_size == 1:
             with symm_alloc:
-                output_parallel = self.quant_method.embedding(self, input_.long())
+                output_parallel = None
+                if _h124_glue.EMBED and type(self.quant_method).__name__ == "UnquantizedEmbeddingMethod":
+                    output_parallel = _h124_glue.embed(
+                        self.weight,
+                        input_,
+                        lambda shape, dtype: torch.empty(shape, dtype=dtype, device=input_.device),
+                    )
+                if output_parallel is None:
+                    output_parallel = self.quant_method.embedding(self, input_.long())
             if self.output_dtype is not None:
                 output_parallel = output_parallel.to(self.output_dtype)
             return output_parallel
