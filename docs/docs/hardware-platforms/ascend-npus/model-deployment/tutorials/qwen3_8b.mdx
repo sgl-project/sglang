@@ -123,8 +123,8 @@ docker exec -it "$NAME" bash
 ```
 
 <Tip>
-- If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
-  container, for example: `-v /path/to/models:/models`.
+If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
+container, for example: `-v /path/to/models:/models`.
 </Tip>
 
 ## Online service deployment
@@ -145,7 +145,7 @@ MODEL_PATH=/path/to/Qwen3-8B
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \

@@ -88,8 +88,8 @@ sgl-eval run gpqa \\
   ],
 
   dockerImages: {
-    h200: "lmsysorg/sglang:dev",
-    b200: "lmsysorg/sglang:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang-nightly:dev",
   },
 
   github: {

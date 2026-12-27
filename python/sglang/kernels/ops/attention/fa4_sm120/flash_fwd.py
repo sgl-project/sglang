@@ -35,37 +35,43 @@ from sglang.kernels.ops.attention.fa4_sm120.policy import (
 from sglang.kernels.ops.attention.fa4_sm120.scheduler import (
     Sm120UniformBatchScheduler,
 )
-from sglang.kernels.ops.attention.flash_attn.cute import pipeline as pipeline_custom
-from sglang.kernels.ops.attention.flash_attn.cute import utils
-from sglang.kernels.ops.attention.flash_attn.cute.block_info import BlockInfo
-from sglang.kernels.ops.attention.flash_attn.cute.block_sparsity import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy import (
+    pipeline as pipeline_custom,
+)
+from sglang.kernels.ops.attention.flash_attn.cute_legacy import (
+    utils,
+)
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.block_info import BlockInfo
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.block_sparsity import (
     BlockSparseTensors,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.cute_dsl_utils import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.cute_dsl_utils import (
     assume_tensor_aligned,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.flash_fwd import (
     FlashAttentionForwardBase,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.mask import AttentionMask
-from sglang.kernels.ops.attention.flash_attn.cute.named_barrier import NamedBarrierFwd
-from sglang.kernels.ops.attention.flash_attn.cute.pack_gqa import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.mask import AttentionMask
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.named_barrier import (
+    NamedBarrierFwd,
+)
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.pack_gqa import (
     PackGQA,
     pack_gqa_layout,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.seqlen_info import SeqlenInfoQK
-from sglang.kernels.ops.attention.flash_attn.cute.softmax import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.seqlen_info import SeqlenInfoQK
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.softmax import (
     Softmax,
     apply_score_mod_inner,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.tile_scheduler import (
     SchedulingMode,
     SingleTileScheduler,
     SingleTileVarlenScheduler,
     TileSchedulerArguments,
     TileSchedulerProtocol,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.utils import AuxData
 
 
 class FlashAttentionForwardSm120(FlashAttentionForwardBase):
@@ -98,8 +104,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
         if has_bias:
             assert not self._uses_split_pv_warps()
             assert self.tile_n == 128
-            assert 0 < bias_block_size <= self.tile_m
-            assert bias_block_size % 8 == 0
+            # The ldmatrix bias load is tiled over the whole score tile.
+            assert bias_block_size == self.tile_m
             assert rel_extent_padded >= 128
             assert rel_extent_padded % 128 == 0
         self.bias_n_max = rel_extent_padded // self.tile_n if has_bias else 0
@@ -1372,10 +1378,9 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             smem=SharedStorage.size_in_bytes(),
             stream=stream,
             min_blocks_per_mp=1,
-            # The immediately preceding ShearingBias grid releases this
-            # dependent launch before all of its CTAs have retired. Bias
-            # readers synchronize before their first TMA issue below; the
-            # remaining kernel prologue can overlap the tail of the shear.
+            # With a bias, the grid that writes it may release this dependent
+            # launch early: bias readers synchronize before their first TMA
+            # issue below. No caller in this tree passes a bias to this kernel.
             use_pdl=self.has_bias,
         )
 
@@ -2880,6 +2885,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                 smem_thr_copy_q,
                 smem_thr_copy_k,
             )
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         pipeline_k.consumer_release(k_state)
         k_state.advance()
 
@@ -3064,6 +3071,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             sV[None, None, v_state.index],
             smem_thr_copy_v,
         )
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         pipeline_v.consumer_release(v_state)
         v_state.advance()
         return v_state, p_state
@@ -3381,6 +3390,11 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                     smem_store_atom_P, tiled_mma_qk
                 ).get_slice(tidx)
                 tPsP_store = smem_thr_store_P.partition_D(sP)
+            if const_expr(self.has_bias):
+                smem_thr_copy_bias = cute.make_tiled_copy_C(
+                    smem_copy_atom_QK, tiled_mma_qk
+                ).get_slice(tidx)
+                tSsBias = smem_thr_copy_bias.partition_S(sBias)
 
         if const_expr(not split_pv_warps or is_qk_owner):
             gmem_thr_copy_Q = gmem_tiled_copy_Q.get_slice(tidx)
@@ -3517,6 +3531,10 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                         sQ=sQ,
                         sK=sK,
                         sV=sV,
+                        smem_thr_copy_bias=(
+                            smem_thr_copy_bias if const_expr(self.has_bias) else None
+                        ),
+                        tSsBias=tSsBias if const_expr(self.has_bias) else None,
                     )
                 mask = AttentionMask(
                     self.tile_m,
@@ -4284,8 +4302,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
     def apply_sheared_bias(
         self,
         acc_S: cute.Tensor,
-        thr_mma_qk: cute.TiledMma,
-        sBias: cute.Tensor,
+        smem_thr_copy_bias: cute.TiledCopy,
+        tSsBias: cute.Tensor,
         pipeline_bias: PipelineAsync,
         consumer_state: PipelineState,
         base_softmax_scale: Float32,
@@ -4295,19 +4313,15 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
         if apply_bias:
             bias_wait_token = pipeline_bias.consumer_try_wait(consumer_state)
             pipeline_bias.consumer_wait(consumer_state, bias_wait_token)
-            cS = cute.make_identity_tensor((self.tile_m, self.tile_n))
-            tScS = thr_mma_qk.partition_C(cS)
+            tSrBias = cute.make_fragment_like(acc_S, self.dtype)
+            cute.copy(
+                smem_thr_copy_bias,
+                tSsBias[None, None, None, consumer_state.index],
+                smem_thr_copy_bias.retile(tSrBias),
+            )
             for i in cutlass.range(cute.size(acc_S.shape), unroll_full=True):
-                row = tScS[i][0]
-                col = tScS[i][1]
                 acc_S[i] = acc_S[i] * base_softmax_scale
-                if (
-                    const_expr(self.bias_block_size == self.tile_m)
-                    or row < self.bias_block_size
-                ):
-                    acc_S[i] = acc_S[i] + sBias[row, col, consumer_state.index].to(
-                        self.qk_acc_dtype
-                    )
+                acc_S[i] = acc_S[i] + tSrBias[i].to(self.qk_acc_dtype)
             pipeline_bias.consumer_release(consumer_state)
         else:
             for i in cutlass.range(cute.size(acc_S.shape), unroll_full=True):
@@ -4353,13 +4367,18 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             smem_copy_params.smem_thr_copy_Q,
             smem_copy_params.smem_thr_copy_K,
         )
+        # Only TMA-loaded stages need the proxy fence; with cp.async paged K/V
+        # every consumer thread arrives itself.
+        if const_expr(not self.paged_kv or self.paged_tma):
+            cute.arch.fence_view_async_shared()
+            cute.arch.sync_warp()
         pipeline_k.consumer_release(consumer_state)
 
         if const_expr(self.has_bias):
             self.apply_sheared_bias(
                 acc_S,
-                mma_params.thr_mma_qk,
-                sBias,
+                smem_copy_params.smem_thr_copy_bias,
+                smem_copy_params.tSsBias,
                 pipeline_bias,
                 consumer_state,
                 base_softmax_scale,
@@ -4399,6 +4418,9 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             smem_copy_params.sV[None, None, consumer_state.index],
             smem_copy_params.smem_thr_copy_V,
         )
+        if const_expr(not self.paged_kv or self.paged_tma):
+            cute.arch.fence_view_async_shared()
+            cute.arch.sync_warp()
         pipeline_v.consumer_release(consumer_state)
         consumer_state.advance()
         return consumer_state
