@@ -193,11 +193,8 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
             # the steady-state speedup crossover; still run Ulysses over the CFG
             # ranks during warmup so IPC-a2a JIT, peer handles, and non-main-rank
             # stage-2 kernels compile before the first serving request.
-            is_warmup = bool(reqs) and all(
-                getattr(req, "is_warmup", False) for req in reqs
-            )
             if tokens // cfg_sp_group.world_size >= CFG_SP_MIN_TOKENS_PER_RANK or (
-                is_warmup and tokens >= cfg_sp_group.world_size
+                tokens >= cfg_sp_group.world_size and all(req.is_warmup for req in reqs)
             ):
                 return StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS
         return self.parallelism_type

@@ -568,6 +568,7 @@ class LTX2ImageEncodingStage(PipelineStage):
                 safetensors_load_file(weights_path), strict=True, assign=True
             )
         encoder._sglang_encoder_dir = encoder_dir
+        encoder._sglang_warmed_shapes = set()
         self._condition_image_encoder = encoder
         self._condition_image_encoder_dir = encoder_dir
         if self._pipeline is not None:
@@ -753,24 +754,16 @@ class LTX2ImageEncodingStage(PipelineStage):
         without modifying ``batch`` so T2V graph signatures remain untouched."""
         if not self._ensure_condition_image_encoder(server_args):
             return
-        if self._condition_image_encoder is None:
-            return
-        height = int(getattr(batch, "height", 0) or 0)
-        width = int(getattr(batch, "width", 0) or 0)
+        height, width = int(batch.height or 0), int(batch.width or 0)
         if height <= 0 or width <= 0:
             return
         shape_key = (height, width)
-        warmed = getattr(self._condition_image_encoder, "_sglang_warmed_shapes", None)
-        if warmed is None:
-            warmed = set()
-            self._condition_image_encoder._sglang_warmed_shapes = warmed
+        warmed = self._condition_image_encoder._sglang_warmed_shapes
         if shape_key in warmed:
             return
         device = get_local_torch_device()
         encode_dtype = (
-            batch.latents.dtype
-            if isinstance(getattr(batch, "latents", None), torch.Tensor)
-            else torch.bfloat16
+            batch.latents.dtype if batch.latents is not None else torch.bfloat16
         )
         with self.use_declared_component(
             component_name="condition_image_encoder",
@@ -784,13 +777,13 @@ class LTX2ImageEncodingStage(PipelineStage):
             dummy = torch.zeros(
                 (1, 3, 1, height, width), device=device, dtype=encode_dtype
             )
-            _ = self._condition_encode(dummy, server_args)
+            self._condition_encode(dummy, server_args)
             warmed.add(shape_key)
 
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         if batch.image_path is None:
-            if getattr(batch, "is_warmup", False):
+            if batch.is_warmup:
                 self._prewarm_condition_encoder_for_warmup(batch, server_args)
             return batch
         image_paths = self._normalize_ltx2_image_paths(batch.image_path)

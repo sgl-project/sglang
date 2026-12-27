@@ -1250,7 +1250,7 @@ class LTX2DenoisingStage(DenoisingStage):
                 batch_size, int(latent_model_input.shape[1]), 1
             )
         elif use_ltx23_two_stage_prompt_timestep:
-            if getattr(server_args, "enable_breakable_cuda_graph", False) is True:
+            if server_args.enable_breakable_cuda_graph:
                 # Keep T2V and TI2V video timestep shapes identical ([B, S])
                 # under BCG so TI2V requests hit the graphs captured during
                 # T2V server warmup instead of falling back to eager.
@@ -2176,9 +2176,10 @@ class LTX2DenoisingStage(DenoisingStage):
         # Under BCG + lossless quality, batch TI2V stage-1 guidance passes
         # identically to T2V so TI2V replays the captured 1-segment graph
         # instead of missing BCG and falling back to eager split passes.
-        bcg_batch_ti2v_stage1 = getattr(
-            server_args, "enable_breakable_cuda_graph", False
-        ) is True and quality_allows(batch.quality, "lossless")
+        bcg_batch_ti2v_stage1 = (
+            server_args.enable_breakable_cuda_graph
+            and quality_allows(batch.quality, "lossless")
+        )
         use_split_stage1_guided_passes = (
             server_args.pipeline_class_name == "LTX2TwoStageHQPipeline"
             or use_legacy_exact_passes

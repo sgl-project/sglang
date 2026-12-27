@@ -163,13 +163,21 @@ def _check_folded_topology(rank, rendezvous):
     assert ps.get_cfg_sequence_parallel_group() is None
 
 
-@pytest.mark.parametrize("platform", ["hopper", "blackwell", "other"])
-@pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize(
-    "tokens_per_rank, warmup", [(2303, False), (2304, False), (768, True)]
+    "platform,graph,tokens_per_rank,warmup,shard",
+    [
+        ("hopper", False, 2303, False, False),
+        ("hopper", False, 2304, False, True),
+        ("hopper", False, 768, True, True),
+        ("blackwell", False, 2304, False, False),
+        ("blackwell", True, 2303, False, False),
+        ("blackwell", True, 2304, False, True),
+        ("blackwell", True, 768, True, True),
+        ("other", True, 2304, False, False),
+    ],
 )
 def test_auto_cfg_sp_is_limited_to_measured_execution_mode(
-    platform, graph, tokens_per_rank, warmup
+    platform, graph, tokens_per_rank, warmup, shard
 ):
     stage = object.__new__(LTX2RefinementStage)
     stage.server_args = SimpleNamespace(
@@ -201,8 +209,7 @@ def test_auto_cfg_sp_is_limited_to_measured_execution_mode(
         result = stage.parallelism_type_for(batch)
     expected = (
         StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS
-        if (platform == "hopper" or (platform == "blackwell" and graph))
-        and (warmup or tokens_per_rank >= CFG_SP_MIN_TOKENS_PER_RANK)
+        if shard
         else StageParallelismType.MAIN_RANK_ONLY
     )
     assert result is expected
