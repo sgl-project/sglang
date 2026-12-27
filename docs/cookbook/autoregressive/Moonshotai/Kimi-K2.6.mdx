@@ -3,7 +3,10 @@ title: Kimi-K2.6
 metatags:
     description: "Deploy Kimi-K2.6 native multimodal agentic model with SGLang - reasoning, tool calling, and multimodal capabilities."
 modalities: [text]
+capabilities: [vlm, mllm, vqa, moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## 1. Model Introduction
 
@@ -85,9 +88,10 @@ Refer to the [official SGLang installation guide](../../../docs/get-started/inst
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, deployment strategy, and capabilities.
 
-import { KimiK26Deployment } from '/src/snippets/autoregressive/kimi-k26-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/moonshotai/kimi-k26.jsx";
 
-<KimiK26Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -134,7 +138,7 @@ curl http://127.0.0.1:30000/v1/chat/completions \
 Benchmark the co-located shape (random dataset, 3.5k input / 1.5k output, concurrency 64):
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -188,7 +192,7 @@ Measured on one Atlas 800I A3 server (16 dies, W4A8 + EAGLE3, `--mem-fraction-st
 Benchmark the PD shape against the router (random dataset, 64k input / 1.5k output, long-context throughput):
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -232,7 +236,7 @@ In offline environments, pass `--tokenizer <local model path>` and `--dataset-pa
 </Info>
 
 <Info>
-A single-script variant of the PD shape that starts both roles and auto-detects the local node's role from its IP address is available in [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/kimi_k2_6#kimi-k2-6-w4a8-1p1d-16p-in64k-out1k5-100ms), which also covers the 128k-context and 90%-prefix-cache variants.
+A single-script variant of the PD shape that starts both roles and auto-detects the local node's role from its IP address is available in [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/kimi_k2_6#kimi-k2-6-w4a8-1p1d-16cards-in64k-out1k5-100ms), which also covers the 128k-context and 90%-prefix-cache variants.
 </Info>
 
 ## 4. Model Invocation
@@ -976,7 +980,7 @@ sglang serve \
 - Low Concurrency
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model moonshotai/Kimi-K2.6 \
   --dataset-name random \
@@ -1030,7 +1034,7 @@ Max ITL (ms):                            29.38
 - Medium Concurrency (Balanced)
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model moonshotai/Kimi-K2.6 \
   --dataset-name random \
@@ -1084,7 +1088,7 @@ Max ITL (ms):                            655.61
 - High Concurrency (Throughput-Optimized)
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model moonshotai/Kimi-K2.6 \
   --dataset-name random \
@@ -1140,7 +1144,7 @@ Max ITL (ms):                            3118.59
 - Low Concurrency
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model moonshotai/Kimi-K2.6 \
   --dataset-name random \
@@ -1194,7 +1198,7 @@ Max ITL (ms):                            45.22
 - Medium Concurrency
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model moonshotai/Kimi-K2.6 \
   --dataset-name random \
@@ -1250,7 +1254,7 @@ Max ITL (ms):                            272.05
 - Low Concurrency
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model moonshotai/Kimi-K2.6 \
   --dataset-name random \
@@ -1304,7 +1308,7 @@ Max ITL (ms):                            62.70
 - Medium Concurrency
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model moonshotai/Kimi-K2.6 \
   --dataset-name random \
@@ -1358,7 +1362,7 @@ Max ITL (ms):                            6540.24
 - High Concurrency
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model moonshotai/Kimi-K2.6 \
   --dataset-name random \
@@ -1447,7 +1451,7 @@ sglang serve \
 - **Benchmark Command:**
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model moonshotai/Kimi-K2.6 \
   --dataset-name random \
@@ -1503,7 +1507,7 @@ Max ITL (ms):                            36.92
 - Medium Concurrency (Balanced)
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model moonshotai/Kimi-K2.6 \
   --dataset-name random \

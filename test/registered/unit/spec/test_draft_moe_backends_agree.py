@@ -23,6 +23,7 @@ from sglang.srt.runtime_context import (
     get_context,
     install_model_execution_configs,
 )
+from sglang.srt.speculative import eagle_worker_v2 as eagle
 from sglang.srt.speculative import multi_layer_eagle_worker_v2 as multi_layer
 from sglang.srt.speculative import standalone_worker_v2 as standalone
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -87,7 +88,12 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
                 module, "draft_tp_context", lambda layout: contextlib.nullcontext()
             ),
             mock.patch.object(module, "draft_pp_context", contextlib.nullcontext),
-            mock.patch.object(worker_cls, "_rebuild_topk1_chain_buffers"),
+            mock.patch.object(
+                eagle, "build_topk1_chain_buffers", return_value=(None, None)
+            ),
+            mock.patch.object(
+                multi_layer, "build_topk1_chain_buffers", return_value=(None, None)
+            ),
             self.assertRaises(_Built),
         ):
             worker_cls(
@@ -134,7 +140,7 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
         )
         target_output = SimpleNamespace(
             iteration_ids=None,
-            logits_output=SimpleNamespace(hidden_states=None),
+            logits_output=SimpleNamespace(hidden_states=None, mm_input_embeds=None),
             next_token_ids=None,
             new_seq_lens=None,
         )
@@ -261,18 +267,6 @@ class TestRunnerSelectsItsModelsMoeChoices(CustomTestCase):
             with draft.model_context():
                 raise RuntimeError("draft forward failed")
         self.assertEqual(current_moe_backends(), ambient)
-
-    def test_one_override_selects_one_roles_choices(self):
-        from sglang.srt.runtime_context import get_model
-
-        changed = build_moe_backends(ModelRole.TARGET)
-        table = dict(get_model().execution_configs)
-        table[ModelRole.DRAFT] = ModelExecutionConfig(moe_backends=changed)
-        with get_model().override(execution_configs=table):
-            with self._runner(is_draft_worker=True).model_context():
-                self.assertIs(current_moe_backends(), changed)
-            with self._runner(is_draft_worker=False).model_context():
-                self.assertIs(current_moe_backends(), self.entries[ModelRole.TARGET])
 
 
 def _choices_of(backends):

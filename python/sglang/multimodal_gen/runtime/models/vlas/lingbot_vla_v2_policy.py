@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -25,6 +26,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
     ROBOTWIN_SUBDIR,
     local_checkpoint_layout,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import normalize_quality
 from sglang.multimodal_gen.runtime.loader.utils import initialize_model
 from sglang.multimodal_gen.runtime.models.vlas.lingbot_vla_v2_core import (
     ActionModel,
@@ -199,19 +201,15 @@ class LingbotVlaV2Policy(nn.Module):
         )
         config._attn_implementation = "eager"
         config.text_config.dtype = config.vision_config.dtype = dtype
-        expert = _expert_config(recipe)
-        if (
-            not robotwin
-            and torch.device(device).type == "cuda"
-            and torch.version.cuda is not None
-        ):
+        expert = replace(_expert_config(recipe), is_robotwin=robotwin)
+        if torch.device(device).type == "cuda" and torch.version.cuda is not None:
             platform = PlatformInfo("cuda", *torch.cuda.get_device_capability(device))
             expert = replace(
                 expert,
                 release_cuda_experts=select_kernel(
                     "diffusion.lingbot_vla_routed_experts"
                 ).is_available(platform),
-                release_cuda_norm=True,
+                release_cuda_norm=not robotwin,
             )
         with torch.inference_mode(False):
             # Construct the RoPE buffers on CPU before assigning the original shards.
@@ -227,9 +225,6 @@ class LingbotVlaV2Policy(nn.Module):
             )
             _load_weights(model, weights_dir, dtype=dtype, device=device)
         if torch.device(device).type == "cuda":
-            if robotwin:
-                for layer in model.action_model.layers:
-                    layer.mlp.use_batched_experts = True
             if enable_action_cuda_graph and (robotwin or expert.release_cuda_experts):
                 from sglang.multimodal_gen.runtime.vla.cuda_graph import (
                     VLATensorGraphRunner,
@@ -243,9 +238,13 @@ class LingbotVlaV2Policy(nn.Module):
                 )
         return model.requires_grad_(False).eval()
 
-    def _denoise_ten_steps(self, state, noise, mask, offset, *cache):
+    def _denoise_ten_steps(
+        self, state, noise, mask, offset, *cache, quality="lossless"
+    ):
         kv = zip(cache[::2], cache[1::2], strict=True)
-        return (self.action_model(state, noise, (tuple(kv), mask, offset), 10),)
+        return (
+            self.action_model(state, noise, (tuple(kv), mask, offset), 10, quality),
+        )
 
     @torch.inference_mode()
     def predict(
@@ -255,18 +254,27 @@ class LingbotVlaV2Policy(nn.Module):
         noise,
         seed: int,
         num_steps: int,
+        quality: str = "lossless",
         enable_cuda_graph: bool = True,
     ) -> torch.Tensor:
         return self._predict(
             observation,
             self._noise(noise, seed)[None],
             num_steps,
+            quality,
             self.action_graph if enable_cuda_graph else None,
         )[0]
 
     @torch.inference_mode()
     def predict_grouped(
-        self, observations, noises, seeds, num_steps, *, enable_cuda_graph=True
+        self,
+        observations,
+        noises,
+        seeds,
+        num_steps,
+        *,
+        quality="lossless",
+        enable_cuda_graph=True,
     ):
         observation = {
             k: torch.cat([obs[k] for obs in observations]) for k in observations[0]
@@ -280,7 +288,7 @@ class LingbotVlaV2Policy(nn.Module):
             if enable_cuda_graph and len(seeds) in (2, 4)
             else None
         )
-        return self._predict(observation, noise, num_steps, graph)
+        return self._predict(observation, noise, num_steps, quality, graph)
 
     def _noise(self, noise, seed):
         dtype = self.action_model.state_proj.weight.dtype
@@ -302,9 +310,10 @@ class LingbotVlaV2Policy(nn.Module):
             noise = noise.to(self.device)
         return noise
 
-    def _predict(self, observation, noise, num_steps, graph):
+    def _predict(self, observation, noise, num_steps, quality, graph):
         if type(num_steps) is not int or num_steps < 1:
             raise ValueError("num_steps must be a positive integer")
+        quality = normalize_quality(quality)
         dtype = noise.dtype
         with torch.autocast(self.device.type, enabled=False):
             obs = {
@@ -315,7 +324,7 @@ class LingbotVlaV2Policy(nn.Module):
                 for k, v in observation.items()
             }
             state = obs.pop("state")
-            prefix = self.prefix_model(**obs)
+            prefix = self.prefix_model(**obs, quality=quality)
             if graph is not None and num_steps == 10:
                 kv, mask, offset = prefix
                 inputs = (
@@ -325,8 +334,9 @@ class LingbotVlaV2Policy(nn.Module):
                     offset,
                     *(t for pair in kv for t in pair),
                 )
+                denoise = partial(self._denoise_ten_steps, quality=quality)
                 # Graph replay overwrites its output. Own the returned action chunk.
-                actions = graph.run(self._denoise_ten_steps, inputs)[0].clone()
+                actions = graph.run(denoise, inputs, key=quality)[0].clone()
             else:
-                actions = self.action_model(state, noise, prefix, num_steps)
+                actions = self.action_model(state, noise, prefix, num_steps, quality)
         return actions

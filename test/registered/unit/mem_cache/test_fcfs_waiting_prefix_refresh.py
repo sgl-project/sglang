@@ -5,7 +5,7 @@ from array import array
 import torch
 
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.schedule_policy import SchedulePolicy
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -82,11 +82,11 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
             ServerArgs(model_path="dummy", radix_eviction_policy=eviction_policy),
             role="test",
         )
-        policy = SchedulePolicy("fcfs", cache, False, False, False)
-        queue = policy.calc_priority(queue)
+        planner = SchedulePlanner("fcfs", cache, False, False, False)
+        queue = planner.calc_priority(queue)
         if touch_newer:
             cache.touch_prefix(RadixKey(array("q", NEWER_PREFIX)))
-            queue = policy.calc_priority(queue)
+            queue = planner.calc_priority(queue)
         cache.evict(EvictParams(num_tokens=len(OLDER_PREFIX)))
         return [
             cache.match_prefix(
