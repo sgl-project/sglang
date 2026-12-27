@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for FLUX.1 DiT fusions, packed QKV, and 1-segment BCG capture."""
 
 import pytest
 import torch
@@ -41,6 +40,11 @@ def _init_module_weights(module: nn.Module, seed: int = 0) -> None:
                 nn.init.normal_(param, mean=0.0, std=0.01)
 
 
+def _quality(level):
+    req = Req(prompt="t", height=64, width=64, quality=level)
+    return set_forward_context(0, attn_metadata=None, forward_batch=req)
+
+
 def _mini_flux_config() -> FluxConfig:
     cfg = FluxConfig()
     cfg.arch_config.num_layers = 2
@@ -54,19 +58,6 @@ def _mini_flux_config() -> FluxConfig:
     cfg.arch_config.guidance_embeds = True
     cfg.arch_config.axes_dims_rope = (16, 24, 24)
     return cfg
-
-
-def test_flux_attention_enables_capture_dense_attention():
-    attn = FluxAttention(
-        query_dim=256,
-        num_heads=4,
-        dim_head=64,
-        bias=True,
-        out_dim=256,
-        added_kv_proj_dim=256,
-        pre_only=False,
-    )
-    assert attn.attn.capture_dense_attention is True
 
 
 def test_get_or_pack_rows_zero_copy_and_guards():
@@ -90,20 +81,17 @@ def test_get_or_pack_rows_zero_copy_and_guards():
     assert b_cat is not None and b_cat.shape == (384,)
     assert torch.equal(w_cat, torch.cat(orig_w, dim=0))
     assert torch.equal(b_cat, torch.cat(orig_b, dim=0))
-    # Individual layer parameters share the exact packed backing storage.
     assert rows_of_one_buffer([layer.weight.data for layer in layers]) is not None
     for layer, w0, b0 in zip(layers, orig_w, orig_b):
         assert torch.equal(layer.weight.data, w0)
         assert torch.equal(layer.bias.data, b0)
 
-    # Hook guard disables packing.
     handle = layers[0].register_forward_hook(lambda m, i, o: o)
     try:
         assert _get_or_pack_rows(layers, device) is None
     finally:
         handle.remove()
 
-    # Non-ColumnParallelLinear guard disables packing.
     plain = (nn.Linear(128, 128).to(device=device, dtype=torch.bfloat16),)
     assert _get_or_pack_rows(plain, device) is None
 
@@ -124,6 +112,7 @@ def test_double_block_prejoined_qkv_and_batch2_fallback():
         .to(device=device, dtype=dtype)
         .eval()
     )
+    assert attn.attn.capture_dense_attention is True
     _init_module_weights(attn, seed=20)
 
     for bsz in (1, 2):
@@ -134,16 +123,12 @@ def test_double_block_prejoined_qkv_and_batch2_fallback():
         sin = torch.randn(txt_s + img_s, 32, device=device, dtype=torch.float32)
         freqs = (cos, sin)
 
-        req_exact = Req(prompt="t", height=64, width=64, quality="exact")
-        req_lossless = Req(prompt="t", height=64, width=64, quality="lossless")
-
         with torch.no_grad():
-            with set_forward_context(0, attn_metadata=None, forward_batch=req_exact):
+            with _quality("exact"):
                 ex_img, ex_txt = attn(x, encoder_hidden_states=e, freqs_cis=freqs)
-            with set_forward_context(0, attn_metadata=None, forward_batch=req_lossless):
+            with _quality("lossless"):
                 ls_img, ls_txt = attn(x, encoder_hidden_states=e, freqs_cis=freqs)
-            # Re-verify exact path is bit-exact after packing!
-            with set_forward_context(0, attn_metadata=None, forward_batch=req_exact):
+            with _quality("exact"):
                 ex_img2, ex_txt2 = attn(x, encoder_hidden_states=e, freqs_cis=freqs)
 
         assert torch.equal(ex_img, ex_img2)
@@ -174,11 +159,8 @@ def test_single_block_split_proj_out_and_forward_joined():
     sin = torch.randn(txt_s + img_s, 32, device=device, dtype=torch.float32)
     freqs = (cos, sin)
 
-    req_exact = Req(prompt="t", height=64, width=64, quality="exact")
-    req_lossless = Req(prompt="t", height=64, width=64, quality="lossless")
-
     with torch.no_grad():
-        with set_forward_context(0, attn_metadata=None, forward_batch=req_exact):
+        with _quality("exact"):
             assert not _can_split_single_proj_out(block.proj_out, h)
             e_ref, h_ref = block(h, e, temb, freqs_cis=freqs)
             joined = torch.cat([e, h], dim=1)
@@ -191,7 +173,7 @@ def test_single_block_split_proj_out_and_forward_joined():
             assert torch.equal(j_out[:, :txt_s], e_ref)
             assert torch.equal(j_out[:, txt_s:], h_ref)
 
-        with set_forward_context(0, attn_metadata=None, forward_batch=req_lossless):
+        with _quality("lossless"):
             assert _can_split_single_proj_out(block.proj_out, h)
             e_ls, h_ls = block(h, e, temb, freqs_cis=freqs)
 
@@ -210,16 +192,13 @@ def test_flux_fused_resnorm_guards_and_parity():
     scale = torch.randn(1, 256, device=device, dtype=dtype)
     shift = torch.randn(1, 256, device=device, dtype=dtype)
 
-    req_exact = Req(prompt="t", height=64, width=64, quality="exact")
-    req_lossless = Req(prompt="t", height=64, width=64, quality="lossless")
-
     with torch.no_grad():
-        with set_forward_context(0, attn_metadata=None, forward_batch=req_exact):
+        with _quality("exact"):
             assert (
                 _try_flux_fused_resnorm(residual, x, gate, norm, scale, shift) is None
             )
 
-        with set_forward_context(0, attn_metadata=None, forward_batch=req_lossless):
+        with _quality("lossless"):
             out = _try_flux_fused_resnorm(residual, x, gate, norm, scale, shift)
             assert out is not None
             norm_out, resi_out = out
@@ -259,23 +238,18 @@ def test_mini_flux_transformer_exact_and_lossless_parity():
     sin = torch.randn(txt_s + img_s, 32, device=device, dtype=torch.float32)
     freqs = (cos, sin)
 
-    req_exact = Req(prompt="t", height=64, width=64, quality="exact")
-    req_lossless = Req(prompt="t", height=64, width=64, quality="lossless")
-
     with torch.no_grad():
-        with set_forward_context(0, attn_metadata=None, forward_batch=req_exact):
+        with _quality("exact"):
             out_exact_before = model(h, e, p, t, g, freqs)
 
-        with set_forward_context(0, attn_metadata=None, forward_batch=req_lossless):
+        with _quality("lossless"):
             out_lossless = model(h, e, p, t, g, freqs)
 
-        # After lossless packing, quality="exact" must still be 100% bit-exact!
-        with set_forward_context(0, attn_metadata=None, forward_batch=req_exact):
+        with _quality("exact"):
             out_exact_after = model(h, e, p, t, g, freqs)
 
-        # ControlNet residual fallback path must also work cleanly.
         ctrl_single = [torch.zeros(1, img_s, 256, device=device, dtype=dtype)] * 3
-        with set_forward_context(0, attn_metadata=None, forward_batch=req_exact):
+        with _quality("exact"):
             out_ctrl = model(
                 h, e, p, t, g, freqs, controlnet_single_block_samples=ctrl_single
             )
