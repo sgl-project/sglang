@@ -84,6 +84,9 @@ pub fn continuation_in_reasoning(
     previous_content: &str,
     default_in_reasoning: bool,
 ) -> bool {
+    if reasoning_parser.eq_ignore_ascii_case("qwen4") {
+        return default_in_reasoning && !previous_content.contains("</think>");
+    }
     if let Some(config) = think_config(reasoning_parser) {
         return config.continuation_in_reasoning(previous_content, default_in_reasoning);
     }
@@ -501,9 +504,19 @@ mod tests {
             true
         ));
 
-        // Qwen4 uses combined prompt+continuation inline detection; default passes through.
+        // Qwen4 closes reasoning on `</think>` in previous_content, never reopens on `<think>`.
         assert!(!continuation_in_reasoning("qwen4", "<think>literal", false));
         assert!(continuation_in_reasoning("qwen4", "still", true));
+        assert!(!continuation_in_reasoning(
+            "qwen4",
+            "done</think>answer",
+            true
+        ));
+        assert!(!continuation_in_reasoning(
+            "QWEN4",
+            "done</think>answer",
+            true
+        ));
     }
 
     #[test]
