@@ -613,9 +613,7 @@ def test_moe_fused_gate_expert_map(num_experts: int, map_dtype: torch.dtype) -> 
     expert_map = torch.randperm(num_experts, device=DEVICE, generator=g).to(map_dtype)
     num_non_padded = torch.tensor([53], dtype=torch.int32, device=DEVICE)
 
-    w_ref, i_ref = moe_fused_gate(
-        scores,
-        bias,
+    kwargs = dict(
         topk=topk,
         scoring_func="sqrtsoftplus",
         renormalize=True,
@@ -624,6 +622,7 @@ def test_moe_fused_gate_expert_map(num_experts: int, map_dtype: torch.dtype) -> 
         num_token_non_padded=num_non_padded,
         sqrtsoftplus_log1p=True,
     )
+    w_ref, i_ref = moe_fused_gate(scores, bias, **kwargs)
     expected_i = torch.where(
         i_ref >= 0, expert_map[i_ref.clamp(min=0)].to(torch.int32), -1
     )
@@ -632,17 +631,7 @@ def test_moe_fused_gate_expert_map(num_experts: int, map_dtype: torch.dtype) -> 
 
     packed = torch.empty((M, topk), dtype=torch.int32, device=DEVICE)
     w, i = moe_fused_gate(
-        scores,
-        bias,
-        topk=topk,
-        scoring_func="sqrtsoftplus",
-        renormalize=True,
-        routed_scaling_factor=1.5,
-        apply_routed_scaling_factor_on_output=True,
-        num_token_non_padded=num_non_padded,
-        packed_out=packed,
-        sqrtsoftplus_log1p=True,
-        expert_map=expert_map,
+        scores, bias, packed_out=packed, expert_map=expert_map, **kwargs
     )
     assert torch.equal(w, w_ref)
     assert torch.equal(i, expected_i)
