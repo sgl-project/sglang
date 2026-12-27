@@ -11,14 +11,14 @@ from types import SimpleNamespace
 from sglang.srt.managers.utils import validate_input_length
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 CLS, SEP = 101, 102
 MAX_LEN = 8
 
 
 def _truncate(input_ids, preserve_last_token_id):
-    req = SimpleNamespace(origin_input_ids=list(input_ids))
+    req = SimpleNamespace(origin_input_ids=list(input_ids), bidir_prefix_len=-1)
     error = validate_input_length(
         req, MAX_LEN, True, preserve_last_token_id, is_multimodal=False
     )

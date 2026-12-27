@@ -22,7 +22,7 @@ from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 _REPLICATED = {PoolName.KV, PoolName.INDEXER, PoolName.DRAFT}
 
@@ -222,15 +222,18 @@ class TestOffloadAcks(CustomTestCase):
 
 class TestStorageSharing(CustomTestCase):
     def test_direct_store_receives_attention_dp_rank_for_local_ssd(self):
+        """DP replicas can share a local TP rank but need distinct SSD paths."""
         parallel = SimpleNamespace(tp_size=4, attn_dp_enabled=True, attn_dp_rank=3)
         params = MagicMock(pp_rank=0, pp_size=1, attn_cp_rank=0, attn_cp_size=1)
-        pool_group = SimpleNamespace(entry_map={}, num_layers=1, rank_replicated=True)
+        pool_group = SimpleNamespace(num_layers=1, rank_replicated=True)
+        layout = SimpleNamespace(entries={}, head_group_num=1, model_name="test")
         with (
             patch.object(mooncake_direct_linker, "get_parallel", return_value=parallel),
+            patch.object(torch.distributed, "is_initialized", return_value=False),
             patch.object(
                 mooncake_direct_linker,
-                "get_model",
-                return_value=SimpleNamespace(model_path="test"),
+                "build_linker_storage_layout",
+                return_value=layout,
             ),
             patch.object(
                 mooncake_direct_linker,

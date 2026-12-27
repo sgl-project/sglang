@@ -4,11 +4,12 @@ description: "Deploy ERNIE-Image and ERNIE-Image-Turbo with SGLang Diffusion."
 metatags:
     description: "Deploy ERNIE-Image and ERNIE-Image-Turbo with SGLang Diffusion."
 modalities: [image]
+use_cases: [image-generation]
+capabilities: [t2i]
+highlights: ["standard + Turbo", "Ulysses SP"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "standard + Turbo", "Ulysses SP"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>standard + Turbo</span><span>Ulysses SP</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/baidu/ernie-image.jsx';
