@@ -157,6 +157,9 @@ class TestDFlashPDDraftKV(CustomTestCase):
                     self.assertEqual(
                         args.state_data_ptrs, [[22], [33]] if enabled else [[22]]
                     )
+                    self.assertEqual(
+                        args.state_window_tails, [2048, 2048] if enabled else [None]
+                    )
                     # At this page boundary, omitting one draft token loses a whole page.
                     tails = storage.window_tails(4095, keep_insert_boundary=False)
                     self.assertEqual(tails["swa"], 2175 if enabled else 2047)
