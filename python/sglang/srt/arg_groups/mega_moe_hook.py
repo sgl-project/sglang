@@ -17,7 +17,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     num_dp_ranks_of,
 )
-from sglang.srt.utils.common import ceil_align, parse_connector_type
+from sglang.srt.utils.common import ceil_align, ceil_div, parse_connector_type
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +98,14 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     if sm90_mxfp4 or mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
-        validate_mega_moe_token_budget(server_args, model_arch, sm90_mxfp4=sm90_mxfp4)
+        from sglang.srt.configs.hybrid_arch import mambaish_config
+
+        validate_mega_moe_token_budget(
+            server_args,
+            model_arch,
+            has_state_cache=mambaish_config(model_config) is not None,
+            sm90_mxfp4=sm90_mxfp4,
+        )
 
 
 # An automatically sized request pool holds at most this many requests per
@@ -116,16 +123,115 @@ def _requests_per_rank(cfg, max_running_requests: int) -> int:
     )
 
 
-def mega_moe_decode_tokens_per_rank(cfg) -> int:
+def _mamba_slots_per_request(cfg) -> int:
+    """Mirror unified StateSlotStrategy or static KVCacheConfigurator._calculate_mamba_ratio."""
+    from sglang.srt.arg_groups.model_override_base import (
+        decode_state_free_radix_of,
+        launches_before_result_of,
+        mamba_extra_buffer_of,
+    )
+    from sglang.srt.arg_groups.overrides import mamba_extra_buffer_lazy_of
+    from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
+
+    extra_buffer = mamba_extra_buffer_of(cfg)
+    overlap = launches_before_result_of(cfg)
+    lazy = mamba_extra_buffer_lazy_of(cfg)
+    skip_decode_lock = envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
+    if cfg.enable_unified_memory:
+        from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
+
+        return StateSlotStrategy(
+            radix_cache=not cfg.disable_radix_cache,
+            decode_only=cfg.disaggregation_mode == "decode",
+            extra_buffer=extra_buffer,
+            overlap=overlap,
+            lazy=lazy,
+            skip_decode_lock=skip_decode_lock,
+        ).slots_per_request()
+
+    from sglang.srt.mem_cache.kv_cache_configurator import (
+        MAMBA_CACHE_BASE_RATIO_DROP_ON_SKIP,
+        MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO,
+        MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_BUFFER,
+    )
+
+    if cfg.disable_radix_cache or decode_state_free_radix_of(cfg):
+        return 1
+    if envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.get():
+        if not extra_buffer:
+            return 1
+        return 1 + get_mamba_tracking_slots(
+            extra_buffer=True, overlap=overlap, lazy=lazy
+        )
+    base = MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO - (
+        MAMBA_CACHE_BASE_RATIO_DROP_ON_SKIP if skip_decode_lock else 0
+    )
+    if extra_buffer:
+        additional = get_mamba_tracking_slots(
+            extra_buffer=True, overlap=overlap, lazy=lazy
+        )
+    elif skip_decode_lock:
+        additional = MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_BUFFER
+    else:
+        additional = 0
+    return base + additional
+
+
+def _effective_request_cap(
+    cfg,
+    request_cap: int | None,
+    *,
+    has_state_cache: bool = False,
+) -> int | None:
+    """Clamp a request cap by explicit --max-total-tokens and state-cache limits,
+    matching KVCacheConfigurator."""
+    attn_dp_size = cfg.attn_dp_size
+    max_total_tokens = cfg.max_total_tokens
+    if max_total_tokens is not None and max_total_tokens > 0:
+        kv_cap = max(1, max_total_tokens // 2) * attn_dp_size
+        request_cap = min(request_cap, kv_cap) if request_cap is not None else kv_cap
+    if has_state_cache:
+        max_mamba_cache_size = cfg.max_mamba_cache_size
+        if max_mamba_cache_size is not None and max_mamba_cache_size > 0:
+            per_worker_slots = max_mamba_cache_size // attn_dp_size
+            ratio = _mamba_slots_per_request(cfg)
+            mamba_cap = max(1, per_worker_slots // ratio) * attn_dp_size
+            request_cap = (
+                min(request_cap, mamba_cap) if request_cap is not None else mamba_cap
+            )
+    return request_cap
+
+
+def _max_decode_tokens_per_request(server_args: ServerArgs | None, cfg) -> int:
+    """Largest per-request verify/decode width, accounting for adaptive spec."""
+    if not cfg.speculative_algorithm:
+        return 1
+    max_draft_tokens = None
+    if server_args is not None:
+        from sglang.srt.arg_groups.overrides import max_speculative_num_draft_tokens
+
+        max_draft_tokens = max_speculative_num_draft_tokens(server_args)
+    return max(max_draft_tokens or 1, cfg.speculative_num_draft_tokens or 1)
+
+
+def mega_moe_decode_tokens_per_rank(
+    cfg,
+    *,
+    effective_request_cap: int | None = None,
+    tokens_per_request: int | None = None,
+) -> int:
     cg_config = cfg.cuda_graph_config
     decode_max_bs = (cg_config.decode.max_bs if cg_config is not None else 0) or 0
-    if cfg.max_running_requests is not None:
-        per_rank_requests = _requests_per_rank(cfg, cfg.max_running_requests)
+    if effective_request_cap is None:
+        effective_request_cap = cfg.max_running_requests
+    if effective_request_cap is not None:
+        per_rank_requests = _requests_per_rank(cfg, effective_request_cap)
         decode_max_bs = min(decode_max_bs, per_rank_requests)
-    num_tokens_per_req = (
-        (cfg.speculative_num_draft_tokens or 1) if cfg.speculative_algorithm else 1
-    )
-    return decode_max_bs * num_tokens_per_req
+    if tokens_per_request is None:
+        tokens_per_request = (
+            (cfg.speculative_num_draft_tokens or 1) if cfg.speculative_algorithm else 1
+        )
+    return decode_max_bs * tokens_per_request
 
 
 def flydsl_decode_tokens_per_rank(cfg) -> int | None:
@@ -211,7 +317,9 @@ def _ernie_moe_rows_per_rank(cfg, rows: int, *, sharded: bool) -> int:
     return rows
 
 
-def _eagle_draft_extend_graph_rows(cfg) -> int:
+def _eagle_draft_extend_graph_rows(
+    cfg, *, tokens_per_request: int | None = None
+) -> int:
     """Rows of the largest EAGLE draft-extend graph, 0 when none is captured
     (EAGLEWorkerV2 init_cuda_graphs, get_batch_sizes_to_capture)."""
     decode = cfg.cuda_graph_config.decode if cfg.cuda_graph_config else None
@@ -233,10 +341,14 @@ def _eagle_draft_extend_graph_rows(cfg) -> int:
         if max(decode.bs) > max_requests:
             # The runner captures the request cap in place of the larger buckets.
             largest_bs = max_requests
-    return largest_bs * (cfg.speculative_num_draft_tokens or 1)
+    if tokens_per_request is None:
+        tokens_per_request = cfg.speculative_num_draft_tokens or 1
+    return largest_bs * tokens_per_request
 
 
-def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
+def _ernie_moe_decode_rows_per_rank(
+    cfg, decode_tokens: int, *, tokens_per_request: int | None = None
+) -> int:
     rows = _ernie_moe_rows_per_rank(
         cfg, decode_tokens, sharded=_gathered_buffer_required_of(cfg)
     )
@@ -247,14 +359,60 @@ def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
     ):
         # The draft-extend graph leaves its batch unsharded; eager draft extend shards.
         draft_extend_rows = _ernie_moe_rows_per_rank(
-            cfg, _eagle_draft_extend_graph_rows(cfg), sharded=False
+            cfg,
+            _eagle_draft_extend_graph_rows(cfg, tokens_per_request=tokens_per_request),
+            sharded=False,
         )
         rows = max(rows, draft_extend_rows)
     return rows
 
 
+def _prefill_graph_max_tokens(cfg) -> int:
+    """Largest token bucket the prefill CUDA graph runner will capture."""
+    graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config is not None else None
+    if graph is None or graph.backend == "disabled":
+        return 0
+    return max(graph.bs) if graph.bs else (graph.max_bs or 0)
+
+
+def _sparse_ffn_shards_over_attn_tp(cfg) -> bool:
+    """Whether a layer_boundary sparse FFN slices rows over attention TP.
+
+    Matches ``layer_boundary.layout.batches_are_unpadded``: attention DP always
+    pads and slices over attention TP (even with --disable-attn-tp-gather),
+    while attn_dp_size == 1 leaves rows whole when --disable-attn-tp-gather.
+    """
+    attn_cp_size = cfg.attn_cp_size
+    attn_tp_size = max(cfg.tp_size // cfg.attn_dp_size // attn_cp_size, 1)
+    if attn_cp_size != 1 or attn_tp_size <= 1:
+        return False
+    return cfg.attn_dp_size > 1 or not cfg.disable_attn_tp_gather
+
+
+_MINIMAX_M3_ARCHS = frozenset(
+    {
+        "MiniMaxM3SparseForCausalLM",
+        "MiniMaxM3SparseForConditionalGeneration",
+    }
+)
+
+
+def _decode_bypasses_mega_moe(cfg, model_label: str) -> bool:
+    """True when non-speculative decode returns through another MoE runner
+    instead of calling MegaMoE (MiniMaxM3MoE.trtllm_decode_with_mega_moe)."""
+    return (
+        model_label in _MINIMAX_M3_ARCHS
+        and cfg.moe_runner_backend == "flashinfer_trtllm_routed"
+        and not cfg.speculative_algorithm
+    )
+
+
 def validate_mega_moe_token_budget(
-    server_args: ServerArgs, model_label: str, *, sm90_mxfp4: bool = False
+    server_args: ServerArgs,
+    model_label: str,
+    *,
+    has_state_cache: bool,
+    sm90_mxfp4: bool = False,
 ) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
@@ -265,25 +423,35 @@ def validate_mega_moe_token_budget(
     max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
-    if cfg.disaggregation_mode != "prefill":
+    if cfg.disaggregation_mode != "prefill" and not _decode_bypasses_mega_moe(
+        cfg, model_label
+    ):
+        # DeepseekV4ForCausalLM can fall back to non-mega MoE on eager decode
+        # unless its experts are repacked (e.g. SM90 MXFP4); every other
+        # no-fallback model runs eager decode through MegaMoE too.
+        eager_no_fallback = sm90_mxfp4 or model_label != "DeepseekV4ForCausalLM"
         request_cap = cfg.max_running_requests
-        if (sm90_mxfp4 or model_label == ERNIE5_5_MOE_ARCH) and request_cap is None:
+        if eager_no_fallback and request_cap is None:
             request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
-        decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
-        if request_cap is not None and (
-            sm90_mxfp4
-            or model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH)
-        ):
-            # Repacked experts need the eager batch to fit even past the last graph.
+        request_cap = _effective_request_cap(
+            cfg, request_cap, has_state_cache=has_state_cache
+        )
+        tokens_per_request = _max_decode_tokens_per_request(server_args, cfg)
+        decode_tokens = mega_moe_decode_tokens_per_rank(
+            cfg,
+            effective_request_cap=request_cap,
+            tokens_per_request=tokens_per_request,
+        )
+        if eager_no_fallback and request_cap is not None:
             eager_requests = _requests_per_rank(cfg, request_cap)
-            tokens_per_request = (
-                (cfg.speculative_num_draft_tokens or 1)
-                if cfg.speculative_algorithm
-                else 1
-            )
             decode_tokens = max(decode_tokens, eager_requests * tokens_per_request)
         if model_label == ERNIE5_5_MOE_ARCH:
-            decode_tokens = _ernie_moe_decode_rows_per_rank(cfg, decode_tokens)
+            decode_tokens = _ernie_moe_decode_rows_per_rank(
+                cfg, decode_tokens, tokens_per_request=tokens_per_request
+            )
+        elif _sparse_ffn_shards_over_attn_tp(cfg):
+            attn_tp_size = cfg.tp_size // cfg.attn_dp_size
+            decode_tokens = ceil_div(decode_tokens, attn_tp_size)
         if max_tokens_per_rank < decode_tokens:
             cap_note = ""
             if request_cap is not None:
@@ -301,7 +469,36 @@ def validate_mega_moe_token_budget(
                 "--max-running-requests / --speculative-num-draft-tokens."
             )
     if cfg.disaggregation_mode == "decode":
-        # decode node will skip the check because decode bs is not relevant with --chunk-prefill-size
+        # Decode nodes ignore --chunked-prefill-size, but an explicitly enabled
+        # prefill CUDA graph still captures EXTEND buckets through MegaMoE.
+        prefill_graph_tokens = _prefill_graph_max_tokens(cfg)
+        if prefill_graph_tokens > 0:
+            if cfg.enable_prefill_cp:
+                prefill_graph_rows = ceil_div(prefill_graph_tokens, cfg.attn_cp_size)
+            elif model_label == ERNIE5_5_MOE_ARCH:
+                prefill_graph_rows = _ernie_moe_rows_per_rank(
+                    cfg,
+                    prefill_graph_tokens,
+                    sharded=_gathered_buffer_required_of(cfg),
+                )
+            elif _sparse_ffn_shards_over_attn_tp(cfg):
+                prefill_graph_rows = ceil_div(
+                    prefill_graph_tokens, cfg.tp_size // cfg.attn_dp_size
+                )
+            else:
+                prefill_graph_rows = prefill_graph_tokens
+            if max_tokens_per_rank < prefill_graph_rows:
+                raise ValueError(
+                    f"{model_label} with MegaMoE requires "
+                    "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK to "
+                    "cover the largest enabled prefill CUDA graph bucket on "
+                    f"one rank. Current values: largest prefill graph rows on "
+                    f"one rank = {prefill_graph_rows}, "
+                    "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
+                    f"{max_tokens_per_rank}. Raise the env var to at least "
+                    f"{prefill_graph_rows} or lower the prefill CUDA graph "
+                    "bucket sizes."
+                )
         return
 
     if cfg.pp_size > 1 and cfg.enable_dynamic_chunking:
@@ -320,12 +517,11 @@ def validate_mega_moe_token_budget(
 
     kimi = model_label in KIMI_K3_ARCHS
     if kimi:
-        prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
-        graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
-        if graph is not None and graph.backend != "disabled":
-            prefill_tokens = max(
-                prefill_tokens, graph.max_bs or 0, max(graph.bs or [0])
-            )
+        prefill_tokens = max(
+            prefill_tokens,
+            cfg.max_prefill_tokens or 0,
+            _prefill_graph_max_tokens(cfg),
+        )
         # Kimi repacks its experts at load and has no non-mega fallback, so the
         # whole prefill forward must fit the MegaMoE workspace of the EP group.
         ep_capacity = max_tokens_per_rank * (cfg.ep_size or 1)
@@ -355,6 +551,25 @@ def validate_mega_moe_token_budget(
             1,
         )
         local_chunked_prefill_size = cfg.chunked_prefill_size
+        if cfg.attn_cp_size == 1 and token_alignment > 1:
+            local_chunked_prefill_size = max(
+                local_chunked_prefill_size,
+                _prefill_graph_max_tokens(cfg),
+            )
+            if model_label == ERNIE5_5_MOE_ARCH and not _gathered_buffer_required_of(
+                cfg
+            ):
+                token_alignment = 1
+                token_partition_name = "none (unsharded ERNIE FFN)"
+                local_chunked_prefill_size = _ernie_moe_rows_per_rank(
+                    cfg, local_chunked_prefill_size, sharded=False
+                )
+            else:
+                token_partition_size, token_alignment = token_alignment, 1
+                token_partition_name = "attn_tp_size (after attention DP)"
+                local_chunked_prefill_size = ceil_div(
+                    local_chunked_prefill_size, token_partition_size
+                )
     elif kimi and cfg.tp_size // cfg.attn_cp_size > 1:
         token_partition_size = cfg.tp_size // cfg.attn_cp_size
         token_partition_name = "attn_tp_size (SP-MoE rows)"

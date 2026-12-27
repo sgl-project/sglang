@@ -58,6 +58,7 @@ class DPSpecPrefillCoordinationPlan(msgspec.Struct, frozen=True):
         prefill_mask = (
             self.dspark_draft_mask if phase == "draft" else self.dspark_prefill_mask
         )
+        batch.all_dp_global_num_tokens = tokens if local_only else None
         # Local drafts and EP-only batches retain only this rank's counts.
         if local_only:
             tokens, logprobs = [tokens[rank]], [logprobs[rank]]

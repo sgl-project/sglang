@@ -750,6 +750,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     _original_num_tokens: Optional[int] = None
     global_num_tokens_cpu: Optional[List[int]] = None
     global_num_tokens_gpu: Optional[torch.Tensor] = None
+    # Full cross-DP token counts and their rank-invariant padded max, retained
+    # even when global_num_tokens_cpu is a local singleton.
+    all_dp_global_num_tokens_cpu: Optional[List[int]] = None
+    dp_max_num_tokens_cpu: Optional[int] = None
     # Has to be None when cuda graph is captured.
     global_num_tokens_for_logprob_cpu: Optional[List[int]] = None
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor] = None
@@ -1050,9 +1054,30 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             global_num_tokens = global_num_tokens_source
             global_num_tokens_for_logprob = global_num_tokens_for_logprob_source
 
+        all_dp_global_num_tokens = None
+        if len(global_num_tokens) == 1:
+            from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+            if (
+                get_moe_a2a_backend().is_megamoe()
+                and batch.all_dp_global_num_tokens is not None
+                and len(batch.all_dp_global_num_tokens) > 1
+            ):
+                if (
+                    self.spec_info is not None
+                    and not batch.dp_spec_prefill_coordination_applied
+                ):
+                    all_dp_global_num_tokens = [
+                        x * self.spec_info.num_tokens_per_req
+                        for x in batch.all_dp_global_num_tokens
+                    ]
+                else:
+                    all_dp_global_num_tokens = batch.all_dp_global_num_tokens
+
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
+        self.all_dp_global_num_tokens_cpu = all_dp_global_num_tokens
         self.global_num_tokens_gpu = None
         self.global_num_tokens_for_logprob_gpu = None
         self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
@@ -2002,6 +2027,27 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             return original
         return self.forward_mode
 
+    def _prefill_graph_dp_bucket(
+        self, aligned_counts: List[int], prefill_cg
+    ) -> Optional[int]:
+        """Return the shared prefill CUDA-graph bucket when all DP ranks fit."""
+        if (
+            not self.can_run_dp_prefill_cuda_graph
+            or not self.is_extend_in_batch
+            or not prefill_cg.bs
+            or prefill_graph_tolerates_sum_len()
+        ):
+            return None
+        max_tokens = max(aligned_counts)
+        if max_tokens > max(prefill_cg.bs):
+            return None
+        if (
+            envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
+            and min(aligned_counts) <= 0
+        ):
+            return None
+        return min(size for size in prefill_cg.bs if size >= max_tokens)
+
     def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
         from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
 
@@ -2012,6 +2058,17 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         global_num_tokens = list(self.global_num_tokens_cpu)
         dp_real_rows = list(self.global_num_tokens_cpu)
         sync_group_size = len(global_num_tokens)
+        singleton_all_dp = (
+            sync_group_size == 1
+            and self.all_dp_global_num_tokens_cpu is not None
+            and len(self.all_dp_global_num_tokens_cpu) > 1
+        )
+        all_dp_real_rows = (
+            list(self.all_dp_global_num_tokens_cpu)
+            if singleton_all_dp
+            else dp_real_rows
+        )
+        all_dp_tokens = list(all_dp_real_rows)
         attn_tp_size = get_parallel().attn_tp_size
 
         # Every DP rank must preserve the same complete draft/verify blocks.
@@ -2023,20 +2080,31 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if self.dp_spec_prefill_coordination_applied
             else None
         )
-        for i in range(sync_group_size):
+        all_dp_alignment = dspark_block_alignment or attn_tp_size
+        for i in range(len(all_dp_tokens)):
             # make sure that the padded length is divisible by attn_tp_size because we may need reduce-scatter across attn_tp dim.
             # there is no reduce-scatter in LM logprob, so we do not need to adjust the padded length for logprob
             slot_alignment = (
                 attn_tp_size
                 if dspark_block_alignment is None
                 or (
-                    prefill_mask is not None
+                    not singleton_all_dp
+                    and prefill_mask is not None
                     and len(prefill_mask) == sync_group_size
                     and prefill_mask[i]
                 )
-                else dspark_block_alignment
+                else all_dp_alignment
             )
-            global_num_tokens[i] = ceil_align(global_num_tokens[i], slot_alignment)
+            all_dp_tokens[i] = ceil_align(all_dp_tokens[i], slot_alignment)
+        if singleton_all_dp:
+            local_alignment = (
+                attn_tp_size
+                if prefill_mask is not None and prefill_mask[0]
+                else all_dp_alignment
+            )
+            global_num_tokens = [ceil_align(global_num_tokens[0], local_alignment)]
+        else:
+            global_num_tokens = all_dp_tokens
 
         dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
             self.is_extend_in_batch, global_num_tokens
@@ -2066,30 +2134,17 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # used by GPU prefill on MoE-TP; turn on for EP prefill (e.g. Ascend
         # ascend_ops).
         prefill_cg = get_exec().graph.cuda_graph_config.prefill
-        max_len_with_idle_allowed = (
-            min(global_num_tokens) > 0
-            if envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
-            else True
-        )
-        if (
-            self.can_run_dp_prefill_cuda_graph
-            and self.is_extend_in_batch
-            and prefill_cg.bs
-            and max(global_num_tokens) <= max(prefill_cg.bs)
-            and max_len_with_idle_allowed
-            and not prefill_graph_tolerates_sum_len()
-        ):
+        bucket = self._prefill_graph_dp_bucket(all_dp_tokens, prefill_cg)
+        if bucket is not None:
             # Keep every DP rank on the same captured token bucket. The raw
             # global maximum can sit between buckets, while the BCG replay
             # requires a common padded shape for MoE collectives and attention.
-            bucket = min(
-                size for size in prefill_cg.bs if size >= max(global_num_tokens)
-            )
             prefill_runner = model_runner.prefill_cuda_graph_runner
             if prefill_runner is not None and prefill_runner.can_replay_dp_padding(
-                dp_real_rows, bucket
+                all_dp_real_rows, bucket
             ):
                 dp_padding_mode = DpPaddingMode.MAX_LEN
+                all_dp_tokens = [bucket] * len(all_dp_tokens)
                 global_num_tokens = [bucket] * sync_group_size
             else:
                 self.can_run_dp_prefill_cuda_graph = False
@@ -2117,6 +2172,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         self.global_dp_buffer_len = buffer_len
         self.global_num_tokens_padded_cpu = global_num_tokens
+        self.dp_max_num_tokens_cpu = max(all_dp_tokens) if singleton_all_dp else None
         set_dp_buffer_len_from_batch(self)
         set_is_extend_in_batch(self.is_extend_in_batch)
 
