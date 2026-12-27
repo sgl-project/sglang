@@ -3,7 +3,7 @@
 import json
 import logging
 import re
-from typing import List
+from typing import List, Optional
 
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.environ import envs
@@ -17,6 +17,14 @@ from sglang.srt.function_call.core_types import (
 
 logger = logging.getLogger(__name__)
 
+# Intern-S1 writes the two start tokens back to back. Some detokenizers insert
+# whitespace between special tokens, so both forms have to match.
+_ACTION_START = "<|action_start|>"
+_PLUGIN = "<|plugin|>"
+_BOT_TOKEN = _ACTION_START + _PLUGIN
+_BOT_TOKEN_SPACED = _ACTION_START + " " + _PLUGIN
+_BOT_TOKEN_RE = re.compile(re.escape(_ACTION_START) + r"\s*" + re.escape(_PLUGIN))
+
 
 class InternlmDetector(BaseFormatDetector):
     """
@@ -27,18 +35,19 @@ class InternlmDetector(BaseFormatDetector):
 
     Format Structure:
     ```
-    text<|action_start|> <|plugin|>
+    text<|action_start|><|plugin|>
     {json}<|action_end|>
     ```
 
     Examples:
     ```
-    What's the weather like?<|action_start|> <|plugin|>
+    What's the weather like?<|action_start|><|plugin|>
     {"name": "get_weather", "parameters": {"location": "Tokyo"}}<|action_end|>
     ```
 
     Key Components:
-    - Tool Call Start: `<|action_start|> <|plugin|>`
+    - Tool Call Start: `<|action_start|><|plugin|>`, optionally with whitespace
+      between the two tokens
     - Tool Call End: `<|action_end|>`
     - Arguments: JSON object with `name` and `parameters`/`arguments`
     - Supports multiple sequential tool calls in both streaming and non-streaming modes
@@ -47,13 +56,31 @@ class InternlmDetector(BaseFormatDetector):
 
     def __init__(self):
         super().__init__()
-        self.bot_token = "<|action_start|> <|plugin|>"
+        self.bot_token = _BOT_TOKEN
         self.eot_token = "<|action_end|>"
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains an InternLM format tool call."""
-        has_call = self.bot_token in text
-        return has_call
+        return _BOT_TOKEN_RE.search(text) is not None
+
+    def _find_bot_token(self, text: str) -> Optional[re.Match]:
+        return _BOT_TOKEN_RE.search(text)
+
+    def _ends_with_partial_start_marker(self, text: str) -> bool:
+        """True if text may still grow into either start-marker form."""
+        if self._ends_with_partial_token(
+            text, _BOT_TOKEN
+        ) or self._ends_with_partial_token(text, _BOT_TOKEN_SPACED):
+            return True
+        idx = text.rfind(_ACTION_START)
+        if idx == -1:
+            return False
+        plugin_part = text[idx + len(_ACTION_START) :].lstrip()
+        # `<|action_start|>` plus optional whitespace, then a prefix of `<|plugin|>`.
+        # A complete plugin token would already have matched `_BOT_TOKEN_RE`.
+        return plugin_part == "" or (
+            plugin_part != _PLUGIN and _PLUGIN.startswith(plugin_part)
+        )
 
     def get_arguments(self, obj):
         """Extract arguments from object, supporting both 'parameters' and 'arguments' keys."""
@@ -67,7 +94,7 @@ class InternlmDetector(BaseFormatDetector):
         """
         One-time parsing: Detects and parses tool calls in the provided text.
         Supports multiple tool calls in the format:
-        <|action_start|> <|plugin|>\n{JSON}<|action_end|>
+        <|action_start|><|plugin|>\n{JSON}<|action_end|>
 
         :param text: The complete text to parse.
         :param tools: List of available tools.
@@ -75,17 +102,17 @@ class InternlmDetector(BaseFormatDetector):
         """
 
         # Find the first occurrence of tool call marker to extract normal text
-        idx = text.find(self.bot_token)
-        normal_text = text[:idx].strip() if idx != -1 else text
+        match = self._find_bot_token(text)
+        normal_text = text[: match.start()].strip() if match else text
 
-        if self.bot_token not in text:
+        if match is None:
             logger.warning("[InternLM Tool Call] No tool call markers found in text")
             return StreamingParseResult(normal_text=normal_text, calls=[])
 
         # Use regex to find all tool call blocks
-        # Pattern matches: {self.bot_token}{...}{self.eot_token}
+        # Pattern matches: {start marker}{...}{self.eot_token}
         tool_call_pattern = (
-            rf"{re.escape(self.bot_token)}\s*(.*?){re.escape(self.eot_token)}"
+            rf"{_BOT_TOKEN_RE.pattern}\s*(.*?){re.escape(self.eot_token)}"
         )
         matches = re.findall(tool_call_pattern, text, re.DOTALL)
 
@@ -161,11 +188,11 @@ class InternlmDetector(BaseFormatDetector):
         current_text = self._buffer
 
         # Check if we don't have a tool call start marker
-        start = current_text.find(self.bot_token)
-        if start == -1:
+        match = self._find_bot_token(current_text)
+        if match is None:
             # No tool call marker found
-            # Check if buffer could be partial start of bot_token
-            if self._ends_with_partial_token(current_text, self.bot_token):
+            # Check if buffer could be partial start of either marker form
+            if self._ends_with_partial_start_marker(current_text):
                 # Might be partial start token, keep buffering
                 return StreamingParseResult()
 
@@ -181,6 +208,8 @@ class InternlmDetector(BaseFormatDetector):
             if self.eot_token in normal_text:
                 normal_text = normal_text.replace(self.eot_token, "")
             return StreamingParseResult(normal_text=normal_text)
+
+        start = match.start()
 
         # Check if we have a complete tool call (with end marker)
         end = current_text.find(self.eot_token)
@@ -232,14 +261,12 @@ class InternlmDetector(BaseFormatDetector):
         Return structure information for constrained generation.
 
         For InternLM format, the structure is:
-        - begin: <|action_start|> <|plugin|>\n
+        - begin: <|action_start|><|plugin|>\n
         - end: <|action_end|>
         - trigger: the begin token
         """
         return lambda name: StructureInfo(
-            begin='<|action_start|> <|plugin|>\n{"name": "'
-            + name
-            + '", "parameters": ',
+            begin='<|action_start|><|plugin|>\n{"name": "' + name + '", "parameters": ',
             end="}<|action_end|>",
-            trigger="<|action_start|> <|plugin|>",
+            trigger="<|action_start|><|plugin|>",
         )
