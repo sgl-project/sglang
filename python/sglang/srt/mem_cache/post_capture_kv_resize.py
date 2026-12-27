@@ -35,8 +35,8 @@ from sglang.srt.utils.device import get_available_gpu_memory, get_device_memory_
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tp_worker import BaseTpWorker
+    from sglang.srt.mem_cache.kv_cache_configurator import MemoryPoolConfig
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 
 logger = logging.getLogger(__name__)
 

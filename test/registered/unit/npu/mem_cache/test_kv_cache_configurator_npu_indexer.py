@@ -64,6 +64,7 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
                 envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(not prefill),
                 envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(not prefill),
                 patch.object(kcc, "_is_npu", True),
+                patch.object(kcc.sizing_helpers, "_is_npu", True),
                 patch(
                     "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
                     return_value=True,
@@ -150,10 +151,10 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
             enable_unified_cache_external_linker=False,
         )
         with (
-            patch.object(kcc, "_is_npu", True),
-            patch.object(kcc, "get_memory", return_value=memory),
-            patch.object(kcc, "get_disagg") as disagg,
-            patch.object(kcc, "get_parallel") as parallel,
+            patch.object(kcc.sizing_helpers, "_is_npu", True),
+            patch.object(kcc.sizing_helpers, "get_memory", return_value=memory),
+            patch.object(kcc.sizing_helpers, "get_disagg") as disagg,
+            patch.object(kcc.sizing_helpers, "get_parallel") as parallel,
             patch("sglang.srt.hardware_backend.npu.utils.is_npu_arch35") as arch35,
         ):
             for role, backend in product(("prefill", "decode"), ("ascend", "mooncake")):
@@ -252,7 +253,9 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
                     features=SimpleNamespace(enable_memory_saver=False)
                 ),
             ),
-            patch.object(kcc, "_should_elide_dsa_index_k", return_value=True),
+            patch.object(
+                kcc.sizing_helpers, "_should_elide_dsa_index_k", return_value=True
+            ),
             patch.object(
                 kcc,
                 "dsa_layer_skips_topk",
@@ -284,7 +287,7 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
 
 class TestNPUIndexerMemorySizing(CustomTestCase):
     def test_npu_indexer_cell_size_matches_storage(self):
-        from sglang.srt.model_executor import pool_configurator as pc
+        from sglang.srt.mem_cache.kv_cache_configurator import pool_sizing as pc
 
         configurator = pc.DefaultPoolConfigurator.__new__(pc.DefaultPoolConfigurator)
         cases = [
@@ -316,7 +319,11 @@ class TestNPUIndexerMemorySizing(CustomTestCase):
                 )
                 with (
                     patch.object(pc, "_is_npu", True),
-                    patch.object(kcc, "_should_elide_dsa_index_k", return_value=False),
+                    patch.object(
+                        kcc.sizing_helpers,
+                        "_should_elide_dsa_index_k",
+                        return_value=False,
+                    ),
                     patch.object(
                         pc,
                         "get_exec",

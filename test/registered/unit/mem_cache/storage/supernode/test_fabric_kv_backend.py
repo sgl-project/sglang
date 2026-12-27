@@ -462,7 +462,9 @@ class ConfiguratorTests(CustomTestCase):
                 patch.object(
                     kcc, "requires_fabric_backend", wraps=requires_fabric_backend
                 ) as resolve,
-                patch.object(kcc, "calculate_mla_kv_cache_dim", return_value=576),
+                patch.object(
+                    kcc.sizing_helpers, "calculate_mla_kv_cache_dim", return_value=576
+                ),
                 patch.object(MHATokenToKVPool, "__init__", return_value=None) as mha,
                 patch.object(DSATokenToKVPool, "__init__", return_value=None) as dsa,
             ):

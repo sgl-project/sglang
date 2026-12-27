@@ -95,7 +95,7 @@ class TestPDSplitKVPool(CustomTestCase):
                     return_value=False,
                 ),
                 patch(
-                    "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
+                    "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._should_elide_dsa_index_k",
                     return_value=eligible,
                 ),
             ):

@@ -234,7 +234,7 @@ def get_sparsity_driven_kv_offload_indexer_layer_count(
     kv_cache_dtype: torch.dtype | None = None,
 ) -> int:
     """Return the physical Indexer-K owner count for sparse pool sizing."""
-    from sglang.srt.mem_cache.kv_cache_configurator import (
+    from sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers import (
         _should_elide_dsa_index_k,
     )
 

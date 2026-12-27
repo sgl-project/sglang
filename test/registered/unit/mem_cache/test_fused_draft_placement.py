@@ -782,7 +782,9 @@ class TestFusedDraftDecision(CustomTestCase):
                 attn_dp_size=attn_dp_size,
             ),
             patch.object(kvc, "get_memory", return_value=memory),
-            patch.object(kvc, "_draft_quant_config", read_draft_quant_config),
+            patch.object(
+                kvc.sizing_helpers, "_draft_quant_config", read_draft_quant_config
+            ),
             patch.object(kvc, "_is_hip", False),
             patch.object(
                 kvc,

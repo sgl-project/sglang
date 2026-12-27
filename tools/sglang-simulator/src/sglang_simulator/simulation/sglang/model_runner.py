@@ -559,7 +559,7 @@ class C_KVCacheConfiguratorHook(BaseHook):
         def config_from_budget(self, budget_bytes, *, cap_tokens=None):
             if budget_bytes is not None:
                 return original_from_budget(self, budget_bytes, cap_tokens=cap_tokens)
-            from sglang.srt.model_executor.pool_configurator import (
+            from sglang.srt.mem_cache.kv_cache_configurator import (
                 create_memory_pool_configurator,
             )
             from sglang.srt.runtime_context import get_schedule

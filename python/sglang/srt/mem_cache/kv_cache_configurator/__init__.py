@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, Optional
 import msgspec
 import torch
 
-from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.srt.arg_groups.auto_kv_sizing import recorded_auto_kv_sizing
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
 from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -25,7 +24,6 @@ from sglang.srt.configs.hybrid_arch import (
 from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
-    dsa_layer_reads_shared_kv,
     dsa_layer_skips_topk,
     get_dsa_index_head_dim,
     get_dsa_index_kpool,
@@ -38,7 +36,6 @@ from sglang.srt.configs.model_config import (
     is_deepseek_v4,
     is_kimi_k31,
     is_minimax_sparse,
-    is_q8_raw_fp8_nope_layout,
     is_unlimited_ocr_v2,
     mla_attention_dcp_size,
     uses_compressed_kv_attention,
@@ -84,6 +81,22 @@ from sglang.srt.mem_cache.index_pool_ring import (
     hy4_flash_indexpool_ring_spec,
     indexpool_bytes_per_row,
     indexpool_ring_rows,
+)
+from sglang.srt.mem_cache.kv_cache_configurator import sizing_helpers
+from sglang.srt.mem_cache.kv_cache_configurator.pool_sizing import (
+    DefaultPoolConfigurator,
+    DSV4PoolConfigurator,
+    HybridSWAPoolConfigurator,
+    MemoryPoolConfigurator,
+    SWARequestCapPoolConfigurator,
+    compute_swa_request_cap,
+    create_memory_pool_configurator,
+)
+from sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers import (
+    MemoryPoolConfig,
+    _should_elide_dsa_index_k,
+    _should_elide_dsa_shared_kv,
+    calculate_mla_kv_cache_dim,
 )
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -156,99 +169,6 @@ from sglang.srt.utils.device import (
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
 logger = logging.getLogger(__name__)
-
-
-def _should_elide_dsa_index_k(
-    *, is_draft_worker: bool, kv_cache_dtype: torch.dtype | None = None
-) -> bool:
-    """Shared-topk layers get a 0-row index-K buffer; HiCache, PD and the direct linker skip them."""
-    memory_config = get_memory()
-    # Both PD peers use the same owners even when only decode enables offload.
-    if _is_npu and (disagg := get_disagg()).disaggregation_mode != "null":
-        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-        parallel = get_parallel()
-        # Mooncake pairs each stage's packed KV, index keys and scales by global layer ID.
-        if parallel.pp_size != 1 and not (
-            disagg.disaggregation_mode == "prefill"
-            and disagg.disaggregation_transfer_backend == "mooncake"
-        ):
-            return False
-        if not (
-            kv_cache_dtype == torch.float8_e4m3fn
-            and is_npu_arch35()
-            and parallel.attn_dcp_size == 1
-        ):
-            return False
-    # The NPU HiCache host pool has no compact index-K layout.
-    if _is_npu and memory_config.enable_hierarchical_cache:
-        return False
-    if is_draft_worker:
-        return False
-    # Mooncake PP lookup expects every stage to expose the same pools. A stage
-    # containing only shared top-k layers would have no indexer entry.
-    if (
-        memory_config.enable_unified_cache_external_linker
-        and get_parallel().pp_size > 1
-    ):
-        return False
-    # Packed draft index-K expects dense target layers 0..n-1.
-    return (
-        not (
-            memory_config.enable_hisparse
-            or memory_config.enable_unified_cache_external_linker
-        )
-        or get_spec().speculative_algorithm is None
-    )
-
-
-def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
-    # HiSparse, unified-key HiCache, and the direct external linker copy every
-    # latent layer, so they keep the consumers' latent buffers even where index
-    # keys are elided.
-    memory_config = get_memory()
-    disagg = get_disagg()
-    return (
-        _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
-        and not memory_config.enable_hisparse
-        and memory_config.hicache_storage_key_scheme != "unified"
-        and not memory_config.enable_unified_cache_external_linker
-        and (
-            disagg.disaggregation_mode == "null"
-            or disagg.disaggregation_transfer_backend in ("mooncake", "nixl", "fake")
-        )
-    )
-
-
-def selects_dsa_kv_pool(kvc: KVCacheConfigurator) -> bool:
-    hf_config = kvc.model_config.hf_config
-    return bool(
-        kvc.use_mla_backend
-        and is_deepseek_dsa(hf_config)
-        and not is_deepseek_v4(hf_config)
-        and not kvc.is_hybrid_swa
-        and not kvc.mambaish_config
-        and get_exec().kernel.attention_backend != "ascend"
-    )
-
-
-def dsa_shared_kv_layer_flags(kvc: KVCacheConfigurator) -> Optional[list[bool]]:
-    """Return None when no local latent buffer can be elided.
-    Share this allocation decision with sizing so both count the same layers."""
-    from sglang.srt.layers.cp.utils import get_glm_dsa_cp_layer_shard_info
-
-    hf_config = kvc.model_config.hf_config
-    if (
-        not _should_elide_dsa_shared_kv(is_draft_worker=kvc.is_draft_worker)
-        or not selects_dsa_kv_pool(kvc)
-        or get_glm_dsa_cp_layer_shard_info(kvc)[0] is not None
-    ):
-        return None
-    flags = [
-        dsa_layer_reads_shared_kv(hf_config, layer_id)
-        for layer_id in range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
-    ]
-    return flags if any(flags) else None
 
 
 _is_hip = is_hip()
@@ -372,9 +292,6 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
         SpecAuxHiddenStateConfig,
     )
-    from sglang.srt.model_executor.pool_configurator import (
-        MemoryPoolConfig,
-    )
 
 
 def runner_state(table, allocator, *, table_owns_state: bool) -> Optional[StateStorage]:
@@ -465,19 +382,6 @@ def host_only_mamba_checkpoint() -> bool:
             "with --enable-int8-mamba-checkpoint."
         )
     return True
-
-
-def _draft_quant_config(draft_model_config: ModelConfig):
-    """The quant config the draft model keeps once built, which its `auto` KV
-    cache dtype resolves from; read before the draft loads."""
-    from sglang.srt.configs.load_config import LoadConfig
-    from sglang.srt.model_loader.loader import built_quant_config
-
-    load_config = LoadConfig(
-        download_dir=get_model().download_dir,
-        model_loader_extra_config=get_model().model_loader_extra_config,
-    )
-    return built_quant_config(draft_model_config, load_config)
 
 
 def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) -> int:
@@ -590,13 +494,6 @@ class KVCacheConfigurator:
         if self.draft_parallel_layout is not None:
             return self.draft_parallel_layout.attn_tp_size
         return legacy_draft_attn_tp_size(self.spec_algorithm)
-
-    @property
-    def memory_pool_config_cls(self) -> type[MemoryPoolConfig]:
-        """The class ``config_from_budget`` returns."""
-        from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
-
-        return MemoryPoolConfig
 
     def __post_init__(self) -> None:
         aux = self.spec_aux_config
@@ -1272,7 +1169,7 @@ class KVCacheConfigurator:
                 "decode context parallelism yet; drop --dcp-size or "
                 "--enable-unified-memory."
             )
-        row_bytes = calculate_mla_kv_cache_dim(
+        row_bytes = sizing_helpers.calculate_mla_kv_cache_dim(
             model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
         )
         if (
@@ -1792,7 +1689,9 @@ class KVCacheConfigurator:
         region_kv_label, region_kv_dtype = configure_kv_cache_dtype(
             server_args_kv_cache_dtype=kv_cache_dtype,
             quant_config=(
-                _draft_quant_config(aux.draft_model_config) if resolves_auto else None
+                sizing_helpers._draft_quant_config(aux.draft_model_config)
+                if resolves_auto
+                else None
             ),
             model_dtype=aux.draft_model_config.dtype,
             is_draft_worker=True,
@@ -2272,7 +2171,7 @@ class KVCacheConfigurator:
                 mla_pool_class=mla_pool_class,
                 dsa_pool_class=dsa_pool_class,
             )
-        elif selects_dsa_kv_pool(self):
+        elif sizing_helpers.selects_dsa_kv_pool(self):
             token_to_kv_pool = self._build_dsa_kv_pool(
                 max_total_num_tokens=sizes.max_total_num_tokens,
                 max_running_requests=req_to_token_pool.req_to_token.shape[0],
@@ -2460,7 +2359,7 @@ class KVCacheConfigurator:
                 get_dsa_index_kpool(self.model_config.hf_config) != 1
                 or get_dsa_index_kpool_compress(self.model_config.hf_config)
                 or index_head_dim != target_pool.index_head_dim
-                or calculate_mla_kv_cache_dim(
+                or sizing_helpers.calculate_mla_kv_cache_dim(
                     model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
                 )
                 != target_pool.kv_cache_dim
@@ -2785,8 +2684,11 @@ class KVCacheConfigurator:
             index_size = max_total_num_tokens * dcp_size
         # Shared layers never access the indexer; pool sizing uses the same gate
         # so the saved indexer memory can be used for additional KV tokens.
-        use_compact_indexer_layout = is_dsa_model and _should_elide_dsa_index_k(
-            is_draft_worker=self.is_draft_worker, kv_cache_dtype=self.kv_cache_dtype
+        use_compact_indexer_layout = (
+            is_dsa_model
+            and sizing_helpers._should_elide_dsa_index_k(
+                is_draft_worker=self.is_draft_worker, kv_cache_dtype=self.kv_cache_dtype
+            )
         )
         indexer_layer_ids = None
         if use_compact_indexer_layout:
@@ -2898,7 +2800,7 @@ class KVCacheConfigurator:
             index_size=index_size,
             indexer_layer_ids=indexer_layer_ids,
             kv_cache_dim=(
-                calculate_mla_kv_cache_dim(
+                sizing_helpers.calculate_mla_kv_cache_dim(
                     model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
                 )
                 if main_kv_packed
@@ -2996,14 +2898,16 @@ class KVCacheConfigurator:
             pool_kwargs["use_fabric_backend"] = True
         if self.loc_space_scale > 1:
             pool_kwargs["dcp_replicated"] = True
-        if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
+        if sizing_helpers._should_elide_dsa_index_k(
+            is_draft_worker=self.is_draft_worker
+        ):
             pool_kwargs["skip_topk_layers"] = [
                 dsa_layer_skips_topk(self.model_config.hf_config, layer_id)
                 for layer_id in range(
                     self.layer_info.start_layer, self.layer_info.end_layer
                 )
             ]
-        skip_kv_layers = dsa_shared_kv_layer_flags(self)
+        skip_kv_layers = sizing_helpers.dsa_shared_kv_layer_flags(self)
         if skip_kv_layers is not None:
             pool_kwargs["skip_kv_layers"] = skip_kv_layers
         if self.post_capture_kv_active:
@@ -3024,7 +2928,7 @@ class KVCacheConfigurator:
             qk_rope_head_dim=self.model_config.qk_rope_head_dim,
             layer_num=self.layer_info.num_effective_layers,
             device=self.device,
-            kv_cache_dim=calculate_mla_kv_cache_dim(
+            kv_cache_dim=sizing_helpers.calculate_mla_kv_cache_dim(
                 model_config=self.model_config,
                 kv_cache_dtype=self.kv_cache_dtype,
             ),
@@ -3074,7 +2978,7 @@ class KVCacheConfigurator:
         if is_dsa_model:
             full_pool_kwargs.update(
                 index_head_dim=get_dsa_index_head_dim(self.model_config.hf_config),
-                kv_cache_dim=calculate_mla_kv_cache_dim(
+                kv_cache_dim=sizing_helpers.calculate_mla_kv_cache_dim(
                     model_config=self.model_config,
                     kv_cache_dtype=self.kv_cache_dtype,
                 ),
@@ -3343,7 +3247,7 @@ class KVCacheConfigurator:
                     use_dsa=True,
                     use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
                     index_head_dim=get_dsa_index_head_dim(self.model_config.hf_config),
-                    kv_cache_dim=calculate_mla_kv_cache_dim(
+                    kv_cache_dim=sizing_helpers.calculate_mla_kv_cache_dim(
                         model_config=self.model_config,
                         kv_cache_dtype=self.kv_cache_dtype,
                     ),
@@ -4246,11 +4150,6 @@ class KVCacheConfigurator:
         self, pre_model_load_memory: int
     ) -> tuple[MemoryPoolConfig, Optional[SparseKVHBMSizing]]:
         """Resolve the pool configuration and the fused sparse allocation budget."""
-        from sglang.srt.model_executor.pool_configurator import (
-            DefaultPoolConfigurator,
-            create_memory_pool_configurator,
-        )
-
         # Foundry LOAD reuses the pool config SAVE resolved;
         # the free-memory profile the pool sizes come from differs between the two.
         replayed = get_foundry_adapter().replay_saved_memory_pool_config()
@@ -4291,11 +4190,6 @@ class KVCacheConfigurator:
         optional ``cap_tokens`` clamp."""
         if get_memory().enable_unified_memory and not self.is_draft_worker:
             return self._unified_config_from_budget(budget_bytes, cap_tokens=cap_tokens)
-        # Local import avoids a pool_configurator import cycle.
-        from sglang.srt.model_executor.pool_configurator import (
-            create_memory_pool_configurator,
-        )
-
         configurator = create_memory_pool_configurator(self)
         config = configurator.calculate_pool_sizes(
             budget_bytes, get_schedule().page_size
@@ -4400,7 +4294,6 @@ class KVCacheConfigurator:
         from sglang.srt.mem_cache.kv.plan import plan_kv_storage
         from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
         from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
-        from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 
         schedule = get_schedule()
         has_window, has_state = self._unified_window_and_state()
@@ -4879,81 +4772,6 @@ class KVCacheConfigurator:
             (main_slots + 1) * (stage_per_req + extra_per_slot) + fixed_state_bytes
         ) / (1 << 30)
         return total_rest_memory - mamba_state_memory
-
-
-def calculate_mla_kv_cache_dim(
-    *, model_config: ModelConfig, kv_cache_dtype: torch.dtype
-) -> int:
-    is_dsa_model = is_deepseek_dsa(model_config.hf_config)
-    kv_lora_rank = model_config.kv_lora_rank
-    qk_rope_head_dim = model_config.qk_rope_head_dim
-    kv_cache_dim = kv_lora_rank + qk_rope_head_dim  # default mla kv cache dim
-
-    # For non-DSA models, MLA kv cache dim is simply kv_lora_rank + qk_rope_head_dim
-    if not is_dsa_model:
-        return kv_cache_dim
-
-    # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
-    # only the backend for the local role determines the local pool layout; the
-    # inactive role may legitimately have a different default backend.
-    from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
-
-    disaggregation_mode = get_disagg().disaggregation_mode
-    if disaggregation_mode == "decode":
-        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_decode_backend
-        )
-    elif disaggregation_mode == "prefill":
-        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_prefill_backend
-        )
-    else:
-        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_prefill_backend
-        ) or uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend)
-
-    if uses_raw_fp8_kv_layout:
-        return kv_cache_dim
-
-    # On HIP, TileLang and AITER DSA kernels consume the raw MLA KV layout:
-    # nope(512 fp8) + rope(64 fp8), without extra per-block scales.
-    # Kimi-K3.1 keeps the reference scaled layout; its Triton kernels dequantize it.
-    if (
-        _is_hip
-        and not is_kimi_k31(model_config.hf_config)
-        and (
-            get_exec().kernel.dsa_prefill_backend in ("tilelang", "triton", "aiter")
-            or get_exec().kernel.dsa_decode_backend in ("tilelang", "triton", "aiter")
-        )
-    ):
-        return kv_cache_dim
-
-    # CUDA TileLang uses raw FP8 rows without per-block scales. Q8 prefill
-    # shares this layout only for 512-dim NoPE latents with TileLang decode.
-    if (
-        get_exec().kernel.dsa_prefill_backend == "tilelang"
-        and get_exec().kernel.dsa_decode_backend == "tilelang"
-    ) or is_q8_raw_fp8_nope_layout(
-        prefill_backend=get_exec().kernel.dsa_prefill_backend,
-        decode_backend=get_exec().kernel.dsa_decode_backend,
-        kv_lora_rank=kv_lora_rank,
-        qk_rope_head_dim=qk_rope_head_dim,
-    ):
-        return kv_cache_dim
-
-    quant_block_size = DSATokenToKVPool.quant_block_size
-    # Calculate override_kv_cache_dim for FP8 storage in backends that use scaled KV layout
-    # (excluding TRTLLM and HIP raw-layout kernels).
-    # An int8 KV cache is only accepted for DSA on non-arch35 Ascend NPUs,
-    # where it is always the packed record.
-    if kv_cache_dtype in (torch.float8_e4m3fn, torch.int8):
-        assert kv_lora_rank % quant_block_size == 0, (
-            f"kv_lora_rank {kv_lora_rank} must be multiple of quant_block_size {quant_block_size}"
-        )
-
-        return fp8_ds_mla_row_width(kv_lora_rank, qk_rope_head_dim)
-
-    return kv_cache_dim
 
 
 def _platform_kv_pool_required(*, base: type, message: str) -> type:

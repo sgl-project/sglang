@@ -64,6 +64,10 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     window_retire_interval,
     window_retirement,
 )
+from sglang.srt.mem_cache.kv_cache_configurator import sizing_helpers
+from sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers import (
+    MemoryPoolConfig,
+)
 from sglang.srt.mem_cache.kv_cache_dtype import (
     kv_cache_dtype_skip_layers_swa_dtype,
     mxfp8_kv_via_bf16,
@@ -89,43 +93,6 @@ from sglang.srt.utils.device import is_float4_e2m1fn_x2, is_hip, is_npu
 
 _is_hip = is_hip()
 _is_npu = is_npu()
-
-
-@dataclass
-class MemoryPoolConfig:
-    """Resolved memory pool config, shared between target and draft workers."""
-
-    max_total_num_tokens: int
-    max_running_requests: Optional[int] = None
-    full_max_total_num_tokens: Optional[int] = None
-    swa_max_total_num_tokens: Optional[int] = None
-    unified_memory_pool_bytes: Optional[int] = None
-
-    # DSV4 compressed-attention pool sizes (target only; draft workers leave at 0).
-    c4_max_total_num_tokens: int = 0
-    c128_max_total_num_tokens: int = 0
-    c4_state_pool_size: int = 0
-    c128_state_pool_size: int = 0
-
-    mem_fraction_static: Optional[float] = None
-
-    # Unified pool only: the profiled byte budget the buffer is sized from,
-    # instead of re-summing token counts; None when a user token cap is the budget.
-    unified_total_bytes: Optional[int] = None
-
-    # The target priced a compact DFLASH draft pool per sliding-window token: the
-    # draft pool holds swa_max_total_num_tokens rows indexed by the target's SWA ids.
-    dflash_draft_follows_swa: bool = False
-    # Live owner-token ceiling (user or PP), distinct from the arena's share.
-    # None allows token KV to borrow unused state/window capacity.
-    unified_full_cap_tokens: Optional[int] = None
-
-    def __post_init__(self):
-        if self.max_total_num_tokens <= 0:
-            msg = "Not enough memory. Please try to increase --mem-fraction-static."
-            if self.mem_fraction_static is not None:
-                msg += f" Current value: mem_fraction_static={self.mem_fraction_static}"
-            raise RuntimeError(msg)
 
 
 if TYPE_CHECKING:
@@ -163,7 +130,6 @@ def _dflash_draft_cell_size(kvc: KVCacheConfigurator) -> int:
 def _eagle_draft_kv_cache_dtype(kvc: KVCacheConfigurator) -> torch.dtype:
     """KV dtype a private EAGLE/MTP draft pool resolves: the target's, unless
     --speculative-draft-kv-cache-dtype gives the draft its own."""
-    from sglang.srt.mem_cache.kv_cache_configurator import _draft_quant_config
     from sglang.srt.mem_cache.kv_cache_dtype import (
         configure_kv_cache_dtype,
         draft_reads_packed_dsa_kv,
@@ -187,7 +153,7 @@ def _eagle_draft_kv_cache_dtype(kvc: KVCacheConfigurator) -> torch.dtype:
     _, draft_kv_cache_dtype = configure_kv_cache_dtype(
         server_args_kv_cache_dtype=draft_flag,
         quant_config=(
-            _draft_quant_config(aux_draft_model_config)
+            sizing_helpers._draft_quant_config(aux_draft_model_config)
             if draft_flag == "auto" and aux_draft_model_config is not None
             else None
         ),
@@ -212,7 +178,6 @@ def _int8_kv_overhead(row_elements: int, scales_per_row: int, num_layers: int) -
 
 def _dense_draft_cell_size(kvc: KVCacheConfigurator, num_layers: int) -> int:
     """Size a private draft pool independently of the int8 target's workspace."""
-    from sglang.srt.mem_cache.kv_cache_configurator import _draft_quant_config
     from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
 
     draft_model = kvc.spec_aux_config.draft_model_config
@@ -223,7 +188,7 @@ def _dense_draft_cell_size(kvc: KVCacheConfigurator, num_layers: int) -> int:
         server_args_kv_cache_dtype=kvc.kv_cache_dtype_str,
         speculative_draft_kv_cache_dtype=draft_flag,
         quant_config=(
-            _draft_quant_config(draft_model)
+            sizing_helpers._draft_quant_config(draft_model)
             if draft_flag == "auto" and draft_model is not None
             else None
         ),
@@ -510,12 +475,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     ):
                         # Size full draft rows when the target stores only
                         # index-K or the KV dtypes differ.
-                        from sglang.srt.mem_cache.kv_cache_configurator import (
-                            calculate_mla_kv_cache_dim,
-                        )
-
                         draft_kv_size = (
-                            calculate_mla_kv_cache_dim(
+                            sizing_helpers.calculate_mla_kv_cache_dim(
                                 model_config=kvc.model_config,
                                 kv_cache_dtype=draft_kv_cache_dtype,
                             )
@@ -525,9 +486,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     else:
                         from sglang.srt.layers.cp.utils import (
                             get_glm_dsa_layer_split_effective_num_layers,
-                        )
-                        from sglang.srt.mem_cache.kv_cache_configurator import (
-                            dsa_shared_kv_layer_flags,
                         )
 
                         target_indexer_size = self._compute_dsa_indexer_cell_size(
@@ -541,7 +499,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                             get_glm_dsa_layer_split_effective_num_layers(
                                 kvc, num_layers
                             )
-                            - sum(dsa_shared_kv_layer_flags(kvc) or ())
+                            - sum(sizing_helpers.dsa_shared_kv_layer_flags(kvc) or ())
                         )
                         draft_kv_size = int(
                             target_kv_size * draft_num_layers / target_kv_num_layers
@@ -633,11 +591,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             if kvc.server_args.enable_hisparse
             else get_glm_dsa_layer_split_effective_num_layers(kvc, num_layers)
         )
-        from sglang.srt.mem_cache.kv_cache_configurator import (
-            dsa_shared_kv_layer_flags,
-        )
-
-        shared_kv_layers = dsa_shared_kv_layer_flags(kvc)
+        shared_kv_layers = sizing_helpers.dsa_shared_kv_layer_flags(kvc)
         if shared_kv_layers is not None:
             effective_num_layers -= sum(shared_kv_layers)
 
@@ -677,11 +631,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 if offload_cell_size is not None:
                     return offload_cell_size
 
-            from sglang.srt.mem_cache.kv_cache_configurator import (
-                calculate_mla_kv_cache_dim,
-            )
-
-            kv_cache_dim = calculate_mla_kv_cache_dim(
+            kv_cache_dim = sizing_helpers.calculate_mla_kv_cache_dim(
                 model_config=model_config,
                 kv_cache_dtype=kv_cache_dtype,
             )
@@ -988,11 +938,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
 
             indexer_ratio = parse_hisparse_config().host_to_device_ratio
 
-        from sglang.srt.mem_cache.kv_cache_configurator import (
-            _should_elide_dsa_index_k,
-        )
-
-        if allocate_all_layers or not _should_elide_dsa_index_k(
+        if allocate_all_layers or not sizing_helpers._should_elide_dsa_index_k(
             is_draft_worker=kvc.is_draft_worker, kv_cache_dtype=dtype
         ):
             num_indexer_layers = num_layers
@@ -1161,11 +1107,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
         if model_config.attention_arch == AttentionArch.MLA:
             # MLA pool sizing uses latent dimensions rather than MHA heads.
-            from sglang.srt.mem_cache.kv_cache_configurator import (
-                calculate_mla_kv_cache_dim,
-            )
-
-            full_kv_elements = calculate_mla_kv_cache_dim(
+            full_kv_elements = sizing_helpers.calculate_mla_kv_cache_dim(
                 model_config=model_config,
                 kv_cache_dtype=kv_cache_dtype,
             )
