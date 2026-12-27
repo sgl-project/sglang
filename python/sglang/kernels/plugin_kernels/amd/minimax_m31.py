@@ -18,8 +18,8 @@ _REQUIRED = (
     "residual",
     "sparse_attention",
     "top_p",
+    "verify_exchange",
     "verify_index",
-    "vocab_exchange",
     "vocab_gather",
 )
 _PREFIX = "minimax_m31."

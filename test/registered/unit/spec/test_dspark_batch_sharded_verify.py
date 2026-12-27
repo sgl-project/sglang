@@ -2,6 +2,7 @@
 """Round-trip TP4 row ownership, including padding and empty ranks."""
 
 import unittest
+from unittest.mock import Mock
 
 import torch
 
@@ -20,6 +21,24 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDSparkBatchShardedVerify(CustomTestCase):
+    def test_single_owner_advances_rng_without_broadcast(self):
+        from sglang.kernels.ops.speculative.dspark.dspark_accept import (
+            draw_shared_uniform_samples,
+        )
+
+        group = Mock()
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(7)
+            draw_shared_uniform_samples(group, 1, GAMMA, torch.device("cpu"))
+            group.broadcast.assert_not_called()
+            state = torch.get_rng_state()
+            torch.random.default_generator.manual_seed(7)
+            torch.rand(1, GAMMA)
+            torch.rand(1)
+            self.assertTrue(torch.equal(state, torch.get_rng_state()))
+            draw_shared_uniform_samples(group, 2, GAMMA, torch.device("cpu"))
+            group.broadcast.assert_called_once()
+
     def test_request_round_trip(self):
         for bs in range(1, MAX_BATCH + 1):
             with self.subTest(bs=bs):
