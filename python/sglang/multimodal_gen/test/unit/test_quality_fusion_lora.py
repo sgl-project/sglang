@@ -48,6 +48,7 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     wrap_with_lora_layer,
 )
 from sglang.multimodal_gen.runtime.models.dits.abot_world_iris import (
+    IrisTransformer3DModel,
     IrisTransformerBlock,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3MLP
@@ -111,14 +112,13 @@ def _qwen_image_added_qkv():
 
 
 def _iris_packed_qkv():
-    site = object.__new__(IrisTransformerBlock)
-    nn.Module.__init__(site)
-    from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
-
-    site.to_q = ReplicatedLinear(DIM, DIM, bias=True)
-    site.to_k = ReplicatedLinear(DIM, DIM, bias=True)
-    site.to_v = ReplicatedLinear(DIM, DIM, bias=True)
-    site._packed_qkv_cache = None
+    site = IrisTransformerBlock(
+        dim=DIM,
+        ffn_dim=4 * DIM,
+        num_heads=1,
+        cross_attn_norm=True,
+        supported_attention_backends=IrisTransformer3DModel._supported_attention_backends,
+    )
     IRIS_FUSED_OPS.mark(site)
     return (
         site,
