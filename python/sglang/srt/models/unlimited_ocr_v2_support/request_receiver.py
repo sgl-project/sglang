@@ -13,7 +13,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 from sglang.srt.models.unlimited_ocr_v2_support.async_shm import AsyncShmMaterializer
 
 
-@dataclass(kw_only=True, slots=True, frozen=True)
+@dataclass(kw_only=True, slots=True)
 class UocrRequestReceiver(SchedulerRequestReceiver):
     async_shm_materializer: Optional[AsyncShmMaterializer]
     submit_crop_prefetch: Callable[[list], None]

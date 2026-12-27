@@ -227,7 +227,7 @@ class AsyncShmMaterializerTest(CustomTestCase):
         limit = coordinator.max_recv_per_poll
         self.assertFalse(limit_reached(receiver, limit - 1))
         self.assertTrue(limit_reached(receiver, limit))
-        object.__setattr__(receiver, "async_shm_materializer", None)
+        receiver.async_shm_materializer = None
         self.assertFalse(limit_reached(receiver, 10_000))
 
 

@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     )
 
 
-@dataclass(kw_only=True, slots=True, frozen=True)
+@dataclass(kw_only=True, slots=True)
 class SchedulerRequestReceiver:
     recv_from_tokenizer: Union[zmq.Socket, ScriptedTokenizerRecvProxy, RustServer]
     recv_skipper: Any
@@ -85,8 +85,26 @@ class SchedulerRequestReceiver:
     received: IntakeCounter = field(default_factory=IntakeCounter)
     use_multimodal_ipc: bool = field(default_factory=lambda: uses_multimodal_ipc())
     batch_wire: Any = field(init=False)
-    _broadcast_wire: dict[str, Any] = field(init=False)
     last_header: Optional[RequestHeader] = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        if self.use_multimodal_ipc:
+            self.batch_wire = (
+                RequestBatchWire if self.rust_server_mode else PreparedRequestBatchWire
+            )
+        else:
+            self.batch_wire = pickle
+
+    @scheduler_stage_method(SCHEDULER_STAGE_RECV_REQUESTS)
+    def recv_requests(
+        self, local_reqs: Optional[List[AbortReq]] = None
+    ) -> List[Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput, Any]]:
+        """Receive results at tp_rank = 0 and broadcast it to all other TP ranks.
+
+        local_reqs are aborts the caller decided on this rank; they ride the
+        same broadcast as the pulled requests.
+        """
+        return self._recv_requests(local_reqs)
 
     def send_pp_reqs(self, reqs: List) -> List[P2PWork]:
         """Relay a stage's requests and frame header to the next PP stage."""
@@ -102,20 +120,9 @@ class SchedulerRequestReceiver:
             header,
             dst=pp_peer_rank(parallel, stage_delta=1),
             group=parallel.world_group.cpu_group,
+            # PP relay re-encodes decoded requests, so it cannot use PreparedRequestBatchWire.
             codec=RequestBatchWire if self.use_multimodal_ipc else pickle,
         )
-
-    def __post_init__(self) -> None:
-        if self.use_multimodal_ipc:
-            wire = (
-                RequestBatchWire if self.rust_server_mode else PreparedRequestBatchWire
-            )
-            broadcast_wire = {"codec": wire}
-        else:
-            wire = pickle
-            broadcast_wire = {}
-        object.__setattr__(self, "batch_wire", wire)
-        object.__setattr__(self, "_broadcast_wire", broadcast_wire)
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
@@ -128,17 +135,6 @@ class SchedulerRequestReceiver:
 
     def close(self) -> None:
         pass
-
-    @scheduler_stage_method(SCHEDULER_STAGE_RECV_REQUESTS)
-    def recv_requests(
-        self, local_reqs: Optional[List[AbortReq]] = None
-    ) -> List[Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput, Any]]:
-        """Receive results at tp_rank = 0 and broadcast it to all other TP ranks.
-
-        local_reqs are aborts the caller decided on this rank; they ride the
-        same broadcast as the pulled requests.
-        """
-        return self._recv_requests(local_reqs)
 
     def _advance_poll_gate(self) -> bool:
         if self.scripted_scheduler_hook is not None:
@@ -160,12 +156,14 @@ class SchedulerRequestReceiver:
 
     def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
         recv_reqs, header = self._pull_raw_reqs()
-        if recv_reqs and not self.rust_server_mode:
-            self._count_received(recv_reqs)
-        # Drawn on the first stage's leader, before any other rank sees the requests.
-        if recv_reqs is not None and get_parallel().pp_rank == 0:
-            _draw_filler_seeds(recv_reqs)
+        if recv_reqs:
+            if not self.rust_server_mode:
+                self._count_received(recv_reqs)
+            # Drawn on the first stage's leader, before any other rank sees the requests.
+            if get_parallel().pp_rank == 0:
+                _draw_filler_seeds(recv_reqs)
 
+        # All ranks poll input_blocker's cross-rank barrier (non-leaders pass None).
         if self.input_blocker is not None:
             recv_reqs = self.input_blocker.handle(recv_reqs)
 
@@ -240,7 +238,6 @@ class SchedulerRequestReceiver:
         parallel = get_parallel()
         groups = req_broadcast_groups(parallel)
         if parallel.attn_dp_enabled:
-            wire = self._broadcast_wire
             if is_shard_leader(parallel):
                 work_reqs, control_reqs = _split_work_and_control_reqs(recv_reqs)
                 work_reqs.extend(local_reqs)
@@ -258,7 +255,9 @@ class SchedulerRequestReceiver:
             # instead of the full tp_group.  This avoids an expensive
             # all-ranks gloo sync.
             if is_control_broadcast_local():
-                control_reqs = attn_cp_tp_broadcast_pyobj(control_reqs, **wire)
+                control_reqs = attn_cp_tp_broadcast_pyobj(
+                    control_reqs, codec=self.batch_wire
+                )
             elif parallel.tp_size != 1:
                 tp_group = parallel.tp_group
                 control_reqs = broadcast_pyobj(
@@ -266,7 +265,7 @@ class SchedulerRequestReceiver:
                     tp_group.rank,
                     tp_group.cpu_group,
                     src=tp_group.ranks[0],
-                    **wire,
+                    codec=self.batch_wire,
                 )
             recv_reqs = work_reqs + control_reqs
         else:
@@ -285,7 +284,7 @@ class SchedulerRequestReceiver:
                     codec=self.batch_wire,
                     exchange=exchange,
                 )
-        object.__setattr__(self, "last_header", header)
+        self.last_header = header
         return recv_reqs
 
 
