@@ -132,7 +132,7 @@ once, for the renderer and DeepSeek-V4 and V4.1 alike. The SGLang additions hook
 | `models/beam.rs` | `entrypoints/openai/serving_chat.py`, `parser/beam.py`, `parser/response_template.py`, `parser/template_detection.py` (`_is_beam`), `function_call/beam_detector.py` | Picked by the template (`<|channel|>` + `<rfl:parameter`). Validates `tool_choice`, `reasoning_effort`, and `chat_template_kwargs`, preserves Beam-1.0 messages (including `root` and `latest_reminder` roles, name-only tool results, and parsed tool arguments), and renders with Dynamo's Jinja formatter. Media, `-0` in tool arguments or schemas, tool arguments nested beyond serde_json's recursion limit, and `bos_token`/`eos_token`/`unk_token` kwargs are left to the engine. |
 | `models/deepseek_v4.rs` | `entrypoints/openai/serving_deepseek_recipe.py`, `parser/deepseek_recipe_renderer.py` | Replaces the OAI formatter. It applies SGLang's request semantics (thinking, request and default effort, the env effort, V4.1 numeric budgets, the final assistant turn, `task`, the handler's tool dumps) around deepseek-recipe's Chat Completions conversion and V4 / V4.1 encodings. Media is left to the engine. |
 | `models/pydantic_dump.rs` | `protocol.py` | The message, tool-call and tool dumps that GLM-5.3, Kimi K3, MiniMax-M3, Qwen3.8 and StepFun render from. |
-| `models/template_context.rs` | `serving_chat.py` (`_apply_jinja_template`) | Hands MiniMax-M3's and StepFun's templates the messages SGLang prepared, under a private context key the template is wrapped to read, so Dynamo's content rewrites never reach them. |
+| `models/template_context.rs` | `serving_chat.py` (`_apply_jinja_template`) | Shared Jinja kwargs preparation (`prepare_model_jinja_args`), tool dumps (`template_tools`), text/number checks, `render_model_jinja`, and `preserve_messages` so Dynamo's content rewrites never reach preserved templates. |
 | `models/glm53.rs` | `serving_chat.py` (`_process_messages`, `_apply_jinja_template`), `template_detection.py` | Picked by the template (`_is_glm53`). Builds the template context SGLang builds (message and tool dumps, parsed tool arguments, kwargs over the effort, server defaults), then renders it with Dynamo's Jinja formatter, text parts concatenated as the template does. Media, a `chat_template` kwarg, `-0` and U+001C..U+001F in assistant content are left to the engine. |
 | `models/kimi_k25.rs` | the Kimi K2.5 checkpoint's tool encoder | Adds `tools_ts_str` (TypeScript tool declarations) to the kwargs before the Jinja render. |
 | `models/kimi_k3.rs` | `serving_chat.py` (`_prepare_kimi_k3_messages`, `_encode_messages`), the checkpoint's `encoding_k3.py` | Replaces the OAI formatter's request handling. It prepares the messages, tools, thinking effort, `tool_choice` and `response_format` as SGLang does, then calls Dynamo's `KimiK3Formatter`. Shapes Dynamo renders differently are left to the engine. |
@@ -166,7 +166,7 @@ retain the host fallback.
 SGLang's Python serving path rendered and tokenized, written by
 `tests/scripts/generate_parity.py`. `tests/parity.rs` checks every fixture. To
 add a model, follow the
-[`processor-model-parity`](../../.claude/skills/processor-model-parity/SKILL.md)
+[`processor-model-parity`](../../.agents/skills/processor-model-parity/SKILL.md)
 skill.
 MiniMax cases can additionally carry `chat_template` to exercise a server-side
 template override with the same checkpoint tokenizer, and `with_images` to render
@@ -324,7 +324,7 @@ needs no `parser` feature. `tests/reasoning_parity.rs` and the test in
 `tool_call/models/<model>.rs` and its names in that `models/mod.rs`. A detector
 that overrides the base splitting, as Kimi-K3's does, is its own `ThinkConfig`
 variant. Tool detectors get the request's tools: Qwen3-Coder's types argument
-values by their schemas. Kimi-K3's `auto` tool-call structural tag is in `openai/kimi_k3_tag.rs`;
+values by their schemas. Kimi-K3's `auto` tool-call structural tag is in `openai/tag/kimi_k3.rs`;
 `tests/fixtures/openai_parity/kimi-k3.json` checks it byte for byte.
 
 Pass-through for parsing:
@@ -370,8 +370,12 @@ Chat splits reasoning with `think/`, and serves only the parser names
 Without a tool-call parser, a `required` or named `tool_choice` is constrained
 by the JSON-schema array `get_json_schema_constraint` builds
 (`openai/chat/tools.rs`), and the model's array comes back as `content`,
-as SGLang returns it without a parser. A forced call or strict tools under a
-tool-call parser or a chat encoding spec, and tool schemas with definitions
+as SGLang returns it without a parser. DeepSeek-V4 and V4.1, under their own
+encoding spec, reasoning parser and tool-call parser, constrain a forced call
+or strict tools by xgrammar's `deepseek_v4` / `deepseek_v4_1` model tag
+(`openai/tag/deepseek.rs`, over the xgrammar formats in
+`openai/tag/mod.rs`). A forced call or strict tools under any other
+tool-call parser or chat encoding spec, and tool schemas with definitions
 nested below their root, are `Unsupported`.
 
 ```rust

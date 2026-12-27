@@ -10,23 +10,37 @@ import torch
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_layout,
 )
-from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import Mxfp8Activation
+from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.layers.attention import deepseek_v4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     DeepseekV4AttnBackend,
     late_layer_whole_extend,
 )
+from sglang.srt.layers.moe import MoeA2ABackend
 from sglang.srt.model_executor import forward_batch_info
-from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    compute_local_num_token_non_padded,
+)
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.models.deepseek_common import decoder_swa_bounded_replay
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     late_layer_dp_counts,
+    rebind_eager_tail_moe_counts,
 )
 from sglang.srt.models.deepseek_v4 import DeepseekV4Model
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_flags,
+    get_parallel,
+    override_platform,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -177,6 +191,51 @@ class TestPrefillGraphTailCapacity(CustomTestCase):
         self.assertFalse(self._both([250, 250], 384, resets=[True, False], **batch))
 
 
+class TestEagerTailMoeBounds(CustomTestCase):
+    def setUp(self):
+        self.enterContext(get_context().override_server_args())
+        self.enterContext(
+            patch.object(get_flags().moe, "a2a_backend", MoeA2ABackend.MEGAMOE)
+        )
+
+    def test_tp_to_ep_mask_follows_the_compacted_tail(self):
+        # The full extend's padded width gives the last TP rank only 30 real
+        # rows. After replay compacts it to 128 rows, every rank owns 32.
+        for full_rows, tail_lens, shard_counts in (
+            (129, [128], [32, 32, 32, 32]),
+            (130, [128, 1], [33, 32, 32, 32]),
+        ):
+            for rank, expected in enumerate(shard_counts):
+                with (
+                    self.subTest(full_rows=full_rows, rank=rank),
+                    get_parallel().override(
+                        tp_size=4,
+                        tp_rank=rank,
+                        attn_tp_size=4,
+                        attn_tp_rank=rank,
+                        moe_ep_size=4,
+                        moe_ep_rank=rank,
+                    ),
+                ):
+                    global_count = torch.tensor(full_rows, dtype=torch.int32)
+                    local_count = compute_local_num_token_non_padded(
+                        global_count, 132, sharded=True
+                    )
+                    batch = SimpleNamespace(
+                        global_num_token_non_padded_cpu=full_rows,
+                        global_num_token_non_padded=global_count,
+                        num_token_non_padded=local_count,
+                    )
+                    rebind_eager_tail_moe_counts(batch, tail_lens)
+                    self.assertEqual(batch.num_token_non_padded.item(), expected)
+                    self.assertEqual(
+                        batch.global_num_token_non_padded.item(), sum(tail_lens)
+                    )
+                    self.assertEqual(
+                        batch.global_num_token_non_padded_cpu, sum(tail_lens)
+                    )
+
+
 class TestTailReadersCheck(CustomTestCase):
     def _check(self, batch, tail_lens, dspark=False):
         model = SimpleNamespace(dspark_layers_to_capture=[1] if dspark else None)
@@ -277,56 +336,68 @@ class TestLateLayerRowsUnderDpAttention(CustomTestCase):
             self.assertEqual(counts, [SWA_WINDOW, 0])
 
 
-class TestDSV4LateLayerTailLowRatioRows(CustomTestCase):
-    """An eager low-ratio break inside the prefill graph's late-layer tail must read
-    the hoisted rows of the tail, not rows rebuilt from the whole extend."""
+class TestDecoderReplayDpAdmission(CustomTestCase):
+    """Decoder SWA bounded replay under attention DP needs every rank's late-layer
+    row count wired into the MoE path, which TP MoE and MegaMoE have."""
 
-    def _run(self, hoisted_req, hoisted_pos, positions, q_lora=None):
-        backend = object.__new__(deepseek_v4_backend.DeepseekV4AttnBackend)
-        backend.tail_source_kv_layer_id = None
-        backend.forward_metadata = SimpleNamespace(
-            low_ratio_req_indices=hoisted_req, low_ratio_pos_i64=hoisted_pos
+    def _validate(self, *, platform, a2a, replay=True):
+        view = SimpleNamespace(
+            dsv4_attn_backend="dsv4",
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(backend=Backend.DISABLED)
+            ),
+            enable_encoder_swa_bounded_replay=False,
+            enable_lora=False,
+            lora_paths=None,
+            speculative_algorithm="DSPARK",
+            enable_hisparse=False,
+            enable_two_batch_overlap=False,
+            pp_size=1,
+            disaggregation_mode="null",
+            tp_size=4,
+            attn_dp_size=4,
+            attn_cp_size=1,
+            dcp_size=1,
+            enable_prefill_cp=False,
+            enable_return_hidden_states=False,
+            ep_join_mode=None,
+            moe_a2a_backend=a2a,
+            enable_decoder_swa_bounded_replay=replay,
         )
-        backend._low_ratio_compress = MagicMock()
-        backend._low_ratio_index_topk = MagicMock()
-        # Two requests extend 4 and 6 tokens; the tail keeps their last 2 and 3.
-        forward_batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            encoder_swa_replay=False,
-            req_pool_indices=torch.tensor([7, 9]),
-            extend_seq_lens=torch.tensor([4, 6]),
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="deepseek_v41")
         )
-        layer = SimpleNamespace(layer_id=21, compressor=object(), indexer=object())
         with (
-            patch.object(deepseek_v4_backend, "dsa_use_prefill_cp", return_value=False),
+            override_platform(
+                is_cuda=platform == "cuda",
+                is_hip=platform == "rocm",
+                is_npu=False,
+                is_musa=False,
+            ),
+            patch.object(deepseek_v4_hook, "resolving_view", return_value=view),
             patch.object(
-                deepseek_v4_backend.DeepseekV4AttnBackend,
-                "_low_ratio_in_prefill_graph",
+                deepseek_v4_hook, "model_config_of", return_value=model_config
+            ),
+            patch.object(deepseek_v4_hook, "declare_resolution") as declare,
+            patch.object(deepseek_v4_hook, "is_gfx1250_supported", return_value=False),
+            patch(
+                "sglang.srt.layers.attention.dsv4.unified_kv_gate.is_unified_kv_triton",
                 return_value=False,
             ),
         ):
-            backend.forward_low_ratio_sources(
-                layer=layer,
-                x=torch.zeros(positions.shape[0], 4),
-                q_lora=torch.zeros(positions.shape[0], 4) if q_lora is None else q_lora,
-                positions=positions,
-                forward_batch=forward_batch,
-            )
-        compress_args = backend._low_ratio_compress.call_args.args
-        index_args = backend._low_ratio_index_topk.call_args.args
-        self.index_q_lora = index_args[2]
-        return compress_args[2], compress_args[3], index_args[3], index_args[4]
+            deepseek_v4_hook.validate_deepseek_v41_features(object())
+        if declare.call_args is None:
+            return None
+        return declare.call_args.kwargs["enable_decoder_swa_bounded_replay"]
 
-    def test_dp_padding_cuts_a_quantized_q_lora_by_rows(self):
-        """HIP's quantized q_lora raises a TypeError on a plain slice; DP padding past the
-        hoisted rows must cut it field by field."""
-        q_lora = Mxfp8Activation(
-            q=torch.arange(320).view(5, 64), scale=torch.arange(10).view(5, 2)
-        )
-        positions = torch.tensor([2, 3, 3, 0, 0])
-        self._run(torch.tensor([7, 7, 9]), torch.tensor([2, 3, 3]), positions, q_lora)
-        self.assertTrue(torch.equal(self.index_q_lora.q, q_lora.q[:3]))
-        self.assertTrue(torch.equal(self.index_q_lora.scale, q_lora.scale[:3]))
+    def test_supported_moe_paths_admit_dp(self):
+        for platform in ("rocm", "cuda"):
+            for a2a in ("none", "megamoe"):
+                with self.subTest(platform=platform, a2a=a2a):
+                    self._validate(platform=platform, a2a=a2a)
+                    self.assertTrue(
+                        self._validate(platform=platform, a2a=a2a, replay=None)
+                    )
 
 
 if __name__ == "__main__":

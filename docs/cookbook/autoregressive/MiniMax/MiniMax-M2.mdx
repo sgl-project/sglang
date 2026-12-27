@@ -8,7 +8,8 @@ capabilities: [moe, reasoning, tool-calling]
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
-import { MiniMaxM2Deployment } from '/src/snippets/autoregressive/minimax-m2-deployment.jsx';
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/MiniMaxAI/minimax-m2.jsx";
 
 ## 1. Model Introduction
 
@@ -58,7 +59,7 @@ mv /sgl-workspace/sglang/python/sglang/srt/models/transformers.py \
 ```
 
 #### 2.1.3 Fix torch compile
-Comment out the following line: @torch.compile(dynamic=True, backend=get_compiler_backend()) in /sgl-workspace/sglang/python/sglang/srt/models/minimax_m2.py
+Comment out the following line: `@torch.compile(dynamic=True, backend=get_compiler_backend())` in `/sgl-workspace/sglang/python/sglang/srt/models/minimax_m2.py`
 ```shell Command
 #@torch.compile(dynamic=True, backend=get_compiler_backend())
 ```
@@ -71,7 +72,7 @@ This section provides a progressive guide from quick deployment to performance o
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model variant, deployment strategy, and thinking capabilities.
 
-<MiniMaxM2Deployment />
+<Deployment config={config} />
 
 #### 3.1.1 NVIDIA GPU Deployment
 
@@ -80,7 +81,7 @@ The interactive command generator above covers AMD deployments. For NVIDIA GPUs 
 **4-GPU deployment (up to 400K context):**
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
     --model-path MiniMaxAI/MiniMax-M2 \
     --tp-size 4 \
     --tool-call-parser minimax-m2 \
@@ -94,7 +95,7 @@ python -m sglang.launch_server \
 **8-GPU deployment (up to 3M context):**
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
     --model-path MiniMaxAI/MiniMax-M2 \
     --tp-size 8 \
     --ep-size 8 \

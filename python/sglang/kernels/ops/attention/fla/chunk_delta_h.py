@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
+import functools
 import os
-from functools import lru_cache
 from typing import Optional, Tuple
 
 import torch
@@ -17,6 +17,7 @@ from sglang.kernels.ops.attention.fla.index import (
 )
 from sglang.kernels.ops.attention.fla.op import exp, exp2, safe_exp
 from sglang.kernels.ops.attention.fla.utils import is_nvidia_hopper
+from sglang.srt.utils import is_hip
 
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 CHUNK_SIZE = 64
@@ -32,6 +33,59 @@ _FIXED_CONFIG = any(
     )
 )
 
+_CHUNK_H_BV_CANDIDATES = (64, 32, 16)
+
+
+@functools.lru_cache(maxsize=None)
+def _num_compute_units(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+@functools.lru_cache(maxsize=None)
+def _is_gfx950(device_index: int) -> bool:
+    props = torch.cuda.get_device_properties(device_index)
+    arch = getattr(props, "gcnArchName", "") or getattr(props, "name", "")
+    return "gfx950" in arch
+
+
+def _select_chunk_h_config(
+    N: int, H: int, V: int, NT: int, is_varlen: bool, device_index: int
+) -> tuple[int, int, int]:
+    """Select the ROCm GDN `chunk_h` launch geometry as (BV, num_warps, num_stages).
+
+    Other targets keep the configured default (BV 32, 4 warps, 2 stages); MI300
+    also needs it to fit three stages in 64 KiB LDS. On gfx950 the grid is
+    (N * H, cdiv(V, BV)) and every program re-reads k and w for its V slice, so
+    BV is the widest tile that still fills three quarters of the CUs. Narrower
+    tiles only add redundant loads, wider ones leave CUs idle. A long recurrence
+    on a grid that does not already fill the device takes three stages, and the
+    BV=32 tile runs best on two warps.
+    """
+    BV, num_warps, num_stages = (
+        GDN_CHUNK_H_BV,
+        GDN_CHUNK_H_NUM_WARPS,
+        GDN_CHUNK_H_NUM_STAGES,
+    )
+    if _is_gfx950(device_index):
+        num_cus = _num_compute_units(device_index)
+        candidates = [bv for bv in _CHUNK_H_BV_CANDIDATES if bv <= V] or [16]
+        BV = next(
+            (bv for bv in candidates if triton.cdiv(V, bv) * N * H >= num_cus * 3 // 4),
+            candidates[-1],
+        )
+        chunks_per_seq = NT // max(N, 1) if is_varlen else NT
+        programs = triton.cdiv(V, BV) * N * H
+        num_warps = 2 if BV == 32 else 4
+        num_stages = 3 if chunks_per_seq >= 32 and programs <= num_cus else 2
+    # Explicit overrides win over the tuned choice.
+    if (bv_env := os.getenv("SGLANG_GDN_CHUNK_H_BV")) is not None:
+        BV = int(bv_env)
+    if (warps_env := os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS")) is not None:
+        num_warps = int(warps_env)
+    if (stages_env := os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES")) is not None:
+        num_stages = int(stages_env)
+    return BV, num_warps, num_stages
+
 
 def _chunk_count_bucket(num_chunks: int) -> int:
     if guard_or_false(num_chunks <= 32):
@@ -41,7 +95,7 @@ def _chunk_count_bucket(num_chunks: int) -> int:
     return 2
 
 
-@lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=None)
 def _is_h20(device_index: int) -> bool:
     props = torch.cuda.get_device_properties(device_index)
     return props.major == 9 and props.minor == 0 and props.multi_processor_count == 78
@@ -381,11 +435,14 @@ def chunk_gated_delta_rule_fwd_h(
     else:
         v_new = None
 
-    def grid(meta):
-        return (N * H, triton.cdiv(V, meta["BV"]))
-
+    BV = GDN_CHUNK_H_BV
+    num_warps = GDN_CHUNK_H_NUM_WARPS
     num_stages = GDN_CHUNK_H_NUM_STAGES
-    if (
+    if is_hip() and g is not None:
+        BV, num_warps, num_stages = _select_chunk_h_config(
+            N, H, V, NT, cu_seqlens is not None, k.device.index
+        )
+    elif (
         not _FIXED_CONFIG
         and is_nvidia_hopper
         and N == 1
@@ -406,6 +463,9 @@ def chunk_gated_delta_rule_fwd_h(
         # Extra pipelining helps a long single sequence; parallel short
         # sequences need the occupancy of the two-stage configuration.
         num_stages = 3
+
+    def grid(meta):
+        return (N * H, triton.cdiv(V, meta["BV"]))
 
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
         k=k,
@@ -440,8 +500,8 @@ def chunk_gated_delta_rule_fwd_h(
         NT_BUCKET=_chunk_count_bucket(NT),
         USE_EXP2=use_exp2,
         TRACK_STATE=track_state is not None,
-        BV=GDN_CHUNK_H_BV,
-        num_warps=GDN_CHUNK_H_NUM_WARPS,
+        BV=BV,
+        num_warps=num_warps,
         num_stages=num_stages,
     )
     return h, v_new

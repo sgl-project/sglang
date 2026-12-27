@@ -530,6 +530,8 @@ fn completion_choice(
         });
     (
         Choice {
+            prompt_token_ids: None,
+            token_ids: None,
             text,
             index: u32::try_from(index).unwrap_or(u32::MAX),
             logprobs: want_logprobs
@@ -906,6 +908,8 @@ mod tests {
             CreateCompletionResponse {
                 id: "cmpl-test".into(),
                 choices: vec![Choice {
+                    prompt_token_ids: None,
+                    token_ids: None,
                     text: "x".into(),
                     index: 0,
                     logprobs: Some(logprobs),

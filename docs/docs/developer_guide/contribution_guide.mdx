@@ -37,18 +37,18 @@ pre-commit run --all-files
 
 ## Run and add unit tests
 
-If you add a feature or fix a bug, add focused regression coverage when the test protects a concrete behavior, invariant, or bookkeeping contract.
+**Default to no new unit test.** Verify straightforward changes with existing tests, E2E suites (`/rerun-test`), or a local repro script. Add a new unit test only when it meets [`.claude/rules/unit-test-admission.md`](https://github.com/sgl-project/sglang/blob/main/.claude/rules/unit-test-admission.md) (bug regression verified red on pre-fix code, non-trivial invariant, security boundary, or repo-wide structural rule) -- never for line coverage.
 
 ### Unit tests (no server required)
 
-Unit tests live under [`test/registered/unit/`](https://github.com/sgl-project/sglang/tree/main/test/registered/unit), organized to mirror the `python/sglang/srt/` source tree. These tests validate component logic **without** launching a server or loading real model weights.
+Unit tests live under [`test/registered/unit/`](https://github.com/sgl-project/sglang/tree/main/test/registered/unit), organized to mirror the `python/sglang/srt/` source tree. These tests validate hardware-agnostic component contracts **without** launching a server or loading real model weights.
 SGLang supports both Python's built-in [unittest](https://docs.python.org/3/library/unittest.html) framework and [pytest](https://docs.pytest.org/). Registered CI tests must use `CustomTestCase` instead of raw `unittest.TestCase`, register themselves with `register_*_ci(...)`, and include a standard `__main__` entry point. CI discovers registrations with `test/run_suite.py` and executes each selected test file directly with fail-fast enabled.
 
-**When to add a unit test:** If you modify a file under `python/sglang/srt/`, check whether a corresponding test exists in `test/registered/unit/` and add coverage for your changes. For example:
+**When a new unit test is justified:** prefer extending an existing test file in the same subsystem rather than creating a new file per PR, and register accelerator-specific tests (AMD/ROCm, NPU, XPU, MLU, MUSA, SAIL, MPS) on their own backend suite rather than `base-a-test-cpu`. For example:
 
 ```text
-srt/mem_cache/radix_cache.py   →  unit/mem_cache/test_radix_cache_unit.py
-srt/sampling/sampling_params.py →  unit/sampling/test_sampling_params.py
+srt/mem_cache/radix_cache.py     ->  unit/mem_cache/test_radix_cache_unit.py
+srt/sampling/sampling_params.py  ->  unit/sampling/test_sampling_params.py
 ```
 
 **Run tests locally:**
@@ -64,13 +64,7 @@ python3 test/run_suite.py --hw cpu --suite base-a-test-cpu
 pytest test/registered/unit/mem_cache/ -v
 ```
 
-**Run with coverage:**
-
-```bash Command
-pytest test/registered/unit/ --cov --cov-config=.coveragerc -v
-```
-
-For conventions on CI registration, test structure, and examples, see [`test/registered/unit/README.md`](https://github.com/sgl-project/sglang/tree/main/test/registered/unit/README.md).
+For admission rules, CI registration, and clean examples, see [`.claude/rules/unit-test-admission.md`](https://github.com/sgl-project/sglang/blob/main/.claude/rules/unit-test-admission.md) and [`test/registered/unit/README.md`](https://github.com/sgl-project/sglang/tree/main/test/registered/unit/README.md).
 
 ### E2E tests (server required)
 
@@ -165,7 +159,7 @@ Authorized users can add the label or rerun failed tests by commenting on the PR
 - `/run-full-ci <hardware> [...]`: Requests Base and Extra together for each named hardware. For NVIDIA, use `/run-ci nv` for Base and `/rerun-test` for individual Extra tests. For hardware without a Base tier, this works like `/run-extra-ci`.
 - `/rerun-test <test-spec> [<test-spec> ...]`: Reruns one or more specific tests directly. A spec may select a file, class, or method using `<file>::<TestClass>[.<test_method>]`. Multiple specs and file globs are supported. `--changed` (short form `-c`) adds every test file the PR itself adds or modifies (under `test/registered/` or the multimodal test directory), so a PR that touches several tests can rerun them all without listing them. Examples: `/rerun-test test_srt_endpoint.py`, `/rerun-test registered/core/test_srt_endpoint.py::TestSRTEndpoint.test_simple_decode`, `/rerun-test test_a.py test_b.py`, `/rerun-test test_*backend*.py`, `/rerun-test --changed`, or `/rerun-test -c`. NPU tests run as whole files on their registered suite's Ascend runner; only a3 suites run through the NPU PR stage workflow are supported. A file registered in a nightly and a non-nightly suite on the same runner runs once, in the non-nightly one. AMD tests run on the runner of their suite's job in the AMD PR workflows; AMD nightly suites and the disaggregation suite are not supported. Without `--hw`, a file runs on the first of CUDA/CPU, NPU, and AMD that it registers. `--hw` picks the backends: `cuda`, `npu`, `amd`, a list such as `--hw cuda,npu` (a listed backend the file does not register is noted as skipped), or `all` (every backend the file registers), for example `/rerun-test --hw npu test_foo.py`.
 - `/rerun-group <group> [<group> ...]`: Expands one or more registered test groups (for example, `/rerun-group rust-server`) and dispatches their tests through the same selective-rerun workflow. It takes `--hw` as `/rerun-test` does, for example `/rerun-group --hw npu <group>`. Groups are defined in [`scripts/ci/rerun_test_groups.json`](https://github.com/sgl-project/sglang/blob/main/scripts/ci/rerun_test_groups.json).
-- `/run-cpu-ci`: Runs only the CPU unit suite (`base-a-test-cpu`) against the PR head, partitioned the same way as in PR CI, without the `run-ci` label or any GPU stage. Its reply comment turns ✅/❌ when the run finishes, as `/rerun-test` does. For a small PR, `/run-cpu-ci` plus `/rerun-group <module>` covers the unit tests and the affected module's tests.
+- `/run-cpu-ci`: Runs only the CPU unit suite (`base-a-test-cpu`) against the PR head, partitioned the same way as in PR CI, without the `run-ci` label or any GPU stage. Its reply comment updates to a pass (<span className="sg-st sg-st-ok" role="img" aria-label="Pass" title="Pass" />) or fail (<span className="sg-st sg-st-no" role="img" aria-label="Fail" title="Fail" />) status when the run finishes, matching `/rerun-test`. For a small PR, `/run-cpu-ci` plus `/rerun-group <module>` covers the unit tests and the affected module's tests.
 
 Hardware arguments are `nv`, `amd`, `xeon`, `npu`, `xpu`, `musa`, `arm64`, `mlx`, `mlu`, and `ppu`; a registered tier name such as `amd-extra` is accepted as well. Every command takes several of them. NVIDIA and AMD have a Base tier, which runs on every PR with "run-ci" (for NVIDIA, and an approved head commit), and AMD Extra also needs "run-ci-amd-extra". Every other hardware has only an Extra tier: its workflow runs on a PR only with "run-ci" and `run-ci-<hardware>-extra`, and needs no label on `main` pushes or schedules (MLU runs only on PRs and manual dispatch). Tiers are listed in [`scripts/ci/opt_in_ci_tiers.json`](https://github.com/sgl-project/sglang/blob/main/scripts/ci/opt_in_ci_tiers.json).
 

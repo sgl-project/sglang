@@ -1156,7 +1156,9 @@ class NativeOutputValidityTest(unittest.TestCase):
             self.assertEqual(cfg.temporal_stride, 4)
             self.assertEqual(cfg.resolved_wan_subfolder, "vae")
 
-            from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
+            from sglang.multimodal_gen.runtime.loader.weights import (
+                hub as hf_diffusers_utils,
+            )
 
             hub_cfg = Motubrain2PipelineConfig(
                 wan=str(wan_dir),
@@ -1507,6 +1509,10 @@ class NativeOutputValidityTest(unittest.TestCase):
                     "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
                     return_value=80,
                 ),
+                patch(
+                    "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
+                    return_value=80,
+                ),
             ):
                 ok_sa = ServerArgs(
                     model_path=str(root),
@@ -1562,7 +1568,7 @@ class NativeOutputValidityTest(unittest.TestCase):
                         patch.object(sys, "argv", ["sglang", *argv]),
                         patch.object(ServerArgs, "__post_init__"),
                         patch(
-                            "sglang.multimodal_gen.runtime.launch_server.dispatch_launch"
+                            "sglang.multimodal_gen.runtime.entrypoints.launch_server.dispatch_launch"
                         ) as launch_mock,
                     ):
                         motubrain2_backend_run(SimpleNamespace(argv=argv))

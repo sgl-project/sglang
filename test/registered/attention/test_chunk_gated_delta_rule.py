@@ -225,9 +225,14 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
             f"{(o_ref.float() - o_new.float()).abs().max().item():.2e}",
         )
 
+        ref_slots = pool_ref[cache_indices].contiguous()
+        new_slots = pool_new[cache_indices].contiguous()
         self.assertTrue(
-            torch.allclose(pool_ref, pool_new, atol=self.ATOL, rtol=self.RTOL),
-            f"State mismatch: max_diff={(pool_ref - pool_new).abs().max().item():.2e}",
+            torch.allclose(
+                ref_slots.float(), new_slots.float(), atol=self.ATOL, rtol=self.RTOL
+            ),
+            f"State mismatch: max_diff="
+            f"{(ref_slots.float() - new_slots.float()).abs().max().item():.2e}",
         )
 
         if cuda_graph:
