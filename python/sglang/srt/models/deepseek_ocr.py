@@ -1600,7 +1600,7 @@ class BaseOCRForCausalLM(nn.Module):
         )
         embeddings = []
         for i in range(images_spatial_crop.size(0)):
-            patches = images_crop[i][0].to(torch.bfloat16)
+            patches = images_crop[i][0]
             use_local_crops = (
                 has_local_crops[i]
                 if has_local_crops is not None
