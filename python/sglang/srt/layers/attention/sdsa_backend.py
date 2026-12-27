@@ -39,7 +39,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.sdsa_kv_pool import SDSA_INDEX_PAGE, SdsaTokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -69,11 +69,10 @@ def create_sdsa_backend(runner: ModelRunner, full_attn_backend):
             "Nemotron Shortcut SDSA attention runs on FlashInfer's TRT-LLM kernels; "
             f"use --attention-backend trtllm_mha (got {type(full_attn_backend).__name__})."
         )
-    # The index-key cache is not part of PD transfer or HiCache offload.
+    # The index-key cache is not part of PD transfer. HiCache offload carries it
+    # as the INDEXER sidecar (SdsaTokenToKVPool.get_device_pool_infos).
     if get_disagg().disaggregation_mode != "null":
         raise NotImplementedError("SDSA does not support PD disaggregation yet.")
-    if get_memory().enable_hierarchical_cache:
-        raise NotImplementedError("SDSA does not support --enable-hierarchical-cache.")
     return SdsaAttnBackend(runner)
 
 

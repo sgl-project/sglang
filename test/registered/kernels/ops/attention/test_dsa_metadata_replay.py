@@ -103,7 +103,7 @@ class TestDSAMetadataReplay(CustomTestCase):
                         apply_metadata(dropped, mode, seq, req, spec)
                     else:
                         precomputed = dropped._precompute_replay_metadata(
-                            BS, req, seq, seq.cpu(), mode
+                            BS, req, seq, mode
                         )
                         self.assertIsNone(precomputed.page_indices)
                         dropped.init_forward_metadata_replay_cuda_graph_from_precomputed(
@@ -127,9 +127,7 @@ class TestDSAMetadataReplay(CustomTestCase):
         for lengths, requests in ROUNDS[1:]:
             seq.copy_(torch.tensor(lengths, device="cuda"))
             req.copy_(torch.tensor(requests, device="cuda"))
-            precomputed = fused._precompute_replay_metadata(
-                BS, req, seq, seq.cpu(), mode
-            )
+            precomputed = fused._precompute_replay_metadata(BS, req, seq, mode)
             fused.init_forward_metadata_replay_cuda_graph_from_precomputed(
                 BS, precomputed, mode
             )
@@ -149,9 +147,7 @@ class TestDSAMetadataReplay(CustomTestCase):
         for lengths, requests in ROUNDS[1:]:
             seq.copy_(torch.tensor(lengths, device="cuda"))
             req.copy_(torch.tensor(requests, device="cuda"))
-            precomputed = source._precompute_replay_metadata(
-                BS, req, seq, seq.cpu(), mode
-            )
+            precomputed = source._precompute_replay_metadata(BS, req, seq, mode)
             source.init_forward_metadata_replay_cuda_graph_from_precomputed(
                 BS, precomputed, mode
             )

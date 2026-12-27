@@ -11,7 +11,8 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
-    has_negative_zero, prepare_model_jinja_args, render_model_jinja, template_tools,
+    has_negative_zero, has_negative_zero_or_huge_int_float, prepare_model_jinja_args,
+    render_model_jinja, template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
@@ -56,6 +57,10 @@ pub(crate) fn render(
         .iter()
         .map(engine_message)
         .collect::<Result<_, _>>()?;
+    let has_unrepresentable_number = messages
+        .iter()
+        .chain(tools.iter().flatten())
+        .any(has_negative_zero_or_huge_int_float);
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -69,12 +74,8 @@ pub(crate) fn render(
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
-    if messages
-        .iter()
-        .chain(tools.iter().flatten())
-        .any(has_negative_zero)
-    {
-        return Err(RenderError::Declined("-0".into()));
+    if has_unrepresentable_number || messages.iter().any(has_negative_zero) {
+        return Err(RenderError::Declined("-0 or >64-bit integer".into()));
     }
     let prompt = render_model_jinja(
         formatter,

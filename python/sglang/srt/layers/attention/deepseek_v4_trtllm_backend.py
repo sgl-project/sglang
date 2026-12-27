@@ -68,7 +68,7 @@ def _get_trtllm_workspace_buffer(device: torch.device) -> torch.Tensor:
 _trtllm_semaphore_rows: int = 0
 
 
-def _trtllm_query_row_capacity(model_runner: ModelRunner) -> int:
+def _trtllm_query_row_capacity() -> int:
     """Bound query rows across prefill chunks and speculative decode batches.
 
     The DSv4 hook rejects the backend when chunked prefill is disabled, so the
@@ -152,7 +152,7 @@ class DeepseekV4TrtllmAttnBackend(DeepseekV4AttnBackend):
         topk=0,
         speculative_num_steps=0,
     ):
-        _reserve_trtllm_query_rows(_trtllm_query_row_capacity(model_runner))
+        _reserve_trtllm_query_rows(_trtllm_query_row_capacity())
         super().__init__(
             model_runner,
             skip_prefill=skip_prefill,
