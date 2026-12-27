@@ -176,7 +176,13 @@ class TestGDNMISMetadata(CustomTestCase):
         cache.static_output = torch.zeros((1, 256, 2, 4), dtype=torch.bfloat16)
         cache.is_precaptured = True
         bucket = (128, 2, 128, 4)
-        cache.active_tables = SimpleNamespace(bucket=bucket)
+        cache.active_tables = SimpleNamespace(
+            bucket=bucket,
+            q_tok_cap=128,
+            q_seq_cap=2,
+            item_tok_cap=128,
+            item_seq_cap=4,
+        )
         cache.active_min_tokens = 20
 
         layer = SimpleNamespace(
@@ -413,7 +419,6 @@ class TestGDNMISMetadata(CustomTestCase):
         from unittest.mock import MagicMock, patch
         from sglang.srt.layers.attention.linear.gdn_mis_subgraph import (
             GDNMISSubgraphCache,
-            _PreparedSingleTile,
         )
 
         # Smallest bucket clears 512 + 1024 + 64 + 4 = 1604 rows; outer PCG can pad
@@ -440,7 +445,8 @@ class TestGDNMISMetadata(CustomTestCase):
             item_seq_cap=64,
         )
         cache.tables[bucket] = tbl
-        cache.active_plan = _PreparedSingleTile(tbl=tbl, active_min_tokens=100)
+        cache.active_tables = tbl
+        cache.active_min_tokens = 100
 
         layer = SimpleNamespace(
             layer_id=0,
