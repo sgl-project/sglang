@@ -166,10 +166,11 @@ pub fn tool_constraint(
             })
         })
         .collect::<Vec<_>>();
-    let items = if schemas.len() == 1 {
-        schemas.into_iter().next().expect("one schema")
-    } else {
-        serde_json::json!({"type": "object", "anyOf": schemas})
+    let items = match tool_choice {
+        // A named choice selects one tool, whose schema is the item directly.
+        ToolChoice::Named(_) => schemas.into_iter().next().expect("one selected tool"),
+        // Python's `required` always wraps an object with `anyOf`, one tool or more.
+        _ => serde_json::json!({"type": "object", "anyOf": schemas}),
     };
     let mut schema = serde_json::json!({"type": "array", "minItems": 1, "items": items});
     if parallel_tool_calls == Some(false) {
@@ -358,6 +359,34 @@ mod tests {
         let named = ToolChoice::Named("get_time".into());
         let schema = json_schema(tool_constraint(Some("llama3"), &named, &tools, None).unwrap());
         assert_eq!(schema["items"]["properties"]["name"]["enum"][0], "get_time");
+        assert!(schema["items"].get("anyOf").is_none());
+        assert!(schema.get("maxItems").is_none());
+    }
+
+    #[test]
+    fn required_single_tool_keeps_the_object_any_of_wrapper() {
+        let tools = [tool("get_weather", false)];
+        let schema = json_schema(
+            tool_constraint(Some("llama3"), &ToolChoice::Required, &tools, Some(false)).unwrap(),
+        );
+        assert_eq!(schema["items"]["type"], "object");
+        assert_eq!(schema["items"]["anyOf"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            schema["items"]["anyOf"][0]["properties"]["name"]["enum"][0],
+            "get_weather"
+        );
+        assert_eq!(
+            schema["items"]["anyOf"][0]["required"],
+            serde_json::json!(["name", "parameters"])
+        );
+        assert_eq!(schema["maxItems"], 1);
+
+        let named = ToolChoice::Named("get_weather".into());
+        let schema = json_schema(tool_constraint(Some("llama3"), &named, &tools, None).unwrap());
+        assert_eq!(
+            schema["items"]["properties"]["name"]["enum"][0],
+            "get_weather"
+        );
         assert!(schema["items"].get("anyOf").is_none());
         assert!(schema.get("maxItems").is_none());
     }
