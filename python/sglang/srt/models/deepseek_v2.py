@@ -301,7 +301,7 @@ _H147_DENSE = os.environ.get("SGLANG_OPT_H147_DENSE", "0") == "1"
 
 
 def _h147_get(mlp, x):
-    """SGLANG_OPT_H147_DENSE=1: the NVFP4 dense MLP (TP shard I = 1536, H = 4096, swiglu_limit 10) at M <= 8 as one
+    """SGLANG_OPT_H147_DENSE=1: the NVFP4 dense MLP (TP shard I = 1536, H = 4096, swiglu_limit 10) at M <= 6 as one
     launch (sglang.kernels.ops.gemm.h147_dense_mlp). Built on the first eager call (never under capture); None ->
     the stock path (prefill, other shapes, other quantizations)."""
     st = getattr(mlp, "_h147", False)
@@ -348,7 +348,7 @@ def _h147_get(mlp, x):
         mlp._h147 = hk.H147DenseMlp(
             pw[0], pw[1], gu.alpha, dn.alpha, gu.input_scale_inv, dn.input_scale_inv, defs=hk.defs_from_env()
         )
-        logger.info("H147: fused NVFP4 dense MLP at M <= 8 enabled")
+        logger.info("H147: fused NVFP4 dense MLP at M <= 6 enabled")
     except Exception:
         logger.exception("H147: build failed (stock path)")
         mlp._h147 = None
@@ -425,7 +425,7 @@ class DeepseekV2MLP(nn.Module):
             _H147_DENSE
             and gateup_pre_quant is None
             and isinstance(x, torch.Tensor)
-            and 1 <= x.shape[0] <= 8
+            and 1 <= x.shape[0] <= 6
         ):
             fused = _h147_get(self, x)
             if fused is not None:

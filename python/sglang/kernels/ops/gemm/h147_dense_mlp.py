@@ -28,7 +28,7 @@ from typing import Optional
 
 import torch
 
-THREADS = 256
+THREADS = 512
 NCTA = 128
 SOURCE = r"""
 typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned short u16; typedef unsigned char u8;
@@ -59,6 +59,37 @@ typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned short
 #ifndef TRIG
 #define TRIG 1
 #endif
+#ifndef NTH
+#define NTH 256                    // 256: each warp both tiles of its K slice; 512: warp pairs split the two tiles
+#endif
+#define NW (NTH / 32)
+#ifndef CL
+#define CL 1                       // >1: clusters of CL CTAs; each quantizes 1/CL of x and writes the B fragments to all
+#endif
+#ifndef XL
+#define XL 1                       // debug: 0 = skip the x loads (timing only)
+#endif
+#ifndef NOCOPY
+#define NOCOPY 0                   // debug: 1 = no weight copies (timing only)
+#endif
+#ifndef CNT
+#define CNT 1                      // producers bump a relaxed counter after publishing; consumers wait on it (1 thread)
+#endif                             // before the lamport reads (a hint only: the tags still decide)
+#ifndef XMC
+#define XMC 0                      // 1: x rows by cluster multicast bulk copy; 0: each CTA bulk-copies all rows
+#endif
+#ifndef QW
+#define QW 0                       // 1: each warp (pair at NTH 512) quantizes only its own K slice of x, no CTA barrier
+#endif
+#ifndef COPYTS
+#define COPYTS 0                   // debug: thread 32 stamps when all weight chunks have landed (TS 14 gu, 15 dn)
+#endif
+#ifndef BACKOFF
+#define BACKOFF 16                 // ns between failed lamport poll rounds (0 = spin)
+#endif
+#ifndef DNSLEEP
+#define DNSLEEP 1                  // down-only CTAs sleep before their first poll round
+#endif
 
 struct Params {
   const u16* x; u16* out;
@@ -68,13 +99,14 @@ struct Params {
   u8* d_xq; u8* d_xsf; u16* d_gu; u16* d_h; u8* d_hq; u8* d_hsf;
   int M;
 };
-#define TS(k) do { if (p.ts && threadIdx.x == 0) { u64 t_; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_)); p.ts[blockIdx.x * 8 + (k)] = t_; } } while (0)
+#define TS2(k) do { if (p.ts) { u64 t_; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_)); p.ts[blockIdx.x * 16 + (k)] = t_; } } while (0)
+#define TS(k) do { if (p.ts && threadIdx.x == 0) { u64 t_; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_)); p.ts[blockIdx.x * 16 + (k)] = t_; } } while (0)
 
 static __device__ __forceinline__ u32 sa(const void* q) { u64 a; asm("cvta.to.shared.u64 %0, %1;" : "=l"(a) : "l"((u64)q)); return (u32)a; }
 static __device__ __forceinline__ float bf2f(u32 h) { return __uint_as_float((h & 0xffffu) << 16); }
 static __device__ __forceinline__ u16 f2bf(float f) { u16 h; asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(f)); return h; }
-static __device__ __forceinline__ float rcpa(float x) { float y; asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
-static __device__ __forceinline__ float ex2a(float x) { float y; asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+static __device__ __forceinline__ float rcpa(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+static __device__ __forceinline__ float ex2a(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 static __device__ __forceinline__ float mulz(float a, float b) { float y; asm("mul.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
 static __device__ __forceinline__ float addz(float a, float b) { float y; asm("add.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
 static __device__ __forceinline__ float muln(float a, float b) { float y; asm("mul.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
@@ -95,11 +127,15 @@ static __device__ __forceinline__ float e4m3_f(u32 b) {
   u32 hh; u16 bb = (u16)b; asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hh) : "h"(bb));
   float f; u16 lo = (u16)(hh & 0xffffu); asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(lo)); return f;
 }
-// fp16x2 of the low e2m1x2 byte of `bytes` times an e4m3 scale (both halves), exact
-static __device__ __forceinline__ u32 deq2(u32 bytes, u32 sc8) {
-  u32 r; u16 ss = (u16)((sc8 & 0xffu) | ((sc8 & 0xffu) << 8));
-  asm("{ .reg .b8 b0, b1, b2, b3; .reg .b32 w, s; mov.b32 {b0, b1, b2, b3}, %1; cvt.rn.f16x2.e2m1x2 w, b0; cvt.rn.f16x2.e4m3x2 s, %2; mul.rn.f16x2 %0, w, s; }"
-      : "=r"(r) : "r"(bytes), "h"(ss));
+// e4m3 scale byte -> fp16x2 (s, s), exact
+static __device__ __forceinline__ u32 sc2(u32 sc8) {
+  u32 r; u16 ss = (u16)((sc8 & 0xffu) | ((sc8 & 0xffu) << 8)); asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(ss)); return r;
+}
+// fp16x2 of the low e2m1x2 byte of `bytes` times the fp16x2 scale, exact
+static __device__ __forceinline__ u32 deq2(u32 bytes, u32 s2) {
+  u32 r;
+  asm("{ .reg .b8 b0, b1, b2, b3; .reg .b32 w; mov.b32 {b0, b1, b2, b3}, %1; cvt.rn.f16x2.e2m1x2 w, b0; mul.rn.f16x2 %0, w, %2; }"
+      : "=r"(r) : "r"(bytes), "r"(s2));
   return r;
 }
 // A fragment: weight word (4 e2m1x2 bytes: row g k-pair q, row g+8 pair q, row g pair q+4, row g+8 pair q+4) and
@@ -125,6 +161,17 @@ static __device__ __forceinline__ uint2 lds64(u32 a) {
 }
 static __device__ __forceinline__ void sts64(u32 a, u32 x, u32 y) {
   asm volatile("st.shared.v2.u32 [%0], {%1,%2};" :: "r"(a), "r"(x), "r"(y) : "memory");
+}
+static __device__ __forceinline__ void sts128(u32 a, u32 x, u32 y, u32 z, u32 w) {
+  asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" :: "r"(a), "r"(x), "r"(y), "r"(z), "r"(w) : "memory");
+}
+static __device__ __forceinline__ void stc128(u32 a, u32 x, u32 y, u32 z, u32 w) {
+  asm volatile("st.shared::cluster.v4.u32 [%0], {%1,%2,%3,%4};" :: "r"(a), "r"(x), "r"(y), "r"(z), "r"(w) : "memory");
+}
+static __device__ __forceinline__ u32 mapa(u32 a, u32 r) { u32 d; asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(r)); return d; }
+static __device__ __forceinline__ u32 crank() { u32 r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
+static __device__ __forceinline__ void cluster_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;" ::: "memory");
 }
 static __device__ __forceinline__ void sts128f(u32 a, float x, float y, float z, float w) {
   asm volatile("st.shared.v4.f32 [%0], {%1,%2,%3,%4};" :: "r"(a), "f"(x), "f"(y), "f"(z), "f"(w) : "memory");
@@ -169,20 +216,35 @@ static __device__ __forceinline__ void quant16(const float* v, float gs, u32& lo
   lo = e2m1x8(sc); hi = e2m1x8(sc + 8);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 1) h147_dense_mlp(const __grid_constant__ Params p) {
+// ================= v3 layout (cluster 4, x by multicast bulk copy, M <= 6, 512 threads)
+#define SLOTS 6                              // token slots in the B fragments (lanes n*4 + q, n < 6)
+#define XR_STRIDE 8224                       // raw x row stride in SMEM (8 KB + 32 B: 2-way bank spread)
+#define V3_OFF_XB (OFF_DN + 8 * DN_CH)       // 112640: x B fragments [256 s][24 lanes] u64; h B fragments alias it
+#define V3_OFF_XR (V3_OFF_XB + GU_KS * SLOTS * 32)   // 161792: raw x [6][XR_STRIDE]
+#define V3_OFF_RED (V3_OFF_XR + SLOTS * XR_STRIDE)    // 211136
+#define V3_SMEM (V3_OFF_RED + 8 * 2 * 32 * 16)        // 219328
+static __device__ __forceinline__ void bulk_mc(u32 dst, const void* src, u32 bytes, u32 bar, u16 mask) {
+  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1], %2, [%3], %4;"
+               :: "r"(dst), "l"(src), "r"(bytes), "r"(bar), "h"(mask) : "memory");
+}
+static __device__ __forceinline__ void cl_arrive() { asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory"); }
+static __device__ __forceinline__ void cl_wait() { asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory"); }
+
+extern "C" __global__ void __launch_bounds__(512, 1) h147_dense_mlp(const __grid_constant__ Params p) {
   extern __shared__ __align__(1024) unsigned char dsm[];
-  __shared__ __align__(8) u64 bars[16];
+  __shared__ __align__(8) u64 bars[17];
   __shared__ __align__(16) u16 s_gu[2][16][8];
   __shared__ __align__(16) u16 s_h[8][16];
   __shared__ u32 s_tag;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int b = blockIdx.x;
   const int M = p.M;
-  const bool gu_cta = b < NGU;
+  const bool gu_cta = b < NGU;               // uniform per cluster (NGU % 4 == 0)
   const u32 base = sa(dsm);
+  const int kw = warp >> 1, t0 = warp & 1;   // warp pair kw: K slice; t0: tile (gate / up; down rows 0-15 / 16-31)
   TS(0);
   if (tid == 0) {
-    for (int k = 0; k < 16; ++k) mbar_init(sa(&bars[k]), 1);
+    for (int k = 0; k < 17; ++k) mbar_init(sa(&bars[k]), 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     if (gu_cta) {
@@ -196,29 +258,47 @@ extern "C" __global__ void __launch_bounds__(256, 1) h147_dense_mlp(const __grid
       bulk(base + OFF_DN + w * DN_CH, p.wdn + ((u64)b * 8 + w) * DN_CH, DN_CH, sa(&bars[8 + w]));
     }
   }
+  const float gsx = __ldg(p.gs_x), gsh = __ldg(p.gs_h), agu = __ldg(p.alpha_gu), adn = __ldg(p.alpha_dn);
+  if (tid == 0) asm volatile("prefetch.global.L2 [%0];" :: "l"(p.tagw + b));
   __syncthreads();
+#if XMC
+  if (gu_cta) cl_arrive();
+#endif                   // this CTA's x barrier is initialised (peers multicast into it)
   asm volatile("griddepcontrol.wait;" ::: "memory");
   TS(1);
-  if (tid == 0) { const u32 t = ld_rlx32(p.tagw + b) + 1u; s_tag = t; st_rlx32(p.tagw + b, t); }
 #if TRIG
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
   if (gu_cta) {
-    // ---------------- x [M, H] -> NVFP4 (stock recipe) -> fp16 B fragments in SMEM: [s][lane = n*4 + q] u64
-    const float gsx = *p.gs_x;
-    const int s = tid;  // k16 step 0..255
-    uint4 xv[8][2];
-#pragma unroll
-    for (int n = 0; n < 8; ++n) if (n < M) {
-      const uint4* src = (const uint4*)(p.x + (u64)n * H + s * 16);
-      xv[n][0] = src[0]; xv[n][1] = src[1];
+    // ---------------- x rows -> SMEM (XMC: multicast, rank r issues rows n = r, r + 4; else each CTA all rows)
+#if XMC
+    cl_wait();
+#endif
+    if (tid == 0) {
+      mbar_expect(sa(&bars[16]), (u32)M * 8192u);
+#if XMC
+      for (int n = (int)crank(); n < M; n += 4)
+        bulk_mc(base + V3_OFF_XR + n * XR_STRIDE, p.x + (u64)n * H, 8192u, sa(&bars[16]), (u16)0xF);
+#else
+      for (int n = 0; n < M; ++n) bulk(base + V3_OFF_XR + n * XR_STRIDE, p.x + (u64)n * H, 8192u, sa(&bars[16]));
+#endif
     }
+  }
+  if (tid == 0) { const u32 t = ld_rlx32(p.tagw + b) + 1u; s_tag = t; st_rlx32(p.tagw + b, t); }
+  if (gu_cta) {
+    mbar_wait(sa(&bars[16]), 0);
+    TS(8);
+    // ---------------- NVFP4 quant of this pair's K slice (s in [32 kw + 16 t0, +16), all tokens) -> fp16 B fragments
 #pragma unroll
-    for (int n = 0; n < 8; ++n) {
-      const u32 dst = base + OFF_XB + (u32)(s * 32 + n * 4) * 8;
+    for (int it = 0; it < 3; ++it) {
+      const int idx = it * 32 + lane, sl = idx / 6, n = idx - sl * 6;
+      const int s = kw * 32 + t0 * 16 + sl;
+      const u32 dst = base + V3_OFF_XB + (u32)(s * SLOTS + n) * 32;
       if (n < M) {
+        const u32 src = base + V3_OFF_XR + n * XR_STRIDE + s * 32;
+        const uint4 x0 = lds128(src), x1 = lds128(src + 16);
         float v[16];
-        const u32 w[8] = {xv[n][0].x, xv[n][0].y, xv[n][0].z, xv[n][0].w, xv[n][1].x, xv[n][1].y, xv[n][1].z, xv[n][1].w};
+        const u32 w[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
 #pragma unroll
         for (int i = 0; i < 8; ++i) { v[2 * i] = bf2f(w[i]); v[2 * i + 1] = bf2f(w[i] >> 16); }
         u32 lo, hi, sf;
@@ -227,54 +307,51 @@ extern "C" __global__ void __launch_bounds__(256, 1) h147_dense_mlp(const __grid
           ((u32*)(p.d_xq + (u64)n * (H / 2) + s * 8))[0] = lo; ((u32*)(p.d_xq + (u64)n * (H / 2) + s * 8))[1] = hi;
           p.d_xsf[(u64)n * (H / 16) + s] = (u8)sf;
         }
-#pragma unroll
-        for (int q = 0; q < 4; ++q) sts64(dst + q * 8, deq2(lo >> (8 * q), sf), deq2(hi >> (8 * q), sf));
+        const u32 s2 = sc2(sf);
+        sts128(dst, deq2(lo, s2), deq2(hi, s2), deq2(lo >> 8, s2), deq2(hi >> 8, s2));
+        sts128(dst + 16, deq2(lo >> 16, s2), deq2(hi >> 16, s2), deq2(lo >> 24, s2), deq2(hi >> 24, s2));
       } else {
-#pragma unroll
-        for (int q = 0; q < 4; ++q) sts64(dst + q * 8, 0u, 0u);
+        sts128(dst, 0u, 0u, 0u, 0u); sts128(dst + 16, 0u, 0u, 0u, 0u);
       }
     }
-    __syncthreads();
+    asm volatile("bar.sync %0, 64;" :: "r"(1 + kw) : "memory");
     TS(2);
-    // ---------------- gate_up: warp w = k steps [32w, 32w + 32), tiles 0 (gate rows 16b..) and 1 (up rows)
-    mbar_wait(sa(&bars[warp]), 0);
+    // ---------------- gate_up: pair kw = k steps [32 kw, +32), warp t0 = tile t0
+    mbar_wait(sa(&bars[kw]), 0);
     TS(3);
-    float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
     {
-      const u32 cw = base + OFF_GU + warp * GU_CH;
+      const u32 cw = base + OFF_GU + kw * GU_CH;
       const int g = lane >> 2;
+      const bool bl = lane < 4 * SLOTS;
 #pragma unroll 2
       for (int kg = 0; kg < 8; ++kg) {
-        const uint4 w0 = lds128(cw + ((0 * 8 + kg) * 32 + lane) * 16);
-        const uint4 w1 = lds128(cw + ((1 * 8 + kg) * 32 + lane) * 16);
-        const uint4 s0 = lds128(cw + GU_CH_W + ((0 * 8 + kg) * 8 + g) * 16);
-        const uint4 s1 = lds128(cw + GU_CH_W + ((1 * 8 + kg) * 8 + g) * 16);
-        const u32 wa[2][4] = {{w0.x, w0.y, w0.z, w0.w}, {w1.x, w1.y, w1.z, w1.w}};
-        const u32 sv[2][4] = {{s0.x, s0.y, s0.z, s0.w}, {s1.x, s1.y, s1.z, s1.w}};
+        const uint4 wq = lds128(cw + ((t0 * 8 + kg) * 32 + lane) * 16);
+        const uint4 sq = lds128(cw + GU_CH_W + ((t0 * 8 + kg) * 8 + g) * 16);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          const int ks = warp * 32 + kg * 4 + j;
-          const uint2 bv = lds64(base + OFF_XB + (u32)(ks * 32 + lane) * 8);
-#pragma unroll
-          for (int t = 0; t < 2; ++t) {
-            u32 a0, a1, a2, a3;
-            afrag(wa[t][j], sv[t][j], a0, a1, a2, a3);
-            mma(acc[t], a0, a1, a2, a3, bv.x, bv.y);
-          }
+          const int ks = kw * 32 + kg * 4 + j;
+          uint2 bv = make_uint2(0u, 0u);
+          if (bl) bv = lds64(base + V3_OFF_XB + (u32)(ks * 4 * SLOTS + lane) * 8);
+          const u32 wv = j == 0 ? wq.x : j == 1 ? wq.y : j == 2 ? wq.z : wq.w;
+          const u32 sv = j == 0 ? sq.x : j == 1 ? sq.y : j == 2 ? sq.z : sq.w;
+          u32 a0, a1, a2, a3;
+          afrag(wv, sv, a0, a1, a2, a3);
+          mma(acc, a0, a1, a2, a3, bv.x, bv.y);
         }
       }
     }
-#pragma unroll
-    for (int t = 0; t < 2; ++t) sts128f(base + OFF_RED + ((warp * 2 + t) * 32 + lane) * 16, acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
-    __syncthreads();
+    sts128f(base + V3_OFF_RED + ((kw * 2 + t0) * 32 + lane) * 16, acc[0], acc[1], acc[2], acc[3]);
     TS(4);
-    {
+    __syncthreads();
+    TS(5);
+    if (tid < 256) {
       const int t = tid >> 7, l = (tid >> 2) & 31, i = tid & 3;
-      float sum = ldsf(base + OFF_RED + ((0 * 2 + t) * 32 + l) * 16 + i * 4);
+      float sum = ldsf(base + V3_OFF_RED + ((0 * 2 + t) * 32 + l) * 16 + i * 4);
 #pragma unroll
-      for (int w = 1; w < 8; ++w) sum += ldsf(base + OFF_RED + ((w * 2 + t) * 32 + l) * 16 + i * 4);
+      for (int w = 1; w < 8; ++w) sum += ldsf(base + V3_OFF_RED + ((w * 2 + t) * 32 + l) * 16 + i * 4);
       const int row = (l >> 2) + (i >= 2 ? 8 : 0), n = (l & 3) * 2 + (i & 1);
-      const u16 o = f2bf(sum * (*p.alpha_gu));
+      const u16 o = f2bf(sum * agu);
       s_gu[t][row][n] = o;
       if (p.d_gu && n < M) p.d_gu[(u64)n * (2 * I) + t * I + b * 16 + row] = o;
     }
@@ -282,7 +359,6 @@ extern "C" __global__ void __launch_bounds__(256, 1) h147_dense_mlp(const __grid
     if (tid < 128) {
       const int n = tid >> 4, r = tid & 15;
       if (n < M) {
-        // SiluAndMulClampKernel: clamp in bf16 (gate <= lim, -lim <= up <= lim), fp32 fast-math silu, bf16 out
         u16 gb = s_gu[0][r][n], ub = s_gu[1][r][n];
         const u16 lim = 0x4120, nlim = 0xC120;  // 10.0, -10.0 in bf16
         asm("min.bf16 %0, %0, %1;" : "+h"(gb) : "h"(lim));
@@ -297,96 +373,98 @@ extern "C" __global__ void __launch_bounds__(256, 1) h147_dense_mlp(const __grid
       }
     }
     __syncthreads();
+    TS(6);
     if (tid < M) {
       float v[16];
 #pragma unroll
       for (int r = 0; r < 16; ++r) v[r] = bf2f(s_h[tid][r]);
       u32 lo, hi, sf;
-      quant16(v, *p.gs_h, lo, hi, sf);
+      quant16(v, gsh, lo, hi, sf);
       const u64 tg = ((u64)s_tag) << 32;
       u64* dst = p.hx + ((u64)b * 8 + tid) * 3;
       st_rlx64(dst + 0, tg | lo); st_rlx64(dst + 1, tg | hi); st_rlx64(dst + 2, tg | sf);
+      __syncwarp((1u << M) - 1u);
+      if (tid == 0) asm volatile("red.relaxed.gpu.global.add.u32 [%0], 1;" :: "l"(p.tagw + NCTA) : "memory");
+      if (tid == 0) TS(7);
       if (p.d_hq) {
         ((u32*)(p.d_hq + (u64)tid * (I / 2) + b * 8))[0] = lo; ((u32*)(p.d_hq + (u64)tid * (I / 2) + b * 8))[1] = hi;
         p.d_hsf[(u64)tid * (I / 16) + b] = (u8)sf;
       }
     }
-    TS(5);
-  } else {
-    __syncthreads();  // s_tag
   }
-  // ---------------- gather h (96 blocks x M tokens) -> fp16 B fragments [s = block][lane = n*4 + q]
+  // ---------------- gather h: counter hint (1 thread), then lamport reads of the 96 x M entries
   {
+    if (tid == 0) {
+      const u32 want = s_tag * (u32)NGU; int sp = 0;
+      while ((int)(ld_rlx32(p.tagw + NCTA) - want) < 0) { __nanosleep(BACKOFF > 0 ? BACKOFF : 32); if (++sp > SPINMAX) break; }
+    }
+    __syncthreads();
     const u32 tag = s_tag;
-#pragma unroll
-    for (int e0 = 0; e0 < 3; ++e0) {
-      const int e = tid + 256 * e0;  // 0..767 = c * 8 + n
-      const int c = e >> 3, n = e & 7;
-      const u32 dst = base + OFF_HB + (u32)(c * 32 + n * 4) * 8;
+    for (int e = tid; e < NGU * SLOTS; e += 512) {
+      const int c = e / SLOTS, n = e - c * SLOTS;
+      const u32 dst = base + V3_OFF_XB + (u32)(c * SLOTS + n) * 32;
       if (n < M) {
-        const u64* src = p.hx + (u64)e * 3;
+        const u64* src = p.hx + ((u64)c * 8 + n) * 3;
         u64 w0, w1, w2; int spin = 0;
         for (;;) {
           w0 = ld_rlx64(src); w1 = ld_rlx64(src + 1); w2 = ld_rlx64(src + 2);
           if ((u32)(w0 >> 32) == tag && (u32)(w1 >> 32) == tag && (u32)(w2 >> 32) == tag) break;
           if (++spin > SPINMAX) { if (p.err) atomicAdd(p.err, 1); break; }
         }
-        const u32 lo = (u32)w0, hi = (u32)w1, sf = (u32)w2 & 0xffu;
-#pragma unroll
-        for (int q = 0; q < 4; ++q) sts64(dst + q * 8, deq2(lo >> (8 * q), sf), deq2(hi >> (8 * q), sf));
+        const u32 lo = (u32)w0, hi = (u32)w1, s2 = sc2((u32)w2);
+        sts128(dst, deq2(lo, s2), deq2(hi, s2), deq2(lo >> 8, s2), deq2(hi >> 8, s2));
+        sts128(dst + 16, deq2(lo >> 16, s2), deq2(hi >> 16, s2), deq2(lo >> 24, s2), deq2(hi >> 24, s2));
       } else {
-#pragma unroll
-        for (int q = 0; q < 4; ++q) sts64(dst + q * 8, 0u, 0u);
+        sts128(dst, 0u, 0u, 0u, 0u); sts128(dst + 16, 0u, 0u, 0u, 0u);
       }
     }
+    TS(9);
   }
   __syncthreads();
-  TS(6);
-  // ---------------- down: rows [32b, 32b + 32) = tiles 0, 1; warp w = k steps [12w, 12w + 12)
-  mbar_wait(sa(&bars[8 + warp]), 0);
+  TS(10);
+  // ---------------- down: rows [32 b + 16 t0, +16); pair kw = k steps [12 kw, +12)
+  mbar_wait(sa(&bars[8 + kw]), 0);
+  TS(11);
   {
-    float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
-    const u32 cw = base + OFF_DN + warp * DN_CH;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    const u32 cw = base + OFF_DN + kw * DN_CH;
     const int g = lane >> 2;
+    const bool bl = lane < 4 * SLOTS;
 #pragma unroll
     for (int kg = 0; kg < 3; ++kg) {
-      const uint4 w0 = lds128(cw + ((0 * 3 + kg) * 32 + lane) * 16);
-      const uint4 w1 = lds128(cw + ((1 * 3 + kg) * 32 + lane) * 16);
-      const uint4 s0 = lds128(cw + DN_CH_W + ((0 * 3 + kg) * 8 + g) * 16);
-      const uint4 s1 = lds128(cw + DN_CH_W + ((1 * 3 + kg) * 8 + g) * 16);
-      const u32 wa[2][4] = {{w0.x, w0.y, w0.z, w0.w}, {w1.x, w1.y, w1.z, w1.w}};
-      const u32 sv[2][4] = {{s0.x, s0.y, s0.z, s0.w}, {s1.x, s1.y, s1.z, s1.w}};
+      const uint4 wq = lds128(cw + ((t0 * 3 + kg) * 32 + lane) * 16);
+      const uint4 sq = lds128(cw + DN_CH_W + ((t0 * 3 + kg) * 8 + g) * 16);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const int ks = warp * 12 + kg * 4 + j;
-        const uint2 bv = lds64(base + OFF_HB + (u32)(ks * 32 + lane) * 8);
-#pragma unroll
-        for (int t = 0; t < 2; ++t) {
-          u32 a0, a1, a2, a3;
-          afrag(wa[t][j], sv[t][j], a0, a1, a2, a3);
-          mma(acc[t], a0, a1, a2, a3, bv.x, bv.y);
-        }
+        const int ks = kw * 12 + kg * 4 + j;
+        uint2 bv = make_uint2(0u, 0u);
+        if (bl) bv = lds64(base + V3_OFF_XB + (u32)(ks * 4 * SLOTS + lane) * 8);
+        const u32 wv = j == 0 ? wq.x : j == 1 ? wq.y : j == 2 ? wq.z : wq.w;
+        const u32 sv = j == 0 ? sq.x : j == 1 ? sq.y : j == 2 ? sq.z : sq.w;
+        u32 a0, a1, a2, a3;
+        afrag(wv, sv, a0, a1, a2, a3);
+        mma(acc, a0, a1, a2, a3, bv.x, bv.y);
       }
     }
-#pragma unroll
-    for (int t = 0; t < 2; ++t) sts128f(base + OFF_RED + ((warp * 2 + t) * 32 + lane) * 16, acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+    sts128f(base + V3_OFF_RED + ((kw * 2 + t0) * 32 + lane) * 16, acc[0], acc[1], acc[2], acc[3]);
   }
+  TS(12);
   __syncthreads();
-  {
+  if (tid < 256) {
     const int t = tid >> 7, l = (tid >> 2) & 31, i = tid & 3;
     const int row = (l >> 2) + (i >= 2 ? 8 : 0), n = (l & 3) * 2 + (i & 1);
     if (n < M) {
-      float sum = ldsf(base + OFF_RED + ((0 * 2 + t) * 32 + l) * 16 + i * 4);
+      float sum = ldsf(base + V3_OFF_RED + ((0 * 2 + t) * 32 + l) * 16 + i * 4);
 #pragma unroll
-      for (int w = 1; w < 8; ++w) sum += ldsf(base + OFF_RED + ((w * 2 + t) * 32 + l) * 16 + i * 4);
-      p.out[(u64)n * H + b * 32 + t * 16 + row] = f2bf(sum * (*p.alpha_dn));
+      for (int w = 1; w < 8; ++w) sum += ldsf(base + V3_OFF_RED + ((w * 2 + t) * 32 + l) * 16 + i * 4);
+      p.out[(u64)n * H + b * 32 + t * 16 + row] = f2bf(sum * adn);
     }
   }
-  TS(7);
+  TS(13);
 }
 """
 
-SMEM_BYTES = 81920 + 30720 + 65536 + 24576 + 8 * 2 * 32 * 16
+SMEM_BYTES = 219328
 GU_CH, DN_CH = 10240, 3840
 
 
@@ -396,7 +474,7 @@ def _kernel(defs: tuple):
 
     major, minor = torch.cuda.get_device_capability()
     opts = ["-std=c++17"] + [f"-D{k}={v}" for k, v in defs]
-    name = "h147_dense_mlp_v1_" + "_".join(f"{k}{v}" for k, v in defs)
+    name = "h147_dense_mlp_v3_" + "_".join(f"{k}{v}" for k, v in defs)
     cubin = jit.compile_source(SOURCE, name, f"sm_{major}{minor}a", tuple(opts))
     return jit.load(cubin, "h147_dense_mlp", (THREADS, 1, 1), SMEM_BYTES)
 
@@ -456,7 +534,7 @@ def defs_from_env() -> tuple:
 
 class _State:
     def __init__(self, device):
-        self.tagw = torch.zeros(NCTA, dtype=torch.int32, device=device)
+        self.tagw = torch.zeros(NCTA + 32, dtype=torch.int32, device=device)  # [NCTA] = publish counter
         self.hx = torch.zeros(96 * 8 * 3, dtype=torch.int64, device=device)
         self.err = torch.zeros(2, dtype=torch.int32, device=device)
 
@@ -473,7 +551,7 @@ def state(device) -> _State:
 
 
 class H147DenseMlp:
-    MAX_M = 8
+    MAX_M = 6
 
     def __init__(self, wgu, wdn, alpha_gu, alpha_dn, gs_x, gs_h, defs: tuple = ()):
         self.wgu, self.wdn = wgu, wdn
@@ -502,5 +580,6 @@ class H147DenseMlp:
             t = None if dbg is None else dbg.get(n)
             setattr(P, n, 0 if t is None else t.data_ptr())
         P.M = M
-        jit.launch(self.kernel, (NCTA, 1, 1), [P], torch.cuda.current_stream().cuda_stream)
+        jit.launch(self.kernel, (NCTA, 1, 1), [P], torch.cuda.current_stream().cuda_stream,
+                   cluster=(4, 1, 1) if dict(self.defs).get("XMC", 0) else None)
         return out
