@@ -11,6 +11,7 @@ from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
     ActionDeadlineExpiredError,
     action_metadata,
+    ensure_action_payload,
     infer_action,
     pack_msgpack,
     unpack_msgpack,
@@ -33,7 +34,9 @@ async def run_action_msgpack_ws(
     while True:
         try:
             start_time = time.monotonic()
-            payload = unpack_msgpack(await websocket.receive_bytes())
+            payload = ensure_action_payload(
+                unpack_msgpack(await websocket.receive_bytes())
+            )
             prepare_payload(payload)
             infer_start = time.monotonic()
             with request_media_scope():
@@ -53,6 +56,13 @@ async def run_action_msgpack_ws(
             await websocket.send_bytes(
                 pack_msgpack({"error": str(exc), "error_type": "deadline_expired"})
             )
+        except ValueError as exc:
+            try:
+                await websocket.send_bytes(pack_msgpack({"error": str(exc)}))
+            except Exception:
+                pass
+            await websocket.close(code=1008, reason="Invalid action request")
+            return
         except HTTPException:
             await websocket.close(code=1008, reason="Invalid action request")
             return
