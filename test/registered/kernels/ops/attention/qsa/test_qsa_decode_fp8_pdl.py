@@ -1031,7 +1031,7 @@ class TestQSASparseFP8DecodeCuda(CustomTestCase):
             def _store(*_args, **_kwargs):
                 events.append("store")
 
-            backend = qsa_be.QwenSparseAttnBackend.__new__(qsa_be.QwenSparseAttnBackend)
+            backend = qsa_be.QwenSparseAttnBackend()
             backend._fused_kv_pool_eligible = fused_eligible
             backend.token_to_kv_pool = SimpleNamespace(
                 layer_router=SimpleNamespace(
