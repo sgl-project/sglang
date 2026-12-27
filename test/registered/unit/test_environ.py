@@ -98,15 +98,20 @@ class TestEnvField(unittest.TestCase):
 
     def test_cache_root_matches_third_party_caches(self):
         """A quoted tilde must not split caches between home and the working directory."""
-        with envs.SGLANG_CACHE_DIR.override(os.path.join("~", "sglang-cache")):
-            root = envs.SGLANG_CACHE_DIR.get()
-            self.assertEqual(
-                root, os.path.join(os.path.expanduser("~"), "sglang-cache")
-            )
-            self.assertEqual(
-                environ_module.third_party_cache_defaults()["TRITON_CACHE_DIR"],
-                os.path.join(root, "triton"),
-            )
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.dict(
+                os.environ, HOME=home, USERPROFILE=home, TRITON_CACHE_DIR="custom"
+            ),
+            envs.SGLANG_CACHE_DIR.override(os.path.join("~", "sglang-cache")),
+        ):
+            os.environ.pop("CUDA_CACHE_PATH", None)
+            environ_module.redirect_third_party_caches()
+
+            root = os.path.join(home, "sglang-cache")
+            self.assertEqual(envs.SGLANG_CACHE_DIR.get(), root)
+            self.assertEqual(os.environ["CUDA_CACHE_PATH"], os.path.join(root, "nv"))
+            self.assertEqual(os.environ["TRITON_CACHE_DIR"], "custom")
 
     def test_launch_defaults_respect_explicit_values(self):
         field = envs.SGLANG_TEST_RETRACT
