@@ -1,3 +1,4 @@
+import contextvars
 import copy
 import math
 from typing import Any, List, Optional, Tuple, Union
@@ -21,6 +22,10 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
+)
+
+_MISTRAL_COMMON_IMAGES: contextvars.ContextVar[Optional[List[Any]]] = (
+    contextvars.ContextVar("_MISTRAL_COMMON_IMAGES", default=None)
 )
 
 
@@ -182,14 +187,31 @@ class PixtralProcessor(BaseMultimodalProcessor):
     def process_mm_data(
         self, input_text, images=None, mistral_common_images=None, **kwargs
     ) -> dict:
-        ret = super().process_mm_data(input_text, images=images, **kwargs)
+        if (
+            mistral_common_images is None
+            or self.image_config
+            or kwargs.get("images_kwargs")
+        ):
+            return super().process_mm_data(input_text, images=images, **kwargs)
+        token = _MISTRAL_COMMON_IMAGES.set(mistral_common_images)
+        try:
+            return super().process_mm_data(input_text, images=images, **kwargs)
+        finally:
+            _MISTRAL_COMMON_IMAGES.reset(token)
+
+    def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
+        result = super()._call_processor(
+            processor, input_text, processor_device, kwargs
+        )
+        mistral_common_images = _MISTRAL_COMMON_IMAGES.get()
         if mistral_common_images is not None:
-            ret["pixel_values"] = self._mistral_common_pixel_values(
+            # Run inside BaseMultimodalProcessor's CPU retry boundary on CUDA OOM.
+            result["pixel_values"] = self._mistral_common_pixel_values(
                 images=mistral_common_images,
-                pixel_values=ret["pixel_values"],
-                image_sizes=ret["image_sizes"],
+                pixel_values=result["pixel_values"],
+                image_sizes=result["image_sizes"],
             )
-        return ret
+        return result
 
     def _mistral_common_pixel_values(
         self,

@@ -40,7 +40,7 @@ runtime_base = [
   "IPython",
   "llguidance>=1.7.6,<2.0.0",
   "meteorjson>=3.13.0,<4",
-  "mistral_common>=1.11.5",
+  "mistral_common[opencv]>=2.0.0rc1",
   "modelscope",
   "msgspec",
   "ninja",
