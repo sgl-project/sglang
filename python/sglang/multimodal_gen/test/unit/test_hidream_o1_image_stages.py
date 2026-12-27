@@ -250,20 +250,19 @@ class TestHiDreamO1GraphInputs(unittest.TestCase):
                 text_len=2, h_patches=2, w_patches=3, device=CPU
             )
             batch.sampling_params.quality = "high"
-            runner.reset_mock()
-            model.reset_mock()
-            stage._bcg_run(runner, call, model)
-            runner.assert_called_once()
-            model.assert_not_called()
-
-            # Compact attention_mask=None replay under quality="high" also uses BCG.
-            compact_call = dict(call, attention_mask=None)
-            runner.reset_mock()
-            model.reset_mock()
-            stage._bcg_run(runner, compact_call, model)
-            runner.assert_called_once()
-            self.assertIsNone(runner.call_args.kwargs["attention_mask"])
-            model.assert_not_called()
+            for compact in (False, True):
+                with self.subTest(compact=compact):
+                    inputs = dict(call, attention_mask=None) if compact else call
+                    runner.reset_mock()
+                    model.reset_mock()
+                    stage._bcg_run(runner, inputs, model)
+                    runner.assert_called_once()
+                    model.assert_not_called()
+                    mask = runner.call_args.kwargs["attention_mask"]
+                    if compact:
+                        self.assertIsNone(mask)
+                    else:
+                        self.assertIs(mask, static["attention_mask"])
 
             for quality, batch_size in (("exact", 1), ("lossless", 2), ("high", 2)):
                 with self.subTest(quality=quality, batch_size=batch_size):
