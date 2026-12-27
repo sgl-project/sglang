@@ -315,7 +315,7 @@ def compute_post_capture_kv_resize(
     draft_pools = []
     for runner in draft_runners:
         draft_pool = runner.token_to_kv_pool
-        if not draft_pool.post_capture_active:
+        if draft_pool is None or not draft_pool.post_capture_active:
             continue
         owner_id = id(draft_pool.backing_owner)
         if owner_id not in owners:

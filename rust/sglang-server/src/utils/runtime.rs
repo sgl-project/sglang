@@ -131,6 +131,19 @@ impl Runtime {
         self.core.crash_dump_snapshot()
     }
 
+    /// Block until a request dump is due, or until the runtime shuts down and
+    /// none is left to write (`None`).
+    pub(crate) fn wait_request_dump(&self) -> Option<crate::api_server::core::RequestDump> {
+        let waiting = self.core.waiting_request_dumps()?;
+        if let Ok(dump) = waiting.try_recv() {
+            return Some(dump);
+        }
+        flume::Selector::new()
+            .recv(waiting, |dump| dump.ok())
+            .recv(&self.shutdown_rx, |_| None)
+            .wait()
+    }
+
     /// Build the family context from `spec` and spawn `workers`
     /// `mm-worker-{i}` threads into the shutdown join set — late, once Python
     /// has built the mm spec (`Server.start_mm_workers`).
@@ -522,6 +535,28 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         ),
         None => None,
     };
+    let tls_listener = match (cfg.rust_server_args.tls_addr, &cfg.server_args.tls) {
+        (Some(addr), Some(tls)) => {
+            let extractor = cfg
+                .client_identity_extractor
+                .clone()
+                .unwrap_or_else(|| Arc::new(api_server::http::tls::UriSanIdentities));
+            let config = api_server::http::tls::server_config(
+                tls,
+                cfg.server_args.http2.is_some(),
+                extractor,
+            )?;
+            let listener = bind_tcp_listener(addr)
+                .map_err(|e| format!("binding TLS listener on {addr} failed: {e}"))?;
+            Some((listener, config))
+        }
+        (None, None) => None,
+        (addr, _) => {
+            return Err(format!(
+                "the TLS listener address ({addr:?}) and server_args.tls disagree"
+            ));
+        }
+    };
 
     // --- Detokenizer shards (pinned, CPU bound) ---
     {
@@ -644,7 +679,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             metadata: crate::api_server::handlers::CoreMetadata::from(cfg.server_args.as_ref())
                 .with_server_info_state_keys(cfg.server_info_state_keys.clone()),
             metrics,
-            request_log: crate::api_server::core::RequestLog::from_server_args(&cfg.server_args)?,
+            request_log: Some(
+                crate::api_server::core::RequestLogControl::from_server_args(&cfg.server_args)?,
+            ),
             generate_validator: cfg.generate_validator.clone(),
             abort_hook: cfg.abort_hook.clone(),
         },
@@ -701,6 +738,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 rt.block_on(async move {
                     let http = api_server::http::app::serve(
                         http_listener,
+                        tls_listener,
                         core.clone(),
                         cfg.server_args.clone(),
                         cfg.rust_server_args.metrics_listener,
@@ -759,7 +797,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 if core_for_close.is_draining() {
                     // The scheduler stops at once rather than at its next idle
                     // wake-up, and the launching process learns the drain ended.
-                    let _ = waker.send(());
+                    waker.wake();
                     if let Some(name) = drain_notify.get() {
                         notify_drained(name);
                     }
@@ -831,6 +869,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         }
     }
 
@@ -1428,6 +1467,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         // Bind is synchronous in `start`, so the port is already accepting.
         let rt = start(cfg, None).expect("start runtime");
@@ -1581,6 +1621,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -1765,6 +1806,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -2490,6 +2532,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         let err = match start(cfg, None) {
             Ok(_) => panic!("bind conflict must fail startup, got Ok"),
@@ -2901,6 +2944,7 @@ mod tests {
             vec![crate::message::config::RustServerEndpoint {
                 dp_rank: 0,
                 endpoint: format!("http://{http_addr}"),
+                tls_endpoint: None,
                 peer_token: Some("own-token".into()),
             }];
         let cfg = RuntimeConfig {
