@@ -129,36 +129,18 @@ class TestDeepEPSM100Topology(CustomTestCase):
         self.assertEqual(cfg.normal_dispatch_config, ("cfg", (80, 12, 64, 6, 128)))
         self.assertEqual(cfg.normal_combine_config, ("cfg", (80, 6, 64, 6, 128)))
 
-    def test_heterogeneous_b200_and_b300_tp8_group_all_ranks_gather_and_fallback(self):
-        cases = (
-            (
-                "split_hosts_b200_b300",
-                [dict(host=("h0", "b0"), major=10, minor=0, sm_count=148)] * 4
-                + [dict(host=("h1", "b1"), major=10, minor=3, sm_count=148)] * 4,
-            ),
-            (
-                "same_host_mixed_gpus",
-                [dict(host=("h0", "b0"), major=10, minor=0, sm_count=148)] * 4
-                + [dict(host=("h0", "b0"), major=10, minor=3, sm_count=148)] * 4,
-            ),
-        )
-        for name, rank_specs in cases:
-            with self.subTest(name=name):
-                local_entries: list[object] = []
-                for spec in rank_specs:
+    def test_mixed_b200_b300_group_falls_back_on_both_architectures(self):
+        first_host = ("h0", "b0")
+        for second_host in (first_host, ("h1", "b1")):
+            entries = [(first_host, (10, 0))] * 4 + [(second_host, (10, 3))] * 4
+            for host, (major, minor) in (entries[0], entries[-1]):
+                with self.subTest(host=host, minor=minor, second_host=second_host):
                     deepep._SINGLE_HOST_B200_TP_GROUPS.clear()
-                    _, gather, captured = self._run_resolve(**spec)
+                    cfg, gather, captured = self._run_resolve(
+                        host=host, major=major, minor=minor, entries=entries
+                    )
                     gather.assert_called_once()
-                    local_entries.append(captured[0])
-                self.assertEqual(
-                    [entry[1] for entry in local_entries],
-                    [(10, 0)] * 4 + [(10, 3)] * 4,
-                )
-
-                for spec in rank_specs:
-                    deepep._SINGLE_HOST_B200_TP_GROUPS.clear()
-                    cfg, gather, _ = self._run_resolve(entries=local_entries, **spec)
-                    gather.assert_called_once()
+                    self.assertEqual(captured, [(host, (major, minor))])
                     self.assertEqual(cfg.num_sms, 20)
                     self.assertIsNone(cfg.normal_dispatch_config)
                     self.assertIsNone(cfg.normal_combine_config)
