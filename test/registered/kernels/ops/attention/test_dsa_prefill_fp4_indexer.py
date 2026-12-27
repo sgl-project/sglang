@@ -389,6 +389,7 @@ def test_fp4_indexer_h32_empty_block():
     """32-head long-context (num_kv > 65536) empty 4-row blocks (ks == ke, plan.num_samples + plan.num_tiles == 0)
     both mid-stream and as the final block before TMEM dealloc must not issue an orphaned sf_q UTCCP."""
     from deep_gemm.utils.math import per_token_cast_to_fp4
+
     from sglang.kernels.ops.attention.dsa.litetopk_prefill.topk_candidates import (
         topk_candidates,
     )
@@ -473,6 +474,7 @@ def test_fp4_indexer_topk_wide_ties(heads, topk):
     """Wide exact ties (> 256 equal bf16 scores) end-to-end on layout 0, layout 1, and layout 2 (both split 8-bank
     and unsplit 4-bank staged paths)."""
     from deep_gemm.utils.math import per_token_cast_to_fp4
+
     from sglang.kernels.ops.attention.dsa.litetopk_prefill.topk_candidates import (
         topk_candidates,
     )
