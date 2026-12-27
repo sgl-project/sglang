@@ -1922,11 +1922,8 @@ class LowRatioCompressAscendBackendMixin:
     def _dsv41_qli_kv_lens(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """Per-request FINAL KV length for the QLI/QSLI ``seqused_k`` bound.
 
-        The compressed K length is ``final_len // ratio`` where final_len
-        counts every KV row this forward can see. Decode satisfies that with
-        device ``seq_lens``; a verify window does not (device seq_lens stays at
-        the prefix length), so it reads ``seq_lens_cpu_int``, which the seq
-        refresh writes on both the eager path and graph replay.
+        Verify keeps the committed prefix in seq_lens. The graph-visible
+        KV buffer includes the query window and is refreshed on replay.
         """
         local_lens = getattr(self.forward_metadata, "dsv41_cp_kv_lens", None)
         if local_lens is not None:
@@ -1935,13 +1932,6 @@ class LowRatioCompressAscendBackendMixin:
         if mode is None or not mode.is_target_verify():
             return forward_batch.seq_lens.to(torch.int64)
         bs = int(forward_batch.batch_size)
-        final_cpu = getattr(self.forward_metadata, "seq_lens_cpu_int", None)
-        if final_cpu is not None and 0 < bs <= int(final_cpu.numel()):
-            return final_cpu[:bs].to(
-                device=forward_batch.seq_lens.device, dtype=torch.int64
-            )
-        # No CPU mirror: fall back to the device-side final lengths the seq
-        # refresh writes on verify replay, then to seq_lens itself.
         final = getattr(self.forward_metadata, "actual_seq_lengths_kv", None)
         if final is not None and 0 < bs <= int(final.numel()):
             return final[:bs].to(torch.int64)
@@ -2131,7 +2121,7 @@ class LowRatioCompressAscendBackendMixin:
         cls,
         forward_batch: ForwardBatch,
         t: int,
-        final_kv_lens_cpu: Optional[torch.Tensor] = None,
+        final_kv_lens: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         """Per-flat-row liveness for the dead-row rule, or None when unknown.
 
@@ -2169,10 +2159,10 @@ class LowRatioCompressAscendBackendMixin:
         if n > 0 and t % n == 0 and mode is not None and mode.is_target_verify():
             # Verify rows repeat each request's window in request-major order.
             w = getattr(getattr(forward_batch, "spec_info", None), "draft_token_num", 0)
-            if final_kv_lens_cpu is not None and w and int(w) > 1:
-                final_cpu = final_kv_lens_cpu.reshape(-1)
-                if final_cpu.numel() >= n:
-                    per_req = final_cpu[:n].to(seq_lens.device) > int(w)
+            if final_kv_lens is not None and w and int(w) > 1:
+                final = final_kv_lens.reshape(-1)
+                if final.numel() >= n:
+                    per_req = final[:n] > int(w)
                     return per_req.repeat_interleave(t // n)
             return seq_lens.repeat_interleave(t // n) > 0
         return None
@@ -2180,12 +2170,8 @@ class LowRatioCompressAscendBackendMixin:
     def _dsv41_live_rows_for(self, fm, forward_batch, t: int):
         """Live rows for this step, from the replay-refreshed graph buffer.
 
-        Captured verify graphs must not trace the mask formula: at capture
-        time ``fm.seq_lens_cpu_int`` is None, so the traced fallback would
-        mark an idle dummy's rows live. The graph metadata instead carries one
-        persistent bool buffer that the eager refresh fills per replay (see
-        ``_refresh_graph_seq_metadata``); both the in-graph and eager recompute
-        read it.
+        The replay buffer accounts for idle ranks and graph padding.
+        Eager verify uses the device KV lengths including the window.
         """
         if getattr(fm, "dsv41_cp_live_mask", None) is not None:
             return fm.dsv41_cp_live_mask
@@ -2193,7 +2179,7 @@ class LowRatioCompressAscendBackendMixin:
         if precomputed is not None and int(precomputed.numel()) == t:
             return precomputed
         return self._dsv41_live_row_mask(
-            forward_batch, t, getattr(fm, "seq_lens_cpu_int", None)
+            forward_batch, t, getattr(fm, "actual_seq_lengths_kv", None)
         )
 
     def _dsv41_window_indices(self, forward_batch: ForwardBatch):
@@ -3244,6 +3230,7 @@ class DeepseekV4AscendAttnBackend(
 
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
+    _dsv41_device_seq_lens = False
 
     def __new__(cls, model_runner=None, *args, **kwargs):
         if (
@@ -3291,6 +3278,11 @@ class DeepseekV4AscendAttnBackend(
         # Generation, read from the model's own ratios: a draft worker empties
         # the list below, while the spec-support gate must still classify it.
         self._dsv4_is_v41_model = any(ratio in (1, 2) for ratio in hf.compress_ratios)
+        # Both DSpark workers must opt out before FutureMap can skip the D2H.
+        # The draft clears its local ratios below, so use the model generation.
+        self._dsv41_device_seq_lens = self._dsv4_is_v41_model and is_npu_arch35()
+        if self._dsv41_device_seq_lens:
+            self.needs_cpu_seq_lens = False
         if getattr(model_runner, "is_draft_worker", False):
             self._dsv4_compress_ratios = type(hf.compress_ratios)()
         self._dsv4_has_c4 = 4 in self._dsv4_compress_ratios
@@ -4376,7 +4368,11 @@ class DeepseekV4AscendAttnBackend(
         num_padding = int(getattr(forward_batch, "num_padding", 0) or 0)
 
         raw_bs = bs - num_padding
-        seq_lens_cpu = forward_batch.seq_lens_cpu
+        # A5 V4.1 derives lengths from the device, even when a mixed
+        # batch supplies a CPU mirror. V4 compressors still use host lengths.
+        seq_lens_cpu = (
+            None if self._dsv41_device_seq_lens else forward_batch.seq_lens_cpu
+        )
         # Mirrorless replay: no host mirror; live/final derivations stay on
         # device and the ctx *_cpu fields may hold device tensors.
         mirrorless = seq_lens_cpu is None
@@ -4407,7 +4403,9 @@ class DeepseekV4AscendAttnBackend(
             # Device seq_lens is the live (committed-prefix) length; final is
             # derived on device. Rows beyond raw_bs (padding/ghosts) are forced
             # to live=0, matching the replay idle semantics.
-            raw_seq_lens = forward_batch.seq_lens[:bs].to(torch.int64)
+            raw_seq_lens = forward_batch.seq_lens[:bs].to(
+                torch.int32 if self._dsv41_device_seq_lens else torch.int64
+            )
             if is_idle_replay:
                 live_seq_lens_cpu = torch.zeros_like(raw_seq_lens)
                 final_seq_lens_cpu = live_seq_lens_cpu
@@ -4595,21 +4593,23 @@ class DeepseekV4AscendAttnBackend(
             attn_seq_lens = torch.where(
                 valid_verify_rows, final_seq_lens, ctx.live_seq_lens
             )
-            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
-                int(ctx.final_seq_lens_cpu.numel())
-            )
-            fm.seq_lens_cpu_int.copy_(
-                torch.where(
-                    ctx.live_seq_lens_cpu > 0,
-                    ctx.final_seq_lens_cpu,
-                    ctx.live_seq_lens_cpu,
+        if not self._dsv41_device_seq_lens:
+            if ctx.graph_mode.is_target_verify():
+                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
+                    int(ctx.final_seq_lens_cpu.numel())
                 )
-            )
-        else:
-            # CPU mirror of the kv buffer written below, so the host metadata op
-            # reads it instead of syncing D2H.
-            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(ctx.bs)
-            fm.seq_lens_cpu_int.copy_(ctx.final_seq_lens_cpu[: ctx.bs].clamp(min=1))
+                fm.seq_lens_cpu_int.copy_(
+                    torch.where(
+                        ctx.live_seq_lens_cpu > 0,
+                        ctx.final_seq_lens_cpu,
+                        ctx.live_seq_lens_cpu,
+                    )
+                )
+            else:
+                # CPU mirror of the kv buffer written below, so the host metadata op
+                # reads it instead of syncing D2H.
+                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(ctx.bs)
+                fm.seq_lens_cpu_int.copy_(ctx.final_seq_lens_cpu[: ctx.bs].clamp(min=1))
         # Refresh the live-row mask the captured graphs read; this is the only
         # live mask the replay's in-graph length recompute sees.
         mask_buf = getattr(fm, "dsv41_live_mask_buf", None)
@@ -4628,14 +4628,12 @@ class DeepseekV4AscendAttnBackend(
                     )
 
                 else:
-                    per_req = ctx.final_seq_lens_cpu.reshape(-1)[: ctx.bs].to(
-                        torch.int64
-                    ) > int(ctx.tokens_per_bs)
+                    per_req = ctx.final_seq_lens_cpu[: ctx.bs] > int(ctx.tokens_per_bs)
                     mask = per_req.repeat_interleave(int(ctx.tokens_per_bs))
             else:
                 # Seq-len liveness, distinct from the window's slot mask; keep
                 # both until the combined semantics are validated on hardware.
-                mask = ctx.live_seq_lens_cpu[: ctx.bs].to(torch.int64) > 0
+                mask = ctx.live_seq_lens[: ctx.bs] > 0
             mask_buf.copy_(mask.to(mask_buf.dtype))
         fm.actual_seq_lengths_kv.copy_(attn_seq_lens.clamp(min=1))
 
@@ -4982,9 +4980,13 @@ class DeepseekV4AscendAttnBackend(
         metadata = self.graph_metadata[metadata_key]
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
-        seq_lens_cpu = (
-            forward_batch.seq_lens.cpu() if in_capture else forward_batch.seq_lens_cpu
-        )
+        seq_lens_cpu = None
+        if not self._dsv41_device_seq_lens:
+            seq_lens_cpu = (
+                forward_batch.seq_lens.cpu()
+                if in_capture
+                else forward_batch.seq_lens_cpu
+            )
         forward_mode = forward_batch.forward_mode
         spec_info = forward_batch.spec_info
 
@@ -5013,6 +5015,7 @@ class DeepseekV4AscendAttnBackend(
                 (max_len + self.page_size - 1) // self.page_size,
                 metadata.block_tables.shape[1],
             )
+            max_len = min(max_len, max_seq_pages * self.page_size)
 
         if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
             full_page_locs = self.req_to_token[
@@ -5252,12 +5255,9 @@ class DeepseekV4AscendAttnBackend(
         super().init_forward_metadata(forward_batch)
         fm = self.forward_metadata
 
-        # Route the base class's fresh CPU mirror through the persistent
-        # storage: the captured verify graphs' live-row H2D reads this tensor's
-        # address (see _seq_lens_cpu_int_view). The base already applied its
-        # speculative offset, so copying the final value is enough.
+        # Preserve the host mirror for V4 and A3.
         mirror = getattr(fm, "seq_lens_cpu_int", None)
-        if mirror is not None:
+        if not self._dsv41_device_seq_lens and mirror is not None:
             view = self._seq_lens_cpu_int_view(int(mirror.numel()))
             if mirror.data_ptr() != view.data_ptr():
                 view.copy_(mirror)
@@ -5339,38 +5339,43 @@ class DeepseekV4AscendAttnBackend(
                 .to(torch.int32)
                 .clamp_min_(1)
             )
-            fm.seq_lens_cpu_int = fm.actual_seq_lengths_kv.cpu().int()
+            if not self._dsv41_device_seq_lens:
+                fm.seq_lens_cpu_int = fm.actual_seq_lengths_kv.cpu().int()
         elif fm.actual_seq_lengths_kv is None:
-            if fm.seq_lens_cpu_int is not None:
+            if not self._dsv41_device_seq_lens and fm.seq_lens_cpu_int is not None:
                 fm.actual_seq_lengths_kv = fm.seq_lens_cpu_int.to(
                     device=forward_batch.seq_lens.device, dtype=torch.int32
                 )
             elif (
-                forward_batch.forward_mode.is_target_verify()
-                and self._dsv4_has_low_ratio
-                and not is_npu_arch35()
+                self._dsv4_is_v41_model
+                and forward_batch.forward_mode.is_target_verify()
             ):
-                # DSpark supplies the committed device prefix. Request slot 0
-                # is padding and does not own any rows of the verify block.
+                # Draft workers clear their compression ratios but still pass
+                # committed prefixes. Slot zero owns no rows of the block.
                 prefix = forward_batch.seq_lens.to(torch.int32)
                 fm.actual_seq_lengths_kv = torch.where(
                     forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                 )
-                if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
-                    # The base built only full pages. As in graph replay, leave
-                    # one page of slack for the potentially lagging host bound.
-                    hint = forward_batch.max_seq_len_host
-                    max_len = hint + self.page_size if hint else None
-                    full_locs = self.req_to_token[
-                        forward_batch.req_pool_indices, : max_len : self.page_size
-                    ]
-                    fm.block_tables_swa = (
-                        self.full_to_swa_index_mapping[full_locs] // self.page_size
-                    ).to(torch.int32)
             else:
                 fm.actual_seq_lengths_kv = forward_batch.seq_lens.to(torch.int32)
 
         if not self.enable_encoder_swa_bounded_replay:
+            if (
+                self._dsv4_is_v41_model
+                and self.is_hybrid_swa
+                and self.full_to_swa_index_mapping is not None
+                and fm.block_tables_swa is None
+            ):
+                # Without a host mirror the base builds only the full KV table.
+                # Allow one extra page for a potentially stale host bound.
+                hint = getattr(forward_batch, "max_seq_len_host", None)
+                max_len = hint + self.page_size if hint else None
+                full_locs = self.req_to_token[
+                    forward_batch.req_pool_indices, : max_len : self.page_size
+                ]
+                fm.block_tables_swa = (
+                    self.full_to_swa_index_mapping[full_locs] // self.page_size
+                ).to(torch.int32)
             fm.swa_page_table = (
                 fm.block_tables_swa
                 if fm.block_tables_swa is not None
