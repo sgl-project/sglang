@@ -136,7 +136,9 @@ def _build_runner(model_dir: str):
         nccl_port=port_args.nccl_port,
         server_args=server_args,
     )
-    runner.alloc_memory_pool()
+    from sglang.srt.mem_cache.kv_pool_setup import allocate_runner_memory_pool
+
+    runner.bind_memory_pool(allocate_runner_memory_pool(runner))
     runner.init_attention_backends()
     runner.init_cuda_graphs()
     return runner
@@ -195,6 +197,7 @@ def _prefill_batch(runner, extend_lens):
         tree_cache=tree_cache,
         model_config=runner.model_config,
         spec_algorithm=SpeculativeAlgorithm.EAGLE,
+        device=runner.device,
     )
     batch.prepare_for_extend()
     if batch.input_ids is None:

@@ -111,7 +111,7 @@ python3 -m sglang.compile_deep_gemm --model deepseek-ai/DeepSeek-R1 --tp 8 --tru
 
 ### 3.4 Ascend A3 deployment
 
-Select **Ascend A3** in the Basic Configuration selector above. Then choose **1×A3 · PD co-located**, or choose **2×A3 · PD disaggregated** and a **Prefill**, **Decode**, or **Router** role. An A3 server has 8 cards (16 logical devices), and in the disaggregated recipe each node runs a full TP16 copy of the model. The generated commands follow the [official R1 W4A8 best practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1) and use the same `python3 -m sglang.launch_server` entry point as the other commands on this page.
+Select **Ascend A3** in the Basic Configuration selector above. Then choose **1×A3 · PD co-located**, or choose **2×A3 · PD disaggregated** and a **Prefill**, **Decode**, or **Router** role. An A3 server has 8 cards (16 logical devices), and in the disaggregated recipe each node runs a full TP16 copy of the model. The generated commands follow the [official R1 W4A8 best practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1) and use the same `sglang serve` entry point as the other commands on this page.
 
 Before launching:
 
@@ -146,7 +146,7 @@ For basic API usage and request examples, please refer to:
 DeepSeek-R1 supports advanced reasoning capabilities with built-in thinking process. Enable the reasoning parser during deployment to separate the thinking and content sections:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-R1-0528 \
   --reasoning-parser deepseek-r1 \
   --tp 8
@@ -221,7 +221,7 @@ The answer is 36. To find 15% of 240, we multiply 240 by 0.15, which equals 36.
 DeepSeek-R1 supports tool calling capabilities. Enable the tool call parser:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-R1-0528 \
   --reasoning-parser deepseek-r1 \
   --tool-call-parser deepseekv3 \
@@ -380,7 +380,7 @@ DeepSeek-R1 supports EAGLE-based Multi-Token Prediction (MTP), the same mechanis
 Limit the model's thinking token budget using `CustomLogitProcessor`. Launch with `--enable-custom-logit-processor`:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model deepseek-ai/DeepSeek-R1 \
   --tp 8 \
   --port 30000 \
@@ -519,7 +519,7 @@ For each concurrency level, configure `num_prompts` to simulate realistic user l
 - **Model Deployment**
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-R1-0528 \
   --tp 8
 ```

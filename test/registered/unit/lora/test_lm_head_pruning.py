@@ -20,7 +20,9 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from sglang.srt.lora.backend.lmhead_mixing import LoRABackendLmHeadMixing
 from sglang.srt.lora.utils import get_lm_head_pruned_lens
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -31,6 +33,18 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestLMHeadPruning(CustomTestCase):
+    def test_lm_head_passes_follow_chunk_size(self):
+        backend = LoRABackendLmHeadMixing()
+        for size, expected in (
+            (0, None),
+            (4, None),
+            (3, [([1, 2], [2, 1]), ([2], [1])]),
+        ):
+            with self.subTest(size=size), envs.SGLANG_LOGPROB_CHUNK_SIZE.override(size):
+                self.assertEqual(
+                    backend._get_lm_head_pass_segments([1, 2], [2, 2]), expected
+                )
+
     def test_lora_segments_match_pruned_rows_per_request(self):
         """Equal total rows must not hide routing one request through another LoRA."""
         cases = (
@@ -105,6 +119,10 @@ class TestLMHeadPruning(CustomTestCase):
         torch.nn.Module.__init__(processor)
         processor.expected_aux_hidden_states = None
         processor.sharded_verify = False
+        processor.input_logprob_processor = SimpleNamespace(
+            logprobs_chunk_size=0,
+            enable_fast_input_logprobs=False,
+        )
 
         setwise = [torch.tensor([1, 3]), torch.tensor([2])]
         delimiters = [torch.tensor([2]), torch.tensor([1, 3])]
@@ -133,7 +151,9 @@ class TestLMHeadPruning(CustomTestCase):
                     multi_item_delimiter_indices=boundaries,
                 )
                 with patch.object(
-                    processor, "_get_logits", side_effect=lambda rows, *_: rows
+                    processor,
+                    "_get_logits",
+                    side_effect=lambda rows, *_, **kwargs: rows,
                 ) as project:
                     processor(input_ids, hidden_states, None, batch)
                 project.assert_called_once()

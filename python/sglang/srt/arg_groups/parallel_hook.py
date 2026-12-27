@@ -7,10 +7,12 @@ import logging
 import os
 from typing import Any
 
+from sglang.srt.arg_groups.attention_hook import _check_dcp_kv_head_layout
 from sglang.srt.arg_groups.cp_tp_group_sharing_hook import (
     resolve_cp_tp_group_sharing,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
     ep_offset_joiner_of,
     model_config_of,
     resolved_view,
@@ -54,6 +56,7 @@ def _boundary_parallelism_overrides(cfg, model_type: str, architecture: str) -> 
         "KimiK31ForConditionalGeneration",
         "KimiK3LinearForCausalLM",
     )
+    hy4 = architecture in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration")
     if nemotron and cfg.attn_cp_size > 1:
         raise ValueError("Nemotron-H does not support --attn-cp-size > 1")
     if longcat and cfg.enable_prefill_cp and cfg.attn_cp_size > 1:
@@ -66,6 +69,15 @@ def _boundary_parallelism_overrides(cfg, model_type: str, architecture: str) -> 
         # None of these models enters the input-scattered attention scope.
         logger.warning(
             "Disabling input-scattered attention for %s: its forward does not enter that scope",
+            architecture,
+        )
+        return {"enable_attn_tp_input_scattered": False}
+    if hy4 and cfg.enable_attn_tp_input_scattered and cfg.pp_size > 1:
+        # A later pipeline rank's stages cannot bind the input-scattered rows,
+        # so the model's own conditions come too late to turn the path off.
+        logger.warning(
+            "Disabling input-scattered attention for %s: not supported with "
+            "pipeline parallelism",
             architecture,
         )
         return {"enable_attn_tp_input_scattered": False}
@@ -166,6 +178,11 @@ def handle_context_parallelism(server_args: Any):
                 f"attn_tp_size={attn_tp_size} and dcp_size={cfg.dcp_size} "
                 f"(tp_size={cfg.tp_size}, attn_dp_size={view.attn_dp_size}, "
                 f"attn_cp_size={view.attn_cp_size})."
+            )
+        _, decode_backend = attention_backends_of(view)
+        if decode_backend == "trtllm_mha":
+            _check_dcp_kv_head_layout(
+                model_config_of(server_args), attn_tp_size, cfg.dcp_size
             )
 
     if cfg.moe_dp_size > 1:
@@ -744,13 +761,17 @@ def handle_elastic_ep(server_args: Any):
         )
         assert not (
             cfg.ep_join_mode == "recover"
+            and cfg.ep_join_rank_offset == 0
             and cfg.moe_a2a_backend == "mooncake"
             and should_use_elastic_mooncake_ep(
                 max_ep_size=cfg.max_ep_size,
                 elastic_ep_initial_size=cfg.elastic_ep_initial_size,
                 tp_size=cfg.tp_size,
             )
-        ), "Elastic Mooncake EP Buffer does not support --elastic-ep-join-mode recover."
+        ), (
+            "Elastic Mooncake EP recover requires --elastic-ep-join-rank-offset > 0; "
+            "bare-fault recovery requires peer disconnect and reconnect coordination."
+        )
         if cfg.ep_join_mode == "scale":
             assert cfg.node_rank == 1, (
                 "Elastic EP scale-up requires one joining TP group at "
@@ -776,9 +797,16 @@ def handle_elastic_ep(server_args: Any):
         assert cfg.elastic_ep_backend is not None, (
             "--elastic-ep-reuse-cuda-graph requires --elastic-ep-backend to be set."
         )
-        # Only NIXL takes a dispatch width wider than the live cohort.
-        assert cfg.moe_a2a_backend == "nixl", (
+        assert cfg.moe_a2a_backend == "nixl" or (
+            cfg.moe_a2a_backend == "mooncake"
+            and should_use_elastic_mooncake_ep(
+                max_ep_size=cfg.max_ep_size,
+                elastic_ep_initial_size=cfg.elastic_ep_initial_size,
+                tp_size=cfg.tp_size,
+            )
+        ), (
             "--elastic-ep-reuse-cuda-graph requires --moe-a2a-backend nixl "
+            "or elastic mooncake "
             f"(got {cfg.moe_a2a_backend})."
         )
         # A shrink rebuilds the LPLB solvers, and a kept graph replays the old ones.

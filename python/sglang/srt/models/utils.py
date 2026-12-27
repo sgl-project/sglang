@@ -37,6 +37,25 @@ def npu_draft_quant_config(hf_config, quant_config):
     return quant_config
 
 
+def configure_eagle3_capture(model, layer_ids: list[int] | None) -> None:
+    model.capture_aux_hidden_states = True
+    if layer_ids is None:
+        num_layers = model.config.num_hidden_layers
+        model.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
+    else:
+        # SGLang captures before layer i. A checkpoint asking for the output
+        # of layer k therefore needs the input of layer k + 1.
+        model.model.layers_to_capture = [val + 1 for val in layer_ids]
+
+
+def configure_dflash_capture(model, layer_ids: list[int]) -> None:
+    if layer_ids is None:
+        raise ValueError("DFLASH requires explicit layer_ids for aux hidden capture.")
+
+    model.capture_aux_hidden_states = True
+    model.model.layers_to_capture = [val + 1 for val in layer_ids]
+
+
 def permute_inv(perm: torch.Tensor) -> torch.Tensor:
     inv_perm = torch.empty_like(perm)
     inv_perm[perm] = torch.arange(perm.numel(), device=perm.device, dtype=perm.dtype)
