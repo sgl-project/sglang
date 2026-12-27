@@ -556,6 +556,12 @@ class PrefillBudget:
         self.pending_state_slots += cost.step.state_slots
         self.pending_request_rows += cost.step.request_rows
 
+    def unreserve(self, cost: PrefillCost) -> None:
+        self.total_offset -= cost.committed.full_tokens
+        self.current_offset -= cost.step.full_tokens
+        self.pending_state_slots -= cost.step.state_slots
+        self.pending_request_rows -= cost.step.request_rows
+
     def block_release_pending(self) -> bool:
         """Whether a forward or cache transfer could release rows before a retry."""
         steps = self.allocator.forward_steps
@@ -845,6 +851,10 @@ class SWAPrefillBudget(PrefillBudget):
     def reserve(self, cost: PrefillCost) -> None:
         super().reserve(cost)
         self.swa_offset += _single_window_tokens(cost.committed.window_tokens)
+
+    def unreserve(self, cost: PrefillCost) -> None:
+        super().unreserve(cost)
+        self.swa_offset -= _single_window_tokens(cost.committed.window_tokens)
 
 
 class ChainPrefillBudget(PrefillBudget):
@@ -1570,6 +1580,12 @@ class ChainPrefillBudget(PrefillBudget):
         for name, _ in self.windows:
             self.window_offsets[name] += cost.committed.window_tokens[name]
             self.window_current_offsets[name] += cost.step.window_tokens[name]
+
+    def unreserve(self, cost: PrefillCost) -> None:
+        super().unreserve(cost)
+        for name, _ in self.windows:
+            self.window_offsets[name] -= cost.committed.window_tokens[name]
+            self.window_current_offsets[name] -= cost.step.window_tokens[name]
 
     def hold_at_least(self, full_tokens: int, window_tokens: Mapping[str, int]) -> None:
         for name in window_tokens:
