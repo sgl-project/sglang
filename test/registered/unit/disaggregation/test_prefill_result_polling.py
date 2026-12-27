@@ -207,6 +207,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.cur_batch_for_debug = None
         self.pause_state = PauseState()
         self.kv_release_gate = None
+        self.mm_feature_receive_budget = None
         self.gracefully_exit = False
         self.enable_staging = False
         self.enable_hierarchical_cache = False
@@ -240,6 +241,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.load_publisher = Mock(spec=["publish_load_stat"])
         self.load_inquirer = SimpleNamespace(get_loads=Mock())
         self.enable_fpm = False
+        self._record_gang_step = Mock()
         self._record_step_counters = Mock()
         self._maybe_clear_mm_inputs = Mock()
         self.maybe_send_health_check_signal = Mock()

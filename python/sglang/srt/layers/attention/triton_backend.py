@@ -14,9 +14,6 @@ from sglang.kernels.ops.attention.metadata import get_num_kv_splits_triton
 from sglang.kernels.ops.attention.metadata_hip import (
     get_num_kv_splits_by_length_triton,
 )
-from sglang.kernels.ops.attention.mla_kv_pack_quantize_fp8 import (
-    mla_kv_pack_quantize_fp8,
-)
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.hybrid_arch import mambaish_config
@@ -1753,6 +1750,10 @@ class TritonAttnBackend(AttentionBackend):
         v: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Pack a materialized dense prefix directly into unit-scale FP8 K/V."""
+        from sglang.kernels.ops.attention.mla_kv_pack_quantize_fp8 import (
+            mla_kv_pack_quantize_fp8,
+        )
+
         return mla_kv_pack_quantize_fp8(
             k_nope,
             k_pe,
