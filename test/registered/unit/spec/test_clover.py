@@ -12,6 +12,7 @@ from sglang.srt.arg_groups.model_overrides.clover_moe import _clover_overrides
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.configs.clover_moe import CloverMoeConfig
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.clover_config import (
@@ -34,10 +35,16 @@ _DEVICE_SM = "sglang.srt.arg_groups.model_overrides.clover_moe.get_device_sm"
 
 class TestCloverAcceptance(CustomTestCase):
     def setUp(self):
-        # CPU CI has no GPU; model overrides gate on a supported capability.
+        # CPU CI has no GPU; model overrides and speculative_hook gate on CUDA.
         device_sm = patch(_DEVICE_SM, return_value=90)
         device_sm.start()
         self.addCleanup(device_sm.stop)
+        platform = patch(
+            "sglang.srt.arg_groups.speculative_hook.current_platform",
+            CudaSRTPlatform(),
+        )
+        platform.start()
+        self.addCleanup(platform.stop)
 
     def test_first_rejection_and_bonus_alignment(self):
         candidates = torch.tensor([[7, 1, 2, 3]]).repeat(4, 1)
