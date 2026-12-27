@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Nomas DiT bit-exact QKV norm+RoPE+pack, Hopper FA3 BCG, and SP>=2 QKV packing."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -46,12 +45,15 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 def test_nomas_qkv_norm_rope_pack_bitexact(heads, v_tok, t_tok):
     device = torch.device("cuda")
     torch.manual_seed(17 + heads + v_tok)
-    qi = torch.randn(1, v_tok, heads, 128, device=device, dtype=torch.bfloat16)
-    ki = torch.randn(1, v_tok, heads, 128, device=device, dtype=torch.bfloat16)
-    vi = torch.randn(1, v_tok, heads, 128, device=device, dtype=torch.bfloat16)
-    qt = torch.randn(1, t_tok, heads, 128, device=device, dtype=torch.bfloat16)
-    kt = torch.randn(1, t_tok, heads, 128, device=device, dtype=torch.bfloat16)
-    vt = torch.randn(1, t_tok, heads, 128, device=device, dtype=torch.bfloat16)
+
+    def qkv(tokens):
+        return [
+            torch.randn(1, tokens, heads, 128, device=device, dtype=torch.bfloat16)
+            for _ in range(3)
+        ]
+
+    qi, ki, vi = qkv(v_tok)
+    qt, kt, vt = qkv(t_tok)
     qni, kni, qnt, knt = [
         RMSNorm(128).to(device=device, dtype=torch.bfloat16) for _ in range(4)
     ]
@@ -81,7 +83,6 @@ def test_nomas_qkv_norm_rope_pack_bitexact(heads, v_tok, t_tok):
     assert torch.equal(k_out, k_ref)
     assert torch.equal(v_out, v_ref)
 
-    # Also verify SP>1 split helpers are bit-exact
     assert can_use_nomas_img_qk_norm_rope_bitexact(
         qi, ki, qni.weight, kni.weight, cos, sin
     )
@@ -124,13 +125,7 @@ def test_ulysses_input_qkv_uses_packed_exchange_for_sp4():
 
 
 def test_offline_graph_predict_accepts_fa3_backend():
-    captured_calls = []
-
-    class _FakeRunner:
-        def predict(self, *args, **kwargs):
-            captured_calls.append((args, kwargs))
-
-    runner = _FakeRunner()
+    runner = SimpleNamespace(predict=lambda *, warmup, cache: (warmup, cache))
     model = SimpleNamespace(
         quant_config=None,
         attention_backend="fa3",
@@ -153,14 +148,11 @@ def test_offline_graph_predict_accepts_fa3_backend():
     cache = SimpleNamespace(capacity=0)
 
     with patch("torch.version.hip", None):
-        fn = NomasDenoisingStage._offline_graph_predict(
+        predict = NomasDenoisingStage._offline_graph_predict(
             batch, server_args, model, cache
         )
-    assert fn is not None
-
-    # Unsupported backend (e.g., sdpa) stays rejected.
-    model.attention_backend = "sdpa"
-    with patch("torch.version.hip", None):
+        assert predict() == (True, cache)
+        model.attention_backend = "sdpa"
         assert (
             NomasDenoisingStage._offline_graph_predict(batch, server_args, model, cache)
             is None
