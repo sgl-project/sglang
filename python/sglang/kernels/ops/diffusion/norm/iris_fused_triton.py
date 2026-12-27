@@ -80,38 +80,23 @@ def can_use_iris_vae_rmsnorm_silu(
     channels = x.shape[1]
     if channels <= 0 or channels > _VAE_MAX_CHANNELS or x.numel() == 0:
         return False
-    if x.ndim == 5:
-        if not (
-            x.is_contiguous(memory_format=torch.channels_last_3d) and x.stride(1) == 1
-        ):
-            return False
-    else:
-        if not (
-            x.is_contiguous(memory_format=torch.channels_last) and x.stride(1) == 1
-        ):
-            return False
+    layout = torch.channels_last_3d if x.ndim == 5 else torch.channels_last
+    if x.stride(1) != 1 or not x.is_contiguous(memory_format=layout):
+        return False
+    if bias is not None and not isinstance(bias, torch.Tensor):
+        return False
+    device = x.device
     if (
-        not gamma.is_cuda
-        or gamma.device != x.device
+        gamma.device != device
         or gamma.numel() != channels
         or gamma.dtype not in _SUPPORTED_DTYPES
     ):
         return False
-    if bias is not None:
-        if (
-            not isinstance(bias, torch.Tensor)
-            or not bias.is_cuda
-            or bias.device != x.device
-            or bias.numel() != channels
-            or bias.dtype not in _SUPPORTED_DTYPES
-        ):
-            return False
-    if conv_bias is not None:
-        if (
-            not conv_bias.is_cuda
-            or conv_bias.device != x.device
-            or conv_bias.numel() != channels
-            or conv_bias.dtype not in _SUPPORTED_DTYPES
+    for vector in (bias, conv_bias):
+        if vector is not None and (
+            vector.device != device
+            or vector.numel() != channels
+            or vector.dtype not in _SUPPORTED_DTYPES
         ):
             return False
     return True
