@@ -10,8 +10,8 @@ from sglang.srt.mem_cache.hicache_draft_plan import (
     build_hicache_draft_plan,
 )
 from sglang.srt.model_executor.graph_memory_usage import (
-    merge_graph_memory_usage,
-    merge_graph_time_usage,
+    summarize_graph_memory_usage,
+    summarize_graph_time_usage,
 )
 from sglang.srt.runtime_context import get_disagg, get_memory
 
@@ -28,10 +28,6 @@ class BaseSpecWorker(ABC):
     draft_parallel_layout: DraftParallelLayout | None = None
     draft_weight_update_error: Optional[str] = None
 
-    def __init__(self) -> None:
-        self._additional_graph_memory_usage: dict[str, float] = {}
-        self._additional_graph_time_usage: dict[str, float] = {}
-
     @property
     def hicache_draft_plan(self) -> HiCacheDraftPlan:
         return self._hicache_draft_plan
@@ -45,28 +41,29 @@ class BaseSpecWorker(ABC):
         """Re-derive weights the draft copied from the target, after an online update."""
         return
 
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
+        """All draft ``ModelRunner`` instances owned by this worker; () when none."""
+        return ()
+
     def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; [] when the draft owns no weights."""
-        if self.draft_worker is None:
+        runners = self.draft_model_runners()
+        if not runners:
             return []
-        return [("draft", runner) for runner in self.draft_worker.draft_runners]
-
-    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
-        """Draft ``ModelRunner`` instances that own draft KV pools; () when none."""
-        draft_worker = self.draft_worker
-        if draft_worker is None:
-            return ()
-        return tuple(draft_worker.draft_runners)
+        if len(runners) == 1:
+            return [("draft", runners[0])]
+        return [(f"draft_{i}", runner) for i, runner in enumerate(runners)]
 
     @property
     def primary_draft_kv_pool(self) -> Optional[object]:
-        draft_runners = self.draft_model_runners()
-        if not draft_runners:
-            return None
-        # A fused draft's KV lives in the target's pool: it has none of its own.
-        if draft_runners[0].runner_ids.is_fused_draft:
-            return None
-        return draft_runners[0].token_to_kv_pool
+        for runner in self.draft_model_runners():
+            if not runner.owns_kv_pool:
+                continue
+            # A fused draft's KV lives in the target's unified arena, not a standalone pool.
+            if runner.runner_ids.is_fused_draft:
+                return None
+            return runner.token_to_kv_pool
+        return None
 
     @property
     def target_worker(self) -> TpModelWorker:
@@ -78,40 +75,27 @@ class BaseSpecWorker(ABC):
 
     @property
     def graph_memory_usage(self) -> dict[str, float]:
-        if self.draft_worker is None:
-            draft_memory_usage = None
-        else:
-            draft_memory_usage = self.draft_worker.graph_memory_usage
-        return merge_graph_memory_usage(
-            draft_memory_usage,
-            self._additional_graph_memory_usage,
-        )
+        return summarize_graph_memory_usage(self.cuda_graph_runners())
 
     @property
     def graph_time_usage(self) -> dict[str, float]:
-        if self.draft_worker is None:
-            draft_time_usage = None
-        else:
-            draft_time_usage = self.draft_worker.graph_time_usage
-        return merge_graph_time_usage(
-            draft_time_usage,
-            self._additional_graph_time_usage,
-        )
+        return summarize_graph_time_usage(self.cuda_graph_runners())
 
     @property
     def weight_load_time(self) -> float:
-        if self.draft_worker is None:
-            return 0.0
-        return self.draft_worker.weight_load_time
+        return sum(
+            (runner.weight_load_time for runner in self.draft_model_runners()),
+            0.0,
+        )
 
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         return self.target_worker.model_runner.prewarm_sampling()
 
     @property
     def preloaded_weights_bytes(self) -> int:
-        if self.draft_worker is None:
-            return 0
-        return self.draft_worker.preloaded_weights_bytes
+        return sum(
+            runner.preloaded_weights_bytes for runner in self.draft_model_runners()
+        )
 
     @property
     def last_shared_read_runner(self):
@@ -181,7 +165,9 @@ class BaseSpecWorker(ABC):
         ):
             # Multi-layer EAGLE needs every runner.
             draft_pools = tuple(
-                runner.token_to_kv_pool for runner in self.draft_model_runners()
+                runner.token_to_kv_pool
+                for runner in self.draft_model_runners()
+                if runner.owns_kv_pool
             )
             if draft_pools:
                 token_to_kv_pool_allocator.register_cpu_retraction_draft_pools(
