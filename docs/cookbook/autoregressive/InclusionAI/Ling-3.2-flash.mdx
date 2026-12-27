@@ -1,7 +1,6 @@
 ---
 title: Ling-3.2-flash
 description: "Deploy Ling-3.2-flash with SGLang — FP8 hybrid KDA + MLA MoE vision-language model with image and video input, built-in MTP, and a separate DSpark draft, on NVIDIA H200 and GB300 GPUs."
-tag: NEW
 modalities: [text]
 capabilities: [vlm, mllm, video-understanding, moe, reasoning, tool-calling]
 ---
@@ -14,15 +13,15 @@ capabilities: [vlm, mllm, video-understanding, moe, reasoning, tool-calling]
 
 <Accordion title="Install SGLang and prepare the checkpoints">
 
-Use the Ling-3.2-flash image, built from the model-support pull request [#52593](https://github.com/sgl-project/sglang/pull/52593) with the chat-template detection from [#55910](https://github.com/sgl-project/sglang/pull/55910):
+Pull the SGLang v1.0.1 image for `linux/amd64` or `linux/arm64` (GB300).
 
 ```bash Command
-docker pull lmsysorg/sglang:ling-3.2-flash
+docker pull lmsysorg/sglang:v1.0.1
 ```
 
-Select **Docker** in the command panel to launch the image on the host. The **Python** command runs inside a container started from the same image. See [Install with Docker](/docs/get-started/install#method-3-using-docker) for host setup. The image is published for `linux/amd64` and `linux/arm64` (GB300) and ships FlashInfer 0.7.6.post1.
+Select **Docker** in the command panel to launch the image on the host. The **Python** command runs inside a container started from the same image. See [Install with Docker](/docs/get-started/install#method-3-using-docker) for host setup.
 
-The accuracy and speed results on this page were measured from source installs of earlier commits of the same two pull requests. The image itself passed import and version checks on both architectures; it has not yet been run on GPUs with the model weights.
+The accuracy and speed results on this page come from source builds of [#52593](https://github.com/sgl-project/sglang/pull/52593) with the chat-template detection from [#55910](https://github.com/sgl-project/sglang/pull/55910), measured before v1.0.1.
 
 The target and the DSpark draft are separate Hugging Face repositories:
 
@@ -61,7 +60,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 - **Vision:** a 27-layer vision encoder with 16-pixel patches and 2×2 spatial merging feeds image and video tokens to the language model through a linear projector. Positions use three-axis M-RoPE.
 - **Precision:** language-model weights are FP8 E4M3 in 128×128 blocks; the vision encoder and projector stay in BF16. The checkpoint is about 575 GB in 54 shards.
 - **DSpark draft:** the separate [DSpark checkpoint](https://huggingface.co/inclusionAI/Ling-3.2-flash-dspark) holds three BF16 MLA/MoE draft layers, about 49 GB, described by `dspark_config.json`.
-- **Context:** 262,144 tokens in the checkpoint configuration. The measured recipes serve 131,072.
+- **Context:** 262,144 tokens in the checkpoint configuration. The measured recipes serve 131,072. For a 1M-token context, use the [model card’s YaRN settings](https://huggingface.co/inclusionAI/Ling-3.2-flash#run-inference) with `--json-model-override-args`.
 - **Capabilities:** image, multi-image and video input; reasoning, on by default; structured tool calling and JSON-schema output.
 
 **Checkpoints:** [target](https://huggingface.co/inclusionAI/Ling-3.2-flash), [DSpark draft](https://huggingface.co/inclusionAI/Ling-3.2-flash-dspark). **License:** MIT.

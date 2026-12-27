@@ -1102,9 +1102,6 @@ class HYV4Model(nn.Module):
         tensors["hidden_states"] = first_layer.hc_attn_layer.prepare_input(
             tensors["hidden_states"]
         )
-        mm_input_embeds = tensors.pop("mm_input_embeds", None)
-        if mm_input_embeds is not None:
-            forward_batch.mm_input_embeds = mm_input_embeds
         return first_layer.attn_boundary.from_pp(PPProxyTensors(tensors), forward_batch)
 
     def _to_next_stage(self, hidden_states, forward_batch, topk_share):
@@ -1121,15 +1118,6 @@ class HYV4Model(nn.Module):
                     (0, get_dsa_index_topk(self.config)), dtype=torch.int32
                 )
             proxy.tensors["topk_indices"] = topk_indices
-        # Only the first stage embeds media; the MTP draft on the last stage
-        # reads the target's merged embeddings in its prefill draft extend.
-        spec_algorithm = forward_batch.spec_algorithm
-        if (
-            forward_batch.mm_input_embeds is not None
-            and spec_algorithm is not None
-            and spec_algorithm.is_eagle()
-        ):
-            proxy.tensors["mm_input_embeds"] = forward_batch.mm_input_embeds
         return proxy
 
 
