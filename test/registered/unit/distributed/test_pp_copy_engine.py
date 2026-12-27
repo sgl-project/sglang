@@ -321,6 +321,7 @@ class TestCopyEngineSelection(CustomTestCase):
             ({}, True),
             (dict(disaggregation_mode="null"), False),
             (dict(disaggregation_mode="decode"), False),
+            (dict(backend="auto"), False),
             (dict(backend="nccl"), False),
             (dict(on_cuda=False), False),
             (dict(attn_tp_size=2), False),
