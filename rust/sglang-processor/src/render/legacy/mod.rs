@@ -1,6 +1,5 @@
 //! Native port of Python's `conversation.py` legacy chat templates.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -14,7 +13,7 @@ use dynamo_renderer::OAIChatLikeRequest;
 use serde_json::Value;
 
 use super::thinking::{ThinkingPolicy, fixed_checkpoint_policy, legacy_template_toggle};
-use super::{OneOrMany, TemplateError, requested_thinking};
+use super::{OneOrMany, TemplateError};
 
 mod builtins;
 
@@ -249,7 +248,6 @@ impl LegacyFormatter {
     pub(super) fn render_raw_with_continuation(
         &self,
         body: &Value,
-        default_kwargs: &std::collections::HashMap<String, Value>,
         continuing: bool,
         add_generation_prompt: bool,
     ) -> Result<String, TemplateError> {
@@ -318,20 +316,13 @@ impl LegacyFormatter {
             }
         }
         let continuing = continuing && last_is_assistant;
-        // Python precedence (`protocol.py::normalize_reasoning_inputs` +
-        // `serving_chat.py::_apply_request_defaults`): explicit kwargs (including
-        // null), then request-derived thinking, then server defaults.
-        let enable_thinking = body["chat_template_kwargs"]
-            .get("enable_thinking")
-            .map(Cow::Borrowed)
-            .or_else(|| requested_thinking(body).map(|value| Cow::Owned(Value::Bool(value))))
-            .or_else(|| default_kwargs.get("enable_thinking").map(Cow::Borrowed));
+        // `render_legacy_request` already enforced `may_append_reasoning_prefix`.
         self.finalize_prompt(
             &system_message,
             &mut messages,
             continuing,
             add_generation_prompt,
-            enable_thinking.as_deref(),
+            None,
         )
     }
 
@@ -1694,7 +1685,7 @@ mod tests {
         ));
         let prompt_null = crate::render::TemplateArgsRequest {
             request: &typed,
-            args: null_defaults,
+            args: no_defaults,
             messages: None,
             tools: None,
             add_generation_prompt: None,

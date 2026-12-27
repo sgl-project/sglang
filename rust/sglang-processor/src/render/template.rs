@@ -504,7 +504,7 @@ impl ChatFormatter {
         }
         let add_generation_prompt = input.format().unwrap_or(true);
         legacy
-            .render_raw_with_continuation(body, defaults, continuing, add_generation_prompt)
+            .render_raw_with_continuation(body, continuing, add_generation_prompt)
             .map(|prompt| (RenderedPrompt::text(prompt), String::new()))
     }
 
@@ -512,7 +512,8 @@ impl ChatFormatter {
         match self {
             Self::Legacy(legacy) => legacy.model_hooks,
             Self::HuggingFace {
-                jinja: Some(jinja), ..
+                mode: super::HuggingFaceMode::Strict(jinja),
+                ..
             } => jinja.model_hooks,
             Self::HuggingFace { model_hooks, .. } => *model_hooks,
             Self::MiniMaxM3 { .. } => ModelReasoningHooks::from_model_type(Some("minimax_m3_vl")),
@@ -632,13 +633,14 @@ impl ChatFormatter {
     pub(super) fn text_part_flattening(&self) -> (bool, bool) {
         match self {
             Self::HuggingFace {
-                jinja: Some(jinja), ..
+                mode: super::HuggingFaceMode::Strict(jinja),
+                ..
             } => (
                 jinja.content_parts == Some(false),
                 jinja.model_hooks.flattens_tool_content(),
             ),
             Self::HuggingFace {
-                jinja: None,
+                mode: super::HuggingFaceMode::CompatJinja | super::HuggingFaceMode::EncodingSpec,
                 compat_flatten_text_parts,
                 compat_flatten_tool_content,
                 ..
@@ -1419,6 +1421,7 @@ mod tests {
                 json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}),
                 None,
                 true,
+                super::ChatInput::Chat,
             ),
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message == "parts-list content with an unknown Jinja content format"

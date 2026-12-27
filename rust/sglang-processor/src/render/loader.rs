@@ -490,15 +490,15 @@ impl ChatFormatter {
             message: error.to_string(),
         })?;
         let formatter = PromptFormatter::OAI(Arc::new(WholePrompt(formatter)));
-        let make_hf = |jinja: Option<JinjaTemplate>| {
+        let make_hf = |mode: super::HuggingFaceMode| {
             let developer_errors = DeveloperErrors::probe(&config, &formatter);
             let hooks = super::models::ModelReasoningHooks::from_model_type(model_type);
-            let is_compat = jinja.is_none();
+            let is_compat = !matches!(mode, super::HuggingFaceMode::Strict(_));
             Self::HuggingFace {
                 formatter: formatter.clone(),
                 thinking,
                 developer_errors,
-                jinja,
+                mode,
                 compat_flatten_text_parts: is_compat && content_parts == Some(false),
                 compat_flatten_tool_content: is_compat && hooks.flattens_tool_content(),
                 response_template_parser: false,
@@ -506,7 +506,7 @@ impl ChatFormatter {
             }
         };
         Ok(if !preserve_model_context {
-            make_hf(None)
+            make_hf(super::HuggingFaceMode::EncodingSpec)
         } else if glm53 {
             Self::Glm53 {
                 formatter,
@@ -542,10 +542,12 @@ impl ChatFormatter {
                 message_context,
                 response_template_parser: false,
             }
+        } else if unported_jinja {
+            make_hf(super::HuggingFaceMode::CompatJinja)
         } else {
-            let jinja = (!unported_jinja)
-                .then(|| JinjaTemplate::new(&config, message_context, content_parts, model_type));
-            make_hf(jinja)
+            make_hf(super::HuggingFaceMode::Strict(Box::new(
+                JinjaTemplate::new(&config, message_context, content_parts, model_type),
+            )))
         })
     }
 }
