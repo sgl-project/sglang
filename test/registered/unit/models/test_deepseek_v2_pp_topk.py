@@ -137,6 +137,7 @@ class TestDeepseekV2PPTopK(CustomTestCase):
         backend.dsa_shards_index_k = True
         backend._is_in_breakable_cuda_graph = is_in_breakable_cuda_graph
         backend._prims_ts_prefill_shard_q = prefill_shard_q
+        backend._trtllm_prefill_shard_q = False
         backend.use_mha = False
         producer_counts = backend._dcp_topk_length_buffer(mode, lengths)
         consumer_counts = backend._dcp_topk_length_buffer(

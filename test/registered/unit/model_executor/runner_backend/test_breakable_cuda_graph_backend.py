@@ -12,7 +12,7 @@ from sglang.srt.distributed.parallel_state import _recv_buffer, _split_tensor_di
 from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
     DSAMetadataManagementMixin,
 )
-from sglang.srt.layers.attention.dsa.utils import kv_balanced_row_bounds
+from sglang.srt.layers.attention.dsa.utils import shard_q_row_bounds
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
@@ -192,13 +192,31 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
 
     def test_shard_q_replay_after_replicated_prefill_capture(self):
         """A longer prefix can move this rank's last row past the TP slice."""
+        for impl in ("prims_ts", "trtllm"):
+            with self.subTest(impl=impl):
+                self._check_shard_q_replay(impl)
+
+    def _check_shard_q_replay(self, impl):
         backend = _make_backend()
         dsa = DSAMetadataManagementMixin()
         dsa.dsa_shards_index_k = False
-        dsa._prims_ts_prefill_shard_q = True
+        dsa._prims_ts_prefill_shard_q = impl == "prims_ts"
+        dsa._trtllm_prefill_shard_q = impl == "trtllm"
         dsa._is_in_breakable_cuda_graph = is_in_breakable_cuda_graph
-        dsa.forward_metadata = SimpleNamespace(shard_q_bounds=None)
         key = ShapeKey(size=4096)
+
+        def bounds_for(prefix):
+            return shard_q_row_bounds(
+                torch.tensor([prefix + key.size]),
+                [key.size],
+                key.size,
+                parts=2,
+                top_k=2048,
+                try_even=dsa._trtllm_prefill_shard_q,
+            )
+
+        dsa.forward_metadata = SimpleNamespace(shard_q_bounds=bounds_for(0))
+        self.assertIsNone(dsa.forward_metadata.shard_q_bounds)
 
         def forward():
             proxy = PPProxyTensors(
@@ -215,9 +233,8 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
         # but reuses the captured proxy for the same token bucket.
         with backend.replay_session():
             self._capture(backend, SimpleNamespace(enabled=False), key, forward)
-            bounds = kv_balanced_row_bounds(
-                torch.tensor([16384 + key.size]), [key.size], key.size, parts=2
-            )
+            bounds = bounds_for(16384)
+            self.assertIsNotNone(bounds)
             self.assertGreater(bounds[1], key.size // 2)
             dsa.forward_metadata = SimpleNamespace(shard_q_bounds=bounds)
             with mock.patch.object(backend._graphs[key], "replay"):
