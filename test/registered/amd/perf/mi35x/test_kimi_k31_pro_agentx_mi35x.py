@@ -1,11 +1,11 @@
 """MI35x InferenceX AgentX curve for Kimi-K3.1-Pro MXFP4 with DFlash speculative
 decoding, one point per run.
 
-Runs the point AGENTX_POINT (``tp8-c1``, ``tp8-c4``, ``tp8-dcp8-c8``, ...) of
+Runs the point AGENTX_POINT (``tp8-c1``, ``tp8-c4``, ``tp8-dcp8-c16``, ...) of
 InferenceX's ``kimik3.1-fp4-mi355x-sglang-agentic-dflash`` row against this
 checkout; see ``sglang.test.agentx_common``. The row has two TP8 arms: GPU KV
 with the AMD monokernel at c1 and c4, and DCP8 with HiCache host-DRAM offload
-from c8 to c56. InferenceX runs this row on a Kimi-K3.1 dev image and the
+from c16 to c96. InferenceX runs this row on a Kimi-K3.1 dev image and the
 nightly on the rocm10 CI image, so its published points are a reference, not a
 like-for-like comparison: several env switches the recipe sets come from the
 dev branch and are not read by main. The nightly schedules only tp8-c1: on
