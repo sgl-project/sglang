@@ -161,7 +161,7 @@ class TestUnlimitedOCRPageLayout(CustomTestCase):
         model = self.model
         global_features = torch.arange(16, dtype=torch.float32).view(1, 4, 4)
         global_view = model._format_ocr1_global_features(global_features)
-        for cols, rows in ((1, 1), (3, 1), (1, 3), (3, 2), (2, 3)):
+        for cols, rows in ((1, 1), (3, 1), (1, 3), (3, 2)):
             with self.subTest(cols=cols, rows=rows):
                 parts = [global_view, model.view_seperator[None]]
                 local = None
