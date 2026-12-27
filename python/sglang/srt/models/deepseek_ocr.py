@@ -21,6 +21,7 @@
 
 import copy
 import logging
+import weakref
 from array import array
 from functools import partial
 from typing import Iterable, List, Optional, Set, Tuple, Type, TypeAlias, Union
@@ -412,12 +413,25 @@ def clear_sam_rel_pos_cache() -> None:
 
 
 def _cached_rel_pos(q_size: int, k_size: int, rel_pos: torch.Tensor) -> torch.Tensor:
-    """Cache immutable relative-position tables by storage and geometry."""
-    key = (rel_pos.data_ptr(), tuple(rel_pos.shape), rel_pos.dtype, q_size, k_size)
-    hit = _REL_POS_CACHE.get(key)
-    if hit is None:
-        hit = get_rel_pos(q_size, k_size, rel_pos)
-        _REL_POS_CACHE[key] = hit
+    """Cache relative-position tables per live tensor and weight version."""
+    # data_ptr alone is unsafe: the allocator recycles freed addresses, and
+    # in-place weight updates keep the address while changing the values.
+    key = (
+        rel_pos.device,
+        rel_pos.data_ptr(),
+        tuple(rel_pos.shape),
+        rel_pos.dtype,
+        q_size,
+        k_size,
+    )
+    version = rel_pos._version
+    entry = _REL_POS_CACHE.get(key)
+    if entry is not None and entry[0] == version:
+        return entry[1]
+    hit = get_rel_pos(q_size, k_size, rel_pos)
+    _REL_POS_CACHE[key] = (version, hit)
+    # Evict on tensor death so a recycled address cannot hit a stale table.
+    weakref.finalize(rel_pos, _REL_POS_CACHE.pop, key, None)
     return hit
 
 
