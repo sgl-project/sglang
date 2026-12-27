@@ -1935,15 +1935,12 @@ class IndexerKPool(MultiPlatformOp):
             and is_decode_or_idle
             and self.compress_gate_stream is not None
         )
-        apply_rope = not getattr(self, "skip_rope", False) and (
-            getattr(self, "rope_head_dim", 0) > 0
-        )
         fuse_decode_q = (
             is_cuda()
             and is_decode_or_idle
             and return_indices
-            and not apply_rope
-            and getattr(self, "head_dim", 0) == 128
+            and (self.skip_rope or self.rope_head_dim <= 0)
+            and self.head_dim == 128
             and self.block_size == 128
             and x.dtype == torch.bfloat16
             and q_lora.dtype == torch.bfloat16
