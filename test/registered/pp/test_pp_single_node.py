@@ -1,3 +1,14 @@
+"""
+Usage:
+python3 -m unittest test_pp_single_node.TestPPAccuracy.test_gsm8k
+python3 -m unittest test_pp_single_node.TestDPAttentionDP2PP2.test_gsm8k
+python3 -m unittest test_pp_single_node.TestGemma4PPAccuracy.test_gsm8k
+python3 -m unittest test_pp_single_node.TestGemma4PPAccuracy.test_mmmu
+python3 -m unittest test_pp_single_node.TestGemma4PLEPPAccuracy.test_gsm8k
+python3 -m unittest test_pp_single_node.TestPPMixedChunk.test_gsm8k
+python3 -m unittest test_pp_single_node.TestFixedBugs.test_chunked_prefill_with_small_bs
+"""
+
 import time
 import unittest
 from types import SimpleNamespace

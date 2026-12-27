@@ -1,3 +1,13 @@
+"""
+Usage:
+python3 -m unittest test_pp_single_node_extra.TestQwenVLPPAccuracy.test_gsm8k
+python3 -m unittest test_pp_single_node_extra.TestQwenPPAccuracy.test_pp_consistency
+python3 -m unittest test_pp_single_node_extra.TestQwenPPTieWeightsAccuracy.test_pp_consistency
+python3 -m unittest test_pp_single_node_extra.TestQwenMoePPAccuracy.test_pp_consistency
+python3 -m unittest test_pp_single_node_extra.TestQwen35PPAccuracy.test_pp_consistency
+python3 -m unittest test_pp_single_node_extra.TestGLM41VPPAccuracy.test_mmmu
+"""
+
 import time
 import unittest
 
@@ -107,7 +117,7 @@ class TestQwenMoePPAccuracy(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.base_url = DEFAULT_URL_FOR_TEST
-        cls.model_name = "Qwen/Qwen3-30B-A3B"
+        cls.model_name = "Qwen/Qwen3-30B-A3B"  # replace with your Qwen Model if needed
 
     def run_gsm8k_test(self, pp_size):
         process = popen_launch_server(
