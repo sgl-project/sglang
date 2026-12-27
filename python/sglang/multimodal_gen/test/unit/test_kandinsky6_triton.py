@@ -8,7 +8,6 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
-    apply_matrix_rope,
     can_use_linear_gelu,
     residual_gate_fp32,
 )
@@ -24,6 +23,7 @@ from sglang.multimodal_gen.runtime.models.dits.kandinsky6 import (
     Kandinsky6FeedForward,
     Kandinsky6RoPE1D,
     Kandinsky6RoPE3D,
+    _apply_rotary,
     _extract_cos_sin,
 )
 
@@ -58,6 +58,7 @@ def test_kandinsky6_grad_and_layout_guards():
     "batch,seq,heads,head_dim", [(1, 64, 32, 128), (2, 37, 12, 128), (1, 23, 16, 64)]
 )
 @pytest.mark.parametrize("use_rope", [True, False])
+@torch.no_grad()
 def test_kandinsky6_head_rmsnorm_rope_matches_fp64_and_ref(
     batch, seq, heads, head_dim, use_rope
 ):
@@ -85,7 +86,7 @@ def test_kandinsky6_head_rmsnorm_rope_matches_fp64_and_ref(
         cd, sd = cos.double().unsqueeze(2), sin.double().unsqueeze(2)
         ye, yo = yd[..., 0::2], yd[..., 1::2]
         oracle = torch.stack([ye * cd - yo * sd, ye * sd + yo * cd], dim=-1).flatten(-2)
-        ref = apply_matrix_rope(
+        ref = _apply_rotary(
             F.rms_norm(x.float(), (head_dim,), w.float(), _FP32_EPS),
             rope_mat,
             torch.bfloat16,
@@ -96,9 +97,8 @@ def test_kandinsky6_head_rmsnorm_rope_matches_fp64_and_ref(
             torch.bfloat16
         )
 
-    with torch.no_grad():
-        out = x.clone()
-        kandinsky6_head_rmsnorm_rope_(out, w, cos, sin, _FP32_EPS)
+    out = x.clone()
+    kandinsky6_head_rmsnorm_rope_(out, w, cos, sin, _FP32_EPS)
 
     rms_trit = (out.double() - oracle).pow(2).mean().sqrt().item()
     rms_ref = (ref.double() - oracle).pow(2).mean().sqrt().item()
