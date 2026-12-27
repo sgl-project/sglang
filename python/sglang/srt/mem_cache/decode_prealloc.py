@@ -92,8 +92,8 @@ class RunningCredit(msgspec.Struct, frozen=True):
 class DecodeLoad(msgspec.Struct, kw_only=True):
     """Queue membership and stable request costs for a budget read.
 
-    Only landed host transfers reuse this view. Their active count advances
-    after each promotion. Pool availability and eviction credit stay live.
+    A receive scan or host promotion pass can reuse these costs while updating
+    active and restore_tokens. Pool availability and eviction credit stay live.
     """
 
     active: int
