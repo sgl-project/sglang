@@ -125,6 +125,22 @@ class ForwardingClassTest(CustomTestCase):
                 )
                 self.assertEqual(plan, {})
 
+    def test_only_the_sglang_pynccl_is_left_out(self):
+        source = "class PyNcclCommunicator:\n    def all_reduce(self, inp):\n        pass\n"
+        aiter_comms = "aiter/dist/device_communicators"
+        with tempfile.TemporaryDirectory() as tmp:
+            for comms, module in (
+                (SGLANG_COMMS, "pynccl"),
+                (aiter_comms, "communicator_pynccl"),
+            ):
+                (Path(tmp) / comms).mkdir(parents=True)
+                (Path(tmp) / comms / f"{module}.py").write_text(source)
+            plan, _, _, _ = backend_plan(scan_aiter(tmp), scan_sglang(tmp), "FP")
+        self.assertEqual(
+            list(plan),
+            ["aiter.dist.device_communicators.communicator_pynccl.PyNcclCommunicator"],
+        )
+
     def test_the_csv_row_is_planned(self):
         with tempfile.TemporaryDirectory() as tmp:
             sglang = self.scan(tmp)

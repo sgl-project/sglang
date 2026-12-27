@@ -60,8 +60,12 @@ SCAN_DIRS: Tuple[str, ...] = (
     "sglang/srt/distributed/device_communicators",
 )
 
+# An entry with dots is the full name of one class, for a name that two packages share.
 SKIP_CLASSES = frozenset(
     {
+        # The same out-of-place ncclAllReduce as AITER's PyNcclCommunicator, which competes: timing both
+        # lets noise pick the champion and makes a server open two RCCL communicators.
+        "sglang.srt.distributed.device_communicators.pynccl.PyNcclCommunicator",
         "FlyDSLQuickAllReduce",  # wrapper around ops.flydsl.quick_allreduce.FlyQuickAllReduce
         "CudaCommunicator",  # dispatcher: calls the first of the other AITER classes that accepts
         "DeviceCommunicatorBase",  # base class of CudaCommunicator, plain torch.distributed
@@ -123,6 +127,26 @@ CONSTRUCT_PARAM_VAL: Dict[str, Callable[[ProcessGroup, torch.device, str], Any]]
     "enable_register_for_capturing": lambda group, device, algorithm: (
         _capture_register_enabled()
     ),
+}
+
+def _tlx_blocker(group: ProcessGroup, device: torch.device) -> str:
+    """Why ``TlxAllReduce`` cannot run on ``group``, or ``""``. Collective, the same answer on every rank.
+
+    The class does not check this itself; ``maybe_create_tlx_all_reduce`` does it for the server. A Triton that
+    drops the spin loops of its barriers still launches the kernel, but unsynchronized.
+    """
+    from sglang.kernels.ops.communication import tlx
+    from sglang.srt.distributed.device_communicators import tlx_all_reduce
+
+    world_size = dist.get_world_size(group=group)
+    if world_size not in tlx.ONE_STAGE_ALL_REDUCE_WORLD_SIZES:
+        return f"no kernel for {world_size} ranks"
+    return "; ".join(tlx_all_reduce._group_blockers(group, device, _tlx_max_bytes()))
+
+
+# Checks ``open_backend`` runs before building a class that does not refuse an unsupported setup itself, by full name.
+OPEN_BLOCKERS: Dict[str, Callable[[ProcessGroup, torch.device], str]] = {
+    "sglang.srt.distributed.device_communicators.tlx_all_reduce.TlxAllReduce": _tlx_blocker,
 }
 
 # Default mapping from callable all-reduce method name to its ``AllReduceBackend`` adapter class.
@@ -563,11 +587,14 @@ def open_backend(
     why = ""
     with _temporary_env(adapter_cls.env(params)):
         try:
-            module_name, _, class_name = qualname.rpartition(".")
-            cls = getattr(importlib.import_module(module_name), class_name)
-            comm = _construct(cls, group, device, algorithm)
-            backend = adapter_cls(comm, params)
-            why = adapter_cls.unavailable_reason(comm)
+            blocker = OPEN_BLOCKERS.get(qualname)
+            why = blocker(group, device) if blocker is not None else ""
+            if not why:
+                module_name, _, class_name = qualname.rpartition(".")
+                cls = getattr(importlib.import_module(module_name), class_name)
+                comm = _construct(cls, group, device, algorithm)
+                backend = adapter_cls(comm, params)
+                why = adapter_cls.unavailable_reason(comm)
         except Exception as error:
             why = f"{type(error).__name__}: {error}"
     if not agree(not why, group) or backend is None:

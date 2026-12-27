@@ -9,7 +9,7 @@ The tuner times every all-reduce backend it can build, a communicator class from
 | `round.py` | One round: every backend in every mode, once, each in its own `torchrun`, in a random order. It also owns what the others share: the common options, the layout of the raw results, the `.meta.json` and `notes.jsonl`. |
 | `all_reduce_backends.py` | Common `AllReduceBackend` interface and the seven family adapters (`CustomARBackend`, `QuickARBackend`, `AiterOpsFlydsl`, `FlyDSLBackend`, `PcieIpcBackend`, `PlainARBackend`, `LamportARBackend`), plus `open_backend()`. |
 | `all_reduce_worker.py` | One `torchrun`, one rank per GPU. Opens one backend via `all_reduce_backends.py`, times it at every size, measures its precision and writes one CSV. |
-| `summary_round.py` | Pools the rounds (stdlib only, no `pandas`), takes the last arrival of every call and writes `summary_<mode>.csv` and `summary_<mode>.json` (`metadata`, `champions_by_size`, `notes`). |
+| `summary_round.py` | Pools the rounds (stdlib only, no `pandas`), takes the last arrival of every call and writes `summary_<mode>.csv` and `summary_<mode>.json` (`metadata`, `champions_by_size`, `openers`, `notes`). |
 
 Everything one sweep writes goes into one directory, `--output-dir` with the time the sweep started:
 
@@ -118,7 +118,7 @@ The CSV has one row per class, with these columns:
 | --- | --- |
 | `planned` | The class has a collective method and competes. The scan reads source only, so it does not know whether the class can be constructed. |
 | `skipped` | Named in `--skip`. The `reason` column says why. |
-| `left out` | The class offers regimes, not `--qr-quant`, and no lossless default. It does not selected compete at this quant. |
+| `left out` | The class offers regimes, not `--qr-quant`, and no lossless default. It does not compete at this quant. |
 | `not opened` | The class defines no collective method to call. |
 
 ### Who is selected at `--qr-quant`
@@ -222,7 +222,7 @@ A champion that won past the cap is only usable if the server's cap is raised to
 
 ### The tuner: `all_reduce_tuner.py` and one round: `round.py`
 
-Run it inside the container, on the GPUs of a node where no server is running. Before it scans or creates the output directory, both `all_reduce_tuner.py` and `round.py` check the GPU architecture and stop with `NotImplementedError` unless it is `gfx942` or `gfx950`. Three rounds of the 34 sizes above in graph mode, then the summary:
+Run it inside the container, on the GPUs of a node where no server is running. Before it scans or creates the output directory, both `all_reduce_tuner.py` and `round.py` check the GPU architecture and stop with `NotImplementedError` unless it is `gfx942` or `gfx950`. Four rounds of the 34 sizes above in graph and eager modes, then the summary:
 
 ```bash
 cd /workspace/sglang/python
@@ -233,7 +233,7 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --skip aiter.ops.flydsl.quick_allreduce.QuickAllReduceInt4 \
   --aiter-dir /sgl-workspace/aiter \
   --sglang-dir /sgl-workspace/sglang/python \
-  --modes graph eager\
+  --modes graph eager \
   --n-rounds 4 \
   --n-iter 256 \
   --allow-lossy \
@@ -255,9 +255,13 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --output-dir /workspace/tune_tp8_test
 ```
 
-**Why dispatchers and wrappers are left out.** Three AITER classes are never timed (`SKIP_CLASSES` in `all_reduce_backends.py`), because none of them is a kernel of its own. `CudaCommunicator` is the dispatcher that owns the others: its `all_reduce` takes the first of Gluon, quick reduce, custom all-reduce, symmetric memory and pynccl whose gate accepts the tensor. `DeviceCommunicatorBase` is its base class, whose `all_reduce` is plain `torch.distributed.all_reduce` on the device group, so it times the same RCCL transport the two `PyNcclCommunicator` entries already cover, through one more layer of PyTorch. Left in, the dispatcher wins the sizes where the stock order is already the best choice, and the table then names "whatever the order picks" instead of a kernel: a champion the server cannot improve on, and a row that hides which kernel actually ran. Skipping both makes every row a named kernel, which is what a table meant for the server should hold.
+**Why dispatchers and wrappers are left out.** Three AITER classes are never timed (`SKIP_CLASSES` in `all_reduce_backends.py`), because none of them is a kernel of its own. `CudaCommunicator` is the dispatcher that owns the others: its `all_reduce` takes the first of Gluon, quick reduce, custom all-reduce, symmetric memory and pynccl whose gate accepts the tensor. `DeviceCommunicatorBase` is its base class, whose `all_reduce` is plain `torch.distributed.all_reduce` on the device group, so it times the same RCCL transport the `PyNcclCommunicator` entry already covers, through one more layer of PyTorch. Left in, the dispatcher wins the sizes where the stock order is already the best choice, and the table then names "whatever the order picks" instead of a kernel: a champion the server cannot improve on, and a row that hides which kernel actually ran. Skipping both makes every row a named kernel, which is what a table meant for the server should hold.
 
 `FlyDSLQuickAllReduce` is the third. The example above also skips `QuickAllReduceInt4` by name. Both reach `FlyQuickAllReduce`, so at one algorithm and one codec the three time the same binary to within 0.2% and the champion flips between them for no reason. `QuickAllReduceInt4` only changes two defaults for vLLM, and `FlyDSLQuickAllReduce` adds the policy's schedule choice and a floor on top of the engine. Keeping the engine alone leaves one FlyDSL row per size.
+
+SGLang's `PyNcclCommunicator` is skipped by its full name, because AITER has a class of the same name that stays in. Both make the same out-of-place `ncclAllReduce` call in RCCL, so timing both lets noise pick between them, and a table that names both makes a server open two RCCL communicators for one kernel. A sweep without `--aiter-dir` therefore has no PyNccl row.
+
+`TlxAllReduce` is scanned but opens only where its kernel is safe: gfx950, all ranks on one node, 2, 4 or 8 ranks, and a Triton that keeps volatile spin loops (uTLX 3.9.0.post8 or later, or fbtriton). Stock Triton 3.9.0 compiles away the loops its barriers wait in. The kernel still runs there, but without synchronization, so its timing is too fast and its result can be wrong.
 
 `CustomAllReduceV2` stays in: it chooses between its own kernels and does not call another class of the table. To time a skipped class anyway, for example to ask whether a single kernel beats the stock order, take it out of `SKIP_CLASSES`.
 
@@ -395,7 +399,7 @@ flowchart TD
       quant["quant: AiterOpsFlydsl<br/>min_bytes floor, preload(), empty_like out"]
       fly["fly: FlyDSLBackend<br/>env: AITER_FLY_AR=1, fly_ar()"]
       pcie["pcie: PcieIpcBackend<br/>view(1, -1) / view(-1)"]
-      plain["plain / outplace: PlainARBackend<br/>all_reduce / outplace_all_reduce"]
+      plain["plain / outplace: PlainARBackend<br/>should_all_reduce, all_reduce / outplace_all_reduce (incl. TlxAllReduce)"]
       lamport["lamport: LamportARBackend<br/>should_lamport_ar, lamport_all_reduce"]
     end
     lookup -.-> ADAPTERS
@@ -550,7 +554,7 @@ flowchart TD
     excl --> write(["write summary_<mode>.csv and summary_<mode>.json (metadata, champions_by_size, openers, notes)"])
 ```
 
-For every CSV, size and call it takes the last arrival, `(max(t1) - max(t0)) / calls` over the ranks in microseconds per all-reduce, where `calls` is 1 in eager mode and the `ingraph_calls` of the meta file in graph mode. `summary_<mode>.csv` has the median and p90 over the calls and rounds of each backend and size, with `n_rounds`, `n_calls`, the worst `precision_error`, `median_error` over `(rank, round)`, and `lossy`. `summary_<mode>.json` holds `metadata` (`timestamp`, `mode`, `architecture`, `partition`, `tp_size`, `aiter_pin`, `sglang_pin`, `qr_env`, `allow_lossy`), `champions_by_size` (`size`, `champion`, `runner_up`, `timing_champion`, `timing_runner_up`, `median_error_champion`, `median_error_runner_up`, `gain_pct`), and `notes`. A lossy backend, such as `<class>@INT4` from a sweep at `--qr-quant INT4`, is left out of `champions_by_size` unless `--allow-lossy` is passed, and is printed under the table with how often it beat the champion anyway.
+For every CSV, size and call it takes the last arrival, `(max(t1) - max(t0)) / calls` over the ranks in microseconds per all-reduce, where `calls` is 1 in eager mode and the `ingraph_calls` of the meta file in graph mode. `summary_<mode>.csv` has the median and p90 over the calls and rounds of each backend and size, with `n_rounds`, `n_calls`, the worst `precision_error`, `median_error` over `(rank, round)`, and `lossy`. `summary_<mode>.json` holds `metadata` (`timestamp`, `mode`, `architecture`, `partition`, `tp_size`, `aiter_pin`, `sglang_pin`, `qr_env`, `fly_algorithm`, `allow_lossy`), `champions_by_size` (`size`, `champion`, `runner_up`, `timing_champion`, `timing_runner_up`, `median_error_champion`, `median_error_runner_up`, `gain_pct`), `openers` (per-champion constructor parameters for the server), and `notes`. A lossy backend, such as `<class>@INT4` from a sweep at `--qr-quant INT4`, is left out of `champions_by_size` unless `--allow-lossy` is passed, and is printed under the table with how often it beat the champion anyway.
 
 | Option | Meaning |
 | --- | --- |
