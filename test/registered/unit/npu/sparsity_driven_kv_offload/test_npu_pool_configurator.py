@@ -28,6 +28,9 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         from sglang.srt.mem_cache.kv_cache_configurator import (
             pool_sizing as pool_configurator,
         )
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            sizing_helpers,
+        )
 
         _publish_config(
             self,
@@ -68,9 +71,9 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         # Its existing all-layers policy remains independent of target sharing.
         with (
             mock_cpu_env(kv_size=2),
-            patch.object(pool_configurator, "_is_npu", True),
+            patch.object(sizing_helpers, "_is_npu", True),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._should_elide_dsa_index_k",
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.should_elide_dsa_index_k",
                 return_value=True,
             ),
             patch(
@@ -138,7 +141,8 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 return_value=True,
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing._is_npu", True
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._is_npu",
+                True,
             ),
             patch(
                 "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_fused_sparse_kv_offload_enabled",
@@ -153,7 +157,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 wraps=get_sparse_kv_budget,
             ) as mock_sparse_budget,
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._should_elide_dsa_index_k",
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.should_elide_dsa_index_k",
                 return_value=True,
             ),
             patch(
@@ -266,7 +270,8 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 return_value=True,
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing._is_npu", True
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._is_npu",
+                True,
             ),
             patch(
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
@@ -368,10 +373,11 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 return_value=True,
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing._is_npu", True
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._is_npu",
+                True,
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._should_elide_dsa_index_k",
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.should_elide_dsa_index_k",
                 return_value=True,
             ),
             patch(
@@ -512,7 +518,8 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 return_value=True,
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing._is_npu", True
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._is_npu",
+                True,
             ),
             patch(
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",

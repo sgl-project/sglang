@@ -910,6 +910,9 @@ class TestEagleConfigurator(CustomTestCase):
         from sglang.srt.mem_cache.kv_cache_configurator import (
             pool_sizing as pool_configurator,
         )
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            sizing_helpers,
+        )
 
         num_layers = 78
         draft_num_layers = 1
@@ -924,7 +927,7 @@ class TestEagleConfigurator(CustomTestCase):
 
         with (
             get_parallel().override(attn_tp_size=1, attn_cp_size=1),
-            patch.object(pool_configurator, "_is_npu", True),
+            patch.object(sizing_helpers, "_is_npu", True),
         ):
             cfg = pool_configurator.create_memory_pool_configurator(mr)
 
@@ -1045,11 +1048,12 @@ class TestDflashDraftKvBudget(CustomTestCase):
         import torch
 
         from sglang.srt.environ import envs
-        from sglang.srt.mem_cache import kv_cache_configurator, memory_pool
+        from sglang.srt.mem_cache import memory_pool
+        from sglang.srt.mem_cache.kv_cache_configurator import sizing_helpers
 
         with (
             envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.override(True),
-            patch.object(kv_cache_configurator, "_is_hip", True),
+            patch.object(sizing_helpers, "_is_hip", True),
             patch.object(memory_pool, "is_hip", return_value=True),
         ):
             cfg = replace(

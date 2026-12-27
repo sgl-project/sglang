@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -26,50 +25,15 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils.device import is_hip, is_npu
 
 if TYPE_CHECKING:
-    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+    from sglang.srt.mem_cache.kv_cache_configurator.configurator import (
+        KVCacheConfigurator,
+    )
 
 _is_hip = is_hip()
 _is_npu = is_npu()
 
 
-@dataclass
-class MemoryPoolConfig:
-    """Resolved memory pool config, shared between target and draft workers."""
-
-    max_total_num_tokens: int
-    max_running_requests: Optional[int] = None
-    full_max_total_num_tokens: Optional[int] = None
-    swa_max_total_num_tokens: Optional[int] = None
-    unified_memory_pool_bytes: Optional[int] = None
-
-    # DSV4 compressed-attention pool sizes (target only; draft workers leave at 0).
-    c4_max_total_num_tokens: int = 0
-    c128_max_total_num_tokens: int = 0
-    c4_state_pool_size: int = 0
-    c128_state_pool_size: int = 0
-
-    mem_fraction_static: Optional[float] = None
-
-    # Unified pool only: the profiled byte budget the buffer is sized from,
-    # instead of re-summing token counts; None when a user token cap is the budget.
-    unified_total_bytes: Optional[int] = None
-
-    # The target priced a compact DFLASH draft pool per sliding-window token: the
-    # draft pool holds swa_max_total_num_tokens rows indexed by the target's SWA ids.
-    dflash_draft_follows_swa: bool = False
-    # Live owner-token ceiling (user or PP), distinct from the arena's share.
-    # None allows token KV to borrow unused state/window capacity.
-    unified_full_cap_tokens: Optional[int] = None
-
-    def __post_init__(self):
-        if self.max_total_num_tokens <= 0:
-            msg = "Not enough memory. Please try to increase --mem-fraction-static."
-            if self.mem_fraction_static is not None:
-                msg += f" Current value: mem_fraction_static={self.mem_fraction_static}"
-            raise RuntimeError(msg)
-
-
-def _should_elide_dsa_index_k(
+def should_elide_dsa_index_k(
     *, is_draft_worker: bool, kv_cache_dtype: torch.dtype | None = None
 ) -> bool:
     """Shared-topk layers get a 0-row index-K buffer; HiCache, PD and the direct linker skip them."""
@@ -113,14 +77,14 @@ def _should_elide_dsa_index_k(
     )
 
 
-def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
+def should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
     # HiSparse, unified-key HiCache, and the direct external linker copy every
     # latent layer, so they keep the consumers' latent buffers even where index
     # keys are elided.
     memory_config = get_memory()
     disagg = get_disagg()
     return (
-        _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
+        should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
         and not memory_config.enable_hisparse
         and memory_config.hicache_storage_key_scheme != "unified"
         and not memory_config.enable_unified_cache_external_linker
@@ -150,7 +114,7 @@ def dsa_shared_kv_layer_flags(kvc: KVCacheConfigurator) -> Optional[list[bool]]:
 
     hf_config = kvc.model_config.hf_config
     if (
-        not _should_elide_dsa_shared_kv(is_draft_worker=kvc.is_draft_worker)
+        not should_elide_dsa_shared_kv(is_draft_worker=kvc.is_draft_worker)
         or not selects_dsa_kv_pool(kvc)
         or get_glm_dsa_cp_layer_shard_info(kvc)[0] is not None
     ):

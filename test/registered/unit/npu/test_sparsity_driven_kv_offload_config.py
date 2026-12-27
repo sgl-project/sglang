@@ -339,7 +339,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                 return_value=True,
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._should_elide_dsa_index_k",
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.should_elide_dsa_index_k",
                 return_value=True,
             ),
         ):
@@ -367,7 +367,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                 return_value=True,
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._should_elide_dsa_index_k",
+                "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.should_elide_dsa_index_k",
                 return_value=False,
             ) as should_elide,
         ):
@@ -451,9 +451,6 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
             patch(
                 "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config.is_npu",
                 return_value=True,
-            ),
-            patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing._is_npu", True
             ),
             patch(
                 "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._is_npu",

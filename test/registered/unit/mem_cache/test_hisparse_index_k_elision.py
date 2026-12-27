@@ -11,10 +11,12 @@ import pytest
 import torch
 
 from sglang.srt.arg_groups.hisparse_hook import HISPARSE_VALIDATED_SPEC_ALGORITHMS
-from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.kv_cache_configurator import (
     DefaultPoolConfigurator,
+)
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
+from sglang.srt.mem_cache.kv_cache_configurator import (
     sizing_helpers,
 )
 from sglang.srt.runtime_context import get_context
@@ -91,7 +93,6 @@ def test_pp_pool_mask_allocation_and_budget(start, end, ratio, shared):
             ),
         )
         with (
-            patch.object(kcc, "_is_npu", False),
             patch.object(sizing_helpers, "_is_npu", False),
             patch.object(
                 sizing_helpers, "calculate_mla_kv_cache_dim", return_value=656
@@ -142,7 +143,7 @@ def test_speculative_and_draft_paths_remain_dense(algorithm, draft):
         ),
         patch.object(sizing_helpers, "_is_npu", False),
     ):
-        assert kcc._should_elide_dsa_index_k(is_draft_worker=draft) == (
+        assert sizing_helpers.should_elide_dsa_index_k(is_draft_worker=draft) == (
             algorithm is None and not draft
         )
 
@@ -160,8 +161,10 @@ def test_external_linker_elides_index_k_only_outside_pp(pp_size):
         ),
         patch.object(sizing_helpers, "_is_npu", False),
     ):
-        assert kcc._should_elide_dsa_index_k(is_draft_worker=False) == (pp_size == 1)
-        assert not kcc._should_elide_dsa_shared_kv(is_draft_worker=False)
+        assert sizing_helpers.should_elide_dsa_index_k(is_draft_worker=False) == (
+            pp_size == 1
+        )
+        assert not sizing_helpers.should_elide_dsa_shared_kv(is_draft_worker=False)
 
 
 def test_external_linker_keeps_packed_draft_index_k_dense():
@@ -175,7 +178,7 @@ def test_external_linker_keeps_packed_draft_index_k_dense():
         ),
         patch.object(sizing_helpers, "_is_npu", False),
     ):
-        assert not kcc._should_elide_dsa_index_k(is_draft_worker=False)
+        assert not sizing_helpers.should_elide_dsa_index_k(is_draft_worker=False)
 
 
 if __name__ == "__main__":

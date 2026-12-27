@@ -48,11 +48,13 @@ try:
     )
     from sglang.srt.layers.attention.dsa import dsa_npu_indexer
     from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
-    from sglang.srt.mem_cache import kv_cache_configurator
     from sglang.srt.mem_cache.kv_cache_configurator import (
         DefaultPoolConfigurator,
         KVCacheConfigurator,
         calculate_mla_kv_cache_dim,
+    )
+    from sglang.srt.mem_cache.kv_cache_configurator import (
+        configurator as kv_cache_configurator,
     )
     from sglang.srt.mem_cache.kv_cache_configurator import (
         pool_sizing as pool_configurator,
@@ -528,8 +530,6 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         )
         with (
             get_context().override_server_args(page_size=4),
-            patch.object(kv_cache_configurator, "_is_npu", True),
-            patch.object(kv_cache_configurator, "_is_hip", False),
             patch.object(sizing_helpers, "_is_npu", True),
             patch.object(sizing_helpers, "_is_hip", False),
             patch.object(
@@ -537,7 +537,7 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
             ),
             patch.object(sizing_helpers, "is_deepseek_dsa", return_value=is_dsa_model),
             patch.object(
-                sizing_helpers, "_should_elide_dsa_index_k", return_value=False
+                sizing_helpers, "should_elide_dsa_index_k", return_value=False
             ),
             patch.object(
                 kv_cache_configurator,
@@ -871,7 +871,7 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
         )
         with (
             get_context().override_server_args(enable_hisparse=False),
-            patch.object(pool_configurator, "_is_npu", True),
+            patch.object(sizing_helpers, "_is_npu", True),
             patch.object(
                 pool_configurator, "get_dsa_index_head_dim", return_value=INDEX_HEAD_DIM
             ),

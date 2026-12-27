@@ -85,7 +85,7 @@ class TestNpuDsv41SwaPrefixTails(CustomTestCase):
             layer_info=SimpleNamespace(start_layer=0, end_layer=len(ratios)),
         )
         with patch(
-            "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing._is_npu", True
+            "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._is_npu", True
         ):
             planner = create_memory_pool_configurator(kvc)
             if available_bytes is None:

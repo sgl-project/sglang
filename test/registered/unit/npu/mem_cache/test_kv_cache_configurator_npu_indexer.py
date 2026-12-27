@@ -12,7 +12,7 @@ from sglang.srt.hardware_backend.npu import memory_pool_npu
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
     _quantize_npu_indexer_activation,
 )
-from sglang.srt.mem_cache import kv_cache_configurator as kcc
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
 from sglang.srt.mem_cache.kv_cache_dtype import (
     QUANT_MODE_MXFP8,
     QUANT_MODE_TOKEN_FP8,
@@ -63,7 +63,6 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
                 get_parallel().override(attn_dcp_rank=0),
                 envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.override(not prefill),
                 envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.override(not prefill),
-                patch.object(kcc, "_is_npu", True),
                 patch.object(kcc.sizing_helpers, "_is_npu", True),
                 patch(
                     "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
@@ -199,13 +198,13 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
                             pp_size=pp, attn_dcp_size=dcp
                         )
                         self.assertEqual(
-                            kcc._should_elide_dsa_index_k(
+                            kcc.sizing_helpers.should_elide_dsa_index_k(
                                 is_draft_worker=False, kv_cache_dtype=dtype
                             ),
                             compact,
                         )
                         self.assertFalse(
-                            kcc._should_elide_dsa_index_k(
+                            kcc.sizing_helpers.should_elide_dsa_index_k(
                                 is_draft_worker=True, kv_cache_dtype=dtype
                             )
                         )
@@ -254,7 +253,7 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
                 ),
             ),
             patch.object(
-                kcc.sizing_helpers, "_should_elide_dsa_index_k", return_value=True
+                kcc.sizing_helpers, "should_elide_dsa_index_k", return_value=True
             ),
             patch.object(
                 kcc,
@@ -318,10 +317,10 @@ class TestNPUIndexerMemorySizing(CustomTestCase):
                     is_draft_worker=False,
                 )
                 with (
-                    patch.object(pc, "_is_npu", True),
+                    patch.object(kcc.sizing_helpers, "_is_npu", True),
                     patch.object(
                         kcc.sizing_helpers,
-                        "_should_elide_dsa_index_k",
+                        "should_elide_dsa_index_k",
                         return_value=False,
                     ),
                     patch.object(
