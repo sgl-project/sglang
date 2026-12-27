@@ -24,12 +24,20 @@ from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ShutdownReq,
     UnmergeLoraWeightsReq,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    sync_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     GenerationResult,
     format_lora_message,
     map_request_outputs,
     prepare_request,
     save_outputs,
+)
+from sglang.multimodal_gen.runtime.observability.logging import (
+    globally_suppress_loggers,
+    log_batch_completion,
+    log_generation_timer,
 )
 from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
     init_diffusion_tracing,
@@ -44,20 +52,12 @@ from sglang.multimodal_gen.runtime.platforms.plugins import apply_plugin_hooks
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     select_output_rollout_trajectory,
 )
-from sglang.multimodal_gen.runtime.scheduler_client import sync_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.device_errors import (
     DiffusionRuntimeError,
     is_unrecoverable_device_error,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    GREEN,
-    RESET,
-    globally_suppress_loggers,
-    init_logger,
-    log_batch_completion,
-    log_generation_timer,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import GREEN, RESET, init_logger
 from sglang.multimodal_gen.runtime.warmup.server import (
     run_sync_client_warmup,
     should_run_explicit_client_warmup,
@@ -196,7 +196,9 @@ class DiffGenerator:
     ) -> list[mp.Process]:
         """Check if a local server is running; if not, start it and return the process handles."""
         # Not module scope: launch_server pulls in the whole worker graph.
-        from sglang.multimodal_gen.runtime.launch_server import launch_server
+        from sglang.multimodal_gen.runtime.entrypoints.launch_server import (
+            launch_server,
+        )
 
         # First, we need a client to test the server. Initialize it temporarily.
         sync_scheduler_client.initialize(self.server_args)

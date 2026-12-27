@@ -15,6 +15,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import aiohttp
+import msgspec
 import numpy as np
 import torch
 import uvicorn
@@ -25,6 +26,11 @@ from fastapi import FastAPI
 from fastapi.responses import Response
 from transformers import PretrainedConfig
 
+from sglang.srt.disaggregation.encoder.wire import (
+    decode_embedding_metadata,
+    encode_embedding_metadata,
+)
+from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_processor
@@ -56,7 +62,6 @@ from sglang.srt.runtime_context import (
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.srt.utils.media_collectives import gather_errors
-from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 from sglang.srt.utils.network import (
     NetworkAddress,
     get_local_ip_auto,
@@ -478,8 +483,7 @@ class EmbeddingData:
             self.shape = embedding_shape
         else:
             self.shape = list(embedding.shape) if embedding is not None else None
-        # Encoder-side mooncake MR for `embedding`. Underscored so
-        # copy_without_embedding drops this process-local address.
+        # encoder-side Mooncake registration stays local
         self._mr_ptr: Optional[int] = None
         self.error_msg = error_msg
         self.error_code = int(error_code) if error_code is not None else None
@@ -498,68 +502,28 @@ class EmbeddingData:
         return f"EmbeddingData(req_id={self.req_id}, num_parts={self.num_parts}, part_idx={self.part_idx}) error_msg={self.error_msg}"
 
     def encode_metadata(self) -> bytes:
-        fields = vars(self.copy_without_embedding()).copy()
-        del fields["embedding"], fields["_mr_ptr"]
-        return encode_media(fields)
+        return encode_embedding_metadata(vars(self))
 
     @classmethod
     def decode_metadata(cls, payload):
-        fields = MediaDecoder((Modality,)).decode(payload)
-        required = {
-            "req_id",
-            "num_parts",
-            "part_idx",
-            "grid_dim",
-            "modality",
-            "dtype",
-            "shape",
-            "error_msg",
-            "error_code",
-        }
-        if type(fields) is not dict or not required <= fields.keys() <= {
-            *required,
-            "send_time",
-            *_GENERAL_VIDEO_META_ATTRS,
-            *_GENERAL_IMAGE_META_ATTRS,
-            *_MIMO_VIDEO_AUDIO_META_ATTRS,
-        }:
-            raise ValueError("Unexpected embedding metadata")
-        parts, index = fields["num_parts"], fields["part_idx"]
-        if (
-            type(parts) is not int
-            or type(index) is not int
-            or not 0 <= index < parts
-            or not isinstance(fields["modality"], Modality)
-            or type(fields["req_id"]) is not str
-        ):
-            raise ValueError("Invalid embedding part")
-        shape = fields.pop("shape")
-        if fields["error_msg"] is None and (
-            not isinstance(shape, (list, tuple))
-            or len(shape) != 2
-            or any(type(n) is not int or n < 0 for n in shape)
-            or not isinstance(fields["dtype"], torch.dtype)
-        ):
-            raise ValueError("Invalid embedding shape or dtype")
-        return cls(embedding_shape=shape, **fields)
+        metadata = decode_embedding_metadata(payload)
+        fields = msgspec.structs.asdict(metadata)
+        return cls(embedding_shape=fields.pop("shape"), **fields)
 
-    def copy_without_embedding(self):
-        new_data = EmbeddingData(
-            req_id=self.req_id,
-            num_parts=self.num_parts,
-            part_idx=self.part_idx,
-            grid_dim=self.grid_dim,
-            modality=self.modality,
-            embedding=None,
-            embedding_shape=self.shape,
-            error_msg=self.error_msg,
-            error_code=self.error_code,
+    @property
+    def embedding_nbytes(self):
+        return self.shape[0] * self.shape[1] * self.dtype.itemsize
+
+    def load_zmq_embedding(self, parts) -> None:
+        if len(parts) != 2:
+            raise ValueError("Expected metadata and one embedding frame")
+        buffer = memoryview(parts[1])
+        if buffer.nbytes != self.embedding_nbytes:
+            raise ValueError("Embedding size does not match metadata")
+        # the result must outlive the ZMQ frame
+        self.embedding = (
+            torch.frombuffer(buffer, dtype=self.dtype).reshape(self.shape).clone()
         )
-        for key, value in self.__dict__.items():
-            if key.startswith("_") or key == "embedding":
-                continue
-            setattr(new_data, key, value)
-        return new_data
 
 
 # Modality -> (list attr name, whether to flatten grid for that list)
@@ -1031,16 +995,18 @@ class WaitingMMRequestBase(ABC):
             if self.status != WaitingMMRequestStatus.PENDING:
                 return
 
-    def consume_parts(self, parts) -> None:
+    def consume_parts(self, parts, *, recv_obj: Optional[EmbeddingData] = None) -> None:
         """Consume one message from either a per-request or shared ZMQ socket."""
         if self.status != WaitingMMRequestStatus.PENDING:
             return
 
         try:
-            recv_obj: EmbeddingData = EmbeddingData.decode_metadata(parts[0])
-            if not self._is_valid_embedding_part(recv_obj):
-                return
-            if getattr(recv_obj, "error_msg", None) is not None:
+            # shared sockets already decoded the header and normalized the part ID
+            if recv_obj is None:
+                recv_obj = EmbeddingData.decode_metadata(parts[0])
+                if not self._is_valid_embedding_part(recv_obj):
+                    return
+            if recv_obj.error_msg is not None:
                 logger.warning(
                     f"Received error signal from encoder for {self.rid}: "
                     f"{recv_obj.error_msg} {recv_obj.error_code = }"
@@ -1324,14 +1290,7 @@ class WaitingZmqRequest(WaitingMMRequestBase):
         )
 
     def _extract_embedding_from_buffer(self, recv_obj, parts) -> None:
-        """ZMQ transport carries the embedding bytes as frame 1. Clone so we
-        don't depend on the ZMQ buffer after the next recv."""
-        buffer = parts[1].buffer if hasattr(parts[1], "buffer") else parts[1]
-        recv_obj.embedding = (
-            torch.frombuffer(buffer, dtype=recv_obj.dtype)
-            .reshape(recv_obj.shape)
-            .clone()
-        )
+        recv_obj.load_zmq_embedding(parts)
 
     def _prepare_embedding_buffer(self) -> bool:
         """Stage the CPU parts into the GPU pool when one is configured;
@@ -1473,6 +1432,7 @@ class WaitingRDMARequest(WaitingMMRequestBase):
         self._receive_running = False
         self._receive_error = None
         self._receive_error_lock = threading.Lock()
+        self._part_layouts = []
 
     def send_encode_request(self):
         # Base-class hook. The tokenizer owns /encode, so this rank only pulls
@@ -1569,6 +1529,12 @@ class WaitingRDMARequest(WaitingMMRequestBase):
                 )
             )
 
+            # keep the layout used for allocation until each completion arrives
+            self._part_layouts = [
+                (part["embedding_len"], part["embedding_dim"], part["embedding_size"])
+                for part in response_sorted
+            ]
+
             # Phase 2: Pre-allocate GPU landing buffer.
             # Prefer the pre-registered persistent pool when available; this avoids
             # per-request register/deregister and keeps the encoder's openSegment
@@ -1655,10 +1621,12 @@ class WaitingRDMARequest(WaitingMMRequestBase):
             logger.info(f"RDMA transfers completed for rid={self.rid}")
 
     def _extract_embedding_from_buffer(self, recv_obj, parts) -> None:
-        # The embedding already landed in the pre-registered GPU buffer via
-        # RDMA; the completion message carries no payload, so
-        # recv_obj.embedding stays None.
-        pass
+        # the bytes are already in the landing buffer, ordered by part index
+        if len(parts) != 1 or recv_obj.num_parts != len(self._part_layouts):
+            raise ValueError("Unexpected Mooncake embedding acknowledgement")
+        expected = self._part_layouts[recv_obj.part_idx]
+        if (*recv_obj.shape, recv_obj.embedding_nbytes) != expected:
+            raise ValueError("Mooncake embedding layout changed after allocation")
 
     def _prepare_embedding_buffer(self) -> bool:
         # The receive thread already landed the embedding via RDMA (or left
@@ -2348,26 +2316,14 @@ class MMReceiverBase(ABC):
                 recv_obj: EmbeddingData = EmbeddingData.decode_metadata(parts[0])
                 if not _embedding_part_matches_request(recv_obj, req_id):
                     continue
-                if getattr(recv_obj, "error_msg", None) is not None:
+                if recv_obj.error_msg is not None:
                     logger.warning(
                         f"Encoder error for req_id={req_id}: {recv_obj.error_msg} "
-                        f"error_code={getattr(recv_obj, 'error_code', None)}"
+                        f"error_code={recv_obj.error_code}"
                     )
                     return None
                 logger.debug("recv_obj=%s", recv_obj)
-                if len(parts) < 2:
-                    logger.error(
-                        "zmq_to_tokenizer expected 2-part message, got %d parts",
-                        len(parts),
-                    )
-                    return None
-                buffer = parts[1].buffer if hasattr(parts[1], "buffer") else parts[1]
-                # Clone so we don't depend on ZMQ buffer after next recv.
-                recv_obj.embedding = (
-                    torch.frombuffer(buffer, dtype=recv_obj.dtype)
-                    .reshape(recv_obj.shape)
-                    .clone()
-                )
+                recv_obj.load_zmq_embedding(parts)
                 recv_embedding_data = _aggregate_embedding_part(
                     recv_embedding_data, recv_obj, self.model_type
                 )
@@ -2499,11 +2455,21 @@ class MMReceiverBase(ABC):
                     "Dropping embedding data for inactive request %s", recv_obj.req_id
                 )
                 continue
-            waiting_req.consume_parts(parts)
+            waiting_req.consume_parts(parts, recv_obj=recv_obj)
+
+    def _retire_aborted_request(self, recv_req, error_msg, error_code) -> None:
+        req = self.create_req(recv_req)
+        if error_code is None:
+            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+        elif isinstance(error_code, HTTPStatus):
+            status_code = error_code
+        else:
+            status_code = HTTPStatus(int(error_code))
+        prepare_abort(req, error_msg, status_code=status_code)
+        self.scheduler.request_retirer.retire_unadmitted(req)
 
     def _process_waiting_requests(self, recv_reqs, waiting_cls, **extra_kwargs):
         new_recv_reqs = []
-        abort_reqs = []
         for recv_req in recv_reqs:
             if isinstance(recv_req, EncoderDispatchErrorReq):
                 waiting_req = self.waiting_by_rid.get(recv_req.rid)
@@ -2594,12 +2560,10 @@ class MMReceiverBase(ABC):
                                 waiting_req.rid,
                             )
                         self.waiting_by_rid.pop(waiting_req.rid, None)
-                    abort_reqs.append(
-                        (
-                            self.create_req(recv_req),
-                            error_msg,
-                            HTTPStatus.INTERNAL_SERVER_ERROR,
-                        )
+                    self._retire_aborted_request(
+                        recv_req,
+                        error_msg,
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
                     )
                     continue
 
@@ -2608,7 +2572,7 @@ class MMReceiverBase(ABC):
                 new_recv_reqs.append(recv_req)
 
         if len(self.waiting_list) == 0:
-            return new_recv_reqs, abort_reqs
+            return new_recv_reqs
 
         self._drain_scheduler_embeddings()
         current_time = time.time()
@@ -2650,24 +2614,20 @@ class MMReceiverBase(ABC):
                 # A peer's FAIL can force-abort this locally PENDING/SUCCESS
                 # rank, so release any buffer/slot it still holds.
                 waiting_req.release_resources()
-                abort_reqs.append(
-                    (
-                        self.create_req(waiting_req.recv_req),
-                        waiting_req.error_msg,
-                        waiting_req.error_code,
-                    )
+                self._retire_aborted_request(
+                    waiting_req.recv_req,
+                    waiting_req.error_msg,
+                    waiting_req.error_code,
                 )
             elif status_value == WaitingMMRequestStatus.TIMEOUT:
                 logger.error(
                     f"Timed out waiting for image embeddings for request {waiting_req.rid}"
                 )
                 waiting_req.release_resources()
-                abort_reqs.append(
-                    (
-                        self.create_req(waiting_req.recv_req),
-                        f"Timeout waiting for image embedding after {self.recv_timeout}s",
-                        HTTPStatus.REQUEST_TIMEOUT,
-                    )
+                self._retire_aborted_request(
+                    waiting_req.recv_req,
+                    f"Timeout waiting for image embedding after {self.recv_timeout}s",
+                    HTTPStatus.REQUEST_TIMEOUT,
                 )
             else:  # status_value == WaitingMMRequestStatus.PENDING
                 new_waiting.append(waiting_req)
@@ -2676,7 +2636,7 @@ class MMReceiverBase(ABC):
             self.waiting_by_rid.pop(waiting_req.rid, None)
 
         self.waiting_list = new_waiting
-        return new_recv_reqs, abort_reqs
+        return new_recv_reqs
 
     def _run_encode_in_thread(
         self,

@@ -68,6 +68,9 @@ class LofRanker(BaseRanker):
 
 
 class RandomRanker(BaseRanker):
+    def __init__(self, priority_sign: Optional[int] = None):
+        self.priority_sign = priority_sign
+
     def sort(
         self,
         waiting_queue: List[Req],
@@ -77,10 +80,15 @@ class RandomRanker(BaseRanker):
         running_reqs: Optional[List[Req]] = None,
     ) -> None:
         random.shuffle(waiting_queue)
+        if self.priority_sign is not None:
+            waiting_queue.sort(key=lambda r: r.priority * self.priority_sign)
 
 
 class RoutingKeyRanker(BaseRanker):
     """Routing key: requests whose key is frequent in the running batch go first."""
+
+    def __init__(self, priority_sign: Optional[int] = None):
+        self.priority_sign = priority_sign
 
     def sort(
         self,
@@ -89,6 +97,14 @@ class RoutingKeyRanker(BaseRanker):
         *,
         processed_tokens: int = 0,
         running_reqs: Optional[List[Req]] = None,
+    ) -> None:
+        self._sort_by_key_frequency(waiting_queue, running_reqs)
+        if self.priority_sign is not None:
+            waiting_queue.sort(key=lambda r: r.priority * self.priority_sign)
+
+    @staticmethod
+    def _sort_by_key_frequency(
+        waiting_queue: List[Req], running_reqs: Optional[List[Req]]
     ) -> None:
         if running_reqs is None:
             return

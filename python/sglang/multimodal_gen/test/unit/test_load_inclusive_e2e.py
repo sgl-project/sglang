@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
-from sglang.multimodal_gen.runtime import launch_server as launcher
+from sglang.multimodal_gen.runtime.entrypoints import launch_server as launcher
 from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.test.scripts import gen_perf_baselines
