@@ -14,10 +14,7 @@ from sglang.multimodal_gen.runtime.models.dits.hunyuan_image3_utils import (
     can_fuse_qkv_rope2d_qk_rmsnorm,
     fused_qkv_rope2d_qk_rmsnorm,
 )
-
-
-def _is_sm90_cuda() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
 def test_sparse_moe_reduces_shared_and_routed_outputs_together(monkeypatch):
@@ -233,7 +230,9 @@ def test_h200_up_and_down_share_m_tiles():
     }
 
 
-@pytest.mark.skipif(not _is_sm90_cuda(), reason="requires Hopper SM90 CUDA")
+@pytest.mark.skipif(
+    not current_platform.is_hopper(), reason="requires Hopper SM90 CUDA"
+)
 @torch.inference_mode()
 def test_h200_tma_moe_config_numerical_parity():
     import triton.language as tl
