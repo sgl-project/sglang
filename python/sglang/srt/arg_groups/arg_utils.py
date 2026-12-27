@@ -43,6 +43,7 @@ import argparse
 import dataclasses
 import functools
 import json
+import re
 import types
 from collections.abc import Callable
 from typing import (
@@ -298,6 +299,24 @@ def _field_to_cli_name(name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+# argparse expands help text with %-formatting against the action namespace,
+# so a bare percent sign in field help (for example "90% for static
+# allocation") is read as a format spec and crashes --help. Escape every
+# percent sign that is not an intentional %(name)s placeholder.
+_HELP_PLACEHOLDER = re.compile(r"%\([A-Za-z_]\w*\)s|%%")
+
+
+def _escape_help_percent(help_text: str) -> str:
+    parts = []
+    pos = 0
+    for match in _HELP_PLACEHOLDER.finditer(help_text):
+        parts.append(help_text[pos : match.start()].replace("%", "%%"))
+        parts.append(match.group())
+        pos = match.end()
+    parts.append(help_text[pos:].replace("%", "%%"))
+    return "".join(parts)
+
+
 def add_cli_args_from_dataclass(parser, cls, *, fields: list[str] | None = None):
     """Add argparse arguments for every ``A[T, "help"]`` or ``A[T, Arg(...)]`` field.
 
@@ -328,6 +347,7 @@ def add_cli_args_from_dataclass(parser, cls, *, fields: list[str] | None = None)
             continue
 
         cli_name = arg_meta.cli_name or _field_to_cli_name(field.name)
+        help_text = _escape_help_percent(arg_meta.help)
         names = [cli_name] + (arg_meta.aliases or [])
         default = _field_default(field)
         # Anchor dest to the field name so argparse stores the value
@@ -340,7 +360,7 @@ def add_cli_args_from_dataclass(parser, cls, *, fields: list[str] | None = None)
         if arg_meta.action is not None:
             kwargs = {
                 "action": arg_meta.action,
-                "help": arg_meta.help,
+                "help": help_text,
                 **dest_kwarg,
             }
             if default is not _MISSING:
@@ -361,7 +381,7 @@ def add_cli_args_from_dataclass(parser, cls, *, fields: list[str] | None = None)
             val_type = type(literal_vals[0]) if literal_vals else str
             type_func = arg_meta.type_parser or _infer_type_func(val_type)
             kwargs = dict(
-                type=type_func, choices=choices, help=arg_meta.help, **dest_kwarg
+                type=type_func, choices=choices, help=help_text, **dest_kwarg
             )
             if default is not _MISSING:
                 kwargs["default"] = default
@@ -381,7 +401,7 @@ def add_cli_args_from_dataclass(parser, cls, *, fields: list[str] | None = None)
             kwargs = dict(
                 type=type_func,
                 nargs=nargs,
-                help=arg_meta.help,
+                help=help_text,
                 **dest_kwarg,
             )
             if arg_meta.choices:
@@ -395,7 +415,7 @@ def add_cli_args_from_dataclass(parser, cls, *, fields: list[str] | None = None)
 
         # Bool → store_true
         if inner_type is bool:
-            kwargs = dict(action="store_true", help=arg_meta.help, **dest_kwarg)
+            kwargs = dict(action="store_true", help=help_text, **dest_kwarg)
             if default is not _MISSING:
                 kwargs["default"] = default
             parser.add_argument(*names, **kwargs)
@@ -403,7 +423,7 @@ def add_cli_args_from_dataclass(parser, cls, *, fields: list[str] | None = None)
 
         # Scalar types (str, int, float, etc.)
         type_func = arg_meta.type_parser or _infer_type_func(inner_type)
-        kwargs = dict(type=type_func, help=arg_meta.help, **dest_kwarg)
+        kwargs = dict(type=type_func, help=help_text, **dest_kwarg)
         if arg_meta.choices:
             kwargs["choices"] = arg_meta.choices
         if arg_meta.nargs:
