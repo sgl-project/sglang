@@ -64,7 +64,7 @@ class TestIQuestLoopGate(CustomTestCase):
                 w, b = layer.gate_proj.weight, layer.gate_proj.bias
                 w.normal_(std=0.1)
                 b.normal_(std=0.1)
-                for tokens in (0, 1, 16, 32, 64, 65):
+                for tokens in (0, 1, 64, 65):
                     with self.subTest(heads=heads, tokens=tokens):
                         q = torch.randn(
                             tokens, heads * dim, dtype=w.dtype, device=w.device

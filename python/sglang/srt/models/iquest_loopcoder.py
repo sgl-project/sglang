@@ -136,8 +136,8 @@ class LoopGateProjection(nn.Module):
             and q.dtype == torch.bfloat16
             and global_attn_output.dtype == torch.bfloat16
             and local_attn_output.dtype == torch.bfloat16
+            and isinstance(proj, ColumnParallelLinear)
             and isinstance(proj.quant_method, UnquantizedLinearMethod)
-            and not hasattr(proj, "base_layer")
             and proj.weight.dtype == torch.bfloat16
             and proj.weight.is_cuda
             and (proj.bias is None or proj.bias.dtype == torch.bfloat16)
