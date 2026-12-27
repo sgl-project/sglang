@@ -25,8 +25,8 @@
 // (fp4_indexer.cuh): `meta` holds the banks' counts, read segment by segment into the stages,
 // and a selected position maps back through the segment table. Layout 1 entries are {bf16 score << 16
 // | index} in the index slab; layout 2 keeps the score and the index at the same position of the two
-// slabs. A 4-bank layout-1 or layout-2 row whose banks fit the shared-memory slots is selected in
-// place on a speculative bulk copy of the banks' heads.
+// slabs. A 4-bank or 12-bank layout-1 or layout-2 row whose banks fit the shared-memory slots is
+// selected in place on a speculative bulk copy of the banks' heads.
 //
 // NaN scores are excluded by construction (the indexer emits finite logits >= T).
 #pragma once
@@ -56,7 +56,8 @@ struct TopKCandidatesBF16Params {
   const int32_t* __restrict__ indices;  // [rows, cap]
   const int32_t* __restrict__ count;
   const int32_t* __restrict__ layout;  // nullable ([rows], 0 for every row when null): see the file comment
-  const int32_t* __restrict__ meta;    // [rows, 16]: bank counts 0..7, spill 8, bank cap 9, banks 10
+  const int32_t* __restrict__ meta;    // [rows, 16]: bank counts 0..7, spill 8, bank cap 9, banks 10, banks 8..11
+                                       // at 11..14
   const float* __restrict__ thr;
   const int32_t* __restrict__ out_offsets;  // nullable: added to every emitted index
   int32_t* __restrict__ out;
@@ -88,6 +89,7 @@ struct TopKCandidatesBF16Impl {
   static constexpr uint32_t kNumBins = 32u << (7 - kBinShift);
   static constexpr uint32_t kBinBase = (127 - 16) << (7 - kBinShift);
   static constexpr uint32_t kTieCap = 256;  // one tie key per thread in radix_ties
+  static constexpr uint32_t kMaxBanks = 12;
   static_assert(kTopK == 512 || kTopK == 1024 || kTopK == 2048);
   static_assert(kElemsPerThread <= 16);  // one 16-bit mask per class per stage
   static_assert(kMaxCands < 0x10000);    // every counter packs in 16 bits, positions in 16 bits
@@ -109,13 +111,15 @@ struct TopKCandidatesBF16Impl {
     uint32_t count_above;
     uint32_t emit_counter;  // packed (ties << 16 | above-pivot)
     float row_min, row_max;
-    // banked rows: segment s (banks 0..7, then the spill zone) = {first logical entry,
-    // first | ((start - first) << 16), first slab position, -}; entry 9 = {n, ...}
-    alignas(16) uint32_t seg[10][4];
-    uint32_t num_segs;     // segments up to the last non-empty one
-    uint32_t staged;       // bit 0: staged in place; bit 1: two_groups
-    int32_t layout;        // the row's layout (warp 1)
-    uint32_t slot_cnt[4];  // staged rows: the banks' counts
+    // banked rows: segment s (banks 0..kMaxBanks-1, then the spill zone) = {first logical entry,
+    // first | ((start - first) << 16), first slab position, -}; entry kMaxBanks + 1 = {n, ...}
+    alignas(16) uint32_t seg[kMaxBanks + 2][4];
+    uint32_t num_segs;             // segments up to the last non-empty one
+    uint32_t staged;               // bit 0: staged in place; bit 1: two_groups; bit 2: 12-bank staged
+    int32_t layout;                // the row's layout (warp 1)
+    uint32_t banks;                // banked rows: meta[10] (warp 1)
+    float thr;                     // row threshold (warp 1)
+    uint32_t slot_cnt[kMaxBanks];  // staged rows: the banks' counts
     alignas(8) uint64_t full_bar[kNumStages];
     alignas(8) uint64_t spec_bar;  // the speculative bank copy
     union alignas(128) {
@@ -145,17 +149,19 @@ struct TopKCandidatesBF16Impl {
   bool packed;                // the row's candidates are banked (no bulk copy)
   bool wide;                  // banked with separate score / index slabs (layout 2)
   bool staged;                // banked row selected in place on the speculative copy (layout 1 or 2)
-  bool two_groups;            // staged rows: some bank holds more than 64 vectors (group 1 is used)
-  uint32_t spec_p;            // staged rows: this thread's group-0 vector (first slot entry); group g at + 512 g
-  int32_t spec_left;          // staged rows: entries of its slot from that vector on
+  bool two_groups;            // staged rows: group 1 is used
+  // staged rows: packed {spec_p [15:0], nv0 [19:16], nv1 [23:20], staged12 [24]} into 1 reg -> 0-byte stack at k=512
+  uint32_t spec_info;
 
   // Speculative staging: before any per-row counts load, warp 0 bulk-copies into kSpecOff (past stage 0, so a
   // layout-0 row's stage 0 and the radix_ties scratch never overlap it):
-  // - layout 1: first kSpecLen (512) 4 B entries {bf16 score << 16 | key - start} of each of kSpecBanks banks into
+  // - 4-bank layout 1: first kSpecLen (512) 4 B entries {bf16 score << 16 | key - start} of each of 4 banks into
   //   slot b (capacity kSlotCap = 1016); banks past kSpecLen get their tail via a second bulk copy (full_bar[1]).
-  // - layout 2: all kWideSlotCap (1024) bf16 scores of each of kSpecBanks banks (4 x 1024 bf16 = 8 KiB) in one
-  //   prologue copy (no second TMA round-trip); the 4 index banks are L2-prefetched and gathered at the end.
-  // A row with k < n, finite T, kSpecBanks banks fitting the slot cap, and no spill is selected in place on these
+  // - 4-bank layout 2: all kWideSlotCap (1024) bf16 scores of each of 4 banks (8 KiB) in one prologue copy; the 4
+  //   index banks are L2-prefetched and gathered at the end.
+  // - 12-bank layout 1 / 2: first kSpec12SlotCap (256) entries of each of 12 banks (12 KiB packed / 6 KiB wide) in one
+  //   prologue copy (no second TMA round-trip); rows with any bank > 256 fall back to convert_banked.
+  // A row with k < n, finite T, 4 or 12 banks fitting the slot cap, and no spill is selected in place on these
   // slots. Every other row waits for the speculative copy before overwriting the stage buffers or exiting.
   static constexpr uint32_t kSpecBanks = 4;
   static constexpr uint32_t kSpecLen = 512;
@@ -171,6 +177,11 @@ struct TopKCandidatesBF16Impl {
   static constexpr uint32_t kWideSlotsElems = kSpecBanks * kWideSlotCap;  // 4 x 1024 bf16 = 8 KiB
   static_assert(kWideSlotCap == 1024);
   static_assert(kSpecOff + 2 * kWideSlotsElems <= kNumStages * kStageBytes);
+  static constexpr uint32_t kSpec12Banks = 12;
+  static constexpr uint32_t kSpec12SlotCap = 256;
+  static constexpr uint32_t kSpec12Elems =
+      kSpec12Banks * kSpec12SlotCap;  // 12 x 256 = 3072 (12 KiB packed / 6 KiB wide)
+  static_assert(kSpecOff + 4 * kSpec12Elems <= kNumStages * kStageBytes);
   SGL_DEVICE static uint32_t slot_base(uint32_t b) {
     return b * (kSlotCap + 4);
   }
@@ -179,6 +190,12 @@ struct TopKCandidatesBF16Impl {
   }
   SGL_DEVICE static bool spec_ok_wide(const TopKCandidatesBF16Params& params) {
     return params.cap % (8 * kSpecBanks) == 0 && params.cap / kSpecBanks >= kWideSlotCap;
+  }
+  SGL_DEVICE static bool spec12_ok(const TopKCandidatesBF16Params& params) {
+    return params.cap % (4 * kSpec12Banks) == 0 && params.cap / kSpec12Banks >= kSpec12SlotCap;
+  }
+  SGL_DEVICE static bool spec12_ok_wide(const TopKCandidatesBF16Params& params) {
+    return params.cap % (8 * kSpec12Banks) == 0 && params.cap / kSpec12Banks >= kSpec12SlotCap;
   }
   SGL_DEVICE const uint32_t* stg() const {
     return reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(&smem.data[0][0]) + kSpecOff);
@@ -433,7 +450,15 @@ struct TopKCandidatesBF16Impl {
 
   // valid entries (0..8) of this thread's group-g vector
   SGL_DEVICE uint32_t spec_nv(uint32_t g) const {
-    return static_cast<uint32_t>(min(max(spec_left - static_cast<int32_t>(64 * kVecElems * g), 0), 8));
+    return (spec_info >> (16u + 4u * g)) & 0xFu;
+  }
+
+  SGL_DEVICE uint32_t spec_base() const {
+    return spec_info & 0xFFFFu;
+  }
+
+  SGL_DEVICE uint32_t spec_step() const {
+    return (spec_info & (1u << 24)) ? (8u * kSpec12SlotCap) : (64u * kVecElems);
   }
 
   // 8 staged entries from `p` (4-aligned) -> their bf16 scores as 4 bf16x2 words (a stage vector)
@@ -459,13 +484,14 @@ struct TopKCandidatesBF16Impl {
 
   template <bool kWide>
   SGL_DEVICE void hist_staged() {
+    const uint32_t base = spec_base(), step = spec_step();
 #pragma unroll
     for (uint32_t g = 0; g < kGroups; ++g) {
       if (g > 0 && !two_groups) break;
       const uint32_t nv = spec_nv(g);
       if (nv == 0) continue;
       uint32_t v[4];
-      load8<kWide>(spec_p + 64 * kVecElems * g, v);
+      load8<kWide>(base + step * g, v);
 #pragma unroll
       for (uint32_t w = 0; w < 4; ++w) {
         const uint32_t b = bins_of(y_of(v[w]));
@@ -477,6 +503,7 @@ struct TopKCandidatesBF16Impl {
 
   template <bool kWide>
   SGL_DEVICE void emit_staged() {
+    const uint32_t base = spec_base(), step = spec_step();
     uint32_t gt_mask = 0, ge_mask = 0;
 #pragma unroll
     for (uint32_t g = 0; g < kGroups; ++g) {
@@ -484,7 +511,7 @@ struct TopKCandidatesBF16Impl {
       const uint32_t nv = spec_nv(g);
       if (nv == 0) continue;
       uint32_t v[4], y[4];
-      load8<kWide>(spec_p + 64 * kVecElems * g, v);
+      load8<kWide>(base + step * g, v);
 #pragma unroll
       for (uint32_t w = 0; w < 4; ++w) {
         y[w] = y_of(v[w]);
@@ -514,13 +541,13 @@ struct TopKCandidatesBF16Impl {
 #pragma unroll
       for (uint32_t j = 0; j < kVecElems; ++j) {
         const bool hit = (gt_mask >> (kVecElems * g + j)) & 1u;
-        if (hit) smem.sel.ids[gt_slot] = spec_p + 64 * kVecElems * g + j;
+        if (hit) smem.sel.ids[gt_slot] = base + step * g + j;
         gt_slot += hit ? 1u : 0u;
       }
     }
     for (; eq_mask != 0; eq_mask &= eq_mask - 1, ++eq_slot) {
       const uint32_t e = __ffs(eq_mask) - 1;
-      const uint32_t p = spec_p + 64 * (e / kVecElems) * kVecElems + e % kVecElems;
+      const uint32_t p = base + step * (e / kVecElems) + e % kVecElems;
       const uint32_t raw = kWide ? static_cast<uint32_t>(stg16()[p]) : (stg()[p] >> 16);
       const uint32_t key = composite_key(raw, p);
       if (eq_slot < kTieCap) smem.sel.tie_key[eq_slot] = key;
@@ -532,15 +559,16 @@ struct TopKCandidatesBF16Impl {
   // holes. Fall back to a 2-round 8-bit CTA radix select over all candidates already resident in shared memory
   // (`stg()` / `stg16()` for staged rows, contiguous `smem.data` for all other layouts), reusing `smem.sel.tie_key`
   // as the 256-bin histogram and writing all kTopK winning positions directly into `smem.sel.ids`.
-  SGL_DEVICE static void select_wide_ties(Smem& smem, uint32_t tx, uint32_t n, bool staged, bool wide) {
+  SGL_DEVICE static void select_wide_ties(Smem& smem, uint32_t tx, uint32_t n, bool staged, bool staged12, bool wide) {
     static_assert(kTieCap == 256 && kBlockSize == 256);
     uint32_t* const hist = smem.sel.tie_key;
     const auto for_each_cand = [&](auto&& fn) {
       if (staged) {
         const uint8_t* const base_ptr = reinterpret_cast<const uint8_t*>(&smem.data[0][0]) + kSpecOff;
-        for (uint32_t b = 0; b < kSpecBanks; ++b) {
+        const uint32_t nb = staged12 ? kSpec12Banks : kSpecBanks;
+        for (uint32_t b = 0; b < nb; ++b) {
           const uint32_t cnt = smem.slot_cnt[b];
-          const uint32_t base = wide ? b * kWideSlotCap : slot_base(b);
+          const uint32_t base = staged12 ? b * kSpec12SlotCap : (wide ? b * kWideSlotCap : slot_base(b));
           for (uint32_t j = tx; j < cnt; j += kBlockSize) {
             const uint32_t p = base + j;
             const uint32_t raw = wide ? static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(base_ptr)[p])
@@ -861,8 +889,29 @@ struct TopKCandidatesBF16Impl {
         ptx::mbar_init(&smem.spec_bar, 1);
         ptx::fence_proxy_async_shared();
         PDLWaitPrimary<true>();
-        const int32_t layout = params.layout != nullptr ? params.layout[bx] : 0;  // in flight during the copies below
-        if (layout == 1 && spec_ok(params)) {
+        const int32_t layout = params.layout != nullptr ? params.layout[bx] : 0;  // issued in parallel with banks below
+        const uint32_t banks =
+            params.meta != nullptr ? static_cast<uint32_t>(params.meta[static_cast<int64_t>(bx) * 16 + 10]) : 0u;
+        if (layout == 1 && banks == kSpec12Banks && spec12_ok(params)) {
+          const int32_t* const src = params.indices + bx * params.indices_stride;
+          uint32_t* const dst = const_cast<uint32_t*>(stg());
+          ptx::mbar_arrive_expect_tx(&smem.spec_bar, 4 * kSpec12Elems);
+#pragma unroll
+          for (uint32_t b = 0; b < kSpec12Banks; ++b) {
+            ptx::cp_async_bulk_g2s(
+                dst + b * kSpec12SlotCap, src + b * (params.cap / kSpec12Banks), 4 * kSpec12SlotCap, &smem.spec_bar);
+          }
+        } else if (layout == 2 && banks == kSpec12Banks && spec12_ok_wide(params)) {
+          // 12 x 256 bf16 = 6 KiB covers 98-99.5% of 12-bank rows in one prologue TMA copy
+          const uint16_t* const src = reinterpret_cast<const uint16_t*>(params.scores + bx * params.scores_stride);
+          uint16_t* const dst = const_cast<uint16_t*>(stg16());
+          ptx::mbar_arrive_expect_tx(&smem.spec_bar, 2 * kSpec12Elems);
+#pragma unroll
+          for (uint32_t b = 0; b < kSpec12Banks; ++b) {
+            ptx::cp_async_bulk_g2s(
+                dst + b * kSpec12SlotCap, src + b * (params.cap / kSpec12Banks), 2 * kSpec12SlotCap, &smem.spec_bar);
+          }
+        } else if (layout == 1 && banks == kSpecBanks && spec_ok(params)) {
           const int32_t* const src = params.indices + bx * params.indices_stride;
           uint32_t* const dst = const_cast<uint32_t*>(stg());
           ptx::mbar_arrive_expect_tx(&smem.spec_bar, 4 * kSpecBanks * kSpecLen);
@@ -871,7 +920,7 @@ struct TopKCandidatesBF16Impl {
             ptx::cp_async_bulk_g2s(
                 dst + slot_base(b), src + b * (params.cap / kSpecBanks), 4 * kSpecLen, &smem.spec_bar);
           }
-        } else if (layout == 2 && spec_ok_wide(params)) {
+        } else if (layout == 2 && banks == kSpecBanks && spec_ok_wide(params)) {
           // 4 x 1024 bf16 = 8 KiB covers all 4 slots in one prologue copy (no second TMA round-trip)
           const uint16_t* const src = reinterpret_cast<const uint16_t*>(params.scores + bx * params.scores_stride);
           uint16_t* const dst = const_cast<uint16_t*>(stg16());
@@ -895,27 +944,43 @@ struct TopKCandidatesBF16Impl {
       const int32_t layout = params.layout != nullptr ? params.layout[bx] : 0;
       const float t = params.thr[bx];
       const int32_t* const meta = params.layout != nullptr ? params.meta + static_cast<int64_t>(bx) * 16 : nullptr;
-      const uint32_t m = meta != nullptr && lane_id < 11 ? static_cast<uint32_t>(meta[lane_id]) : 0u;
-      if (lane_id == 0) smem.layout = layout;
+      const uint32_t m = meta != nullptr && lane_id < 15 ? static_cast<uint32_t>(meta[lane_id]) : 0u;
+      if (lane_id == 0) {
+        smem.layout = layout;
+        smem.thr = t;
+      }
       if (layout != 0) {
-        // banked row: lane s < 9 owns segment s (banks, then the spill zone)
+        // banked row: meta[0..7] = banks 0..7, meta[8] = spill, meta[9] = bank_cap, meta[10] = banks,
+        // meta[11..14] = banks 8..11 when banks > 8. Lane s < kMaxBanks owns bank s; lane kMaxBanks owns spill.
         const uint32_t bank_cap = warp::broadcast(m, 9), banks = warp::broadcast(m, 10);
-        const uint32_t c = (lane_id < banks && lane_id < 8) || lane_id == 8 ? m : 0u;
+        const uint32_t m_hi = __shfl_sync(warp::kFullMask, m, min(lane_id + 3u, 31u));
+        const uint32_t spill = warp::broadcast(m, 8);
+        const uint32_t c = lane_id < 8            ? (lane_id < banks ? m : 0u)
+                           : lane_id < kMaxBanks  ? (lane_id < banks ? m_hi : 0u)
+                           : lane_id == kMaxBanks ? spill
+                                                  : 0u;
         const uint32_t n_row = warp::reduce_sum(c);
-        const uint32_t c_max = warp::reduce_max(lane_id < 8 ? c : 0u);
-        const bool st = n_row > kTopK && t != -INFINITY && banks == kSpecBanks && bank_cap == params.cap / kSpecBanks &&
-                        warp::broadcast(c, 8) == 0 &&
-                        ((layout == 1 && spec_ok(params) && c_max <= kSlotCap) ||
-                         (layout == 2 && spec_ok_wide(params) && c_max <= kWideSlotCap));
-        if (lane_id < kSpecBanks) smem.slot_cnt[lane_id] = c;
+        const uint32_t c_max = warp::reduce_max(lane_id < kMaxBanks ? c : 0u);
+        const bool st4 = n_row > kTopK && t != -INFINITY && banks == kSpecBanks &&
+                         bank_cap == params.cap / kSpecBanks && spill == 0 &&
+                         ((layout == 1 && spec_ok(params) && c_max <= kSlotCap) ||
+                          (layout == 2 && spec_ok_wide(params) && c_max <= kWideSlotCap));
+        const bool st12 = n_row > kTopK && t != -INFINITY && banks == kSpec12Banks &&
+                          bank_cap == params.cap / kSpec12Banks && spill == 0 && c_max <= kSpec12SlotCap &&
+                          ((layout == 1 && spec12_ok(params)) || (layout == 2 && spec12_ok_wide(params)));
+        const bool st = st4 || st12;
+        if (lane_id < kMaxBanks) smem.slot_cnt[lane_id] = c;
         static_assert(kSpecLen == 64 * kVecElems);
-        if (lane_id == 0) smem.staged = (st ? 1u : 0u) | (c_max > kSpecLen ? 2u : 0u);
-        if (lane_id == 9) smem.seg[9][0] = n_row;
+        if (lane_id == 0) {
+          smem.banks = banks;
+          smem.staged = (st ? 1u : 0u) | ((st4 && c_max > kSpecLen) || st12 ? 2u : 0u) | (st12 ? 4u : 0u);
+        }
+        if (lane_id == kMaxBanks + 1) smem.seg[kMaxBanks + 1][0] = n_row;
         if (!st) {  // the segment table (staged rows do not use it)
           const uint32_t e = warp::inclusive_sum<32, 1, 16>(c, lane_id);
           const uint32_t nonempty = __ballot_sync(warp::kFullMask, c > 0);
-          const uint32_t start = (lane_id < 8 ? lane_id : banks) * bank_cap;
-          if (lane_id < 10) {
+          const uint32_t start = (lane_id < kMaxBanks ? lane_id : banks) * bank_cap;
+          if (lane_id < kMaxBanks + 2) {
             smem.seg[lane_id][0] = e - c;
             smem.seg[lane_id][1] = (e - c) | ((start - (e - c)) << 16);  // packed {first, offset} (< 65536 each)
             smem.seg[lane_id][2] = start;
@@ -935,29 +1000,22 @@ struct TopKCandidatesBF16Impl {
     const uint32_t* const scores_row = params.scores + bx * params.scores_stride;
     row = scores_row;
     n = min(static_cast<uint32_t>(params.count[bx]), params.cap);
-    thr = params.thr[bx];
     __syncthreads();
     const int32_t layout = smem.layout;
-    if (layout != 0) n = smem.seg[9][0];
+    if (layout != 0) n = smem.seg[kMaxBanks + 1][0];
 
     const auto indices_row = params.indices + bx * params.indices_stride;
+    const uint32_t row_banks = layout != 0 ? smem.banks : 0u;
     packed = layout != 0;
     wide = layout == 2;
     staged = packed && (smem.staged & 1u) != 0;
+    const bool staged12 = packed && (smem.staged & 4u) != 0;
     two_groups = (smem.staged & 2u) != 0;
-    const bool has_spec = (layout == 1 && spec_ok(params)) || (layout == 2 && spec_ok_wide(params));
-    if (wide) {
-      // 8 consecutive lanes read 128 B from one 1024-bf16 slot -> bank-conflict-free LDS.128
-      const uint32_t slot = (lane_id >> 3) & 3u;
-      const uint32_t rel = (warp_id * 8u + (lane_id & 7u)) * kVecElems;
-      spec_p = (slot << 10) + rel;
-      spec_left = static_cast<int32_t>(smem.slot_cnt[slot]) - static_cast<int32_t>(rel);
-    } else {
-      const uint32_t slot = (tx >> 2) & 3u, rel = ((tx >> 4) * 4 + (tx & 3u)) * kVecElems;
-      spec_p = slot_base(slot) + rel;
-      spec_left = static_cast<int32_t>(smem.slot_cnt[slot]) - static_cast<int32_t>(rel);
-    }
-    if (staged && !wide && two_groups) {  // layout-1 tail past kSpecLen
+    const bool has_spec =
+        (row_banks == kSpec12Banks &&
+         ((layout == 1 && spec12_ok(params)) || (layout == 2 && spec12_ok_wide(params)))) ||
+        (row_banks == kSpecBanks && ((layout == 1 && spec_ok(params)) || (layout == 2 && spec_ok_wide(params))));
+    if (staged && !staged12 && !wide && two_groups) {  // 4-bank layout-1 tail past kSpecLen
       if (warp_id == 0 && warp::elect_one_lane()) {
         uint32_t bytes = 0;
 #pragma unroll
@@ -985,7 +1043,7 @@ struct TopKCandidatesBF16Impl {
       const auto out = params.out + bx * params.out_stride;
       const int32_t off = params.out_offsets != nullptr ? params.out_offsets[bx] : 0;
       const uint32_t idx_mask = wide ? 0xFFFFFFFFu : 0xFFFFu;
-      const bool identity = thr == -INFINITY && !packed;
+      const bool identity = smem.thr == -INFINITY && !packed;
       uint32_t seg = 0;  // banked rows: the segment of t (t rises along the loop)
       static_loop<kTopK, kBlockSize>(tx, [&](uint32_t t) {
         int32_t v = -1;
@@ -1006,13 +1064,39 @@ struct TopKCandidatesBF16Impl {
       }
       return PDLTriggerSecondary<true>();
     }
+    thr = smem.thr;
     num_stages = div_ceil(n, kStageElems);
     __builtin_assume(num_stages == 1 || num_stages == 2 || num_stages == 3);
     if (staged) {
-      if (wide && warp_id == 0 && lane_id < kSpecBanks) {
+      uint32_t sp;
+      int32_t left0, left1;
+      if (staged12) {
+        // 12 x 256 slots: group 0 covers banks 0..7 (tx = 0..255), group 1 covers banks 8..11 (tx = 0..127)
+        const uint32_t b0 = tx >> 5;
+        const uint32_t rel = (tx & 31u) * kVecElems;
+        sp = tx * kVecElems;
+        left0 = static_cast<int32_t>(smem.slot_cnt[b0]) - static_cast<int32_t>(rel);
+        left1 = tx < 128u ? static_cast<int32_t>(smem.slot_cnt[8u + b0]) - static_cast<int32_t>(rel) : 0;
+      } else if (wide) {
+        // 8 consecutive lanes read 128 B from one 1024-bf16 slot -> bank-conflict-free LDS.128
+        const uint32_t slot = (lane_id >> 3) & 3u;
+        const uint32_t rel = (warp_id * 8u + (lane_id & 7u)) * kVecElems;
+        sp = (slot << 10) + rel;
+        left0 = static_cast<int32_t>(smem.slot_cnt[slot]) - static_cast<int32_t>(rel);
+        left1 = left0 - 64 * kVecElems;
+      } else {
+        const uint32_t slot = (tx >> 2) & 3u, rel = ((tx >> 4) * 4 + (tx & 3u)) * kVecElems;
+        sp = slot_base(slot) + rel;
+        left0 = static_cast<int32_t>(smem.slot_cnt[slot]) - static_cast<int32_t>(rel);
+        left1 = left0 - 64 * kVecElems;
+      }
+      spec_info = sp | (static_cast<uint32_t>(min(max(left0, 0), 8)) << 16) |
+                  (static_cast<uint32_t>(min(max(left1, 0), 8)) << 20) | (staged12 ? (1u << 24) : 0u);
+      const uint32_t nb = staged12 ? kSpec12Banks : kSpecBanks;
+      if (wide && warp_id == 0 && lane_id < nb) {
         const uint32_t cnt = smem.slot_cnt[lane_id];
         if (cnt > 0) {
-          ptx::cp_async_bulk_prefetch_l2(indices_row + lane_id * (params.cap / kSpecBanks), (cnt * 4 + 15) / 16 * 16);
+          ptx::cp_async_bulk_prefetch_l2(indices_row + lane_id * (params.cap / nb), (cnt * 4 + 15) / 16 * 16);
         }
       }
     } else if (packed) {
@@ -1045,7 +1129,7 @@ struct TopKCandidatesBF16Impl {
     // the pivot bin's population, >= quota
     const uint32_t num_ties = smem.emit_counter >> 16;
     if (num_ties > kTieCap) {
-      select_wide_ties(smem, tx, n, staged, wide);
+      select_wide_ties(smem, tx, n, staged, staged12, wide);
     } else {
       const uint32_t count_above = smem.count_above;
       const uint32_t quota = kTopK - count_above;  // taken from the pivot bin, >= 1
@@ -1068,30 +1152,30 @@ struct TopKCandidatesBF16Impl {
     const bool g_packed = g_layout != 0;
     const bool g_wide = g_layout == 2;
     const bool g_staged = g_packed && (smem.staged & 1u) != 0;
+    const bool g_staged12 = g_packed && (smem.staged & 4u) != 0;
     const int32_t off = params.out_offsets != nullptr ? params.out_offsets[bx] : 0;
     constexpr uint32_t kQuads = kTopK / 4;
     constexpr uint32_t kPerThread = host::div_ceil(kQuads, kBlockSize);
     AlignedVector<int32_t, 4> res[kPerThread];
     // one copy per row kind, so the index loads of a sampled row stay unconditional (all in flight before a store)
     // kMode: 0 identity, 1 layout 0, 2 staged layout-1, 3 banked via packed segment table, 4 staged layout-2;
-    uint32_t segt[8];
     const auto gather = [&](auto mode_t) {
       constexpr int kMode = decltype(mode_t)::value;
-      const uint32_t lim = kMode == 2 ? kSpecEntries : kMode == 4 ? kWideSlotsElems : n;
+      const uint32_t lim = kMode == 2   ? (g_staged12 ? kSpec12Elems : kSpecEntries)
+                           : kMode == 4 ? (g_staged12 ? kSpec12Elems : kWideSlotsElems)
+                                        : n;
+      const uint32_t w_shift = g_staged12 ? 8u : 10u;
+      const uint32_t w_mask = (1u << w_shift) - 1u;
+      const uint32_t w_bcap = params.cap / (g_staged12 ? kSpec12Banks : kSpecBanks);
       const int32_t* const g_indices =
           (kMode == 1 || kMode == 3 || kMode == 4) ? params.indices + bx * params.indices_stride : nullptr;
       const uint32_t idx_mask = g_wide ? 0xFFFFFFFFu : 0xFFFFu;
-      if constexpr (kMode == 3) {
-#pragma unroll
-        for (uint32_t s = 0; s < 8; ++s) {
-          segt[s] = smem.seg[s + 1][1];
-        }
-      }
       const auto phys_r = [&](uint32_t e) {
         uint32_t o = 0;
 #pragma unroll
-        for (uint32_t s = 0; s < 8; ++s) {
-          o = e >= (segt[s] & 0xFFFFu) ? (segt[s] >> 16) : o;
+        for (uint32_t s = 0; s < kMaxBanks; ++s) {
+          const uint32_t entry = smem.seg[s + 1][1];
+          o = e >= (entry & 0xFFFFu) ? (entry >> 16) : o;
         }
         return e + o;
       };
@@ -1108,7 +1192,7 @@ struct TopKCandidatesBF16Impl {
             res[r][i] = id < lim ? (kMode == 0   ? static_cast<int32_t>(id)
                                     : kMode == 1 ? g_indices[id]
                                     : kMode == 2 ? static_cast<int32_t>(stg()[id] & 0xFFFFu)
-                                    : kMode == 4 ? g_indices[(id >> 10) * (params.cap / kSpecBanks) + (id & 1023u)]
+                                    : kMode == 4 ? g_indices[(id >> w_shift) * w_bcap + (id & w_mask)]
                                                  : static_cast<int32_t>(g_indices[phys_r(id)] & idx_mask)) +
                                        off
                                  : -1;
@@ -1160,8 +1244,7 @@ __global__ __launch_bounds__(Impl::kBlockSize, Impl::kOccupancy)  //
       .wide = false,
       .staged = false,
       .two_groups = false,
-      .spec_p = 0,
-      .spec_left = 0,
+      .spec_info = 0,
   };
   impl.run(params);
 }

@@ -35,7 +35,7 @@ class Fp4IndexerCandidates(NamedTuple):
     overflow: torch.Tensor  # [rows] int32, 1 past cap or a full bank (keeps a subset)
     samples: torch.Tensor  # [rows] int32, samples the threshold was taken from
     layout: torch.Tensor  # [rows] int32, 0 key order, 1 banked packed, 2 banked wide
-    meta: torch.Tensor  # [rows, 16] int32, banks 0..7, spill 8, bank cap 9, banks 10
+    meta: torch.Tensor  # [rows, 16] int32, banks 0..7, spill 8, bank cap 9, banks 10, banks 8..11 at 11..14
 
 
 @cache_once

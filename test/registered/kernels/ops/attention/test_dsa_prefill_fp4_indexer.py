@@ -39,9 +39,9 @@ def build_rows(requests, ratio):
     )
 
 
-def make_inputs(heads, requests, ratio, seed, skew_bank=False):
-    """`skew_bank`: the keys of one math warp's lanes (key % 128 < 32) score 4x, so the top of a row lands in one
-    bank of the slab."""
+def make_inputs(heads, requests, ratio, seed, skew_bank=False, skew_period=128):
+    """`skew_bank`: the keys of one math warp's lanes (key % skew_period < 32) score 4x, so the top of a row lands in
+    one bank of the slab (use skew_period=384 for the 12-bank h=32 path)."""
     from deep_gemm.utils.math import per_token_cast_to_fp4
 
     torch.manual_seed(seed)
@@ -50,7 +50,7 @@ def make_inputs(heads, requests, ratio, seed, skew_bank=False):
     q = torch.randn(rows, heads, 128, device="cuda", dtype=torch.bfloat16)
     kv = torch.randn((num_kv + 3) // 4 * 4, 128, device="cuda", dtype=torch.bfloat16)
     if skew_bank:
-        kv[torch.arange(kv.shape[0], device="cuda") % 128 < 32] *= 4
+        kv[torch.arange(kv.shape[0], device="cuda") % skew_period < 32] *= 4
     weights = torch.randn(rows, heads, device="cuda", dtype=torch.bfloat16)
     q_fp4, q_sf = per_token_cast_to_fp4(
         q.view(-1, 128), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
@@ -99,8 +99,9 @@ def candidates(out):
         banked, out.meta.to(torch.int64), torch.ones_like(out.meta, dtype=torch.int64)
     )
     bank_cap, banks = meta[:, 9:10], meta[:, 10:11]
-    bank = (pos // bank_cap).clamp(0, 7).expand(meta.shape[0], -1)
-    in_bank = (bank < banks) & (pos % bank_cap < meta[:, :8].gather(1, bank))
+    bank_counts = torch.cat([meta[:, :8], meta[:, 11:15]], dim=1)
+    bank = (pos // bank_cap).clamp(0, 11).expand(meta.shape[0], -1)
+    in_bank = (bank < banks) & (pos % bank_cap < bank_counts.gather(1, bank))
     mask = torch.where(banked, in_bank, mask)
     unpacked = (
         (indices.to(torch.int64) & 0xFFFF0000).to(torch.int32).view(torch.float32)
@@ -249,8 +250,8 @@ def test_fp4_indexer_split_false_interior(heads, topk):
     [
         (32, 512, 32768, 1, False),
         (32, 1024, 32768, 1, True),
-        (32, 512, 70000, 2, False),
-        (32, 1024, 70000, 2, True),
+        (64, 512, 70000, 2, False),
+        (64, 1024, 70000, 2, True),
     ],
 )
 def test_fp4_indexer_topk_staged_4bank(
@@ -318,6 +319,155 @@ def test_fp4_indexer_topk_staged_4bank(
     assert torch.equal(got.sort(dim=1, descending=True).values, ref)
 
 
+@pytest.mark.parametrize("topk,expect_staged", [(512, True), (2048, False)])
+def test_fp4_indexer_topk_12bank_h32(topk, expect_staged):
+    """32-head long-context (num_kv > 65536) 12-bank path covering both 12-bank staged (c_max <= 256) and
+    convert_banked fallback (c_max > 256) across layout 0 (dense), layout 1 (packed), and layout 2 (wide)."""
+    from sglang.kernels.ops.attention.dsa.litetopk_prefill.topk_candidates import (
+        topk_candidates,
+    )
+
+    inp = make_inputs(
+        32, [(70000, 12), (32768, 12), (4096, 8), (70000, 12)], 1, seed=500 + topk
+    )
+    ks, ke = inp["ks"], inp["ke"]
+    cands = fp4_indexer_candidates(
+        inp["q_fp4"],
+        inp["q_sf"],
+        inp["weights"],
+        inp["kv_fp4"],
+        inp["kv_sf"],
+        ks,
+        ke,
+        topk,
+    )
+    torch.cuda.synchronize()
+    assert int(cands.overflow.sum()) == 0
+    packed = cands.layout == 1
+    wide = cands.layout == 2
+    assert (cands.layout == 0).any() and packed.any() and wide.any()
+    for mask in (packed, wide):
+        assert (cands.meta[mask, 10] == 12).all(), (
+            "expected 12-bank h=32 long-context path"
+        )
+        assert (cands.meta[mask, 8] == 0).all()
+        bank_counts = torch.cat([cands.meta[mask, :8], cands.meta[mask, 11:15]], dim=1)
+        c_max = bank_counts.max(dim=1).values
+        if expect_staged:
+            assert (c_max <= 256).any(), "expected rows taking 12-bank staged fast path"
+        else:
+            assert (c_max > 256).any(), (
+                "expected rows taking 12-bank convert_banked path"
+            )
+
+    out = torch.empty((ks.shape[0], topk), dtype=torch.int32, device="cuda")
+    topk_candidates(
+        cands.scores,
+        cands.indices,
+        cands.counts,
+        cands.thresholds,
+        out,
+        out_offsets=ks,
+        layout=cands.layout,
+        meta=cands.meta,
+    )
+    torch.cuda.synchronize()
+    logits = reference_logits(inp)
+    lens = (ke - ks).to(torch.int64)
+    rel = out.to(torch.int64) - ks[:, None]
+    assert ((rel >= 0) & (rel < lens[:, None])).all()
+    srt = rel.sort(dim=1).values
+    assert not (srt[:, 1:] == srt[:, :-1]).any()
+    col = torch.arange(logits.shape[1], device="cuda")
+    masked = logits.masked_fill(col[None, :] >= lens[:, None], float("-inf"))
+    got = masked.gather(1, rel)
+    ref = masked.topk(topk, dim=1).values
+    assert torch.equal(got.sort(dim=1, descending=True).values, ref)
+
+
+def test_fp4_indexer_h32_empty_block():
+    """32-head long-context (num_kv > 65536) empty 4-row blocks (ks == ke, plan.num_samples + plan.num_tiles == 0)
+    both mid-stream and as the final block before TMEM dealloc must not issue an orphaned sf_q UTCCP."""
+    from deep_gemm.utils.math import per_token_cast_to_fp4
+    from sglang.kernels.ops.attention.dsa.litetopk_prefill.topk_candidates import (
+        topk_candidates,
+    )
+
+    torch.manual_seed(601)
+    heads, topk, num_kv, rows = 32, 512, 70000, 16
+    # 4 blocks of 4 rows: wide, empty, wide, empty (last block exercises TMEM dealloc lifetime).
+    ks = torch.tensor(
+        [0] * 4 + [1000] * 4 + [0] * 4 + [0] * 4, dtype=torch.int32, device="cuda"
+    )
+    ke = torch.tensor(
+        [num_kv] * 4 + [1000] * 4 + [num_kv] * 4 + [0] * 4,
+        dtype=torch.int32,
+        device="cuda",
+    )
+    q = torch.randn(rows, heads, 128, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(num_kv, 128, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(rows, heads, device="cuda", dtype=torch.bfloat16)
+    q_fp4, q_sf = per_token_cast_to_fp4(
+        q.view(-1, 128), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
+    )
+    kv_fp4, kv_sf = per_token_cast_to_fp4(
+        kv, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True
+    )
+    inp = dict(
+        q_fp4=q_fp4.view(rows, heads, 64).contiguous(),
+        q_sf=q_sf.view(rows, heads).contiguous(),
+        weights=weights,
+        kv_fp4=kv_fp4.contiguous(),
+        kv_sf=kv_sf.view(-1).contiguous(),
+        ks=ks,
+        ke=ke,
+        width=(num_kv + 63) // 64 * 64,
+    )
+    empty = ks == ke
+    for num_ctas in (0, 1):
+        cands = fp4_indexer_candidates(
+            inp["q_fp4"],
+            inp["q_sf"],
+            inp["weights"],
+            inp["kv_fp4"],
+            inp["kv_sf"],
+            ks,
+            ke,
+            topk,
+            num_ctas=num_ctas,
+        )
+        torch.cuda.synchronize()
+        assert int(cands.overflow.sum()) == 0
+        assert (cands.layout[empty] == 0).all()
+        assert (cands.counts[empty] == 0).all()
+        assert (cands.thresholds[empty] == float("-inf")).all()
+        assert (cands.samples[empty] == 0).all()
+        assert (cands.layout[~empty] == 2).all()
+        assert (cands.meta[~empty, 10] == 12).all()
+
+        out = torch.empty((rows, topk), dtype=torch.int32, device="cuda")
+        topk_candidates(
+            cands.scores,
+            cands.indices,
+            cands.counts,
+            cands.thresholds,
+            out,
+            out_offsets=ks,
+            layout=cands.layout,
+            meta=cands.meta,
+        )
+        torch.cuda.synchronize()
+        assert (out[empty] == -1).all()
+        logits = reference_logits(inp)[~empty]
+        rel = out[~empty].to(torch.int64) - ks[~empty, None]
+        assert ((rel >= 0) & (rel < num_kv)).all()
+        srt = rel.sort(dim=1).values
+        assert not (srt[:, 1:] == srt[:, :-1]).any()
+        got = logits.gather(1, rel)
+        ref = logits.topk(topk, dim=1).values
+        assert torch.equal(got.sort(dim=1, descending=True).values, ref)
+
+
 @pytest.mark.parametrize("heads,topk", [(32, 512), (64, 1024)])
 def test_fp4_indexer_topk_wide_ties(heads, topk):
     """Wide exact ties (> 256 equal bf16 scores) end-to-end on layout 0, layout 1, and layout 2 (both split 8-bank
@@ -373,7 +523,12 @@ def test_fp4_indexer_topk_wide_ties(heads, topk):
                 topk,
                 num_ctas=num_ctas,
             )
-            assert (cands.meta[:, 10] == 4).all(), "expected 4-bank unsplit path"
+            expected_banks = (
+                12 if (heads == 32 and inp["kv_fp4"].shape[0] > 65536) else 4
+            )
+            assert (cands.meta[:, 10] == expected_banks).all(), (
+                f"expected {expected_banks}-bank path"
+            )
             out = torch.empty((ks.shape[0], topk), dtype=torch.int32, device="cuda")
             topk_candidates(
                 cands.scores,
@@ -414,12 +569,23 @@ def test_fp4_indexer_topk_wide_ties(heads, topk):
         )
 
 
-@pytest.mark.parametrize("heads", [32, 64])
-@pytest.mark.parametrize("rows", [64, 4096])
-def test_fp4_indexer_bank_overflow(heads, rows):
+@pytest.mark.parametrize(
+    "heads,rows,ctx_len,skew_period",
+    [
+        (32, 64, 65536, 128),
+        (32, 4096, 65536, 128),
+        (64, 64, 65536, 128),
+        (64, 4096, 65536, 128),
+        # 12-bank h=32 long-context bank overflow (fullest > 1024 on bank 0)
+        (32, 64, 70000, 384),
+    ],
+)
+def test_fp4_indexer_bank_overflow(heads, rows, ctx_len, skew_period):
     """A row whose candidates crowd one bank past its capacity is flagged overflow, and its slab keeps a valid subset
-    (in range, no duplicates, the reference's own scores, all >= T), with few blocks (split mode, 8 banks) and many."""
-    inp = make_inputs(heads, [(65536, rows)], 1, seed=7, skew_bank=True)
+    (in range, no duplicates, the reference's own scores, all >= T), across 4-, 8-, and 12-bank paths."""
+    inp = make_inputs(
+        heads, [(ctx_len, rows)], 1, seed=7, skew_bank=True, skew_period=skew_period
+    )
     out = fp4_indexer_candidates(
         inp["q_fp4"],
         inp["q_sf"],
@@ -431,6 +597,8 @@ def test_fp4_indexer_bank_overflow(heads, rows):
         2048,
     )
     torch.cuda.synchronize()
+    if heads == 32 and ctx_len > 65536:
+        assert (out.meta[:, 10] == 12).all(), "expected 12-bank h=32 long-context path"
     assert bool(out.overflow.bool().any()), "no row flagged overflow"
     lens = (inp["ke"] - inp["ks"]).to(torch.int64)
     sel, scores, indices = candidates(out)
