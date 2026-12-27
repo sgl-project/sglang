@@ -60,6 +60,56 @@ response = requests.post(url, json=data)
 print_highlight(response.json())
 ```
 
+## Request-Group Epoch Fences (`/advance_epoch`)
+
+For interactive or full-duplex agentic workloads where newer observations or user barge-in instructions invalidate in-flight generations, SGLang supports server-side **request-group epoch fences** on the Python serving stack (`/generate`, `/v1/chat/completions`, `/v1/completions`, and `Engine.generate` / `Engine.advance_epoch`).
+
+1. **Mint a request group** with `POST /advance_epoch` (`id: null`) and a bounded concurrent lane limit `max_inflight` (`1..16`):
+
+```python Example
+import requests
+
+grp = requests.post(
+    f"http://localhost:{port}/advance_epoch",
+    json={"id": None, "epoch": 1, "max_inflight": 2},
+).json()
+group_id = grp["id"]
+```
+
+2. **Attach `request_group` to generation requests**:
+   - `epoch < floor_epoch`: rejected fail-closed at intake with HTTP `409` (`err_type: "stale_epoch"`).
+   - `epoch == floor_epoch`: up to `max_inflight` concurrent lanes run in parallel; lane `K + 1` deterministically supersedes the oldest live same-epoch lane.
+   - `epoch > floor_epoch`: atomically advances `floor_epoch` and supersedes all older live lanes with structured abort metadata (`err_type: "superseded"`, `superseded_by_epoch`, `abort_timestamp_ns`) and zero post-supersede token output.
+
+```python Example
+resp = requests.post(
+    f"http://localhost:{port}/generate",
+    json={
+        "text": "Next action for updated observation",
+        "sampling_params": {"max_new_tokens": 128},
+        "request_group": {"id": group_id, "epoch": 1},
+    },
+)
+```
+
+3. **Explicit barge-in or close**: advance `epoch` without sending a new prompt, or pass `"close": true` to cancel all live lanes and remove the group (expired or closed groups are never auto-recreated; late requests return HTTP `404`).
+
+```python Example
+# Immediate barge-in without a new prompt
+requests.post(
+    f"http://localhost:{port}/advance_epoch",
+    json={"id": group_id, "epoch": 2},
+)
+
+# Close the group when the task finishes
+requests.post(
+    f"http://localhost:{port}/advance_epoch",
+    json={"id": group_id, "epoch": 2, "close": True},
+)
+```
+
+When running with multi-rank data parallelism (`--dp-size > 1`), pass a consistent `routed_dp_rank` on both `/advance_epoch` and grouped generation requests so control messages and generations stay FIFO-ordered on the same DP worker.
+
 ## Get Model Info
 
 Get the information of the model.
