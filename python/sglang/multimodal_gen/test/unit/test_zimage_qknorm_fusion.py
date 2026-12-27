@@ -1,10 +1,13 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
+from sglang.multimodal_gen.runtime.layers.rotary_embedding import utils as rope_utils
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.utils import (
     apply_flashinfer_rope_qk_inplace,
 )
+from sglang.multimodal_gen.runtime.models.dits import zimage as zimage_module
 from sglang.multimodal_gen.runtime.models.dits.zimage import (
     ZImageRMSNorm,
     ZImageTransformer2DModel,
@@ -13,6 +16,38 @@ from sglang.multimodal_gen.runtime.models.dits.zimage import (
 )
 
 HEAD_DIM = 128
+
+
+def _interleaved_rope_reference(x, cos_sin_cache, positions):
+    """FlashInfer's interleaved RoPE arithmetic: fma(x0, cos, -(x1 * sin)) and
+    fma(x1, cos, x0 * sin) in FP32, then BF16. FP64 holds x0 * cos exactly, so
+    the FP64 sum rounds to FP32 like the fma."""
+    half = x.shape[-1] // 2
+    cos_sin = cos_sin_cache[positions].view(*x.shape[:2], 1, x.shape[-1])
+    cos, sin = cos_sin[..., :half].double(), cos_sin[..., half:]
+    x0, x1 = x[..., 0::2].float(), x[..., 1::2].float()
+    out0 = x0.double() * cos - (x1 * sin).double()
+    out1 = x1.double() * cos + (x0 * sin).double()
+    return torch.stack((out0, out1), dim=-1).flatten(-2).float().to(x.dtype)
+
+
+def _rope_reference(q, k, cos_sin_cache, positions):
+    """FlashInfer's interleaved RoPE where it is loaded. FlashInfer is CUDA-only
+    and apply_flashinfer_rope_qk_inplace rotates in BF16 without it, so other
+    platforms repeat FlashInfer's FP32 arithmetic instead."""
+    if rope_utils.flashinfer_apply_rope_inplace is not None:
+        return apply_flashinfer_rope_qk_inplace(
+            q=q.clone(),
+            k=k.clone(),
+            cos_sin_cache=cos_sin_cache,
+            head_size=HEAD_DIM,
+            is_neox=False,
+            positions=positions,
+        )
+    return (
+        _interleaved_rope_reference(q, cos_sin_cache, positions),
+        _interleaved_rope_reference(k, cos_sin_cache, positions),
+    )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -68,14 +103,7 @@ class TestZImageQkNormFusion(unittest.TestCase):
 
         # Reference: separate native qk-norm + flashinfer interleaved RoPE
         q_ref, k_ref = zimage_native_qk_rmsnorm(q, k, norm_q, norm_k, HEAD_DIM)
-        q_ref, k_ref = apply_flashinfer_rope_qk_inplace(
-            q=q_ref.clone(),
-            k=k_ref.clone(),
-            cos_sin_cache=cos_sin,
-            head_size=HEAD_DIM,
-            is_neox=False,
-            positions=positions,
-        )
+        q_ref, k_ref = _rope_reference(q_ref, k_ref, cos_sin, positions)
 
         # Implicit positions (positions=None)
         fused = zimage_native_qk_rmsnorm_rope(
@@ -95,14 +123,7 @@ class TestZImageQkNormFusion(unittest.TestCase):
         )
         pos_b2 = torch.randint(0, seq_len, (128,), device="cuda", dtype=torch.long)
         qb_ref, kb_ref = zimage_native_qk_rmsnorm(qb, kb, norm_q, norm_k, HEAD_DIM)
-        qb_ref, kb_ref = apply_flashinfer_rope_qk_inplace(
-            q=qb_ref.clone(),
-            k=kb_ref.clone(),
-            cos_sin_cache=cos_sin,
-            head_size=HEAD_DIM,
-            is_neox=False,
-            positions=pos_b2,
-        )
+        qb_ref, kb_ref = _rope_reference(qb_ref, kb_ref, cos_sin, pos_b2)
         fused_b2 = zimage_native_qk_rmsnorm_rope(
             qb, kb, norm_q, norm_k, HEAD_DIM, cos_sin, positions=pos_b2
         )
@@ -132,6 +153,8 @@ class TestZImageQkNormFusion(unittest.TestCase):
             zimage_native_qk_rmsnorm_rope(q, k, norm_q, norm_k_diff, HEAD_DIM, good_cs)
         )
 
+    # Only CUDA defers the block boundary; the hook guard is checked on any GPU.
+    @patch.object(zimage_module, "_is_cuda", True)
     def test_block_boundary_deferral_guard_respects_hooks(self):
         class _DummyBlock(torch.nn.Module):
             modulation = True
