@@ -183,10 +183,6 @@ def fused_pack_segmented_qkv(
     assert all(t.dtype == q_prefix.dtype for t in (*prefixes, *mains))
     assert indices.dtype in (torch.int32, torch.int64)
 
-    q_prefix, k_prefix, v_prefix = (t.contiguous() for t in prefixes)
-    q_main, k_main, v_main = (t.contiguous() for t in mains)
-    prefixes = (q_prefix, k_prefix, v_prefix)
-    mains = (q_main, k_main, v_main)
     batch_size, prefix_rows, num_heads, head_dim = q_prefix.shape
     main_rows = q_main.shape[1]
     hd = num_heads * head_dim
@@ -196,8 +192,32 @@ def fused_pack_segmented_qkv(
             t.new_empty(0, num_heads, head_dim) for t in (q_prefix, k_prefix, v_prefix)
         )
 
-    prefix_flat = tuple(t.view(batch_size * prefix_rows, hd) for t in prefixes)
-    main_flat = tuple(t.view(batch_size * main_rows, hd) for t in mains)
+    def _to_row_strided_2d(
+        tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor], rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        def _is_row_strided(t: torch.Tensor) -> bool:
+            st = t.stride()
+            if st[3] != 1 or st[2] != head_dim:
+                return False
+            return batch_size == 1 or st[0] == rows * st[1]
+
+        if all(_is_row_strided(t) for t in tensors) and (
+            tensors[0].stride(1) == tensors[1].stride(1) == tensors[2].stride(1)
+        ):
+            row_stride = tensors[0].stride(1)
+            return tuple(
+                torch.as_strided(
+                    t,
+                    size=(batch_size * rows, hd),
+                    stride=(row_stride, 1),
+                    storage_offset=t.storage_offset(),
+                )
+                for t in tensors
+            )
+        return tuple(t.contiguous().view(batch_size * rows, hd) for t in tensors)
+
+    prefix_flat = _to_row_strided_2d(prefixes, prefix_rows)
+    main_flat = _to_row_strided_2d(mains, main_rows)
     outputs = tuple(
         torch.empty(n_valid, hd, dtype=q_prefix.dtype, device=q_prefix.device)
         for _ in range(3)

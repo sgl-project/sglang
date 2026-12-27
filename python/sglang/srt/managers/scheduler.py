@@ -353,6 +353,9 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
     _prefill_attention_pairs,
 )
+from sglang.srt.managers.scheduler_components.mm_request_processor import (
+    MultimodalRequestProcessor,
+)
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
@@ -441,7 +444,6 @@ from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
 from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
-from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
@@ -1398,7 +1400,7 @@ class Scheduler(
         """Allocate KV cache pools for target and draft workers."""
         self.init_target_memory_pool()
         # Lands the retraction backend on the disagg bag before the draft
-        # worker's HiCache plan reads it.
+        # worker's HiCache plan and CPU-retraction registration read it.
         kv_cache_builder.resolve_decode_retraction_backup(tp_worker=self.tp_worker)
         if self.draft_worker is not None:
             pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
@@ -1409,6 +1411,14 @@ class Scheduler(
                 sampling_params_pool=sampling_params_pool,
             )
             self.draft_worker.init_hicache_draft_plan()
+            draft_kv_ring = self.draft_worker.draft_kv_ring
+            kv_cache_builder.register_cpu_retraction_draft_pools(
+                allocator=allocator,
+                draft_runners=self.draft_worker.draft_model_runners(),
+                exclude_pools=(
+                    (draft_kv_ring.pool,) if draft_kv_ring is not None else ()
+                ),
+            )
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
@@ -3529,15 +3539,15 @@ class Scheduler(
             recv_from_tokenizer=self.recv_from_tokenizer,
             recv_skipper=self.recv_skipper,
             input_blocker=self.input_blocker,
-            mm_receiver=self.mm_receiver,
-            model_config=self.model_config,
+            mm_request_processor=MultimodalRequestProcessor.from_config(
+                model_config=self.model_config,
+                mm_receiver=self.mm_receiver,
+            ),
             max_recv_per_poll=self.max_recv_per_poll,
-            request_retirer=self.request_retirer,
             get_last_batch=lambda: self.last_batch,
             rust_server_mode=envs.SGLANG_RUST_SERVER.get(),
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
-            mm_input_validator=resolve_mm_input_validator(self.model_config),
         )
 
     def init_dp_attn_adapter(self) -> None:

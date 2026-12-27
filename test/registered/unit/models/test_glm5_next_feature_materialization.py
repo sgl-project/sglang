@@ -31,16 +31,17 @@ def _item(feature, grid, *, video=False):
     return SimpleNamespace(feature=feature, **{key: torch.tensor([grid])})
 
 
+class _StubGlm5NextModel(Glm5NextForConditionalGeneration):
+    def __init__(self, visual, *, use_data_parallel=False):
+        torch.nn.Module.__init__(self)
+        self.visual = visual
+        self.use_data_parallel = use_data_parallel
+
+
 class TestGlm5NextFeatureMaterialization(CustomTestCase):
     @staticmethod
     def _model(visual, *, use_data_parallel=False):
-        model = Glm5NextForConditionalGeneration.__new__(
-            Glm5NextForConditionalGeneration
-        )
-        torch.nn.Module.__init__(model)
-        model.visual = visual
-        model.use_data_parallel = use_data_parallel
-        return model
+        return _StubGlm5NextModel(visual, use_data_parallel=use_data_parallel)
 
     def test_single_item_materializes_without_cat(self):
         visual = _RecordingVisual()
@@ -155,7 +156,11 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
             self.assertEqual(call.kwargs["pixel_values_dtype"], visual.dtype)
 
     def test_pre_embed_feature_move_is_deferred(self):
-        model = self._model(_RecordingVisual())
+        # _can_skip_pre_embed_feature_move matches owner.__class__.__name__.
+        model_cls = type(
+            Glm5NextForConditionalGeneration.__name__, (_StubGlm5NextModel,), {}
+        )
+        model = model_cls(_RecordingVisual())
         self.assertTrue(_can_skip_pre_embed_feature_move(model.get_image_feature))
         self.assertTrue(_can_skip_pre_embed_feature_move(model.get_video_feature))
 
@@ -211,8 +216,21 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
         )
         validator(MultimodalInputs(mm_items=[good_item]))
 
-        ipc_good = CudaIpcTensorTransportProxy.__new__(CudaIpcTensorTransportProxy)
-        ipc_good.proxy_state = {"ipc_extra": {"recons_shape": (4, 6)}}
+        def _cuda_ipc_proxy(shape):
+            tensor = torch.empty(shape)
+            return CudaIpcTensorTransportProxy(
+                data=tensor,
+                info_data=tensor,
+                pool_ipc_handle=None,
+                pool_byte_offset=0,
+                ready_byte_offset=0,
+                ack_byte_offset=0,
+                generation=0,
+                total_consumer_count=1,
+                use_pool_handle_cache=False,
+            )
+
+        ipc_good = _cuda_ipc_proxy((4, 6))
         validator(
             MultimodalInputs(
                 mm_items=[
@@ -227,8 +245,7 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
             )
         )
 
-        ipc_bad = CudaIpcTensorTransportProxy.__new__(CudaIpcTensorTransportProxy)
-        ipc_bad.proxy_state = {"ipc_extra": {"recons_shape": (5, 6)}}
+        ipc_bad = _cuda_ipc_proxy((5, 6))
         for label, item, pattern in (
             (
                 "row_mismatch",
@@ -347,23 +364,12 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
                 model.get_image_feature([_item(img, [-1, -2, 2])])
 
     @staticmethod
-    def _receiver(mm_input_validator):
-        from sglang.srt.managers.scheduler_components.request_receiver import (
-            SchedulerRequestReceiver,
+    def _mm_processor(mm_input_validator):
+        from sglang.srt.managers.scheduler_components.mm_request_processor import (
+            MultimodalRequestProcessor,
         )
 
-        return SchedulerRequestReceiver(
-            recv_from_tokenizer=None,
-            recv_skipper=None,
-            input_blocker=None,
-            mm_receiver=None,
-            model_config=SimpleNamespace(is_multimodal=True),
-            max_recv_per_poll=-1,
-            request_retirer=None,
-            get_last_batch=lambda: None,
-            rust_server_mode=False,
-            mm_input_validator=mm_input_validator,
-        )
+        return MultimodalRequestProcessor(mm_input_validator=mm_input_validator)
 
     def test_ingress_validation_reused_for_unchanged_items_and_rechecked_on_mutation(
         self,
@@ -461,7 +467,7 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
             )
         )
         validator = Glm5NextForConditionalGeneration.build_mm_input_validator(hf_cfg)
-        receiver = self._receiver(validator)
+        processor = self._mm_processor(validator)
 
         with torch.inference_mode():
             img_grid = torch.tensor([[1, 2, 2]])
@@ -501,10 +507,10 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
         )
 
         with patch(
-            "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+            "sglang.srt.managers.scheduler_components.mm_request_processor.get_parallel",
             return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
         ):
-            receiver._finalize_shm_features([req])
+            processor.prepare_features([req])
 
         self.assertIs(req.mm_inputs, mm_out)
         self.assertNotIsInstance(req.mm_inputs, MMInputsProcessError)
@@ -562,7 +568,7 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
         validator(MultimodalInputs(mm_items=[reused_item]))
         self.assertNotIn(glm5_next._VALIDATED_GRID_SIGNATURE_ATTR, reused_item.__dict__)
 
-    def test_finalize_shm_features_returns_early_for_text_only_batch(self):
+    def test_prepare_features_returns_early_for_text_only_batch(self):
         from array import array
 
         from sglang.srt.managers.io_struct import (
@@ -594,7 +600,7 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
             )
 
         called = []
-        receiver = self._receiver(lambda mm: called.append(mm))
+        processor = self._mm_processor(lambda mm: called.append(mm))
         text_req = _make_req("text-only")
         text_batch = BatchTokenizedGenerateReqInput(
             batch=[_make_req("batch-text-1"), _make_req("batch-text-2")]
@@ -602,22 +608,22 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
 
         with (
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
+                "sglang.srt.managers.scheduler_components.mm_request_processor.classify_shm_features",
                 side_effect=AssertionError(
-                    "text-only batch must skip has_shm_features"
+                    "text-only batch must skip classify_shm_features"
                 ),
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.torch.zeros",
+                "sglang.srt.managers.scheduler_components.mm_request_processor.torch.zeros",
                 side_effect=AssertionError("text-only batch must return early"),
             ),
         ):
-            receiver._finalize_shm_features([text_req, text_batch])
+            processor.prepare_features([text_req, text_batch])
 
         self.assertEqual(called, [])
         self.assertIsNone(text_req.mm_inputs)
 
-        # Mixed batch filters out text requests before has_shm_features and validation.
+        # Mixed batch filters out text requests before classify_shm_features and validation.
         mm_out = MultimodalProcessorOutput(
             mm_items=[
                 MultimodalDataItem(
@@ -628,27 +634,27 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
             ]
         )
         mm_req = _make_req("mm-1", mm_inputs=mm_out)
-        seen_has_shm = []
+        seen_classify_shm = []
 
-        def fake_has_shm(reqs):
-            seen_has_shm.append([r.rid for r in reqs])
-            return False
+        def fake_classify_shm(reqs):
+            seen_classify_shm.append([r.rid for r in reqs])
+            return False, False
 
         with (
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
-                side_effect=fake_has_shm,
+                "sglang.srt.managers.scheduler_components.mm_request_processor.classify_shm_features",
+                side_effect=fake_classify_shm,
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+                "sglang.srt.managers.scheduler_components.mm_request_processor.get_parallel",
                 return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
             ),
         ):
-            receiver._finalize_shm_features(
+            processor.prepare_features(
                 [text_req, BatchTokenizedGenerateReqInput(batch=[text_req, mm_req])]
             )
 
-        self.assertEqual(seen_has_shm, [["mm-1"], ["mm-1"]])
+        self.assertEqual(seen_classify_shm, [["mm-1"]])
         self.assertEqual(called, [mm_out])
 
     def test_session_append_with_bos_rejects_mm_input_process_error(self):
@@ -678,7 +684,7 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
                 in_channels=3, temporal_patch_size=2, patch_size=1
             )
         )
-        receiver = self._receiver(
+        processor = self._mm_processor(
             Glm5NextForConditionalGeneration.build_mm_input_validator(hf_cfg)
         )
 
@@ -704,10 +710,10 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
             bootstrap_port=1,
         )
         with patch(
-            "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+            "sglang.srt.managers.scheduler_components.mm_request_processor.get_parallel",
             return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
         ):
-            receiver._finalize_shm_features([recv_req])
+            processor.prepare_features([recv_req])
         self.assertIsInstance(recv_req.mm_inputs, MMInputsProcessError)
 
         # Direct _strip_bos_token also ignores MMInputsProcessError without raising.
@@ -742,23 +748,27 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
 
         queued = []
         flushed = []
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.session_controller = {"sess-1": session}
-        scheduler.enable_session_radix_cache = False
-        scheduler.model_config = SimpleNamespace(
-            hf_eos_token_id=None, vocab_size=128, token_id_vocab_size=128
-        )
-        scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
-        scheduler.kv_events_publisher = SimpleNamespace(
-            enable_kv_cache_events=False, storage_publishes_kv_events=False
-        )
-        scheduler.tokenizer = SimpleNamespace(bos_token_id=1)
-        scheduler.dllm_config = None
-        scheduler._linker_ingress_pending = [object()]
-        scheduler._flush_linker_ingress_batch = lambda: flushed.append(True)
-        scheduler._maybe_namespace_elastic_radix_cache = lambda req: None
-        scheduler.init_req_max_new_tokens = lambda req: None
-        scheduler._add_request_to_queue = queued.append
+
+        class _SessionAbortScheduler(Scheduler):
+            def __init__(self):
+                self.session_controller = {"sess-1": session}
+                self.enable_session_radix_cache = False
+                self.model_config = SimpleNamespace(
+                    hf_eos_token_id=None, vocab_size=128, token_id_vocab_size=128
+                )
+                self.metrics_reporter = SimpleNamespace(enable_metrics=False)
+                self.kv_events_publisher = SimpleNamespace(
+                    enable_kv_cache_events=False, storage_publishes_kv_events=False
+                )
+                self.tokenizer = SimpleNamespace(bos_token_id=1)
+                self.dllm_config = None
+                self._linker_ingress_pending = [object()]
+                self._flush_linker_ingress_batch = lambda: flushed.append(True)
+                self._maybe_namespace_elastic_radix_cache = lambda req: None
+                self.init_req_max_new_tokens = lambda req: None
+                self._add_request_to_queue = queued.append
+
+        scheduler = _SessionAbortScheduler()
 
         with get_parallel().override(tp_rank=0):
             scheduler.handle_generate_request(recv_req)
