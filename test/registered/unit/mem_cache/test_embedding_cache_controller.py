@@ -2,6 +2,7 @@
 
 import threading
 import unittest
+from contextlib import nullcontext
 from queue import Queue
 from unittest import mock
 from unittest.mock import MagicMock
@@ -290,6 +291,74 @@ class TestDeviceAgnosticCopyPath(unittest.TestCase):
 
         ctrl.wait_load_to_device([handle])
         self.assertTrue(torch.equal(dst, src))
+
+    def _start_loads(self, ctrl, keys):
+        for key in keys:
+            _insert_ready_entry(ctrl, key, torch.ones((2, 4)))
+        ctrl._copy_streams["cpu"] = torch.cpu.Stream()
+        dst = torch.empty((2 * len(keys), 4))
+        with mock.patch.object(
+            embedding_cache_controller,
+            "device_stream_context",
+            return_value=nullcontext(),
+        ):
+            return [
+                ctrl.load_to_device_async(key, dst, dst_token_offset=2 * i)
+                for i, key in enumerate(keys)
+            ]
+
+    def test_failed_load_wait_drains_batch_and_releases_only_its_pins(self):
+        """A failed wait must not strand completed pages or release another reader."""
+        ctrl = _make_controller(num_pages=3, dim=4, page_size=2)
+        keys = ["first", "failed", "last"]
+        handles = self._start_loads(ctrl, keys)
+        ctrl.get_pool_views(["first"])
+        handles[1].event = MagicMock()
+        handles[1].event.synchronize.side_effect = RuntimeError("transfer failed")
+        handles[1].event.query.return_value = True
+        handles[2].event = MagicMock(wraps=handles[2].event)
+
+        with self.assertRaisesRegex(RuntimeError, "transfer failed"):
+            ctrl.wait_load_to_device(handles)
+
+        self.assertEqual([ctrl.entries[key].ref_count for key in keys], [1, 0, 0])
+        handles[2].event.synchronize.assert_called_once_with()
+        ctrl.release_pool_views(["first"])
+        ctrl.prefetch("next", ["replacement"], [6], Modality.IMAGE)
+        self.assertEqual(set(ctrl.entries), {"replacement"})
+
+    def test_failed_load_wait_keeps_unconfirmed_pages_pinned(self):
+        """Only pages with confirmed completion can be reused after failed waits."""
+        ctrl = _make_controller(num_pages=3, dim=4, page_size=2)
+        handles = self._start_loads(ctrl, ["ready", "pending", "unknown"])
+        handles[1].event = MagicMock()
+        handles[1].event.synchronize.side_effect = RuntimeError("first failure")
+        handles[1].event.query.return_value = False
+        handles[2].event = MagicMock()
+        handles[2].event.synchronize.side_effect = RuntimeError("second failure")
+        handles[2].event.query.side_effect = RuntimeError("query failed")
+
+        with self.assertRaisesRegex(RuntimeError, "first failure"):
+            ctrl.wait_load_to_device(handles)
+
+        ctrl.prefetch("next", ["replacement"], [2], Modality.IMAGE)
+        self.assertEqual(set(ctrl.entries), {"pending", "unknown", "replacement"})
+        self.assertEqual(ctrl.entries["pending"].ref_count, 1)
+        self.assertEqual(ctrl.entries["unknown"].ref_count, 1)
+
+    def test_interrupted_final_wait_does_not_recycle_in_flight_page(self):
+        """An interrupted wait is not evidence that a transfer has finished."""
+        ctrl = _make_controller(num_pages=2, dim=4, page_size=2)
+        handles = self._start_loads(ctrl, ["ready", "pending"])
+        handles[-1].event = MagicMock()
+        handles[-1].event.synchronize.side_effect = KeyboardInterrupt()
+        handles[-1].event.query.return_value = False
+
+        with self.assertRaises(KeyboardInterrupt):
+            ctrl.wait_load_to_device(handles)
+
+        self.assertEqual(ctrl.entries["ready"].ref_count, 0)
+        self.assertEqual(ctrl.entries["pending"].ref_count, 1)
 
     def test_load_to_device_async_missing_entry_returns_none(self):
         ctrl = _make_controller(num_pages=4, dim=4, page_size=2)
