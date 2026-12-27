@@ -114,7 +114,7 @@ class RunningCredit(msgspec.Struct, frozen=True):
     windows: Optional[Dict[str, int]]
     single: Optional[int] = None
     single_windows: Optional[Dict[str, int]] = None
-    window_peaks: Optional[Dict[str, int]] = None
+    window_growth: Optional[Dict[str, int]] = None
     clip: Optional[int] = None
 
 
@@ -137,11 +137,11 @@ class DecodeLoad(msgspec.Struct, kw_only=True):
     single: Optional[int] = None
     single_windows: Optional[Dict[str, int]] = None
     backlog: Optional[Tuple[int, Dict[str, int]]] = None
-    active_window_peaks: Optional[Dict[str, int]] = None
-    prebuilt_window_peaks: Optional[Dict[str, int]] = None
+    active_window_growth: Optional[Dict[str, int]] = None
+    prebuilt_window_growth: Optional[Dict[str, int]] = None
     attributed_active: Optional[int] = None
     attributed_prebuilt: Optional[int] = None
-    peaks_clip: Optional[int] = None
+    growth_clip: Optional[int] = None
 
 
 class DecodePreallocator:
@@ -497,58 +497,72 @@ class DecodePreallocator:
         self,
         per_req_peak: int,
         used: int,
-        active_peak: int,
+        active_tokens: int,
         reserved_tokens: int,
         prebuilt_n: int,
-        prebuilt_peak: int,
+        prebuilt_tokens: int,
     ) -> Tuple[int, int]:
         if not self.bind_window_tails:
             return (
-                min(reserved_tokens, max(0, active_peak - used)),
+                min(reserved_tokens, max(0, active_tokens - used)),
                 min(
                     self.reserve * prebuilt_n,
-                    max(0, prebuilt_peak - used),
+                    max(0, prebuilt_tokens - used),
                 ),
             )
-        growth = max(0, active_peak - used)
-        reserved = growth if per_req_peak > 0 else min(reserved_tokens, growth)
+        reserved = (
+            active_tokens if per_req_peak > 0 else min(reserved_tokens, active_tokens)
+        )
         if not prebuilt_n:
             return reserved, 0
-        total_growth = max(0, active_peak + prebuilt_peak - used)
-        prebuilt_growth = max(0, total_growth - growth)
         prebuilt_reserved = (
-            prebuilt_growth
+            prebuilt_tokens
             if per_req_peak > 0
-            else min(self.reserve * prebuilt_n, prebuilt_growth)
+            else min(self.reserve * prebuilt_n, prebuilt_tokens)
         )
         return reserved, prebuilt_reserved
+
+    def _req_window_growth(
+        self,
+        req: Req,
+        *,
+        bounds: Optional[_WindowDecodeBounds],
+        clip: int,
+    ) -> Dict[str, int]:
+        return self._req_window_state(
+            req, bounds=bounds, clip=clip, need_private=False
+        )[2]
 
     def _req_window_state(
         self,
         req: Req,
         *,
         bounds: Optional[_WindowDecodeBounds],
-        retained: Dict[str, int],
         clip: int,
+        need_private: bool = True,
     ) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, int]]:
         allocator = self.allocator
         names = allocator.window_pool_names()
         if is_swa_req_ring(allocator):
+            cost = 0 if req.kv.kv_allocated_len > 0 else allocator._swa_ring_cost
+            growth = dict.fromkeys(names, cost)
+            if not need_private:
+                return {}, {}, growth
             ring = dict.fromkeys(names, allocator._swa_ring_cost)
-            return ring, dict(ring), dict(ring)
+            return ring, dict(ring), growth
         if not self.bind_window_tails:
+            if not need_private:
+                return {}, {}, dict.fromkeys(names, 0)
             held = len(req.origin_input_ids) + len(req.output_ids)
-            growth = min(req.sampling_params.max_new_tokens, clip)
+            step_growth = min(req.sampling_params.max_new_tokens, clip)
             retractable = dict.fromkeys(names, held)
             private_peaks = {
-                name: tail + growth
+                name: tail + step_growth
                 for name, tail in self.window_tails(len(req.origin_input_ids)).items()
             }
-            total_peaks = {name: retained.get(name) or 0 for name in names}
-            return retractable, private_peaks, total_peaks
+            return retractable, private_peaks, dict.fromkeys(names, 0)
 
         assert bounds is not None
-        page_size = bounds.page_size
         remaining_new = max(0, req.sampling_params.max_new_tokens - len(req.output_ids))
         req_reprefill = self._window_reprefill_tail_tokens(req)
         committed = (
@@ -557,56 +571,39 @@ class DecodePreallocator:
             else pre_alloc_fill_len(req)
         )
         if req.kv.kv_allocated_len > 0:
+            page_size = bounds.page_size
             allocated = ceil_align(req.kv.kv_allocated_len, page_size)
+            dead_lo = req.kv.window_dead_lo(page_size)
+            pinned_priv = (
+                max(0, dead_lo - req.kv.cache_protected_len) if need_private else 0
+            )
             retractable = {}
             private_peaks = {}
-            total_peaks = {}
+            growth = {}
             for name in names:
-                evicted = req.kv.get_evicted_seqlen(name)
-                window_freed = max(0, evicted - req.kv.window_dead_lo(page_size))
-                priv_held = max(0, kv_private_window_tokens(req.kv, page_size, name))
-                tot_held = max(priv_held, allocated - evicted)
-                priv_tail = max(
-                    0, committed - req.kv.cache_protected_len - window_freed
-                )
-                tot_tail = max(0, committed - evicted)
-                retractable[name] = priv_held
-                private_peaks[name] = max(
-                    priv_held,
+                active_lo = max(dead_lo, req.kv.get_evicted_seqlen(name))
+                live_held = max(0, allocated - active_lo)
+                live_tail = max(0, committed - active_lo)
+                live_peak = max(
+                    live_held,
                     self._window_decode_peak_tokens(
                         name,
-                        priv_tail,
+                        live_tail,
                         remaining_new,
                         bounds=bounds,
                         reprefill_tail_tokens=req_reprefill,
                         clip=clip,
                     ),
                 )
-                total_peaks[name] = max(
-                    tot_held,
-                    self._window_decode_peak_tokens(
-                        name,
-                        tot_tail,
-                        remaining_new,
-                        bounds=bounds,
-                        reprefill_tail_tokens=req_reprefill,
-                        clip=clip,
-                    ),
-                )
-            return retractable, private_peaks, total_peaks
+                delta = live_peak - live_held
+                growth[name] = delta
+                if need_private:
+                    held = pinned_priv + live_held
+                    retractable[name] = held
+                    private_peaks[name] = held + delta
+            return retractable, private_peaks, growth
 
-        prompt_tails = self.window_tails(len(req.origin_input_ids))
         current_tails = self.window_tails(committed)
-        retractable = {
-            name: self._window_decode_peak_tokens(
-                name,
-                prompt_tails[name],
-                len(req.output_ids),
-                bounds=bounds,
-                reprefill_tail_tokens=req_reprefill,
-            )
-            for name in names
-        }
         peaks = {
             name: self._window_decode_peak_tokens(
                 name,
@@ -618,27 +615,50 @@ class DecodePreallocator:
             )
             for name in names
         }
+        if not need_private:
+            return {}, {}, peaks
+        prompt_tails = self.window_tails(len(req.origin_input_ids))
+        retractable = {
+            name: self._window_decode_peak_tokens(
+                name,
+                prompt_tails[name],
+                len(req.output_ids),
+                bounds=bounds,
+                reprefill_tail_tokens=req_reprefill,
+            )
+            for name in names
+        }
         return retractable, peaks, dict(peaks)
 
     def _window_retractable_lens(
         self, req: Req, *, bounds: Optional[_WindowDecodeBounds] = None
     ) -> Dict[str, int]:
         """What retracting ``req`` frees in each window sub-pool, by name."""
-        decode_bounds = (
-            bounds
-            if bounds is not None
-            else (
-                self._window_decode_bounds()
-                if self.bind_window_tails and not is_swa_req_ring(self.allocator)
-                else None
+        allocator = self.allocator
+        names = allocator.window_pool_names()
+        if is_swa_req_ring(allocator):
+            return dict.fromkeys(names, allocator._swa_ring_cost)
+        if not self.bind_window_tails:
+            return dict.fromkeys(names, len(req.origin_input_ids) + len(req.output_ids))
+        if req.kv.kv_allocated_len > 0:
+            page_size = bounds.page_size if bounds is not None else allocator.page_size
+            return {
+                name: max(0, kv_private_window_tokens(req.kv, page_size, name))
+                for name in names
+            }
+        decode_bounds = bounds if bounds is not None else self._window_decode_bounds()
+        req_reprefill = self._window_reprefill_tail_tokens(req)
+        prompt_tails = self.window_tails(len(req.origin_input_ids))
+        return {
+            name: self._window_decode_peak_tokens(
+                name,
+                prompt_tails[name],
+                len(req.output_ids),
+                bounds=decode_bounds,
+                reprefill_tail_tokens=req_reprefill,
             )
-        )
-        return self._req_window_state(
-            req,
-            bounds=decode_bounds,
-            retained=decode_bounds.retained if decode_bounds is not None else {},
-            clip=_DEFAULT_CLIP_MAX_NEW_TOKEN,
-        )[0]
+            for name in names
+        }
 
     def _retracted_token_counts(
         self, retracted: Iterable[Req], *, clip: int = _DEFAULT_CLIP_MAX_NEW_TOKEN
@@ -671,29 +691,28 @@ class DecodePreallocator:
         single = (max_full - full) if running else 0
         windows = None
         single_windows = None
-        window_peaks = None
+        window_growth = None
         if self.prices_windows:
             names = self.allocator.window_pool_names()
             windows = dict.fromkeys(names, 0)
-            window_peaks = dict.fromkeys(names, 0)
+            if self.bind_window_tails:
+                window_growth = dict.fromkeys(names, 0)
             bounds = (
                 self._window_decode_bounds()
-                if self.bind_window_tails and not is_swa_req_ring(self.allocator)
+                if self.bind_window_tails
+                and running
+                and not is_swa_req_ring(self.allocator)
                 else None
-            )
-            retained = (
-                bounds.retained
-                if bounds is not None
-                else (self.storage().retained_window_lengths() if running else {})
             )
             largest: Dict[str, int] = {}
             for req in running:
-                retractable, priv_peaks, tot_peaks = self._req_window_state(
-                    req, bounds=bounds, retained=retained, clip=clip
+                retractable, priv_peaks, req_growth = self._req_window_state(
+                    req, bounds=bounds, clip=clip
                 )
                 for name in names:
                     windows[name] += retractable[name]
-                    window_peaks[name] += tot_peaks[name]
+                    if window_growth is not None:
+                        window_growth[name] += req_growth[name]
                     largest[name] = max(
                         largest.get(name, priv_peaks[name]), priv_peaks[name]
                     )
@@ -707,7 +726,7 @@ class DecodePreallocator:
             windows,
             single=single,
             single_windows=single_windows,
-            window_peaks=window_peaks,
+            window_growth=window_growth,
             clip=clip,
         )
 
@@ -739,64 +758,47 @@ class DecodePreallocator:
             for name in names
         }
 
-    def _ensure_window_load_peaks(
+    def _ensure_window_load_growth(
         self,
         load: DecodeLoad,
         *,
         bounds: Optional[_WindowDecodeBounds],
-        retained: Dict[str, int],
         clip: int,
     ) -> None:
-        if load.active_window_peaks is not None and load.peaks_clip == clip:
+        if load.active_window_growth is not None and load.growth_clip == clip:
             return
         names = self.allocator.window_pool_names()
-        if not self.bind_window_tails:
-            active_n = len(load.running) + len(load.in_flight)
-            prebuilt_n = len(load.prebuilt_reqs)
-            load.active_window_peaks = {
-                name: active_n * (retained.get(name) or 0) for name in names
-            }
-            load.prebuilt_window_peaks = {
-                name: prebuilt_n * (retained.get(name) or 0) for name in names
-            }
-            load.attributed_active = active_n
-            load.attributed_prebuilt = prebuilt_n
-            load.peaks_clip = clip
-            return
         if (
             load.credit is not None
-            and load.credit.window_peaks is not None
+            and load.credit.window_growth is not None
             and load.credit.clip == clip
         ):
-            active_peaks = dict(load.credit.window_peaks)
+            active_growth = dict(load.credit.window_growth)
         else:
-            active_peaks = dict.fromkeys(names, 0)
+            active_growth = dict.fromkeys(names, 0)
             for req in load.running:
-                _, _, tot_peaks = self._req_window_state(
-                    req, bounds=bounds, retained=retained, clip=clip
-                )
-                for name, peak in tot_peaks.items():
-                    active_peaks[name] += peak
+                for name, delta in self._req_window_growth(
+                    req, bounds=bounds, clip=clip
+                ).items():
+                    active_growth[name] += delta
         for req in load.in_flight:
-            _, _, tot_peaks = self._req_window_state(
-                req, bounds=bounds, retained=retained, clip=clip
-            )
-            for name, peak in tot_peaks.items():
-                active_peaks[name] += peak
+            for name, delta in self._req_window_growth(
+                req, bounds=bounds, clip=clip
+            ).items():
+                active_growth[name] += delta
 
-        prebuilt_peaks = dict.fromkeys(names, 0)
+        prebuilt_growth = dict.fromkeys(names, 0)
         for req in load.prebuilt_reqs:
-            _, _, tot_peaks = self._req_window_state(
-                req, bounds=bounds, retained=retained, clip=clip
-            )
-            for name, peak in tot_peaks.items():
-                prebuilt_peaks[name] += peak
+            for name, delta in self._req_window_growth(
+                req, bounds=bounds, clip=clip
+            ).items():
+                prebuilt_growth[name] += delta
 
-        load.active_window_peaks = active_peaks
-        load.prebuilt_window_peaks = prebuilt_peaks
+        load.active_window_growth = active_growth
+        load.prebuilt_window_growth = prebuilt_growth
         load.attributed_active = len(load.running) + len(load.in_flight)
         load.attributed_prebuilt = len(load.prebuilt_reqs)
-        load.peaks_clip = clip
+        load.growth_clip = clip
 
     def note_admitted(
         self,
@@ -808,27 +810,19 @@ class DecodePreallocator:
     ) -> None:
         load.active += 1
         load.restore_tokens += restore_tokens
-        if req is None or not self.prices_windows:
+        if req is None or not self.bind_window_tails:
             return
         bounds = (
             self._window_decode_bounds()
-            if self.bind_window_tails and not is_swa_req_ring(self.allocator)
+            if not is_swa_req_ring(self.allocator)
             else None
         )
-        retained = (
-            bounds.retained
-            if bounds is not None
-            else self.storage().retained_window_lengths()
-        )
-        self._ensure_window_load_peaks(
-            load, bounds=bounds, retained=retained, clip=clip
-        )
-        _, _, tot_peaks = self._req_window_state(
-            req, bounds=bounds, retained=retained, clip=clip
-        )
-        for name, peak in tot_peaks.items():
-            load.active_window_peaks[name] = (
-                load.active_window_peaks.get(name, 0) + peak
+        self._ensure_window_load_growth(load, bounds=bounds, clip=clip)
+        for name, delta in self._req_window_growth(
+            req, bounds=bounds, clip=clip
+        ).items():
+            load.active_window_growth[name] = (
+                load.active_window_growth.get(name, 0) + delta
             )
         load.attributed_active = (load.attributed_active or 0) + 1
 
@@ -856,44 +850,62 @@ class DecodePreallocator:
         if used_windows:
             if load.single_windows is None:
                 load.single_windows = self._single_windows(load, clip)
-            bounds = self._window_decode_bounds() if self.bind_window_tails else None
-            retained = (
-                bounds.retained
-                if bounds is not None
-                else self.storage().retained_window_lengths()
-            )
-            self._ensure_window_load_peaks(
-                load, bounds=bounds, retained=retained, clip=clip
-            )
-            unattributed_active = max(0, n_active - (load.attributed_active or 0))
-            unattributed_prebuilt = max(0, prebuilt_n - (load.attributed_prebuilt or 0))
-            for name, used in used_windows.items():
-                per_req = (
-                    self._window_per_req_peak_tokens(name, bounds=bounds)
-                    if bounds is not None
-                    else (retained.get(name) or 0)
+            if not self.bind_window_tails:
+                retained = self.storage().retained_window_lengths()
+                for name, used in used_windows.items():
+                    per_req = retained.get(name) or 0
+                    reserved, prebuilt = self._window_decode_reservations(
+                        per_req,
+                        used,
+                        n_active * per_req,
+                        active,
+                        prebuilt_n,
+                        prebuilt_n * per_req,
+                    )
+                    pending_windows[name] = (
+                        max(reserved, load.single_windows[name])
+                        + prebuilt
+                        + retracted_windows.get(name, 0)
+                    )
+            else:
+                bounds = (
+                    self._window_decode_bounds()
+                    if not is_swa_req_ring(self.allocator)
+                    else None
                 )
-                active_peak = (
-                    load.active_window_peaks.get(name, 0)
-                    + unattributed_active * per_req
+                self._ensure_window_load_growth(load, bounds=bounds, clip=clip)
+                unattributed_active = max(0, n_active - (load.attributed_active or 0))
+                unattributed_prebuilt = max(
+                    0, prebuilt_n - (load.attributed_prebuilt or 0)
                 )
-                prebuilt_peak = (
-                    load.prebuilt_window_peaks.get(name, 0)
-                    + unattributed_prebuilt * per_req
-                )
-                reserved, prebuilt = self._window_decode_reservations(
-                    per_req,
-                    used,
-                    active_peak,
-                    active,
-                    prebuilt_n,
-                    prebuilt_peak,
-                )
-                pending_windows[name] = (
-                    max(reserved, load.single_windows[name])
-                    + prebuilt
-                    + retracted_windows.get(name, 0)
-                )
+                for name, used in used_windows.items():
+                    per_req = (
+                        self._window_per_req_peak_tokens(name, bounds=bounds)
+                        if bounds is not None
+                        else self.allocator._swa_ring_cost
+                    )
+                    fallback = per_req if per_req > 0 else self.reserve
+                    active_growth = (
+                        load.active_window_growth.get(name, 0)
+                        + unattributed_active * fallback
+                    )
+                    prebuilt_growth = (
+                        load.prebuilt_window_growth.get(name, 0)
+                        + unattributed_prebuilt * fallback
+                    )
+                    reserved, prebuilt = self._window_decode_reservations(
+                        per_req,
+                        used,
+                        active_growth,
+                        active,
+                        prebuilt_n,
+                        prebuilt_growth,
+                    )
+                    pending_windows[name] = (
+                        max(reserved, load.single_windows[name])
+                        + prebuilt
+                        + retracted_windows.get(name, 0)
+                    )
         return pending, pending_windows
 
     @capacity_decision

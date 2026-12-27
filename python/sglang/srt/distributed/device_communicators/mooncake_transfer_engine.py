@@ -54,6 +54,16 @@ def get_mooncake_tcp_queued_transfers_per_peer() -> int:
 _IB_SYSFS_PATH = "/sys/class/infiniband"
 
 
+def _uses_tent_engine() -> bool:
+    # not a knob: mirrors Mooncake C++ getenv() of MC_USE_TENT
+    return os.environ.get("MC_USE_TENT", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _ibverbs_openable_devices() -> Optional[Set[str]]:
     try:
         lib = ctypes.CDLL("libibverbs.so.1")
@@ -200,6 +210,8 @@ def get_ib_devices_for_gpu(ib_device_str: Optional[str], gpu_id: int) -> Optiona
 class MooncakeTransferEngine(KVTransferEngine):
     """Shared Mooncake transfer engine for RDMA/transfer operations."""
 
+    _uses_tcp_transport: bool = False
+
     def __init__(
         self,
         hostname: str,
@@ -339,7 +351,9 @@ class MooncakeTransferEngine(KVTransferEngine):
         elif normalized_protocol in ("ascend", "efa"):
             self._uses_tcp_transport = False
         elif normalized_protocol in ("", "rdma"):
-            self._uses_tcp_transport = not _has_usable_rdma_device(device_name)
+            self._uses_tcp_transport = not (
+                _uses_tent_engine() or _has_usable_rdma_device(device_name)
+            )
         else:
             self._uses_tcp_transport = False
 

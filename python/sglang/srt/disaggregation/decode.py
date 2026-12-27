@@ -239,15 +239,35 @@ class _ReceiveScan:
 
     def __init__(self, queue: DecodePreallocQueue):
         self.queue = queue
-        self.credit = queue.preallocator.running_credit(
-            queue.scheduler.running_batch.reqs,
-            clip=CLIP_MAX_NEW_TOKEN,
-        )
-        self.restore_tokens = queue._hicache_pending_restore_tokens()
+        self._credit: Optional[RunningCredit] = None
+        self._restore_tokens: Optional[int] = None
         self._stats = _HostStagedAdmissionStats()
         self.device_count = 0
         self.remaining = float("inf")
         self._budget = None
+
+    @property
+    def credit(self) -> RunningCredit:
+        if self._credit is None:
+            self._credit = self.queue.preallocator.running_credit(
+                self.queue.scheduler.running_batch.reqs,
+                clip=CLIP_MAX_NEW_TOKEN,
+            )
+        return self._credit
+
+    @credit.setter
+    def credit(self, value: RunningCredit) -> None:
+        self._credit = value
+
+    @property
+    def restore_tokens(self) -> int:
+        if self._restore_tokens is None:
+            self._restore_tokens = self.queue._hicache_pending_restore_tokens()
+        return self._restore_tokens
+
+    @restore_tokens.setter
+    def restore_tokens(self, value: int) -> None:
+        self._restore_tokens = value
 
     def budget(self) -> PreallocBudget:
         if self._budget is None:
@@ -1269,6 +1289,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return []
 
         resumed_reqs = []
+        stats = _HostStagedAdmissionStats()
         for req in self.retracted_queue:
             if rids_to_check is not None and req.rid not in rids_to_check:
                 continue
@@ -1280,6 +1301,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 credit=None,
                 extra_reserved_reqs=len(resumed_reqs),
                 extra_reqs=resumed_reqs,
+                stats=stats,
             )
             if not self.preallocator.admit_resume(req, budget, clip=CLIP_MAX_NEW_TOKEN):
                 break
@@ -1303,6 +1325,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.token_to_kv_pool_allocator,
                 get_disagg().disaggregation_decode_retraction_backup,
             )
+            if stats.load is not None:
+                self.preallocator.note_admitted(
+                    stats.load, req, clip=CLIP_MAX_NEW_TOKEN
+                )
 
         move(resumed_reqs, dst)
 
@@ -1711,8 +1737,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # No prefill sends this request's floors.
                 self._reset_window_floors(decode_req.req)
             decode_req.prefix_match = prefix_match
-            scan.record_take(total_prefix_len - prefix_len, req=decode_req.req)
             decode_req.req.kv.protect_prefix(total_prefix_len)
+            scan.record_take(total_prefix_len - prefix_len, req=decode_req.req)
 
             if self._defer_publish:
                 decode_req.metadata_buffer_index = (
@@ -2418,6 +2444,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         restore_tokens: int = 0,
     ) -> DecodeLoad:
         running = self.scheduler.running_batch.reqs
+        retracted = self.retracted_queue if credit is not None else ()
+        if not self.preallocator.bind_window_tails:
+            transfers = sum(
+                not r.host_staged for r in self.transfer_queue.queue.items()
+            )
+            return DecodeLoad(
+                active=(
+                    len(running)
+                    + transfers
+                    + len(self.scheduler.waiting_queue)
+                    + max(len(extra_reqs), extra_reserved_reqs)
+                ),
+                prebuilt=self._prebuilt_req_count(),
+                running=running,
+                retracted=retracted,
+                credit=credit,
+                restore_tokens=restore_tokens,
+            )
         transfers = [
             r.req for r in self.transfer_queue.queue.items() if not r.host_staged
         ]
@@ -2431,7 +2475,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             running=running,
             in_flight=in_flight,
             prebuilt_reqs=prebuilt_reqs,
-            retracted=self.retracted_queue if credit is not None else (),
+            retracted=retracted,
             credit=credit,
             restore_tokens=restore_tokens,
         )

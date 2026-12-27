@@ -4184,14 +4184,8 @@ class KVCacheConfigurator:
             return min(self._unified_sized.max_running_requests, token_capacity // 2)
         context_len = self.model_config.context_len
         if context_len > DEFAULT_REQ_TO_TOKEN_CONTEXT_THRESHOLD:
-            pre_alloc_rows = (
-                (self._req_pool_pre_alloc_size() or 0)
-                if hasattr(self, "_req_pool_pre_alloc_size")
-                else 0
-            )
-            rows_per_request = (
-                self._req_pool_rows(1) if hasattr(self, "_req_pool_rows") else 1
-            )
+            pre_alloc_rows = self._req_pool_pre_alloc_size() or 0
+            rows_per_request = self._req_pool_rows(1)
         else:
             pre_alloc_rows = 0
             rows_per_request = 1
@@ -4212,11 +4206,7 @@ class KVCacheConfigurator:
                     if get_schedule().page_size is not None
                     else context_len + 1
                 )
-                req_rows = (
-                    self._req_pool_rows(max_num_reqs)
-                    if hasattr(self, "_req_pool_rows")
-                    else max_num_reqs
-                )
+                req_rows = self._req_pool_rows(max_num_reqs)
                 req_to_token_bytes = (req_rows + pre_alloc_rows + 1) * row_width * 4
                 if req_to_token_bytes > 2 * DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES:
                     logger.warning(

@@ -91,14 +91,17 @@ def _queue(win_cap=4736, window=128, reserved=512, running=(), ev=0, ckpt=0, rep
     pkw = dict(bind_window_tails=True, tree_cache=tree, full_counters=True)
     pa = DecodePreallocator(rp, alloc, reserved, **pkw)
     sched = NS(running_batch=NS(reqs=list(running)), waiting_queue=[], last_batch=None)
+    sched.schedule_stream, sched.forward_stream = NS(wait_stream=_NOP), None
     sched.enable_hisparse, sched.enable_decode_hicache = False, False
     sched.tp_worker = NS(is_hybrid_swa=True)
     q = _Q()
     q.token_to_kv_pool_allocator, q.req_to_token_pool, q.tree_cache = alloc, rp, tree
     q.num_reserved_decode_tokens, q.max_total_num_tokens = reserved, 200_000
     q.retracted_queue, q.scheduler, q.preallocator = [], sched, pa
+    q.draft_kv_ring, q.corrector_context = None, None
     q.request_retirer = NS(retire_unadmitted=_NOP)
     q.transfer_queue = NS(queue=NS(items=lambda: []))
+    q._hicache_pending_restore_tokens = lambda: 0
     pa.storage = q._storage = lambda: st
     return q, alloc
 
@@ -213,25 +216,26 @@ def test_short_requests_keep_bounded_peaks_and_scan_running_once():
         running = []
         for i in range(16):
             r = _req(f"run{i}", prompt=32, alloc=64)
+            r.output_ids = []
+            r.kv.kv_committed_len = 32
             r.sampling_params.max_new_tokens = 8
             running.append(r)
         q, alloc = _queue(win_cap=8192, window=4096, reserved=512, running=running)
         alloc.adjust(-64 * len(running), -64 * len(running))
 
-        visits = 0
-        orig_state = q.preallocator._req_window_state
+        peak_calls = 0
+        orig_peak = q.preallocator._window_decode_peak_tokens
 
-        def counted_state(req, **kwargs):
-            nonlocal visits
-            if req.rid.startswith("run"):
-                visits += 1
-            return orig_state(req, **kwargs)
+        def counted_peak(*args, **kwargs):
+            nonlocal peak_calls
+            peak_calls += 1
+            return orig_peak(*args, **kwargs)
 
         s.enter_context(
-            patch.object(q.preallocator, "_req_window_state", counted_state)
+            patch.object(q.preallocator, "_window_decode_peak_tokens", counted_peak)
         )
         scan = _ReceiveScan(q)
-        assert visits == len(running)
+        assert peak_calls == 0
 
         for i in range(8):
             inc = _req(f"short{i}", prompt=32)
@@ -241,7 +245,7 @@ def test_short_requests_keep_bounded_peaks_and_scan_running_once():
             alloc.adjust(-64, -64)
             inc.kv.kv_allocated_len, inc.kv.kv_committed_len = 64, 32
             scan.record_take(0, req=inc)
-        assert visits == len(running)
+        assert peak_calls == len(running) + 2 * 8
 
         long_req = _req("long_tail", prompt=32)
         long_req.sampling_params.max_new_tokens = 32768
@@ -253,7 +257,66 @@ def test_short_requests_keep_bounded_peaks_and_scan_running_once():
         second_long = _req("second_long", prompt=32)
         second_long.sampling_params.max_new_tokens = 32768
         assert scan.admit(second_long, 32, 0) is ReceiveStatus.NO_ROOM
-        assert visits == len(running)
+        assert peak_calls == len(running) + 2 * 8 + 3
+
+        peak_calls = 0
+        load_calls = 0
+        orig_load = q._decode_load
+
+        def counted_load(**kwargs):
+            nonlocal load_calls
+            load_calls += 1
+            return orig_load(**kwargs)
+
+        def stub_pre_alloc(r):
+            alloc.adjust(-64, -64)
+            r.kv.kv_allocated_len, r.kv.kv_committed_len = 64, 32
+
+        retracted = []
+        for i in range(4):
+            rr = _req(f"ret{i}", prompt=32)
+            rr.sampling_params.max_new_tokens = 8
+            rr.is_retracted = True
+            retracted.append(rr)
+        q.retracted_queue = list(retracted)
+        dst = []
+        with (
+            patch.object(q, "_decode_load", counted_load),
+            patch.object(q, "_pre_alloc", stub_pre_alloc),
+            patch("sglang.srt.disaggregation.decode.restore_kv_cache", _NOP),
+            patch("sglang.srt.disaggregation.decode.move", _NOP),
+        ):
+            resumed = q.move_resumed(dst)
+        assert len(resumed) == 4 and load_calls == 1
+        assert peak_calls == len(running) + 2 * 4
+
+        qd, ad = _queue(win_cap=2304, window=128, reserved=512)
+        active_xfer = _req("xfer", prompt=32, alloc=64)
+        active_xfer.output_ids = []
+        active_xfer.kv.kv_committed_len = 32
+        qd.transfer_queue = NS(
+            queue=NS(items=lambda: [NS(req=active_xfer, host_staged=False)])
+        )
+        ad.adjust(-2112, -2112)
+        probe = _req("probe", prompt=32)
+        probe.sampling_params.max_new_tokens = 8
+        assert not _admit(qd, ad, probe)
+        ad.adjust(2048, 2048)
+        assert _admit(qd, ad, probe)
+
+        qm, _ = _queue(running=running[:2])
+        qm.preallocator.bind_window_tails = False
+        qm.scheduler.waiting_queue = [_req("w0"), _req("w1")]
+        qm.transfer_queue = NS(
+            queue=NS(
+                items=lambda: [
+                    NS(req=_req("t0"), host_staged=False),
+                    NS(req=_req("th"), host_staged=True),
+                ]
+            )
+        )
+        mha_load = qm._decode_load(credit=None, extra_reserved_reqs=2)
+        assert mha_load.in_flight == () and mha_load.active == 2 + 1 + 2 + 2
 
 
 def test_long_context_request_table_budget_includes_padding_and_extra_slots():

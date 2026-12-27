@@ -307,10 +307,19 @@ class TestMooncakeTransferBatching(unittest.TestCase):
         fake_mod.TransferEngine = lambda: SimpleNamespace(
             initialize=lambda *_: 0, get_rpc_port=lambda: 15000
         )
+        self.assertIs(mte.MooncakeTransferEngine._uses_tcp_transport, False)
         for env_over, ascend, usable_rdma, expected_tcp in (
             ({"MOONCAKE_PROTOCOL": "rdma"}, False, True, False),
             ({"MOONCAKE_PROTOCOL": "efa"}, False, False, False),
             ({"MOONCAKE_PROTOCOL": "rdma"}, True, False, False),
+            ({"MOONCAKE_PROTOCOL": "rdma", "MC_USE_TENT": "1"}, False, False, False),
+            ({"MOONCAKE_PROTOCOL": "tcp", "MC_USE_TENT": "1"}, False, False, True),
+            (
+                {"MOONCAKE_PROTOCOL": "rdma", "MC_USE_TENT": "1", "MC_FORCE_TCP": "1"},
+                False,
+                False,
+                True,
+            ),
             ({"MOONCAKE_PROTOCOL": "tcp"}, False, True, True),
             ({"MOONCAKE_PROTOCOL": "rdma", "MC_FORCE_TCP": "1"}, False, True, True),
             ({"MOONCAKE_PROTOCOL": "rdma"}, False, False, True),
@@ -325,8 +334,9 @@ class TestMooncakeTransferBatching(unittest.TestCase):
                 patch.object(mte, "_has_usable_rdma_device", return_value=usable_rdma),
                 patch.object(mte, "get_free_port", return_value=12345),
             ):
-                if "MC_FORCE_TCP" not in env_over:
-                    os.environ.pop("MC_FORCE_TCP", None)
+                for key in ("MC_FORCE_TCP", "MC_USE_TENT"):
+                    if key not in env_over:
+                        os.environ.pop(key, None)
                 engine = mte.MooncakeTransferEngine(
                     hostname="127.0.0.1", gpu_id=0, ib_device="mlx5_0"
                 )

@@ -677,12 +677,15 @@ class TestPerWorkerRequestSplit(CustomTestCase):
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
         _publish_config(self, max_running_requests=1)
-        kvc = SimpleNamespace(
-            attn_dp_size=4,
-            mambaish_config=None,
-            model_config=SimpleNamespace(context_len=8192),
-        )
-        self.assertEqual(KVCacheConfigurator.resolve_max_num_reqs(kvc, 1 << 20), 1)
+        for context_len in (8192, 1_048_576):
+            kvc = SimpleNamespace(
+                attn_dp_size=4,
+                mambaish_config=None,
+                model_config=SimpleNamespace(context_len=context_len),
+                _req_pool_pre_alloc_size=lambda: 0,
+                _req_pool_rows=lambda n: n,
+            )
+            self.assertEqual(KVCacheConfigurator.resolve_max_num_reqs(kvc, 1 << 20), 1)
 
     def test_chunk_cache_cap_sizes_one_request_below_dp_size(self):
         mr = _make_model_runner(

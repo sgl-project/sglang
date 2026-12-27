@@ -182,6 +182,10 @@ def make_model_runner(
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
     mr.fused_entry_bytes.return_value = None
+    mr._req_pool_pre_alloc_size.return_value = (
+        disaggregation_decode_extra_slots if disaggregation_mode == "decode" else 0
+    )
+    mr._req_pool_rows.side_effect = lambda n: n
 
     return mr
 
