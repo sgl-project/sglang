@@ -1196,6 +1196,48 @@ class IndexerKPool(MultiPlatformOp):
         md2 = deep_gemm.get_paged_mqa_logits_metadata(cl2.clamp(min=1), 64, self.sm_count)
         return (next_n, cl2, bt2, md2)
 
+    def h143_xmeta_pre(self, forward_batch: ForwardBatch, layer_id: int) -> bool:
+        """SGLANG_OPT_H143_XMETA: post _h26_topk_meta for a draft-extend forward from the start of the draft model's
+        forward (meta stream, forked from the current stream). The indexer's H26 branch takes it (xmeta_take);
+        h143_xmeta_join joins it if the branch was not taken. Returns whether it was posted."""
+        if not (
+            _h130.XMETA
+            and forward_batch.forward_mode.is_draft_extend_v2()
+            and self.h26_meta_stream is not None
+            and self.h26_side_stream is not None
+            and self.compress_gate_stream is not None
+            and self.head_dim == 128
+            and self.block_size == 128
+            and _indexer_qpath.enabled()
+            and not _indexer_qpath.BROKEN
+            and self._h26_meta_ok(torch.device("cuda", torch.cuda.current_device()))
+        ):
+            return False
+        metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
+        if metadata is None or getattr(metadata.attn_metadata, "kpool_write_plan", None) is None:
+            return False
+        cur = torch.cuda.current_stream()
+        ms = self.h26_meta_stream
+        ms.wait_stream(cur)
+        with torch.cuda.stream(ms):
+            pre = self._h26_topk_meta(forward_batch, metadata)
+            ev = torch.cuda.Event()
+            ev.record(ms)
+        _h130.xmeta_put(metadata, forward_batch, pre, ev)
+        self._h143x_md = metadata
+        if not getattr(self, "_h143x_logged", False):
+            self._h143x_logged = True
+            logger.info("H143 XMETA: draft-extend indexer metadata forked at the draft forward start (layer %s)", layer_id)
+        return True
+
+    def h143_xmeta_join(self, forward_batch: ForwardBatch) -> None:
+        md, self._h143x_md = getattr(self, "_h143x_md", None), None
+        if md is None:
+            return
+        left = _h130.xmeta_take(md, forward_batch)
+        if left is not None:  # not consumed by the indexer: join the meta stream (graph capture needs it)
+            torch.cuda.current_stream().wait_event(left[1])
+
     def _h26_meta_ok(self, device: torch.device) -> bool:
         # same predicate as _get_topk_paged's deep_gemm branch (tilelang only on arch 9 off 32/64 heads)
         if self.paged_mqa_logits_backend.is_aiter() or not is_cuda():
@@ -2257,7 +2299,12 @@ class IndexerKPool(MultiPlatformOp):
                 effective_n_per_batch=plan.effective_n_per_batch,
             )
 
-        h130_meta = _h130.meta_get(metadata, forward_batch, layer_id)
+        h130_meta = _h130.xmeta_take(metadata, forward_batch) if _h130.XMETA else None
+        if h130_meta is not None and _h130.XMETA_CHECK and not torch.cuda.is_current_stream_capturing():
+            cur.wait_event(h130_meta[1])
+            _h130.xmeta_check(h130_meta[0], self._h26_topk_meta(forward_batch, metadata))
+        if h130_meta is None:
+            h130_meta = _h130.meta_get(metadata, forward_batch, layer_id)
         if h130_meta is not None:
             # H130 META: built by an earlier DSA layer of this forward (layer-independent inputs)
             pre, h130_meta_ev = h130_meta

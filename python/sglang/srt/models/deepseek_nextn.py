@@ -54,6 +54,7 @@ from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils import BumpAllocator, is_cuda, is_npu
 
 logger = logging.getLogger(__name__)
+_H143_XMETA = os.environ.get("SGLANG_OPT_H143_XMETA", "0").strip() not in ("", "0")
 
 
 _is_cuda = is_cuda()
@@ -292,6 +293,15 @@ class DeepseekModelNextN(nn.Module):
                 ),
             )
 
+            h143x_idx = None
+            if _H143_XMETA and not forward_batch.forward_mode.is_idle():
+                # H143 XMETA: the draft extend's indexer metadata starts on its side stream now, not after the front
+                attn = self.decoder.self_attn
+                idx = getattr(attn, "indexer", None)
+                if idx is not None and hasattr(idx, "h143_xmeta_pre") and idx.h143_xmeta_pre(
+                    forward_batch, attn.layer_id if hasattr(attn, "layer_id") else 0
+                ):
+                    h143x_idx = idx
             eh_input = None
             h98_hidden = None
             if input_embeds is None and _H98_HOP:
@@ -347,6 +357,8 @@ class DeepseekModelNextN(nn.Module):
 
             index_topk_share.update(topk_indices)
             index_topk_share.publish()
+            if h143x_idx is not None:
+                h143x_idx.h143_xmeta_join(forward_batch)
         finally:
             exit_stack.close()
 

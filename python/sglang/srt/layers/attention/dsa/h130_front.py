@@ -159,6 +159,53 @@ def kpool_run(triton_fn, a) -> bool:
 # Keyed on the forward's shared attention metadata object (DSAIndexerMetadata is rebuilt per layer, its attn_metadata
 # is the backend's forward_metadata) and the forward batch; an entry is reused only by a later (higher) layer id, so
 # the first DSA layer of every forward / capture rebuilds it.
+# H143 XMETA (SGLANG_OPT_H143_XMETA=1): the draft model's forward builds this metadata on the meta stream at its
+# start (before eh_proj and the attention front) in draft extend; the indexer takes it in place of building it at the
+# indexer start. Same calls, same inputs (the forward's shared metadata): bitwise; only the schedule moves.
+XMETA = _on("SGLANG_OPT_H143_XMETA")
+
+
+XMETA_CHECK = _on("SGLANG_OPT_H143_XMETA_CHECK")
+_XCHK = {"n": 0, "bad": 0}
+
+
+def _same(a, b) -> bool:
+    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+        return isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and a.shape == b.shape and \
+            a.dtype == b.dtype and bool(torch.equal(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    return a == b if not hasattr(a, "__dict__") else type(a) is type(b)
+
+
+def xmeta_check(early: dict, inline: dict) -> None:
+    """Eager-call self-check: the early-built metadata equals the indexer-start build, tensor for tensor."""
+    _XCHK["n"] += 1
+    if not _same(early, inline):
+        _XCHK["bad"] += 1
+        logger.warning("H143 XMETA check MISMATCH (%d of %d)", _XCHK["bad"], _XCHK["n"])
+    if _XCHK["n"] in (1, 10, 50, 200) or (_XCHK["bad"] and _XCHK["bad"] < 3):
+        logger.info("H143 XMETA check: %d equal of %d eager calls", _XCHK["n"] - _XCHK["bad"], _XCHK["n"])
+
+
+def xmeta_put(metadata, forward_batch, pre: dict, ev) -> None:
+    am = getattr(metadata, "attn_metadata", None)
+    if am is not None:
+        object.__setattr__(am, "_h143x_meta", (id(forward_batch), pre, ev))
+
+
+def xmeta_take(metadata, forward_batch):
+    """(pre, event) posted by xmeta_put for this forward, consumed once; else None."""
+    am = getattr(metadata, "attn_metadata", None)
+    c = am.__dict__.get("_h143x_meta") if am is not None and hasattr(am, "__dict__") else None
+    if c is None or c[0] != id(forward_batch):
+        return None
+    object.__setattr__(am, "_h143x_meta", None)
+    return c[1], c[2]
+
+
 def meta_get(metadata, forward_batch, layer_id: int):
     if not META:
         return None
