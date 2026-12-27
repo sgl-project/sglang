@@ -872,6 +872,30 @@ def _h130_fused_a(x, weight, bias):
     return out.view(*x.shape[:-1], key[1])
 
 
+def h130_splitk(x, weight, stages: int):
+    """H130 KAFTER=2: y = x @ weight.T on FlashInfer's warp split-K (16, 8, 256, stages, 2): N/16 CTAs with a small
+    SMEM ring, so the indexer KG GEMM co-runs with the IQ kernel. None when the shape or dtype does not fit, or when the
+    key is first seen under capture (the caller then runs the stock GEMM)."""
+    if _run_warp_splitk_dense is None or _warp_splitk_tactic is None or weight.dim() != 2:
+        return None
+    m = x.numel() // x.shape[-1]
+    key = ("kg", m, int(weight.shape[0]), int(weight.shape[1]), int(stages))
+    if not (1 <= m <= 8 and key[2] % 16 == 0 and key[3] % 256 == 0):
+        return None
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or not x.is_contiguous() or not weight.is_contiguous():
+        return None
+    if key not in _h130_fa_compiled:
+        if torch.cuda.is_current_stream_capturing():
+            logger.warning("H130 split-K key %s first seen under capture; stock path", key)
+            return None
+        _h130_fa_compiled.add(key)
+        logger.info("H130 split-K key %s -> warp split-K (16, 8, 256, %d, 2)", key, stages)
+    x_2d = x.view(-1, x.shape[-1])
+    out = torch.empty((m, key[2]), dtype=x.dtype, device=x.device)
+    _run_warp_splitk_dense(x_2d, weight.T, out, True, _warp_splitk_tactic(16, 8, 256, int(stages), 2), None)
+    return out.view(*x.shape[:-1], key[2])
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,

@@ -2185,7 +2185,13 @@ class IndexerKPool(MultiPlatformOp):
             ks = self.h26_k_stream
             ks.wait_event(h130_ev_fa)
             with torch.cuda.stream(ks):
-                y = _h89_kg_linear(x, pre_x["h130_wkg"])
+                y = None
+                if _h130.KAFTER_MODE == 2:
+                    from sglang.srt.layers.quantization import unquant as _uq
+
+                    y = _uq.h130_splitk(x, pre_x["h130_wkg"], _h130.KG_STAGES)
+                if y is None:
+                    y = _h89_kg_linear(x, pre_x["h130_wkg"])
                 pre_x["key"] = self.k_norm(y[:, : self.head_dim])
                 pre_x["gate_score"] = y[:, self.head_dim :]
             kstream = ks

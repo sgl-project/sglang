@@ -24,6 +24,10 @@ def _on(name: str) -> bool:
 KPOOL = _on("SGLANG_OPT_H130_KPOOL")
 META = _on("SGLANG_OPT_H130_META")
 KAFTER = _on("SGLANG_OPT_H130_KAFTER")
+# KAFTER=2: the KG GEMM after fused_a runs on FlashInfer warp split-K with KG_STAGES ring stages (16 CTAs, small SMEM)
+# so it co-runs with the IQ kernel instead of waiting for its SMs (accumulation order differs from the direct GEMM: Q2)
+KAFTER_MODE = int(os.environ.get("SGLANG_OPT_H130_KAFTER", "0") or 0) if KAFTER else 0
+KG_STAGES = int(os.environ.get("SGLANG_OPT_H130_KG_STAGES", "3") or 3)
 _PDL = os.environ.get("SGLANG_OPT_H130_KPOOL_PDL", "1").strip() not in ("", "0")
 _EXT = {}
 _STATE = {"checked": None}
@@ -159,7 +163,7 @@ def meta_get(metadata, forward_batch, layer_id: int):
     if not META:
         return None
     am = getattr(metadata, "attn_metadata", None)
-    c = getattr(am, "_h130_meta", None) if am is not None else None
+    c = am.__dict__.get("_h130_meta") if am is not None and hasattr(am, "__dict__") else None
     if c is None or c[0] >= layer_id or c[1] != id(forward_batch):
         return None
     return c[2], c[3]
@@ -171,7 +175,5 @@ def meta_put(metadata, forward_batch, layer_id: int, pre: dict, ev) -> None:
     am = getattr(metadata, "attn_metadata", None)
     if am is None:
         return
-    try:
-        am._h130_meta = (layer_id, id(forward_batch), pre, ev)
-    except Exception:  # pragma: no cover
-        pass
+    # attn_metadata is a frozen dataclass (as dsa_indexer_hip's _fp4_logits_plans cache does)
+    object.__setattr__(am, "_h130_meta", (layer_id, id(forward_batch), pre, ev))
