@@ -828,6 +828,176 @@ class TestAnthropicServing(unittest.TestCase):
                 f"status {status_code} must scrub the message; got {payload['error']['message']!r}",
             )
 
+    def test_non_streaming_openai_error_types_map_to_anthropic_enum(self):
+        """Non-streaming /v1/messages must emit Anthropic error types, not OpenAI
+        exception names such as BadRequestError, so strict SDK clients can parse
+        the envelope."""
+        for status_code, upstream_type, expected_type in [
+            (400, "BadRequestError", "invalid_request_error"),
+            (401, "AuthenticationError", "authentication_error"),
+            (403, "PermissionDeniedError", "permission_error"),
+            (404, "NotFoundError", "not_found_error"),
+            (408, "RequestTimeoutError", "timeout_error"),
+            (429, "RateLimitError", "rate_limit_error"),
+        ]:
+            with self.subTest(status_code=status_code, upstream_type=upstream_type):
+                serving = AnthropicServing(
+                    _FakeNonStreamingErrorOpenAI(
+                        status_code=status_code,
+                        content={
+                            "object": "error",
+                            "message": "request rejected",
+                            "type": upstream_type,
+                            "param": None,
+                            "code": status_code,
+                        },
+                    )
+                )
+                response, payload = self._non_streaming_error(serving)
+                self.assertEqual(response.status_code, status_code)
+                self.assertEqual(payload["error"]["type"], expected_type)
+                self.assertEqual(payload["error"]["message"], "request rejected")
+                sdk.ErrorResponse.model_validate(payload)
+
+    def test_non_streaming_408_maps_to_timeout_error(self):
+        """HTTP 408 must surface Anthropic's documented timeout_error, including
+        when the upstream body has no error type of its own."""
+        serving = AnthropicServing(
+            _FakeNonStreamingErrorOpenAI(
+                status_code=408,
+                content={
+                    "object": "error",
+                    "message": "request timed out",
+                    "code": 408,
+                },
+            )
+        )
+        response, payload = self._non_streaming_error(serving)
+        self.assertEqual(response.status_code, 408)
+        self.assertEqual(payload["error"]["type"], "timeout_error")
+        self.assertEqual(payload["error"]["message"], "request timed out")
+        sdk.ErrorResponse.model_validate(payload)
+
+    def test_non_streaming_documented_anthropic_4xx_type_is_preserved(self):
+        """A 4xx already shaped as an Anthropic error keeps its explicit type."""
+        for status_code, error_type in [
+            (400, "invalid_request_error"),
+            (402, "billing_error"),
+            (408, "timeout_error"),
+            (429, "rate_limit_error"),
+        ]:
+            with self.subTest(status_code=status_code, error_type=error_type):
+                serving = AnthropicServing(
+                    _FakeNonStreamingErrorOpenAI(
+                        status_code=status_code,
+                        body=json.dumps(
+                            {
+                                "error": {
+                                    "type": error_type,
+                                    "message": "upstream anthropic error",
+                                }
+                            }
+                        ).encode(),
+                    )
+                )
+                response, payload = self._non_streaming_error(serving)
+                self.assertEqual(response.status_code, status_code)
+                self.assertEqual(
+                    payload["error"],
+                    {"type": error_type, "message": "upstream anthropic error"},
+                )
+                sdk.ErrorResponse.model_validate(payload)
+
+    def test_non_streaming_5xx_openai_error_types_stay_generic(self):
+        """5xx OpenAI exception names must not leak; the envelope stays a
+        documented Anthropic type with a generic message."""
+        for status_code, expected_type in [
+            (500, "api_error"),
+            (503, "overloaded_error"),
+        ]:
+            with self.subTest(status_code=status_code):
+                serving = AnthropicServing(
+                    _FakeNonStreamingErrorOpenAI(
+                        status_code=status_code,
+                        content={
+                            "object": "error",
+                            "message": "sensitive internals: /opt/secret",
+                            "type": "InternalServerError",
+                            "code": status_code,
+                        },
+                    )
+                )
+                response, payload = self._non_streaming_error(serving)
+                self.assertEqual(response.status_code, status_code)
+                self.assertEqual(payload["error"]["type"], expected_type)
+                self.assertEqual(payload["error"]["message"], "Internal server error")
+                sdk.ErrorResponse.model_validate(payload)
+
+    def test_streaming_and_non_streaming_openai_errors_share_anthropic_type(self):
+        """The same OpenAI handler failure must produce the same Anthropic
+        error type whether the client asked for stream=true or stream=false."""
+        openai_error = {
+            "object": "error",
+            "message": "context length exceeded",
+            "type": "BadRequestError",
+            "param": None,
+            "code": 400,
+        }
+        serving = AnthropicServing(
+            _FakeNonStreamingErrorOpenAI(status_code=400, content=openai_error)
+        )
+        _, non_stream_payload = self._non_streaming_error(serving)
+        stream_events = self._stream_events(
+            _chunk({"role": "assistant"}),
+            f"data: {json.dumps({'error': openai_error})}\n\n",
+        )
+        stream_error = next(e for e in stream_events if e["type"] == "error")
+        self.assertEqual(non_stream_payload["error"]["type"], "invalid_request_error")
+        self.assertEqual(
+            stream_error["error"]["type"], non_stream_payload["error"]["type"]
+        )
+        sdk.ErrorResponse.model_validate(non_stream_payload)
+
+        timeout_error = {
+            "object": "error",
+            "message": "request timed out",
+            "type": "RequestTimeoutError",
+            "code": 408,
+        }
+        timeout_serving = AnthropicServing(
+            _FakeNonStreamingErrorOpenAI(status_code=408, content=timeout_error)
+        )
+        _, timeout_payload = self._non_streaming_error(timeout_serving)
+        timeout_events = self._stream_events(
+            _chunk({"role": "assistant"}),
+            f"data: {json.dumps({'error': timeout_error})}\n\n",
+        )
+        timeout_stream_error = next(e for e in timeout_events if e["type"] == "error")
+        self.assertEqual(timeout_payload["error"]["type"], "timeout_error")
+        self.assertEqual(
+            timeout_stream_error["error"]["type"], timeout_payload["error"]["type"]
+        )
+        sdk.ErrorResponse.model_validate(timeout_payload)
+
+    def test_web_tool_turn_openai_error_types_map_to_anthropic_enum(self):
+        """A flat OpenAI error from a web-tool turn is normalized like any other
+        Anthropic error, instead of leaking BadRequestError to the SDK."""
+        flat_error = {
+            "object": "error",
+            "message": "request rejected",
+            "type": "BadRequestError",
+            "param": None,
+            "code": 400,
+        }
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                _, response, body = self._web_messages(
+                    [JSONResponse(status_code=400, content=flat_error)], stream=stream
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(body["error"]["type"], "invalid_request_error")
+                sdk.ErrorResponse.model_validate(body)
+
     def test_non_streaming_response_includes_thinking_block(self):
         """When the OpenAI response carries reasoning_content, the Anthropic response has a thinking block first."""
         response = _chat_response(
