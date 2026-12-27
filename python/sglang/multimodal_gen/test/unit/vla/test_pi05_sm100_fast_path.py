@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Pi0.5 SM100/SM103 Blackwell fused kernels and multi-step graph."""
 
 from __future__ import annotations
 
@@ -29,6 +28,10 @@ _REQUIRE_SM100 = pytest.mark.skipif(
     not (torch.cuda.is_available() and is_sm100_or_sm103_device("cuda:0")),
     reason="Requires SM100/SM103 CUDA device",
 )
+
+
+def _rmse(actual, reference):
+    return (actual.double() - reference).square().mean().sqrt().item()
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -64,7 +67,6 @@ def test_pi05_rmsnorm_and_residual_rmsnorm_fp64_oracle() -> None:
     w = torch.randn(2048, device=dev, dtype=torch.bfloat16)
     eps = 1e-6
 
-    # Standalone RMSNorm
     out = pi05_rmsnorm(r, w, eps)
     ref64 = (
         r.double()
@@ -76,12 +78,11 @@ def test_pi05_rmsnorm_and_residual_rmsnorm_fp64_oracle() -> None:
         * torch.rsqrt(r.float().pow(2).mean(dim=-1, keepdim=True) + eps)
         * (1.0 + w.float())
     ).to(torch.bfloat16)
-    err_triton = (out.double() - ref64).pow(2).mean().sqrt().item()
-    err_eager = (eager.double() - ref64).pow(2).mean().sqrt().item()
+    err_triton = _rmse(out, ref64)
+    err_eager = _rmse(eager, ref64)
     assert err_triton <= err_eager * 1.05 + 1e-6
     assert torch.allclose(out, eager, atol=2e-2, rtol=2e-2)
 
-    # Fused Residual + RMSNorm
     res_out, norm_out = pi05_residual_rmsnorm(r, y, w, eps)
     h64 = r.double() + y.double()
     n64 = (
@@ -96,8 +97,8 @@ def test_pi05_rmsnorm_and_residual_rmsnorm_fp64_oracle() -> None:
         * (1.0 + w.float())
     ).to(torch.bfloat16)
     assert torch.equal(res_out, h_eg)
-    err_res_triton = (norm_out.double() - n64).pow(2).mean().sqrt().item()
-    err_res_eager = (n_eg.double() - n64).pow(2).mean().sqrt().item()
+    err_res_triton = _rmse(norm_out, n64)
+    err_res_eager = _rmse(n_eg, n64)
     assert err_res_triton <= err_res_eager
 
 
@@ -122,8 +123,8 @@ def test_pi05_residual_layernorm_fp64_oracle() -> None:
     n64 = F.layer_norm(h64, (1152,), w.double(), b.double(), eps)
     n_eg = F.layer_norm(r + y, (1152,), w, b, eps)
     assert torch.equal(res_out, r + y)
-    err_triton = (norm_out.double() - n64).pow(2).mean().sqrt().item()
-    err_eager = (n_eg.double() - n64).pow(2).mean().sqrt().item()
+    err_triton = _rmse(norm_out, n64)
+    err_eager = _rmse(n_eg, n64)
     assert err_triton <= err_eager
 
 
@@ -138,7 +139,6 @@ def test_pi05_adarms_and_gated_residual_adarms_fp64_oracle() -> None:
     sh = torch.randn(1024, device=dev, dtype=torch.float32)
     eps = 1e-6
 
-    # Standalone AdaRMS
     out = pi05_adarms_norm(r, s1, sh, eps)
     ref64 = (
         r.double()
@@ -149,11 +149,8 @@ def test_pi05_adarms_and_gated_residual_adarms_fp64_oracle() -> None:
     eager = (
         r * torch.rsqrt(r.float().pow(2).mean(dim=-1, keepdim=True) + eps) * s1 + sh
     ).to(torch.bfloat16)
-    assert (out.double() - ref64).pow(2).mean().sqrt().item() <= (
-        eager.double() - ref64
-    ).pow(2).mean().sqrt().item() * 1.05 + 1e-6
+    assert _rmse(out, ref64) <= _rmse(eager, ref64) * 1.05 + 1e-6
 
-    # Fused GatedResidual + AdaRMS
     res_out, norm_out = pi05_gated_residual_adarms_norm(
         r, y, g, s1, sh, eps, return_residual=True
     )
@@ -173,12 +170,8 @@ def test_pi05_adarms_and_gated_residual_adarms_fp64_oracle() -> None:
         h_eg * torch.rsqrt(h_eg.float().pow(2).mean(dim=-1, keepdim=True) + eps) * s1
         + sh
     ).to(torch.bfloat16)
-    assert (res_out.double() - h64).pow(2).mean().sqrt().item() <= (
-        h_eg.double() - h64
-    ).pow(2).mean().sqrt().item()
-    assert (norm_out.double() - n64).pow(2).mean().sqrt().item() <= (
-        n_eg.double() - n64
-    ).pow(2).mean().sqrt().item()
+    assert _rmse(res_out, h64) <= _rmse(h_eg, h64)
+    assert _rmse(norm_out, n64) <= _rmse(n_eg, n64)
 
 
 @_REQUIRE_SM100
@@ -251,7 +244,6 @@ def test_pi05_fused_rope_split_kv_mqa_attn_fp64_oracle(bsz: int, masked: bool) -
         prefix_pad_masks=pad_mask,
     )
 
-    # True FP64 oracle
     c64 = torch.cat([cos_h, cos_h], dim=-1).double().unsqueeze(2)
     s64 = torch.cat([sin_h, sin_h], dim=-1).double().unsqueeze(2)
     q64 = qkv[..., : hq * hd].view(bsz, t_q, hq, hd).double()
@@ -262,6 +254,7 @@ def test_pi05_fused_rope_split_kv_mqa_attn_fp64_oracle(bsz: int, masked: bool) -
     k64 = torch.cat([pk.double(), ks64], dim=2)
     v64 = torch.cat([pv.double(), vs64.transpose(1, 2)], dim=2)
     scores = torch.matmul(q64, k64.transpose(-1, -2)) * (hd**-0.5)
+    full_mask = None
     if pad_mask is not None:
         full_mask = torch.cat(
             [pad_mask, torch.ones((bsz, t_q), dtype=torch.bool, device=dev)], dim=1
@@ -284,10 +277,7 @@ def test_pi05_fused_rope_split_kv_mqa_attn_fp64_oracle(bsz: int, masked: bool) -
     kb = torch.cat([pk, ksb], dim=2)
     vb = torch.cat([pv, vsb.transpose(1, 2)], dim=2)
     sdpa_mask = None
-    if pad_mask is not None:
-        full_mask = torch.cat(
-            [pad_mask, torch.ones((bsz, t_q), dtype=torch.bool, device=dev)], dim=1
-        )
+    if full_mask is not None:
         sdpa_mask = full_mask[:, None, None, :].expand(bsz, 1, t_q, l_p + t_q)
     eager = (
         F.scaled_dot_product_attention(qb, kb, vb, attn_mask=sdpa_mask, enable_gqa=True)
@@ -295,8 +285,8 @@ def test_pi05_fused_rope_split_kv_mqa_attn_fp64_oracle(bsz: int, masked: bool) -
         .reshape(bsz, t_q, hq * hd)
     )
 
-    err_triton = (out.double() - ref64).pow(2).mean().sqrt().item()
-    err_eager = (eager.double() - ref64).pow(2).mean().sqrt().item()
+    err_triton = _rmse(out, ref64)
+    err_eager = _rmse(eager, ref64)
     assert err_triton <= err_eager * 1.05 + 1e-6
     assert torch.allclose(out, eager, atol=2e-2, rtol=2e-2)
 
