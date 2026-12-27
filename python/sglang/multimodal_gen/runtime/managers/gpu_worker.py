@@ -127,7 +127,11 @@ from sglang.multimodal_gen.runtime.realtime.video import (
     build_raw_rgb_frame_batches,
 )
 from sglang.multimodal_gen.runtime.server_args import PortArgs, ServerArgs
-from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch, set_musa_arch
+from sglang.multimodal_gen.runtime.utils.common import (
+    ensure_srt_runtime_context,
+    set_cuda_arch,
+    set_musa_arch,
+)
 from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_out_of_memory_error,
     is_unrecoverable_device_error,
@@ -501,16 +505,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             pp_size=self.server_args.pp_size,
         )
 
-        from sglang.srt.runtime_context import get_context, publish
-        from sglang.srt.server_args import ServerArgs as SrtServerArgs
-
-        if get_context()._server_args is None:
-            # srt reads the size from the configuration and the rank from the
-            # live group, so the dummy carries the width just installed.
-            publish(
-                SrtServerArgs(model_path="dummy", tp_size=self.server_args.tp_size),
-                role="diffusion_gpu_worker",
-            )
+        # srt reads the size from the configuration and the rank from the
+        # live group, so the dummy carries the width just installed.
+        ensure_srt_runtime_context(tp_size=self.server_args.tp_size)
 
         # set proc title
         if model_parallel_is_initialized():
