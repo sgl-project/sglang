@@ -656,6 +656,7 @@ class LogitsProcessor(nn.Module):
             ),
             enabled=self.do_tensor_parallel_all_gather and not self.use_attn_tp_group,
             skip_entry_sync=True,
+            allow_push=True,  # H145 SGLANG_OPT_H145_AGP (default off)
         )
 
         chunking_group = None

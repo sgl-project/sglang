@@ -302,6 +302,164 @@ def _all_gather_kernel_inner(
 
 
 # ------------------------------------------------------------------------------
+# H145 (SGLANG_OPT_H145_AGP=1): push all-gather with per-(block, rank) epoch flags
+# ------------------------------------------------------------------------------
+# The stock kernel ends with a blockwise barrier: every block CASes a slot on every rank (a remote atomic round trip)
+# and then CAS-spins on its own slots. The push variant keeps the same data stores (multimem.st of this rank's shard
+# into every rank's buffer) and replaces the barrier with a one-way flag: after its stores, each block fences and
+# multicasts its epoch into flag slot (block, rank) of every rank's buffer (a trailing row of the symmetric buffer);
+# thread r < world_size then spins on the local copy of slot (block, r) with ld.acquire until it reaches the epoch.
+# Every rank runs the same fixed number of blocks per call, so the per-block epoch counters advance in lockstep.
+# Same bytes land in the same places: the gathered output is bit-identical. Used only where the caller already
+# skips the entry barrier (the logits gatherer: the TP all-reduces of the next forward separate two calls).
+import os as _h145_os
+
+_H145_AGP = _h145_os.environ.get("SGLANG_OPT_H145_AGP", "0").strip() not in ("", "0")
+try:
+    _H145_AGP_BLOCKS = max(1, min(32, int(_h145_os.environ.get("SGLANG_OPT_H145_AGP_BLOCKS", "16") or 16)))
+except ValueError:
+    _H145_AGP_BLOCKS = 16
+
+
+@triton.jit
+def _h145_ld_epoch(ptr):
+    return tl.inline_asm_elementwise(
+        """
+        ld.relaxed.gpu.global.u32 $0, [$1];
+        """,
+        "=r,l",
+        args=[ptr],
+        dtype=tl.uint32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _h145_st_epoch(ptr, val, mask):
+    return tl.inline_asm_elementwise(
+        """
+        {
+            .reg .pred %p0;
+            setp.eq.s32 %p0, $3, 1;
+            @!%p0 bra h145_st_end;
+            st.relaxed.gpu.global.u32 [$1], $2;
+            h145_st_end:
+            mov.u32 $0, 0;
+        }
+        """,
+        "=r,l,r,r",
+        args=[ptr, val, mask.to(tl.int32)],
+        dtype=tl.uint32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _h145_publish(mc_flag_ptr, val, mask):
+    # fence (release pattern, cumulative over the block's stores ordered by the preceding bar.sync), then one
+    # 16-byte multicast store of the epoch into this (block, rank) slot of every rank's flag row
+    return tl.inline_asm_elementwise(
+        """
+        {
+            .reg .pred %p0;
+            setp.eq.s32 %p0, $3, 1;
+            @!%p0 bra h145_pub_end;
+            fence.acq_rel.sys;
+            multimem.st.relaxed.sys.global.v4.f32 [$1], {$2, $2, $2, $2};
+            h145_pub_end:
+            mov.u32 $0, 0;
+        }
+        """,
+        "=r,l,r,r",
+        args=[mc_flag_ptr, val, mask.to(tl.int32)],
+        dtype=tl.uint32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _h145_poll(flag_ptr, val, mask):
+    # spin until the local copy of the slot reaches the epoch (signed distance, so a wrap is harmless)
+    return tl.inline_asm_elementwise(
+        """
+        {
+            .reg .pred %p0, %p1;
+            .reg .b32 %v, %d;
+            setp.eq.s32 %p0, $3, 1;
+            @!%p0 bra h145_poll_end;
+            h145_poll_loop:
+            ld.acquire.sys.global.u32 %v, [$1];
+            sub.s32 %d, %v, $2;
+            setp.lt.s32 %p1, %d, 0;
+            @%p1 bra h145_poll_loop;
+            h145_poll_end:
+            mov.u32 $0, 0;
+        }
+        """,
+        "=r,l,r,r",
+        args=[flag_ptr, val, mask.to(tl.int32)],
+        dtype=tl.uint32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit(do_not_specialize=["total_tokens"])
+def _h145_all_gather_push_kernel(
+    input_ptr,
+    multicast_ptr,
+    local_ptr,
+    epoch_ptr,
+    total_tokens,
+    hidden_offset,
+    flag_offset_bytes,
+    LOCAL_HIDDEN: tl.constexpr,
+    TOTAL_HIDDEN: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    NUMEL_PER_THREAD: tl.constexpr,
+    RANK: tl.constexpr,
+    WORLD_SIZE: tl.constexpr,
+) -> None:
+    pid = tl.program_id(axis=0)
+    tid = _get_flat_tid()
+    epoch = _h145_ld_epoch(epoch_ptr.to(tl.pointer_type(tl.uint32)) + pid) + 1
+
+    chunks_per_row: tl.constexpr = LOCAL_HIDDEN // NUMEL_PER_THREAD
+    total_hidden_chunks: tl.constexpr = TOTAL_HIDDEN // NUMEL_PER_THREAD
+    hidden_offset_chunks = hidden_offset // NUMEL_PER_THREAD
+    total_chunks = total_tokens * chunks_per_row
+    block_start = pid * BLOCK_SIZE
+    while block_start < total_chunks:
+        chunk = block_start + tid
+        mask = chunk < total_chunks
+        row = chunk // chunks_per_row
+        col_chunk = chunk % chunks_per_row
+        in_ptr = input_ptr.to(tl.pointer_type(tl.uint64)) + chunk * 2
+        out_chunk = row * total_hidden_chunks + hidden_offset_chunks + col_chunk
+        out_ptr = (
+            multicast_ptr.to(tl.int64).to(tl.pointer_type(tl.uint64)) + out_chunk * 2
+        )
+        x, y, z, w = _local_ld_128(in_ptr, mask)
+        _multimem_st_128(out_ptr, x, y, z, w, mask)
+        block_start += tl.num_programs(axis=0) * BLOCK_SIZE
+
+    _sync_threads()
+    # slot (block, rank): 16 bytes each in the flag row
+    slot_u64 = (flag_offset_bytes // 8) + (pid * WORLD_SIZE + RANK) * 2
+    mc_flag = multicast_ptr.to(tl.int64).to(tl.pointer_type(tl.uint64)) + slot_u64
+    _h145_publish(mc_flag, epoch, tid == 0)
+    src = tid % WORLD_SIZE
+    poll_u64 = (flag_offset_bytes // 8) + (pid * WORLD_SIZE + src) * 2
+    local_flag = local_ptr.to(tl.int64).to(tl.pointer_type(tl.uint64)) + poll_u64
+    _h145_poll(local_flag.to(tl.pointer_type(tl.uint32)), epoch, tid < WORLD_SIZE)
+    _sync_threads()
+    _h145_st_epoch(epoch_ptr.to(tl.pointer_type(tl.uint32)) + pid, epoch, tid == 0)
+
+
+# ------------------------------------------------------------------------------
 # Public API
 # ------------------------------------------------------------------------------
 
@@ -317,6 +475,9 @@ class MultimemAllGatherState:
     comm_buff: torch.Tensor
     # Rendezvous handle; stable for the buffer's lifetime, resolved once.
     symm_mem_hdl: Any
+    # H145 push mode: per-block epoch counters (local) and the flag row's byte offset in the symmetric buffer
+    push_epoch: Any = None
+    push_flag_offset: int = 0
 
 
 def create_state(
@@ -325,6 +486,7 @@ def create_state(
     max_tokens: int,
     hidden_size: int,
     device: torch.device | None = None,
+    push: bool = False,
 ) -> MultimemAllGatherState:
     """Allocate and rendezvous the symmetric-memory buffer. Collective: call
     once outside CUDA-graph capture with identical args on every rank."""
@@ -338,11 +500,23 @@ def create_state(
     # Pad holds _MAX_BLOCKS * world_size uint32 slots; max() never shrinks it.
     pad_bytes = _MAX_BLOCKS * group.size() * 4
     symm_mem.set_signal_pad_size(max(symm_mem.get_signal_pad_size(), pad_bytes))
+    # H145 push mode: one trailing row holds the (block, rank) epoch flags (16 B each)
+    flag_rows = 1 if push else 0
+    if push:
+        assert _MAX_BLOCKS * group.size() * 16 <= hidden_size * 2, "flag row too narrow"
     with torch.inference_mode(False), torch.no_grad():
-        comm_buff = symm_mem.empty(
-            (max_tokens, hidden_size), dtype=torch.bfloat16, device=device
+        comm_buff_full = symm_mem.empty(
+            (max_tokens + flag_rows, hidden_size), dtype=torch.bfloat16, device=device
         )
-    hdl = symm_mem.rendezvous(comm_buff, group=group)
+        comm_buff = comm_buff_full[:max_tokens]
+    hdl = symm_mem.rendezvous(comm_buff_full, group=group)
+    push_epoch = None
+    if push:
+        with torch.inference_mode(False), torch.no_grad():
+            comm_buff_full[max_tokens].zero_()
+            push_epoch = torch.zeros((_MAX_BLOCKS,), dtype=torch.int32, device=device)
+        torch.cuda.synchronize(device)
+        dist.barrier(group=group)
     assert hdl.rank == rank_in_group, (
         f"symm_mem handle rank {hdl.rank} != rank_in_group {rank_in_group}; the "
         f"hidden-shard offset would be wrong"
@@ -356,6 +530,8 @@ def create_state(
         hidden_dim=hidden_size,
         comm_buff=comm_buff,
         symm_mem_hdl=hdl,
+        push_epoch=push_epoch,
+        push_flag_offset=max_tokens * hidden_size * 2,
     )
 
 
@@ -408,6 +584,25 @@ def all_gather_inner(
     num_blocks, block_size, num_warps, numel_per_thread = _launch_config(
         total_tokens * local_hidden
     )
+    if state.push_epoch is not None and skip_entry_sync:
+        _h145_all_gather_push_kernel[(_H145_AGP_BLOCKS, 1, 1)](
+            input_ptr=hidden_states,
+            multicast_ptr=symm_mem_hdl.multicast_ptr,
+            local_ptr=state.comm_buff.data_ptr(),
+            epoch_ptr=state.push_epoch,
+            total_tokens=total_tokens,
+            hidden_offset=hidden_offset,
+            flag_offset_bytes=state.push_flag_offset,
+            LOCAL_HIDDEN=local_hidden,
+            TOTAL_HIDDEN=state.hidden_dim,
+            BLOCK_SIZE=block_size,
+            NUMEL_PER_THREAD=numel_per_thread,
+            RANK=symm_mem_hdl.rank,
+            WORLD_SIZE=symm_mem_hdl.world_size,
+            num_warps=num_warps,
+        )
+        output = state.comm_buff[:total_tokens, :tp_hidden_dim]
+        return output.clone() if safe else output
     grid = (num_blocks, 1, 1)
     _all_gather_kernel_inner[grid](
         input_ptr=hidden_states,
@@ -471,9 +666,12 @@ class MultimemAllGatherer:
         *,
         enabled: bool = True,
         skip_entry_sync: bool = False,
+        allow_push: bool = False,
     ):
         self._max_tokens = int(max_tokens)
         self._skip_entry_sync = skip_entry_sync
+        # H145: the push variant only where the caller already skips the entry barrier
+        self._push = bool(allow_push and skip_entry_sync and _H145_AGP)
         self._multinode = False
         # None => always NCCL; _UNINIT => build on first eager call.
         if not get_platform().is_cuda:
@@ -590,6 +788,7 @@ class MultimemAllGatherer:
                 rank_in_group=tp_group.rank_in_group,
                 max_tokens=self._max_tokens,
                 hidden_size=hidden_size * tp_group.world_size,
+                push=self._push,
             )
             multicast = state.symm_mem_hdl.multicast_ptr != 0
             if self._multinode:
