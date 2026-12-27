@@ -237,7 +237,7 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --n-rounds 4 \
   --n-iter 256 \
   --allow-lossy \
-  --output-dir /workspace/tune_tp8_n256_r4
+  --output-dir /workspace/tune_2712_tp8_n256_r4
 ```
 
 ```bash
@@ -248,11 +248,11 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --skip aiter.ops.flydsl.quick_allreduce.QuickAllReduceInt4 \
   --qr-quant INT4 \
   --sizes 2048 268435456 \
-  --modes graph \
+  --modes eager graph \
   --n-rounds 2 \
   --n-iter 16 \
   --allow-lossy \
-  --output-dir /workspace/tune_tp8_test_graph
+  --output-dir /workspace/tune_tp8_test
 ```
 
 **Why dispatchers and wrappers are left out.** Three AITER classes are never timed (`SKIP_CLASSES` in `all_reduce_backends.py`), because none of them is a kernel of its own. `CudaCommunicator` is the dispatcher that owns the others: its `all_reduce` takes the first of Gluon, quick reduce, custom all-reduce, symmetric memory and pynccl whose gate accepts the tensor. `DeviceCommunicatorBase` is its base class, whose `all_reduce` is plain `torch.distributed.all_reduce` on the device group, so it times the same RCCL transport the two `PyNcclCommunicator` entries already cover, through one more layer of PyTorch. Left in, the dispatcher wins the sizes where the stock order is already the best choice, and the table then names "whatever the order picks" instead of a kernel: a champion the server cannot improve on, and a row that hides which kernel actually ran. Skipping both makes every row a named kernel, which is what a table meant for the server should hold.

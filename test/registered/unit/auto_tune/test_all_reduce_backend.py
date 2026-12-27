@@ -447,7 +447,7 @@ class ReadFactsTest(CustomTestCase):
         self.assertTrue(self.Destroys.torn_down)
 
     def test_a_class_that_declares_them_is_read_and_not_defaulted(self):
-        opened = backends.QuantARBackend(self.Declared(), self._params("quant"))
+        opened = backends.AiterOpsFlydsl(self.Declared(), self._params("quant"))
         self.assertEqual(opened._floor, 4096)
         self.assertTrue(opened._has_preload)
         self.assertEqual(
@@ -581,7 +581,7 @@ class QuantBackendTest(CustomTestCase):
             "quant_env": "",
             "cast_env": "",
         }
-        return comm, backends.QuantARBackend(comm, params)
+        return comm, backends.AiterOpsFlydsl(comm, params)
 
     def test_only_a_bf16_payload_over_the_declared_floor_is_taken(self):
         _, opened = self.open()
