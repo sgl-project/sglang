@@ -39,7 +39,7 @@ def _default_cache_subdir(name: str) -> str:
     Pass as a callable default: SGLANG_CACHE_DIR is declared further down the
     Envs body, and resolving late also lets tests override it.
     """
-    return os.path.join(os.path.expanduser(envs.SGLANG_CACHE_DIR.get()), name)
+    return os.path.join(envs.SGLANG_CACHE_DIR.get(), name)
 
 
 def _default_on_in_ci() -> bool:
@@ -180,6 +180,11 @@ class EnvStr(EnvField):
 
     def parse(self, value: str) -> str:
         return value
+
+
+class EnvPath(EnvStr):
+    def parse(self, value: str) -> str:
+        return os.path.expanduser(value)
 
 
 class EnvJSON(EnvField):
@@ -1802,7 +1807,7 @@ class Envs:
     # ===================================================================
     # Cache directories
     # ===================================================================
-    SGLANG_CACHE_DIR = EnvStr(os.path.expanduser("~/.cache/sglang"))
+    SGLANG_CACHE_DIR = EnvPath(os.path.expanduser("~/.cache/sglang"))
     # Persistent CuTe DSL AOT objects. Resolved lazily so it tracks
     # SGLANG_CACHE_DIR; set to an empty string to keep compilation
     # process-local. Must be trusted: cached objects are loaded into the process.
@@ -3223,7 +3228,7 @@ REMOVED_ENVS: Dict[str, str] = {
 
 
 def third_party_cache_defaults() -> Dict[str, str]:
-    base = os.path.expanduser(envs.SGLANG_CACHE_DIR.get())
+    base = envs.SGLANG_CACHE_DIR.get()
     return {
         "TRITON_CACHE_DIR": os.path.join(base, "triton"),
         "TORCHINDUCTOR_CACHE_DIR": os.path.join(base, "inductor"),

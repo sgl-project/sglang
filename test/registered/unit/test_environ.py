@@ -96,6 +96,18 @@ class TestEnvField(unittest.TestCase):
         self.assertFalse(envs.SGLANG_TEST_RETRACT.is_set())
         self.assertIs(envs.SGLANG_TEST_RETRACT.get(), False)
 
+    def test_cache_root_matches_third_party_caches(self):
+        """A quoted tilde must not split caches between home and the working directory."""
+        with envs.SGLANG_CACHE_DIR.override(os.path.join("~", "sglang-cache")):
+            root = envs.SGLANG_CACHE_DIR.get()
+            self.assertEqual(
+                root, os.path.join(os.path.expanduser("~"), "sglang-cache")
+            )
+            self.assertEqual(
+                environ_module.third_party_cache_defaults()["TRITON_CACHE_DIR"],
+                os.path.join(root, "triton"),
+            )
+
     def test_launch_defaults_respect_explicit_values(self):
         field = envs.SGLANG_TEST_RETRACT
         with field.override(""):
