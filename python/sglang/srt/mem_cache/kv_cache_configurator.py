@@ -78,6 +78,11 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+from sglang.srt.mem_cache.index_pool_ring import (
+    hy4_flash_indexpool_ring_spec,
+    indexpool_bytes_per_row,
+    indexpool_ring_rows,
+)
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     HybridLinearKVPool,
@@ -242,29 +247,6 @@ def dsa_shared_kv_layer_flags(kvc: KVCacheConfigurator) -> Optional[list[bool]]:
         for layer_id in range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
     ]
     return flags if any(flags) else None
-
-
-def _hy4_flash_indexpool_ring_spec(
-    kvc: KVCacheConfigurator,
-) -> tuple[tuple[int, ...], bool]:
-    if kvc.is_draft_worker:
-        return (), False
-    text_config = getattr(kvc.model_config, "hf_text_config", None)
-    if not getattr(text_config, "use_compressed_indexer", False):
-        return (), False
-    from sglang.srt.configs.hy_v4_flash import SPARSE_ATTENTION
-
-    layer_types = getattr(text_config, "layer_types", None) or ()
-    layer_ids = tuple(
-        layer_id
-        for layer_id in range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
-        if layer_id < len(layer_types) and layer_types[layer_id] == SPARSE_ATTENTION
-    )
-    has_mrope = bool(
-        kvc.model_config.is_multimodal
-        and getattr(text_config, "mrope_section", None) is not None
-    )
-    return layer_ids, has_mrope
 
 
 _is_hip = is_hip()
@@ -529,6 +511,7 @@ class KVCacheConfigurator:
     sampling_params_pool: Optional[SamplingParamsPool]
     token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator]
     memory_pool_config: Optional[MemoryPoolConfig]
+    token_to_kv_pool: Optional[KVCache] = None
     draft_parallel_layout: DraftParallelLayout | None = None
     dflash_draft_cell_size_per_token: int | None = field(init=False, default=None)
     dflash_draft_loc_space_scale: int = field(init=False, default=1)
@@ -746,6 +729,7 @@ class KVCacheConfigurator:
             sizes=sizes,
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+            token_to_kv_pool=self.token_to_kv_pool,
             sparse_kv_hbm_sizing=sparse_kv_hbm_sizing,
         )
         if self.use_fabric_backend:
@@ -824,7 +808,7 @@ class KVCacheConfigurator:
     # 2. A pool must page as its allocator does, or its last page falls short.
     @property
     def loc_space_scale(self) -> int:
-        if not self.is_draft_worker:
+        if not self.is_draft_worker or self.token_to_kv_pool is not None:
             return 1
         if get_spec().speculative_dflash_draft_kv_ring and not self.use_mla_backend:
             return 1
@@ -901,10 +885,28 @@ class KVCacheConfigurator:
         sizes: _PoolSizes,
         req_to_token_pool: Optional[ReqToTokenPool],
         token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator],
+        token_to_kv_pool: Optional[KVCache] = None,
         sparse_kv_hbm_sizing: Optional[SparseKVHBMSizing] = None,
     ) -> _InitializedPools:
         """Initialize the memory pools."""
-        token_to_kv_pool = None
+        if token_to_kv_pool is not None:
+            assert self.is_draft_worker, (
+                "Only a draft worker may borrow an existing token_to_kv_pool"
+            )
+            assert (
+                req_to_token_pool is not None
+                and token_to_kv_pool_allocator is not None
+                and token_to_kv_pool is token_to_kv_pool_allocator.get_kvcache()
+            ), (
+                "Borrowing token_to_kv_pool requires sharing the target's "
+                "req_to_token_pool and token_to_kv_pool_allocator"
+            )
+            return _InitializedPools(
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool=token_to_kv_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+                state=None,
+            )
 
         # Unified-pool fast path: build req_to_token + token_to_kv pool + allocator
         # from one byte buffer, then return. Target worker only: a compact-window
@@ -2991,7 +2993,7 @@ class KVCacheConfigurator:
                     f"Post-capture KV sizing does not support {PoolCls.__name__}."
                 )
             pool_kwargs["post_capture_active"] = True
-        indexpool_layer_ids, indexpool_mrope = _hy4_flash_indexpool_ring_spec(self)
+        indexpool_layer_ids, indexpool_mrope = hy4_flash_indexpool_ring_spec(self)
         if indexpool_layer_ids:
             pool_kwargs["indexpool_layer_ids"] = indexpool_layer_ids
             pool_kwargs["indexpool_mrope"] = indexpool_mrope
@@ -3570,24 +3572,22 @@ class KVCacheConfigurator:
         return nbytes
 
     def _hy4_flash_indexpool_ring_bytes(self) -> int:
-        layer_ids, has_mrope = _hy4_flash_indexpool_ring_spec(self)
+        layer_ids, has_mrope = hy4_flash_indexpool_ring_spec(self)
         if not layer_ids:
             return 0
-        from sglang.srt.configs.hy_v4_flash import INDEXPOOL_RING_SIZE
-
         configured = get_schedule().max_running_requests
         max_num_reqs = (
             4096 if configured is None else max(1, configured // self.attn_dp_size)
         )
-        num_request_rows = (
-            self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 2
+        # Match req_to_token.shape[0], including its padding row at index zero.
+        req_to_token_rows = (
+            self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
         )
-        index_head_dim = get_dsa_index_head_dim(self.model_config.hf_config)
-        per_row_bytes = INDEXPOOL_RING_SIZE * (
-            len(layer_ids) * index_head_dim * torch.bfloat16.itemsize
-            + (3 * torch.int32.itemsize if has_mrope else 0)
+        return indexpool_ring_rows(req_to_token_rows) * indexpool_bytes_per_row(
+            len(layer_ids),
+            get_dsa_index_head_dim(self.model_config.hf_config),
+            has_mrope,
         )
-        return num_request_rows * per_row_bytes
 
     def _hybrid_full_attention_pool_class(
         self, *, mha_pool_class: type, mla_pool_class: type, dsa_pool_class: type
