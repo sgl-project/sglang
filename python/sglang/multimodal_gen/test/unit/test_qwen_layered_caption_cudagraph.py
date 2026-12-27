@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Qwen-Image-Layered multimodal caption SM90 FA3 CUDA Graph decoder."""
 
 from __future__ import annotations
 
@@ -43,20 +42,24 @@ def test_extract_pkv_layer_supports_layers_key_cache_and_tuple():
     k = torch.randn(1, 2, 4, 8)
     v = torch.randn(1, 2, 4, 8)
 
-    pkv_layers = SimpleNamespace(layers=[SimpleNamespace(keys=k, values=v)])
-    assert mod._extract_pkv_layer(pkv_layers, 0) == (k, v)
+    for cache in (
+        SimpleNamespace(layers=[SimpleNamespace(keys=k, values=v)]),
+        SimpleNamespace(key_cache=[k], value_cache=[v]),
+        ((k, v),),
+    ):
+        key, value = mod._extract_pkv_layer(cache, 0)
+        assert key is k and value is v
 
-    pkv_kc = SimpleNamespace(key_cache=[k], value_cache=[v])
-    assert mod._extract_pkv_layer(pkv_kc, 0) == (k, v)
 
-    pkv_tup = ((k, v),)
-    assert mod._extract_pkv_layer(pkv_tup, 0) == (k, v)
+def test_caption_graph_rejects_cpu():
+    assert not mod._can_use_qwen25vl_caption_cuda_graph(
+        _TinyMultimodalVL(), torch.device("cpu")
+    )
 
 
-def test_can_use_cuda_graph_rejects_cpu_and_incompatible_models():
-    assert mod._can_use_qwen25vl_caption_cuda_graph(None, torch.device("cpu")) is False
-    dummy = SimpleNamespace()
-    assert mod._can_use_qwen25vl_caption_cuda_graph(dummy, torch.device("cpu")) is False
+def _rotate(x, cos, sin):
+    left, right = x.chunk(2, dim=-1)
+    return torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1)
 
 
 class _TinyRMSNorm(nn.Module):
@@ -206,20 +209,7 @@ class _TinyMultimodalVL(nn.Module):
             cache = sa.rotary_emb.cos_sin_cache[rope_pos]
             cos = cache[:, :half].view(1, seqlen, 1, half)
             sin = cache[:, half:].view(1, seqlen, 1, half)
-            q = torch.cat(
-                (
-                    q[..., :half] * cos - q[..., half:] * sin,
-                    q[..., half:] * cos + q[..., :half] * sin,
-                ),
-                dim=-1,
-            )
-            k = torch.cat(
-                (
-                    k[..., :half] * cos - k[..., half:] * sin,
-                    k[..., half:] * cos + k[..., :half] * sin,
-                ),
-                dim=-1,
-            )
+            q, k = _rotate(q, cos, sin), _rotate(k, cos, sin)
 
             k_bh = k.transpose(1, 2)
             v_bh = v.transpose(1, 2)
@@ -276,65 +266,52 @@ class _TinyMultimodalVL(nn.Module):
     not (_IS_SM90 and _has_sgl_fa3()),
     reason="Hopper SM90 CUDA GPU with sgl_fa3 and sgl_kernel required",
 )
+@torch.no_grad()
 def test_sm90_multimodal_caption_cuda_graph_decoder_parity_and_eos():
     torch.manual_seed(123)
     device = torch.device("cuda")
     model = _TinyMultimodalVL(rope_delta=-12).to(device).eval()
 
-    assert mod._can_use_qwen25vl_caption_cuda_graph(model, device) is True
+    assert mod._can_use_qwen25vl_caption_cuda_graph(model, device)
+    assert not mod._can_use_qwen25vl_caption_cuda_graph(
+        nn.Linear(1, 1).to(device), device
+    )
 
-    # Verify non-zero rope_deltas, repetition_penalty=1.05, and weight merge bit-exactness!
-    input_ids = torch.randint(1, 100, (1, 24), device=device, dtype=torch.long)
-    with torch.no_grad():
-        prefill_before = model._eager_forward_tokens(input_ids).logits.clone()
-
+    input_ids = torch.randint(1, 100, (1, 24), device=device)
+    before = model._eager_forward_tokens(input_ids).logits.clone()
     dec = mod._Qwen25VLMultimodalCaptionCUDAGraphDecoder(
         model, device, max_cache_len=128
     )
-    with torch.no_grad():
-        prefill_after = model._eager_forward_tokens(input_ids).logits.clone()
-    assert torch.equal(prefill_before, prefill_after)
+    out = model._eager_forward_tokens(input_ids)
+    assert torch.equal(before, out.logits)
 
-    # Eager reference decode with repetition_penalty=1.05
-    max_new = 12
-    rep_pen = 1.05
-    with torch.no_grad():
-        out = model._eager_forward_tokens(input_ids)
-        pkv = out.past_key_values
-        seen = set(input_ids[0].tolist())
-        ref_toks = []
-        logits = out.logits[0, -1].float()
-        for step in range(max_new):
-            sc = logits.clone()
-            for tid in seen:
-                sc[tid] = sc[tid] * rep_pen if sc[tid] < 0 else sc[tid] / rep_pen
-            tok = int(sc.argmax().item())
-            ref_toks.append(tok)
-            seen.add(tok)
-            if step + 1 < max_new:
-                out = model._eager_forward_tokens(
-                    torch.tensor([[tok]], device=device, dtype=torch.long),
-                    past_kv=pkv,
-                    start_kv=24 + step,
-                )
-                pkv = out.past_key_values
-                logits = out.logits[0, -1].float()
+    max_new, rep_pen = 12, 1.05
+    pkv = out.past_key_values
+    seen = set(input_ids[0].tolist())
+    ref_toks = []
+    logits = out.logits[0, -1].float()
+    for step in range(max_new):
+        sc = logits.clone()
+        for tid in seen:
+            sc[tid] = sc[tid] * rep_pen if sc[tid] < 0 else sc[tid] / rep_pen
+        tok = int(sc.argmax().item())
+        ref_toks.append(tok)
+        seen.add(tok)
+        if step + 1 < max_new:
+            out = model._eager_forward_tokens(
+                torch.tensor([[tok]], device=device, dtype=torch.long),
+                past_kv=pkv,
+                start_kv=input_ids.size(1) + step,
+            )
+            pkv = out.past_key_values
+            logits = out.logits[0, -1].float()
 
-        cg_toks = dec.generate(
-            input_ids=input_ids,
-            max_new_tokens=max_new,
-            repetition_penalty=rep_pen,
-            eos_token_ids=set(),
-        )
-    assert cg_toks == ref_toks
-
-    # Verify early EOS truncation cuts right at the first EOS token.
-    eos_tok = ref_toks[4]
-    with torch.no_grad():
-        cg_eos = dec.generate(
-            input_ids=input_ids,
-            max_new_tokens=max_new,
-            repetition_penalty=rep_pen,
-            eos_token_ids={eos_tok},
-        )
-    assert cg_eos == ref_toks[:5]
+    kwargs = dict(
+        input_ids=input_ids, max_new_tokens=max_new, repetition_penalty=rep_pen
+    )
+    assert dec.generate(**kwargs, eos_token_ids=set()) == ref_toks
+    eos = ref_toks[4]
+    assert (
+        dec.generate(**kwargs, eos_token_ids={eos})
+        == ref_toks[: ref_toks.index(eos) + 1]
+    )
