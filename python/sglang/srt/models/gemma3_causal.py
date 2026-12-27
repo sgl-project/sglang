@@ -42,6 +42,11 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+    can_run_geglu_fp4_quant_fusion,
+    gelu_tanh_and_mul_fp4_quant,
+    maybe_enable_geglu_fp4_quant_fusion,
+)
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import apply_rotary_pos_emb, get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -112,6 +117,7 @@ class Gemma3MLP(nn.Module):
             activation="geglu",
         )
         self.prefix = prefix
+        maybe_enable_geglu_fp4_quant_fusion(self)
 
     def forward(
         self, x: torch.Tensor, output_tensor: Optional[torch.Tensor] = None
@@ -122,7 +128,10 @@ class Gemma3MLP(nn.Module):
             x = self.dual_gemm(x, self.gate_up_proj, choice)
         else:
             gate_up, _ = self.gate_up_proj(x)
-            x = self.act_fn(gate_up)
+            if can_run_geglu_fp4_quant_fusion(self, gate_up):
+                x = gelu_tanh_and_mul_fp4_quant(self, gate_up)
+            else:
+                x = self.act_fn(gate_up)
         # pass output_tensor only when given: LoRA-wrapped layers do not take it
         kwargs = {} if output_tensor is None else {"output_tensor": output_tensor}
         x, _ = self.down_proj(x, **kwargs)
