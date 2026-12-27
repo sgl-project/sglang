@@ -3131,6 +3131,33 @@ def _captures_cudnn_attention(
     )
 
 
+def _has_extra_attention_inputs(args: tuple, kwargs: dict) -> bool:
+    if any(arg is not None for arg in args[3:]):
+        return True
+    return any(
+        kwargs.get(key) is not None
+        for key in (
+            "attn_mask",
+            "attn_mask_meta",
+            "seq_lens",
+            "replicated_q",
+            "replicated_k",
+            "replicated_v",
+            "q_prefix",
+            "k_prefix",
+            "v_prefix",
+        )
+    ) or any(
+        bool(kwargs.get(key))
+        for key in (
+            "num_replicated_prefix",
+            "num_replicated_suffix",
+            "num_replicated_kv_prefix",
+            "qkv_pre_all_to_all",
+        )
+    )
+
+
 def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
     """Whether an attention call can execute directly inside the captured graph."""
     # Opt-in for model paths with fixed-shape dense attention. SP,
@@ -3177,37 +3204,13 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
             flash_attn as _fa_mod,
         )
 
-        attn_impl = getattr(attn_layer, "attn_impl", None)
-        if (
+        attn_impl = attn_layer.attn_impl
+        return (
             isinstance(attn_impl, _fa_mod.FlashAttentionImpl)
             and _fa_mod.fa_ver == 3
             and not attn_impl._request_skip_softmax_threshold()[0]
-        ):
-            has_extra_pos_args = len(args) > 3 and any(a is not None for a in args[3:])
-            has_dynamic_or_masked_kwargs = any(
-                kwargs.get(key) is not None
-                for key in (
-                    "attn_mask",
-                    "attn_mask_meta",
-                    "seq_lens",
-                    "replicated_q",
-                    "replicated_k",
-                    "replicated_v",
-                    "q_prefix",
-                    "k_prefix",
-                    "v_prefix",
-                )
-            ) or any(
-                bool(kwargs.get(key))
-                for key in (
-                    "num_replicated_prefix",
-                    "num_replicated_suffix",
-                    "num_replicated_kv_prefix",
-                    "qkv_pre_all_to_all",
-                )
-            )
-            if not has_extra_pos_args and not has_dynamic_or_masked_kwargs:
-                return True
+            and not _has_extra_attention_inputs(args, kwargs)
+        )
 
     # On Ascend NPU, torch_npu's SDPA spawns an internal sub-stream that does
     # not join back to the capture stream (CANN error 107025), so TORCH_SDPA
@@ -3227,34 +3230,9 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
             getattr(attn_layer, "skip_sequence_parallel", False)
             or kwargs.get("skip_sequence_parallel_override", False)
         )
-        has_extra_pos_args = len(args) > 3 and any(a is not None for a in args[3:])
-        has_dynamic_or_masked_kwargs = any(
-            kwargs.get(key) is not None
-            for key in (
-                "attn_mask",
-                "attn_mask_meta",
-                "seq_lens",
-                "replicated_q",
-                "replicated_k",
-                "replicated_v",
-                "q_prefix",
-                "k_prefix",
-                "v_prefix",
-            )
-        ) or any(
-            bool(kwargs.get(key))
-            for key in (
-                "num_replicated_prefix",
-                "num_replicated_suffix",
-                "num_replicated_kv_prefix",
-                "qkv_pre_all_to_all",
-            )
-        )
         if (
-            (_safe_sequence_parallel_world_size() == 1 or effective_skip_sp)
-            and not has_extra_pos_args
-            and not has_dynamic_or_masked_kwargs
-        ):
+            _safe_sequence_parallel_world_size() == 1 or effective_skip_sp
+        ) and not _has_extra_attention_inputs(args, kwargs):
             return True
     return False
 
