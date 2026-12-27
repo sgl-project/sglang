@@ -26,23 +26,17 @@ class TestDFlashTightVramPrefillBuckets(CustomTestCase):
         self.assertEqual(len(buckets_1024), 38)
         trimmed = trim_prefill_cuda_graph_batch_sizes(buckets_1024)
         self.assertEqual(trimmed, [16, 32, 64, 128, 256, 512, 1024])
-        self.assertIn(128, trimmed)
-        self.assertIn(1024, trimmed)
 
-        # Non-power-of-two max_bs keeps max_bs intact.
         buckets_1536 = generate_prefill_cuda_graph_batch_sizes(1536)
         trimmed_1536 = trim_prefill_cuda_graph_batch_sizes(buckets_1536)
         self.assertEqual(trimmed_1536[-1], 1536)
         self.assertIn(128, trimmed_1536)
         self.assertIn(1024, trimmed_1536)
 
-        # Already-small bucket list stays untouched.
         small = [4, 8, 16, 32]
         self.assertEqual(trim_prefill_cuda_graph_batch_sizes(small), small)
 
-    def _make_args(
-        self, *, mem_fraction_static=0.91, locked_prefill_bs=False, spec="DFLASH"
-    ):
+    def _make_args(self, *, mem_fraction_static, locked_prefill_bs, spec):
         args = ServerArgs(
             model_path="dummy",
             speculative_algorithm=spec,
@@ -63,47 +57,29 @@ class TestDFlashTightVramPrefillBuckets(CustomTestCase):
         )
         return args
 
-    def test_trims_on_32gb_rtx5090_for_dflash(self):
-        args = self._make_args(mem_fraction_static=0.91)
-        with patch(
-            "sglang.srt.utils.get_device_memory_capacity", return_value=32 * 1024
+    def test_prefill_buckets(self):
+        for gib, fraction, locked, spec, trim in (
+            (32, 0.91, False, "DFLASH", True),
+            (256, 0.99, False, "DFLASH", True),
+            (256, 0.90, False, "DFLASH", False),
+            (32, 0.91, True, "DFLASH", False),
+            (32, 0.91, False, None, False),
         ):
-            trim_dflash_tight_vram_prefill_buckets(args)
-        resolved = resolution_result(args, "cuda_graph_config")
-        self.assertEqual(resolved.prefill.bs, [16, 32, 64, 128, 256, 512, 1024])
-
-    def test_trims_on_large_gpu_when_static_headroom_is_tight(self):
-        args = self._make_args(mem_fraction_static=0.99)
-        with patch(
-            "sglang.srt.utils.get_device_memory_capacity", return_value=256 * 1024
-        ):
-            trim_dflash_tight_vram_prefill_buckets(args)
-        resolved = resolution_result(args, "cuda_graph_config")
-        self.assertEqual(resolved.prefill.bs, [16, 32, 64, 128, 256, 512, 1024])
-
-    def test_untouched_on_large_gpu_with_ample_headroom(self):
-        args = self._make_args(mem_fraction_static=0.90)
-        with patch(
-            "sglang.srt.utils.get_device_memory_capacity", return_value=256 * 1024
-        ):
-            trim_dflash_tight_vram_prefill_buckets(args)
-        self.assertEqual(len(args.cuda_graph_config.prefill.bs), 38)
-
-    def test_preserves_explicit_prefill_buckets(self):
-        args = self._make_args(mem_fraction_static=0.91, locked_prefill_bs=True)
-        with patch(
-            "sglang.srt.utils.get_device_memory_capacity", return_value=32 * 1024
-        ):
-            trim_dflash_tight_vram_prefill_buckets(args)
-        self.assertEqual(len(args.cuda_graph_config.prefill.bs), 38)
-
-    def test_untouched_without_dflash(self):
-        args = self._make_args(mem_fraction_static=0.91, spec=None)
-        with patch(
-            "sglang.srt.utils.get_device_memory_capacity", return_value=32 * 1024
-        ):
-            trim_dflash_tight_vram_prefill_buckets(args)
-        self.assertEqual(len(args.cuda_graph_config.prefill.bs), 38)
+            with (
+                self.subTest(gib=gib, fraction=fraction, locked=locked, spec=spec),
+                patch(
+                    "sglang.srt.utils.get_device_memory_capacity",
+                    return_value=gib * 1024,
+                ),
+            ):
+                args = self._make_args(
+                    mem_fraction_static=fraction, locked_prefill_bs=locked, spec=spec
+                )
+                before = list(args.cuda_graph_config.prefill.bs)
+                trim_dflash_tight_vram_prefill_buckets(args)
+                resolved = resolution_result(args, "cuda_graph_config")
+                expected = [16, 32, 64, 128, 256, 512, 1024] if trim else before
+                self.assertEqual(resolved.prefill.bs, expected)
 
 
 if __name__ == "__main__":
