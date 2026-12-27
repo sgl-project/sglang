@@ -2,6 +2,7 @@
 
 import bisect
 import logging
+import math
 import types
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
@@ -224,6 +225,13 @@ def _prefetched_source(
     return None
 
 
+def _as_embedding_rows(embedding: torch.Tensor) -> torch.Tensor:
+    """Flatten leading token dimensions, keeping [tokens, hidden] matrices as is."""
+    if embedding.ndim == 2:
+        return embedding
+    return embedding.reshape(-1, embedding.shape[-1])
+
+
 def _flatten_embedding_result(
     embedding: torch.Tensor | List[torch.Tensor],
 ) -> torch.Tensor:
@@ -234,16 +242,14 @@ def _flatten_embedding_result(
                 "DataEmbeddingFunc returned an empty per-item list; expected "
                 "one entry per input item"
             )
-        flat = [e.reshape(-1, e.shape[-1]) for e in embedding]
+        flat = [_as_embedding_rows(e) for e in embedding]
         return flat[0] if len(flat) == 1 else torch.cat(flat, dim=0)
     return embedding
 
 
 def _embedding_token_count(embedding: torch.Tensor) -> int:
     """Return the number of multimodal tokens represented by an embedding."""
-    # Vision encoders may return [tokens, hidden] or a higher-rank tensor.  The
-    # scheduler always consumes the flattened token dimension.
-    return embedding.reshape(-1, embedding.shape[-1]).shape[0]
+    return math.prod(embedding.shape[:-1])
 
 
 def _discard_mismatched_cached_embedding(
@@ -335,6 +341,8 @@ def _slice_item_chunk(
         assert 0 <= first_row <= local_start <= local_end <= first_row + emb.shape[0], (
             f"{first_row=} {local_start=} {local_end=} {emb.shape=}"
         )
+        if local_end - local_start == emb.shape[0]:
+            return emb, local_end
         return emb[local_start - first_row : local_end - first_row], local_end
     chunk, _, end_row = get_embedding_chunk(
         embedding=emb,
@@ -818,9 +826,9 @@ def _encode_miss_chunk(
             f"per-item embedding count {len(chunk_embedding)} != "
             f"cache-miss item count {len(chunk_items)}"
         )
-        return [emb.reshape(-1, emb.shape[-1]) for emb in chunk_embedding]
+        return [_as_embedding_rows(emb) for emb in chunk_embedding]
 
-    chunk_embedding = chunk_embedding.reshape(-1, chunk_embedding.shape[-1])
+    chunk_embedding = _as_embedding_rows(chunk_embedding)
     return list(torch.split(chunk_embedding, chunk_token_counts, dim=0))
 
 
@@ -873,7 +881,7 @@ def _batch_encode_per_image_misses(
             colliding hashes with different placeholder spans from being
             deduplicated within the same batch.
     """
-    unique_misses: Dict[Tuple[bytes, int], Tuple[MultimodalDataItem, int]] = {}
+    unique_misses: Dict[Tuple[bytes, int], MultimodalDataItem] = {}
     hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor] = {}
 
     prefetched = _prefetched_source(data_embedding_func)
@@ -901,7 +909,8 @@ def _batch_encode_per_image_misses(
             if kept is not None:
                 continue
             cache_key = (item.cache_key, expected_token_count)
-            if cache_key in hash_to_embedding:
+            # Pending misses are encoded only after collecting the whole batch.
+            if cache_key in hash_to_embedding or cache_key in unique_misses:
                 continue
             if prefetched is not None:
                 early = prefetched.prefetched(item.cache_key, expected_token_count)
@@ -914,30 +923,27 @@ def _batch_encode_per_image_misses(
                 cached_token_count = _embedding_token_count(cached_embedding)
                 if cached_token_count == expected_token_count:
                     hash_to_embedding[cache_key] = cached_embedding
-                else:
-                    _discard_mismatched_cached_embedding(
-                        item.cache_key, expected_token_count, cached_token_count
-                    )
-                    unique_misses[cache_key] = (item, expected_token_count)
-            elif cache_key not in unique_misses:
-                if (
-                    item.offsets[0][0] >= chunk_start
-                    and item.offsets[-1][1] < chunk_end
-                    and item.can_defer_cuda_ipc_feature_reconstruction()
-                ):
-                    item.model_specific_data[BORROW_CUDA_IPC_FEATURE_KEY] = True
-                unique_misses[cache_key] = (item, expected_token_count)
+                    continue
+                _discard_mismatched_cached_embedding(
+                    item.cache_key, expected_token_count, cached_token_count
+                )
+            elif (
+                item.offsets[0][0] >= chunk_start
+                and item.offsets[-1][1] < chunk_end
+                and item.can_defer_cuda_ipc_feature_reconstruction()
+            ):
+                item.model_specific_data[BORROW_CUDA_IPC_FEATURE_KEY] = True
+            unique_misses[cache_key] = item
 
     # Phase 1b: encode unique cache misses in patch-bounded ViT call(s)
     if unique_misses:
-        ordered_cache_keys = list(unique_misses.keys())
-        miss_items = [unique_misses[key][0] for key in ordered_cache_keys]
-        token_counts = [unique_misses[key][1] for key in ordered_cache_keys]
+        miss_items = list(unique_misses.values())
+        token_counts = [count for _, count in unique_misses]
 
         split_embeddings = _encode_image_misses_in_chunks(
             data_embedding_func, miss_items, token_counts, device
         )
-        for cache_key, emb in zip(ordered_cache_keys, split_embeddings):
+        for cache_key, emb in zip(unique_misses, split_embeddings, strict=True):
             if embedding_cache.set(cache_key[0], EmbeddingResult(embedding=emb)):
                 cached = embedding_cache.get_single(cache_key[0])
                 if _embedding_token_count(cached.embedding) == cache_key[1]:
