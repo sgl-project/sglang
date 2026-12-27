@@ -221,7 +221,7 @@ def kv_event_block_size_of(cfg: Any) -> int:
     """Width KV events are emitted at.
 
     Under DCP the radix tree pages at ``page_size * dcp_size``
-    (`mem_cache/kv_cache_builder.py`), and subscribers key on this.
+    (`mem_cache/tree_cache_builder.py`), and subscribers key on this.
     """
     return cfg.page_size * cfg.dcp_size
 
