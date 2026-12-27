@@ -247,10 +247,6 @@ class _FrozenKVMTPWorkerHarness:
             FrozenKVMTPDraftWorker._frozen_kv_target_view,
             self,
         )
-        self._target_kv_pool_view = MethodType(
-            FrozenKVMTPDraftWorker._target_kv_pool_view,
-            self,
-        )
         self._set_positions = MethodType(FrozenKVMTPDraftWorker._set_positions, self)
         self._init_frozen_kv_metadata = MethodType(
             FrozenKVMTPDraftWorker._init_frozen_kv_metadata,

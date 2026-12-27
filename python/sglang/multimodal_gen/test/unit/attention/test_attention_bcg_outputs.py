@@ -99,6 +99,17 @@ class TestAttentionBCGOutputs(unittest.TestCase):
                 run(attention, q, q, q, None, num_replicated_prefix=4), "captured"
             )
             self.assertEqual(run(attention, q, q, q, None, 4), "captured")
+            zimage = dict(
+                num_replicated_suffix=8, skip_sequence_parallel_override=False
+            )
+            self.assertEqual(run(attention, q, q, q, **zimage), "captured")
+            self.assertEqual(run(attention, q, q, q, attn_mask=q, **zimage), "break")
+            self.assertEqual(
+                run(attention, q, q, q, attn_mask_meta={}, **zimage), "break"
+            )
+            sp.return_value = 2
+            self.assertEqual(run(attention, q, q, q, **zimage), "break")
+            sp.return_value = 1
             self.assertEqual(run(attention, q, q, q, q), "break")
             self.assertEqual(run(attention, q, q, q, seq_lens=[32]), "break")
             use.return_value = False
