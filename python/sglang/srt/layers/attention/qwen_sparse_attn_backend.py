@@ -1211,21 +1211,20 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._extend_lens_pin_idx = 0
         graph_dev = self._graph_seq_lens.device
         if graph_dev.type == "cuda" and self.runner is not None:
-            model_config = getattr(self.runner, "model_config", None)
-            num_heads = getattr(model_config, "num_attention_heads", 0) or 0
-            head_dim = getattr(model_config, "head_dim", 0) or 0
-            if num_heads > 0 and head_dim == 256:
-                tp_size = max(1, getattr(self.runner, "tp_size", 1) or 1)
-                tp_q_heads = max(1, num_heads // tp_size)
+            model_config = self.runner.model_config
+            if getattr(model_config, "head_dim", None) == 256:
+                tp_q_heads = (
+                    model_config.num_attention_heads // get_parallel().attn_tp_size
+                )
                 num_sms = torch.cuda.get_device_properties(
                     graph_dev
                 ).multi_processor_count
-                max_split_rows = max(max_num_tokens, 6 * num_sms + max_num_tokens)
+                max_split_rows = 6 * num_sms + max_num_tokens
                 self._get_fp4_decode_partial_ws(
                     1,
                     max_split_rows,
                     tp_q_heads,
-                    head_dim,
+                    model_config.head_dim,
                     graph_dev,
                     in_graph=False,
                 )

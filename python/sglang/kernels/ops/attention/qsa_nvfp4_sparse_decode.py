@@ -68,70 +68,51 @@ def can_use_qsa_nvfp4_sparse_decode(
         q.is_cuda
         and current_arch().is_sm_at_least(9, 0)
         and not torch.compiler.is_compiling()
-        and q.ndim == 3
         and q.dtype == torch.bfloat16
+        and q.ndim == 3
         and q.shape[2] == _HEAD_DIM
         and q.stride(2) == 1
-        and k_data.ndim == 3
-        and v_data.ndim == 3
-        and k_data.dtype == torch.uint8
-        and v_data.dtype == torch.uint8
-        and k_data.shape[2] == _HEAD_DIM // 2
-        and v_data.shape == k_data.shape
-        and k_sf.ndim == 3
-        and v_sf.ndim == 3
-        and k_sf.dtype == torch.uint8
-        and v_sf.dtype == torch.uint8
-        and k_sf.shape[2] == _HEAD_DIM // 16
-        and v_sf.shape == k_sf.shape
-        and k_data.shape[:2] == k_sf.shape[:2]
-        and k_data.stride(2) == 1
-        and v_data.stride(2) == 1
-        and k_sf.stride(2) == 1
-        and v_sf.stride(2) == 1
-        and req_to_token.ndim == 2
-        and req_to_token.dtype == torch.int32
-        and req_to_token.stride(1) == 1
-        and row_req.ndim == 1
-        and row_req.dtype == torch.int32
-        and row_req.is_contiguous()
-        and indices.ndim == 2
-        and indices.dtype == torch.int32
-        and indices.stride(1) == 1
-        and seq_lens.ndim == 1
-        and seq_lens.dtype == torch.int32
-        and seq_lens.is_contiguous()
+        and 0 < q.shape[0] <= 65535
     ):
         return False
     rows, num_qo_heads, _ = q.shape
-    num_kv_heads = k_data.shape[1]
-    if (
-        rows <= 0
-        or rows > 65535
-        or num_kv_heads <= 0
-        or num_qo_heads % num_kv_heads != 0
-        or not (1 <= num_qo_heads // num_kv_heads <= 16)
-        or row_req.shape[0] != rows
-        or indices.shape[0] != rows
-        or seq_lens.shape[0] != rows
-        or indices.shape[1] <= 0
+    if not (
+        k_data.ndim == 3
+        and k_data.shape[2] == _HEAD_DIM // 2
+        and v_data.shape == k_data.shape
+        and k_sf.shape == v_sf.shape == (*k_data.shape[:2], _HEAD_DIM // 16)
+        and k_data.dtype == v_data.dtype == k_sf.dtype == v_sf.dtype == torch.uint8
+        and k_data.stride(2)
+        == v_data.stride(2)
+        == k_sf.stride(2)
+        == v_sf.stride(2)
+        == 1
+        and k_data.data_ptr() % 16 == v_data.data_ptr() % 16 == 0
+        and k_sf.data_ptr() % 16 == v_sf.data_ptr() % 16 == 0
     ):
         return False
-    if output_gate is not None:
-        if not (
-            output_gate.is_cuda
-            and output_gate.dtype == torch.bfloat16
-            and output_gate.ndim == 3
-            and output_gate.shape == q.shape
-            and output_gate.stride(2) == 1
-            and output_gate.data_ptr() % 16 == 0
-        ):
-            return False
-    return (
-        k_data.data_ptr() % 16 == 0
-        and v_data.data_ptr() % 16 == 0
-        and k_sf.data_ptr() % 16 == 0
-        and v_sf.data_ptr() % 16 == 0
+    num_kv_heads = k_data.shape[1]
+    if not (
+        num_kv_heads > 0
+        and num_qo_heads % num_kv_heads == 0
+        and 1 <= num_qo_heads // num_kv_heads <= 16
+        and indices.ndim == req_to_token.ndim == 2
+        and indices.shape[0] == rows
+        and indices.shape[1] > 0
+        and indices.dtype == req_to_token.dtype == torch.int32
+        and indices.stride(1) == req_to_token.stride(1) == 1
+        and row_req.shape == seq_lens.shape == (rows,)
+        and row_req.dtype == seq_lens.dtype == torch.int32
+        and row_req.is_contiguous()
+        and seq_lens.is_contiguous()
+    ):
+        return False
+    return output_gate is None or (
+        output_gate.is_cuda
+        and output_gate.dtype == q.dtype
+        and output_gate.shape == q.shape
+        and output_gate.stride(2) == 1
+        and output_gate.data_ptr() % 16 == 0
     )
 
 

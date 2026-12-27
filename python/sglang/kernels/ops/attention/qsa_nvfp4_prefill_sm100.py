@@ -47,69 +47,53 @@ def can_use_qsa_nvfp4_prefill_sm100(
         q.is_cuda
         and (arch.is_sm(10, 0) or arch.is_sm(10, 3) or arch.is_sm(12, 0))
         and not torch.compiler.is_compiling()
-        and q.ndim == 3
         and q.shape[1:] == (_HEADS, _HEAD_DIM)
+        and q.shape[0] > 0
         and q.dtype == torch.bfloat16
         and q.is_contiguous()
-        and k_codes.ndim == 3
-        and v_codes.ndim == 3
-        and k_codes.dtype == torch.uint8
-        and v_codes.dtype == torch.uint8
-        and k_codes.shape[1:] == (_KV_HEADS, _HEAD_DIM // 2)
+    ):
+        return False
+    if not (
+        k_codes.shape[1:] == (_KV_HEADS, _HEAD_DIM // 2)
         and v_codes.shape == k_codes.shape
+        and k_scales.shape
+        == v_scales.shape
+        == (k_codes.shape[0], _KV_HEADS, _HEAD_DIM // 16)
+        and k_codes.dtype
+        == v_codes.dtype
+        == k_scales.dtype
+        == v_scales.dtype
+        == torch.uint8
         and k_codes.is_contiguous()
         and v_codes.is_contiguous()
-        and k_scales.ndim == 3
-        and v_scales.ndim == 3
-        and k_scales.dtype == torch.uint8
-        and v_scales.dtype == torch.uint8
-        and k_scales.shape[1:] == (_KV_HEADS, _HEAD_DIM // 16)
-        and v_scales.shape == k_scales.shape
-        and k_scales.shape[0] == k_codes.shape[0]
         and k_scales.is_contiguous()
         and v_scales.is_contiguous()
-        and indices.ndim == 2
-        and indices.dtype == torch.int32
-        and indices.shape[0] == q.shape[0]
-        and indices.shape[1] > 0
-        and indices.stride(1) == 1
-        and req_to_token.ndim == 2
-        and req_to_token.dtype == torch.int32
-        and req_to_token.stride(1) == 1
-        and req_indices.ndim == 1
-        and req_indices.dtype == torch.int32
-        and req_indices.is_contiguous()
-        and cu_q.ndim == 1
-        and cu_q.dtype == torch.int32
-        and cu_q.is_contiguous()
-        and kv_lens.ndim == 1
-        and kv_lens.dtype == torch.int32
-        and kv_lens.is_contiguous()
+        and k_codes.data_ptr() % 16 == v_codes.data_ptr() % 16 == 0
+        and k_scales.data_ptr() % 16 == v_scales.data_ptr() % 16 == 0
     ):
         return False
     num_seqs = cu_q.numel() - 1
     if not (
-        q.shape[0] > 0
-        and 0 < num_seqs <= _MAX_BATCH
-        and req_indices.numel() == num_seqs
-        and kv_lens.numel() == num_seqs
+        0 < num_seqs <= _MAX_BATCH
+        and cu_q.ndim == 1
+        and req_indices.shape == kv_lens.shape == (num_seqs,)
+        and indices.ndim == req_to_token.ndim == 2
+        and indices.shape[0] == q.shape[0]
+        and indices.shape[1] > 0
+        and indices.stride(1) == req_to_token.stride(1) == 1
+        and indices.dtype == req_to_token.dtype == torch.int32
+        and req_indices.dtype == cu_q.dtype == kv_lens.dtype == torch.int32
+        and req_indices.is_contiguous()
+        and cu_q.is_contiguous()
+        and kv_lens.is_contiguous()
     ):
         return False
-    if output_gate is not None:
-        if not (
-            output_gate.is_cuda
-            and output_gate.dtype == torch.bfloat16
-            and output_gate.ndim == 3
-            and output_gate.shape == q.shape
-            and output_gate.stride(2) == 1
-            and output_gate.data_ptr() % 4 == 0
-        ):
-            return False
-    return (
-        k_codes.data_ptr() % 16 == 0
-        and v_codes.data_ptr() % 16 == 0
-        and k_scales.data_ptr() % 16 == 0
-        and v_scales.data_ptr() % 16 == 0
+    return output_gate is None or (
+        output_gate.is_cuda
+        and output_gate.dtype == q.dtype
+        and output_gate.shape == q.shape
+        and output_gate.stride(2) == 1
+        and output_gate.data_ptr() % 4 == 0
     )
 
 

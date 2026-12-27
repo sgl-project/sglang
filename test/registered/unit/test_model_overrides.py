@@ -2068,6 +2068,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         def kv_overrides(
             source_model_type="qwen4_moe",
             blackwell=True,
+            hopper=False,
             profile=object(),
             quantization_config=None,
             **kw,
@@ -2101,7 +2102,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 ),
             )
             with (
-                override_platform(is_cuda=True, is_blackwell=blackwell, is_sm100=False),
+                override_platform(
+                    is_cuda=True, is_blackwell=blackwell, is_sm100=False, is_sm90=hopper
+                ),
                 patch(
                     "sglang.srt.layers.attention.qsa.config.parse_qsa_profile",
                     return_value=profile,
@@ -2173,7 +2176,14 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         ):
             with self.subTest(**feature):
                 self.assertIsNone(kv_dtype(**feature))
-        with self.assertRaisesRegex(ValueError, "requires a Blackwell GPU"):
+        self.assertIsNone(kv_dtype(blackwell=False, hopper=True))
+        self.assertNotIn(
+            "kv_cache_dtype",
+            kv_overrides(
+                blackwell=False, hopper=True, kv_cache_dtype="fp4_e4m3_block16"
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "requires a Hopper or Blackwell GPU"):
             kv_dtype(blackwell=False, kv_cache_dtype="fp4_e4m3_block16")
 
     def test_dsa_family_detection_and_backend_guards(self):

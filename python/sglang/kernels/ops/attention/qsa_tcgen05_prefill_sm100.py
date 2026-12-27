@@ -52,56 +52,42 @@ def can_use_qsa_tcgen05_prefill_sm100(
         and (arch.is_sm(10, 0) or arch.is_sm(10, 3))
         and not torch.compiler.is_compiling()
         and compress_ratio == 4
-        and _MIN_PREFILL_ROWS <= q.shape[0]
         and 0 < max_kv <= _MAX_SEQLEN_K
-        and q.ndim == 3
         and q.shape[1:] == (_HEADS, _HEAD_DIM)
-        and q.dtype == torch.bfloat16
-        and q.is_contiguous()
-        and k.ndim == 3
-        and v.ndim == 3
+        and q.shape[0] >= _MIN_PREFILL_ROWS
         and k.shape[1:] == (_KV_HEADS, _HEAD_DIM)
         and v.shape == k.shape
-        and k.dtype == torch.bfloat16
-        and v.dtype == torch.bfloat16
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and q.is_contiguous()
         and k.is_contiguous()
         and v.is_contiguous()
-        and indices.ndim == 2
-        and indices.dtype == torch.int32
-        and indices.shape[0] == q.shape[0]
-        and indices.shape[1] > 0
-        and indices.is_contiguous()
-        and cu_q.ndim == 1
-        and cu_q.dtype == torch.int32
-        and cu_q.is_contiguous()
-        and cu_k.ndim == 1
-        and cu_k.dtype == torch.int32
-        and cu_k.is_contiguous()
-        and kv_lens.ndim == 1
-        and kv_lens.dtype == torch.int32
-        and kv_lens.is_contiguous()
+        and k.data_ptr() % 16 == v.data_ptr() % 16 == 0
     ):
         return False
     num_seqs = cu_q.numel() - 1
     if not (
         0 < num_seqs <= _MAX_BATCH
-        and cu_k.numel() == num_seqs + 1
-        and kv_lens.numel() == num_seqs
+        and cu_q.ndim == 1
+        and cu_k.shape == cu_q.shape
+        and kv_lens.shape == (num_seqs,)
+        and indices.ndim == 2
+        and indices.shape[0] == q.shape[0]
+        and indices.shape[1] > 0
+        and indices.dtype == cu_q.dtype == cu_k.dtype == kv_lens.dtype == torch.int32
+        and indices.is_contiguous()
+        and cu_q.is_contiguous()
+        and cu_k.is_contiguous()
+        and kv_lens.is_contiguous()
     ):
         return False
-    if output_gate is not None:
-        if not (
-            output_gate.is_cuda
-            and output_gate.dtype == torch.bfloat16
-            and output_gate.ndim == 3
-            and output_gate.shape == q.shape
-            and output_gate.stride(2) == 1
-            and output_gate.data_ptr() % 16 == 0
-            and (output_gate.stride(0) * 2) % 16 == 0
-            and (output_gate.stride(1) * 2) % 16 == 0
-        ):
-            return False
-    return k.data_ptr() % 16 == 0 and v.data_ptr() % 16 == 0
+    return output_gate is None or (
+        output_gate.is_cuda
+        and output_gate.dtype == q.dtype
+        and output_gate.shape == q.shape
+        and output_gate.stride(2) == 1
+        and output_gate.data_ptr() % 16 == 0
+        and output_gate.stride(0) % 8 == output_gate.stride(1) % 8 == 0
+    )
 
 
 def qsa_tcgen05_prefill_sm100(
