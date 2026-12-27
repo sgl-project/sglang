@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.models.dits.zimage import (
     zimage_rmsnorm_scale,
     zimage_rmsnorm_tanh_mul_add,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
 @pytest.mark.usefixtures("single_process_model_parallel")
@@ -46,9 +47,11 @@ def test_zimage_norm_fusion_and_peer_partials(fp8):
     assert block.attention.enable_zimage_qk_fusion
     assert block.enable_zimage_peer_partials is (not fp8)
 
-    if fp8 and torch.cuda.is_available():
-        blocks = torch.nn.ModuleList([block, block])
-        assert ZImageTransformer2DModel._can_defer_block_boundary(blocks) is True
+    blocks = torch.nn.ModuleList([block, block])
+    assert (
+        ZImageTransformer2DModel._can_defer_block_boundary(blocks)
+        == current_platform.is_cuda()
+    )
 
 
 def test_zimage_rmsnorm_cast_cache_tracks_weight_updates(monkeypatch):
