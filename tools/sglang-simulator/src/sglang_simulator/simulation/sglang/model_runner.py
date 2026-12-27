@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from unittest.mock import patch
 
 import torch
+from msgspec.structs import replace
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager import ConfigManager, Envs, StateManager
 from sglang_simulator.simulation.sglang.forward_timing import (
@@ -157,6 +158,7 @@ class C_ModelRunnerHook(BaseHook):
 
             with (
                 model_parallel_layout(self.server_args),
+                _deployment_dcp(self.server_args),
                 getattr(self, "model_context", nullcontext)(),
                 _cpu_meta_quant_compat(self.device),
             ):
@@ -252,7 +254,14 @@ class C_ModelRunnerHook(BaseHook):
                         and upstream_pp is not None
                         and any(b.reqs for b in batches)
                     ):
-                        comm_batch = next((b for b in batches if b.reqs), local_batch)
+                        # Decode-only hop costs apply only if every active
+                        # attention replica is decoding, regardless of rank order.
+                        comm_batch = batches[0]
+                        if len(batches) > 1:
+                            comm_batch = max(
+                                (b for b in batches if b.reqs),
+                                key=lambda b: (b.is_prefill(), b.num_context_tokens),
+                            )
                         hop_comm = float(
                             self.simulation_predictor.predict_pp_comm_time(
                                 comm_batch,
@@ -434,6 +443,24 @@ class C_ModelRunnerHook(BaseHook):
         target.init_cuda_graphs = wrapped_init_cuda_graphs
 
 
+def _deployment_dcp(server_args):
+    """Expose the deployment width for sizing, without changing CPU allocation."""
+    topology = getattr(server_args, "_simulator_parallel", None)
+    if topology is None or topology.dcp_size == 1:
+        return nullcontext()
+
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    width = topology.dcp_size
+    return parallel.override(
+        attn_dcp_size=width,
+        attn_dcp_rank=parallel.attn_tp_rank % width,
+        dcp_size=width,
+        dcp_enabled=True,
+    )
+
+
 class C_KVCacheConfiguratorHook(BaseHook):
     HOOK_CLASS_NAME = "KVCacheConfigurator"
     HOOK_MODULE_NAME = "sglang.srt.mem_cache.kv_cache_configurator"
@@ -442,6 +469,8 @@ class C_KVCacheConfiguratorHook(BaseHook):
     def hook(cls, target):
         original_profile = target._profile_available_bytes
         original_from_budget = target.config_from_budget
+        original_resolve = target._resolve_memory_pool_config
+        original_sizes = target._derive_pool_sizes
         original_configure = target.configure
         original_build_kv = target._build_token_to_kv_pool
         supports_cpu_fp8_quant_method = hasattr(target, "_build_mha_quant_method")
@@ -544,6 +573,23 @@ class C_KVCacheConfiguratorHook(BaseHook):
                 self
             ).calculate_pool_sizes_from_max_tokens(limit, get_schedule().page_size)
 
+        def resolve_memory_pool_config(self, pre_model_load_memory):
+            # Request limits and finalization must use per-rank physical rows.
+            with _deployment_dcp(self.server_args):
+                return original_resolve(self, pre_model_load_memory)
+
+        def derive_pool_sizes(self, *, config):
+            # Only the CPU allocator needs logical tokens. Keep the reusable
+            # budget in physical rows, including any full/SWA sub-pool limits.
+            with _deployment_dcp(self.server_args) as deployment:
+                sizes = original_sizes(self, config=config)
+                if deployment is None:
+                    return sizes
+                logical = self.logical_token_capacity(
+                    max_total_num_tokens=sizes.max_total_num_tokens
+                )
+                return replace(sizes, max_total_num_tokens=logical)
+
         def wrapped_build_kv(self, *args, **kwargs):
             with MetaFactories(payload_only=True):
                 return original_build_kv(self, *args, **kwargs)
@@ -553,6 +599,8 @@ class C_KVCacheConfiguratorHook(BaseHook):
                 return wrapped_configure(self, *args, **kwargs)
 
         target.config_from_budget = config_from_budget
+        target._resolve_memory_pool_config = resolve_memory_pool_config
+        target._derive_pool_sizes = derive_pool_sizes
         target.configure = configure
         target._profile_available_bytes = override_profile_available_bytes
         target._build_token_to_kv_pool = wrapped_build_kv

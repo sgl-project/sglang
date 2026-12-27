@@ -1,6 +1,6 @@
 ---
 name: processor-model-parity
-description: Add or verify a model's chat prompt rendering and tokenization in rust/sglang-processor so it matches SGLang's Python serving path exactly (same prompt text, same token ids). Use when adding a model to sglang-processor, porting a model's rendering from sgl-router, bumping Dynamo's renderer, or debugging a processor-vs-Python prompt mismatch.
+description: Add or verify Rust sglang-processor chat prompt and token parity vs Python or sgl-router.
 ---
 
 # Processor model parity
@@ -67,7 +67,8 @@ renders the model:
   Jinja helpers in `src/render/models/template_context.rs` (`validate_jinja_kwargs`,
   `TokenizationKwargMode`, `prepare_model_jinja_args`, `template_tools`,
   `render_model_jinja`, `join_text_parts`, `has_negative_zero`,
-  `prints_unlike_python`, `preserve_messages`, `preserve_jinja_context`) and
+  `has_negative_zero_or_huge_int_float`, `prints_unlike_python`, `preserve_messages`,
+  `preserve_jinja_context`) and
   `src/chat_protocol.rs` (`is_media_part_type`, `pydantic_bool`) instead of
   duplicating kwargs validation or formatter tail code.
   Dynamo's formatter rewrites shapes its load-time probes find the template rejects

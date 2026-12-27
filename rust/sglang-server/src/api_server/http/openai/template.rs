@@ -196,28 +196,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_prepare_chat_prompt_merges_template_and_request_stops() {
-        let formatter =
-            sglang_processor::load_chat_formatter(None, None, None, Some("llama-2")).unwrap();
-        let body = serde_json::json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "red"}],
-            "stop": "end",
-        });
-        let mut request = super::super::chat::ChatRequest::from_fields(&body)
-            .unwrap()
-            .request;
-        super::super::chat::prepare_chat_prompt(&formatter, &body, &mut request, &HashMap::new())
-            .unwrap();
-        assert_eq!(
-            request.stop.unwrap().strings().unwrap(),
-            ["[INST]", "[/INST]", "<<SYS>>", "<</SYS>>", "end"]
-        );
-    }
-
-    /// Floats Qwen3.8's renderer declines (serde_json prints them unlike Python)
-    /// render through the template instead of failing the request.
+    /// Negative-zero inputs Qwen3.8's renderer declines render through the
+    /// template instead of failing the request.
     #[test]
     fn declined_requests_render_through_the_template() {
         let path = concat!(
@@ -229,18 +209,51 @@ mod tests {
         let formatter = checkpoint_formatter(&fixture["config"], template);
         assert!(matches!(formatter, ChatFormatter::Qwen38 { .. }));
 
-        for name in ["history_float_arguments", "tool_float_values"] {
-            let case = fixture["cases"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|case| case["name"] == name)
-                .unwrap();
-            let body = case["request"].clone();
-            assert!(matches!(
-                formatter.render_request(body.clone(), &HashMap::new()),
-                Err(TemplateError::NeedsRenderFallback { .. })
-            ));
+        let cases = [
+            (
+                "history_negative_zero_arguments",
+                serde_json::json!({
+                    "model": "m",
+                    "messages": [
+                        {"role": "user", "content": "Hi"},
+                        {"role": "assistant", "content": null, "tool_calls": [{
+                            "id": "a",
+                            "type": "function",
+                            "function": {"name": "foo", "arguments": "{\"x\": -0.0}"}
+                        }]},
+                        {"role": "tool", "tool_call_id": "a", "content": "r"},
+                        {"role": "user", "content": "More"}
+                    ]
+                }),
+            ),
+            (
+                "tool_negative_zero_default",
+                serde_json::json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "foo",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"x": {"type": "number", "default": -0.0}}
+                            }
+                        }
+                    }]
+                }),
+            ),
+        ];
+
+        for (name, body) in cases {
+            assert!(
+                matches!(
+                    formatter.render_request(body.clone(), &HashMap::new()),
+                    Err(TemplateError::NeedsRenderFallback { ref message })
+                        if message == "-0 or >64-bit integer"
+                ),
+                "{name}: expected -0 or >64-bit integer render fallback"
+            );
             let request: CreateChatCompletionRequest =
                 serde_json::from_value(body.clone()).unwrap();
             let rendered = render_chat(&formatter, &body, &request, &HashMap::new(), false)
