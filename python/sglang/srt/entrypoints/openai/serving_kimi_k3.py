@@ -75,6 +75,13 @@ def neutralize_kimi_k3_image_placeholder_value(value: Any) -> Any:
     return value
 
 
+def _neutralized_tool_wire_dict(tool: Any) -> dict[str, Any]:
+    """A tool's wire dict with image placeholders in its text neutralized."""
+    if hasattr(tool, "model_dump"):
+        tool = tool.model_dump(exclude_unset=True, by_alias=True)
+    return neutralize_kimi_k3_image_placeholder_value(tool)
+
+
 _KIMI_K3_TOOL_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,255}")
 
 
@@ -204,6 +211,12 @@ class KimiK3ChatEncodingAdapter:
                 "response_format",
                 request.response_format.model_dump(exclude_unset=True, by_alias=True),
             )
+        if "response_format" in template_kwargs:
+            template_kwargs["response_format"] = (
+                neutralize_kimi_k3_image_placeholder_value(
+                    template_kwargs["response_format"]
+                )
+            )
 
         # ``_template_tools`` names the subset the prompt renders while the
         # rest of ``request.tools`` only drives parsing, as a web-search
@@ -228,8 +241,7 @@ class KimiK3ChatEncodingAdapter:
             elif any(tool.function.name == target_name for tool in effective_tools):
                 selected_tools = []
         request_tools = [
-            tool.model_dump(exclude_unset=True, by_alias=True)
-            for tool in selected_tools
+            _neutralized_tool_wire_dict(tool) for tool in selected_tools
         ] or None
         prompt_ids = self._tokenizer.apply_chat_template(
             messages,
@@ -310,8 +322,7 @@ class KimiK3ChatEncodingAdapter:
                 and source.tools
             ):
                 message["tools"] = [
-                    tool.model_dump(exclude_unset=True, by_alias=True)
-                    for tool in source.tools
+                    _neutralized_tool_wire_dict(tool) for tool in source.tools
                 ]
             if message.get("role") == "developer":
                 message["role"] = "system"
