@@ -92,5 +92,5 @@ def prepare(name: str, /, *args, **kwargs) -> Prepared | str:
         and callable(getattr(result, "warm_up", None))
     ):
         raise TypeError(f"{name} did not return a Prepared operator or a reason")
-    logger.info("Prepared AMD operator %s", name)
+    logger.info_once("Prepared AMD operator %s", name)
     return result
