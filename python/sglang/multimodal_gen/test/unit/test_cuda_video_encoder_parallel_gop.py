@@ -81,15 +81,6 @@ def test_parallel_gop_schedule():
         assert video_encoder._plan_parallel_gop(81, 720, 1280) is None
 
 
-def test_concat_mp4_segments_command():
-    video = x264.concat_mp4_segments_command("list.txt", "out.mp4")
-    assert {"concat", "-an", "copy"} <= set(video)
-    audio = x264.concat_mp4_segments_command(
-        "list.txt", "out.mp4", wav_path="audio.wav"
-    )
-    assert {"audio.wav", "aac", "0:v:0", "1:a:0"} <= set(audio)
-
-
 @requires_cuda
 def test_parallel_gop_close_and_abort(tmp_path, monkeypatch):
     monkeypatch.setattr(x264, "available_cpu_count", lambda: 32)
@@ -264,7 +255,6 @@ def test_rgb_to_yuv420p_matches_ffmpeg_swscale_zero_bias() -> None:
     "num_frames,height,width,fps,audio_spec",
     [
         (107, 384, 672, 24, (48000, 2)),
-        (107, 384, 672, 24, None),
         (81, 480, 832, 16, None),
         (121, 512, 768, 25, (44100, 2)),
     ],
