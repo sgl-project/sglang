@@ -522,9 +522,7 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
             max_workers = min(len(images), os.cpu_count() or 4, 16)
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 arrays = list(
-                    executor.map(
-                        lambda img: cls._pil_image_to_array(img, size), images
-                    )
+                    executor.map(lambda img: cls._pil_image_to_array(img, size), images)
                 )
         else:
             arrays = [cls._pil_image_to_array(image, size) for image in images]
@@ -540,9 +538,7 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
             stacked = torch.from_numpy(np.stack(arrays)).to(
                 device=device, non_blocking=(device.type == "cuda")
             )
-            return (
-                stacked.permute(0, 3, 1, 2).to(dtype=dtype).div_(255.0).unsqueeze(0)
-            )
+            return stacked.permute(0, 3, 1, 2).to(dtype=dtype).div_(255.0).unsqueeze(0)
         tensors = [
             torch.from_numpy(arr.astype(np.float32, copy=False))
             .permute(2, 0, 1)
