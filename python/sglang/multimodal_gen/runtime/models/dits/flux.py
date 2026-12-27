@@ -38,7 +38,6 @@ from sglang.kernels.ops.diffusion import (
     fused_layernorm_modulate,
     fused_linear_gelu_tanh,
     fused_ln_modulate,
-    fused_scale_residual_norm_scale_shift,
     is_plain_layer_norm,
     modulate_scale_shift,
     residual_gate_add,
@@ -95,9 +94,14 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.models.dits.common import get_qkv_projections
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
+
+_FLUX_RESNORM_DISABLED = not current_platform.is_cuda()
+if not _FLUX_RESNORM_DISABLED:
+    from sglang.kernels.ops.diffusion import fused_scale_residual_norm_scale_shift
 
 _get_qkv_projections = get_qkv_projections
 
@@ -189,7 +193,6 @@ def _flux_norm_modulate(
 # Track warmed (device_idx, B, S, D, dtype) signatures for fused residual+LN+modulate
 # so cold CuTe-DSL JIT compilation never runs inside CUDA graph capture.
 _FLUX_RESNORM_WARMED: set[tuple[int, int, int, int, torch.dtype]] = set()
-_FLUX_RESNORM_DISABLED: bool = False
 # Empirically, fused CuTe-DSL residual+LN+modulate beats the two-kernel chain
 # up to 4608 tokens (1024x1024 single-stream), while at >=9216 tokens the
 # two-kernel chain is faster on Blackwell SM120.

@@ -203,6 +203,9 @@ def test_flux_fused_resnorm_guards_and_parity():
 
         with _quality("lossless"):
             out = _try_flux_fused_resnorm(residual, x, gate, norm, scale, shift)
+            if torch.version.cuda is None:
+                assert out is None
+                return
             assert out is not None
             norm_out, resi_out = out
             ref_resi = residual.float() + gate.unsqueeze(1).float() * x.float()
