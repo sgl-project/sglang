@@ -22,11 +22,12 @@ PAGE = 64
 # logits past a row's local length and gathered entries past a rank's share are left
 # undefined in production; this score beats every real one if a kernel reads it
 _GARBAGE = 1e30
-# kPer scores per thread stay in registers; a longer local row re-reads the excess
-_REGISTER_SCORES = 16 * 1024
-# a batch whose logits (local rows + 64 below) fit two register blocks runs one block
-# per row; a wider batch runs chunks + merge
-_SINGLE_BLOCK_MAX_LOCAL = 2 * _REGISTER_SCORES - 64
+# scores per chunk; a block keeps three chunks' worth of a row resident (registers, then
+# LDS) and re-reads what lies past that
+_CHUNK_SCORES = 16 * 1024
+# a batch whose logits (local rows + 64 below) fit two chunks runs one block per row; a
+# wider batch runs chunks + merge
+_SINGLE_BLOCK_MAX_LOCAL = 2 * _CHUNK_SCORES - 64
 
 
 def _row_lengths(world: int) -> list[int]:
@@ -39,10 +40,12 @@ def _row_lengths(world: int) -> list[int]:
         TOPK + 1,
         world * TOPK,  # local copy/select boundary
         world * TOPK + 1,
-        world * _REGISTER_SCORES,
-        world * 17500,  # register tail
+        world * _CHUNK_SCORES,
+        world * 17500,
+        world * 30000,  # past the registers: the LDS column
         world * 40000,  # several chunks on the chunked path
-        world * 9 * _REGISTER_SCORES,  # past 8 chunks: the last re-reads the rest
+        world * 9 * _CHUNK_SCORES,  # past 8 chunks: the last takes the rest
+        world * 11 * _CHUNK_SCORES,  # a last chunk longer than a block keeps: re-read
     ]
 
 
@@ -111,7 +114,7 @@ def _dcp_topk(scores, world, table, span):
 @pytest.mark.parametrize("single_block", [True, False], ids=["single-block", "chunked"])
 def test_selects_the_global_topk_slots(single_block):
     """DCP8: the slots of exactly the top-min(len, 2048) global positions, -1 after
-    them, whichever local path (copy, radix, register tail, chunks + merge) each
+    them, whichever local path (copy, radix, LDS column, chunks + merge, re-read) each
     rank's share takes."""
     world, span = 8, PAGE * 8
     lengths = _row_lengths(world)
@@ -175,6 +178,47 @@ def test_localized_slots_match_localize_compact(world):
         )
         assert torch.equal(got, want), f"rank {rank}"
         assert torch.equal(got_lens, want_lens), f"rank {rank}"
+
+
+def _tied_rows(lengths: list[int], gen: torch.Generator) -> list[torch.Tensor]:
+    """Rows whose 2048th largest score is one of many equal ones: scores of 64 values,
+    a row of one value, and mostly exact zeros under a few positives."""
+    rows = [torch.randint(0, 64, (n,), generator=gen).float() / 8 - 4 for n in lengths]
+    rows.append(torch.full((lengths[-1],), 0.25))
+    sparse = torch.rand(lengths[-1], generator=gen)
+    rows.append(torch.where(sparse < 0.97, torch.zeros_like(sparse), sparse))
+    return rows
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
+@pytest.mark.parametrize("single_block", [True, False], ids=["single-block", "chunked"])
+def test_local_candidates_with_ties_are_exact_and_reproducible(single_block):
+    """A tie at the threshold: the candidates are torch.topk's scores, each at a position
+    that holds it and none twice, and a second launch returns the same candidates in the
+    same slots (the global step breaks ties by slot, and the attention reads the slots in
+    order)."""
+    world, rank = 8, 3
+    lengths = [TOPK + 1, 5000, _CHUNK_SCORES, 17500, 30000]
+    if not single_block:
+        lengths += [40000, 70000, 9 * _CHUNK_SCORES + 5, 11 * _CHUNK_SCORES + 5]
+    rows = _tied_rows(lengths, torch.Generator().manual_seed(11))
+    local_lens = torch.tensor([r.numel() for r in rows], dtype=torch.int32).cuda()
+    logits = torch.full((len(rows), int(local_lens.max()) + 64), _GARBAGE)
+    for i, r in enumerate(rows):
+        logits[i, : r.numel()] = r
+    logits = logits.cuda()
+    scores, positions = dcp_local_candidates_hip(logits, local_lens, world, rank)
+    again = dcp_local_candidates_hip(logits, local_lens, world, rank)
+    assert torch.equal(scores, again[0]) and torch.equal(positions, again[1])
+    scores, positions = scores.cpu(), positions.cpu()
+    for i, r in enumerate(rows):
+        msg = f"row {i} len {r.numel()}"
+        assert bool((positions[i] % world == rank).all()), msg
+        local = positions[i].long() // world
+        assert local.unique().numel() == TOPK, msg
+        assert torch.equal(r[local], scores[i]), msg
+        want = torch.topk(r, TOPK).values
+        assert torch.equal(scores[i].sort(descending=True).values, want), msg
 
 
 if __name__ == "__main__":

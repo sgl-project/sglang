@@ -511,6 +511,7 @@ class KVCacheConfigurator:
     sampling_params_pool: Optional[SamplingParamsPool]
     token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator]
     memory_pool_config: Optional[MemoryPoolConfig]
+    token_to_kv_pool: Optional[KVCache] = None
     draft_parallel_layout: DraftParallelLayout | None = None
     dflash_draft_cell_size_per_token: int | None = field(init=False, default=None)
     dflash_draft_loc_space_scale: int = field(init=False, default=1)
@@ -728,6 +729,7 @@ class KVCacheConfigurator:
             sizes=sizes,
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+            token_to_kv_pool=self.token_to_kv_pool,
             sparse_kv_hbm_sizing=sparse_kv_hbm_sizing,
         )
         if self.use_fabric_backend:
@@ -806,7 +808,7 @@ class KVCacheConfigurator:
     # 2. A pool must page as its allocator does, or its last page falls short.
     @property
     def loc_space_scale(self) -> int:
-        if not self.is_draft_worker:
+        if not self.is_draft_worker or self.token_to_kv_pool is not None:
             return 1
         if get_spec().speculative_dflash_draft_kv_ring and not self.use_mla_backend:
             return 1
@@ -883,10 +885,28 @@ class KVCacheConfigurator:
         sizes: _PoolSizes,
         req_to_token_pool: Optional[ReqToTokenPool],
         token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator],
+        token_to_kv_pool: Optional[KVCache] = None,
         sparse_kv_hbm_sizing: Optional[SparseKVHBMSizing] = None,
     ) -> _InitializedPools:
         """Initialize the memory pools."""
-        token_to_kv_pool = None
+        if token_to_kv_pool is not None:
+            assert self.is_draft_worker, (
+                "Only a draft worker may borrow an existing token_to_kv_pool"
+            )
+            assert (
+                req_to_token_pool is not None
+                and token_to_kv_pool_allocator is not None
+                and token_to_kv_pool is token_to_kv_pool_allocator.get_kvcache()
+            ), (
+                "Borrowing token_to_kv_pool requires sharing the target's "
+                "req_to_token_pool and token_to_kv_pool_allocator"
+            )
+            return _InitializedPools(
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool=token_to_kv_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+                state=None,
+            )
 
         # Unified-pool fast path: build req_to_token + token_to_kv pool + allocator
         # from one byte buffer, then return. Target worker only: a compact-window
