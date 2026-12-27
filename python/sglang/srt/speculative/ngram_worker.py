@@ -417,7 +417,7 @@ class NGRAMWorker(BaseSpecWorker):
             # prompt index so edits referencing early prompt tokens still match.
             if (
                 len(unpadded) > NGRAM_EXTEND_PROMPT_WINDOW
-                and getattr(req.sampling_params, "max_new_tokens", None) != 1
+                and req.sampling_params.max_new_tokens != 1
             ):
                 self.ngram_corpus.set_request_prompt(req.rid, unpadded)
         if batch_tokens:
