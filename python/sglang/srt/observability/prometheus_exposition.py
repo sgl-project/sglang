@@ -247,9 +247,18 @@ def make_offloaded_metrics_app(renderer: PrometheusExpositionProcess):
         )
         params = parse_qs(scope.get("query_string", b"").decode())
         render = asyncio.ensure_future(renderer.render(accept, accept_encoding, params))
-        # A server that does not cancel the handler when the client leaves (uvicorn)
-        # says so only through the next message, http.disconnect.
-        gone = asyncio.ensure_future(receive())
+
+        async def wait_for_disconnect():
+            # ASGI may deliver more body chunks before http.disconnect.
+            more_body = message.get("more_body", False)
+            while more_body:
+                chunk = await receive()
+                if chunk["type"] == "http.disconnect":
+                    return chunk
+                more_body = chunk.get("more_body", False)
+            return await receive()
+
+        gone = asyncio.ensure_future(wait_for_disconnect())
         gone.add_done_callback(_retrieve_outcome)
         try:
             await asyncio.wait({render, gone}, return_when=asyncio.FIRST_COMPLETED)
