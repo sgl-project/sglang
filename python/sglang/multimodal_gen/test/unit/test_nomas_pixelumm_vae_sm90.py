@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Hopper SM90 PixelUMM VAE bit-exact norms and paged FA3 fast path."""
 
 from __future__ import annotations
 
@@ -29,13 +28,12 @@ from sglang.multimodal_gen.runtime.models.vaes.nomas import (
     local_attention_layout,
 )
 
-
-def _is_sm90_cuda() -> bool:
-    return (
-        torch.cuda.is_available()
-        and torch.version.hip is None
-        and current_arch().is_sm(9, 0)
-    )
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or not current_arch().is_sm(9, 0),
+    reason="requires Hopper SM90 CUDA",
+)
 
 
 def _ref_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -45,7 +43,6 @@ def _ref_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Ten
     )
 
 
-@pytest.mark.skipif(not _is_sm90_cuda(), reason="requires Hopper SM90 CUDA")
 @pytest.mark.parametrize("rows", [16, 17, 128, 8800])
 @pytest.mark.parametrize("eps", [1e-6, 1e-5])
 @torch.inference_mode()
@@ -73,7 +70,6 @@ def test_rmsnorm_4096_and_residual_bitexact(rows: int, eps: float):
     )
 
 
-@pytest.mark.skipif(not _is_sm90_cuda(), reason="requires Hopper SM90 CUDA")
 @torch.inference_mode()
 def test_rmsnorm_4096_validation_rejects_unsupported():
     x_small = torch.randn(1, 15, 4096, device="cuda", dtype=torch.bfloat16)
@@ -88,7 +84,6 @@ def test_rmsnorm_4096_validation_rejects_unsupported():
     assert not can_use_rmsnorm_4096_bitexact(x_ok, w, 1e-6, x_ok[:, :8])
 
 
-@pytest.mark.skipif(not _is_sm90_cuda(), reason="requires Hopper SM90 CUDA")
 @pytest.mark.parametrize(
     "grid,expect_plan",
     [
@@ -143,7 +138,6 @@ def test_paged_fa3_plan_geometry_and_flex_parity(
     assert diff.mean().item() < 1e-4
 
 
-@pytest.mark.skipif(not _is_sm90_cuda(), reason="requires Hopper SM90 CUDA")
 @torch.inference_mode()
 def test_nomas_pixelumm_quality_gate_and_end_to_end_parity():
     torch.manual_seed(9001)
@@ -167,14 +161,12 @@ def test_nomas_pixelumm_quality_gate_and_end_to_end_parity():
     # 3x5 tiles (spatial 22x40 tokens -> 11x20 latents)
     latent = torch.randn(1, 32, 2, 11, 20, device="cuda", dtype=torch.bfloat16) * 0.2
 
-    # Default outside scope is exact; quality="exact" must be 100% bit-identical to outside scope.
     out_unscoped = vae.decode(latent, return_dict=False)[0]
     with use_vae_decode_quality(vae, "exact"):
         assert vae_fast_path_state(vae) == (False, False)
         out_exact = vae.decode(latent, return_dict=False)[0]
     assert torch.equal(out_exact, out_unscoped)
 
-    # quality="lossless" activates Hopper paged FA3 and matches exact output tightly.
     with use_vae_decode_quality(vae, "lossless"):
         assert vae_fast_path_state(vae) == (True, False)
         out_lossless = vae.decode(latent, return_dict=False)[0]
@@ -193,16 +185,18 @@ def test_nomas_pixelumm_quality_gate_and_end_to_end_parity():
         small_lossless = vae.decode(latent_small, return_dict=False)[0]
     assert (small_exact.float() - small_lossless.float()).abs().mean().item() < 5e-3
 
-    # Batch > 1 falls back cleanly to exact FlexAttention without error.
     latent_b2 = latent.repeat(2, 1, 1, 1, 1)
     with use_vae_decode_quality(vae, "lossless"):
         out_b2 = vae.decode(latent_b2, return_dict=False)[0]
     assert out_b2.shape == (2, 3, 8, 352, 640)
+    for sample in out_b2:
+        diff = (sample.float() - out_exact[0].float()).abs()
+        assert diff.max().item() < 5e-2
+        assert diff.mean().item() < 5e-3
 
 
-@pytest.mark.skipif(not _is_sm90_cuda(), reason="requires Hopper SM90 CUDA")
 @torch.inference_mode()
-def test_rmsnorm_module_uses_sm90_bitexact_path():
+def test_rmsnorm_module_is_bit_exact():
     torch.manual_seed(55)
     norm = RMSNorm(4096, 1e-6).cuda().bfloat16()
     norm.weight.data.normal_(1.0, 0.2)
@@ -212,7 +206,6 @@ def test_rmsnorm_module_uses_sm90_bitexact_path():
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
-@pytest.mark.skipif(not _is_sm90_cuda(), reason="requires Hopper SM90 CUDA")
 @pytest.mark.parametrize(
     "tokens,heads,batch", [(17, 8, 1), (1025, 32, 1), (2049, 8, 2), (16384, 32, 1)]
 )
