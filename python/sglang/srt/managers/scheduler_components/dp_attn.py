@@ -12,6 +12,7 @@ from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import get_cp_strategy
 from sglang.srt.layers.dp_attention import (
+    dp_gather_slot,
     dp_gather_width,
     require_mlp_tp_gather,
     world_dp_gather_enabled,
@@ -385,6 +386,25 @@ class MLPSyncBatchInfo:
             )
 
 
+# Rank modes whose gathered num_tokens is a request count (decode) or 0.
+_GANG_DECODE_MODES = frozenset(
+    (ForwardMode.DECODE.value, ForwardMode.IDLE.value, ForwardMode.PREBUILT.value)
+)
+
+
+def _gang_decode_reqs(mlp_sync_info: MLPSyncBatchInfo) -> Optional[int]:
+    """Requests the attention-DP ranks run together in an all-decode step,
+    from the rows already gathered: a decode rank sends its request count
+    (also under speculative decoding, whose scheduler batch stays in DECODE
+    mode), an idle or prebuilt rank 0. None when any rank runs another mode,
+    whose count is tokens."""
+    if not all(
+        mode in _GANG_DECODE_MODES for mode in mlp_sync_info.tp0_info_cpu[:, 5].tolist()
+    ):
+        return None
+    return int(sum(mlp_sync_info.global_num_tokens))
+
+
 def _update_gather_batch(
     batch: ScheduleBatch,
     mlp_sync_info: MLPSyncBatchInfo,
@@ -709,7 +729,7 @@ class DPExtensionWord:
 
 
 class DPShutdownVoteSent:
-    """Whether a gather has carried this rank's own shutdown vote (the adapter is frozen)."""
+    """Whether a gather has carried a shutdown vote (the adapter is frozen)."""
 
     __slots__ = ("value",)
 
@@ -1097,6 +1117,17 @@ def prepare_mlp_sync_batch_raw(
     # gather: a running batch object outlives its step.
     if local_batch is not None:
         local_batch.dp_step_id = dp_step_id
+        # Rebound at every gather too. Only the rank in gather slot 0 keeps the
+        # gang's moments; one DP rank has no gang to sum. Under PP a launch's
+        # result arrives several launches later, past the cadence's warm-up.
+        local_batch.dp_gang_decode_reqs = (
+            _gang_decode_reqs(mlp_sync_info)
+            if metadata_ready
+            and num_dp_ranks > 1
+            and parallel.pp_size == 1
+            and dp_gather_slot() == 0
+            else None
+        )
 
     if extension_word is not None:
         extension_word.batch = batch_to_gather
@@ -1189,7 +1220,7 @@ class SchedulerDPAttnAdapter:
     on_extension_word: Optional[Callable[[DPExtensionWord], None]] = None
     get_prefill_align_state: Callable[[], int] = lambda: 0
     on_prefill_align_rows: Optional[Callable[[list[int], bool], None]] = None
-    # Set once a gather carried this rank's own shutdown vote.
+    # Set once a gather carried any rank's shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
     )
@@ -1272,7 +1303,7 @@ class SchedulerDPAttnAdapter:
             )
         if full_gc_vote.any and self.on_full_gc_vote is not None:
             self.on_full_gc_vote()
-        if shutdown_vote.local:
+        if shutdown_vote.any:
             self.shutdown_vote_sent.value = True
         if (
             shutdown_vote.any
