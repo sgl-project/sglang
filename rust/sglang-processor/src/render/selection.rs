@@ -158,20 +158,8 @@ pub fn select_chat_formatter(
                     legacy.model_hooks = super::models::ModelReasoningHooks::from_model_type(
                         model_type_lower.as_deref(),
                     );
-                    if let Some(parser) = parser {
-                        let parser_lower = parser.to_ascii_lowercase();
-                        match legacy_checkpoint_template(config, tokenizer_config_file.as_deref()) {
-                            Ok(checkpoint) => {
-                                legacy.configure_reasoning(&parser_lower, checkpoint.as_deref());
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    error = %error,
-                                    "failed to inspect checkpoint template for legacy reasoning prefix; failing closed"
-                                );
-                                legacy.configure_reasoning_on_checkpoint_error(&parser_lower);
-                            }
-                        }
+                    if parser.is_some() {
+                        legacy.configure_reasoning();
                     }
                 }
                 _ => {}
@@ -201,40 +189,6 @@ pub fn select_chat_formatter(
             Some(format!("this model has no usable chat template: {error}")),
         ),
     }
-}
-
-/// Python still detects thinking features on the tokenizer's template when a
-/// built-in conversation template is selected for rendering.
-fn legacy_checkpoint_template(
-    config: &ChatFormatterOptions,
-    tokenizer_config: Option<&str>,
-) -> Result<Option<String>, TemplateError> {
-    let mut parsed = match tokenizer_config {
-        Some(path) => {
-            let text = std::fs::read_to_string(path).map_err(|source| TemplateError::Read {
-                kind: "tokenizer_config.json",
-                path: std::path::PathBuf::from(path),
-                source,
-            })?;
-            serde_json::from_str::<serde_json::Value>(&text).map_err(|source| {
-                TemplateError::Parse {
-                    kind: "tokenizer_config.json",
-                    path: std::path::PathBuf::from(path),
-                    source,
-                }
-            })?
-        }
-        None => serde_json::json!({}),
-    };
-    let (files, fallback) =
-        discover_checkpoint_chat_templates(&config.tokenizer_path, config.revision.as_deref());
-    super::loader::resolve_checkpoint_chat_template(
-        &mut parsed,
-        &files,
-        fallback.as_deref(),
-        config.hf_chat_template_name.as_deref(),
-    )?;
-    Ok(parsed["chat_template"].as_str().map(str::to_owned))
 }
 
 type LoadedTemplate = Result<(ChatFormatter, Option<String>), TemplateError>;
@@ -1366,9 +1320,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_checkpoint_template_error_fails_closed_for_default_off_parser() {
+    fn legacy_with_reasoning_parser_declines_without_reading_checkpoint_template() {
         let dir = TempDir(temp_checkpoint_dir("legacy-corrupt-ckpt"));
-        // Corrupt tokenizer_config.json triggers a parse failure in `legacy_checkpoint_template`.
+        // Corrupt tokenizer_config.json is never read when a legacy template is selected.
         std::fs::write(dir.0.join("tokenizer_config.json"), "{not-valid-json").unwrap();
         let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
             tokenizer_path: dir.0.to_str().unwrap().into(),
@@ -1379,41 +1333,11 @@ mod tests {
         assert!(error.is_none(), "{error:?}");
         let formatter = formatter.unwrap();
         let body = json!({"messages": [{"role": "user", "content": "hi"}]});
-        // `gemma4` defaults off when no checkpoint exists, so failing closed must decline instead.
         assert!(matches!(
             formatter.render_request(body, &HashMap::new()),
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("legacy reasoning prefix")
         ));
-    }
-
-    #[test]
-    fn legacy_checkpoint_template_error_fails_closed_for_hunyuan_parser() {
-        let dir = TempDir(temp_checkpoint_dir("legacy-corrupt-ckpt-hunyuan"));
-        std::fs::write(dir.0.join("tokenizer_config.json"), "{not-valid-json").unwrap();
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: dir.0.to_str().unwrap().into(),
-            chat_template: Some("llama-2".into()),
-            reasoning_parser: Some("HUNYUAN".into()),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        let formatter = formatter.unwrap();
-        // Corrupt checkpoint must fail closed to `Always`, declining both unset effort
-        // and explicit `reasoning_effort: "none"`.
-        for body in [
-            json!({"messages": [{"role": "user", "content": "hi"}]}),
-            json!({
-                "messages": [{"role": "user", "content": "hi"}],
-                "reasoning_effort": "none",
-            }),
-        ] {
-            assert!(matches!(
-                formatter.prepare_chat(&body, &HashMap::new()),
-                Err(TemplateError::NeedsRenderFallback { ref message })
-                    if message.contains("legacy reasoning prefix")
-            ));
-        }
     }
 
     #[test]

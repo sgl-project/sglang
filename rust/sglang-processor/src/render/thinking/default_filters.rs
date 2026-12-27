@@ -12,21 +12,11 @@ enum ScopeTag {
     With,
 }
 
-pub(in crate::render) enum PreprocessedJinja<'a> {
-    Source(Cow<'a, str>),
-    DoTag,
-}
-
 /// Rewrite HF `{% generation %}` blocks to `{% with %}` and elide Jinja2
-/// `loopcontrols` (`{% break %}` / `{% continue %}`) so MiniJinja can parse
-/// the template AST. When `stop_on_do` is true, returns `PreprocessedJinja::DoTag`
-/// on `{% do %}` (matching `template_detection.py`, which omits the `do` extension).
-/// Returns `None` on malformed rewritten tags or mismatched/unclosed
-/// `generation`/`with` blocks so callers fail closed.
-pub(in crate::render) fn preprocess_hf_jinja(
-    source: &str,
-    stop_on_do: bool,
-) -> Option<PreprocessedJinja<'_>> {
+/// `loopcontrols` (`{% break %}` / `{% continue %}`) for MiniJinja AST parsing.
+/// Returns `None` on `{% do %}` (omitted in `template_detection.py`), malformed
+/// rewritten tags, or mismatched/unclosed `generation`/`with` blocks.
+fn preprocess_hf_jinja(source: &str) -> Option<Cow<'_, str>> {
     let mut rewritten = String::new();
     let mut copied_until = 0;
     let mut scope_stack = Vec::new();
@@ -42,7 +32,7 @@ pub(in crate::render) fn preprocess_hf_jinja(
         let start = span.start_offset as usize;
         let end = span.end_offset as usize;
         let replacement = match tag {
-            "do" if stop_on_do => return Some(PreprocessedJinja::DoTag),
+            "do" => return None,
             "with" => {
                 scope_stack.push(ScopeTag::With);
                 continue;
@@ -63,7 +53,6 @@ pub(in crate::render) fn preprocess_hf_jinja(
                 }
                 Some("endwith")
             }
-            // Strip Jinja2 `loopcontrols` tags so MiniJinja can parse the AST.
             "break" | "continue" => None,
             _ => continue,
         };
@@ -85,13 +74,11 @@ pub(in crate::render) fn preprocess_hf_jinja(
     if !scope_stack.is_empty() {
         return None;
     }
-    let out = if copied_until == 0 {
-        Cow::Borrowed(source)
-    } else {
-        rewritten.push_str(source.get(copied_until..)?);
-        Cow::Owned(rewritten)
-    };
-    Some(PreprocessedJinja::Source(out))
+    if copied_until == 0 {
+        return Some(Cow::Borrowed(source));
+    }
+    rewritten.push_str(source.get(copied_until..)?);
+    Some(Cow::Owned(rewritten))
 }
 
 fn toggle_index(name: &str) -> Option<usize> {
@@ -124,10 +111,7 @@ pub(super) struct DefaultFilters {
 
 impl DefaultFilters {
     pub(super) fn parse(source: &str) -> Option<Self> {
-        let source = match preprocess_hf_jinja(source, true)? {
-            PreprocessedJinja::DoTag => return Some(Self::default()),
-            PreprocessedJinja::Source(source) => source,
-        };
+        let source = preprocess_hf_jinja(source)?;
         let tree = parse(
             &source,
             "chat_template",
@@ -403,99 +387,4 @@ fn count_target_writes(target: &ast::Expr<'_>, counts: &mut [usize; 2]) {
             .for_each(|item| count_target_writes(item, counts)),
         _ => {}
     }
-}
-
-/// Mirrors `template_detection.py::_hunyuan_supports_low_effort`:
-/// returns `false` when the template AST contains a `reasoning_effort not in [...]`
-/// check over a literal list containing `"high"` and `"no_think"` without `"low"`,
-/// and `true` otherwise (including malformed or unparseable templates).
-pub(super) fn hunyuan_supports_low_effort(source: &str) -> bool {
-    let Some(PreprocessedJinja::Source(source)) = preprocess_hf_jinja(source, true) else {
-        return true;
-    };
-    let Ok(tree) = parse(
-        &source,
-        "chat_template",
-        Default::default(),
-        Default::default(),
-    ) else {
-        return true;
-    };
-    let mut result = None;
-    walk_stmt(&tree, &mut |stmt| {
-        if result.is_some() {
-            return;
-        }
-        for_each_stmt_expr(stmt, &mut |expr| {
-            walk_expr(expr, &mut |node| {
-                if result.is_some() {
-                    return;
-                }
-                // MiniJinja desugars single-op `x not in [...]` into
-                // `UnaryOp(Not, BinOp(In, x, [...]))`; check that `not in`
-                // sits directly between `var` and `list` so `not x in [...]`
-                // (`Not(Compare(In))` in Python Jinja2) does not match.
-                let ast::Expr::UnaryOp(unary) = node else {
-                    return;
-                };
-                if !matches!(unary.op, ast::UnaryOpKind::Not) {
-                    return;
-                }
-                let ast::Expr::BinOp(bin) = &unary.expr else {
-                    return;
-                };
-                if !matches!(bin.op, ast::BinOpKind::In) {
-                    return;
-                }
-                let ast::Expr::Var(var) = &bin.left else {
-                    return;
-                };
-                let ast::Expr::List(list) = &bin.right else {
-                    return;
-                };
-                if var.id != "reasoning_effort"
-                    // MiniJinja parses both `[...]` lists and `(...)` tuples as `Expr::List`;
-                    // Python's `_hunyuan_supports_low_effort` matches `jinja2.nodes.List` only.
-                    || source.as_bytes().get(list.span().start_offset as usize) != Some(&b'[')
-                    || !list
-                        .items
-                        .iter()
-                        .all(|item| matches!(item, ast::Expr::Const(_)))
-                {
-                    return;
-                }
-                let Some(between) =
-                    source.get(var.span().end_offset as usize..list.span().start_offset as usize)
-                else {
-                    return;
-                };
-                // Allow grouping parentheses around either operand (e.g.
-                // `(reasoning_effort) not in (['no_think', 'high'])`), while still
-                // rejecting `not reasoning_effort in [...]` and `not (reasoning_effort in [...])`.
-                let mut op_tokens =
-                    tokenize(between, true, Default::default(), Default::default()).peekable();
-                while matches!(op_tokens.peek(), Some(Ok((Token::ParenClose, _)))) {
-                    op_tokens.next();
-                }
-                let mut is_not_in = matches!(op_tokens.next(), Some(Ok((Token::Ident("not"), _))))
-                    && matches!(op_tokens.next(), Some(Ok((Token::Ident("in"), _))));
-                while is_not_in && matches!(op_tokens.peek(), Some(Ok((Token::ParenOpen, _)))) {
-                    op_tokens.next();
-                }
-                is_not_in = is_not_in && op_tokens.next().is_none();
-                if !is_not_in {
-                    return;
-                }
-                let has = |needle: &str| {
-                    list.items.iter().any(|item| {
-                        matches!(item, ast::Expr::Const(c) if c.value.as_str() == Some(needle))
-                    })
-                };
-                if has("high") && has("no_think") {
-                    result = Some(has("low"));
-                }
-            });
-        });
-    });
-    result.unwrap_or(true)
 }
