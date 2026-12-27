@@ -71,10 +71,7 @@ _JOY_RESIDUAL_NORM = BitExactFusionGate(
 
 
 def _module_has_hooks(module: nn.Module) -> bool:
-    return bool(
-        getattr(module, "_forward_hooks", None)
-        or getattr(module, "_forward_pre_hooks", None)
-    )
+    return bool(module._forward_hooks or module._forward_pre_hooks)
 
 
 def _joy_image_qk_rope(
@@ -433,16 +430,17 @@ def _joy_gated_residual_norm(
         or not update.is_contiguous()
         or not isinstance(norm, LayerNormScaleShift)
         or norm.norm_type != "layer"
-        or getattr(norm.norm, "weight", None) is not None
-        or getattr(norm.norm, "bias", None) is not None
+        or norm.norm.weight is not None
+        or norm.norm.bias is not None
         or _module_has_hooks(norm)
         or any(
             t.device != residual.device or t.dtype != residual.dtype
             for t in (update, gate, shift, scale)
         )
-        or gate.shape != (residual.shape[0], residual.shape[2])
-        or shift.shape != (residual.shape[0], residual.shape[2])
-        or scale.shape != (residual.shape[0], residual.shape[2])
+        or not gate.shape
+        == shift.shape
+        == scale.shape
+        == (residual.shape[0], residual.shape[2])
     ):
         return reference()
 
