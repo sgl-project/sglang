@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 import functools
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import msgspec
 import torch
@@ -46,6 +48,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.allocation import assign_req_to_token_pool_func
+from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.mem_cache.memory_pool import (
@@ -59,6 +62,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.model_executor.model_runner import SamplingPrewarmResult
 from sglang.srt.model_executor.runner_utils.pool import (
     disable_graph_pool_borrow,
@@ -84,7 +88,7 @@ from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_draft_l2_prefetch import (
@@ -666,8 +670,8 @@ class DFlashWorkerV2(BaseSpecWorker):
     def has_bound_runtime(self) -> bool:
         return self._megakernel_dflash_runtime is not None
 
-    def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
-        return [("draft", self.draft_model_runner)] if self._hosts_draft else []
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
+        return (self.draft_model_runner,) if self._hosts_draft else ()
 
     def cuda_graph_runners(self) -> list:
         runners = super().cuda_graph_runners()
@@ -1174,21 +1178,22 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._verify_planner is not None:
             self._verify_planner.set_forced_budget_frac(frac)
 
-    def dump_info_records(self) -> Optional[dict]:
+    def clear_info_records(self) -> None:
+        self._info_dumper.clear()
+
+    def extra_internal_state(self) -> dict[str, Any]:
+        if not self._hosts_draft:
+            return {}
+        state: dict[str, Any] = {}
         dumped = self._info_dumper.dump()
         if dumped is not None:
             dumped["simulate_acc_len"] = (
                 SIMULATE_ACC_LEN if SIMULATE_ACC_LEN > 0 else None
             )
-        return dumped
-
-    def clear_info_records(self) -> None:
-        self._info_dumper.clear()
-
-    @property
-    def sparse_verify_ct(self) -> Optional[int]:
-        """Verify steps accepted on the top-k support; None when it cannot run."""
-        return None if self._sparse_verify is None else self._sparse_verify.verify_ct
+            state["dspark_info_record"] = dumped
+        if self._sparse_verify is not None:
+            state["dflash_sparse_verify_ct"] = self._sparse_verify.verify_ct
+        return state
 
     def _maybe_build_fused_select(self) -> Optional[FusedSelect]:
         """The fused selection (SM100), or None when unsupported. Runs here: both models are loaded, and neither the
@@ -2809,7 +2814,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         physical ids for a fused draft, the virtual ids for a private one."""
         return plan.write_ids(self.draft_model_runner.runner_ids, kind=kind)
 
-    def _mla_context_kv(self) -> Optional["MlaContextKV"]:
+    def _mla_context_kv(self) -> Optional[MlaContextKV]:
         """The ROCm monokernel's stacked context-KV writer, or None."""
         if "_mla_ctx" not in self.__dict__:
             from sglang.srt.speculative.dflash_mla_ctx import MlaContextKV
@@ -3072,6 +3077,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     @in_draft_model_scope
     def _init_aux_graph_runner(self) -> None:
+        self._aux_graph_runner = None
         target_runner = self.target_worker.model_runner
         decode_bs = sorted(target_runner.decode_cuda_graph_capture_bs)
         if not decode_bs:
@@ -3116,22 +3122,28 @@ class DFlashWorkerV2(BaseSpecWorker):
                 corrector_locs=corrector,
             )
 
-        runner = DFlashAuxGraphRunner(
-            append,
-            capture_bs=buckets,
-            block_size=int(self.block_size),
-            hidden_width=width,
-            hidden_dtype=hidden_dtype,
-            with_corrector=self.corrector is not None,
-            device=self.device,
-            batched_small_copy=self._batched_small_copy,
-        )
-        runner.capture()
+        with measure_graph_capture("draft_decode", self.device, self.gpu_id) as capture:
+            runner = DFlashAuxGraphRunner(
+                append,
+                capture_bs=buckets,
+                block_size=int(self.block_size),
+                hidden_width=width,
+                hidden_dtype=hidden_dtype,
+                with_corrector=self.corrector is not None,
+                device=self.device,
+                batched_small_copy=self._batched_small_copy,
+            )
+            runner.capture()
+        runner.capture_usage = capture.usage
         self._aux_graph_runner = runner
         logger.info(
-            "DFLASH aux CUDA graphs captured: bs %s, block %d",
+            "DFLASH aux CUDA graphs captured: bs %s, block %d, "
+            "elapsed=%.2f s, mem usage=%.2f GB, avail mem=%.2f GB",
             runner.capture_bs,
             runner.block_size,
+            capture.usage.time_s,
+            capture.usage.memory_gb,
+            capture.after_mem_gb,
         )
 
     @in_draft_model_scope
