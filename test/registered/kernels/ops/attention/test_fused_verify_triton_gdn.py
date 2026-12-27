@@ -327,9 +327,22 @@ def test_sm120_verify_launch_is_bit_exact(
     HV: int,
     tree: bool,
     state_dtype: torch.dtype,
-    monkeypatch,
 ):
-    """The tuned SM120 verify launch matches BV=32 bit for bit on FP32 and BF16."""
+    _check_verify_launch(
+        N,
+        T,
+        H,
+        HV,
+        dense_bv=8 if N * HV <= 64 else 32,
+        tuple_bv=8 if N <= 16 else 16,
+        state_dtype=state_dtype,
+        tree=tree,
+    )
+
+
+def _check_verify_launch(
+    N, T, H, HV, *, dense_bv, tuple_bv, state_dtype=torch.float32, tree=False
+):
     K = V = 128
     inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
     state = state.to(state_dtype)
@@ -339,14 +352,36 @@ def test_sm120_verify_launch_is_bit_exact(
         retrieve_parent_token = (torch.rand(N, T, device="cuda") * steps).long()
         retrieve_parent_token[:, 0] = -1
 
-    def run(launch_config, *, tuple_cache=False):
-        monkeypatch.setattr(
-            recurrent_module, "_select_recurrent_launch_config", launch_config
-        )
-        if tuple_cache:
-            u_buf = torch.zeros(N, T, HV, V, dtype=torch.float32, device="cuda")
-            k_buf = torch.zeros(N, T, HV, K, dtype=torch.float32, device="cuda")
-            g_buf = torch.zeros(N, T, HV, dtype=torch.float32, device="cuda")
+    def run(*, tuples, expected_bv, baseline=False):
+        def select(*args, **kwargs):
+            if baseline:
+                return 32, 1
+            config = _select_recurrent_launch_config(*args, **kwargs)
+            assert kwargs["dense_verify"] == (not tuples)
+            assert config == (expected_bv, 1)
+            return config
+
+        if tuples:
+            buffers = dict(
+                u_states_buffer=torch.zeros(
+                    N, T, HV, V, dtype=torch.float32, device="cuda"
+                ),
+                k_states_buffer=torch.zeros(
+                    N, T, HV, K, dtype=torch.float32, device="cuda"
+                ),
+                g_states_buffer=torch.zeros(
+                    N, T, HV, dtype=torch.float32, device="cuda"
+                ),
+            )
+        else:
+            buffers = dict(
+                intermediate_states_buffer=torch.zeros(
+                    N, T, HV, V, K, dtype=state_dtype, device="cuda"
+                )
+            )
+        with patch.object(
+            recurrent_module, "_select_recurrent_launch_config", side_effect=select
+        ) as launch:
             out = run_fused_mtp(
                 *inputs,
                 state.clone(),
@@ -355,51 +390,23 @@ def test_sm120_verify_launch_is_bit_exact(
                 disable_state_update=True,
                 intermediate_state_indices=indices,
                 cache_steps=T,
-                u_states_buffer=u_buf,
-                k_states_buffer=k_buf,
-                g_states_buffer=g_buf,
+                retrieve_parent_token=retrieve_parent_token,
+                **buffers,
             )
-            return out, (u_buf, k_buf, g_buf)
-        buffer = torch.zeros(N, T, HV, V, K, dtype=state_dtype, device="cuda")
-        out = run_fused_mtp(
-            *inputs,
-            state.clone(),
-            indices,
-            cu_seqlens,
-            disable_state_update=True,
-            intermediate_states_buffer=buffer,
-            intermediate_state_indices=indices,
-            cache_steps=T,
-            retrieve_parent_token=retrieve_parent_token,
-        )
-        return out, buffer
+        launch.assert_called()
+        return (out, *buffers.values())
 
-    seen_calls = []
+    def check(tuples, bv):
+        actual = run(tuples=tuples, expected_bv=bv)
+        if not tuples or bv != 32:
+            reference = run(tuples=tuples, expected_bv=bv, baseline=True)
+            for got, expected in zip(actual, reference, strict=True):
+                assert torch.equal(got, expected)
+        return actual[0]
 
-    def spy_select(*args, **kwargs):
-        cfg = _select_recurrent_launch_config(*args, **kwargs)
-        seen_calls.append((kwargs.get("dense_verify"), cfg))
-        return cfg
-
-    out_tuned, states_tuned = run(spy_select)
-    out_default, states_default = run(lambda *args, **kwargs: (32, 1))
-
-    expected_dense_bv = 8 if N * HV <= 64 else 32
-    assert seen_calls[-1] == (True, (expected_dense_bv, 1))
-    assert torch.equal(out_tuned, out_default)
-    assert torch.equal(states_tuned, states_default)
-
+    dense = check(False, dense_bv)
     if not tree:
-        expected_tuple_bv = 8 if N <= 16 else 16
-        out_u_tuned, tuples_tuned = run(spy_select, tuple_cache=True)
-        assert seen_calls[-1] == (False, (expected_tuple_bv, 1))
-        out_u_default, tuples_default = run(
-            lambda *args, **kwargs: (32, 1), tuple_cache=True
-        )
-        assert torch.equal(out_u_tuned, out_u_default)
-        assert torch.equal(out_u_tuned, out_tuned)
-        for a_buf, b_buf in zip(tuples_tuned, tuples_default):
-            assert torch.equal(a_buf, b_buf)
+        assert torch.equal(check(True, tuple_bv), dense)
 
 
 _requires_sm103 = pytest.mark.skipif(
@@ -416,34 +423,23 @@ def test_sm103_verify_launch_config_is_narrow(monkeypatch):
     for flag in ("_is_hip", "_is_gfx95", "_is_sm90", "_is_sm107", "_is_sm120"):
         monkeypatch.setattr(recurrent_module, flag, False)
     monkeypatch.setattr(recurrent_module, "_is_sm103", True)
-    # Lossless tuple verify (dense_verify=False): BV=4 through N<=8, BV=32 past 8.
-    assert _select_recurrent_launch_config(1, 16, 48, 128, 128, False, True) == (4, 1)
-    assert _select_recurrent_launch_config(8, 16, 48, 128, 128, False, True) == (4, 1)
-    assert _select_recurrent_launch_config(9, 16, 48, 128, 128, False, True) == (32, 1)
-    assert _select_recurrent_launch_config(16, 16, 48, 128, 128, False, True) == (32, 1)
-    # Dense intermediate-state verify (dense_verify=True): BV=4 through N<=64.
-    assert _select_recurrent_launch_config(
-        1, 16, 48, 128, 128, False, True, dense_verify=True
-    ) == (4, 1)
-    assert _select_recurrent_launch_config(
-        64, 16, 48, 128, 128, False, True, dense_verify=True
-    ) == (4, 1)
-    assert _select_recurrent_launch_config(
-        65, 16, 48, 128, 128, False, True, dense_verify=True
-    ) == (32, 1)
-    # Tree verify, non-BF16/FP32 dtypes, non-verify, KDA, and other dims stay BV=32.
-    assert _select_recurrent_launch_config(
-        1, 16, 48, 128, 128, False, True, has_tree_mask=True
-    ) == (32, 1)
-    assert _select_recurrent_launch_config(
-        1, 16, 48, 128, 128, False, True, dense_verify=True, has_tree_mask=True
-    ) == (32, 1)
-    assert _select_recurrent_launch_config(
-        1, 16, 48, 128, 128, False, True, bf16_io_fp32_state=False
-    ) == (32, 1)
-    assert _select_recurrent_launch_config(1, 16, 48, 128, 128, False, False) == (32, 1)
-    assert _select_recurrent_launch_config(1, 16, 48, 128, 128, True, True) == (32, 1)
-    assert _select_recurrent_launch_config(1, 16, 48, 64, 64, False, True) == (32, 1)
+
+    def select(n=1, *, dim=128, kda=False, verify=True, **kwargs):
+        return _select_recurrent_launch_config(
+            n, 16, 48, dim, dim, kda, verify, **kwargs
+        )
+
+    for dense, limit in ((False, 8), (True, 64)):
+        for n in (1, limit):
+            assert select(n, dense_verify=dense) == (4, 1)
+        assert select(limit + 1, dense_verify=dense) == (32, 1)
+        assert select(has_tree_mask=True, dense_verify=dense) == (32, 1)
+
+    assert select(16) == (32, 1)
+    assert select(bf16_io_fp32_state=False) == (32, 1)
+    assert select(verify=False) == (32, 1)
+    assert select(kda=True) == (32, 1)
+    assert select(dim=64) == (32, 1)
 
 
 @_requires_sm103
@@ -451,75 +447,8 @@ def test_sm103_verify_launch_config_is_narrow(monkeypatch):
 @pytest.mark.parametrize("N", [1, 3, 8, 16, 64])
 @pytest.mark.parametrize("T", [4, 8, 16])
 @pytest.mark.parametrize("H,HV", [(16, 32), (16, 48)])
-def test_sm103_verify_launch_is_bit_exact(
-    N: int,
-    T: int,
-    H: int,
-    HV: int,
-    monkeypatch,
-):
-    """The tuned SM103 non-tree verify launch matches BV=32 bit for bit on BF16+FP32."""
-    K = V = 128
-    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
-
-    def run(launch_config, *, tuple_cache=False):
-        monkeypatch.setattr(
-            recurrent_module, "_select_recurrent_launch_config", launch_config
-        )
-        if tuple_cache:
-            u_buf = torch.zeros(N, T, HV, V, dtype=torch.float32, device="cuda")
-            k_buf = torch.zeros(N, T, HV, K, dtype=torch.float32, device="cuda")
-            g_buf = torch.zeros(N, T, HV, dtype=torch.float32, device="cuda")
-            out = run_fused_mtp(
-                *inputs,
-                state.clone(),
-                indices,
-                cu_seqlens,
-                disable_state_update=True,
-                intermediate_state_indices=indices,
-                cache_steps=T,
-                u_states_buffer=u_buf,
-                k_states_buffer=k_buf,
-                g_states_buffer=g_buf,
-            )
-            return out, (u_buf, k_buf, g_buf)
-        buffer = torch.zeros(N, T, HV, V, K, dtype=torch.float32, device="cuda")
-        out = run_fused_mtp(
-            *inputs,
-            state.clone(),
-            indices,
-            cu_seqlens,
-            disable_state_update=True,
-            intermediate_states_buffer=buffer,
-            intermediate_state_indices=indices,
-            cache_steps=T,
-        )
-        return out, buffer
-
-    seen_calls = []
-
-    def spy_select(*args, **kwargs):
-        cfg = _select_recurrent_launch_config(*args, **kwargs)
-        seen_calls.append((kwargs.get("dense_verify"), cfg))
-        return cfg
-
-    out_tuned, states_tuned = run(spy_select)
-    out_default, states_default = run(lambda *args, **kwargs: (32, 1))
-
-    assert seen_calls[-1] == (True, (4, 1))
-    assert torch.equal(out_tuned, out_default)
-    assert torch.equal(states_tuned, states_default)
-
-    out_u_tuned, tuples_tuned = run(spy_select, tuple_cache=True)
-    expected_tuple_bv = 4 if N <= 8 else 32
-    assert seen_calls[-1] == (False, (expected_tuple_bv, 1))
-    out_u_default, tuples_default = run(
-        lambda *args, **kwargs: (32, 1), tuple_cache=True
-    )
-    assert torch.equal(out_u_tuned, out_u_default)
-    assert torch.equal(out_u_tuned, out_tuned)
-    for a_buf, b_buf in zip(tuples_tuned, tuples_default):
-        assert torch.equal(a_buf, b_buf)
+def test_sm103_verify_launch_is_bit_exact(N: int, T: int, H: int, HV: int):
+    _check_verify_launch(N, T, H, HV, dense_bv=4, tuple_bv=4 if N <= 8 else 32)
 
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
