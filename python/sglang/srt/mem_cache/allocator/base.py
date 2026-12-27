@@ -494,6 +494,11 @@ def _check_cpu_copy_support(pool: KVCache) -> None:
             f"{cls.__name__} stores FP4 KV, whose CPU copy drops the per-block "
             "scales, so its draft KV cannot survive CPU retraction"
         )
+    if pool.follows_target_swa_ids:
+        raise NotImplementedError(
+            f"{cls.__name__} indexes draft KV by target SWA slots instead of "
+            "logical token slots, so its draft KV cannot survive CPU retraction"
+        )
     for storage in _kv_storages(pool):
         if storage.kv_cache_layout != "nhd":
             raise NotImplementedError(

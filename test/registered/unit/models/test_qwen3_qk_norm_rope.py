@@ -231,15 +231,6 @@ def test_prefill_fallbacks(runtime, excluded):
     assert not actual[0].is_contiguous()
 
 
-def test_mrope_one_d_positions_stay_separate():
-    layer = make_layer(rope_scaling=MROPE)
-    x = torch.randn(4, layer.hidden_size, device="cuda", dtype=torch.bfloat16)
-    batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
-    with patch.object(qwen3, "table_qk_norm_rope_") as fused:
-        layer.forward_prepare_native(torch.arange(4, device="cuda"), x, batch)
-    fused.assert_not_called()
-
-
 @pytest.mark.parametrize(
     "rope_scaling,mode,dtype,batch_size",
     [

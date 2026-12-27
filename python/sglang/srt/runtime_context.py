@@ -271,6 +271,7 @@ _WIDTH_AND_GROUP = (
     ("tp_size", "tp_group"),
     ("pp_size", "pp_group"),
     ("attn_tp_size", "attn_tp_group"),
+    ("attn_dp_size", "dp_lane_group"),
     ("attn_cp_size", "attn_cp_group"),
     ("moe_ep_size", "moe_ep_group"),
 )
@@ -2384,6 +2385,7 @@ def describe_kv_events_publisher(server_args: Any) -> Optional[dict]:
     resolved_range, _reason = resolve_load_pub_range(
         kv_endpoint=cfg.endpoint,
         replay_endpoint=cfg.replay_endpoint,
+        snapshot_endpoint=cfg.snapshot_endpoint,
         dp_size=num_dp_ranks_of(resolved),
         load_publish_endpoint=resolved.load_publish_endpoint,
     )
@@ -2393,4 +2395,7 @@ def describe_kv_events_publisher(server_args: Any) -> Optional[dict]:
     resolved_replay = parse_advertisable_tcp(cfg.replay_endpoint)
     if resolved_replay is not None:
         descriptor["replay_endpoint_port_base"] = resolved_replay[1]
+    resolved_snapshot = parse_advertisable_tcp(cfg.snapshot_endpoint)
+    if resolved_snapshot is not None:
+        descriptor["snapshot_endpoint_port_base"] = resolved_snapshot[1]
     return descriptor
