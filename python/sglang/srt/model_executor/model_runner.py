@@ -157,7 +157,7 @@ from sglang.srt.mem_cache.kv_cache_configurator import (
     KVCacheConfigurator,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
-from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -531,6 +531,7 @@ class ModelRunner:
         # target's.
         self.sampling_params_pool: Optional[SamplingParamsPool] = None
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
+        self.token_to_kv_pool: Optional[KVCache] = None
         self.mtp_draft_device_pools = ()
         self.mtp_draft_mamba_pools = ()
         self.is_hybrid_swa = model_config.is_hybrid_swa
@@ -899,6 +900,7 @@ class ModelRunner:
             req_to_token_pool=self.req_to_token_pool,
             sampling_params_pool=self.sampling_params_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+            token_to_kv_pool=self.token_to_kv_pool,
             memory_pool_config=self.memory_pool_config,
             draft_model_idx=self.draft_model_idx,
             extra_mamba_cache_bytes_per_req=(
@@ -2013,6 +2015,14 @@ class ModelRunner:
         if (req_to_token_pool := getattr(self, "req_to_token_pool", None)) is not None:
             return req_to_token_pool.schedulable_token_capacity(capacity)
         return capacity
+
+    @property
+    def owns_kv_pool(self) -> bool:
+        return self.token_to_kv_pool is not None and not (
+            self.is_draft_worker
+            and self.token_to_kv_pool_allocator is not None
+            and self.token_to_kv_pool is self.token_to_kv_pool_allocator.get_kvcache()
+        )
 
     @property
     def max_token_pool_size(self):
