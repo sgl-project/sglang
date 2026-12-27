@@ -1087,3 +1087,87 @@ for name, classes in declared.items():
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
     )
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_a_config_that_adds_cli_flags_declares_its_pipelines():
+    """The launcher adds a config's own flags to the parser from the pipeline
+    names that config modules declare; it does not import a pipeline to ask. So
+    a pipeline whose config adds flags must be declared by a config module, with
+    the classes the pipeline itself names."""
+    code = """
+from sglang.multimodal_gen import registry
+
+declared = dict(registry._PIPELINE_CONFIG_REGISTRY)
+registry._discover_and_register_pipelines()
+undeclared = {
+    name: classes
+    for name, classes in registry._PIPELINE_CONFIG_REGISTRY.items()
+    if hasattr(classes[0], "add_pipeline_cli_args") and declared.get(name) != classes
+}
+assert not undeclared, sorted(undeclared)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
+@pytest.mark.parametrize(
+    "model_path, pipeline_class_name",
+    [
+        ("Lightricks/LTX-2.5-Diffusers", "LTX2Pipeline"),
+        ("Efficient-Large-Model/SANA-Video_2.0_5B_720p", None),
+        ("tencent/HunyuanImage-3.0-Instruct", None),
+    ],
+)
+def test_the_launcher_reads_configs_not_pipelines(model_path, pipeline_class_name):
+    """Neither the parser's model-specific flags, nor the checkpoint partition,
+    nor whether the model is served in realtime need the pipeline or a stage,
+    with --pipeline-class-name or for a model that is not in the Diffusers
+    layout."""
+    argv = ["--model-path", model_path]
+    if pipeline_class_name:
+        argv += ["--pipeline-class-name", pipeline_class_name]
+    code = f"""
+import argparse, sys
+from types import SimpleNamespace
+from sglang.multimodal_gen import registry
+from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
+    add_resolved_pipeline_config_cli_args,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
+    has_realtime_model_adapter,
+)
+from sglang.multimodal_gen.runtime.server_args.auto_tune import ServerArgsAutoTuner
+
+argv = {argv!r}
+add_resolved_pipeline_config_cli_args(argparse.ArgumentParser(), argv=argv)
+config_info = registry._get_config_info(argv[1])
+assert config_info is not None, argv
+tuner = ServerArgsAutoTuner(
+    SimpleNamespace(
+        pipeline_class_name={pipeline_class_name!r},
+        pipeline_config=config_info.pipeline_config_cls(),
+        model_path=argv[1],
+        model_variant=None,
+        model_subfolder=None,
+        is_arg_explicitly_set=lambda name: False,
+        explicit_residency_mode=lambda component: None,
+    )
+)
+assert tuner._checkpoint_subfolder() is None
+assert not has_realtime_model_adapter(tuner.server_args)
+runtime = "sglang.multimodal_gen.runtime."
+heavy = [
+    name
+    for name in sys.modules
+    if name.startswith(runtime + "pipelines.")
+    or name.startswith(runtime + "entrypoints.openai.realtime.adapters.")
+    or name == runtime + "loader.fsdp_load"
+]
+assert not heavy, heavy
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
+    )
+    assert result.returncode == 0, result.stderr[-2000:]

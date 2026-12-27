@@ -1632,9 +1632,8 @@ class TestMiniMaxH3Routing(unittest.TestCase):
             )
             self.assertIsNone(config.checkpoint_subfolder(args))
 
-    def test_each_h3_config_sizes_the_partition_its_pipeline_loads(self):
-        # auto-tune sizes the checkpoint from the config so that the launcher
-        # does not import the pipeline; the answer must be the pipeline's own
+    @staticmethod
+    def _h3_pipeline_config_pairs():
         from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
             FastH3OmniPipelineConfig,
             PiH3PipelineConfig,
@@ -1653,7 +1652,7 @@ class TestMiniMaxH3Routing(unittest.TestCase):
             VDNH3Pipeline,
         )
 
-        pairs = (
+        return (
             (MiniMaxH3Pipeline, MiniMaxH3PipelineConfig),
             (FastH3Pipeline, FastH3PipelineConfig),
             (FastH3Pipeline, FastH3OmniPipelineConfig),
@@ -1662,6 +1661,11 @@ class TestMiniMaxH3Routing(unittest.TestCase):
             (VDNH3Pipeline, VDNH3PipelineConfig),
             (MiniMaxH3ImagePipeline, MiniMaxH3ImagePipelineConfig),
         )
+
+    def test_each_h3_config_sizes_the_partition_its_pipeline_loads(self):
+        # auto-tune sizes the checkpoint from the config so that the launcher
+        # does not import the pipeline; the answer must be the pipeline's own
+        pairs = self._h3_pipeline_config_pairs()
         variants = (None, "", "fl2va", "Ref2VA", "hybrid", "fl2va+ref2va")
         variants += ("2step", "4step_vae", "v2v")
         with tempfile.TemporaryDirectory() as root:
@@ -1680,6 +1684,33 @@ class TestMiniMaxH3Routing(unittest.TestCase):
                     pipeline=pipeline.__name__, variant=variant, subfolder=subfolder
                 ):
                     self.assertEqual(config_cls().checkpoint_subfolder(args), expected)
+
+    def test_a_pipeline_with_a_partition_rule_has_a_config_that_states_it(self):
+        # Every other pipeline loads --model-subfolder, which is what the base
+        # config answers. One that sets a default partition or its own rule must
+        # be compared with its config in the test above.
+        from sglang.multimodal_gen import registry
+        from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+            ComposedPipelineBase,
+        )
+
+        registry._discover_and_register_pipelines()
+        base_rule = ComposedPipelineBase.resolve_model_subfolder.__func__
+        compared = {pipeline for pipeline, _ in self._h3_pipeline_config_pairs()}
+        builtin = [
+            cls
+            for cls in registry._PIPELINE_REGISTRY.values()
+            if cls.__module__.startswith("sglang.multimodal_gen.runtime.pipelines.")
+        ]
+        self.assertGreater(len(builtin), 50)
+        for cls in builtin:
+            if (
+                cls.resolve_model_subfolder.__func__ is base_rule
+                and cls.default_model_subfolder is None
+            ):
+                continue
+            with self.subTest(pipeline=cls.__name__):
+                self.assertIn(cls, compared)
 
     def test_modelscope_id_resolves_to_the_huggingface_config(self):
         expected = _get_config_info("MiniMaxAI/MiniMax-H3")

@@ -849,6 +849,9 @@ def register():
         pipeline_config_cls=Motubrain2PipelineConfig,
         hf_model_paths=paths,
         model_detectors=[lambda name: name.lower() == "motubrain2pipeline"],
+        pipeline_config_registry_entries={
+            "Motubrain2Pipeline": (Motubrain2PipelineConfig, Motubrain2SamplingParams)
+        },
     )
     for path in paths:
         KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS[path.lower()] = (

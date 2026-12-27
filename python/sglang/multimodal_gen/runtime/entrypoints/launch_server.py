@@ -14,6 +14,10 @@ import uvicorn
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import ShutdownReq
+from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
+    get_realtime_model_adapter_cls,
+    has_realtime_model_adapter,
+)
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import SchedulerClient
 from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
     PIPELINE_IMPORT_FAILED_EXIT_CODE,
@@ -275,6 +279,16 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
     local_num_gpus = num_gpus // nnodes
     rank_offset = node_rank * local_num_gpus
     server_args_payload = ServerArgsPayload.capture(server_args)
+    if (
+        launch_http_server
+        and node_rank == 0
+        and has_realtime_model_adapter(server_args)
+    ):
+        # The adapter imports its pipeline's stages, and they the loaders; load it
+        # while the workers start, so that the first session does not wait for it.
+        threading.Thread(
+            target=get_realtime_model_adapter_cls, args=(server_args,), daemon=True
+        ).start()
     processes = _start_scheduler_processes(
         server_args_payload,
         [

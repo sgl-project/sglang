@@ -109,4 +109,7 @@ def register():
                 and "minimaxh3" in model_id.lower().replace("-", "").replace("_", "")
             )
         ],
+        pipeline_config_registry_entries={
+            "VDNH3Pipeline": (VDNH3PipelineConfig, VDNH3SamplingParams)
+        },
     )

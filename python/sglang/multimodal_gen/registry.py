@@ -195,6 +195,15 @@ def get_pipeline_config_classes(
     return _PIPELINE_CONFIG_REGISTRY.get(pipeline_class_name)
 
 
+def get_declared_pipeline_config_classes(
+    pipeline_class_name: str,
+) -> Tuple[Type[PipelineConfig], Type[Any]] | None:
+    """The configuration classes a config module or an external package declares
+    for a pipeline (pipeline_config_registry_entries), without importing it."""
+    load_external_model_package()
+    return _PIPELINE_CONFIG_REGISTRY.get(pipeline_class_name)
+
+
 def get_pipeline_class(
     pipeline_class_name: str,
 ) -> Type["ComposedPipelineBase"] | None:

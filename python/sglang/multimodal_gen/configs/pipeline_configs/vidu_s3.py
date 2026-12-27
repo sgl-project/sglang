@@ -169,4 +169,7 @@ def register():
         sampling_param_cls=ViduS3SamplingParams,
         pipeline_config_cls=ViduS3PipelineConfig,
         hf_model_paths=[VIDU_S3_HF_ID],
+        pipeline_config_registry_entries={
+            "ViduS3Pipeline": (ViduS3PipelineConfig, ViduS3SamplingParams)
+        },
     )

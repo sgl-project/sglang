@@ -221,30 +221,21 @@ class ServerArgsAutoTuner:
         return self.server_args.pipeline_config.get_model_deployment_config()
 
     def _checkpoint_subfolder(self) -> str | None:
-        """The partition the pipeline will load, by the pipeline's own rule."""
-        from sglang.multimodal_gen.registry import (
-            get_non_diffusers_pipeline_name,
-            get_pipeline_class,
-        )
-
+        """The partition the pipeline will load. Its config states that rule, so
+        the launcher answers without the pipeline, whose import brings every
+        loader."""
         args = self.server_args
         config = args.pipeline_config
-        # as build_pipeline picks it; a pipeline named by model_index.json, or the
-        # diffusers fallback, finds that index at model_subfolder
-        name = args.pipeline_class_name or get_non_diffusers_pipeline_name(
-            args.model_path
+        states_own_rule = (
+            type(config).checkpoint_subfolder is not PipelineConfig.checkpoint_subfolder
         )
-        if not name or isinstance(config, DiffusersGenericPipelineConfig):
-            return args.model_subfolder
-        # The config resolved from the same model path may state its pipeline's
-        # rule; it answers without the pipeline, whose import brings every loader.
-        if (
-            args.pipeline_class_name is None
-            and type(config).checkpoint_subfolder
-            is not PipelineConfig.checkpoint_subfolder
-        ):
+        if args.pipeline_class_name is None or not states_own_rule:
             return config.checkpoint_subfolder(args)
-        pipeline_cls = get_pipeline_class(name)
+        # --pipeline-class-name may name another pipeline than the one whose rule
+        # this config states: ask the named one
+        from sglang.multimodal_gen.registry import get_pipeline_class
+
+        pipeline_cls = get_pipeline_class(args.pipeline_class_name)
         if pipeline_cls is None:
             return args.model_subfolder
         try:

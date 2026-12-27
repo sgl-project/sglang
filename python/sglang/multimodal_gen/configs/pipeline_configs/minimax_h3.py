@@ -741,8 +741,15 @@ def register():
                 and "vdn" not in model_id.lower()
             )
         ],
+        # the derived pipelines name H3's classes too
         pipeline_config_registry_entries={
-            "MiniMaxH3Pipeline": (MiniMaxH3PipelineConfig, MiniMaxH3SamplingParams)
+            name: (MiniMaxH3PipelineConfig, MiniMaxH3SamplingParams)
+            for name in (
+                "MiniMaxH3Pipeline",
+                "FastH3Pipeline",
+                "PikaH3FlexPipeline",
+                "PiH3Pipeline",
+            )
         },
     )
     register_configs(
