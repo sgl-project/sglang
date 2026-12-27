@@ -254,14 +254,15 @@ mod tests {
     fn image_size_and_explicit_dimensions_share_a_shape() {
         let a = parse(IMAGES, br#"{"size":"832x480","prompt":"a"}"#).unwrap();
         let b = parse(IMAGES, br#"{"width":832,"height":480,"seed":43}"#).unwrap();
-        assert_eq!(a.shape, b.shape);
         let shape = a.shape.unwrap();
+        assert_eq!(shape, b.shape.unwrap());
         assert_eq!((shape.width, shape.height, shape.frames), (832, 480, 1));
         assert_ne!(
-            a.shape,
+            shape,
             parse(IMAGES, br#"{"size":"832x480","quality":"high"}"#)
                 .unwrap()
                 .shape
+                .unwrap()
         );
     }
 
@@ -277,12 +278,12 @@ mod tests {
             assert!(parse(VIDEOS, body.as_bytes()).unwrap().shape.is_none());
         }
         let speech = parse(SPEECH, br#"{"condition_hash":"a"}"#).unwrap();
-        assert!(speech.condition.is_some());
         assert_ne!(
-            speech.condition,
+            speech.condition.unwrap(),
             parse(SPEECH, br#"{"condition_hash":"a","cache_salt":"tenant"}"#)
                 .unwrap()
                 .condition
+                .unwrap()
         );
         assert!(parse(SPEECH, br#"{"condition_hash":" "}"#)
             .unwrap()

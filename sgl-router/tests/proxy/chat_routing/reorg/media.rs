@@ -52,29 +52,25 @@ async fn media_posts_preserve_bytes_and_only_the_owner_serves_followups() {
             .unwrap()
     };
     let body = r#"{ "size":"832x480","num_frames":17,"condition_hash":"ref","seed":1 }"#;
-    for expected in ["a", "a"] {
+    let post_video = async || {
         let response = router
             .clone()
             .oneshot(submit("/v1/videos", body))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let reply: serde_json::Value =
-            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
-                .unwrap();
-        assert_eq!(reply, json!({"id":expected,"body":body}));
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+
+    for _ in 0..2 {
+        assert_eq!(post_video().await, json!({"id":"a","body":body}));
     }
     let owner = ctx.registry.get(&WorkerId("a".into())).unwrap();
     assert_eq!(owner.router_inflight_load(), 0);
     let _busy = [owner.load_guard(), owner.load_guard()];
-    let response = router
-        .clone()
-        .oneshot(submit("/v1/videos", body))
-        .await
-        .unwrap();
-    let reply: serde_json::Value =
-        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(reply["id"], "b");
+    assert_eq!(post_video().await, json!({"id":"b","body":body}));
+
     let get = Request::get("/v1/videos/a/content?variant=preview")
         .body(Body::empty())
         .unwrap();
