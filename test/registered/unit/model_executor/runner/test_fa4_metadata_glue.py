@@ -218,26 +218,35 @@ class TestGluedDraftReplaySkipsView(CustomTestCase):
         runner._skip_glued_replay_view = True
         runner._verify_checkpoint_ids = None
         runner.model_runner = SimpleNamespace(lora_manager=None)
-        glue = mock.MagicMock(spec=MetadataGlueGraph)
-        glue.disabled = False
-        glue.is_captured.return_value = True
+        glue = MetadataGlueGraph("cpu")
+        captured_meta = object()
+        backend = SimpleNamespace(forward_metadata=None)
+        replayed = []
+        key = runner._glue_key(2, str(ForwardMode.TARGET_VERIFY), None)
+        glue._states[key] = {
+            "warmups": glue.NUM_WARMUP,
+            "graph": SimpleNamespace(replay=lambda: replayed.append(key)),
+            "meta": [(backend, captured_meta)],
+        }
         runner._metadata_glue = glue
 
-        key = runner._glue_key(2, str(ForwardMode.TARGET_VERIFY), None)
+        view_calls = []
+        runner._init_replay_attn_metadata_from_view = lambda *args, **kwargs: (
+            view_calls.append(args)
+        )
         fb = SimpleNamespace(mamba_track_indices=None)
-        with mock.patch.object(
-            runner, "_init_replay_attn_metadata_from_view"
-        ) as from_view:
-            runner._init_replay_attn_metadata(
-                fb,
-                raw_bs=2,
-                bs=2,
-                num_tokens=8,
-                glue_key=key,
-                attention_variant=None,
-            )
-            glue.replay.assert_called_once_with(key)
-            from_view.assert_not_called()
+        runner._init_replay_attn_metadata(
+            fb,
+            raw_bs=2,
+            bs=2,
+            num_tokens=8,
+            glue_key=key,
+            attention_variant=None,
+        )
+        self.assertEqual(glue.replays, 1)
+        self.assertEqual(replayed, [key])
+        self.assertIs(backend.forward_metadata, captured_meta)
+        self.assertEqual(view_calls, [])
 
 
 class TestHybridDraftMetadataGlueForwarding(CustomTestCase):
