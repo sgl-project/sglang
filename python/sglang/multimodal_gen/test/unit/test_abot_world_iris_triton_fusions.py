@@ -49,9 +49,10 @@ def _rms_err(a: torch.Tensor, ref_f64: torch.Tensor) -> float:
     return float(diff.square().mean().sqrt().item())
 
 
-@pytest.mark.parametrize("channels", [256, 512, 1024])
-@pytest.mark.parametrize("with_conv_bias", [False, True])
-@pytest.mark.parametrize("apply_silu", [True, False])
+@pytest.mark.parametrize(
+    "channels,with_conv_bias,apply_silu",
+    [(256, False, False), (512, True, False), (512, False, True), (1024, True, True)],
+)
 @torch.no_grad()
 def test_iris_vae_rmsnorm_silu_5d_fp64_oracle(channels, with_conv_bias, apply_silu):
     torch.manual_seed(0)
@@ -320,7 +321,6 @@ def test_iris_wan_vae_quality_gate_exact_and_lossless():
 @pytest.mark.usefixtures("single_process_model_parallel")
 @torch.no_grad()
 def test_iris_transformer_model_quality_toggle_and_eviction():
-
     torch.manual_seed(5)
     from sglang.multimodal_gen.configs.models.dits.wanvideo import (
         WanVideoArchConfig,

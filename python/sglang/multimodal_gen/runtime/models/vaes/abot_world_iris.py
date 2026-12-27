@@ -129,7 +129,7 @@ class IrisWanVAE(AutoencoderKLWan):
                 m._sgl_gate = gate
             elif type(m) in (WanResample, WanDistResample):
                 m._sgl_gate = gate
-                seq = getattr(m, "resample", None)
+                seq = m.resample
                 if (
                     isinstance(seq, nn.Sequential)
                     and len(seq) >= 1
@@ -138,9 +138,9 @@ class IrisWanVAE(AutoencoderKLWan):
                     seq[0] = GatedChannelsLastUpsample(seq[0], gate)
                 m.register_forward_pre_hook(_sync_block_hook)
 
-        if type(
-            getattr(decoder, "norm_out", None)
-        ) is IrisVAERMSNorm and _is_plain_silu(getattr(decoder, "nonlinearity", None)):
+        if type(decoder.norm_out) is IrisVAERMSNorm and _is_plain_silu(
+            decoder.nonlinearity
+        ):
             decoder.norm_out = FusedIrisVAERMSNorm(
                 decoder.norm_out, gate, apply_silu=True
             )
@@ -151,11 +151,7 @@ class IrisWanVAE(AutoencoderKLWan):
         if decoder is None or not z.is_cuda or torch.compiler.is_compiling():
             return
         want_cl3d = bool(self._iris_gate.enabled)
-        post_quant = getattr(self, "post_quant_conv", None)
-        if isinstance(post_quant, nn.Conv3d):
-            _sync_module_conv3d_format(post_quant, want_cl3d)
-        for attr in ("conv_in", "conv_out"):
-            conv = getattr(decoder, attr, None)
+        for conv in (self.post_quant_conv, decoder.conv_in, decoder.conv_out):
             if isinstance(conv, nn.Conv3d):
                 _sync_module_conv3d_format(conv, want_cl3d)
 
