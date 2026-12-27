@@ -321,7 +321,7 @@ def test_correctness(
     torch_rotary_emb.cos_sin_cache = cos_sin_cache
     r = torch.randn_like(query)
 
-    # Apply rotary embeddings
+    # Update the clones in place so their default-stream storage stays live until both streams finish.
     query_jit, key_jit = query.clone(), key.clone()
     query_torch, key_torch = query.clone(), key.clone()
     stream_jit = torch.get_device_module("cuda").Stream()
@@ -338,7 +338,7 @@ def test_correctness(
     with torch.cuda.stream(stream_jit):
         # Test if rotary_embedding runs on stream_jit
         triton_burn(100.0, grid=(1024,))
-        query_jit = query_jit + r_jit
+        query_jit.add_(r_jit)
         query_jit_out, key_jit_out = rotary_embedding(
             positions=pos_ids,
             query=query_jit,
@@ -350,7 +350,7 @@ def test_correctness(
 
     with torch.cuda.stream(stream_kernel):
         triton_burn(100.0, grid=(1024,))
-        query_torch = query_torch + r_torch
+        query_torch.add_(r_torch)
         query_torch_out, key_torch_out = torch_rotary_emb.forward_native(
             positions=pos_ids, query=query_torch, key=key_torch
         )
