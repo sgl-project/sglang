@@ -3,13 +3,14 @@ from __future__ import annotations
 import logging
 import os
 import random
+import re
 import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Set
+from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Set, Tuple
 
 import torch
 
@@ -953,6 +954,42 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         self._backend.close()
 
 
+# A page key is a SHA-256 hex digest, then ".<pool>" for a sidecar pool.
+_PAGE_DIGEST = re.compile(r"[0-9a-f]{64}")
+# Mirrors the unified window sub-pool names of `mem_cache/kv/decl.py`.
+_WINDOW_POOL_NAME = re.compile(r"window_\d+")
+_POOL_NAMES = frozenset(PoolName)
+
+
+def _is_storage_key(key: str) -> bool:
+    """Whether ``key`` is a complete storage key, with no part of a file suffix
+    left at its end. Keys without a page digest have no format to check."""
+    digest = _PAGE_DIGEST.match(key)
+    if digest is None or digest.end() == len(key):
+        return True
+    separator, pool = key[digest.end()], key[digest.end() + 1 :]
+    # Every file suffix starts with "_", so a pool name without one is whole.
+    return separator == "." and (
+        "_" not in pool
+        or pool in _POOL_NAMES
+        or _WINDOW_POOL_NAME.fullmatch(pool) is not None
+    )
+
+
+def is_file_of_suffixes(stem: str, suffixes: Tuple[str, ...]) -> bool:
+    """Whether a backend with these key suffixes could have written ``stem``.
+
+    ``endswith`` alone also accepts another model's files: the suffix "_foo"
+    ends "<digest>_bar_foo". Names that two models can both write, such as
+    "<digest>.indexer_scale_foo" (pool "indexer_scale" of "foo" or pool
+    "indexer" of "scale_foo"), are accepted for both.
+    """
+    return any(
+        stem.endswith(suffix) and _is_storage_key(stem.removesuffix(suffix))
+        for suffix in suffixes
+    )
+
+
 class HiCacheFile(HiCacheStorage):
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
@@ -1225,8 +1262,9 @@ class HiCacheFile(HiCacheStorage):
                 continue
             stem = fn[:-4]
             # Only files belonging to this rank/model.
-            if stem.endswith(
-                self._unified_suffixes or (self.config_suffix, self.tp_config_suffix)
+            if is_file_of_suffixes(
+                stem,
+                self._unified_suffixes or (self.config_suffix, self.tp_config_suffix),
             ):
                 self.metadata_cache.add(stem)
 

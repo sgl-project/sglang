@@ -250,6 +250,46 @@ class TestScanExistingFiles(HiCacheFileLRUTestBase):
         self.assertEqual(keys[0], f"old{suffix}")
         self.assertEqual(keys[1], f"new{suffix}")
 
+    def test_scan_leaves_pages_of_a_model_with_a_longer_name(self):
+        """A backend must never charge or evict a peer model's pages, even when
+        the peer's name ends in this model's name."""
+        for is_mla in (False, True):
+            for pool in ("", ".mamba", ".indexer", ".indexer_scale", ".window_128"):
+                with self.subTest(is_mla=is_mla, pool=pool):
+                    shared = {
+                        "is_mla": is_mla,
+                        "subdir": f"mla_{is_mla}{pool}",
+                        "enable_metadata_cache": False,
+                    }
+                    key = "a" * 64 + pool
+                    peer = self.make_backend(model="bar_foo", **shared)
+                    self.assertTrue(peer.set(key, _t(64, 7)))
+
+                    # The peer page alone exceeds this cap.
+                    local = self.make_backend(model="foo", max_size="32", **shared)
+                    self.assertEqual(local._evictor._total_bytes, 0)
+                    self.assertTrue(local.set("b" * 64 + pool, _t(32)))
+                    page = peer.get(key, _t(64))
+                    self.assertIsNotNone(page)
+                    self.assertTrue(torch.equal(page, _t(64, 7)))
+
+    def test_scan_adopts_every_key_the_backend_writes(self):
+        """Pages from an earlier run must still count toward the cap, including
+        pool names and plain keys that contain underscores."""
+        digest = "a" * 64
+        keys = [digest, "custom_key", f"{digest}.window", f"{digest}.window_128"]
+        keys += [f"{digest}.{pool}" for pool in PoolName if pool != PoolName.KV]
+        writer = self.make_backend(model="my_model", subdir="reopen")
+        for key in keys:
+            self.assertTrue(writer.set(key, _t(16)))
+
+        reopened = self.make_backend(
+            model="my_model", subdir="reopen", max_size=str(16 * len(keys))
+        )
+        self.assertEqual(
+            set(reopened._evictor._lru), {writer._get_suffixed_key(k) for k in keys}
+        )
+
 
 class TestCPSuffix(HiCacheFileLRUTestBase):
     """Distinct CP ranks must not share a file key."""

@@ -31,6 +31,7 @@ from collections import OrderedDict
 from typing import Any, Callable, Optional, Set, Tuple
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.hicache_storage import is_file_of_suffixes
 from sglang.srt.utils.common import human_readable_int
 
 logger = logging.getLogger(__name__)
@@ -74,8 +75,8 @@ class LRUFileEvictor:
         on_evict: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.file_path = file_path
-        # Files ending in one of these suffixes are created and evicted by this
-        # rank; other files in the shared directory are only read.
+        # Keys with one of these suffixes are created and evicted by this rank;
+        # other files in the shared directory are only read.
         self._owned_suffixes = owned_suffixes
         self._tp_rank = tp_rank
         self._on_evict = on_evict
@@ -296,7 +297,7 @@ class LRUFileEvictor:
                 continue
             stem = fn[:-4]
             # Only files belonging to this rank/model.
-            if not self._owns(stem):
+            if not is_file_of_suffixes(stem, self._owned_suffixes):
                 continue
             fp = os.path.join(self.file_path, fn)
             try:
