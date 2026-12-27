@@ -678,6 +678,14 @@ class ResponseTemplateReasoningDetector:
     def get_self_opened_think_start_token_ids(self, tokenizer) -> list[int] | None:
         return None
 
+    def get_think_start_token_ids(self, tokenizer) -> list[int] | None:
+        if len(self.message_start_think_openers) != 1:
+            return None
+        token_ids = tokenizer.encode(
+            self.message_start_think_openers[0], add_special_tokens=False
+        )
+        return token_ids or None
+
     def starts_message(self, prefix: str) -> bool:
         """Whether output after `prefix` starts the assistant message, and so
         may skip the reasoning."""
@@ -983,6 +991,9 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
         return ToolStreamingParseResult(normal_text=normal_text, calls=pending_calls)
 
     def supports_structural_tag(self) -> bool:
+        return False
+
+    def supports_json_answer_or_tools(self) -> bool:
         return False
 
     def open_call_closer(self, text: str) -> str | None:

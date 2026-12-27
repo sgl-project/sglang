@@ -299,7 +299,7 @@ class TestServerUpdateWeightsFromDiskNVFP4W4A16CuteDSL(
                 "--attn-dp-size",
                 "4",
                 "--ep-size",
-                "4",
+                "2",
                 "--fp4-gemm-backend",
                 "flashinfer_cutedsl",
                 "--moe-runner-backend",

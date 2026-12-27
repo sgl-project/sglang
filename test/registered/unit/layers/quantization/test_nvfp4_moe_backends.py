@@ -46,6 +46,7 @@ class TestNvFp4MoeBackends(CustomTestCase):
         top_k: int = TOPK,
         is_w4a16: bool = False,
         apply_router_weight_on_input: bool = False,
+        w3_magnitude: float = 1.0,
         check_magnitude: bool = False,
     ):
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -100,28 +101,18 @@ class TestNvFp4MoeBackends(CustomTestCase):
             }
             act_scale = 1.0 / (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX)
             for e in range(E):
-                ws = {}
                 for shard_id in ("w1", "w3", "w2"):
                     rows, cols = (
                         (intermediate_size, H)
                         if shard_id in ("w1", "w3")
                         else (H, intermediate_size)
                     )
-                    ws[shard_id] = (
-                        torch.randn(rows, cols, dtype=torch.bfloat16, device="cuda")
-                        / 10
+                    # A w3 of another magnitude gets its own global scale.
+                    magnitude = w3_magnitude if shard_id == "w3" else 1.0
+                    w = torch.randn(rows, cols, dtype=torch.bfloat16, device="cuda") * (
+                        magnitude / 10
                     )
-                # auto runs flashinfer_cutlass on SM110/SM120, which refuses
-                # differing w1 and w3 global scales unless it was passed, so there
-                # the auto cases quantize both with one scale that fits either.
-                gs13 = None
-                if backend == "auto" and get_device_sm() // 10 != 10:
-                    amax = torch.maximum(ws["w1"].abs().max(), ws["w3"].abs().max())
-                    gs13 = FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / amax.to(torch.float32)
-                for shard_id, w in ws.items():
-                    w_q, sf_linear, gs, w_dequant = quantize_nvfp4_shard(
-                        w, gs=gs13 if shard_id in ("w1", "w3") else None
-                    )
+                    w_q, sf_linear, gs, w_dequant = quantize_nvfp4_shard(w)
                     prefix = "w13" if shard_id in ("w1", "w3") else "w2"
                     shards = [
                         ("weight", w_q),
@@ -215,7 +206,8 @@ class TestNvFp4MoeBackends(CustomTestCase):
             assert_output_close(self, out, ref)
             if check_magnitude:
                 # The cosine check cannot see a scale error, such as a router
-                # weight applied twice or not at all.
+                # weight applied twice or not at all, or a w3 dequantized with
+                # w1's global scale.
                 norm_ratio = (out.float().norm() / ref.norm()).item()
                 self.assertLess(abs(norm_ratio - 1), 0.1)
             return layer
@@ -271,6 +263,17 @@ class TestNvFp4MoeBackends(CustomTestCase):
 
     def test_flashinfer_cutlass(self):
         self._run_backend("flashinfer_cutlass")
+
+    def test_flashinfer_cutlass_w3_global_scale(self):
+        """CUTLASS takes one GEMM1 scale for w1 and w3: where the two global
+        scales differ, either way, w3 must still dequantize with its own."""
+        for w3_magnitude in (3.0, 1 / 3):
+            with self.subTest(w3_magnitude=w3_magnitude):
+                self._run_backend(
+                    "flashinfer_cutlass",
+                    w3_magnitude=w3_magnitude,
+                    check_magnitude=True,
+                )
 
     def test_auto(self):
         """auto must prepare the weights for the runner it resolves to (TRT-LLM
@@ -338,6 +341,17 @@ class TestNvFp4MoeBackends(CustomTestCase):
     def test_flashinfer_cutedsl_swiglu_limit(self):
         """The limit sits inside the GEMM1 outputs' spread (std ~0.3), so the clamp binds."""
         self._run_backend("flashinfer_cutedsl", swiglu_limit=0.1)
+
+    def test_flashinfer_cutedsl_w3_global_scale(self):
+        """CuTe DSL takes one GEMM1 scale for w1 and w3: where the two global
+        scales differ, either way, w3 must still dequantize with its own."""
+        for w3_magnitude in (3.0, 1 / 3):
+            with self.subTest(w3_magnitude=w3_magnitude):
+                self._run_backend(
+                    "flashinfer_cutedsl",
+                    w3_magnitude=w3_magnitude,
+                    check_magnitude=True,
+                )
 
 
 if __name__ == "__main__":

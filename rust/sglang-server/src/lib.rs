@@ -20,10 +20,14 @@ mod utils;
 pub use api_server::core::GenerateValidator;
 pub use api_server::core::{AbortHook, ExtensionCounter, ExtensionHistogram};
 pub use api_server::handlers::{AbortEnding, Aborted};
+pub use api_server::http::generate_body_hook::{
+    DeferredRefusal, GenerateBodyHook, MmRequestContext, RecordServedBody,
+};
 pub use api_server::http::generate_hook::{
     GenerateFrameHook, GenerateFrameInfo, GenerateFrameKeys, GenerateHook, GenerateMetaInfo,
     GenerateTerminal,
 };
+pub use api_server::http::native_api::RejectedAbort;
 pub use api_server::http::pre_generate::abortable_before_generate;
 /// What a model package's tests serve its extensions from.
 #[cfg(feature = "test-support")]
@@ -31,27 +35,40 @@ pub mod test_support {
     pub use crate::api_server::http::pre_generate::test_support::*;
     pub use crate::utils::runtime::test_support::*;
 }
+pub use api_server::http::connections::{AcceptedOn, ListenerKind};
+pub use api_server::http::multimodal_processing::{
+    MultimodalProcessing, ProcessedMultimodal, ProcessingError,
+};
+pub use api_server::http::tls::{
+    ClientIdentityExtractor, UriSanIdentities, client_config as tls_client_config,
+};
 pub use message::buffers::ExternalBuffer;
 pub use message::config::{
-    DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily, MmResample,
-    MmSpec, MmVideoSpec, ModelConfig, RequestLogConfig, RustServerServerArgs, ServerArgs,
+    AuthLevel, DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily,
+    MmResample, MmSpec, MmVideoSpec, ModelConfig, PlaintextListenerRoutes, RequestLogConfig,
+    RuntimeLoggingConfig, RustServerServerArgs, ServerArgs, TlsClientAuth, TlsConfig,
 };
+pub use message::finish_reason::AbortReason;
 pub use message::multimodal::{MediaHints, MmItem};
 pub use message::request::{
     DispatchFinishTime, FlatTopLogprobs, GenerateRequest, MediaAdmission, MmCancellation, MmData,
-    ProcessorFetch,
+    MmIngress, ProcessorFetch, ReceivedBody, RequestEndToken,
 };
 pub use message::sampling::SamplingParams;
 pub use message::types::TokenIds;
 pub use multi_modality::encoded::{
-    MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue, MmModality, MmTokenIds, feature_digest,
+    DescriptorIdentity, FeatureDtype, MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue,
+    MmModality, MmTokenIds, feature_digest,
 };
 pub use multi_modality::payload::{
     ResolvedMediaWork, resolve_media_work, resolve_media_work_with_budget,
 };
-pub use multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor, MmRequestInfo};
+pub use multi_modality::worker::{
+    MediaError, MmProcessOutput, MmProcessor, MmRequestInfo, OffloadFuture, OffloadRequest,
+};
 pub use sglang_mm::common::fetch::ByteBudget as MediaByteBudget;
 pub use sglang_mm::pipeline::{Tensor, TensorData};
+pub use tokenizer_manager::channel::{PushedCounters, SchedulerWaker};
 
 use std::sync::Arc;
 
@@ -60,7 +77,9 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use crate::message::config::RuntimeConfig;
-use crate::utils::startup::{advertise_listener_ports, grpc_listen_addr, listen_addr, value_error};
+use crate::utils::startup::{
+    advertise_listener_ports, grpc_listen_addr, listen_addr, tls_listen_addr, value_error,
+};
 use crate::utils::{logging, runtime, shm::ShmSegment};
 
 /// Data past which `push_decode_result_batch` builds its frame without the GIL.
@@ -140,10 +159,53 @@ impl ShmBuffer {
     }
 }
 
+/// The requests of one request dump, which [`Server::wait_request_dump`] hands
+/// over for Python to name the file and add the launch state.
+#[pyclass(frozen)]
+pub struct RequestDump {
+    /// Taken by `write`.
+    dump: std::sync::Mutex<Option<api_server::core::RequestDump>>,
+    /// The `dump_requests_folder` it was collected for.
+    #[pyo3(get)]
+    folder: String,
+    #[pyo3(get)]
+    num_requests: usize,
+}
+
+impl RequestDump {
+    fn new(dump: api_server::core::RequestDump) -> Self {
+        Self {
+            folder: dump.folder().to_owned(),
+            num_requests: dump.len(),
+            dump: std::sync::Mutex::new(Some(dump)),
+        }
+    }
+}
+
+#[pymethods]
+impl RequestDump {
+    /// Write the dump to `path`, without the GIL: `launch_state`, a protocol 3
+    /// pickle of a dict, with the dict's `requests` added. Once only.
+    fn write(
+        &self,
+        py: Python<'_>,
+        path: std::path::PathBuf,
+        launch_state: PyBackedBytes,
+    ) -> PyResult<()> {
+        let dump = self.dump.lock().unwrap().take();
+        let dump =
+            dump.ok_or_else(|| value_error("request dump", "already written".to_string()))?;
+        Ok(py.detach(|| dump.write(&path, &launch_state))?)
+    }
+}
+
 /// Hand one buffer across: the inline vector becomes a numpy array owning it,
 /// viewed with the buffer's shape; the shm segment becomes its name; an
 /// external buffer becomes the object its processor builds.
-fn buffer_to_py(py: Python<'_>, buffer: message::buffers::Buffer) -> PyResult<(String, Py<PyAny>)> {
+pub(crate) fn buffer_to_py(
+    py: Python<'_>,
+    buffer: message::buffers::Buffer,
+) -> PyResult<(String, Py<PyAny>)> {
     use message::buffers::{BufferData, BufferStore};
     use numpy::{IntoPyArray, PyArrayMethods};
 
@@ -193,11 +255,21 @@ pub type HttpLayer = Arc<dyn Fn(axum::Router) -> axum::Router + Send + Sync>;
 #[derive(Clone, Copy, Debug)]
 pub struct RequestStart(pub std::time::Instant);
 
+/// Per-request data for the scheduler, as a request extension: a msgpack
+/// map an [`HttpLayer`] or a [`GenerateBodyHook`] encodes and inserts (the
+/// hook's replaces the layer's). `/generate` attaches it to the request it
+/// decodes, and the request carries it to the scheduler as its `ext` buffer,
+/// which an embedding package's `RustServer._admit_ext` reads. A client
+/// cannot send one: only code in this process can set an extension.
+/// `/generate` refuses a batch body that carries one; other routes ignore it.
+#[derive(Clone, Debug)]
+pub struct GenerateExt(pub Vec<u8>);
+
 /// `process(input_ids, images, videos, audios) -> (input_ids, payload)`, called
 /// with the GIL on each MM worker: the Python processor's expanded ids and its
-/// pickled `MultimodalProcessorOutput`. A `ValueError` is the client's (400).
-/// The payload rides the ring as the zero-padded i64 feature of one opaque item
-/// (`pickle.loads` ignores the padding), so it lives exactly as long as its request.
+/// MessagePack metadata and aligned tensor buffers. A `ValueError` is the client's (400).
+/// The ring stores the payload as the zero-padded i64 feature of one opaque item.
+/// The header gives the byte lengths, excluding padding.
 struct PythonMmProcessor {
     process: Py<PyAny>,
 }
@@ -233,6 +305,7 @@ impl MmProcessor for PythonMmProcessor {
             },
             hash: 0,
             identity: None,
+            descriptor_identity: None,
             offsets: Vec::new(),
             model_specific_data: Default::default(),
             auxiliary_tensors: Default::default(),
@@ -292,7 +365,11 @@ impl Server {
             None,
             None,
             None,
+            None,
             Vec::new(),
+            std::collections::HashMap::new(),
+            false,
+            None,
         )
     }
 
@@ -411,6 +488,14 @@ impl Server {
         Some(PyBytes::new(py, &snapshot))
     }
 
+    /// Block, without the GIL, until `dump_requests_threshold` requests
+    /// finished for a `dump_requests_folder` (`/configure_logging`), and
+    /// return them to be written; `None` once the server has shut down.
+    pub fn wait_request_dump(&self, py: Python<'_>) -> Option<RequestDump> {
+        py.detach(|| self.rt.wait_request_dump())
+            .map(RequestDump::new)
+    }
+
     /// Write out the request-log lines still buffered (a crash dump does,
     /// before the process goes down).
     pub fn flush_request_log(&self, py: Python<'_>) {
@@ -497,16 +582,26 @@ impl Server {
     /// [`Server::start`] with a model package's extensions, the boot of the
     /// package's own server class: `http_layer` wraps the HTTP app (see
     /// [`HttpLayer`]), `generate_hook` adds the package's keys to native
-    /// `/generate` frames (see [`GenerateHook`]), `generate_validator`
-    /// refuses generations from every ingress (see [`GenerateValidator`]),
-    /// `abort_hook` is told of every abort that names live requests (see
-    /// [`AbortHook`]), and `server_info_state_keys` names the package
-    /// scheduler's own `internal_state` fields, which `/server_info` reports
-    /// as the scheduler set them; a name it already reports, or one given
-    /// twice, fails the start.
+    /// `/generate` frames (see [`GenerateHook`]), `generate_body_hook` checks
+    /// or edits native `/generate` bodies before they are decoded (see
+    /// [`GenerateBodyHook`]), `generate_validator` refuses generations from
+    /// every ingress (see [`GenerateValidator`]), `abort_hook` is told of
+    /// every abort that names live requests (see [`AbortHook`]), and
+    /// `server_info_state_keys` names the package scheduler's own
+    /// `internal_state` fields, which `/server_info` reports as the scheduler
+    /// set them; a name it already reports, or one given twice, fails the
+    /// start. `auth_levels` are the package's own declarations of a route's
+    /// auth level, by the route's path: a declared level wins over the
+    /// route's entry in `auth_levels.json`, as a level that the package
+    /// writes to Python's `AUTH_LEVELS` at install does on the Python server.
+    /// `keep_received_body` has native `/generate` keep the bodies the MM
+    /// processor asks for (see [`MmProcessor::keeps_received_body`]); off, it
+    /// costs nothing. `client_identity_extractor` reads the identities of the
+    /// `--ssl-port` listener's clients (see [`ClientIdentityExtractor`]);
+    /// `None` reads their URI SANs ([`UriSanIdentities`]).
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_extensions(
-        server_args: ServerArgs,
+        mut server_args: ServerArgs,
         port_offset: Option<u16>,
         to_scheduler_cap: usize,
         from_scheduler_cap: usize,
@@ -514,10 +609,15 @@ impl Server {
         cores: Option<Vec<usize>>,
         http_layer: Option<HttpLayer>,
         generate_hook: Option<Arc<dyn GenerateHook>>,
+        generate_body_hook: Option<Arc<dyn GenerateBodyHook>>,
         generate_validator: Option<Arc<dyn GenerateValidator>>,
         abort_hook: Option<Arc<dyn AbortHook>>,
         server_info_state_keys: Vec<String>,
+        auth_levels: std::collections::HashMap<String, AuthLevel>,
+        keep_received_body: bool,
+        client_identity_extractor: Option<Arc<dyn ClientIdentityExtractor>>,
     ) -> PyResult<Self> {
+        server_args.api_keys.declared_levels = auth_levels;
         // `server_args` already arrived typed (pyo3 rejected any missing/extra/
         // mistyped field when Python constructed it); only value checks remain.
         server_args
@@ -529,29 +629,52 @@ impl Server {
             .map_err(|e| value_error("bad listen address", e))?;
         let grpc_addr = grpc_listen_addr(&server_args, port_offset)
             .map_err(|e| value_error("bad gRPC listen address", e))?;
+        let tls_addr = tls_listen_addr(&server_args, port_offset)
+            .map_err(|e| value_error("bad TLS listen address", e))?;
         let server_args = advertise_listener_ports(server_args, http_addr, grpc_addr);
 
         let cfg = RuntimeConfig {
             rust_server_args: RustServerServerArgs {
                 http_addr,
+                tls_addr,
                 grpc_addr,
                 http_api_worker_num: server_args.http_api_worker_num(),
                 to_scheduler_cap,
                 from_scheduler_cap,
                 stage_channel_cap,
                 cores,
-                metrics_listener: port_offset.unwrap_or(0) == 0,
+                metrics_listener: crate::message::config::should_mount_metrics_listener(
+                    port_offset,
+                    server_args.metrics.as_ref(),
+                ),
                 ..Default::default()
             },
             server_args: std::sync::Arc::new(server_args),
             generate_hook,
+            generate_body_hook,
             generate_validator,
             abort_hook,
             server_info_state_keys,
+            keep_received_body,
+            client_identity_extractor,
         };
         let rt =
             runtime::start(cfg, http_layer).map_err(|e| value_error("runtime start failed", e))?;
         Ok(Self { rt })
+    }
+
+    /// The generation requests this listener pushed to its scheduler and the
+    /// ones it accepted and has not pushed yet (in media fetch,
+    /// preprocessing or tokenization), which `/v1/loads` reports.
+    pub fn pushed_counters(&self) -> Arc<PushedCounters> {
+        self.rt.pushed.clone()
+    }
+
+    /// Ends the scheduler's parked wait for requests (`wait_request`), for an
+    /// embedding package that queues its own work for the scheduler outside
+    /// the request ring.
+    pub fn scheduler_waker(&self) -> SchedulerWaker {
+        self.rt.to_scheduler_rx.waker()
     }
 
     /// Start the shared worker pool with a processor supplied by an external
@@ -591,7 +714,12 @@ pub fn register_boundary_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ModelConfig>()?;
     m.add_class::<MetricsConfig>()?;
     m.add_class::<Http2Config>()?;
+    m.add_class::<TlsConfig>()?;
+    m.add_class::<TlsClientAuth>()?;
+    m.add_class::<PlaintextListenerRoutes>()?;
     m.add_class::<RequestLogConfig>()?;
+    m.add_class::<RuntimeLoggingConfig>()?;
+    m.add_class::<RequestDump>()?;
     m.add_class::<ServerArgs>()?;
     m.add_class::<MmFamily>()?;
     m.add_class::<MmResample>()?;

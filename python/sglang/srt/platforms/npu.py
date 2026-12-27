@@ -74,10 +74,26 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,
+        supported_speculative_algorithms=frozenset(
+            {
+                "EAGLE",
+                "EAGLE3",
+                "STANDALONE",
+                "FROZEN_KV_MTP",
+                "NGRAM",
+                "DFLASH",
+                "DSPARK",
+            }
+        ),
     )
 
     def get_default_attention_backend(self) -> str:
         return "ascend"
+
+    def get_dsv4_model_ops(self):
+        from sglang.srt.hardware_backend.npu.dsv4 import model_ops
+
+        return model_ops
 
     def get_dispatch_key_name(self) -> str:
         return "npu"

@@ -7,6 +7,7 @@ import unittest
 from collections import defaultdict
 from types import SimpleNamespace
 from unittest import mock
+from unittest.mock import patch
 
 import numpy as np
 
@@ -20,7 +21,6 @@ from sglang.srt.disaggregation.utils import (
     NetworkTransferWaiter,
     record_network_transfer,
 )
-from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -32,7 +32,7 @@ from sglang.srt.mem_cache.kv.alloc.page_usage import Consumer
 from sglang.srt.mem_cache.kv.alloc.signals import TransferRelease, signals_of
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, run_in_child
 from sglang.test.unified_allocator_fixtures import (
     UnifiedGeometry,
     build_unified_bundle,
@@ -131,8 +131,7 @@ class TestNetworkTransferWaiter(CustomTestCase):
 
     def test_each_rank_reduces_one_flag_however_it_lists_the_transfers(self):
         """Ranks may list the same transfers in another order or more than
-        once; the collective must not depend on that: one done flag and one
-        deadline flag per round."""
+        once; the collective must not depend on that: one done flag per round."""
         reduced = []
 
         def reduce(flags, group, op):
@@ -144,7 +143,7 @@ class TestNetworkTransferWaiter(CustomTestCase):
         with mock.patch.object(utils_mod, "all_reduce_flags", reduce):
             for listed in ([a, b, a], [b, a]):
                 waiter(listed)
-        self.assertEqual(reduced, [[1, 1], [1, 1]])
+        self.assertEqual(reduced, [[1], [1]])
 
 
 def _agreeing_rank(rank, path, out):
@@ -178,12 +177,12 @@ class TestWaiterAgreesAcrossRanks(CustomTestCase):
         import os
         import tempfile
 
-        ctx = mp.get_context("spawn")
+        ctx = mp.get_context("fork")
         out = ctx.Queue()
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "store")
             procs = [
-                ctx.Process(target=_agreeing_rank, args=(rank, path, out))
+                ctx.Process(target=run_in_child, args=(_agreeing_rank, rank, path, out))
                 for rank in range(2)
             ]
             for proc in procs:
@@ -212,8 +211,19 @@ class _Clock:
 
 
 class TestWaiterEndsWithTheProtocol(CustomTestCase):
-    """REGRESSION: the wait's own deadline lies past the protocol's, feeds the
-    watchdog until then, and fails together on every rank once it passes."""
+    """REGRESSION: only the transfer, at its protocol's timeout at the latest,
+    ends the wait; until then it feeds the watchdog and warns."""
+
+    def setUp(self):
+        patcher = patch(
+            "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+            return_value=SimpleNamespace(
+                enable_dsa_cache_layer_split=False,
+                enable_cp_tp_group_sharing=False,
+            ),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_a_receive_finishing_after_180_s_within_a_300_s_timeout(self):
         clock = _Clock()
@@ -227,7 +237,6 @@ class TestWaiterEndsWithTheProtocol(CustomTestCase):
             interval=1.0,
         )
         with (
-            envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.override(300),
             mock.patch.object(utils_mod, "time", clock),
             self.assertLogs(utils_mod.logger, level="WARNING") as logs,
         ):
@@ -240,48 +249,27 @@ class TestWaiterEndsWithTheProtocol(CustomTestCase):
         self.assertLessEqual(max(b - a for a, b in zip(beats, beats[1:])), 1.0)
         self.assertGreaterEqual(beats[-1] - start, 179.0)
 
-    def test_a_transfer_that_never_ends_fails_at_the_deadline(self):
+    def test_a_transfer_past_the_old_690_s_deadline_keeps_the_wait(self):
+        """A receive that lands long after the old deadline, still inside its
+        protocol's own timeout, ends the wait; the warnings name its room."""
         clock = _Clock()
         start = clock.now
         beats = []
         waiter = NetworkTransferWaiter(
-            lambda peer: False,
+            lambda peer: clock.now - start >= 1000.0,
             (),
             heartbeat=lambda: beats.append(clock.now),
             interval=1.0,
-            deadline=50.0,
         )
         sender = SimpleNamespace(bootstrap_room=7)
         with (
             mock.patch.object(utils_mod, "time", clock),
-            self.assertRaisesRegex(RuntimeError, r"deadline.*room 7"),
+            self.assertLogs(utils_mod.logger, level="WARNING") as logs,
         ):
             waiter([SimpleNamespace(peer=(sender, 0))])
-        self.assertGreaterEqual(clock.now - start, 50.0)
-        # No heartbeat once the deadline passed: the watchdog sees the stall.
-        self.assertLess(max(beats) - start, 50.0)
-
-    def test_ranks_give_up_in_the_same_round(self):
-        """The deadline is reduced with the done flag: a rank still within
-        its own deadline raises in the round another rank's passed."""
-        clock = _Clock()
-        reduced = []
-
-        def reduce(flags, group, op):
-            reduced.append(list(flags))
-            # The other rank is past its deadline.
-            return [flags[0], 0]
-
-        waiter = NetworkTransferWaiter(
-            lambda peer: False, ("tp",), interval=1.0, deadline=1e9
-        )
-        with (
-            mock.patch.object(utils_mod, "time", clock),
-            mock.patch.object(utils_mod, "all_reduce_flags", reduce),
-            self.assertRaises(RuntimeError),
-        ):
-            waiter([SimpleNamespace(peer="sending")])
-        self.assertEqual(reduced, [[0, 1]])
+        self.assertGreaterEqual(clock.now - start, 1000.0)
+        self.assertGreaterEqual(beats[-1] - start, 999.0)
+        self.assertIn("room 7", logs.output[-1])
 
     def test_a_failed_transfer_worker_ends_the_wait(self):
         """REGRESSION: a Mooncake transfer worker that raises fails its room,
@@ -397,7 +385,7 @@ class TestRankSkewedWaitAfterCompaction(CustomTestCase):
     def test_ranks_whose_backup_ended_apart_enter_the_same_collective(self):
         pending, ended = self._rank(backup_done=False), self._rank(backup_done=True)
         self.assertEqual(pending, ended)
-        self.assertEqual(ended, [[1, 1]])
+        self.assertEqual(ended, [[1]])
 
 
 class _Receiver(CommonKVReceiver):

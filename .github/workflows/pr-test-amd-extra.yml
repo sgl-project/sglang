@@ -244,6 +244,27 @@ jobs:
             -w "/sglang-checkout/test" \
             python3 run_suite.py --hw amd --suite extra-b-test-4-gpu-amd --timeout-per-file 1800 ${{ inputs.continue_on_error == true && '--continue-on-error' || '' }}
 
+  # =============================================== extra-b (8-gpu MI35x) ===============================================
+  extra-b-test-large-8-gpu-amd-mi35x:
+    name: extra-b-test-large-8-gpu-amd-mi35x
+    needs: [call-gate]
+    if: ${{ !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' }}
+    runs-on: linux-mi35x-gpu-8
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/setup-amd-ci
+        with:
+          rocm_version: ${{ inputs.rocm_version || 'rocm10' }}
+
+      - name: Run test
+        timeout-minutes: 75
+        run: |
+          bash scripts/ci/amd/amd_ci_exec.sh -w "/sglang-checkout/test" python3 run_suite.py --hw amd --suite extra-b-test-large-8-gpu-amd-mi35x --timeout-per-file 3600 ${{ inputs.continue_on_error == true && '--continue-on-error' || '' }}
+
   # =============================================== aggregator ====================================================
   # Single fan-in job so branch protection / notifications depend on one job
   # rather than every matrix leg. Fails if any dependent failed or was
@@ -256,6 +277,7 @@ jobs:
         extra-a-test-1-gpu-large-amd,
         extra-a-test-2-gpu-large-amd,
         extra-b-test-4-gpu-amd,
+        extra-b-test-large-8-gpu-amd-mi35x,
       ]
     if: always() && needs.call-gate.outputs.opted-in != 'false'
     runs-on: ubuntu-latest

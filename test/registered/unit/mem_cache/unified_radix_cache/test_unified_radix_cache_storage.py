@@ -21,7 +21,7 @@ from sglang.srt.disaggregation.kv_events import (
     StorageMedium,
 )
 from sglang.srt.environ import envs
-from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -31,7 +31,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
-from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.common import checkpoint_kv_cache, match_kv_cache
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -42,7 +42,6 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.pool_host import PoolEntry
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import CacheTransferPhase
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
@@ -54,7 +53,6 @@ from sglang.srt.multimodal.cache.prefix_identity import (
     MediaCacheSpan,
     MediaPrefixIdentity,
 )
-from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.device import is_pin_memory_available
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.unified_radix_cache.config import (
@@ -77,9 +75,6 @@ from sglang.test.kits.unified_radix_cache.fixtures import (
     node_token_ids,
     write_backup,
 )
-from sglang.test.kits.unified_radix_cache.kv_events import (
-    UnifiedRadixCacheKVEventsFixtures,
-)
 from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
 from sglang.test.kits.unified_radix_cache.storage import (
     AnchorLockOutcomePolicyFixtures,
@@ -92,15 +87,7 @@ from sglang.test.kits.unified_radix_cache.storage import (
 from sglang.test.mem_cache_utils import finish_req
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import FAMILY_OF, window_evictable
-
-
-def _window_hit(req):
-    """The one window's ``Req.window_host_hit_lengths`` entry, read off a
-    stand-in request."""
-    from sglang.srt.managers.req import Req
-
-    return max(Req.window_host_hit_lengths.fget(req).values(), default=0)
-
+from sglang.test.unified_radix_cache_storage_utils import window_hit
 
 register_cuda_ci(est_time=28, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=28, suite="base-b-test-1-gpu-small-amd")
@@ -188,273 +175,6 @@ class TestMediaPrefixHiCacheRoundtrip(UnifiedRadixCacheStorageFixtures, CustomTe
                 for loaded, original in zip(actual, expected, strict=True):
                     self.assertTrue(torch.equal(loaded, original))
                 self.assertEqual(consumer.cache_controller.prefetch_tokens_occupied, 0)
-
-
-class TestUnifiedRadixCacheEagleHiCacheStorageKey(
-    UnifiedRadixCacheStorageFixtures, CustomTestCase
-):
-    cfg = CacheConfig(
-        page_size=4,
-        components=(ComponentType.FULL,),
-        is_eagle=True,
-        kv_size=64,
-        max_context_len=64,
-    )
-
-    def test_l3_prefetch_uses_bigram_radix_key(self):
-        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
-            PrefetchSubmission,
-        )
-        from sglang.srt.mem_cache.utils import get_hash_str
-
-        cache, allocator, _ = build_fixture(self.cfg)
-        cache.enable_storage = True
-        cache.prefetch_threshold = 1
-        tokens = array("q", [1, 2, 3, 4, 5, 6, 7, 8, 9])
-
-        value = allocator.alloc(len(tokens) - 1)
-        self.assertIsNotNone(value)
-        cache.insert(InsertParams(key=RadixKey(tokens), value=value))
-        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(tokens)))
-        leaf = match.last_device_node
-        self.assertTrue(cache.tree_core.is_node_key_bigram(leaf))
-        self.assertEqual(cache.tree_core.get_node_token_ids(leaf), list(tokens))
-        self.assertEqual(len(cache.tree_core.get_hash_values(leaf)), 2)
-
-        class FakeHostPool:
-            def alloc(self, num_tokens):
-                return torch.arange(num_tokens, dtype=torch.int64)
-
-        class FakeCacheController:
-            def __init__(self):
-                self.mem_pool_host = FakeHostPool()
-                self.prefetch_tokens_occupied = 0
-                self.prefetch_args = None
-                self.write_policy = "write_through"
-
-            def prefetch_rate_limited(self):
-                return False
-
-            def get_prefetch_submission(self, rid):
-                return None
-
-            def submit_prefetch(
-                self,
-                handle,
-                prefetch_key,
-                last_hash,
-                prefix_keys,
-                matched_prefix_tokens,
-                pool_transfers,
-                assume_stored=False,
-                *,
-                media_identity=MediaPrefixIdentity(),
-                storage_read_metadata=None,
-            ):
-                self.prefetch_args = (
-                    handle,
-                    prefetch_key,
-                    last_hash,
-                    prefix_keys,
-                    matched_prefix_tokens,
-                    pool_transfers,
-                )
-                return PrefetchSubmission(
-                    operation=mock.Mock(assume_stored=assume_stored)
-                )
-
-        controller = FakeCacheController()
-        cache.cache_controller = controller
-        cache.prefetch_from_storage(
-            CacheRequestHandle("req", 0), cache.root_node_handle(), tokens
-        )
-
-        _, storage_key, _, _, _, _ = controller.prefetch_args
-        self.assertIsInstance(storage_key, RadixKey)
-        self.assertTrue(storage_key.is_bigram)
-        self.assertEqual(len(storage_key), len(tokens) - 1)
-
-        queried_hashes = []
-        running_hash = None
-        for start in range(0, len(storage_key), cache.page_size):
-            running_hash = get_hash_str(
-                storage_key[start : start + cache.page_size], running_hash
-            )
-            queried_hashes.append(running_hash)
-        self.assertEqual(queried_hashes, cache.tree_core.get_hash_values(leaf))
-
-        canonical_hashes = []
-        running_hash = None
-        for start in range(0, len(tokens) - 1, cache.page_size):
-            running_hash = get_hash_str(
-                tokens[start : start + cache.page_size], running_hash
-            )
-            canonical_hashes.append(running_hash)
-        self.assertNotEqual(canonical_hashes, cache.tree_core.get_hash_values(leaf))
-
-    def test_decode_restore_rematch_covers_bigram_prefix(self):
-        from sglang.srt.disaggregation.decode_hicache_mixin import (
-            DecodeHiCacheTransferMixin,
-            DecodePrefixMatch,
-            HiCacheRestoreResult,
-        )
-        from sglang.srt.mem_cache.common import match_kv_cache
-
-        cache, allocator, pool = build_fixture(self.cfg)
-        UnifiedRadixCacheKVEventsFixtures._init_hicache(self, cache)
-        stored = array("q", range(1, 18))
-        value = allocator.alloc(len(stored) - 1)
-        cache.insert(InsertParams(key=RadixKey(stored), value=value))
-        leaf = cache.match_prefix(MatchPrefixParams(key=RadixKey(stored)))
-        UnifiedRadixCacheKVEventsFixtures._backup_node(
-            self, cache, leaf.last_device_node
-        )
-        cache.evict(EvictParams(num_tokens=len(stored) - 1))
-
-        req = Req(
-            rid="decode-eagle-restore",
-            origin_input_text="",
-            origin_input_ids=stored + array("q", range(100, 104)),
-            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
-        )
-        acquire_rows(pool, pool.state, [req])
-        first = match_kv_cache(req, cache, req.origin_input_ids, cow_mamba=False)
-        self.assertEqual((first.device_prefix_len, first.host_hit_length), (0, 16))
-        req.lock = cache.lock(first.last_device_node)
-        decode_req = SimpleNamespace(
-            req=req,
-            prefix_match=DecodePrefixMatch(
-                prefix_indices=cache.prefix_device_indices(req),
-                l2_host_hit_length=first.host_hit_length,
-                l3_storage_hit_length=0,
-                last_device_node=first.last_device_node,
-            ),
-            hicache_restore_status=HiCacheRestoreResult.PENDING,
-            hicache_restore_lock=None,
-        )
-
-        queued = DecodeHiCacheTransferMixin._try_hicache_queue_load_back(
-            SimpleNamespace(tree_cache=cache), decode_req
-        )
-
-        self.assertTrue(queued)
-        self.assertEqual(
-            decode_req.hicache_restore_status, HiCacheRestoreResult.PENDING
-        )
-        self.assertEqual(len(decode_req.hicache_restored_kv_indices), 16)
-        cache.ready_to_load_host_cache()
-        for ack in list(cache.cache_controller.ack_load_queue):
-            ack.finish_event.synchronize()
-        cache.loading_check()
-        cache.unlock(decode_req.hicache_restore_lock)
-        cache.unlock(req.lock)
-        cache.sanity_check()
-
-    def test_buffer_anchor_rematch_preserves_bigram_boundary(self):
-        cache, allocator, _ = self._build_buffer_hicache_fixture(
-            self._make_storage_dir()
-        )
-        pipeline = cache.buffer_pipeline
-        extra_key = "adapter-a"
-        cache_salt = "tenant-a"
-        prefix_tokens = array("q", [1, 2, 3, 4, 5])
-        value = allocator.alloc(len(prefix_tokens) - 1)
-        self.assertIsNotNone(value)
-        key = RadixKey(prefix_tokens, extra_key=extra_key, cache_salt=cache_salt)
-        cache.insert(InsertParams(key=key, value=value))
-        match = cache.match_prefix(MatchPrefixParams(key=key))
-        self.assertEqual(match.device_prefix_len, len(prefix_tokens) - 1)
-        req_id = CacheRequestHandle("bigram-anchor", 0)
-        # What prefetch_from_storage registers for a bigram request anchored
-        # at the matched node: the suffix key starts at the boundary token.
-        cache.ongoing_prefetch[req_id] = _OngoingPrefetch(
-            anchor_node_id=match.last_device_node,
-            prefetch_key=RadixKey(
-                array("q", [prefix_tokens[-1], 6, 7, 8, 9]),
-                extra_key=extra_key,
-                is_bigram=True,
-                cache_salt=cache_salt,
-            ),
-            host_indices=None,
-            operation=None,
-            anchor_lock_params=None,
-            comp_xfers={},
-        )
-        pipeline.set_prefix_ctx(
-            req_id, list(prefix_tokens[:-1]), extra_key=extra_key, cache_salt=cache_salt
-        )
-        lock_ref = node_device_lock_ref(
-            cache, match.last_device_node, ComponentType.FULL
-        )
-        self.assertEqual(
-            pipeline.try_lock_anchor(req_id, remaining_full_tokens=1), ("locked", 4)
-        )
-        self.assertEqual(pipeline.anchor_locks[req_id].node_id, match.last_device_node)
-        self.assertEqual(
-            node_device_lock_ref(cache, match.last_device_node, ComponentType.FULL),
-            lock_ref + 1,
-        )
-        pipeline.release_anchor_lock(req_id)
-        pipeline.pop_prefix_ctx(req_id)
-        cache.ongoing_prefetch.pop(req_id)
-        self.assertEqual(
-            node_device_lock_ref(cache, match.last_device_node, ComponentType.FULL),
-            lock_ref,
-        )
-        cache.sanity_check()
-
-    def test_buffer_backup_snapshot_preserves_raw_bigram_key_and_namespace(self):
-        """The raw N+1 bigram tokens, the bigram flag and the (extra_key,
-        cache_salt) namespace all feed the storage hash, so a snapshot that
-        drops any of them backs the node up under a key no prefetch will find.
-        The snapshot also owns its copy of the key: the backup runs detached
-        from the tree, so a caller mutating it must not reach a later one."""
-        cache, allocator, _ = build_fixture(self.cfg)
-        cache.enable_storage = True
-        tokens = array("q", [1, 2, 3, 4, 5, 6, 7, 8, 9])
-        expected_tokens = tuple(tokens)
-        key = RadixKey(tokens, extra_key="adapter-a", cache_salt="tenant-a")
-        value = allocator.alloc(len(tokens) - 1)
-        self.assertIsNotNone(value)
-        cache.insert(InsertParams(key=key, value=value))
-        leaf_id = cache.match_prefix(MatchPrefixParams(key=key)).last_device_node
-
-        snapshot = cache.tree_core.snapshot_buffer_backup(
-            leaf_id, pass_prefix_keys=True
-        )
-        self.assertIsNotNone(snapshot)
-        self.assertEqual(snapshot.key.token_ids, tokens)
-        self.assertTrue(snapshot.key.is_bigram)
-        self.assertEqual(snapshot.key.extra_key, "adapter-a")
-        self.assertEqual(snapshot.key.cache_salt, "tenant-a")
-        self.assertEqual(snapshot.prefix_keys, [])
-
-        snapshot.key.token_ids[0] = -1
-        fresh_snapshot = cache.tree_core.snapshot_buffer_backup(
-            leaf_id, pass_prefix_keys=True
-        )
-        self.assertEqual(tuple(fresh_snapshot.key.token_ids), expected_tokens)
-
-    def test_sanity_check_reads_buffer_backup_node_id_from_snapshot(self):
-        """A buffer-mode backup entry keeps its node id inside the detached
-        snapshot; sanity_check must read it from there while the write is in
-        flight."""
-        cache, allocator, _ = self._build_buffer_hicache_fixture(
-            self._make_storage_dir()
-        )
-        tokens = array("q", [1, 2, 3, 4, 5, 6, 7, 8, 9])
-        value = allocator.alloc(len(tokens) - 1)
-        self.assertIsNotNone(value)
-        cache.insert(InsertParams(key=RadixKey(tokens), value=value))
-        leaf = cache.match_prefix(
-            MatchPrefixParams(key=RadixKey(tokens))
-        ).last_device_node
-        write_backup(cache, leaf)
-        cache.buffer_pipeline.flush_pending_writes()
-        self.assertTrue(cache.buffer_pipeline.ongoing_write_through)
-        cache.sanity_check()
-        self._drain_buffer_writes(cache)
-        cache.sanity_check()
 
 
 class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
@@ -972,6 +692,335 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
                     self._make_storage_dir(), shared, tail_pages, unpublished
                 )
                 self.assertEqual(hit, len(shared))
+
+    @requires_hicache
+    @requires_swa
+    def test_buffer_only_unpublished_tree_points_defer_their_backup(self):
+        """SGLANG_SWA_UNPUBLISHED_TREE_POINTS: the unpublished chunk's tree
+        insert queues no L3 write; the publishing insert's backup chain stores
+        the interior points' windows, so a cold engine restores a fork there."""
+        page = self.cfg.page_size
+        sw_pages = (self.cfg.sliding_window_size + page - 1) // page
+        wp = sw_pages * page
+        prompt_pages = 7 * sw_pages
+        if 2 * prompt_pages * page > self.cfg.kv_size:
+            self.skipTest("prompt does not fit the device pool")
+        interval = 2 * wp
+        storage_dir = self._make_storage_dir()
+        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
+            storage_dir
+        )
+        cache.tree_core.write_through_threshold = 1
+        prompt = self._make_seq(1, prompt_pages)
+        with (
+            envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
+            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(True),
+            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
+            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
+        ):
+            req, _ = self._make_inflight_req(
+                cache, allocator, req_to_token_pool, prompt, allocated=True
+            )
+            req.extend_end = 5 * wp
+            cache.advance_unpublished_req(req)
+            self.assertEqual(req.kv.cache_protected_len, 2 * interval)
+            self.assertFalse(cache.buffer_pipeline.pending_write_queue)
+            self.assertFalse(cache.buffer_pipeline.inflight_backup_pools)
+            req.extend_end = len(prompt)
+            finish_req(cache, req, len(prompt))
+            self._drain_buffer_writes(cache)
+            cache.sanity_check()
+
+            cold, _, _ = self._build_buffer_hicache_fixture(storage_dir)
+            forked = prompt[: interval + wp // 2] + self._make_seq(90_000, 1)
+            handle = CacheRequestHandle("cold", 0)
+            cold.prefetch_from_storage(
+                handle, cold.root_node_handle(), array("q", forked), None, None
+            )
+            self._run_prefetch_to_completion(cold, handle)
+            cold.sanity_check()
+            self.assertGreaterEqual(
+                match_prefix(cold, forked).device_prefix_len, interval
+            )
+
+    def _l1_only_points_run(
+        self,
+        *,
+        l1_only: bool,
+        unpublished: bool = False,
+        chunked: bool = False,
+        yield_pages: int = 0,
+    ):
+        """Publish a prompt with grid interior points through tail-only L3
+        backups; return (SWA keys stored, cold full-prompt hit, cold fork hit,
+        interval)."""
+        page = self.cfg.page_size
+        sw_pages = (self.cfg.sliding_window_size + page - 1) // page
+        wp = sw_pages * page
+        prompt_pages = 7 * sw_pages
+        if 2 * prompt_pages * page > self.cfg.kv_size:
+            self.skipTest("prompt does not fit the device pool")
+        interval = 2 * wp
+        storage_dir = self._make_storage_dir()
+        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
+            storage_dir
+        )
+        cache.tree_core.write_through_threshold = 1
+        prompt = self._make_seq(1, prompt_pages)
+        with (
+            envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
+            envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.override(l1_only),
+            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(unpublished),
+            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(unpublished),
+            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(0 if chunked else interval),
+        ):
+            req, _ = self._make_inflight_req(
+                cache, allocator, req_to_token_pool, prompt, allocated=True
+            )
+            if unpublished:
+                req.extend_end = 5 * wp
+                cache.advance_unpublished_req(req)
+            if chunked:
+                for chunk_end in range(interval, len(prompt), interval):
+                    req.extend_end = chunk_end
+                    checkpoint_kv_cache(req, cache)
+            if yield_pages:
+                req.extend_end = interval + yield_pages * page
+                with cache.keeping_checkpoint_window():
+                    checkpoint_kv_cache(req, cache)
+            req.extend_end = len(prompt)
+            finish_req(cache, req, len(prompt))
+            self._drain_buffer_writes(cache)
+            cache.sanity_check()
+            swa_pools = [
+                cache.components[slot].pool_name for slot in cache.window_slots()
+            ]
+            stored = sum(
+                len(cache.storage_existence_cache.pool(pool)._entries)
+                for pool in swa_pools
+            )
+
+            def cold_hit(seq):
+                cold, _, _ = self._build_buffer_hicache_fixture(storage_dir)
+                handle = CacheRequestHandle("cold", 0)
+                cold.prefetch_from_storage(
+                    handle, cold.root_node_handle(), array("q", seq), None, None
+                )
+                self._run_prefetch_to_completion(cold, handle)
+                cold.sanity_check()
+                return match_prefix(cold, seq).device_prefix_len
+
+            full = cold_hit(prompt)
+            fork_at = interval + yield_pages * page
+            fork = cold_hit(prompt[: fork_at + wp // 2] + self._make_seq(90_000, 1))
+        return stored, full, fork, interval, len(prompt)
+
+    @requires_hicache
+    def test_buffer_only_l1_only_interior_points_write_no_swa_window(self):
+        """SGLANG_SWA_INTERIOR_POINTS_L1_ONLY: the interior points' nodes back
+        up Full KV but no SWA window, so a cold engine still restores the
+        prompt end but not a fork at an interior point; without the flag the
+        points' windows are stored and the fork restores from L3."""
+        if not self.cfg.has_swa:
+            self.skipTest("needs a sliding window")
+        for unpublished, chunked in ((False, False), (True, False), (False, True)):
+            with self.subTest(unpublished=unpublished, chunked=chunked):
+                base_stored, base_full, base_fork, interval, n = (
+                    self._l1_only_points_run(
+                        l1_only=False, unpublished=unpublished, chunked=chunked
+                    )
+                )
+                l1_stored, l1_full, l1_fork, _, _ = self._l1_only_points_run(
+                    l1_only=True, unpublished=unpublished, chunked=chunked
+                )
+                self.assertLess(l1_stored, base_stored)
+                self.assertEqual(l1_full, base_full)
+                self.assertGreaterEqual(base_fork, interval)
+                self.assertLess(l1_fork, interval)
+        page = self.cfg.page_size
+        sw_pages = (self.cfg.sliding_window_size + page - 1) // page
+        yield_pages = max(1, sw_pages // 2)
+        _, kept_full, kept_fork, interval, _ = self._l1_only_points_run(
+            l1_only=True, yield_pages=yield_pages
+        )
+        self.assertEqual(kept_full, base_full)
+        self.assertGreaterEqual(kept_fork, interval + yield_pages * page)
+
+    @requires_hicache
+    def test_buffer_only_keeping_checkpoint_window_backs_up_preceding_l1_only_point(
+        self,
+    ):
+        """Yielding less than one sliding window past a device-only interior
+        point under keeping_checkpoint_window() must also back up the SWA pages
+        before that point so cold restore reaches the yield point."""
+        if not self.cfg.has_swa:
+            self.skipTest("needs a sliding window")
+        page = self.cfg.page_size
+        sw_pages = (self.cfg.sliding_window_size + page - 1) // page
+        if sw_pages < 2:
+            self.skipTest("needs sliding window >= 2 pages for sub-window yield")
+        wp = sw_pages * page
+        prompt_pages = 7 * sw_pages
+        if 2 * prompt_pages * page > self.cfg.kv_size:
+            self.skipTest("prompt does not fit the device pool")
+        interval = 2 * wp
+        yield_end = interval + (sw_pages // 2) * page
+        prompt = self._make_seq(1, prompt_pages)
+        for prior_backed_up in (False, True):
+            with self.subTest(prior_backed_up=prior_backed_up):
+                storage_dir = self._make_storage_dir()
+                cache, allocator, req_to_token_pool = (
+                    self._build_buffer_hicache_fixture(storage_dir)
+                )
+                cache.tree_core.write_through_threshold = 1
+                with (
+                    envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
+                    envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.override(True),
+                    envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(
+                        not prior_backed_up
+                    ),
+                    envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(not prior_backed_up),
+                    envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(
+                        0 if prior_backed_up else interval
+                    ),
+                ):
+                    req, _ = self._make_inflight_req(
+                        cache, allocator, req_to_token_pool, prompt, allocated=True
+                    )
+                    if prior_backed_up:
+                        # Prior mid-prompt chunk checkpoint backed up P Full-only.
+                        req.extend_end = interval
+                        checkpoint_kv_cache(req, cache)
+                        self._drain_buffer_writes(cache)
+                    else:
+                        # Unpublished prefill inserted P as L1-only and deferred backup.
+                        req.extend_end = interval + page
+                        cache.advance_unpublished_req(req)
+                    # Yield < 1 sliding window past P under keeping_checkpoint_window().
+                    req.extend_end = yield_end
+                    with cache.keeping_checkpoint_window():
+                        checkpoint_kv_cache(req, cache)
+                    self._drain_buffer_writes(cache)
+                    cache.sanity_check()
+
+                    cold, _, _ = self._build_buffer_hicache_fixture(storage_dir)
+                    handle = CacheRequestHandle("cold", 0)
+                    cold.prefetch_from_storage(
+                        handle,
+                        cold.root_node_handle(),
+                        array("q", prompt[:yield_end]),
+                        None,
+                        None,
+                    )
+                    self._run_prefetch_to_completion(cold, handle)
+                    cold.sanity_check()
+                    self.assertEqual(
+                        match_prefix(cold, prompt[:yield_end]).device_prefix_len,
+                        yield_end,
+                    )
+
+    @requires_hicache
+    def test_buffer_only_keeping_checkpoint_window_sub_page_yield(self):
+        """When another request already published the prompt with L1-only
+        interior points, a yield less than one page past an interior point
+        inserts only in the interior-point loop; keeping_checkpoint_window()
+        must still unmark and back up that point's SWA window."""
+        if not self.cfg.has_swa:
+            self.skipTest("needs a sliding window")
+        page = self.cfg.page_size
+        if page < 2:
+            self.skipTest("needs page_size >= 2 for sub-page yield")
+        sw_pages = (self.cfg.sliding_window_size + page - 1) // page
+        wp = sw_pages * page
+        prompt_pages = 7 * sw_pages
+        if 3 * prompt_pages * page > self.cfg.kv_size:
+            self.skipTest("prompt does not fit two requests in the device pool")
+        interval = 2 * wp
+        point = 2 * interval
+        yield_end = point + page // 2
+        prompt = self._make_seq(1, prompt_pages)
+        storage_dir = self._make_storage_dir()
+        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
+            storage_dir
+        )
+        cache.tree_core.write_through_threshold = 1
+        with (
+            envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
+            envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.override(True),
+            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
+        ):
+            # Request A publishes the full prompt, marking interior points L1-only.
+            req_a, _ = self._make_inflight_req(
+                cache, allocator, req_to_token_pool, prompt, allocated=True
+            )
+            req_a.extend_end = len(prompt)
+            finish_req(cache, req_a, len(prompt))
+            self._drain_buffer_writes(cache)
+            marked_before = len(cache._l1_only_nodes)
+            self.assertGreaterEqual(marked_before, 2)
+
+            # Request B yields < 1 page past `point` under keeping_checkpoint_window().
+            req_b, _ = self._make_inflight_req(
+                cache, allocator, req_to_token_pool, prompt, allocated=True
+            )
+            req_b.extend_end = yield_end
+            with cache.keeping_checkpoint_window():
+                checkpoint_kv_cache(req_b, cache)
+            self._drain_buffer_writes(cache)
+            cache.sanity_check()
+            self.assertEqual(len(cache._l1_only_nodes), marked_before - 1)
+
+            cold, _, _ = self._build_buffer_hicache_fixture(storage_dir)
+            handle = CacheRequestHandle("cold", 0)
+            fork = prompt[: point + page] + self._make_seq(90_000, 1)
+            cold.prefetch_from_storage(
+                handle, cold.root_node_handle(), array("q", fork), None, None
+            )
+            self._run_prefetch_to_completion(cold, handle)
+            cold.sanity_check()
+            self.assertGreaterEqual(match_prefix(cold, fork).device_prefix_len, point)
+
+    @requires_hicache
+    @requires_swa
+    def test_buffer_only_unpublished_tree_points_unaligned_prompt_reaches_l3(self):
+        page = self.cfg.page_size
+        if page == 1:
+            self.skipTest("needs a partial last page")
+        sw_pages = (self.cfg.sliding_window_size + page - 1) // page
+        wp = sw_pages * page
+        interval = 2 * wp
+        aligned = 2 * interval
+        if 2 * (aligned + page) > self.cfg.kv_size:
+            self.skipTest("prompt does not fit the device pool")
+        storage_dir = self._make_storage_dir()
+        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
+            storage_dir
+        )
+        cache.tree_core.write_through_threshold = 1
+        prompt = self._make_seq(1, aligned // page) + [90_001]
+        with (
+            envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
+            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(True),
+            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
+            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
+        ):
+            req, _ = self._make_inflight_req(
+                cache, allocator, req_to_token_pool, prompt, allocated=True
+            )
+            req.extend_end = len(prompt)
+            cache.advance_unpublished_req(req)
+            finish_req(cache, req, len(prompt))
+            self._drain_buffer_writes(cache)
+            cache.sanity_check()
+
+            cold, _, _ = self._build_buffer_hicache_fixture(storage_dir)
+            handle = CacheRequestHandle("cold", 0)
+            cold.prefetch_from_storage(
+                handle, cold.root_node_handle(), array("q", prompt), None, None
+            )
+            self._run_prefetch_to_completion(cold, handle)
+            cold.sanity_check()
+            self.assertEqual(match_prefix(cold, prompt).device_prefix_len, aligned)
 
     @requires_hicache
     def test_buffer_only_write_path_roundtrip(self):
@@ -2205,7 +2254,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
             kv=ReqKvInfo(cache_protected_len=0),
         )
         self.assertTrue(cons.buffer_pipeline.prepare_staged_prefetch(req))
-        surfaced_swa_hit = _window_hit(req)
+        surfaced_swa_hit = window_hit(req)
         reserved = (
             max(extend_need - window, 0)
             + min(extend_need + max_new, window)
@@ -2362,7 +2411,9 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         """The admission lock must cover every window row a staged repair keeps,
         even when the FULL match ends inside a longer node: the reclaim the
         admission runs before the load may not strip those rows."""
-        from sglang.srt.managers.schedule_policy import PrefillAdder
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            PrefillAdder,
+        )
         from sglang.srt.mem_cache.base_prefix_cache import InitLoadBackParams
 
         page_size = self.cfg.page_size
@@ -2722,7 +2773,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         self.assertEqual(
             (
                 req.host_hit_length,
-                _window_hit(req),
+                window_hit(req),
             ),
             (0, 0),
         )
