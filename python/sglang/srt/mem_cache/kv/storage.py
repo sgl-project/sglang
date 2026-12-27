@@ -120,10 +120,92 @@ def _consumer(receive: bool) -> Consumer:
     return Consumer.NETWORK_RECEIVE if receive else Consumer.FORWARD
 
 
+class RankKVPools(msgspec.Struct, frozen=True, kw_only=True):
+    """Physical KV pools and request tables allocated across one rank's target
+    and draft runners, bound once after pool allocation."""
+
+    target_kv_pool: Any = None
+    # (pool, loc_space_scale) for post-capture drafts with a distinct backing_owner.
+    post_capture_draft_pools: Tuple[Tuple[Any, int], ...] = ()
+    standalone_draft_kv_pools: Tuple[Any, ...] = ()
+    req_to_token_pools: Tuple[Any, ...] = ()
+
+    @classmethod
+    def from_runners(
+        cls,
+        target_runner,
+        draft_runners: Sequence[Any] = (),
+    ) -> RankKVPools:
+        target_pool = target_runner.token_to_kv_pool
+        seen_owners: set[int] = set()
+        if target_pool is not None and target_pool.post_capture_active:
+            seen_owners.add(id(target_pool.backing_owner))
+
+        post_capture_draft_pools: List[Tuple[Any, int]] = []
+        standalone_draft_kv_pools: List[Any] = []
+        seen_standalone: set[int] = set()
+        for runner in draft_runners:
+            draft_pool = runner.token_to_kv_pool
+            if draft_pool is None:
+                continue
+            if draft_pool.post_capture_active:
+                owner_id = id(draft_pool.backing_owner)
+                if owner_id not in seen_owners:
+                    seen_owners.add(owner_id)
+                    post_capture_draft_pools.append(
+                        (draft_pool, runner.kv_cache_configurator.loc_space_scale)
+                    )
+            if (
+                runner.owns_kv_pool
+                and not runner.runner_ids.is_fused_draft
+                and id(draft_pool) not in seen_standalone
+            ):
+                seen_standalone.add(id(draft_pool))
+                standalone_draft_kv_pools.append(draft_pool)
+
+        req_to_token_pools: List[Any] = []
+        seen_req_pools: set[int] = set()
+        for runner in (target_runner, *draft_runners):
+            req_pool = runner.req_to_token_pool
+            if req_pool is not None and id(req_pool) not in seen_req_pools:
+                seen_req_pools.add(id(req_pool))
+                req_to_token_pools.append(req_pool)
+
+        return cls(
+            target_kv_pool=target_pool,
+            post_capture_draft_pools=tuple(post_capture_draft_pools),
+            standalone_draft_kv_pools=tuple(standalone_draft_kv_pools),
+            req_to_token_pools=tuple(req_to_token_pools),
+        )
+
+    def post_capture_kv_pools(self) -> Tuple[Any, ...]:
+        pools = []
+        if self.target_kv_pool is not None and self.target_kv_pool.post_capture_active:
+            pools.append(self.target_kv_pool)
+        pools.extend(pool for pool, _ in self.post_capture_draft_pools)
+        return tuple(pools)
+
+    def post_capture_state_req_pools(self) -> Tuple[Any, ...]:
+        from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
+
+        pools, seen = [], set()
+        for req_pool in self.req_to_token_pools:
+            backing = getattr(req_pool, "mamba_backing", None)
+            if isinstance(backing, SlotStateVmmOwner) and id(backing) not in seen:
+                seen.add(id(backing))
+                pools.append(req_pool)
+        return tuple(pools)
+
+
 class KVStorage:
     """The plan's sub-pools over one unified buffer, their views and the chain
     allocator that hands out their ids. Token KV views and layer indices come
     from the KV pool's router, the state view from the allocator's state."""
+
+    rank_pools: RankKVPools = RankKVPools()
+
+    def bind_rank_pools(self, target_runner, draft_runners: Sequence[Any] = ()) -> None:
+        self.rank_pools = RankKVPools.from_runners(target_runner, draft_runners)
 
     def __init__(
         self,

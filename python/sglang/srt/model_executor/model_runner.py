@@ -529,8 +529,6 @@ class ModelRunner:
         self.sampling_params_pool: Optional[SamplingParamsPool] = None
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.token_to_kv_pool: Optional[KVCache] = None
-        self.mtp_draft_device_pools = ()
-        self.mtp_draft_mamba_pools = ()
         self.is_hybrid_swa = model_config.is_hybrid_swa
         self.is_hybrid_swa_compress = model_config.is_hybrid_swa_compress
         self.use_mla_backend = self.model_config.attention_arch == AttentionArch.MLA
@@ -1409,8 +1407,12 @@ class ModelRunner:
                 size,
             )
 
-    def post_capture_resize_kv_pool(self, *, draft_runners=()):
-        resize = compute_post_capture_kv_resize(self, draft_runners=draft_runners)
+    def post_capture_resize_kv_pool(self, *, kv_storage, extra_canary_managers=()):
+        resize = compute_post_capture_kv_resize(
+            self,
+            kv_storage=kv_storage,
+            extra_canary_managers=extra_canary_managers,
+        )
         self.max_total_num_tokens = resize.max_total_num_tokens
         if self.is_hybrid_swa:
             self.full_max_total_num_tokens = resize.full_max_total_num_tokens

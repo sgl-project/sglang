@@ -1397,18 +1397,36 @@ class Scheduler(
     def init_memory_pools(self):
         """Allocate KV cache pools for target and draft workers."""
         self.init_target_memory_pool()
-        # Lands the retraction backend on the disagg bag before the draft
-        # worker's HiCache plan reads it.
-        kv_cache_builder.resolve_decode_retraction_backup(tp_worker=self.tp_worker)
+        pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
         if self.draft_worker is not None:
-            pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
             self.draft_worker.alloc_memory_pool(
                 memory_pool_config=self.tp_worker.model_runner.memory_pool_config,
                 req_to_token_pool=pool,
                 token_to_kv_pool_allocator=allocator,
                 sampling_params_pool=sampling_params_pool,
             )
+        self.kv_storage = kv_storage_of(pool, allocator)
+        self.kv_storage.bind_rank_pools(
+            self.tp_worker.model_runner,
+            (
+                self.draft_worker.draft_model_runners()
+                if self.draft_worker is not None
+                else ()
+            ),
+        )
+        # Lands the retraction backend on the disagg bag before the draft
+        # worker's HiCache plan and CPU-retraction registration read it.
+        kv_cache_builder.resolve_decode_retraction_backup(tp_worker=self.tp_worker)
+        if self.draft_worker is not None:
             self.draft_worker.init_hicache_draft_plan()
+            draft_kv_ring = self.draft_worker.draft_kv_ring
+            kv_cache_builder.register_cpu_retraction_draft_pools(
+                allocator=allocator,
+                kv_storage=self.kv_storage,
+                exclude_pools=(
+                    (draft_kv_ring.pool,) if draft_kv_ring is not None else ()
+                ),
+            )
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
@@ -1509,13 +1527,25 @@ class Scheduler(
                 measure_post_capture_transient(self)
         if model_runner.token_to_kv_pool.post_capture_active:
             tic = time.perf_counter()
-            model_runner.post_capture_resize_kv_pool(
-                draft_runners=(
-                    self.draft_worker.draft_model_runners()
-                    if self.draft_worker is not None
-                    else ()
-                )
+            draft_runners = (
+                self.draft_worker.draft_model_runners()
+                if self.draft_worker is not None
+                else ()
             )
+            model_runner.post_capture_resize_kv_pool(
+                kv_storage=self.kv_storage,
+                extra_canary_managers=tuple(
+                    runner.canary_manager
+                    for runner in draft_runners
+                    if runner.canary_manager is not None
+                ),
+            )
+            from sglang.srt.kernel_plugins.nvidia.binding import (
+                refresh_megakernel_pool_view,
+            )
+
+            for runner in (model_runner, *draft_runners):
+                refresh_megakernel_pool_view(runner.model)
             self.kv_cache_allocation_time += time.perf_counter() - tic
         kv_cache_builder.agree_on_stage_request_capacity(tp_worker=self.tp_worker)
 
@@ -2029,7 +2059,9 @@ class Scheduler(
             if get_spec().speculative_dflash_draft_kv_ring:
                 draft_kv_ring = self.draft_worker.draft_kv_ring
             else:
-                draft_token_to_kv_pool = self.draft_worker.primary_draft_kv_pool
+                draft_token_to_kv_pool = next(
+                    iter(self.kv_storage.rank_pools.standalone_draft_kv_pools), None
+                )
             corrector_context = getattr(self.draft_worker, "corrector_context", None)
             corrector_on_wire = getattr(self.draft_worker, "has_corrector", False)
 
@@ -3325,6 +3357,7 @@ class Scheduler(
             memory_saver_adapter=self.memory_saver_adapter,
             flush_cache=self.flush_cache,
             is_fully_idle=self.is_fully_idle,
+            kv_storage=self.kv_storage,
             scheduler=self,
             metrics_collector=self.metrics_collector,
         )

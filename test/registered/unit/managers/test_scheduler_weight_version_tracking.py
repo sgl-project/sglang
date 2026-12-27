@@ -30,6 +30,7 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
     _WeightUpdateSession,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.kv.storage import RankKVPools
 from sglang.srt.mem_cache.kv_weight_version_tracker import (
     KvWeightVersionRecord,
     KvWeightVersionTracker,
@@ -209,6 +210,12 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         self.recorded = []
 
     def _build_manager(self, target, draft):
+        req_pools = tuple(
+            req_pool
+            for runner in (target, draft)
+            if runner is not None
+            and (req_pool := getattr(runner, "req_to_token_pool", None)) is not None
+        )
         return SchedulerWeightUpdaterManager(
             tp_worker=SimpleNamespace(
                 model_runner=target,
@@ -227,6 +234,9 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
             memory_saver_adapter=None,
             flush_cache=lambda **kwargs: True,
             is_fully_idle=lambda **kwargs: True,
+            kv_storage=SimpleNamespace(
+                rank_pools=RankKVPools(req_to_token_pools=req_pools)
+            ),
             scheduler=SimpleNamespace(
                 record_weight_version_change=lambda new_version: self.recorded.append(
                     new_version

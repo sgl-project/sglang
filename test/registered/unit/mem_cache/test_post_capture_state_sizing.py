@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.mem_cache import state_vmm_backing
+from sglang.srt.mem_cache.kv.storage import RankKVPools
 from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
 from sglang.srt.model_executor.model_runner_components import kv_pool_runtime
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -131,14 +132,19 @@ class TestPostCaptureStateSizing(CustomTestCase):
         ):
             backing = SlotStateVmmOwner(device="cuda:0", reserved_slots=16)
         target = SimpleNamespace(
-            req_to_token_pool=SimpleNamespace(mamba_backing=backing)
+            token_to_kv_pool=None,
+            req_to_token_pool=SimpleNamespace(mamba_backing=backing),
         )
-        sharing_draft = SimpleNamespace(req_to_token_pool=target.req_to_token_pool)
-        no_state = SimpleNamespace(req_to_token_pool=SimpleNamespace())
-        pools = kv_pool_runtime._post_capture_state_pools(
+        sharing_draft = SimpleNamespace(
+            token_to_kv_pool=None, req_to_token_pool=target.req_to_token_pool
+        )
+        no_state = SimpleNamespace(
+            token_to_kv_pool=None, req_to_token_pool=SimpleNamespace()
+        )
+        pools = RankKVPools.from_runners(
             target, (sharing_draft, no_state)
-        )
-        self.assertEqual(pools, [target.req_to_token_pool])
+        ).post_capture_state_req_pools()
+        self.assertEqual(pools, (target.req_to_token_pool,))
 
 
 if __name__ == "__main__":

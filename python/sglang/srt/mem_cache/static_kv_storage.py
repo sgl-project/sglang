@@ -12,7 +12,17 @@ entries each static pool family registers. All of it goes when those pools do.
 from __future__ import annotations
 
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import msgspec
 import torch
@@ -39,7 +49,12 @@ from sglang.srt.mem_cache.kv.plan import (
 )
 from sglang.srt.mem_cache.kv.requests import RowResets
 from sglang.srt.mem_cache.kv.state_storage import StateSlotsExhausted
-from sglang.srt.mem_cache.kv.storage import ResumeUnits, SubPoolUsage, window_tail_len
+from sglang.srt.mem_cache.kv.storage import (
+    RankKVPools,
+    ResumeUnits,
+    SubPoolUsage,
+    window_tail_len,
+)
 from sglang.srt.utils import is_npu
 
 # The static pools' one window pool: `BaseSWAKVPool.WINDOW_SUB_POOL`.
@@ -140,6 +155,10 @@ class StaticKVStorage:
     # Static pools are not divided into sub-pools: the KV pool answers as the
     # owner, and each state entry it registers under a key of its own.
     owner = "kv"
+    rank_pools: RankKVPools = RankKVPools()
+
+    def bind_rank_pools(self, target_runner, draft_runners: Sequence[Any] = ()) -> None:
+        self.rank_pools = RankKVPools.from_runners(target_runner, draft_runners)
 
     def __init__(
         self,
@@ -196,6 +215,7 @@ class StaticKVStorage:
         self._window_retention = other._window_retention
         # The rows index the same allocator state: a pending reset survives the swap.
         self._row_resets = other._row_resets
+        self.rank_pools = other.rank_pools
         self.bind_transfer_draft(
             other._draft_token_to_kv_pool, other._num_hidden_layers
         )

@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.mem_cache.kv.storage import RankKVPools
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -97,17 +98,23 @@ class TestCanaryHeadroom(CustomTestCase):
             ),
             patch.object(kv_pool_runtime, "mm_runtime_reservation_gb", return_value=1),
         ):
+            draft_runners = tuple(
+                SimpleNamespace(
+                    canary_manager=m,
+                    token_to_kv_pool=p,
+                    owns_kv_pool=p is not pool,
+                    runner_ids=SimpleNamespace(is_fused_draft=False),
+                    kv_cache_configurator=SimpleNamespace(loc_space_scale=1),
+                    req_to_token_pool=SimpleNamespace(),
+                )
+                for m, p in zip(drafts, draft_pools)
+            )
             resize = kv_pool_runtime.compute_post_capture_kv_resize(
                 runner,
-                draft_runners=tuple(
-                    SimpleNamespace(
-                        canary_manager=m,
-                        token_to_kv_pool=p,
-                        kv_cache_configurator=SimpleNamespace(loc_space_scale=1),
-                        req_to_token_pool=SimpleNamespace(),
-                    )
-                    for m, p in zip(drafts, draft_pools)
+                kv_storage=SimpleNamespace(
+                    rank_pools=RankKVPools.from_runners(runner, draft_runners)
                 ),
+                extra_canary_managers=drafts,
             )
         pool.finalize_backing.assert_called_once_with(config)
         runner.token_to_kv_pool_allocator.resize.assert_called_once_with(config)
