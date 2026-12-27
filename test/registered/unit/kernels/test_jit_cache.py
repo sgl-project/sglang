@@ -657,7 +657,7 @@ def test_dsa_paged_mqa_cache_tracks_kernel_source(tmp_path, monkeypatch):
     for name in ("torch", "cutlass", "cutlass.cute", "cutlass.utils", "tvm_ffi"):
         monkeypatch.setitem(sys.modules, name, Mock(__version__="test"))
     kernel = "sglang.kernels.ops.attention.dsa.cutedsl_fp8_paged_mqa_logits"
-    runner = KERNEL_PATH.parent / "ops/attention/dsa/cutedsl_paged_mqa_logits.py"
+    runner = KERNEL_PATH.parent / "ops/attention/dsa/cutedsl_paged_mqa_logits_runner.py"
 
     def cache_path(directory, kernel_source="v1", runner_suffix=""):
         directory.mkdir()
