@@ -91,6 +91,12 @@ _H26_ABSORB_STREAM = os.environ.get("SGLANG_OPT_H26_ABSORB_STREAM", "0").strip()
     "0",
 )
 _H26_STREAMS = None
+# SGLANG_OPT_H143_DQSTREAM=1 (H143): on the H26 ABSORB_STREAM decode path, when this layer runs no indexer (the
+# draft's decode steps reuse the extend's top-k), capture the q chain (q_b, w_kc bmm, FP8 cast) on the current
+# stream instead of forking it onto abs_s and joining back: there is nothing to overlap it with, and the fork/join
+# costs a non-PDL launch hop at q_b and a join hop at the attention. The KV write stays on kv_s. Same kernels,
+# same inputs, same order on each tensor: bitwise.
+_H143_DQSTREAM = os.environ.get("SGLANG_OPT_H143_DQSTREAM", "0").strip() not in ("", "0")
 _H26_PRELAUNCH = os.environ.get("SGLANG_OPT_H26_PRELAUNCH", "0").strip() not in ("", "0") and os.environ.get(
     "SGLANG_OPT_H26_DSA_SCHED", "0"
 ).strip() not in ("", "0")
@@ -638,7 +644,8 @@ class DeepseekMLAForwardMixin:
                     h26_fork.record(current_stream)
                 if not self.dsa_decode_absorb_under_indexer:
                     k_nope = k_nope.unsqueeze(1)
-                if self.should_run_indexer(prev_topk_indices):
+                h143_ran_idx = self.should_run_indexer(prev_topk_indices)
+                if h143_ran_idx:
                     topk_indices = self.run_mla_indexer(
                         hidden_states, q_lora, positions, forward_batch
                     )
@@ -669,6 +676,8 @@ class DeepseekMLAForwardMixin:
                             k_pe_kv,
                         )
                         self._kv_cache_saved_early = True
+                    if _H143_DQSTREAM and not h143_ran_idx:
+                        abs_s = current_stream
                     with torch.cuda.stream(abs_s):
                         q = self.q_b_proj_forward(q)
                         q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
@@ -687,7 +696,8 @@ class DeepseekMLAForwardMixin:
                             )
                             q_fp8.copy_(q_nope_out_alt)
                             q_nope_out_alt = q_fp8
-                    current_stream.wait_stream(abs_s)
+                    if abs_s is not current_stream:
+                        current_stream.wait_stream(abs_s)
                     current_stream.wait_stream(kv_s)
                     if h89_kvn_ev is not None:
                         current_stream.wait_stream(self.alt_stream)
