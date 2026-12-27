@@ -5,17 +5,17 @@ from typing import Optional
 
 import torch
 
-from sglang.jit_kernel.kv_canary.consts import (
+from sglang.kernels.ops.kv_canary.consts import (
     RealKvHashMode,
 )
-from sglang.jit_kernel.kv_canary.verify import (
+from sglang.kernels.ops.kv_canary.verify import (
     CanaryLaunchTag,
     RealKvSource,
     VerifyOrWriteContext,
     VerifyPlan,
     launch_canary_verify_kernel,
 )
-from sglang.jit_kernel.kv_canary.write import (
+from sglang.kernels.ops.kv_canary.write import (
     WritePlan,
     launch_canary_write_kernel,
 )
@@ -51,7 +51,7 @@ class CanaryEndpoint:
         violation_log: ViolationLog,
         real_kv_hash_mode: RealKvHashMode,
     ) -> None:
-        if _is_sweep_tag(self.kernel_kind):
+        if is_sweep_tag(self.kernel_kind):
             raise NotImplementedError(
                 f"kv-canary: launch_per_forward not supported on sweep endpoint {self.kernel_kind.name}"
             )
@@ -96,7 +96,7 @@ class CanaryEndpoint:
         violation_log: ViolationLog,
         real_kv_hash_mode: RealKvHashMode,
     ) -> None:
-        if not _is_sweep_tag(self.kernel_kind):
+        if not is_sweep_tag(self.kernel_kind):
             raise NotImplementedError(
                 f"kv-canary: launch_sweep not supported on non-sweep endpoint {self.kernel_kind.name}"
             )
@@ -129,7 +129,7 @@ class CanaryEndpoint:
         )
 
 
-def _is_sweep_tag(tag: CanaryLaunchTag) -> bool:
+def is_sweep_tag(tag: CanaryLaunchTag) -> bool:
     return tag in (
         CanaryLaunchTag.SWEEP_K_FULL,
         CanaryLaunchTag.SWEEP_V_FULL,

@@ -1,43 +1,58 @@
 """Per-forward-call control context.
 
-Owns ``ForwardContext`` — a frozen dataclass holding control configs the model
-layer reads at depth via ``get_forward_context()``. The only mandatory field
-today is ``attn_backend``; pool refs are derived from ``attn_backend.*``
-(every backend caches them at ``__init__``), so a published ``ForwardContext``
+Owns ForwardContext — a frozen dataclass holding control configs the model
+layer reads at depth via get_forward_context(). The only mandatory field
+today is attn_backend; pool refs are derived from attn_backend.*
+(every backend caches them at __init__), so a published ForwardContext
 is enough to resolve the active pools without a separate global.
+The active batch lends its MoE bound getter so late preparation and TBO child
+selection stay visible without retaining a parent tensor snapshot.
 
-``ModelRunner._forward_raw`` publishes a fresh ``ForwardContext`` for the
-duration of each forward; callers that need a per-call override (PDmux
-per-stream backend, frozen-KV MTP draft loop, TBO per-child dispatch) use
-``dataclasses.replace`` and wrap the override scope with ``forward_context()``.
+ModelRunner._forward_raw publishes a fresh ForwardContext for the
+duration of each forward; callers that need a per-call override (frozen-KV
+MTP draft loop, TBO per-child dispatch) use dataclasses.replace and wrap the
+override scope with forward_context().
 
-Distinct from ``sglang.srt.compilation.piecewise_context_manager.ForwardContext``,
+Distinct from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.TcPiecewiseForwardContext,
 which collects compilation-time refs for the piecewise CUDA graph backend.
 
-Concurrency: ``_current`` is a plain module-level global, not thread-local.
-This matches the ``global_server_args`` precedent and is safe because each
+Concurrency: _current is a plain module-level global, not thread-local.
+This matches the global_server_args precedent and is safe because each
 forward runs synchronously on a single Python thread per worker process. If
-worker threads ever share a process, migrate to ``contextvars.ContextVar``.
+worker threads ever share a process, migrate to contextvars.ContextVar.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Callable, Optional
 
 if TYPE_CHECKING:
+    import torch
+
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+    from sglang.srt.mem_cache.kv.router import KVLayerRouter
     from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
 @dataclass(frozen=True, slots=True)
 class ForwardContext:
-    """Per-forward-call control configs. Read via ``get_forward_context()``;
+    """Per-forward-call control configs. Read via get_forward_context();
     extend by adding fields here. Frozen so accidental mutation raises at
-    write time — use ``dataclasses.replace`` for per-call overrides."""
+    write time — use dataclasses.replace for per-call overrides."""
 
     attn_backend: AttentionBackend
+    # Resolve after batch preparation; captured calls retain the static buffer.
+    moe_num_token_non_padded: Optional[Callable[[], Optional[torch.Tensor]]] = None
+    # Real rows per DP rank when the MoE input is a MAX_LEN DP gather; same
+    # resolution rule as moe_num_token_non_padded.
+    moe_dp_real_rows: Optional[Callable[[], Optional[torch.Tensor]]] = None
+    # A TBO child's rows within its parent batch; None outside a TBO child.
+    tbo_parent_token_range: Optional[tuple[int, int]] = None
+    # This DP rank's first parent row when the child's MoE sees gathered rows.
+    tbo_parent_dp_offset: Optional[int] = None
 
 
 _current: Optional[ForwardContext] = None
@@ -45,7 +60,7 @@ _current: Optional[ForwardContext] = None
 
 def set_forward_context(ctx: Optional[ForwardContext]) -> Optional[ForwardContext]:
     """Set the active context; return the previous one for explicit
-    save/restore. Prefer the ``forward_context()`` context manager."""
+    save/restore. Prefer the forward_context() context manager."""
     global _current
     prev, _current = _current, ctx
     return prev
@@ -71,12 +86,31 @@ def get_token_to_kv_pool() -> KVCache:
     return get_attn_backend().token_to_kv_pool
 
 
+def get_kv_layers() -> KVLayerRouter:
+    """The active pool's per-layer KV, as its layer router hands it out."""
+    return get_token_to_kv_pool().layer_router
+
+
 def get_req_to_token_pool() -> ReqToTokenPool:
     return get_attn_backend().req_to_token_pool
 
 
 @contextmanager
-def forward_context(ctx: ForwardContext):
+def forward_context(
+    ctx: ForwardContext, *, forward_batch: Optional[ForwardBatch] = None
+):
+    if forward_batch is not None:
+        ctx = replace(
+            ctx,
+            moe_num_token_non_padded=forward_batch.moe_num_token_non_padded,
+            moe_dp_real_rows=forward_batch.moe_dp_real_rows,
+        )
+    elif ctx.moe_num_token_non_padded is None and _current is not None:
+        ctx = replace(
+            ctx,
+            moe_num_token_non_padded=_current.moe_num_token_non_padded,
+            moe_dp_real_rows=_current.moe_dp_real_rows,
+        )
     prev = set_forward_context(ctx)
     try:
         yield

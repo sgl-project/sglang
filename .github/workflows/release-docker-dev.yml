@@ -1,4 +1,8 @@
 name: Build and Push Development Docker Images
+#
+# Nightly NVIDIA GPU images, published to lmsysorg/sglang-nightly:
+#   dev, nightly-dev-{date}-{sha}
+# AgentX images go through release-agentx-image.yml instead.
 
 on:
   workflow_dispatch:
@@ -8,13 +12,30 @@ on:
         required: false
         default: ""
       tag:
-        description: "Custom tag suffix (overrides pr_number in tag). E.g. 'my-test' → dev-my-test, dev-cu13-my-test, etc."
+        description: "Custom tag suffix (overrides pr_number in tag). E.g. 'my-test' → dev-my-test."
         required: false
         default: ""
       image_repo:
         description: "Docker Hub repo to push to. Use lmsysorg/sglang-staging for testing."
         required: false
-        default: "lmsysorg/sglang"
+        default: "lmsysorg/sglang-nightly"
+      build_only:
+        description: "Build and validate one Linux AMD64 CUDA 13 image locally on the runner without logging in or pushing."
+        required: false
+        type: boolean
+        default: false
+      overlay_dockerfile:
+        description: "Optional extra Dockerfile lines appended after FROM <base> to build a layered image (e.g. 'RUN pip install ...'). Note: this job has no repo checkout, so only FROM + RUN work — you cannot COPY files from this repo. Leave empty to skip overlay."
+        required: false
+        default: ""
+      overlay_cudas:
+        description: "CUDA variant for the overlay (cu13)."
+        required: false
+        default: "cu13"
+      overlay_tag_suffix:
+        description: "Optional suffix to append to the base tag (e.g. 'msa'). Leave empty to overwrite it."
+        required: false
+        default: ""
   schedule:
     - cron: "0 0 * * *"
 
@@ -33,56 +54,161 @@ jobs:
     steps:
       - name: Compute build configuration
         id: config
+        env:
+          # Inject multi-line/free-text inputs via env to avoid ${{ }} injection
+          # breaking the bash script on quotes or $ in the Dockerfile snippet.
+          OVERLAY_DOCKERFILE_INPUT: ${{ inputs.overlay_dockerfile }}
+          OVERLAY_CUDAS_INPUT: ${{ inputs.overlay_cudas }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          CUSTOM_TAG: ${{ inputs.tag }}
         run: |
-          # Determine checkout ref
-          if [ -n "${{ inputs.pr_number }}" ]; then
-            echo "checkout_ref=refs/pull/${{ inputs.pr_number }}/head" >> $GITHUB_OUTPUT
-          else
-            echo "checkout_ref=" >> $GITHUB_OUTPUT
+          CHECKOUT_REF=""
+          if [ -n "$PR_NUMBER" ]; then
+            CHECKOUT_REF="refs/pull/${PR_NUMBER}/head"
           fi
+          echo "checkout_ref=${CHECKOUT_REF}" >> "$GITHUB_OUTPUT"
+          echo "extra_build_args=--build-arg BRANCH_TYPE=local --build-arg CMAKE_BUILD_PARALLEL_LEVEL=\$(nproc)" >> "$GITHUB_OUTPUT"
 
-          # Determine extra build args
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            echo "extra_build_args=--build-arg USE_LATEST_SGLANG=1 --build-arg CMAKE_BUILD_PARALLEL_LEVEL=\$(nproc)" >> $GITHUB_OUTPUT
+          # Custom and PR builds publish a single tag. Nightlies also get a dated tag.
+          if [ -n "$CUSTOM_TAG" ]; then
+            BASE_TAG="dev-${CUSTOM_TAG}"
+          elif [ -n "${PR_NUMBER}" ]; then
+            BASE_TAG="dev-pr-${PR_NUMBER}"
           else
-            echo "extra_build_args=--build-arg BRANCH_TYPE=local --build-arg CMAKE_BUILD_PARALLEL_LEVEL=\$(nproc)" >> $GITHUB_OUTPUT
+            BASE_TAG="dev"
           fi
-
-          # Determine tag suffix
-          SUFFIX=""
-          if [ -n "${{ inputs.tag }}" ]; then
-            SUFFIX="-${{ inputs.tag }}"
-          elif [ -n "${{ inputs.pr_number }}" ]; then
-            SUFFIX="-pr-${{ inputs.pr_number }}"
-          fi
-
-          # Build tag config. dev-cu13 / nightly-dev-cu13 are published as
-          # aliases on the cu130 image for backwards compatibility with
-          # consumers pinned to the pre-flip names.
-          if [ -z "${SUFFIX}" ]; then
-            # Nightly: include dated tags
-            TAG_CONFIG='[{"cuda":"cu129","tags":["dev-cu12","nightly-dev-cu12-{date}-{short_sha}"]},{"cuda":"cu130","tags":["dev","dev-cu13","nightly-dev-{date}-{short_sha}","nightly-dev-cu13-{date}-{short_sha}"]}]'
+          if [ "$BASE_TAG" = "dev" ]; then
+            TAG_CONFIG='[{"cuda":"cu134","tags":["dev","nightly-dev-{date}-{short_sha}"]}]'
           else
-            TAG_CONFIG="[{\"cuda\":\"cu129\",\"tags\":[\"dev-cu12${SUFFIX}\"]},{\"cuda\":\"cu130\",\"tags\":[\"dev${SUFFIX}\",\"dev-cu13${SUFFIX}\"]}]"
+            TAG_CONFIG=$(jq -cn --arg tag "$BASE_TAG" '[{cuda:"cu134",tags:[$tag]}]')
           fi
-          echo "tag_config=${TAG_CONFIG}" >> $GITHUB_OUTPUT
+          echo "tag_config=${TAG_CONFIG}" >> "$GITHUB_OUTPUT"
+
+          if [ -n "${OVERLAY_DOCKERFILE_INPUT}" ]; then
+            # Never overwrite the rolling dev tag with an overlay.
+            if [ "$BASE_TAG" = "dev" ]; then
+              echo "overlay_dockerfile is set but neither 'tag' nor 'pr_number' was given." >&2
+              echo "Set one so the overlay targets a specific tag, not the moving 'dev' latest." >&2
+              exit 1
+            fi
+            if [ "${OVERLAY_CUDAS_INPUT:-cu13}" != "cu13" ]; then
+              echo "Unknown overlay cuda variant: ${OVERLAY_CUDAS_INPUT} (expected cu13)" >&2
+              exit 1
+            fi
+          fi
 
   build-and-publish:
     needs: prepare
+    if: ${{ !inputs.build_only }}
     uses: ./.github/workflows/_docker-build-and-publish.yml
     with:
       docker_target: framework_final
       checkout_ref: ${{ needs.prepare.outputs.checkout_ref }}
       extra_build_args: ${{ needs.prepare.outputs.extra_build_args }}
       tag_config: ${{ needs.prepare.outputs.tag_config }}
-      image_repo: ${{ inputs.image_repo || 'lmsysorg/sglang' }}
+      image_repo: ${{ inputs.image_repo || 'lmsysorg/sglang-nightly' }}
     secrets: inherit
+
+  build-only:
+    needs: prepare
+    if: ${{ inputs.build_only && github.repository == 'sgl-project/sglang' }}
+    runs-on: x64-docker-build-node
+    env:
+      IMAGE: sglang-diffusion-build-only:${{ github.run_id }}-${{ github.run_attempt }}
+      SOURCE_DIR: source-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref || github.ref }}
+          path: ${{ env.SOURCE_DIR }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build CUDA 13 diffusion image locally (no push)
+        run: |
+          cd "$SOURCE_DIR"
+          docker buildx build \
+            --target framework_final \
+            --platform linux/amd64 \
+            --load \
+            -t "$IMAGE" \
+            -f docker/Dockerfile \
+            --build-arg CUDA_VERSION=13.4.1 \
+            --build-arg BUILD_TYPE=all \
+            --build-arg INSTALL_FLASHINFER_JIT_CACHE=1 \
+            ${{ needs.prepare.outputs.extra_build_args }} \
+            --no-cache \
+            .
+
+      - name: Verify diffusion dependencies
+        run: |
+          docker run --rm "$IMAGE" python3 -c '
+          import importlib
+          modules = (
+              "av",
+              "cache_dit",
+              "cv2",
+              "diffusers",
+              "imageio_ffmpeg",
+              "moviepy",
+              "msgpack",
+              "sglang.multimodal_gen",
+              "soundfile",
+              "trimesh",
+          )
+          for module in modules:
+              importlib.import_module(module)
+          print("diffusion dependency smoke check passed")
+          '
+
+      - name: Remove local test image
+        if: always()
+        run: docker image rm "$IMAGE" || true
 
   cleanup-nightly:
     needs: build-and-publish
-    if: ${{ !inputs.tag && !inputs.pr_number }}
+    if: ${{ !inputs.build_only && !inputs.tag && !inputs.pr_number }}
     uses: ./.github/workflows/_docker-cleanup-nightly.yml
     with:
-      tag_prefixes: '["nightly-dev", "nightly-dev-cu12", "nightly-dev-cu13"]'
-      image_repo: ${{ inputs.image_repo || 'lmsysorg/sglang' }}
+      tag_prefixes: '["nightly-dev"]'
+      image_repo: ${{ inputs.image_repo || 'lmsysorg/sglang-nightly' }}
     secrets: inherit
+
+  build-overlay:
+    needs: [prepare, build-and-publish]
+    if: ${{ !inputs.build_only && inputs.overlay_dockerfile != '' && github.repository == 'sgl-project/sglang' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Login to Docker Hub
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build and push overlay image (amd64 + arm64)
+        env:
+          REPO: ${{ inputs.image_repo || 'lmsysorg/sglang-nightly' }}
+          BASE: ${{ fromJSON(needs.prepare.outputs.tag_config)[0].tags[0] }}
+          SUFFIX: ${{ inputs.overlay_tag_suffix }}
+          # Injected via env to keep Dockerfile quotes/$ verbatim.
+          SNIPPET: ${{ inputs.overlay_dockerfile }}
+        run: |
+          set -euo pipefail
+          OUT="${BASE}${SUFFIX:+-${SUFFIX}}"
+          {
+            printf 'FROM %s:%s\n' "$REPO" "$BASE"
+            printf '%s\n' "$SNIPPET"
+          } > Dockerfile.overlay
+          echo "::group::overlay Dockerfile ($BASE)"
+          cat Dockerfile.overlay
+          echo "::endgroup::"
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            -f Dockerfile.overlay \
+            -t "$REPO:$OUT" \
+            --push .

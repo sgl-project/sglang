@@ -10,27 +10,28 @@ from sglang.srt.configs.mamba_utils import (
     Mamba2StateShape,
 )
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.layers import dp_attention as _dp_attention
 from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
 from sglang.srt.layers.attention.linear.lightning_backend import (
     LightningAttentionBackend,
 )
-from sglang.srt.layers.attention.linear.utils import initialize_linear_attn_config
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.mem_cache.memory_pool import (
-    HybridReqToTokenPool,
-    MHATokenToKVPool,
-)
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
-from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
+from sglang.test.kits.attention_unittest.attention_methods.linear_cases import (
+    make_linear_cases,
+)
+from sglang.test.kits.attention_unittest.attention_methods.linear_fixture import (
+    LinearAttentionCase,
+    MockLinearModelRunner,
+    make_linear_forward_batch,
+)
 
-from ..mock_server_args import make_mock_server_args
+_parallel_override = get_parallel().override(attn_tp_size=1, attn_tp_rank=0)
+_parallel_override.__enter__()
 
-_dp_attention.get_attention_tp_size = lambda: 1
-_dp_attention.get_attention_tp_rank = lambda: 0
-
-# seg_la kernel constraints (see seg_la.py:683-694):
+# seg_la kernel constraints (see `seg_la_fwd` in seg_la.py):
 #   - decode (`seg_la_d_kernel`): K_SPLIT_DIM = 128, so head_dim must be >= 128
 #     for `k_dim_block = head_dim // K_SPLIT_DIM` to be at least 1.
 #   - prefill with bs > 2 (`seg_la_p_kernel`): V_SPLIT_DIM = 64, so head_dim must
@@ -50,7 +51,7 @@ LIGHTNING_GRAPH_RTOL = 1e-1
 
 
 @dataclass(frozen=True)
-class LightningAttentionCase:
+class LightningAttentionCase(LinearAttentionCase):
     name: str
     backend: str
     forward_mode: ForwardMode
@@ -59,107 +60,9 @@ class LightningAttentionCase:
     prefix_lens: tuple[int, ...]
     extend_lens: tuple[int, ...] = ()
 
-    @property
-    def batch_size(self) -> int:
-        return len(self.prefix_lens)
-
-    @property
-    def input_lens(self) -> tuple[int, ...]:
-        if self.forward_mode.is_decode():
-            return (1,) * self.batch_size
-        return self.extend_lens
-
-    @property
-    def seq_lens(self) -> tuple[int, ...]:
-        return tuple(p + q for p, q in zip(self.prefix_lens, self.input_lens))
-
-    @property
-    def num_input_tokens(self) -> int:
-        return sum(self.input_lens)
-
 
 def make_lightning_cases(backend: str) -> tuple[LightningAttentionCase, ...]:
-    common = dict(backend=backend, num_heads=2)
-    return (
-        LightningAttentionCase(
-            name="lightning_extend_page_size_1",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=1,
-            prefix_lens=(2, 4),
-            extend_lens=(3, 1),
-            **common,
-        ),
-        LightningAttentionCase(
-            name="lightning_extend_zero_prefix_exact_page",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(0,),
-            extend_lens=(16,),
-            **common,
-        ),
-        LightningAttentionCase(
-            name="lightning_extend_zero_prefix_input_page_edges",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(0, 0, 0),
-            extend_lens=(15, 16, 17),
-            **common,
-        ),
-        LightningAttentionCase(
-            name="lightning_extend_prefix_exact_page",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(16,),
-            extend_lens=(2,),
-            **common,
-        ),
-        LightningAttentionCase(
-            name="lightning_extend_total_exact_page",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(8,),
-            extend_lens=(8,),
-            **common,
-        ),
-        LightningAttentionCase(
-            name="lightning_extend_cross_page_boundary",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(15,),
-            extend_lens=(2,),
-            **common,
-        ),
-        LightningAttentionCase(
-            name="lightning_extend_ragged_page_boundary",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(0, 8, 16),
-            extend_lens=(15, 8, 1),
-            **common,
-        ),
-        LightningAttentionCase(
-            name="lightning_extend_page32_cross_boundary",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=32,
-            prefix_lens=(31,),
-            extend_lens=(2,),
-            **common,
-        ),
-        LightningAttentionCase(
-            name="lightning_decode_page_boundary",
-            forward_mode=ForwardMode.DECODE,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-            **common,
-        ),
-        LightningAttentionCase(
-            name="lightning_decode_bsz1_nonzero_prefix",
-            forward_mode=ForwardMode.DECODE,
-            page_size=16,
-            prefix_lens=(7,),
-            **common,
-        ),
-    )
+    return make_linear_cases(LightningAttentionCase, "lightning", backend, num_heads=2)
 
 
 class TinyLightningModelConfig:
@@ -181,7 +84,9 @@ class TinyLightningModelConfig:
         self.swa_v_head_dim = head_dim
         self.is_encoder_decoder = False
         self.is_multimodal = False
+        self.model_is_mrope = False
         self.is_generation = True
+        self.quantization = None
         self.is_hybrid_swa = False
         self.is_local_attention_model = False
         self.attention_chunk_size = None
@@ -194,14 +99,20 @@ class TinyLightningModelConfig:
             num_hidden_layers=num_hidden_layers,
             linear_backend=linear_backend,
         )
+        self.hf_config.get_text_config = lambda: self.hf_config
         self.hf_text_config = self.hf_config
+        self.linear_attn_registry_result = None
 
-    def get_num_kv_heads(self, tp_size: int) -> int:
-        assert self.num_key_value_heads % tp_size == 0
-        return self.num_key_value_heads // tp_size
+    def get_max_num_attention_heads(self) -> int:
+        return self.num_attention_heads
+
+    def get_num_kv_heads(self, tp_size: int, dcp_size: int = 1) -> int:
+        kv_tp_size = tp_size // dcp_size
+        assert self.num_key_value_heads % kv_tp_size == 0
+        return self.num_key_value_heads // kv_tp_size
 
 
-class MockLightningModelRunner(ModelRunner):
+class MockLightningModelRunner(MockLinearModelRunner):
     def __init__(
         self,
         *,
@@ -216,43 +127,16 @@ class MockLightningModelRunner(ModelRunner):
         runner_batch_size: int | None = None,
     ):
         pool_batch_size = runner_batch_size or case.batch_size
-        self.device = device
-        self.dtype = dtype
-        self.kv_cache_dtype = dtype
-        self.gpu_id = 0
-        self.canary_manager = None
-        self.page_size = case.page_size
-        self.model_config = model_config
-        speculative_num_draft_tokens = (
-            case.input_lens[0]
-            if case.forward_mode.is_target_verify()
-            or case.forward_mode.is_draft_extend(include_v2=True)
-            else 0
-        )
-        self.server_args = make_mock_server_args(
-            attention_backend=case.backend,
-            chunked_prefill_size=-1,
+        speculative_num_draft_tokens = self._init_linear_runner(
+            case,
+            model_config,
+            dtype=dtype,
+            device=device,
             disable_cuda_graph=disable_cuda_graph,
             disable_piecewise_cuda_graph=disable_piecewise_cuda_graph,
-            dllm_algorithm=None,
-            dllm_algorithm_config=None,
-            enable_deterministic_inference=False,
-            enable_mis=False,
             kv_cache_dtype="auto",
-            linear_attn_backend="triton",
-            linear_attn_decode_backend=None,
-            linear_attn_prefill_backend=None,
-            mamba_cache_chunk_size=64,
-            max_running_requests=None,
-            model_path=None,
-            revision=None,
-            speculative_algorithm=None,
-            speculative_eagle_topk=1 if case.forward_mode.is_target_verify() else 0,
-            speculative_num_draft_tokens=speculative_num_draft_tokens,
-            speculative_num_steps=max(0, speculative_num_draft_tokens - 1),
-            triton_attention_num_kv_splits=8,
-            triton_attention_split_tile_size=None,
         )
+        self.server_args = self._server_args_override.install()
         # Lightning seg_la temporal state is [num_heads, head_dim, head_dim]; Bailing's
         # mamba2_cache_params sets intermediate_size=0, n_groups=0, conv_kernel=1
         # because seg_la does not use a conv state (the conv shape collapses to (0, 0)).
@@ -270,40 +154,13 @@ class MockLightningModelRunner(ModelRunner):
             layers=[0],
             dtype=Mamba2StateDType(conv=dtype, temporal=torch.float32),
         )
-        self.req_to_token_pool = HybridReqToTokenPool(
-            size=pool_batch_size,
-            mamba_size=pool_batch_size,
-            mamba_spec_state_size=pool_batch_size,
+        self._init_linear_pools(
+            cache_params,
+            pool_batch_size=pool_batch_size,
             max_context_len=max_context_len,
-            device=device,
-            enable_memory_saver=False,
-            cache_params=cache_params,
-            mamba_layer_ids=[0],
-            enable_mamba_extra_buffer=False,
-            speculative_num_draft_tokens=speculative_num_draft_tokens or None,
-            enable_overlap_schedule=False,
-        )
-        max_token_loc = case.page_size + pool_batch_size * max_context_len
-        self.token_to_kv_pool = MHATokenToKVPool(
-            size=max_token_loc + case.page_size,
-            page_size=case.page_size,
-            dtype=dtype,
-            head_num=model_config.num_key_value_heads,
             head_dim=head_dim,
-            layer_num=1,
-            device=device,
-            enable_memory_saver=False,
-            enable_alt_stream=False,
+            speculative_num_draft_tokens=speculative_num_draft_tokens,
         )
-        self.token_to_kv_pool_allocator = SimpleNamespace(page_size=case.page_size)
-        self.attn_cp_size = 1
-        self.attention_chunk_size = None
-        self.hisparse_coordinator = None
-        self.init_new_workspace = False
-        self.is_hybrid_swa = False
-        self.sliding_window_size = None
-        self.use_mla_backend = False
-        self.is_draft_worker = False
 
     @property
     def hybrid_gdn_config(self):
@@ -432,82 +289,6 @@ class LightningReferenceOutput:
     final_states: torch.Tensor
 
 
-def _token_loc(req_idx: int, pos: int, *, page_size: int, max_context_len: int) -> int:
-    return page_size + req_idx * max_context_len + pos
-
-
-def _make_forward_batch(
-    case: LightningAttentionCase,
-    runner: MockLightningModelRunner,
-    *,
-    max_context_len: int,
-    device: str,
-    loc_fn=None,
-) -> ForwardBatch:
-    seq_lens = case.seq_lens
-    input_lens = case.input_lens
-    req_pool_indices = torch.arange(case.batch_size, dtype=torch.int32, device=device)
-    out_cache_locs: list[int] = []
-    positions: list[int] = []
-
-    if loc_fn is None:
-
-        def loc_fn(req_idx: int, pos: int) -> int:
-            return _token_loc(
-                req_idx,
-                pos,
-                page_size=case.page_size,
-                max_context_len=max_context_len,
-            )
-
-    mamba_indices = torch.arange(
-        1, case.batch_size + 1, dtype=torch.int32, device=device
-    )
-    runner.req_to_token_pool.req_index_to_mamba_index_mapping[req_pool_indices] = (
-        mamba_indices
-    )
-
-    for req_idx, seq_len in enumerate(seq_lens):
-        for pos in range(seq_len):
-            runner.req_to_token_pool.req_to_token[req_idx, pos] = loc_fn(req_idx, pos)
-
-        if case.forward_mode.is_decode():
-            positions.append(seq_len - 1)
-            out_cache_locs.append(loc_fn(req_idx, seq_len - 1))
-        else:
-            prefix_len = case.prefix_lens[req_idx]
-            for offset in range(input_lens[req_idx]):
-                positions.append(prefix_len + offset)
-                out_cache_locs.append(loc_fn(req_idx, prefix_len + offset))
-
-    batch = ForwardBatch(
-        forward_mode=case.forward_mode,
-        batch_size=case.batch_size,
-        input_ids=torch.arange(case.num_input_tokens, dtype=torch.int64, device=device),
-        req_pool_indices=req_pool_indices,
-        seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=device),
-        seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32, device="cpu"),
-        out_cache_loc=torch.tensor(out_cache_locs, dtype=torch.int64, device=device),
-        seq_lens_sum=sum(seq_lens),
-        positions=torch.tensor(positions, dtype=torch.int64, device=device),
-    )
-
-    if case.forward_mode.is_extend(include_draft_extend_v2=True):
-        extend_seq_lens = torch.tensor(input_lens, dtype=torch.int32, device=device)
-        batch.extend_prefix_lens = torch.tensor(
-            case.prefix_lens, dtype=torch.int32, device=device
-        )
-        batch.extend_prefix_lens_cpu = list(case.prefix_lens)
-        batch.extend_seq_lens = extend_seq_lens
-        batch.extend_seq_lens_cpu = list(input_lens)
-        batch.extend_start_loc = torch.zeros_like(extend_seq_lens)
-        if case.batch_size > 1:
-            batch.extend_start_loc[1:] = torch.cumsum(extend_seq_lens[:-1], dim=0)
-        batch.extend_num_tokens = case.num_input_tokens
-
-    return batch
-
-
 def build_lightning_attention_fixture(
     testcase,
     case: LightningAttentionCase,
@@ -550,7 +331,6 @@ def build_lightning_attention_fixture(
     except (AssertionError, ImportError, ModuleNotFoundError) as exc:
         testcase.skipTest(f"{case.backend} backend is not available: {exc}")
 
-    initialize_linear_attn_config(runner.server_args)
     backend = LightningAttentionBackend(runner)
     actual_module = ProjectedLightningAttention(
         num_heads=case.num_heads,
@@ -576,7 +356,7 @@ def build_lightning_attention_fixture(
         max_context_len=max_context_len,
         seed=seed,
     )
-    forward_batch = _make_forward_batch(
+    forward_batch = make_linear_forward_batch(
         case,
         runner,
         max_context_len=max_context_len,
@@ -609,7 +389,7 @@ def build_lightning_attention_fixture(
 
 
 def _ssm_states(fixture: LightningAttentionFixture) -> torch.Tensor:
-    return fixture.runner.req_to_token_pool.mamba2_layer_cache(0).temporal
+    return fixture.runner.req_to_token_pool.mamba_pool.mamba2_layer_cache(0).temporal
 
 
 def _populate_lightning_prefix_state(fixture: LightningAttentionFixture) -> None:
@@ -1021,7 +801,7 @@ def make_lightning_token_padded_inputs(
 def lightning_attention_layers(fixture: LightningAttentionFixture) -> list:
     """Return the RadixAttention layers the backend forwards through. The
     split-op runner uses this list to install per-layer
-    `num_token_non_padded_cpu` metadata before forward."""
+    `global_num_token_non_padded_cpu` metadata before forward."""
     return [fixture.actual_module.attn]
 
 

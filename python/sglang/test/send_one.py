@@ -18,12 +18,16 @@ import requests
 import tabulate
 
 from sglang.profiler import run_profile
+from sglang.srt.utils.network import resolve_base_url
+
+JSON_OBJECT_SCHEMA = json.dumps({"type": "object"})
 
 
 @dataclasses.dataclass
 class BenchArgs:
     host: str = "localhost"
     port: int = 30000
+    base_url: str = ""
     batch_size: int = 1
     different_prompts: bool = False
     random_input_len: Optional[int] = None
@@ -35,9 +39,7 @@ class BenchArgs:
     presence_penalty: float = 0.0
     json: bool = False
     return_logprob: bool = False
-    prompt: str = (
-        "Human: Give me a fully functional FastAPI server. Show the python code.\n\nAssistant:"
-    )
+    prompt: str = "Human: Give me a fully functional FastAPI server. Show the python code.\n\nAssistant:"
     image: bool = False
     many_images: bool = False
     stop: Optional[list] = None
@@ -46,11 +48,18 @@ class BenchArgs:
     profile_steps: int = 5
     profile_by_stage: bool = False
     profile_prefix: Optional[str] = None
+    admin_api_key: Optional[str] = None
 
     @staticmethod
     def add_cli_args(parser: argparse.ArgumentParser):
         parser.add_argument("--host", type=str, default=BenchArgs.host)
         parser.add_argument("--port", type=int, default=BenchArgs.port)
+        parser.add_argument(
+            "--base-url",
+            type=str,
+            default=BenchArgs.base_url,
+            help="Server base url. Overrides --host/--port when set.",
+        )
         parser.add_argument("--batch-size", type=int, default=BenchArgs.batch_size)
         parser.add_argument(
             "--different-prompts",
@@ -98,6 +107,12 @@ class BenchArgs:
         parser.add_argument(
             "--profile-prefix", type=str, default=BenchArgs.profile_prefix
         )
+        parser.add_argument(
+            "--admin-api-key",
+            type=str,
+            default=BenchArgs.admin_api_key,
+            help="The server's --admin-api-key, which --profile requires (default: SGLANG_ADMIN_API_KEY).",
+        )
 
     @classmethod
     def from_cli_args(cls, args: argparse.Namespace):
@@ -110,7 +125,7 @@ def send_one_prompt(
     label: Optional[str] = None,
     print_output: bool = True,
 ):
-    base_url = f"http://{args.host}:{args.port}"
+    base_url = resolve_base_url(args.base_url, args.host, args.port)
 
     # Construct the input
     if args.random_input_len is not None:
@@ -134,7 +149,7 @@ def send_one_prompt(
         else:
             if args.different_prompts:
                 prompt = [
-                    f"Test case {i+1}: " + args.prompt for i in range(args.batch_size)
+                    f"Test case {i + 1}: " + args.prompt for i in range(args.batch_size)
                 ]
             else:
                 prompt = [args.prompt] * args.batch_size
@@ -168,7 +183,7 @@ def send_one_prompt(
             "Give me 3 trivial information about that city. "
             "Write in a format of json.\nAssistant:"
         )
-        json_schema = "$$ANY$$"
+        json_schema = JSON_OBJECT_SCHEMA
     else:
         json_schema = None
 
@@ -197,6 +212,7 @@ def send_one_prompt(
             activities=["CPU", "GPU"],
             profile_by_stage=args.profile_by_stage,
             profile_prefix=args.profile_prefix,
+            admin_api_key=args.admin_api_key,
         )
 
     # Send the request

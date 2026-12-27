@@ -19,20 +19,18 @@ from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import TextConditioningOutput
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+from sglang.multimodal_gen.runtime.cache.conditioning import use_gpu_conditioning_hash
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
+    peek_global_component_residency_manager,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.setup import (
     configure_layerwise_offload_modules,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import ParallelTiledVAE
-from sglang.multimodal_gen.runtime.models.vision_utils import (
-    normalize,
-    numpy_to_pt,
-    pil_to_numpy,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
@@ -41,10 +39,22 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
     VerificationResult,
 )
-from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.utils import PRECISION_TO_TYPE
+from sglang.multimodal_gen.runtime.utils.precision import (
+    align_tensor_to_module_dtype,
+    autocast_context,
+    autocast_enabled,
+    resolve_component_precision_override,
+    resolve_precision,
+    temporary_module_dtype,
+)
+from sglang.multimodal_gen.runtime.utils.vision import (
+    normalize,
+    numpy_to_pt,
+    pil_to_numpy,
+    preprocess_image,
+)
 
 logger = init_logger(__name__)
 
@@ -80,6 +90,7 @@ class ImageVAEEncodingFingerprint:
     encode_sample_mode: str
     vae_precision: Any
     vae_tiling: bool
+    use_fast_encode: bool
 
 
 def _freeze_image_source_value(value):
@@ -151,9 +162,25 @@ class ImageEncodingStage(PipelineStage):
         stage_name = self._component_stage_name(stage_name)
         uses = []
         if self.image_encoder is not None:
-            uses.append(ComponentUse(stage_name, "image_encoder"))
+            uses.append(
+                ComponentUse(
+                    stage_name,
+                    "image_encoder",
+                    target_dtype=resolve_component_precision_override(
+                        server_args, "image_encoder"
+                    ),
+                )
+            )
         if self.text_encoder is not None:
-            uses.append(ComponentUse(stage_name, "text_encoder"))
+            uses.append(
+                ComponentUse(
+                    stage_name,
+                    "text_encoder",
+                    target_dtype=resolve_component_precision_override(
+                        server_args, "text_encoder"
+                    ),
+                )
+            )
         return uses
 
     def encoding_image_edit(self, outputs, image_inputs, pipeline_config):
@@ -165,6 +192,20 @@ class ImageEncodingStage(PipelineStage):
             )
 
         return postprocess_funcs[0](outputs, image_inputs)
+
+    @staticmethod
+    def _prepare_text_encoder_inputs(image_inputs) -> dict[str, Any]:
+        inputs = {
+            "input_ids": image_inputs.input_ids,
+            "attention_mask": image_inputs.attention_mask,
+            "pixel_values": image_inputs.pixel_values,
+            "image_grid_thw": image_inputs.image_grid_thw,
+            "output_hidden_states": True,
+            "use_cache": False,
+        }
+        if "mm_token_type_ids" in image_inputs:
+            inputs["mm_token_type_ids"] = image_inputs["mm_token_type_ids"]
+        return inputs
 
     @staticmethod
     def _split_text_conditioning_output(output):
@@ -250,6 +291,14 @@ class ImageEncodingStage(PipelineStage):
                 ) as image_encoder:
                     assert image_encoder is not None
                     self.image_encoder = image_encoder
+                    if hasattr(image_inputs, "pixel_values") and isinstance(
+                        image_inputs.pixel_values, torch.Tensor
+                    ):
+                        image_inputs["pixel_values"] = align_tensor_to_module_dtype(
+                            image_inputs.pixel_values,
+                            self.image_encoder,
+                            device=cuda_device,
+                        )
                     with set_forward_context(current_timestep=0, attn_metadata=None):
                         outputs = self.image_encoder(
                             **image_inputs,
@@ -284,21 +333,31 @@ class ImageEncodingStage(PipelineStage):
                 ) as text_encoder:
                     assert text_encoder is not None
                     self.text_encoder = text_encoder
+                    if hasattr(image_inputs, "pixel_values") and isinstance(
+                        image_inputs.pixel_values, torch.Tensor
+                    ):
+                        image_inputs["pixel_values"] = align_tensor_to_module_dtype(
+                            image_inputs.pixel_values,
+                            self.text_encoder,
+                            device=cuda_device,
+                        )
+                    if (
+                        batch.do_classifier_free_guidance
+                        and hasattr(neg_image_inputs, "pixel_values")
+                        and isinstance(neg_image_inputs.pixel_values, torch.Tensor)
+                    ):
+                        neg_image_inputs["pixel_values"] = align_tensor_to_module_dtype(
+                            neg_image_inputs.pixel_values,
+                            self.text_encoder,
+                            device=cuda_device,
+                        )
                     with set_forward_context(current_timestep=0, attn_metadata=None):
                         outputs = self.text_encoder(
-                            input_ids=image_inputs.input_ids,
-                            attention_mask=image_inputs.attention_mask,
-                            pixel_values=image_inputs.pixel_values,
-                            image_grid_thw=image_inputs.image_grid_thw,
-                            output_hidden_states=True,
+                            **self._prepare_text_encoder_inputs(image_inputs)
                         )
                         if batch.do_classifier_free_guidance:
                             neg_outputs = self.text_encoder(
-                                input_ids=neg_image_inputs.input_ids,
-                                attention_mask=neg_image_inputs.attention_mask,
-                                pixel_values=neg_image_inputs.pixel_values,
-                                image_grid_thw=neg_image_inputs.image_grid_thw,
-                                output_hidden_states=True,
+                                **self._prepare_text_encoder_inputs(neg_image_inputs)
                             )
 
                 prompt_embeds, prompt_embeds_mask, prompt_seq_lens = (
@@ -408,7 +467,6 @@ class ImageEncodingStage(PipelineStage):
     def verify_output(self, batch: Req, server_args: ServerArgs) -> VerificationResult:
         """Verify image encoding stage outputs."""
         result = VerificationResult()
-        # result.add_check("image_embeds", batch.image_embeds, V.list_of_tensors_dims(3))
         return result
 
 
@@ -494,15 +552,39 @@ class LTX2ImageEncodingStage(PipelineStage):
             "condition_image_encoder"
         ):
             modules = {"condition_image_encoder": self._condition_image_encoder}
+            residency_manager = peek_global_component_residency_manager()
             configure_layerwise_offload_modules(
                 modules,
                 server_args,
-                component_names=server_args.layerwise_offload_components,
+                pin_budget=(
+                    residency_manager.host_pin_budget
+                    if residency_manager is not None
+                    else None
+                ),
+                component_names=(
+                    None
+                    if server_args.component_residency is not None
+                    else server_args.layerwise_offload_components
+                ),
                 warn_missing=False,
             )
         return True
 
     # -- image preprocessing ---------------------------------------------
+
+    # Conditioning images are re-compressed to match training: CRF 33 for
+    # LTX-2 / 2.3, 18 for LTX-2.5. Like upstream, keyed off the text-encoder
+    # generation -- the only signal that separates them.
+    _DEFAULT_IMAGE_CRF = 33
+    _LTX_2_5_IMAGE_CRF = 18
+
+    @classmethod
+    def _resolve_image_conditioning_crf(cls, server_args: ServerArgs) -> int:
+        text_encoder_configs = server_args.pipeline_config.text_encoder_configs
+        for encoder_config in text_encoder_configs:
+            if encoder_config.prefix in ("gemma_4_unified", "gemma_4"):
+                return cls._LTX_2_5_IMAGE_CRF
+        return cls._DEFAULT_IMAGE_CRF
 
     @staticmethod
     def _apply_video_codec_compression(
@@ -573,22 +655,24 @@ class LTX2ImageEncodingStage(PipelineStage):
         generator: torch.Generator | None,
     ) -> torch.Tensor:
         """VAE encode → sample → per-channel normalize (LTX-2 convention)."""
-        vae_dtype = PRECISION_TO_TYPE[server_args.pipeline_config.vae_precision]
-        vae_autocast_enabled = (
-            vae_dtype != torch.float32
-        ) and not server_args.disable_autocast
+        vae_dtype = resolve_precision(
+            server_args, "vae", precision_attr="vae_precision"
+        )
+        vae_autocast_enabled = autocast_enabled(vae_dtype, server_args.disable_autocast)
 
-        with torch.autocast(
-            device_type=current_platform.device_type,
-            dtype=vae_dtype,
-            enabled=vae_autocast_enabled,
-        ):
+        with autocast_context(vae_dtype, server_args.disable_autocast):
             try:
                 if server_args.pipeline_config.vae_tiling:
                     self.vae.enable_tiling()
             except Exception:
                 pass
-            latent_dist = self.vae.encode(video_condition)
+            should_cast_vae = not vae_autocast_enabled
+            if not vae_autocast_enabled:
+                video_condition = video_condition.to(vae_dtype)
+            with temporary_module_dtype(
+                self.vae, vae_dtype, enabled=should_cast_vae
+            ) as vae:
+                latent_dist = vae.encode(video_condition)
             if isinstance(latent_dist, AutoencoderKLOutput):
                 latent_dist = latent_dist.latent_dist
 
@@ -610,16 +694,11 @@ class LTX2ImageEncodingStage(PipelineStage):
         self, video_condition: torch.Tensor, server_args: ServerArgs
     ) -> torch.Tensor:
         """LTX-2.3 condition-image encoder path (bypasses VAE)."""
-        vae_dtype = PRECISION_TO_TYPE[server_args.pipeline_config.vae_precision]
-        vae_autocast_enabled = (
-            vae_dtype != torch.float32
-        ) and not server_args.disable_autocast
+        vae_dtype = resolve_precision(
+            server_args, "vae", precision_attr="vae_precision"
+        )
 
-        with torch.autocast(
-            device_type=current_platform.device_type,
-            dtype=vae_dtype,
-            enabled=vae_autocast_enabled,
-        ):
+        with autocast_context(vae_dtype, server_args.disable_autocast):
             return self._condition_image_encoder(video_condition)
 
     @staticmethod
@@ -673,14 +752,15 @@ class LTX2ImageEncodingStage(PipelineStage):
         if self.vae is None:
             raise ValueError("VAE must be provided for LTX-2 TI2V.")
 
-        from sglang.multimodal_gen.runtime.models.vision_utils import load_image
+        from sglang.multimodal_gen.runtime.utils.vision import load_image
 
         # 1. Load images, apply codec compression, resize for condition_image
+        crf = self._resolve_image_conditioning_crf(server_args)
         conditioned_imgs = []
         for image_path in image_paths:
             img = load_image(image_path)
             arr = np.array(img).astype(np.uint8)[..., :3]
-            arr = self._apply_video_codec_compression(arr, crf=33)
+            arr = self._apply_video_codec_compression(arr, crf=crf)
             conditioned_img = PIL.Image.fromarray(arr)
             conditioned_imgs.append(conditioned_img)
         batch.condition_image = [
@@ -816,7 +896,9 @@ class ImageVAEEncodingStage(PipelineStage):
     def component_uses(
         self, server_args: ServerArgs, stage_name: str | None = None
     ) -> list[ComponentUse]:
-        vae_dtype = PRECISION_TO_TYPE[server_args.pipeline_config.vae_precision]
+        vae_dtype = resolve_precision(
+            server_args, self.component_name, precision_attr="vae_precision"
+        )
         stage_name = self._component_stage_name(stage_name)
         return [
             ComponentUse(
@@ -825,6 +907,11 @@ class ImageVAEEncodingStage(PipelineStage):
                 target_dtype=vae_dtype,
             )
         ]
+
+    def _use_fast_encode(self, batch: Req) -> bool:
+        return getattr(self.vae, "supports_fast_encode", False) and quality_allows(
+            batch.quality, "high"
+        )
 
     def forward(
         self,
@@ -851,11 +938,11 @@ class ImageVAEEncodingStage(PipelineStage):
             server_args.pipeline_config, "prepare_condition_image_latent_ids", None
         )
         condition_latents = [] if callable(prepare_condition_image_latent_ids) else None
-        # Setup VAE precision
-        vae_dtype = PRECISION_TO_TYPE[server_args.pipeline_config.vae_precision]
-        vae_autocast_enabled = (
-            vae_dtype != torch.float32
-        ) and not server_args.disable_autocast
+        # Setup VAE precision from user policy.
+        vae_dtype = resolve_precision(
+            server_args, self.component_name, precision_attr="vae_precision"
+        )
+        vae_autocast_enabled = autocast_enabled(vae_dtype, server_args.disable_autocast)
 
         with self.use_declared_component(
             component_name=self.component_name,
@@ -864,6 +951,10 @@ class ImageVAEEncodingStage(PipelineStage):
             assert vae is not None
             self.vae = vae
 
+            # The encode cache includes kwargs in the posterior key.
+            encode_kwargs = (
+                {"use_fast_path": True} if self._use_fast_encode(batch) else {}
+            )
             for image in images:
                 image = self.preprocess(
                     image,
@@ -893,23 +984,26 @@ class ImageVAEEncodingStage(PipelineStage):
                 )
 
                 # Encode Image
-                with torch.autocast(
-                    device_type=current_platform.device_type,
-                    dtype=vae_dtype,
-                    enabled=vae_autocast_enabled,
-                ):
+                with autocast_context(vae_dtype, server_args.disable_autocast):
                     if server_args.pipeline_config.vae_tiling:
                         self.vae.enable_tiling()
-                    # if server_args.vae_sp:
-                    #     self.vae.enable_parallel()
+                    should_cast_vae = not vae_autocast_enabled
                     if not vae_autocast_enabled:
                         video_condition = video_condition.to(vae_dtype)
                     video_condition = server_args.pipeline_config.preprocess_vae_encode(
                         video_condition, self.vae
                     )
-                    latent_dist: DiagonalGaussianDistribution = self.vae.encode(
-                        video_condition
-                    )
+                    with (
+                        temporary_module_dtype(
+                            self.vae, vae_dtype, enabled=should_cast_vae
+                        ) as vae,
+                        use_gpu_conditioning_hash(
+                            enabled=num_frames == 1 and len(images) > 1
+                        ),
+                    ):
+                        latent_dist: DiagonalGaussianDistribution = vae.encode(
+                            video_condition, **encode_kwargs
+                        )
                     # for auto_encoder from diffusers
                     if isinstance(latent_dist, AutoencoderKLOutput):
                         latent_dist = latent_dist.latent_dist
@@ -993,6 +1087,7 @@ class ImageVAEEncodingStage(PipelineStage):
             encode_sample_mode=sample_mode,
             vae_precision=server_args.pipeline_config.vae_precision,
             vae_tiling=bool(server_args.pipeline_config.vae_tiling),
+            use_fast_encode=self._use_fast_encode(batch),
         )
 
     def retrieve_latents(
@@ -1025,15 +1120,14 @@ class ImageVAEEncodingStage(PipelineStage):
         image: torch.Tensor | PIL.Image.Image,
     ) -> torch.Tensor:
         if isinstance(image, PIL.Image.Image):
-            image = pil_to_numpy(image)  # to np
-            image = numpy_to_pt(image)  # to pt
+            if image.mode == "RGB":
+                return preprocess_image(image, device=get_local_torch_device())
+            image = numpy_to_pt(pil_to_numpy(image))
+            return image if image.min() < 0 else normalize(image)
 
-        do_normalize = True
-        if image.min() < 0:
-            do_normalize = False
-        if do_normalize:
-            image = normalize(image)
-
+        # Tensors come from the pipeline config's preprocessing, already in
+        # [-1, 1]. Their range cannot be inferred from the values: a bright
+        # image has no negative pixel and would be normalized a second time.
         return image
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:
@@ -1058,7 +1152,4 @@ class ImageVAEEncodingStage(PipelineStage):
     def verify_output(self, batch: Req, server_args: ServerArgs) -> VerificationResult:
         """Verify encoding stage outputs."""
         result = VerificationResult()
-        # result.add_check(
-        #     "image_latent", batch.image_latent, [V.is_tensor, V.with_dims(5)]
-        # )
         return result

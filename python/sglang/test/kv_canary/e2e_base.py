@@ -8,7 +8,7 @@ from typing import ClassVar, Literal, Optional
 
 from sglang.srt.kv_canary.config import CanaryMode
 from sglang.srt.kv_canary.runner.swa_divergence import SwaDivergenceLog
-from sglang.srt.utils import kill_process_tree
+from sglang.srt.utils import is_xpu
 from sglang.test.kv_canary.mode_config import _MODE_CONFIGS, _ModeConfig
 from sglang.test.kv_canary.utils import build_canary_server_args, post_parallel_generate
 from sglang.test.kv_canary.violation_assert_mixin import CanaryViolationAssertMixin
@@ -17,13 +17,15 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 # Long prompt body shared by all canary e2e tests. The repetition count is chosen
 # so the tokenised prompt comfortably exceeds the SWA sliding window of swa-mode
 # fixtures (gemma-4-E2B); short prompts would never exercise the SWA-windowed
 # verify path. Token count is roughly 7k after BPE.
-_LONG_PROMPT_BODY = ("The quick brown fox jumps over the lazy dog. " * 700).strip()
+_PROMPT_SENTENCE = "The quick brown fox jumps over the lazy dog. "
+_LONG_PROMPT_BODY = (_PROMPT_SENTENCE * 700).strip()
 _UNIQUE_PROMPT_FIRST_CHARS = string.ascii_letters + string.digits
 
 
@@ -36,7 +38,7 @@ class CapturedServerE2EBase(CanaryViolationAssertMixin, CustomTestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         if cls.process is not None:
-            kill_process_tree(cls.process.pid)
+            terminate_and_kill_process_tree(cls.process, wait_timeout=60)
         for buf in (cls._stdout_buf, cls._stderr_buf):
             if buf is not None:
                 buf.close()
@@ -64,15 +66,22 @@ class CapturedServerE2EBase(CanaryViolationAssertMixin, CustomTestCase):
 
 
 class CanaryE2EBase(CapturedServerE2EBase):
-    model_mode: ClassVar[Literal["mha", "swa", "dsv4"]]
+    model_mode: ClassVar[Literal["mha", "swa", "dsv4", "eagle"]]
     kv_canary_mode: ClassVar[CanaryMode]
     extra_env: ClassVar[dict[str, str]] = {}
     extra_server_args: ClassVar[tuple[str, ...]] = ()
     use_unique_prompts: ClassVar[bool] = False
+    prompt_repeat: ClassVar[int] = 700
     # SWA divergence assertions need slot recycling across batches; setting > 1 makes the
     # test methods send N sequential batches so the SWA allocator's full→swa index mapping
     # diverges from identity. Default 1 keeps MHA tests fast.
     workload_n_batches: ClassVar[int] = 1
+    # Default workload for send_parallel_requests, tuned for the CUDA-kernel canary
+    # path; a slower backend retunes its own subclass here instead of passing sizes at
+    # every call site.
+    default_parallel_n: ClassVar[int] = 8
+    default_max_new_tokens: ClassVar[int] = 2048
+    default_request_timeout: ClassVar[float] = 240.0
 
     _cfg: ClassVar[Optional[_ModeConfig]] = None
 
@@ -95,15 +104,20 @@ class CanaryE2EBase(CapturedServerE2EBase):
         cls._stdout_buf = io.StringIO()
         cls._stderr_buf = io.StringIO()
 
+        extra_server_args = (
+            "--max-total-tokens",
+            "65536",
+            "--skip-server-warmup",
+            *cls.extra_server_args,
+        )
+        # XPU's default triton backend is too slow for the ~7k-token workload to fit the
+        # request timeouts; intel_xpu is the backend the XPU docs recommend.
+        if is_xpu() and "--attention-backend" not in extra_server_args:
+            extra_server_args += ("--attention-backend", "intel_xpu")
         server_args = build_canary_server_args(
             kv_canary_mode=cls.kv_canary_mode,
             mode_cfg=cls._cfg,
-            extra_server_args=(
-                "--max-total-tokens",
-                "65536",
-                "--skip-server-warmup",
-                *cls.extra_server_args,
-            ),
+            extra_server_args=extra_server_args,
         )
         cls.process = popen_launch_server(
             cls._cfg.model_path,
@@ -115,24 +129,39 @@ class CanaryE2EBase(CapturedServerE2EBase):
         )
 
     def make_prompts(self, n: int) -> list[str]:
+        body = (_PROMPT_SENTENCE * self.prompt_repeat).strip()
         if self.use_unique_prompts:
-            return _make_unique_prompts(n)
-        return [_LONG_PROMPT_BODY] * n
+            return _make_unique_prompts(n, body=body)
+        return [body] * n
 
     def send_parallel_requests(
         self,
-        n: int = 8,
+        n: Optional[int] = None,
         *,
         assert_all_success: bool = True,
-        max_new_tokens: int = 2048,
-        timeout: float = 240.0,
+        max_new_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
+        ignore_eos: Optional[bool] = None,
     ) -> list[dict]:
-        """Fan out n parallel /generate requests; return list of response dicts."""
+        """Fan out n parallel /generate requests; return list of response dicts.
+
+        Unset sizes fall back to the ``default_*`` class attributes, so a subclass can
+        retune the whole workload for its backend in one place.
+        """
+        if n is None:
+            n = self.default_parallel_n
+        if max_new_tokens is None:
+            max_new_tokens = self.default_max_new_tokens
+        if timeout is None:
+            timeout = self.default_request_timeout
+        if ignore_eos is None:
+            ignore_eos = self.model_mode == "swa"
         results = post_parallel_generate(
             url=self.base_url + "/generate",
             prompts=self.make_prompts(n),
             max_new_tokens=max_new_tokens,
             timeout=timeout,
+            ignore_eos=ignore_eos,
         )
         if assert_all_success:
             for result in results:
@@ -155,9 +184,9 @@ class CanaryE2EBase(CapturedServerE2EBase):
         """Assert that the SWA path was genuinely exercised.
 
         Three signals must all hold:
-          - ``swa_out_of_window_tokens >= 1``: at least one prefix token has been clipped
-            out of the sliding window (its SWA mapping is 0). Any prompt longer than the
-            SWA window produces this — proves the SWA window slide actually ran.
+          - ``swa_out_of_window_tokens >= 1``: at least one token has slid out of the
+            sliding window (its SWA mapping is 0). This only appears once a request decodes
+            past the window, so the window evicts — proves the SWA window slide actually ran.
           - ``swa_full_idx_divergence >= 1``: SWA pool has actually remapped at least one
             slot to a non-identity index (i.e. real slot reuse / eviction occurred). The
             workload must drive SWA pool pressure for this to fire — required because the
@@ -165,34 +194,44 @@ class CanaryE2EBase(CapturedServerE2EBase):
             traffic, and we must keep it covered.
           - ``verify_swa < verify_full``: SWA verify kernel processed fewer tokens than
             FULL — proves both kernel groups ran and the window short-circuited SWA.
+
+        The first two signals are checked as the *peak* across all sampled forwards, not
+        only the last sample. The divergence reporter snapshots one live forward batch per
+        interval; under PP it snapshots a single micro-batch, which may hold only in-window
+        requests even when another micro-batch diverged. "Was the SWA path ever exercised?"
+        is a max-over-samples question, so a trailing in-window sample must not mask an
+        earlier diverging one. ``verify_swa``/``verify_full`` are monotonic running totals,
+        so the lag check reads the last sample.
         """
-        last_parsed = None
-        last_line: str = ""
+        samples: list[tuple[SwaDivergenceLog, str]] = []
         for _ in range(max_retries):
             time.sleep(flush_wait_seconds)
-            log_text = self._captured_log_text()
-            found = SwaDivergenceLog.find_last(log_text)
-            if found is not None:
-                last_parsed, last_line = found
+            samples = SwaDivergenceLog.find_all(self._captured_log_text())
+            if samples:
                 break
 
-        if last_parsed is None:
+        if not samples:
             raise AssertionError(
                 "No kv_canary swa_divergence line found in server log after "
                 f"{max_retries} retries (wait={flush_wait_seconds}s each). "
                 f"Log tail:\n{self._captured_log_text()[-2000:]}"
             )
 
-        if last_parsed.swa_out_of_window_tokens < min_swa_out_of_window_tokens:
+        peak_out_of_window = max(p.swa_out_of_window_tokens for p, _ in samples)
+        peak_full_idx_divergence = max(p.swa_full_idx_divergence for p, _ in samples)
+        last_parsed, last_line = samples[-1]
+
+        if peak_out_of_window < min_swa_out_of_window_tokens:
             raise AssertionError(
-                f"SWA path not exercised: swa_out_of_window_tokens={last_parsed.swa_out_of_window_tokens} "
-                f"< min={min_swa_out_of_window_tokens}. Line: {last_line}"
+                f"SWA path not exercised: peak swa_out_of_window_tokens={peak_out_of_window} "
+                f"< min={min_swa_out_of_window_tokens} across {len(samples)} samples. "
+                f"Last line: {last_line}"
             )
-        if last_parsed.swa_full_idx_divergence < min_swa_full_idx_divergence:
+        if peak_full_idx_divergence < min_swa_full_idx_divergence:
             raise AssertionError(
-                f"SWA pool reuse not exercised: swa_full_idx_divergence={last_parsed.swa_full_idx_divergence} "
-                f"< min={min_swa_full_idx_divergence}. The workload did not drive enough SWA pool pressure "
-                f"to force slot remap. Line: {last_line}"
+                f"SWA pool reuse not exercised: peak swa_full_idx_divergence={peak_full_idx_divergence} "
+                f"< min={min_swa_full_idx_divergence} across {len(samples)} samples. The workload "
+                f"did not drive enough SWA pool pressure to force slot remap. Last line: {last_line}"
             )
         if require_verify_lag and not (
             last_parsed.verify_swa < last_parsed.verify_full
@@ -204,7 +243,7 @@ class CanaryE2EBase(CapturedServerE2EBase):
             )
 
 
-def _make_unique_prompts(n: int) -> list[str]:
+def _make_unique_prompts(n: int, *, body: str = _LONG_PROMPT_BODY) -> list[str]:
     if n > len(_UNIQUE_PROMPT_FIRST_CHARS):
         raise ValueError(
             f"unique prompt count {n} exceeds supported count "
@@ -215,7 +254,7 @@ def _make_unique_prompts(n: int) -> list[str]:
         (
             f"{_UNIQUE_PROMPT_FIRST_CHARS[i]}"
             f"{hex(i * 0x9E3779B1 & 0xFFFFFFFF)[2:]} "
-            f"{_LONG_PROMPT_BODY}"
+            f"{body}"
         )
         for i in range(n)
     ]

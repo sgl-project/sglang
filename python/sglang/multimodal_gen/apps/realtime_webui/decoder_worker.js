@@ -1,50 +1,6 @@
 const RAW_RGB_CONTENT_TYPE = "application/x-raw-rgb";
-const RAW_RGB_DELTA_GZIP_CONTENT_TYPE = "application/x-raw-rgb-delta-gzip";
-const RAW_RGBA_DELTA_GZIP_CONTENT_TYPE = "application/x-raw-rgba-delta-gzip";
 const WEBP_FRAME_CONTENT_TYPE = "image/webp";
 const JPEG_FRAME_CONTENT_TYPE = "image/jpeg";
-
-let lastFrame = null;
-
-function reset() {
-  lastFrame = null;
-}
-
-async function gunzipBytes(payload) {
-  if (typeof DecompressionStream === "undefined") {
-    throw new Error("This browser does not support gzip stream decoding");
-  }
-  const stream = new Blob([payload]).stream().pipeThrough(new DecompressionStream("gzip"));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
-}
-
-async function restoreDeltaGzipFrames(header, payload) {
-  const frameBytes = Number(header.bytes_per_frame);
-  const count = Number(header.num_frames);
-  const expectedSize = frameBytes * count;
-  const restored = await gunzipBytes(payload);
-  if (restored.length !== expectedSize) {
-    throw new Error(`delta payload size mismatch: expected ${expectedSize}, got ${restored.length}`);
-  }
-
-  let previous = header.delta_reference === "previous-frame" ? lastFrame : null;
-  if (header.delta_reference === "previous-frame") {
-    if (!previous) throw new Error("Missing previous frame for delta payload");
-    if (previous.byteLength !== frameBytes) {
-      throw new Error("Previous frame size does not match current delta payload");
-    }
-  }
-
-  for (let f = 0; f < count; f++) {
-    const offset = f * frameBytes;
-    if (previous) {
-      for (let i = 0; i < frameBytes; i++) restored[offset + i] ^= previous[i];
-    }
-    previous = restored.slice(offset, offset + frameBytes);
-  }
-  lastFrame = previous;
-  return restored;
-}
 
 function rawFramesToRgbaBuffers(header, payload) {
   const width = Number(header.width);
@@ -80,24 +36,36 @@ function rawFramesToRgbaBuffers(header, payload) {
   return buffers;
 }
 
-async function encodedFrameToRgbaBuffers(header, payload) {
-  if (typeof createImageBitmap === "undefined" || typeof OffscreenCanvas === "undefined") {
+function splitEncodedPayload(header, payload) {
+  const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+  const lengths = Array.isArray(header.payload_lengths) && header.payload_lengths.length
+    ? header.payload_lengths.map(Number)
+    : [bytes.byteLength];
+  const payloads = [];
+  let offset = 0;
+  for (const length of lengths) {
+    payloads.push(bytes.buffer.slice(
+      bytes.byteOffset + offset,
+      bytes.byteOffset + offset + length,
+    ));
+    offset += length;
+  }
+  return payloads;
+}
+
+async function encodedFramesToImageBitmaps(header, payload) {
+  if (typeof createImageBitmap === "undefined") {
     throw new Error("This browser does not support worker image decoding");
   }
 
-  const blob = new Blob([payload], { type: header.content_type });
-  const bitmap = await createImageBitmap(blob);
-  const width = bitmap.width;
-  const height = bitmap.height;
-  const canvas = new OffscreenCanvas(width, height);
-  const ctx = canvas.getContext("2d", { alpha: false });
-  ctx.drawImage(bitmap, 0, 0);
-  const image = ctx.getImageData(0, 0, width, height);
-  bitmap.close?.();
+  const frames = await Promise.all(splitEncodedPayload(header, payload).map((framePayload) => (
+    createImageBitmap(new Blob([framePayload], { type: header.content_type }))
+  )));
   return {
-    width,
-    height,
-    frames: [image.data.buffer],
+    width: frames[0]?.width || 0,
+    height: frames[0]?.height || 0,
+    frame_type: "bitmap",
+    frames,
   };
 }
 
@@ -107,26 +75,17 @@ async function decode(header, payload) {
     header.content_type === WEBP_FRAME_CONTENT_TYPE ||
     header.content_type === JPEG_FRAME_CONTENT_TYPE
   ) {
-    const decoded = await encodedFrameToRgbaBuffers(header, payload);
+    const decoded = await encodedFramesToImageBitmaps(header, payload);
     return {
       id: header.__decode_id,
       width: decoded.width,
       height: decoded.height,
       chunk: Number(header.chunk_index),
+      frame_type: decoded.frame_type,
       frames: decoded.frames,
     };
   } else if (header.content_type === RAW_RGB_CONTENT_TYPE) {
     rawPayload = new Uint8Array(payload);
-    const frameBytes = Number(header.bytes_per_frame);
-    const count = Number(header.num_frames);
-    lastFrame = count > 0
-      ? rawPayload.slice((count - 1) * frameBytes, count * frameBytes)
-      : null;
-  } else if (
-    header.content_type === RAW_RGB_DELTA_GZIP_CONTENT_TYPE ||
-    header.content_type === RAW_RGBA_DELTA_GZIP_CONTENT_TYPE
-  ) {
-    rawPayload = await restoreDeltaGzipFrames(header, payload);
   } else {
     throw new Error(`Unsupported content type ${header.content_type}`);
   }
@@ -143,15 +102,8 @@ async function decode(header, payload) {
 self.onmessage = async (event) => {
   const message = event.data;
   try {
-    if (message.type === "reset") {
-      reset();
-      return;
-    }
     const result = await decode(message.header, message.payload);
-    self.postMessage(
-      { type: "decoded", ...result },
-      result.frames,
-    );
+    self.postMessage({ type: "decoded", ...result }, result.frames);
   } catch (error) {
     self.postMessage({
       type: "error",

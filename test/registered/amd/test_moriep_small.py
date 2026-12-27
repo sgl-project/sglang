@@ -42,16 +42,17 @@ def wait_all_ports_release(base_url, timeout_s=60):
     print(f"Warning: some ports still occupied after {timeout_s}s")
 
 
-register_amd_ci(est_time=5400, suite="stage-c-test-large-8-gpu-amd")
+# The low-latency, MTP-only and EPLB configs run nightly from
+# test_moriep_small_extra.py.
+register_amd_ci(est_time=2400, suite="nightly-test-8-gpu-amd", nightly=True)
 
 common_args = [
     "--tp-size",
     "8",
     "--ep-size",
     "8",
-    "--dp-size",
+    "--attn-dp-size",
     "8",
-    "--enable-dp-attention",
     "--moe-a2a-backend",
     "mori",
     "--trust-remote-code",
@@ -72,8 +73,20 @@ common_args = [
     "32768",
     "--attention-backend",
     "aiter",
-    "--cuda-graph-max-bs",
+    "--cuda-graph-max-bs-decode",
     "32",
+]
+
+eplb_args = [
+    "--enable-eplb",
+    "--ep-num-redundant-experts",
+    "32",
+    "--eplb-rebalance-num-iterations",
+    "50",
+    "--expert-distribution-recorder-buffer-size",
+    "50",
+    "--ep-dispatch-algorithm",
+    "static",
 ]
 
 mtp_args = [
@@ -90,25 +103,31 @@ mtp_args = [
 ]
 
 
-class TestPureDP(CustomTestCase):
+class MoriEPMixin:
+    extra_args = ()
+    min_accept_length = None
+    enable_sdma = False
+    eplb_chunk_size = None
 
     @classmethod
     def setUpClass(cls):
         cls.model = DEFAULT_DEEPEP_MODEL_NAME_FOR_TEST
         cls.base_url = DEFAULT_URL_FOR_TEST
-        other_args = common_args
-
         env = dict(os.environ)
         env["SGLANG_USE_AITER"] = "1"
         env["SGLANG_MORI_DISPATCH_DTYPE"] = "bf16"
         env["SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK"] = "128"
+        if cls.eplb_chunk_size is not None:
+            env["SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE"] = cls.eplb_chunk_size
         env["MORI_SHMEM_MODE"] = "ISOLATION"  # avoid out of symmetric heap memory
+        if cls.enable_sdma:
+            env["MORI_ENABLE_SDMA"] = "true"
 
         cls.process = popen_launch_server(
             cls.model,
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH * 5,
-            other_args=other_args,
+            other_args=[*common_args, *cls.extra_args],
             env=env,
         )
 
@@ -117,394 +136,45 @@ class TestPureDP(CustomTestCase):
         kill_process_tree(cls.process.pid)
         wait_all_ports_release(cls.base_url)
 
-    def test_gsm8k(
-        self,
-    ):
+    def test_gsm8k(self):
         args = SimpleNamespace(
             num_shots=5,
             data_path=None,
             num_questions=200,
             max_new_tokens=512,
             parallel=128,
-            host="http://127.0.0.1",
-            port=int(self.base_url.split(":")[-1]),
-        )
-        metrics = run_eval_few_shot_gsm8k(args)
-        print(f"{metrics=}")
-
-        self.assertGreaterEqual(metrics["accuracy"], 0.90)
-
-
-class TestMTP(CustomTestCase):
-
-    @classmethod
-    def setUpClass(cls):
-        cls.model = DEFAULT_DEEPEP_MODEL_NAME_FOR_TEST
-        cls.base_url = DEFAULT_URL_FOR_TEST
-        other_args = common_args + mtp_args
-
-        env = dict(os.environ)
-        env["SGLANG_USE_AITER"] = "1"
-        env["SGLANG_MORI_DISPATCH_DTYPE"] = "bf16"
-        env["SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK"] = "128"
-        env["MORI_SHMEM_MODE"] = "ISOLATION"  # avoid out of symmetric heap memory
-
-        cls.process = popen_launch_server(
-            cls.model,
-            cls.base_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH * 5,
-            other_args=other_args,
-            env=env,
-        )
-
-    @classmethod
-    def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
-        wait_all_ports_release(cls.base_url)
-
-    def test_gsm8k(
-        self,
-    ):
-        args = SimpleNamespace(
-            num_shots=5,
-            data_path=None,
-            num_questions=200,
-            max_new_tokens=512,
-            parallel=128,
-            host="http://127.0.0.1",
+            host="127.0.0.1",
             port=int(self.base_url.split(":")[-1]),
         )
         metrics = run_eval_few_shot_gsm8k(args)
         print(f"{metrics=}")
         self.assertGreaterEqual(metrics["accuracy"], 0.90)
 
-        server_info = requests.get(self.base_url + "/server_info")
-        avg_spec_accept_length = server_info.json()["internal_states"][0][
-            "avg_spec_accept_length"
-        ]
-        print(f"{avg_spec_accept_length=}")
-        self.assertGreaterEqual(avg_spec_accept_length, 2.8)
-
-
-class TestNormal(CustomTestCase):
-
-    @classmethod
-    def setUpClass(cls):
-        cls.model = DEFAULT_DEEPEP_MODEL_NAME_FOR_TEST
-        cls.base_url = DEFAULT_URL_FOR_TEST
-        other_args = common_args + [
-            "--deepep-mode",
-            "normal",
-        ]
-
-        env = dict(os.environ)
-        env["SGLANG_USE_AITER"] = "1"
-        env["SGLANG_MORI_DISPATCH_DTYPE"] = "bf16"
-        env["SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK"] = "128"
-        env["MORI_SHMEM_MODE"] = "ISOLATION"  # avoid out of symmetric heap memory
-
-        cls.process = popen_launch_server(
-            cls.model,
-            cls.base_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH * 5,
-            other_args=other_args,
-            env=env,
-        )
-
-    @classmethod
-    def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
-        wait_all_ports_release(cls.base_url)
-
-    def test_gsm8k(
-        self,
-    ):
-        args = SimpleNamespace(
-            num_shots=5,
-            data_path=None,
-            num_questions=200,
-            max_new_tokens=512,
-            parallel=128,
-            host="http://127.0.0.1",
-            port=int(self.base_url.split(":")[-1]),
-        )
-        metrics = run_eval_few_shot_gsm8k(args)
-        print(f"{metrics=}")
-
-        self.assertGreaterEqual(metrics["accuracy"], 0.90)
-
-
-class TestLowLatency(CustomTestCase):
-
-    @classmethod
-    def setUpClass(cls):
-        cls.model = DEFAULT_DEEPEP_MODEL_NAME_FOR_TEST
-        cls.base_url = DEFAULT_URL_FOR_TEST
-        other_args = common_args + [
-            "--deepep-mode",
-            "low_latency",
-        ]
-
-        env = dict(os.environ)
-        env["SGLANG_USE_AITER"] = "1"
-        env["SGLANG_MORI_DISPATCH_DTYPE"] = "bf16"
-        env["SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK"] = "128"
-        env["MORI_SHMEM_MODE"] = "ISOLATION"  # avoid out of symmetric heap memory
-        # FIXME(billishyahao): enable p2p due to no rdma devices on CI machine
-        # env["MORI_DISABLE_P2P"] = "1"
-
-        cls.process = popen_launch_server(
-            cls.model,
-            cls.base_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH * 5,
-            other_args=other_args,
-            env=env,
-        )
-
-    @classmethod
-    def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
-        wait_all_ports_release(cls.base_url)
-
-    def test_gsm8k(
-        self,
-    ):
-        args = SimpleNamespace(
-            num_shots=5,
-            data_path=None,
-            num_questions=200,
-            max_new_tokens=512,
-            parallel=128,
-            host="http://127.0.0.1",
-            port=int(self.base_url.split(":")[-1]),
-        )
-        metrics = run_eval_few_shot_gsm8k(args)
-        print(f"{metrics=}")
-
-        self.assertGreaterEqual(metrics["accuracy"], 0.90)
-
-
-class TestTBOwithNormal(CustomTestCase):
-
-    @classmethod
-    def setUpClass(cls):
-        cls.model = DEFAULT_DEEPEP_MODEL_NAME_FOR_TEST
-        cls.base_url = DEFAULT_URL_FOR_TEST
-        other_args = common_args + [
-            "--deepep-mode",
-            "normal",
-            "--enable-two-batch-overlap",
-        ]
-
-        env = dict(os.environ)
-        env["SGLANG_USE_AITER"] = "1"
-        env["SGLANG_MORI_DISPATCH_DTYPE"] = "bf16"
-        env["SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK"] = "128"
-        env["MORI_SHMEM_MODE"] = "ISOLATION"  # avoid out of symmetric heap memory
-
-        cls.process = popen_launch_server(
-            cls.model,
-            cls.base_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH * 5,
-            other_args=other_args,
-            env=env,
-        )
-
-    @classmethod
-    def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
-        wait_all_ports_release(cls.base_url)
-
-    def test_gsm8k(
-        self,
-    ):
-        args = SimpleNamespace(
-            num_shots=5,
-            data_path=None,
-            num_questions=200,
-            max_new_tokens=512,
-            parallel=128,
-            host="http://127.0.0.1",
-            port=int(self.base_url.split(":")[-1]),
-        )
-        metrics = run_eval_few_shot_gsm8k(args)
-        print(f"{metrics=}")
-
-        self.assertGreaterEqual(metrics["accuracy"], 0.90)
-
-
-class TestTBOwithLowLatency(CustomTestCase):
-
-    @classmethod
-    def setUpClass(cls):
-        cls.model = DEFAULT_DEEPEP_MODEL_NAME_FOR_TEST
-        cls.base_url = DEFAULT_URL_FOR_TEST
-        other_args = common_args + [
-            "--deepep-mode",
-            "low_latency",
-            "--enable-two-batch-overlap",
-        ]
-
-        env = dict(os.environ)
-        env["SGLANG_USE_AITER"] = "1"
-        env["SGLANG_MORI_DISPATCH_DTYPE"] = "bf16"
-        env["SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK"] = "128"
-        env["MORI_SHMEM_MODE"] = "ISOLATION"  # avoid out of symmetric heap memory
-        # FIXME(billishyahao): enable p2p due to no rdma devices on CI machine
-        # env["MORI_DISABLE_P2P"] = "1"
-
-        cls.process = popen_launch_server(
-            cls.model,
-            cls.base_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH * 5,
-            other_args=other_args,
-            env=env,
-        )
-
-    @classmethod
-    def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
-        wait_all_ports_release(cls.base_url)
-
-    def test_gsm8k(
-        self,
-    ):
-        args = SimpleNamespace(
-            num_shots=5,
-            data_path=None,
-            num_questions=200,
-            max_new_tokens=512,
-            parallel=128,
-            host="http://127.0.0.1",
-            port=int(self.base_url.split(":")[-1]),
-        )
-        metrics = run_eval_few_shot_gsm8k(args)
-        print(f"{metrics=}")
-
-        self.assertGreaterEqual(metrics["accuracy"], 0.90)
-
-
-class TestMTPwithTBONormal(CustomTestCase):
-
-    @classmethod
-    def setUpClass(cls):
-        cls.model = DEFAULT_DEEPEP_MODEL_NAME_FOR_TEST
-        cls.base_url = DEFAULT_URL_FOR_TEST
-        other_args = (
-            common_args
-            + mtp_args
-            + [
-                "--deepep-mode",
-                "normal",
-                "--enable-two-batch-overlap",
+        if self.min_accept_length is not None:
+            server_info = requests.get(self.base_url + "/server_info")
+            avg_spec_accept_length = server_info.json()["internal_states"][0][
+                "avg_spec_accept_length"
             ]
-        )
-
-        env = dict(os.environ)
-        env["SGLANG_USE_AITER"] = "1"
-        env["SGLANG_MORI_DISPATCH_DTYPE"] = "bf16"
-        env["SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK"] = "128"
-        env["MORI_SHMEM_MODE"] = "ISOLATION"  # avoid out of symmetric heap memory
-        env["MORI_ENABLE_SDMA"] = "true"
-
-        cls.process = popen_launch_server(
-            cls.model,
-            cls.base_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH * 5,
-            other_args=other_args,
-            env=env,
-        )
-
-    @classmethod
-    def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
-        wait_all_ports_release(cls.base_url)
-
-    def test_gsm8k(
-        self,
-    ):
-        args = SimpleNamespace(
-            num_shots=5,
-            data_path=None,
-            num_questions=200,
-            max_new_tokens=512,
-            parallel=128,
-            host="http://127.0.0.1",
-            port=int(self.base_url.split(":")[-1]),
-        )
-        metrics = run_eval_few_shot_gsm8k(args)
-        print(f"{metrics=}")
-        self.assertGreaterEqual(metrics["accuracy"], 0.90)
-
-        server_info = requests.get(self.base_url + "/server_info")
-        avg_spec_accept_length = server_info.json()["internal_states"][0][
-            "avg_spec_accept_length"
-        ]
-        print(f"{avg_spec_accept_length=}")
-        self.assertGreaterEqual(avg_spec_accept_length, 2.8)
+            print(f"{avg_spec_accept_length=}")
+            self.assertGreaterEqual(avg_spec_accept_length, self.min_accept_length)
 
 
-class TestMTPwithTBOLowLatency(CustomTestCase):
+class TestPureDP(MoriEPMixin, CustomTestCase):
+    pass
 
-    @classmethod
-    def setUpClass(cls):
-        cls.model = DEFAULT_DEEPEP_MODEL_NAME_FOR_TEST
-        cls.base_url = DEFAULT_URL_FOR_TEST
-        other_args = (
-            common_args
-            + mtp_args
-            + [
-                "--deepep-mode",
-                "low_latency",
-                "--enable-two-batch-overlap",
-            ]
-        )
 
-        env = dict(os.environ)
-        env["SGLANG_USE_AITER"] = "1"
-        env["SGLANG_MORI_DISPATCH_DTYPE"] = "bf16"
-        env["SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK"] = "128"
-        env["SGLANG_ENABLE_SPEC_V2"] = "false"
-        env["MORI_SHMEM_MODE"] = "ISOLATION"  # avoid out of symmetric heap memory
-        # FIXME(billishyahao): enable p2p due to no rdma devices on CI machine
-        # env["MORI_DISABLE_P2P"] = "1"
-        env["MORI_ENABLE_SDMA"] = "true"
+class TestNormal(MoriEPMixin, CustomTestCase):
+    extra_args = ["--deepep-mode", "normal"]
 
-        cls.process = popen_launch_server(
-            cls.model,
-            cls.base_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH * 5,
-            other_args=other_args,
-            env=env,
-        )
 
-    @classmethod
-    def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
-        wait_all_ports_release(cls.base_url)
+class TestTBOwithNormal(MoriEPMixin, CustomTestCase):
+    extra_args = ["--deepep-mode", "normal", "--enable-two-batch-overlap"]
 
-    def test_gsm8k(
-        self,
-    ):
-        args = SimpleNamespace(
-            num_shots=5,
-            data_path=None,
-            num_questions=200,
-            max_new_tokens=512,
-            parallel=128,
-            host="http://127.0.0.1",
-            port=int(self.base_url.split(":")[-1]),
-        )
-        metrics = run_eval_few_shot_gsm8k(args)
-        print(f"{metrics=}")
-        self.assertGreaterEqual(metrics["accuracy"], 0.90)
 
-        server_info = requests.get(self.base_url + "/server_info")
-        avg_spec_accept_length = server_info.json()["internal_states"][0][
-            "avg_spec_accept_length"
-        ]
-        print(f"{avg_spec_accept_length=}")
-        self.assertGreaterEqual(avg_spec_accept_length, 2.8)
+class TestMTPwithTBONormal(MoriEPMixin, CustomTestCase):
+    extra_args = mtp_args + ["--deepep-mode", "normal", "--enable-two-batch-overlap"]
+    min_accept_length = 2.8
+    enable_sdma = True
 
 
 if __name__ == "__main__":

@@ -7,22 +7,28 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.layers import dp_attention as _dp_attention
 from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool, ReqToTokenPool
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
     forward_context,
     get_token_to_kv_pool,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.server_args import set_global_server_args_for_scheduler
+from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-from ..mock_server_args import make_mock_server_args
-
-_dp_attention.get_attention_tp_size = lambda: 1
+_parallel_override = get_parallel().override(attn_tp_size=1)
+_parallel_override.__enter__()
 
 DEFAULT_HIDDEN_SIZE = 64
 DEFAULT_KV_LORA_RANK = 32
@@ -171,7 +177,9 @@ class TinyMLAModelConfig:
         self.scaling = self.head_dim**-0.5
         self.is_encoder_decoder = False
         self.is_multimodal = False
+        self.model_is_mrope = False
         self.is_generation = True
+        self.quantization = None
         self.is_hybrid_swa = False
         self.is_local_attention_model = False
         self.attention_chunk_size = None
@@ -186,13 +194,18 @@ class TinyMLAModelConfig:
             qk_rope_head_dim=qk_rope_head_dim,
             v_head_dim=kv_lora_rank,
         )
+        self.hf_config.get_text_config = lambda: self.hf_config
         self.hf_text_config = self.hf_config
+        self.linear_attn_registry_result = None
 
     def get_num_attention_heads(self, tp_size: int) -> int:
         assert self.num_attention_heads % tp_size == 0
         return self.num_attention_heads // tp_size
 
-    def get_num_kv_heads(self, tp_size: int) -> int:
+    def get_max_num_attention_heads(self) -> int:
+        return self.num_attention_heads
+
+    def get_num_kv_heads(self, tp_size: int, dcp_size: int = 1) -> int:
         return 1
 
 
@@ -216,43 +229,57 @@ class MockMLAModelRunner(ModelRunner):
         self.device = device
         self.dtype = dtype
         # `kv_cache_dtype` is the dtype the *storage* uses. For FP8 KV
-        # cache (the production deployment dtype for tokenspeed_mla and
-        # some trtllm_mla configs), the pool stores quantized bytes
+        # cache (the production deployment dtype for some trtllm_mla
+        # configs), the pool stores quantized bytes
         # while the model still projects K/V in bf16; `set_mla_kv_buffer`
         # does the BF16->FP8 cast on the way in.
         self.kv_cache_dtype = torch.float8_e4m3fn if fp8_kv_cache else dtype
+        self.kv_cache_dtype_str = "fp8_e4m3" if fp8_kv_cache else "auto"
+        # This runner's own resolved backends (production stamps these in
+        # ModelRunner.initialize); a draft runner would carry its own.
+        self.prefill_attention_backend_str = case.backend
+        self.decode_attention_backend_str = case.backend
+        self.draft_attention_backend = None
         self.gpu_id = 0
         self.canary_manager = None
         self.page_size = case.page_size
         self.model_config = model_config
-        self.tp_size = 1
-        self.dp_size = 1
-        self.pp_size = 1
+        # FlashInfer MLA __init__ scans model.modules() for attn_type.
+        self.model = nn.Module()
+        self.spec_algorithm = SpeculativeAlgorithm.NONE
         speculative_num_draft_tokens = (
             max(case.input_lens)
             if case.forward_mode.is_target_verify()
-            or case.forward_mode.is_draft_extend(include_v2=True)
+            or case.forward_mode.is_draft_extend_v2()
             else 0
         )
-        self.server_args = make_mock_server_args(
+        self._server_args_override = get_context().override_server_args(
             attention_backend=case.backend,
             chunked_prefill_size=-1,
-            disable_cuda_graph=disable_cuda_graph,
+            cuda_graph_config=CudaGraphConfig(
+                decode=PhaseConfig(
+                    backend=Backend.DISABLED if disable_cuda_graph else Backend.FULL,
+                ),
+                prefill=PhaseConfig(
+                    backend=(
+                        Backend.DISABLED
+                        if (disable_cuda_graph or disable_piecewise_cuda_graph)
+                        else Backend.TC_PIECEWISE
+                    ),
+                ),
+            ),
             disable_chunked_prefix_cache=True,
-            disable_piecewise_cuda_graph=disable_piecewise_cuda_graph,
             disable_radix_cache=False,
             disaggregation_mode=None,
             dllm_algorithm=None,
             dllm_algorithm_config=None,
             dp_size=1,
-            enable_dp_attention=False,
             enable_deterministic_inference=False,
             enable_mis=False,
             flashinfer_mla_disable_ragged=True,
             is_embedding=False,
             kv_cache_dtype="fp8_e4m3" if fp8_kv_cache else "auto",
             max_running_requests=None,
-            model_path=None,
             pp_size=1,
             revision=None,
             speculative_algorithm=None,
@@ -263,10 +290,11 @@ class MockMLAModelRunner(ModelRunner):
             triton_attention_num_kv_splits=8,
             triton_attention_split_tile_size=None,
         )
-        set_global_server_args_for_scheduler(self.server_args)
+        self.server_args = self._server_args_override.install()
+        self.max_running_requests = pool_batch_size
         self.req_to_token_pool = ReqToTokenPool(
             size=pool_batch_size,
-            max_context_len=max_context_len,
+            row_width=max_context_len,
             device=device,
             enable_memory_saver=False,
         )
@@ -281,15 +309,27 @@ class MockMLAModelRunner(ModelRunner):
             device=device,
             enable_memory_saver=False,
         )
-        self.token_to_kv_pool_allocator = SimpleNamespace(page_size=case.page_size)
-        self.attn_cp_size = 1
+        # A static allocator: ids index the pools as they are.
+        self.token_to_kv_pool_allocator = SimpleNamespace(
+            page_size=case.page_size,
+            hands_out_virtual_ids=False,
+            state_id_spaces=lambda: {},
+            request_id_spaces=lambda: {},
+        )
+        self.is_draft_worker = False
+        self.init_runner_ids()
         self.attention_chunk_size = None
         self.hisparse_coordinator = None
         self.init_new_workspace = False
         self.is_hybrid_swa = False
         self.sliding_window_size = None
         self.use_mla_backend = True
-        self.is_draft_worker = False
+        self._kernel_warmed_up = True
+        # Runner-mode helpers mutate speculative graph sizes after construction.
+        self.graph_shared_output = GraphSharedOutput(
+            device=self.device,
+            max_rows=pool_batch_size * max_context_len,
+        )
 
     @property
     def hybrid_gdn_config(self):
@@ -662,6 +702,8 @@ def _make_forward_batch(
         seq_lens_sum=sum(seq_lens),
         positions=torch.tensor(positions, dtype=torch.int64, device=device),
     )
+    # Production batches take their KV ids from a plan (`init_new`).
+    runner.runner_ids.bind_own_plan(batch)
 
     if case.forward_mode.is_extend(include_draft_extend_v2=True):
         extend_seq_lens = torch.tensor(input_lens, dtype=torch.int32, device=device)
@@ -998,109 +1040,6 @@ def make_mla_case_with_lens(
         prefix_lens=prefix_lens,
         extend_lens=input_lens,
     )
-
-
-def mla_fixture_inputs(fixture: MLAAttentionFixture) -> dict[str, Any]:
-    return {
-        "prefix_hidden": fixture.prefix_hidden,
-        "input_hidden": fixture.input_hidden,
-    }
-
-
-def _random_hidden_by_lens(
-    lens: tuple[int, ...],
-    *,
-    hidden_size: int,
-    dtype: torch.dtype,
-    device: str,
-) -> list[torch.Tensor]:
-    return [
-        torch.randn(length, hidden_size, dtype=dtype, device=device) for length in lens
-    ]
-
-
-def make_mla_random_inputs(
-    case: MLAAttentionCase,
-    fixture: MLAAttentionFixture,
-    *,
-    dtype: torch.dtype,
-    device: str,
-) -> dict[str, Any]:
-    hidden_size = fixture.actual_module.hidden_size
-    return {
-        "prefix_hidden": _random_hidden_by_lens(
-            case.prefix_lens,
-            hidden_size=hidden_size,
-            dtype=dtype,
-            device=device,
-        ),
-        "input_hidden": torch.randn(
-            case.num_input_tokens,
-            hidden_size,
-            dtype=dtype,
-            device=device,
-        ),
-    }
-
-
-def make_mla_padded_replay_inputs(
-    case: MLAAttentionCase,
-    fixture: MLAAttentionFixture,
-    pad_prefix_lens: tuple[int, ...],
-    base_inputs: dict[str, Any],
-    *,
-    dtype: torch.dtype,
-    device: str,
-) -> dict[str, Any]:
-    hidden_size = fixture.actual_module.hidden_size
-    pad_prefix_hidden = _random_hidden_by_lens(
-        pad_prefix_lens,
-        hidden_size=hidden_size,
-        dtype=dtype,
-        device=device,
-    )
-    pad_input_hidden = torch.randn(
-        case.num_input_tokens - base_inputs["input_hidden"].shape[0],
-        hidden_size,
-        dtype=dtype,
-        device=device,
-    )
-    return {
-        "prefix_hidden": base_inputs["prefix_hidden"] + pad_prefix_hidden,
-        "input_hidden": torch.cat(
-            [base_inputs["input_hidden"], pad_input_hidden],
-            dim=0,
-        ),
-    }
-
-
-def make_mla_token_padded_inputs(
-    _case: MLAAttentionCase,
-    fixture: MLAAttentionFixture,
-    static_num_tokens: int,
-    base_inputs: dict[str, Any],
-    *,
-    dtype: torch.dtype,
-    device: str,
-) -> dict[str, Any]:
-    hidden_size = fixture.actual_module.hidden_size
-    raw_num_tokens = base_inputs["input_hidden"].shape[0]
-    if static_num_tokens < raw_num_tokens:
-        raise ValueError("static_num_tokens must cover the live input token count.")
-
-    pad_input_hidden = torch.randn(
-        static_num_tokens - raw_num_tokens,
-        hidden_size,
-        dtype=dtype,
-        device=device,
-    )
-    return {
-        "prefix_hidden": base_inputs["prefix_hidden"],
-        "input_hidden": torch.cat(
-            [base_inputs["input_hidden"], pad_input_hidden],
-            dim=0,
-        ),
-    }
 
 
 def prepare_mla_runner_inputs(

@@ -51,10 +51,6 @@ class MlxQuantizationConfig(QuantizationConfig):
         "reached this error, SGLANG_USE_MLX=1 is likely not set."
     )
 
-    def __init__(self, preset: str):
-        super().__init__()
-        self.preset = preset
-
     @classmethod
     def get_name(cls) -> str:
         return "mlx"
@@ -73,7 +69,7 @@ class MlxQuantizationConfig(QuantizationConfig):
         return []
 
     @classmethod
-    def from_config(cls, config: Dict[str, Any]) -> "MlxQuantizationConfig":
+    def from_config(cls, config: Dict[str, Any]) -> MlxQuantizationConfig:
         raise NotImplementedError(cls._ERR)
 
     @classmethod

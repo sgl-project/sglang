@@ -10,11 +10,12 @@ from sglang.srt.layers.attention.flashattention_backend import (
 from sglang.srt.layers.attention.torch_native_backend import TorchNativeAttnBackend
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
     set_forward_context,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -50,19 +51,18 @@ class MockModelRunner:
         self.kv_cache_dtype = (
             self.dtype
         )  # torch dtype, required by FlashAttentionBackend
+        self.kv_cache_dtype_str = "auto"
 
-        # server_args is still needed for string-based config (kv_cache_dtype_str)
         self.server_args = type(
             "ServerArgs",
             (),
             {
-                "kv_cache_dtype": "auto",  # string version for kv_cache_dtype_str
+                "kv_cache_dtype": "auto",
                 "speculative_eagle_topk": None,
                 "speculative_num_draft_tokens": 0,
                 "enable_deterministic_inference": False,
             },
         )
-        self.attn_cp_size = 1
         # Create a large enough req_to_token_pool to fit the test usage.
         self.req_to_token_pool = type(
             "TokenPool",
@@ -70,6 +70,7 @@ class MockModelRunner:
             {
                 # A typical max_bs * max_context_len for cuda graph decode
                 "size": max_batch_size,
+                "row_width": max_context_len,
                 # Add req_to_token attribute
                 "req_to_token": torch.zeros(
                     max_batch_size,
@@ -222,15 +223,11 @@ class TestFlashAttentionBackend(CustomTestCase):
                 extend_prefix_lens=torch.tensor(
                     [prefix_len] * self.batch_size, device=self.device
                 ),
-                extend_prefix_lens_cpu=torch.tensor(
-                    [prefix_len] * self.batch_size, device="cpu"
-                ),
+                extend_prefix_lens_cpu=[prefix_len] * self.batch_size,
                 extend_seq_lens=torch.tensor(
                     [q_len] * self.batch_size, device=self.device
                 ),
-                extend_seq_lens_cpu=torch.tensor(
-                    [q_len] * self.batch_size, device="cpu"
-                ),
+                extend_seq_lens_cpu=[q_len] * self.batch_size,
             )
             if attn_cp_size > 1:
                 forward_batch.attn_cp_metadata = type(
@@ -508,6 +505,37 @@ class TestUpdateDraftDecodeSetExpandMetadata(CustomTestCase):
             )
             self.assertTrue(torch.equal(cache_seqlens_int32, expected_cache_seqlens))
             self.assertTrue(torch.equal(page_table, expected_page_table))
+
+    def test_draft_decode_set_expand_metadata_page_crossing(self):
+        """
+        Regression for fa3 EAGLE draft decode with topk > 1 and page_size > 1.
+        cache_loc arrives num_steps-wide; callers pre-slice it to `decode_length`
+        (the live draft tokens) before this helper runs, so the dedup'd scatter
+        never writes past the (decode_length + 1)-wide expand page_table row even
+        when consecutive draft tokens land on distinct pages.
+        """
+        bs, topk, page_size = 1, 2, 4
+        decode_length = 2
+        last_page_lens = torch.tensor([3], dtype=torch.int32)
+        # 2 live draft tokens per (batch, topk) crossing into distinct pages.
+        cache_loc = torch.tensor([[23, 28], [31, 36]], dtype=torch.int32)
+        cache_seqlens_int32 = torch.zeros(bs * topk, dtype=torch.int32)
+        # page_table is (decode_length + 1) wide (extra slot for the last partial
+        # page); the trailing column must stay zero.
+        page_table = torch.zeros(bs * topk, decode_length + 1, dtype=torch.int32)
+        draft_decode_set_expand_metadata(
+            cache_seqlens_int32=cache_seqlens_int32,
+            page_table=page_table,
+            last_page_lens=last_page_lens,
+            decode_length=decode_length,
+            cache_loc=cache_loc,
+            topk=topk,
+            page_size=page_size,
+        )
+        expected_page_table = torch.tensor([[5, 7, 0], [7, 9, 0]], dtype=torch.int32)
+        expected_cache_seqlens = torch.tensor([5, 5], dtype=torch.int32)
+        self.assertTrue(torch.equal(page_table, expected_page_table))
+        self.assertTrue(torch.equal(cache_seqlens_int32, expected_cache_seqlens))
 
     def test_update_draft_decode_set_expand_metadata_multi_batch(self):
         """

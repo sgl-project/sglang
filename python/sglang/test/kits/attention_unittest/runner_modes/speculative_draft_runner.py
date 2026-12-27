@@ -8,20 +8,19 @@ import torch
 from torch import nn
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.model_executor.cuda_graph_runner import set_global_graph_memory_pool
-from sglang.srt.model_executor.forward_batch_info import (
-    CaptureHiddenMode,
-    ForwardBatch,
-    ForwardMode,
-)
+from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.input_buffers import _forward_input_buffer_pool
-from sglang.srt.server_args import set_global_server_args_for_scheduler
+from sglang.srt.model_executor.runner import set_global_graph_memory_pool
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_info import EagleDraftInput
-from sglang.srt.speculative.eagle_worker import EAGLEWorker
+from sglang.srt.speculative.eagle_megakernel import STOCK_EAGLE_DRAFT_RUNTIME
+from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 from sglang.srt.speculative.frozen_kv_mtp_cuda_graph_runner import (
     FrozenKVMTPCudaGraphRunner,
 )
@@ -29,8 +28,11 @@ from sglang.srt.speculative.frozen_kv_mtp_info import (
     FrozenKVMTPContext,
     FrozenKVMTPDraftInput,
 )
-from sglang.srt.speculative.frozen_kv_mtp_worker import FrozenKVMTPWorker
+from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import FrozenKVMTPDraftWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
+    _token_loc as _dsa_token_loc,
+)
 
 from ..attention_methods.dense_attention import (
     DEFAULT_DEVICE,
@@ -53,9 +55,6 @@ from ..attention_methods.dsa_attention import (
     DSA_SPARSE_INDEX_TOPK,
     DSA_SPARSE_RTOL,
     DSAAttentionCase,
-)
-from ..attention_methods.dsa_attention import _token_loc as _dsa_token_loc
-from ..attention_methods.dsa_attention import (
     build_dsa_sparse_attention_fixture,
 )
 from ..attention_methods.dsv4_attention import (
@@ -152,6 +151,9 @@ class _DummyTpGroup:
 
 
 class _TinyDraftModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+
     def forward(self, *args, **kwargs):
         raise RuntimeError("EAGLEDraftCudaGraphRunner should call worker.draft_forward")
 
@@ -166,6 +168,10 @@ class _EagleDraftWorkerHarness:
         settings: EagleDraftRunnerSettings,
     ):
         self.model_runner = fixture.runner
+        # The draft graph runners run the model runner's capture tail hooks.
+        fixture.runner.capture_tail_hooks = getattr(
+            fixture.runner, "capture_tail_hooks", []
+        )
         self.draft_attn_backend = draft_attn_backend
         self.topk = settings.topk
         self.speculative_num_steps = settings.speculative_num_steps
@@ -174,11 +180,33 @@ class _EagleDraftWorkerHarness:
         self.model_config = fixture.runner.model_config
         self.speculative_algorithm = SpeculativeAlgorithm.EAGLE
         self.hot_token_id = None
+        self.draft_probs_need_vocab_scatter = False
+        self.draft_runtime = STOCK_EAGLE_DRAFT_RUNTIME
         self.model_runner.forward = model_forward
-        self.draft_forward = MethodType(EAGLEWorker.draft_forward, self)
+        self.draft_forward = MethodType(EagleDraftWorker.draft_forward, self)
+        self._build_verify_draft_probs = MethodType(
+            EagleDraftWorker._build_verify_draft_probs, self
+        )
+        # draft_forward's topk=1 fast path reads these prealloc buffers (built
+        # in EagleDraftWorker.__init__, which the harness skips), so build them
+        # here. _rebuild_topk1_chain_buffers asserts num_draft_tokens ==
+        # num_steps + 1; the fast path never reads num_draft_tokens, so pin it.
+        self.device = self.model_runner.device
+        if self.topk == 1:
+            self.speculative_num_draft_tokens = self.speculative_num_steps + 1
+        self._topk1_parents_prealloc = None
+        self._topk1_score_indices_prealloc = None
+        EagleDraftWorker._rebuild_topk1_chain_buffers(self)
+        EagleDraftWorker._init_dsa_index_share_state(self)
 
     @property
     def draft_model_runner(self):
+        return self.model_runner
+
+    @property
+    def draft_runner(self):
+        # V2 draft_forward reads self.draft_runner (forward / model_config /
+        # canary_manager); for the harness that's the fixture runner.
         return self.model_runner
 
 
@@ -192,6 +220,10 @@ class _FrozenKVMTPWorkerHarness:
         settings: EagleDraftRunnerSettings,
     ):
         self.model_runner = fixture.runner
+        # The draft graph runners run the model runner's capture tail hooks.
+        fixture.runner.capture_tail_hooks = getattr(
+            fixture.runner, "capture_tail_hooks", []
+        )
         self.draft_attn_backend = draft_attn_backend
         self.topk = settings.topk
         self.speculative_num_steps = settings.speculative_num_steps
@@ -210,26 +242,22 @@ class _FrozenKVMTPWorkerHarness:
         )
         self.model_runner.forward = model_forward
         self._hidden_size = settings.hidden_size
-        self.draft_forward = MethodType(FrozenKVMTPWorker.draft_forward, self)
+        self.draft_forward = MethodType(FrozenKVMTPDraftWorker.draft_forward, self)
         self._frozen_kv_target_view = MethodType(
-            FrozenKVMTPWorker._frozen_kv_target_view,
+            FrozenKVMTPDraftWorker._frozen_kv_target_view,
             self,
         )
-        self._target_kv_pool_view = MethodType(
-            FrozenKVMTPWorker._target_kv_pool_view,
-            self,
-        )
-        self._set_positions = MethodType(FrozenKVMTPWorker._set_positions, self)
+        self._set_positions = MethodType(FrozenKVMTPDraftWorker._set_positions, self)
         self._init_frozen_kv_metadata = MethodType(
-            FrozenKVMTPWorker._init_frozen_kv_metadata,
+            FrozenKVMTPDraftWorker._init_frozen_kv_metadata,
             self,
         )
         self._init_frozen_kv_metadata_capture_cuda_graph = MethodType(
-            FrozenKVMTPWorker._init_frozen_kv_metadata_capture_cuda_graph,
+            FrozenKVMTPDraftWorker._init_frozen_kv_metadata_capture_cuda_graph,
             self,
         )
         self._init_frozen_kv_metadata_replay_cuda_graph = MethodType(
-            FrozenKVMTPWorker._init_frozen_kv_metadata_replay_cuda_graph,
+            FrozenKVMTPDraftWorker._init_frozen_kv_metadata_replay_cuda_graph,
             self,
         )
 
@@ -260,9 +288,10 @@ def _seeded_rng(seed: int, *, device: str | torch.device):
 
 
 @contextmanager
-def _single_rank_graph_capture():
-    stream = torch.cuda.Stream()
-    yield SimpleNamespace(stream=stream)
+def _single_rank_graph_capture(stream=None):
+    # Mirrors `graph_capture(stream=None)`: capture runs on the caller's stream
+    # when it leases one, so the shim stays valid for both call shapes.
+    yield SimpleNamespace(stream=stream if stream is not None else torch.cuda.Stream())
 
 
 def _reset_cuda_graph_test_buffers() -> None:
@@ -277,17 +306,20 @@ def _configure_runner_for_eagle_draft(
     *,
     speculative_attention_mode: str = "decode",
 ) -> None:
-    server_args = runner.server_args
     updates = {
         "attention_backend": case.backend,
-        "cuda_graph_bs": [settings.capture_batch_size],
+        "cuda_graph_config": CudaGraphConfig(
+            decode=PhaseConfig(
+                bs=[settings.capture_batch_size],
+                max_bs=settings.capture_batch_size,
+            ),
+        ),
         "debug_cuda_graph": False,
         "decode_attention_backend": case.backend,
         "disable_cuda_graph_padding": False,
         "enable_cudagraph_gc": True,
         "enable_dp_lm_head": False,
         "enable_memory_saver": False,
-        "enable_pdmux": False,
         "enable_profile_cuda_graph": False,
         "enable_torch_compile": False,
         "enable_two_batch_overlap": False,
@@ -303,19 +335,20 @@ def _configure_runner_for_eagle_draft(
         "torch_compile_max_bs": 0,
         "use_mla_backend": runner.use_mla_backend,
     }
-    for key, value in updates.items():
-        setattr(server_args, key, value)
+    from sglang.srt.runtime_context import get_context
+    from sglang.test.test_utils import server_args_variant
+
+    runner.server_args = server_args_variant(runner.server_args, **updates)
+    get_context().set_server_args(runner.server_args)
 
     runner.spec_algorithm = SpeculativeAlgorithm.EAGLE
     runner.is_draft_worker = True
     runner.model = _TinyDraftModel()
-    runner.tp_group = _DummyTpGroup()
     runner.device_timer = None
     runner.model_config.spec_hidden_size = settings.hidden_size
     runner.model_config.dtype = runner.dtype
     runner.model_config.vocab_size = settings.vocab_size
     runner.model_config.hf_config.vocab_size = settings.vocab_size
-    set_global_server_args_for_scheduler(server_args)
 
 
 def _build_eagle_draft_fixture(
@@ -335,7 +368,6 @@ def _build_eagle_draft_fixture(
     )
     _configure_runner_for_eagle_draft(fixture.runner, case, settings)
     draft_attn_backend = DraftBackendFactory(
-        fixture.runner.server_args,
         fixture.runner,
         settings.topk,
         settings.speculative_num_steps,
@@ -366,7 +398,13 @@ def _build_frozen_kv_mtp_fixture(
         runner_batch_size=settings.capture_batch_size,
     )
     _configure_runner_for_eagle_draft(fixture.runner, case, settings)
-    fixture.runner.server_args.speculative_algorithm = "FROZEN_KV_MTP"
+    from sglang.srt.runtime_context import get_context
+    from sglang.test.test_utils import server_args_variant
+
+    fixture.runner.server_args = server_args_variant(
+        fixture.runner.server_args, speculative_algorithm="FROZEN_KV_MTP"
+    )
+    get_context().set_server_args(fixture.runner.server_args)
     fixture.runner.spec_algorithm = SpeculativeAlgorithm.FROZEN_KV_MTP
     fixture.runner.draft_attn_backend = fixture.backend
     fixture.runner.attn_backend = fixture.backend
@@ -390,14 +428,15 @@ def _run_eagle_draft_eager(
         init_eager_metadata(worker, batch, settings)
     else:
         worker.draft_attn_backend.init_forward_metadata(batch)
-    return worker.draft_forward(batch)
+    batch.mark_forward_metadata_ready()  # mirror production: pre-plan marks
+    return worker.draft_forward(batch, greedy=False)
 
 
 def _run_frozen_kv_mtp_eager(
     worker: _FrozenKVMTPWorkerHarness,
     batch: ForwardBatch,
 ):
-    return worker.draft_forward(batch, skip_attn_backend_init=False)
+    return worker.draft_forward(batch)
 
 
 def _capture_eagle_draft_graph_runner(
@@ -407,21 +446,14 @@ def _capture_eagle_draft_graph_runner(
 ) -> EAGLEDraftCudaGraphRunner:
     with (
         patch(
-            "sglang.srt.model_executor.cuda_graph_runner.graph_capture",
+            "sglang.srt.model_executor.runner.decode_cuda_graph_runner.graph_capture",
             _single_rank_graph_capture,
         ),
         patch(
-            "sglang.srt.model_executor.cuda_graph_runner.get_tensor_model_parallel_rank",
-            lambda: 0,
-        ),
-        patch(
-            "sglang.srt.model_executor.cuda_graph_runner.get_available_gpu_memory",
+            "sglang.srt.model_executor.runner.decode_cuda_graph_runner.get_available_gpu_memory",
             lambda *args, **kwargs: 0.0,
         ),
-        patch(
-            "sglang.srt.model_executor.cuda_graph_runner.get_attention_cp_size",
-            lambda: 1,
-        ),
+        get_parallel().override(attn_cp_size=1, tp_rank=0, tp_group=_DummyTpGroup()),
     ):
         _reset_cuda_graph_test_buffers()
         return EAGLEDraftCudaGraphRunner(
@@ -436,21 +468,14 @@ def _capture_frozen_kv_mtp_graph_runner(
 ) -> FrozenKVMTPCudaGraphRunner:
     with (
         patch(
-            "sglang.srt.model_executor.cuda_graph_runner.graph_capture",
+            "sglang.srt.model_executor.runner.decode_cuda_graph_runner.graph_capture",
             _single_rank_graph_capture,
         ),
         patch(
-            "sglang.srt.model_executor.cuda_graph_runner.get_tensor_model_parallel_rank",
-            lambda: 0,
-        ),
-        patch(
-            "sglang.srt.model_executor.cuda_graph_runner.get_available_gpu_memory",
+            "sglang.srt.model_executor.runner.decode_cuda_graph_runner.get_available_gpu_memory",
             lambda *args, **kwargs: 0.0,
         ),
-        patch(
-            "sglang.srt.model_executor.cuda_graph_runner.get_attention_cp_size",
-            lambda: 1,
-        ),
+        get_parallel().override(attn_cp_size=1, tp_rank=0, tp_group=_DummyTpGroup()),
     ):
         _reset_cuda_graph_test_buffers()
         return FrozenKVMTPCudaGraphRunner(worker)
@@ -494,6 +519,7 @@ def run_eagle_draft_cuda_graph_runner_case(
         )
         adapter.prepare_replay_state(eager_fixture, case, draft_inputs, settings)
         eager_batch = adapter.make_forward_batch(case, draft_inputs, settings)
+        eager_fixture.runner.runner_ids.bind_own_plan(eager_batch)
         expected = _run_eagle_draft_eager(
             eager_worker,
             eager_batch,
@@ -510,6 +536,7 @@ def run_eagle_draft_cuda_graph_runner_case(
         )
         adapter.prepare_replay_state(graph_fixture, case, draft_inputs, settings)
         graph_batch = adapter.make_forward_batch(case, draft_inputs, settings)
+        graph_fixture.runner.runner_ids.bind_own_plan(graph_batch)
         graph_runner = _capture_eagle_draft_graph_runner(
             graph_worker,
             graph_backend,
@@ -517,8 +544,8 @@ def run_eagle_draft_cuda_graph_runner_case(
         )
         adapter.prepare_replay_state(graph_fixture, case, draft_inputs, settings)
 
-        testcase.assertTrue(graph_runner.can_run(graph_batch))
-        actual = graph_runner.replay(graph_batch)
+        testcase.assertTrue(graph_runner.can_run_graph(graph_batch))
+        actual = graph_runner.execute(graph_batch)
         adapter.assert_outputs_close(actual, expected, settings)
     finally:
         _reset_cuda_graph_test_buffers()
@@ -549,6 +576,7 @@ def run_frozen_kv_mtp_cuda_graph_runner_case(
         )
         adapter.prepare_replay_state(eager_fixture, case, draft_inputs, settings)
         eager_batch = adapter.make_forward_batch(case, draft_inputs, settings)
+        eager_fixture.runner.runner_ids.bind_own_plan(eager_batch)
         expected = _run_frozen_kv_mtp_eager(eager_worker, eager_batch)
 
         graph_fixture, graph_worker, _ = _build_frozen_kv_mtp_fixture(
@@ -560,17 +588,32 @@ def run_frozen_kv_mtp_cuda_graph_runner_case(
         )
         adapter.prepare_replay_state(graph_fixture, case, draft_inputs, settings)
         graph_batch = adapter.make_forward_batch(case, draft_inputs, settings)
+        graph_fixture.runner.runner_ids.bind_own_plan(graph_batch)
         graph_runner = _capture_frozen_kv_mtp_graph_runner(graph_worker)
         adapter.prepare_replay_state(graph_fixture, case, draft_inputs, settings)
 
-        testcase.assertTrue(graph_runner.can_run(graph_batch))
-        actual = graph_runner.replay(graph_batch)
+        testcase.assertTrue(graph_runner.can_run_graph(graph_batch))
+        actual = graph_runner.execute(graph_batch)
         adapter.assert_outputs_close(actual, expected, settings)
     finally:
         _reset_cuda_graph_test_buffers()
 
 
-class _DenseEagleDraftForward:
+class _EagleDraftForward:
+    """Small embedding and LM head around the fixture's attention module."""
+
+    _missing_hidden = "EAGLE draft runner tests expect hidden-state drafts."
+
+    @classmethod
+    def from_fixture(cls, fixture, settings: EagleDraftRunnerSettings):
+        return cls(
+            module=fixture.actual_module,
+            hidden_size=settings.hidden_size,
+            vocab_size=settings.vocab_size,
+            dtype=settings.dtype,
+            device=settings.device,
+        )
+
     def __init__(
         self,
         *,
@@ -588,16 +631,18 @@ class _DenseEagleDraftForward:
             hidden_size, vocab_size, bias=False, dtype=dtype, device=device
         )
 
-    def __call__(self, forward_batch: ForwardBatch, *, skip_attn_backend_init: bool):
-        del skip_attn_backend_init
+    def __call__(self, forward_batch: ForwardBatch):
+        assert forward_batch.forward_metadata_ready, (
+            "draft-loop forward reached the runner without a pre-planned batch"
+        )
         spec_info = forward_batch.spec_info
         hidden_states = spec_info.hidden_states
         if hidden_states is None:
-            raise ValueError("EAGLE draft runner tests expect hidden-state drafts.")
+            raise ValueError(self._missing_hidden)
 
         token_hidden = self.token_embed(forward_batch.input_ids)
         hidden_states = hidden_states + token_hidden
-        hidden_states = self.module(hidden_states, forward_batch)
+        hidden_states = self._attention(hidden_states, forward_batch)
         logits = self.lm_head(hidden_states).float()
         return SimpleNamespace(
             logits_output=LogitsProcessorOutput(
@@ -606,34 +651,14 @@ class _DenseEagleDraftForward:
             )
         )
 
+    def _attention(self, hidden_states, forward_batch: ForwardBatch):
+        return self.module(hidden_states, forward_batch)
 
-class _FrozenKVMTPDenseDraftForward:
-    def __init__(
-        self,
-        *,
-        module,
-        hidden_size: int,
-        vocab_size: int,
-        dtype: torch.dtype,
-        device: str,
-    ):
-        self.module = module
-        self.token_embed = nn.Embedding(
-            vocab_size, hidden_size, dtype=dtype, device=device
-        )
-        self.lm_head = nn.Linear(
-            hidden_size, vocab_size, bias=False, dtype=dtype, device=device
-        )
 
-    def __call__(self, forward_batch: ForwardBatch, *, skip_attn_backend_init: bool):
-        del skip_attn_backend_init
-        spec_info = forward_batch.spec_info
-        hidden_states = spec_info.hidden_states
-        if hidden_states is None:
-            raise ValueError("Frozen-KV MTP runner tests expect hidden-state drafts.")
+class _FrozenKVMTPDenseDraftForward(_EagleDraftForward):
+    _missing_hidden = "Frozen-KV MTP runner tests expect hidden-state drafts."
 
-        token_hidden = self.token_embed(forward_batch.input_ids)
-        hidden_states = hidden_states + token_hidden
+    def _attention(self, hidden_states, forward_batch: ForwardBatch):
         q = self.module.q_proj(hidden_states)
         attn_output = self.module.attn(
             q,
@@ -642,55 +667,29 @@ class _FrozenKVMTPDenseDraftForward:
             forward_batch,
             save_kv_cache=False,
         )
-        hidden_states = self.module.o_proj(attn_output)
-        logits = self.lm_head(hidden_states).float()
-        return SimpleNamespace(
-            logits_output=LogitsProcessorOutput(
-                next_token_logits=logits,
-                hidden_states=hidden_states,
-            )
-        )
+        return self.module.o_proj(attn_output)
 
 
-def _make_dense_model_forward(fixture, settings: EagleDraftRunnerSettings):
-    return _DenseEagleDraftForward(
-        module=fixture.actual_module,
-        hidden_size=settings.hidden_size,
-        vocab_size=settings.vocab_size,
-        dtype=settings.dtype,
-        device=settings.device,
-    )
-
-
-def _make_dense_frozen_kv_mtp_model_forward(
-    fixture,
+def _make_eagle_draft_inputs(
+    case,
     settings: EagleDraftRunnerSettings,
-):
-    return _FrozenKVMTPDenseDraftForward(
-        module=fixture.actual_module,
-        hidden_size=settings.hidden_size,
-        vocab_size=settings.vocab_size,
-        dtype=settings.dtype,
-        device=settings.device,
-    )
-
-
-def _make_dense_draft_inputs(
-    case: DenseAttentionCase,
-    settings: EagleDraftRunnerSettings,
+    *,
+    seed: int,
+    index_offset: int = 5,
+    prob_range: tuple[float, float] = (0.55, 0.95),
 ) -> dict[str, torch.Tensor]:
-    with _seeded_rng(4080 + len(case.name) + settings.topk, device=settings.device):
+    with _seeded_rng(seed, device=settings.device):
         topk_index = (
             torch.arange(
                 case.batch_size * settings.topk,
                 dtype=torch.int64,
                 device=settings.device,
             ).view(case.batch_size, settings.topk)
-            + 3
+            + index_offset
         ) % settings.vocab_size
         topk_p = torch.linspace(
-            0.6,
-            0.9,
+            prob_range[0],
+            prob_range[1],
             steps=case.batch_size * settings.topk,
             dtype=torch.float32,
             device=settings.device,
@@ -706,6 +705,19 @@ def _make_dense_draft_inputs(
             "topk_p": topk_p,
             "topk_index": topk_index,
         }
+
+
+def _make_dense_draft_inputs(
+    case: DenseAttentionCase,
+    settings: EagleDraftRunnerSettings,
+) -> dict[str, torch.Tensor]:
+    return _make_eagle_draft_inputs(
+        case,
+        settings,
+        seed=4080 + len(case.name) + settings.topk,
+        index_offset=3,
+        prob_range=(0.6, 0.9),
+    )
 
 
 def _make_dense_frozen_kv_mtp_draft_inputs(
@@ -791,31 +803,14 @@ def _check_dense_draft_cache_layout(
                 )
 
 
-def _make_dense_eagle_draft_forward_batch(
-    case: DenseAttentionCase,
+def _make_eagle_draft_batch(
+    case,
     draft_inputs: dict[str, torch.Tensor],
     settings: EagleDraftRunnerSettings,
+    out_cache_locs: list[int],
+    *,
+    zero_input_ids: bool = False,
 ) -> ForwardBatch:
-    out_cache_locs = []
-    for req_idx, prefix_len in enumerate(case.prefix_lens):
-        for branch in range(settings.topk):
-            for step in range(settings.speculative_num_steps):
-                position = _dense_draft_cache_position(
-                    prefix_len=prefix_len,
-                    branch=branch,
-                    step=step,
-                    topk=settings.topk,
-                    speculative_num_steps=settings.speculative_num_steps,
-                )
-                out_cache_locs.append(
-                    _dense_token_loc(
-                        req_idx,
-                        position,
-                        page_size=case.page_size,
-                        max_context_len=settings.max_context_len,
-                    )
-                )
-
     spec_info = EagleDraftInput(
         topk_p=draft_inputs["topk_p"].clone(),
         topk_index=draft_inputs["topk_index"].clone(),
@@ -832,7 +827,15 @@ def _make_dense_eagle_draft_forward_batch(
     return ForwardBatch(
         forward_mode=ForwardMode.DECODE,
         batch_size=case.batch_size,
-        input_ids=None,
+        input_ids=(
+            torch.zeros(
+                case.batch_size * settings.topk,
+                dtype=torch.int32,
+                device=settings.device,
+            )
+            if zero_input_ids
+            else None
+        ),
         req_pool_indices=torch.arange(
             case.batch_size,
             dtype=torch.int32,
@@ -851,6 +854,38 @@ def _make_dense_eagle_draft_forward_batch(
         spec_info=spec_info,
         capture_hidden_mode=CaptureHiddenMode.LAST,
     )
+
+
+def _branched_draft_cache_locs(case, settings: EagleDraftRunnerSettings, token_loc):
+    out_cache_locs = []
+    for req_idx, prefix_len in enumerate(case.prefix_lens):
+        for branch in range(settings.topk):
+            for step in range(settings.speculative_num_steps):
+                position = _dense_draft_cache_position(
+                    prefix_len=prefix_len,
+                    branch=branch,
+                    step=step,
+                    topk=settings.topk,
+                    speculative_num_steps=settings.speculative_num_steps,
+                )
+                out_cache_locs.append(
+                    token_loc(
+                        req_idx,
+                        position,
+                        page_size=case.page_size,
+                        max_context_len=settings.max_context_len,
+                    )
+                )
+    return out_cache_locs
+
+
+def _make_dense_eagle_draft_forward_batch(
+    case: DenseAttentionCase,
+    draft_inputs: dict[str, torch.Tensor],
+    settings: EagleDraftRunnerSettings,
+) -> ForwardBatch:
+    out_cache_locs = _branched_draft_cache_locs(case, settings, _dense_token_loc)
+    return _make_eagle_draft_batch(case, draft_inputs, settings, out_cache_locs)
 
 
 def _make_dense_frozen_kv_mtp_forward_batch(
@@ -922,7 +957,7 @@ def run_dense_eagle_draft_cuda_graph_runner_case(
     )
     adapter = EagleDraftCudaGraphRunnerAdapter(
         build_fixture=build_dense_attention_fixture,
-        make_model_forward=_make_dense_model_forward,
+        make_model_forward=_EagleDraftForward.from_fixture,
         make_draft_inputs=_make_dense_draft_inputs,
         prepare_replay_state=_prepare_dense_draft_replay_state,
         make_forward_batch=_make_dense_eagle_draft_forward_batch,
@@ -973,7 +1008,7 @@ def run_dense_frozen_kv_mtp_cuda_graph_runner_case(
     )
     adapter = EagleDraftCudaGraphRunnerAdapter(
         build_fixture=build_dense_attention_fixture,
-        make_model_forward=_make_dense_frozen_kv_mtp_model_forward,
+        make_model_forward=_FrozenKVMTPDenseDraftForward.from_fixture,
         make_draft_inputs=_make_dense_frozen_kv_mtp_draft_inputs,
         prepare_replay_state=_prepare_dense_draft_replay_state,
         make_forward_batch=_make_dense_frozen_kv_mtp_forward_batch,
@@ -994,84 +1029,13 @@ def run_dense_frozen_kv_mtp_cuda_graph_runner_case(
     )
 
 
-class _MLAEagleDraftForward:
-    def __init__(
-        self,
-        *,
-        module,
-        hidden_size: int,
-        vocab_size: int,
-        dtype: torch.dtype,
-        device: str,
-    ):
-        self.module = module
-        self.token_embed = nn.Embedding(
-            vocab_size, hidden_size, dtype=dtype, device=device
-        )
-        self.lm_head = nn.Linear(
-            hidden_size, vocab_size, bias=False, dtype=dtype, device=device
-        )
-
-    def __call__(self, forward_batch: ForwardBatch, *, skip_attn_backend_init: bool):
-        del skip_attn_backend_init
-        spec_info = forward_batch.spec_info
-        hidden_states = spec_info.hidden_states
-        if hidden_states is None:
-            raise ValueError("EAGLE draft runner tests expect hidden-state drafts.")
-
-        token_hidden = self.token_embed(forward_batch.input_ids)
-        hidden_states = hidden_states + token_hidden
-        hidden_states = self.module(hidden_states, forward_batch)
-        logits = self.lm_head(hidden_states).float()
-        return SimpleNamespace(
-            logits_output=LogitsProcessorOutput(
-                next_token_logits=logits,
-                hidden_states=hidden_states,
-            )
-        )
-
-
-def _make_mla_model_forward(fixture, settings: EagleDraftRunnerSettings):
-    return _MLAEagleDraftForward(
-        module=fixture.actual_module,
-        hidden_size=settings.hidden_size,
-        vocab_size=settings.vocab_size,
-        dtype=settings.dtype,
-        device=settings.device,
-    )
-
-
 def _make_mla_draft_inputs(
     case: MLAAttentionCase,
     settings: EagleDraftRunnerSettings,
 ) -> dict[str, torch.Tensor]:
-    with _seeded_rng(5080 + len(case.name) + settings.topk, device=settings.device):
-        topk_index = (
-            torch.arange(
-                case.batch_size * settings.topk,
-                dtype=torch.int64,
-                device=settings.device,
-            ).view(case.batch_size, settings.topk)
-            + 5
-        ) % settings.vocab_size
-        topk_p = torch.linspace(
-            0.55,
-            0.95,
-            steps=case.batch_size * settings.topk,
-            dtype=torch.float32,
-            device=settings.device,
-        ).view(case.batch_size, settings.topk)
-        topk_p = topk_p / topk_p.sum(dim=-1, keepdim=True)
-        return {
-            "hidden_states": torch.randn(
-                case.batch_size,
-                settings.hidden_size,
-                dtype=settings.dtype,
-                device=settings.device,
-            ),
-            "topk_p": topk_p,
-            "topk_index": topk_index,
-        }
+    return _make_eagle_draft_inputs(
+        case, settings, seed=5080 + len(case.name) + settings.topk
+    )
 
 
 def _prepare_mla_draft_replay_state(
@@ -1133,61 +1097,8 @@ def _make_mla_eagle_draft_forward_batch(
     draft_inputs: dict[str, torch.Tensor],
     settings: EagleDraftRunnerSettings,
 ) -> ForwardBatch:
-    out_cache_locs = []
-    for req_idx, prefix_len in enumerate(case.prefix_lens):
-        for branch in range(settings.topk):
-            for step in range(settings.speculative_num_steps):
-                position = _dense_draft_cache_position(
-                    prefix_len=prefix_len,
-                    branch=branch,
-                    step=step,
-                    topk=settings.topk,
-                    speculative_num_steps=settings.speculative_num_steps,
-                )
-                out_cache_locs.append(
-                    _mla_token_loc(
-                        req_idx,
-                        position,
-                        page_size=case.page_size,
-                        max_context_len=settings.max_context_len,
-                    )
-                )
-
-    spec_info = EagleDraftInput(
-        topk_p=draft_inputs["topk_p"].clone(),
-        topk_index=draft_inputs["topk_index"].clone(),
-        hidden_states=draft_inputs["hidden_states"].clone(),
-        capture_hidden_mode=CaptureHiddenMode.LAST,
-        num_tokens_per_req=settings.topk,
-        num_tokens_for_logprob_per_req=settings.topk,
-    )
-    seq_lens = torch.tensor(
-        case.prefix_lens,
-        dtype=torch.int32,
-        device=settings.device,
-    )
-    return ForwardBatch(
-        forward_mode=ForwardMode.DECODE,
-        batch_size=case.batch_size,
-        input_ids=None,
-        req_pool_indices=torch.arange(
-            case.batch_size,
-            dtype=torch.int32,
-            device=settings.device,
-        ),
-        seq_lens=seq_lens,
-        seq_lens_cpu=torch.tensor(case.prefix_lens, dtype=torch.int32, device="cpu"),
-        out_cache_loc=torch.tensor(
-            out_cache_locs,
-            dtype=torch.int64,
-            device=settings.device,
-        ),
-        seq_lens_sum=sum(case.prefix_lens),
-        positions=seq_lens.repeat_interleave(settings.topk).to(torch.int64),
-        spec_algorithm=SpeculativeAlgorithm.EAGLE,
-        spec_info=spec_info,
-        capture_hidden_mode=CaptureHiddenMode.LAST,
-    )
+    out_cache_locs = _branched_draft_cache_locs(case, settings, _mla_token_loc)
+    return _make_eagle_draft_batch(case, draft_inputs, settings, out_cache_locs)
 
 
 def run_mla_eagle_draft_cuda_graph_runner_case(
@@ -1221,7 +1132,7 @@ def run_mla_eagle_draft_cuda_graph_runner_case(
     )
     adapter = EagleDraftCudaGraphRunnerAdapter(
         build_fixture=build_mla_attention_fixture,
-        make_model_forward=_make_mla_model_forward,
+        make_model_forward=_EagleDraftForward.from_fixture,
         make_draft_inputs=_make_mla_draft_inputs,
         prepare_replay_state=_prepare_mla_draft_replay_state,
         make_forward_batch=_make_mla_eagle_draft_forward_batch,
@@ -1243,91 +1154,11 @@ def run_mla_eagle_draft_cuda_graph_runner_case(
     )
 
 
-class _DSV4EagleDraftForward:
-    """Minimal DSV4 draft model forward.
-
-    Mirrors `_MLAEagleDraftForward` but routes through
-    `ProjectedDSV4Attention.forward` which production-style writes K to the
-    SWA pool before invoking the active step backend.
-    """
-
-    def __init__(
-        self,
-        *,
-        module,
-        hidden_size: int,
-        vocab_size: int,
-        dtype: torch.dtype,
-        device: str,
-    ):
-        self.module = module
-        self.token_embed = nn.Embedding(
-            vocab_size, hidden_size, dtype=dtype, device=device
-        )
-        self.lm_head = nn.Linear(
-            hidden_size, vocab_size, bias=False, dtype=dtype, device=device
-        )
-
-    def __call__(self, forward_batch: ForwardBatch, *, skip_attn_backend_init: bool):
-        del skip_attn_backend_init
-        spec_info = forward_batch.spec_info
-        hidden_states = spec_info.hidden_states
-        if hidden_states is None:
-            raise ValueError("EAGLE draft runner tests expect hidden-state drafts.")
-
-        token_hidden = self.token_embed(forward_batch.input_ids)
-        hidden_states = hidden_states + token_hidden
-        hidden_states = self.module(hidden_states, forward_batch)
-        logits = self.lm_head(hidden_states).float()
-        return SimpleNamespace(
-            logits_output=LogitsProcessorOutput(
-                next_token_logits=logits,
-                hidden_states=hidden_states,
-            )
-        )
-
-
-def _make_dsv4_model_forward(fixture, settings: EagleDraftRunnerSettings):
-    return _DSV4EagleDraftForward(
-        module=fixture.actual_module,
-        hidden_size=settings.hidden_size,
-        vocab_size=settings.vocab_size,
-        dtype=settings.dtype,
-        device=settings.device,
-    )
-
-
 def _make_dsv4_draft_inputs(
     case: DSV4AttentionCase,
     settings: EagleDraftRunnerSettings,
 ) -> dict[str, torch.Tensor]:
-    with _seeded_rng(9180 + len(case.name), device=settings.device):
-        topk_index = (
-            torch.arange(
-                case.batch_size * settings.topk,
-                dtype=torch.int64,
-                device=settings.device,
-            ).view(case.batch_size, settings.topk)
-            + 5
-        ) % settings.vocab_size
-        topk_p = torch.linspace(
-            0.55,
-            0.95,
-            steps=case.batch_size * settings.topk,
-            dtype=torch.float32,
-            device=settings.device,
-        ).view(case.batch_size, settings.topk)
-        topk_p = topk_p / topk_p.sum(dim=-1, keepdim=True)
-        return {
-            "hidden_states": torch.randn(
-                case.batch_size,
-                settings.hidden_size,
-                dtype=settings.dtype,
-                device=settings.device,
-            ),
-            "topk_p": topk_p,
-            "topk_index": topk_index,
-        }
+    return _make_eagle_draft_inputs(case, settings, seed=9180 + len(case.name))
 
 
 def _prepare_dsv4_draft_replay_state(
@@ -1415,42 +1246,7 @@ def _make_dsv4_eagle_draft_forward_batch(
                     max_context_len=settings.max_context_len,
                 )
             )
-
-    spec_info = EagleDraftInput(
-        topk_p=draft_inputs["topk_p"].clone(),
-        topk_index=draft_inputs["topk_index"].clone(),
-        hidden_states=draft_inputs["hidden_states"].clone(),
-        capture_hidden_mode=CaptureHiddenMode.LAST,
-        num_tokens_per_req=settings.topk,
-        num_tokens_for_logprob_per_req=settings.topk,
-    )
-    seq_lens = torch.tensor(
-        case.prefix_lens,
-        dtype=torch.int32,
-        device=settings.device,
-    )
-    return ForwardBatch(
-        forward_mode=ForwardMode.DECODE,
-        batch_size=case.batch_size,
-        input_ids=None,
-        req_pool_indices=torch.arange(
-            case.batch_size,
-            dtype=torch.int32,
-            device=settings.device,
-        ),
-        seq_lens=seq_lens,
-        seq_lens_cpu=torch.tensor(case.prefix_lens, dtype=torch.int32, device="cpu"),
-        out_cache_loc=torch.tensor(
-            out_cache_locs,
-            dtype=torch.int64,
-            device=settings.device,
-        ),
-        seq_lens_sum=sum(case.prefix_lens),
-        positions=seq_lens.repeat_interleave(settings.topk).to(torch.int64),
-        spec_algorithm=SpeculativeAlgorithm.EAGLE,
-        spec_info=spec_info,
-        capture_hidden_mode=CaptureHiddenMode.LAST,
-    )
+    return _make_eagle_draft_batch(case, draft_inputs, settings, out_cache_locs)
 
 
 def run_dsv4_eagle_draft_cuda_graph_runner_case(
@@ -1466,6 +1262,7 @@ def run_dsv4_eagle_draft_cuda_graph_runner_case(
     vocab_size: int = 64,
     dtype: torch.dtype = torch.bfloat16,
     device: str = "cuda",
+    force_gpu_only_seq_lens: bool = False,
 ):
     settings = EagleDraftRunnerSettings(
         topk=topk,
@@ -1480,12 +1277,20 @@ def run_dsv4_eagle_draft_cuda_graph_runner_case(
         atol=DSV4_ATOL,
         rtol=DSV4_RTOL,
     )
+
+    def _make_forward_batch(case, draft_inputs, settings):
+        batch = _make_dsv4_eagle_draft_forward_batch(case, draft_inputs, settings)
+        if force_gpu_only_seq_lens:
+            batch.seq_lens_cpu = None
+            batch.seq_lens_sum = None
+        return batch
+
     adapter = EagleDraftCudaGraphRunnerAdapter(
         build_fixture=build_dsv4_attention_fixture,
-        make_model_forward=_make_dsv4_model_forward,
+        make_model_forward=_EagleDraftForward.from_fixture,
         make_draft_inputs=_make_dsv4_draft_inputs,
         prepare_replay_state=_prepare_dsv4_draft_replay_state,
-        make_forward_batch=_make_dsv4_eagle_draft_forward_batch,
+        make_forward_batch=_make_forward_batch,
         check_case=_check_dsv4_draft_cache_layout,
         init_eager_metadata=_init_dsv4_eager_metadata,
     )
@@ -1513,7 +1318,7 @@ def run_dsv4_eagle_draft_cuda_graph_runner_case(
 # at `deepseek_v4_backend.py:636-663` forces `need_compress=False`).
 
 
-class _DSAEagleDraftForward:
+class _DSAEagleDraftForward(_EagleDraftForward):
     """Minimal DSA draft model forward.
 
     Synthesizes `topk_indices` from `batch.seq_lens` (production gets
@@ -1523,23 +1328,6 @@ class _DSAEagleDraftForward:
     space — the backend translates them to pool slots via
     `transform_index_page_table_decode`.
     """
-
-    def __init__(
-        self,
-        *,
-        module,
-        hidden_size: int,
-        vocab_size: int,
-        dtype: torch.dtype,
-        device: str,
-    ):
-        self.module = module
-        self.token_embed = nn.Embedding(
-            vocab_size, hidden_size, dtype=dtype, device=device
-        )
-        self.lm_head = nn.Linear(
-            hidden_size, vocab_size, bias=False, dtype=dtype, device=device
-        )
 
     def _synthesize_topk_indices(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """Trailing-topk indices per query in token-position space.
@@ -1568,16 +1356,7 @@ class _DSAEagleDraftForward:
             torch.full_like(indices, -1),
         )
 
-    def __call__(self, forward_batch: ForwardBatch, *, skip_attn_backend_init: bool):
-        del skip_attn_backend_init
-        spec_info = forward_batch.spec_info
-        hidden_states = spec_info.hidden_states
-        if hidden_states is None:
-            raise ValueError("EAGLE draft runner tests expect hidden-state drafts.")
-
-        token_hidden = self.token_embed(forward_batch.input_ids)
-        hidden_states = hidden_states + token_hidden
-
+    def _attention(self, hidden_states, forward_batch: ForwardBatch):
         # DSA projects to nope+rope separately and writes the new K to
         # cache through `module.attn` (which delegates to the backend's
         # `forward_decode`).
@@ -1598,59 +1377,14 @@ class _DSAEagleDraftForward:
         attn_output = attn_output.reshape(
             -1, self.module.num_heads * self.module.qk_nope_head_dim
         )
-        hidden_states = self.module.o_proj(attn_output)
-        # Map back to spec hidden_size dim. The o_proj output is
-        # `hidden_size`; lm_head expects `hidden_size` too.
-        logits = self.lm_head(hidden_states).float()
-        return SimpleNamespace(
-            logits_output=LogitsProcessorOutput(
-                next_token_logits=logits,
-                hidden_states=hidden_states,
-            )
-        )
-
-
-def _make_dsa_model_forward(fixture, settings: EagleDraftRunnerSettings):
-    return _DSAEagleDraftForward(
-        module=fixture.actual_module,
-        hidden_size=settings.hidden_size,
-        vocab_size=settings.vocab_size,
-        dtype=settings.dtype,
-        device=settings.device,
-    )
+        return self.module.o_proj(attn_output)
 
 
 def _make_dsa_draft_inputs(
     case: DSAAttentionCase,
     settings: EagleDraftRunnerSettings,
 ) -> dict[str, torch.Tensor]:
-    with _seeded_rng(9380 + len(case.name), device=settings.device):
-        topk_index = (
-            torch.arange(
-                case.batch_size * settings.topk,
-                dtype=torch.int64,
-                device=settings.device,
-            ).view(case.batch_size, settings.topk)
-            + 5
-        ) % settings.vocab_size
-        topk_p = torch.linspace(
-            0.55,
-            0.95,
-            steps=case.batch_size * settings.topk,
-            dtype=torch.float32,
-            device=settings.device,
-        ).view(case.batch_size, settings.topk)
-        topk_p = topk_p / topk_p.sum(dim=-1, keepdim=True)
-        return {
-            "hidden_states": torch.randn(
-                case.batch_size,
-                settings.hidden_size,
-                dtype=settings.dtype,
-                device=settings.device,
-            ),
-            "topk_p": topk_p,
-            "topk_index": topk_index,
-        }
+    return _make_eagle_draft_inputs(case, settings, seed=9380 + len(case.name))
 
 
 def _prepare_dsa_draft_replay_state(
@@ -1717,45 +1451,8 @@ def _make_dsa_eagle_draft_forward_batch(
                     max_context_len=settings.max_context_len,
                 )
             )
-
-    spec_info = EagleDraftInput(
-        topk_p=draft_inputs["topk_p"].clone(),
-        topk_index=draft_inputs["topk_index"].clone(),
-        hidden_states=draft_inputs["hidden_states"].clone(),
-        capture_hidden_mode=CaptureHiddenMode.LAST,
-        num_tokens_per_req=settings.topk,
-        num_tokens_for_logprob_per_req=settings.topk,
-    )
-    seq_lens = torch.tensor(
-        case.prefix_lens,
-        dtype=torch.int32,
-        device=settings.device,
-    )
-    return ForwardBatch(
-        forward_mode=ForwardMode.DECODE,
-        batch_size=case.batch_size,
-        input_ids=torch.zeros(
-            case.batch_size * settings.topk,
-            dtype=torch.int32,
-            device=settings.device,
-        ),
-        req_pool_indices=torch.arange(
-            case.batch_size,
-            dtype=torch.int32,
-            device=settings.device,
-        ),
-        seq_lens=seq_lens,
-        seq_lens_cpu=torch.tensor(case.prefix_lens, dtype=torch.int32, device="cpu"),
-        out_cache_loc=torch.tensor(
-            out_cache_locs,
-            dtype=torch.int64,
-            device=settings.device,
-        ),
-        seq_lens_sum=sum(case.prefix_lens),
-        positions=seq_lens.repeat_interleave(settings.topk).to(torch.int64),
-        spec_algorithm=SpeculativeAlgorithm.EAGLE,
-        spec_info=spec_info,
-        capture_hidden_mode=CaptureHiddenMode.LAST,
+    return _make_eagle_draft_batch(
+        case, draft_inputs, settings, out_cache_locs, zero_input_ids=True
     )
 
 
@@ -1801,7 +1498,7 @@ def run_dsa_eagle_draft_cuda_graph_runner_case(
     )
     adapter = EagleDraftCudaGraphRunnerAdapter(
         build_fixture=build_dsa_sparse_attention_fixture,
-        make_model_forward=_make_dsa_model_forward,
+        make_model_forward=_DSAEagleDraftForward.from_fixture,
         make_draft_inputs=_make_dsa_draft_inputs,
         prepare_replay_state=_prepare_dsa_draft_replay_state,
         make_forward_batch=_make_dsa_eagle_draft_forward_batch,
@@ -1828,7 +1525,7 @@ def run_dsa_eagle_draft_cuda_graph_runner_case(
 #   1. Multi-query-per-request: `num_input_tokens = sum(input_lens)`.
 #   2. Routes through `forward_extend` rather than `forward_decode`.
 #      Production picks `dsa_decode_impl` (default `flashmla_kv`)
-#      because `is_draft_extend(include_v2=True)` is in the
+#      because `is_draft_extend_v2()` is in the
 #      decode-impl branch (`dsa_backend.py:1352-1358`).
 #   3. DraftBackendFactory returns a single `DeepseekSparseAttnBackend`
 #      (not a multi-step wrapper) via `_create_dsa_prefill_backend`.

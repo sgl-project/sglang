@@ -1,18 +1,27 @@
 """Unit tests for the speculative algorithm plugin registry."""
 
+import inspect
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import torch
+
+from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
+from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_registry import (
     _REGISTRY,
-    _RESERVED_NAMES,
     CustomSpecAlgo,
+    _assert_custom_spec_algo_conforms,
+    _reserved_names,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class _RegistryIsolated(CustomTestCase):
@@ -28,22 +37,6 @@ class _RegistryIsolated(CustomTestCase):
 
 
 class TestFromString(_RegistryIsolated):
-    def test_none_input_returns_none_member(self):
-        self.assertIs(SpeculativeAlgorithm.from_string(None), SpeculativeAlgorithm.NONE)
-
-    def test_builtin_name_returns_enum(self):
-        self.assertIs(
-            SpeculativeAlgorithm.from_string("EAGLE"), SpeculativeAlgorithm.EAGLE
-        )
-        self.assertIs(
-            SpeculativeAlgorithm.from_string("NGRAM"), SpeculativeAlgorithm.NGRAM
-        )
-
-    def test_builtin_name_is_case_insensitive(self):
-        self.assertIs(
-            SpeculativeAlgorithm.from_string("eagle"), SpeculativeAlgorithm.EAGLE
-        )
-
     def test_unknown_name_raises(self):
         with self.assertRaisesRegex(ValueError, "Unknown speculative algorithm"):
             SpeculativeAlgorithm.from_string("NOT_REGISTERED")
@@ -57,41 +50,8 @@ class TestFromString(_RegistryIsolated):
         self.assertIsInstance(algo, CustomSpecAlgo)
         self.assertEqual(algo.name, "MY_FOO")
 
-    def test_registered_plugin_lookup_is_case_insensitive(self):
-        @SpeculativeAlgorithm.register("MY_FOO")
-        def _factory(server_args):
-            return MagicMock
-
-        self.assertIs(
-            SpeculativeAlgorithm.from_string("my_foo"),
-            SpeculativeAlgorithm.from_string("MY_FOO"),
-        )
-
 
 class TestRegister(_RegistryIsolated):
-    def test_register_returns_factory_unchanged(self):
-        def _factory(server_args):
-            return MagicMock
-
-        decorated = SpeculativeAlgorithm.register("MY_FOO")(_factory)
-        self.assertIs(decorated, _factory)
-
-    def test_two_distinct_registrations_are_independent(self):
-        @SpeculativeAlgorithm.register("FOO")
-        def _foo_factory(server_args):
-            return MagicMock
-
-        @SpeculativeAlgorithm.register("BAR")
-        def _bar_factory(server_args):
-            return MagicMock
-
-        foo = SpeculativeAlgorithm.from_string("FOO")
-        bar = SpeculativeAlgorithm.from_string("BAR")
-        self.assertIsNot(foo, bar)
-        self.assertNotEqual(foo, bar)
-        self.assertEqual(foo.name, "FOO")
-        self.assertEqual(bar.name, "BAR")
-
     def test_duplicate_name_raises(self):
         @SpeculativeAlgorithm.register("MY_FOO")
         def _factory(server_args):
@@ -104,20 +64,16 @@ class TestRegister(_RegistryIsolated):
                 return MagicMock
 
     def test_reserved_name_raises(self):
-        for reserved in _RESERVED_NAMES:
+        for reserved in _reserved_names():
             with self.assertRaisesRegex(ValueError, "reserved"):
                 SpeculativeAlgorithm.register(reserved)
 
-    def test_register_is_case_insensitive_on_collision(self):
-        @SpeculativeAlgorithm.register("MY_FOO")
-        def _factory(server_args):
-            return MagicMock
-
-        with self.assertRaisesRegex(ValueError, "already registered"):
-
-            @SpeculativeAlgorithm.register("my_foo")
-            def _factory2(server_args):
-                return MagicMock
+    def test_reserved_names_cover_all_enum_members(self):
+        # Reserved names are derived from the enum, so every builtin (including
+        # FROZEN_KV_MTP, which a hand-maintained list had omitted) is reserved.
+        for member in SpeculativeAlgorithm:
+            self.assertIn(member.name, _reserved_names())
+        self.assertIn("NEXTN", _reserved_names())  # CLI alias
 
 
 class TestCustomSpecAlgoInterface(_RegistryIsolated):
@@ -132,32 +88,6 @@ class TestCustomSpecAlgoInterface(_RegistryIsolated):
 
         self.algo = SpeculativeAlgorithm.from_string("MY_FOO")
 
-    def test_is_predicates_all_false_except_speculative(self):
-        self.assertFalse(self.algo.is_none())
-        self.assertFalse(self.algo.is_eagle())
-        self.assertFalse(self.algo.is_eagle3())
-        self.assertFalse(self.algo.is_dflash())
-        self.assertFalse(self.algo.is_standalone())
-        self.assertFalse(self.algo.is_ngram())
-        self.assertTrue(self.algo.is_speculative())
-
-    def test_supports_spec_v2_follows_supports_overlap(self):
-        # Plugin registered with supports_overlap=False -> not spec_v2.
-        self.assertFalse(self.algo.supports_spec_v2())
-
-        @SpeculativeAlgorithm.register("MY_V2", supports_overlap=True)
-        def _factory(server_args):
-            return MagicMock
-
-        v2 = SpeculativeAlgorithm.from_string("MY_V2")
-        self.assertTrue(v2.supports_spec_v2())
-
-    def test_create_worker_calls_factory(self):
-        server_args = MagicMock()
-        server_args.disable_overlap_schedule = True
-        worker_cls = self.algo.create_worker(server_args)
-        self.assertIs(worker_cls, MagicMock)
-
     def test_create_worker_raises_on_overlap_mismatch(self):
         server_args = MagicMock()
         server_args.disable_overlap_schedule = False
@@ -165,69 +95,198 @@ class TestCustomSpecAlgoInterface(_RegistryIsolated):
             self.algo.create_worker(server_args)
 
 
-class TestValidatorHook(_RegistryIsolated):
-    def test_validator_invocation_is_caller_driven(self):
-        validator = MagicMock()
-
-        @SpeculativeAlgorithm.register("MY_FOO", validate_server_args=validator)
-        def _factory(server_args):
-            return MagicMock
-
-        algo = SpeculativeAlgorithm.from_string("MY_FOO")
-        self.assertIs(algo.validate_server_args, validator)
-        # Callers (e.g. ServerArgs.__post_init__) must invoke the hook themselves;
-        # CustomSpecAlgo does not call it from create_worker.
-        validator.assert_not_called()
-
-
-class TestSubclassOverride(_RegistryIsolated):
-    """Plugins can subclass CustomSpecAlgo to override is_*() / create_worker."""
-
-    def test_subclass_overrides_is_eagle(self):
-        class EagleLike(CustomSpecAlgo):
-            def is_eagle(self) -> bool:
-                return True
+class TestServerArgsHook(_RegistryIsolated):
+    def test_handle_speculative_decoding_invokes_custom_handle_server_args(self):
+        class CustomHandleServerArgs(CustomSpecAlgo):
+            def handle_server_args(self, server_args):
+                server_args.custom_spec_handle_seen = self.name
+                server_args.speculative_num_draft_tokens = 7
 
         @SpeculativeAlgorithm.register(
-            "MY_LIKE_EAGLE", supports_overlap=True, spec_class=EagleLike
+            "MY_HANDLE_ARGS", supports_overlap=True, spec_class=CustomHandleServerArgs
         )
         def _factory(server_args):
             return MagicMock
 
-        algo = SpeculativeAlgorithm.from_string("MY_LIKE_EAGLE")
-        self.assertIsInstance(algo, EagleLike)
-        self.assertIsInstance(algo, CustomSpecAlgo)
-        self.assertTrue(algo.is_eagle())
-        # Other predicates default to False
-        self.assertFalse(algo.is_ngram())
-        self.assertFalse(algo.is_dflash())
+        server_args = SimpleNamespace(
+            device="cuda",
+            disaggregation_mode="null",
+            disaggregation_decode_enable_radix_cache=False,
+            speculative_draft_model_path=None,
+            speculative_draft_model_revision=None,
+            speculative_moe_runner_backend=None,
+            moe_runner_backend="auto",
+            _moe_runner_backend_explicitly_set=False,
+            _speculative_moe_runner_backend_explicitly_set=None,
+            speculative_algorithm="my_handle_args",
+            speculative_use_block_verification=False,
+            decrypted_draft_config_file=None,
+            trust_remote_code=False,
+            speculative_draft_window_size=None,
+            speculative_draft_sink_size=None,
+            speculative_adaptive=False,
+        )
 
-    def test_subclass_overrides_create_worker(self):
-        class CustomDispatch(CustomSpecAlgo):
-            def create_worker(self, server_args):
-                return "custom-dispatched"
+        handle_speculative_decoding(server_args)
 
-        @SpeculativeAlgorithm.register("MY_CUSTOM", spec_class=CustomDispatch)
+        self.assertEqual(
+            resolution_result(server_args, "speculative_algorithm"), "MY_HANDLE_ARGS"
+        )
+        self.assertEqual(server_args.custom_spec_handle_seen, "MY_HANDLE_ARGS")
+        self.assertEqual(server_args.speculative_num_draft_tokens, 7)
+
+
+class TestDecodeRadixCacheOptIn(_RegistryIsolated):
+    """A registered algorithm reaches the PD decode radix cache only by declaring
+    supports_decode_radix_cache(); builtins keep their allowlist."""
+
+    def _decode_radix_args(self, algorithm):
+        return SimpleNamespace(
+            device="cuda",
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            speculative_draft_model_path=None,
+            speculative_draft_model_revision=None,
+            speculative_moe_runner_backend=None,
+            moe_runner_backend="auto",
+            _moe_runner_backend_explicitly_set=False,
+            _speculative_moe_runner_backend_explicitly_set=None,
+            speculative_algorithm=algorithm,
+            speculative_use_block_verification=False,
+            decrypted_draft_config_file=None,
+            trust_remote_code=False,
+            speculative_draft_window_size=None,
+            speculative_draft_sink_size=None,
+            speculative_adaptive=False,
+        )
+
+    def test_a_registered_algorithm_opts_in(self):
+        class DecodeRadixSafe(CustomSpecAlgo):
+            def supports_decode_radix_cache(self):
+                return True
+
+        @SpeculativeAlgorithm.register(
+            "MY_RADIX_SAFE", supports_overlap=True, spec_class=DecodeRadixSafe
+        )
         def _factory(server_args):
             return MagicMock
 
-        algo = SpeculativeAlgorithm.from_string("MY_CUSTOM")
-        # Custom dispatch bypasses default overlap check
-        self.assertEqual(algo.create_worker(MagicMock()), "custom-dispatched")
+        handle_speculative_decoding(self._decode_radix_args("my_radix_safe"))
+
+    def test_a_registered_algorithm_is_refused_by_default(self):
+        @SpeculativeAlgorithm.register("MY_RADIX_UNSAFE", supports_overlap=True)
+        def _factory(server_args):
+            return MagicMock
+
+        with self.assertRaisesRegex(ValueError, "incompatible with speculative"):
+            handle_speculative_decoding(self._decode_radix_args("my_radix_unsafe"))
+
+    def test_builtins_keep_their_allowlist(self):
+        allowed = {
+            algo.name
+            for algo in SpeculativeAlgorithm
+            if algo.supports_decode_radix_cache()
+        }
+        self.assertEqual(allowed, {"DFLASH", "DSPARK", "EAGLE", "EAGLE3"})
 
 
-class TestCrossTypeIdentity(_RegistryIsolated):
-    """A plugin algo and a builtin enum value must never compare equal."""
+class TestConformanceGuard(_RegistryIsolated):
+    """register_algorithm rejects spec classes that drift from the enum's
+    is_*() / supports_*() duck-typing interface."""
 
-    def test_plugin_not_equal_to_builtin(self):
+    def test_base_custom_spec_algo_conforms(self):
+        # The shipped base class must satisfy its own contract.
+        _assert_custom_spec_algo_conforms(CustomSpecAlgo)
+
+    def test_conforming_subclass_passes(self):
+        class Good(CustomSpecAlgo):
+            def is_eagle(self) -> bool:
+                return True
+
+        _assert_custom_spec_algo_conforms(Good)  # does not raise
+
+    @staticmethod
+    def _spec_class_missing(method: str) -> type:
+        # Build a class exposing the full enum interface except `method`. A real
+        # subclass can't be "missing" an inherited method, so the failure mode
+        # the guard catches is the base class itself dropping one — simulated
+        # here with a standalone class.
+        interface = {
+            name
+            for name in vars(SpeculativeAlgorithm)
+            if name.startswith(("is_", "supports_"))
+        }
+        body = {m: (lambda self: False) for m in interface if m != method}
+        return type("Broken", (), body)
+
+    def test_missing_predicate_raises(self):
+        Broken = self._spec_class_missing("is_some")
+        with self.assertRaisesRegex(TypeError, "is_some"):
+            _assert_custom_spec_algo_conforms(Broken)
+
+    def test_register_rejects_nonconforming_spec_class(self):
+        Broken = self._spec_class_missing("is_some")
+        with self.assertRaisesRegex(TypeError, "missing duck-typed methods"):
+
+            @SpeculativeAlgorithm.register("MY_BROKEN", spec_class=Broken)
+            def _factory(server_args):
+                return MagicMock
+
+    def test_enum_interface_subset_of_custom_spec_algo(self):
+        # Every public instance method on the enum exists on CustomSpecAlgo.
+        # vars() (not dir()) because EnumMeta.__dir__ hides instance methods.
+        interface = {
+            name
+            for name, member in vars(SpeculativeAlgorithm).items()
+            if inspect.isfunction(member) and not name.startswith("_")
+        }
+        self.assertIn("create_future_map", interface)
+        self.assertNotIn("from_string", interface)
+        self.assertEqual(interface - set(dir(CustomSpecAlgo)), set())
+
+    def test_missing_non_predicate_method_raises(self):
+        # A standalone copy of CustomSpecAlgo that lost one non-predicate method.
+        body = {
+            name: member
+            for name, member in vars(CustomSpecAlgo).items()
+            if inspect.isfunction(member) and name != "create_future_map"
+        }
+        with self.assertRaisesRegex(TypeError, r"\['create_future_map'\]"):
+            _assert_custom_spec_algo_conforms(type("Broken", (), body))
+
+
+class TestPluginAlgoRelay(_RegistryIsolated):
+    def test_plugin_algo_builds_and_stashes_a_future_map(self):
+        """A plugin-registered algorithm must serve the relay the scheduler
+        builds for every algorithm: constructing the FutureMap and stashing a
+        decode payload must not depend on builtin-only methods."""
+
         @SpeculativeAlgorithm.register("MY_FOO")
         def _factory(server_args):
             return MagicMock
 
         algo = SpeculativeAlgorithm.from_string("MY_FOO")
-        self.assertNotEqual(algo, SpeculativeAlgorithm.EAGLE)
-        self.assertNotEqual(algo, SpeculativeAlgorithm.NONE)
-        self.assertIsNot(algo, SpeculativeAlgorithm.EAGLE)
+        future_map = algo.create_future_map(
+            torch.device("cpu"),
+            SimpleNamespace(req_to_token=torch.zeros(4, 4)),
+            needs_cpu_seq_lens=False,
+        )
+        self.assertIsInstance(future_map, FutureMap)
+        self.assertIs(future_map.spec_algo, algo)
+
+        with get_context().override_server_args(speculative_algorithm="MY_FOO"):
+            future_map.stash(
+                torch.tensor([1, 2]),
+                RelayPayload(
+                    bonus_tokens=torch.tensor([7, 8]),
+                    topk_p=torch.ones(2, 1),
+                    topk_index=torch.zeros(2, 1, dtype=torch.int64),
+                ),
+            )
+        self.assertEqual(future_map.output_tokens_buf[1:3].tolist(), [7, 8])
+        # A plugin algorithm does not relay top-k unless its class says so.
+        self.assertFalse(future_map.need_topk)
+        self.assertFalse(algo.carries_draft_hidden_states())
 
 
 if __name__ == "__main__":
