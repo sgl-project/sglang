@@ -9,8 +9,7 @@ import triton.language as tl
 
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
-# Measured faster on MI355X and gfx1250 only; other GPUs keep fill_(0) plus a
-# 4-warp copy until they are measured.
+# Enabled on gfx95x (MI355X) and gfx1250; other GPUs keep fill_(0) plus a 4-warp copy.
 _USE_FUSED_ZERO_REST = is_gfx95_supported() or is_gfx1250_supported()
 
 
