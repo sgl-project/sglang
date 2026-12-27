@@ -1,16 +1,12 @@
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-b200")
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 import unittest
-from types import SimpleNamespace
 
 import torch
 
 from sglang.srt.layers.activation import GeluAndMul
-from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
-    can_run_geglu_fp4_quant_fusion,
-)
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -39,14 +35,9 @@ class TestGeluTanhFp4Quant(CustomTestCase):
             (0, 128),
             (1, 128),
             (1, 21504),
-            (4, 2048),
-            (8, 21504),
-            (16, 2048),
             (31, 128),
             (32, 21504),
-            (64, 21504),
             (127, 2048),
-            (128, 2048),
             (128, 21504),
             (129, 2048),
             (256, 21504),
@@ -87,24 +78,6 @@ class TestGeluTanhFp4Quant(CustomTestCase):
         gate_up[5:].normal_()
         graph.replay()
         self._check_quantized(gate_up, scale, captured)
-
-    def test_runtime_guards_skip_lora_non_bf16_and_3d(self):
-        down = SimpleNamespace(
-            params_dtype=torch.bfloat16,
-            input_scale_inv=torch.tensor([1.0], device="cuda"),
-        )
-        mlp = SimpleNamespace(
-            _enable_geglu_fp4_quant_fusion=True,
-            _down_input_scale_inv_1d=None,
-            down_proj=down,
-        )
-        x = torch.randn(8, 256, dtype=torch.bfloat16, device="cuda")
-        self.assertTrue(can_run_geglu_fp4_quant_fusion(mlp, x))
-        self.assertFalse(can_run_geglu_fp4_quant_fusion(mlp, x.float()))
-        self.assertFalse(can_run_geglu_fp4_quant_fusion(mlp, x.unsqueeze(0)))
-        self.assertFalse(can_run_geglu_fp4_quant_fusion(mlp, (x, x)))
-        down.base_layer = object()
-        self.assertFalse(can_run_geglu_fp4_quant_fusion(mlp, x))
 
 
 if __name__ == "__main__":

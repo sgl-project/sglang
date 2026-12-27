@@ -13,6 +13,7 @@
 # ==============================================================================
 from __future__ import annotations
 
+import os
 from typing import Tuple
 
 import torch
@@ -21,17 +22,13 @@ from sglang.srt.runtime_context import get_forward
 from sglang.srt.utils import print_info_once
 
 
-def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
-    """Fuse SiLU+mul with down_proj's NVFP4 input quant."""
-    if mlp.gate_up_proj is None:
-        return
+def _supports_fp4_input_fusion(gate_up, down) -> bool:
     from sglang.srt.layers.quantization.compressed_tensors.schemes import (
         CompressedTensorsW4A4Fp4,
     )
     from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
     from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4LinearMethod
 
-    gate_up, down = mlp.gate_up_proj, mlp.down_proj
     if (
         isinstance(gate_up.quant_method, ModelOptFp4LinearMethod)
         and gate_up.quant_method.quant_mode == "w4a4"
@@ -39,17 +36,24 @@ def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
     ):
         # The fused producer does not apply AWQ's per-input-channel scale.
         if down.quant_method.quant_config.is_awq:
-            return
+            return False
     elif not (
         isinstance(gate_up.scheme, CompressedTensorsW4A4Fp4)
         and isinstance(down.scheme, CompressedTensorsW4A4Fp4)
     ):
+        return False
+    # Marlin takes floating-point input. The scale buffer needs whole 64-column tiles.
+    return (
+        down.input_size_per_partition % 64 == 0
+        and not get_fp4_gemm_runner_backend().is_marlin()
+    )
+
+
+def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
+    """Fuse SiLU+mul with down_proj's NVFP4 input quant."""
+    if mlp.gate_up_proj is None:
         return
-    # Marlin, the SM80-SM90 default, takes a floating-point input, not the tuple.
-    if get_fp4_gemm_runner_backend().is_marlin():
-        return
-    # The fused kernel never writes the scale padding, which exists when K % 64 != 0.
-    if mlp.down_proj.input_size_per_partition % 64 != 0:
+    if not _supports_fp4_input_fusion(mlp.gate_up_proj, mlp.down_proj):
         return
     try:
         from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize  # noqa: F401
@@ -112,10 +116,7 @@ def maybe_enable_geglu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
     """Fuse tanh-GeGLU with down_proj's NVFP4 input quant on Blackwell+."""
     mlp._enable_geglu_fp4_quant_fusion = False
     mlp._down_input_scale_inv_1d = None
-    if mlp.gate_up_proj is None:
-        return
-    import os
-
+    # FlashInfer 4-over-6 uses a different scale search.
     if os.getenv("FLASHINFER_NVFP4_4OVER6", "").strip().lower() not in {
         "",
         "0",
@@ -124,36 +125,11 @@ def maybe_enable_geglu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
         "no",
     }:
         return
-    from sglang.srt.layers.activation import GeluAndMul
-    from sglang.srt.layers.quantization.compressed_tensors.schemes import (
-        CompressedTensorsW4A4Fp4,
-    )
-    from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
-    from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4LinearMethod
     from sglang.srt.utils import get_device_capability, is_cuda
 
     if not is_cuda() or get_device_capability()[0] < 10:
         return
-    act_fn = getattr(mlp, "act_fn", None)
-    if not (isinstance(act_fn, GeluAndMul) and act_fn.approximate == "tanh"):
-        return
-
-    gate_up, down = mlp.gate_up_proj, mlp.down_proj
-    if (
-        isinstance(gate_up.quant_method, ModelOptFp4LinearMethod)
-        and gate_up.quant_method.quant_mode == "w4a4"
-        and isinstance(down.quant_method, ModelOptFp4LinearMethod)
-    ):
-        if down.quant_method.quant_config.is_awq:
-            return
-    elif not (
-        isinstance(gate_up.scheme, CompressedTensorsW4A4Fp4)
-        and isinstance(down.scheme, CompressedTensorsW4A4Fp4)
-    ):
-        return
-    if get_fp4_gemm_runner_backend().is_marlin():
-        return
-    if mlp.down_proj.input_size_per_partition % 64 != 0:
+    if not _supports_fp4_input_fusion(mlp.gate_up_proj, mlp.down_proj):
         return
     mlp._enable_geglu_fp4_quant_fusion = True
     mlp.down_proj._accepts_prequantized_fp4 = True
@@ -164,7 +140,7 @@ def can_run_geglu_fp4_quant_fusion(
     mlp: torch.nn.Module, gate_up: torch.Tensor | tuple
 ) -> bool:
     return (
-        getattr(mlp, "_enable_geglu_fp4_quant_fusion", False)
+        mlp._enable_geglu_fp4_quant_fusion
         and not isinstance(gate_up, tuple)
         and gate_up.is_cuda
         and gate_up.dim() == 2
@@ -190,7 +166,7 @@ def gelu_tanh_and_mul_fp4_quant(
 
     if mlp._down_input_scale_inv_1d is None:
         down = mlp.down_proj
-        if isinstance(getattr(down, "scheme", None), CompressedTensorsW4A4Fp4):
+        if isinstance(down.scheme, CompressedTensorsW4A4Fp4):
             scale = down.input_global_scale
         else:
             scale = down.input_scale_inv

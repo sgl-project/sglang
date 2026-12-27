@@ -43,14 +43,9 @@ def _jit_gelu_tanh_nvfp4_module():
 def gelu_tanh_and_mul_nvfp4_quant(
     gate_up: torch.Tensor, global_scale: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Fuse tanh-GeGLU(gate_up) with NVFP4 quantization and 128x4 swizzled block-16 scales.
+    """Pack BF16 [M, 2*K] GeGLU into NVFP4 with 128x4 swizzled scales.
 
-    Args:
-        gate_up: [M, 2*K] contiguous BF16 CUDA tensor with K % 64 == 0 and 32B-aligned ptr.
-        global_scale: [1] or scalar FP32 CUDA tensor (down_proj input_scale_inv / input_global_scale).
-
-    Returns:
-        (fp4_out [M, K//2] uint8, sf_out [round_up(M, 128), K//16] uint8)
+    Input rows must be contiguous and 32-byte aligned, with K divisible by 64.
     """
     m, two_k = gate_up.shape
     k = two_k // 2
