@@ -25,6 +25,7 @@ import torch
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestMetrics
 from sglang.multimodal_gen.runtime.post_training.flow_rollout_controller import (
     FlowRolloutController,
 )
@@ -36,7 +37,6 @@ from sglang.multimodal_gen.runtime.realtime.session import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
 from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES
 from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
 
@@ -457,7 +457,7 @@ class Req:
                   flow_shift: {effective_flow_shift}
                  save_output: {self.save_output}"""  # type: ignore[attr-defined]
         if server_args.log_requests:
-            from sglang.multimodal_gen.runtime.utils.request_logger import (
+            from sglang.multimodal_gen.runtime.observability.request_logger import (
                 sampling_log_details,
             )
 

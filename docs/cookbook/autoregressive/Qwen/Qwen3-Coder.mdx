@@ -1,14 +1,15 @@
 ---
 title: Qwen3-Coder
 metatags:
-    description: "Deploy Qwen3-Coder(480B, 30B) MoE coding model with SGLang on AMD MI300X (MI325X, MI355X)"
+    description: "Deploy the Qwen3-Coder (480B, 30B) MoE coding model with SGLang on NVIDIA and AMD GPUs."
 modalities: [text]
 capabilities: [moe, tool-calling]
 ---
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
-import { Qwen3CoderDeployment } from '/src/snippets/autoregressive/qwen3-coder-deployment.jsx';
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/Qwen/qwen3-coder.jsx";
 
 ## 1. Model Introduction
 
@@ -42,7 +43,7 @@ This section provides deployment configurations verified on AMD MI300X, MI325X, 
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, and quantization method.
 
-<Qwen3CoderDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -221,7 +222,7 @@ The function works with any sorted list of comparable elements (integers, string
 Qwen3-Coder supports tool calling capabilities. Enable the tool call parser during deployment. The following example uses 30B-A3B model:
 
 ```shell Command
-SGLANG_USE_AITER=0 python -m sglang.launch_server \
+SGLANG_USE_AITER=0 sglang serve \
   --model Qwen/Qwen3-Coder-30B-A3B-Instruct \
   --tp 1 \
   --context-length 8192 \
@@ -306,7 +307,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation wit
 - Model Deployment Command:
 
 ```shell Command
-SGLANG_USE_AITER=0 python -m sglang.launch_server \
+SGLANG_USE_AITER=0 sglang serve \
   --model Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 \
   --tp 8 \
   --ep 2 \
@@ -492,6 +493,7 @@ The following runs use the same random dataset benchmark client commands as the 
 
 ```bash
 sglang serve --model Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 --tp 8 --ep 8 --context-length 8192 --page-size 32 --trust-remote-code
+```
 
 ##### 5.1.2.1 FP8 Model
 

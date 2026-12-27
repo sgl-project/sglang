@@ -1,9 +1,10 @@
-"""Bound the GPU memory held by CUDA VMM features copied at receive time.
+"""Bound the GPU memory held by GPU-transported features copied at receive time.
 
-A receive-time copy lives until the request's first prefill forward offloads it,
-so a deep queue holds one copy per request on every rank. Copies stay on the GPU
-while they fit the per-rank reservation; the rest go to pinned host memory, which
-every encoder already accepts from the CPU transport.
+A receive-time copy (CUDA VMM or CUDA IPC) lives until the request's first
+prefill forward offloads it, so a deep queue holds one copy per request on
+every rank. Copies stay on the GPU while they fit the per-rank reservation; the
+rest go to pinned host memory, which every encoder already accepts from the CPU
+transport.
 """
 
 from __future__ import annotations
@@ -28,12 +29,47 @@ from sglang.srt.mem_cache.pool_host.base import (
     ranks_per_host,
 )
 from sglang.srt.multimodal.cache.identity import resolve_multimodal_item_identity
+from sglang.srt.multimodal.transport.cuda_ipc import (
+    RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
+    CudaIpcTensorTransportProxy,
+)
 from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmTensorTransportProxy
 
 logger = logging.getLogger(__name__)
 
 # A headroom read parses system files; between reads, pinned growth is checked locally.
 _HOST_READ_INTERVAL_S = 1.0
+# Hot-queue GPU budget for CUDA IPC receive-time copies (matching cuda_vmm's
+# default 1 GiB pool reservation). Keeps active prefill batches zero-copy on GPU
+# while staging deeper waiting queues to pinned host memory.
+_CUDA_IPC_RECEIVE_GPU_BUDGET_BYTES = 1024 << 20
+_GPU_TRANSPORT_PROXIES = (
+    CudaVmmTensorTransportProxy,
+    CudaIpcTensorTransportProxy,
+)
+
+
+def resolve_receive_feature_gpu_budget_bytes(
+    transport: str | None, feature_cache_mb: int
+) -> int | None:
+    """Return the per-rank GPU receive-copy budget in bytes, or None if unused."""
+    pool_bytes = max(0, int(feature_cache_mb)) << 20
+    if transport == "cuda_vmm":
+        return pool_bytes
+    if transport == "cuda_ipc":
+        return min(_CUDA_IPC_RECEIVE_GPU_BUDGET_BYTES, pool_bytes)
+    return None
+
+
+def _iter_item_proxies(item: MultimodalDataItem):
+    for value in (item.feature, item.precomputed_embeddings):
+        if isinstance(value, _GPU_TRANSPORT_PROXIES):
+            yield value
+    for extra_key, extra_value in item.model_specific_data.items():
+        if extra_key == RETAINED_CUDA_IPC_FEATURE_PROXY_KEY:
+            continue
+        if isinstance(extra_value, _GPU_TRANSPORT_PROXIES):
+            yield extra_value
 
 
 class ReceiveFeatureBudget:
@@ -71,16 +107,16 @@ class ReceiveFeatureBudget:
             and item.has_cuda_ipc_proxy()
             and not item.can_defer_cuda_ipc_feature_reconstruction()
         ]
-        proxies = [
-            value
-            for item in items
-            for value in (item.feature, item.precomputed_embeddings)
-            if isinstance(value, CudaVmmTensorTransportProxy)
-        ]
+        proxies = [proxy for item in items for proxy in _iter_item_proxies(item)]
         nbytes = sum(proxy.data_nbytes for proxy in proxies)
-        if proxies and self.live_gpu_bytes + nbytes > self._gpu_budget_bytes:
-            self._check_host_room(nbytes)
-            self._stage_on_host(items)
+        try:
+            if proxies and self.live_gpu_bytes + nbytes > self._gpu_budget_bytes:
+                self._check_host_room(nbytes)
+                self._stage_on_host(items)
+        except BaseException:
+            for item in processor_output.mm_items:
+                item.release_transport_proxies()
+            raise
         mm_inputs = MultimodalInputs.from_processor_output(
             processor_output,
             requires_mm_token_modalities=requires_mm_token_modalities,
@@ -143,25 +179,37 @@ class ReceiveFeatureBudget:
             )
         with torch.cuda.stream(self._staging_stream):
             for item in items:
-                if isinstance(item.feature, CudaVmmTensorTransportProxy):
+                if isinstance(item.feature, _GPU_TRANSPORT_PROXIES):
                     item.feature = item.feature.reconstruct_on_target_device(
                         self._device_index, to_host=True
                     )
-                if isinstance(item.precomputed_embeddings, CudaVmmTensorTransportProxy):
+                if isinstance(item.precomputed_embeddings, _GPU_TRANSPORT_PROXIES):
                     item.precomputed_embeddings = (
                         item.precomputed_embeddings.reconstruct_on_target_device(
                             self._device_index, to_host=True
                         )
                     )
+                for extra_key, extra_value in list(item.model_specific_data.items()):
+                    if extra_key == RETAINED_CUDA_IPC_FEATURE_PROXY_KEY:
+                        continue
+                    if isinstance(extra_value, _GPU_TRANSPORT_PROXIES):
+                        item.model_specific_data[extra_key] = (
+                            extra_value.reconstruct_on_target_device(
+                                self._device_index, to_host=True
+                            )
+                        )
         # Consumers read staged features on the CPU or from other streams.
         self._staging_stream.synchronize()
 
     def _gpu_view(self, value):
-        if isinstance(value, CudaVmmTensorTransportProxy):
+        if isinstance(value, _GPU_TRANSPORT_PROXIES):
             return value.mapped_view(self._device_index)
         return value
 
-    def _track_gpu_copies(self, proxies: Sequence[CudaVmmTensorTransportProxy]) -> None:
+    def _track_gpu_copies(
+        self,
+        proxies: Sequence[CudaVmmTensorTransportProxy | CudaIpcTensorTransportProxy],
+    ) -> None:
         # Packed children share one storage: charge it once.
         storages = {}
         for proxy in proxies:

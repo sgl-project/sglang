@@ -118,7 +118,11 @@ def load_deferred(model, projection, *, changed=False, offset=0):
     torch.testing.assert_close(deferred[SCALE_NAME], scale, rtol=0, atol=0)
     params = {WEIGHT_NAME: projection.weight, SCALE_NAME: projection.weight_scale_inv}
     config = SimpleNamespace(
-        num_attention_heads=64, num_key_value_heads=32, head_dim=32, v_head_dim=16
+        hybrid_layer_pattern=[0],
+        num_attention_heads=64,
+        num_key_value_heads=32,
+        head_dim=32,
+        v_head_dim=16,
     )
     with loading_scope(changed):
         _resolve_deferred_qkv_scale_inv(
