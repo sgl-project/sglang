@@ -26,8 +26,11 @@ straddle a cut, so a normalizer with such tokens gets no intra-gap cuts.
 
 When tokenizers may not use its thread pool in this process (SGLang sets
 TOKENIZERS_PARALLELISM=false for multimodal models, whose preprocess pool
-forks), the pieces are encoded one per call from a small thread pool instead:
-``encode_batch`` releases the GIL while it encodes.
+forks), the pieces are encoded from a small thread pool instead
+(``encode_batch`` releases the GIL while it encodes). A request submits at most
+``_MAX_CHUNKS`` jobs however many texts it has: beyond that, adjacent pieces
+share a job, in order. Both entry points share one CPU probe: once a parallel
+encode used only one CPU in this process, prompts are encoded serially.
 
 Any configuration where that argument does not hold falls back to the original
 encode: slow or wrapped tokenizers, specials added by the post-processor,
@@ -62,6 +65,7 @@ logger = logging.getLogger(__name__)
 # Adjacent pieces are merged up to this size; tiny inputs only add per-input
 # overhead in encode_batch.
 _MIN_CHUNK_CHARS = 2048
+# Pieces of one text, and thread-pool jobs of one request.
 _MAX_CHUNKS = 64
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
@@ -112,9 +116,9 @@ _plans = weakref.WeakKeyDictionary()
 _encode_pool = None
 _encode_pool_pid = None
 _segment_encoders = weakref.WeakKeyDictionary()
-# None: not yet checked; False: encoding the pieces consumed only one CPU (no
-# spare CPU, or a fork disabled tokenizers' pool). The PID prevents inheriting
-# the parent's result.
+# None: not yet decided (no parallel encode long enough to judge); False:
+# encoding the pieces consumed only one CPU (no spare CPU, or a fork disabled
+# tokenizers' pool). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
 _parallel_ok = None
 
@@ -299,38 +303,91 @@ def _rayon_disabled():
     return value is not None and value.lower() in _TOKENIZERS_PARALLELISM_OFF
 
 
-def _encode_chunks(backend, chunks):
-    """``backend.encode_batch(chunks)``: on tokenizers' pool when it may use it,
-    else one chunk per call from a thread pool."""
-    global _encode_pool, _encode_pool_pid
-    if len(chunks) < 2 or not _rayon_disabled():
-        return backend.encode_batch(chunks, add_special_tokens=False)
-    if _encode_pool is None or _encode_pool_pid != os.getpid():
-        from concurrent.futures import ThreadPoolExecutor
-
-        _encode_pool = ThreadPoolExecutor(
-            max_workers=min(_MAX_ENCODE_THREADS, os.cpu_count() or 1),
-            thread_name_prefix="sglang-prompt-encode",
-        )
-        _encode_pool_pid = os.getpid()
-    return list(
-        _encode_pool.map(
-            lambda chunk: backend.encode_batch([chunk], add_special_tokens=False)[0],
-            chunks,
-        )
-    )
-
-
-def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
-    """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
+def _parallel_state():
+    """``_parallel_ok`` of this process: a forked child probes again."""
     global _parallel_ok, _parallel_pid
     pid = os.getpid()
     if pid != _parallel_pid:
         _parallel_pid = pid
         _parallel_ok = None
+    return _parallel_ok
+
+
+def _group_chunks(chunks, max_groups):
+    """Cut chunks, in order, into at most max_groups runs of about the same
+    length; each chunk is its own run if there are no more than that."""
+    if len(chunks) <= max_groups:
+        return [[chunk] for chunk in chunks]
+    total = sum(map(len, chunks))
+    groups, start, length = [], 0, 0
+    for i, chunk in enumerate(chunks[:-1]):
+        length += len(chunk)
+        if (
+            len(groups) + 1 < max_groups
+            and length * max_groups >= (len(groups) + 1) * total
+        ):
+            groups.append(chunks[start : i + 1])
+            start = i + 1
+    groups.append(chunks[start:])
+    return groups
+
+
+def _encode_chunks(backend, chunks):
+    """``backend.encode_batch(chunks)``: on tokenizers' pool when it may use it,
+    else from a small thread pool, at most ``_MAX_CHUNKS`` ordered groups of
+    chunks with one ``encode_batch`` call each. One call on this thread with one
+    CPU, or once a parallel encode in this process used only one CPU."""
+    global _encode_pool, _encode_pool_pid, _parallel_ok
+    if len(chunks) < 2 or _parallel_state() is False:
+        return backend.encode_batch(chunks, add_special_tokens=False)
+    groups = None
+    if _rayon_disabled():
+        threads = min(_MAX_ENCODE_THREADS, os.cpu_count() or 1)
+        if threads < 2:
+            return backend.encode_batch(chunks, add_special_tokens=False)
+        groups = _group_chunks(chunks, _MAX_CHUNKS)
+        if _encode_pool is None or _encode_pool_pid != os.getpid():
+            from concurrent.futures import ThreadPoolExecutor
+
+            _encode_pool = ThreadPoolExecutor(
+                max_workers=threads, thread_name_prefix="sglang-prompt-encode"
+            )
+            _encode_pool_pid = os.getpid()
+
+    check = _parallel_ok is None
+    if check:
+        w0, c0 = time.perf_counter(), time.process_time()
+    if groups is None:
+        encodings = backend.encode_batch(chunks, add_special_tokens=False)
+    else:
+        encodings = list(
+            chain.from_iterable(
+                _encode_pool.map(
+                    lambda group: backend.encode_batch(group, add_special_tokens=False),
+                    groups,
+                )
+            )
+        )
+    if check:
+        wall, cpu = time.perf_counter() - w0, time.process_time() - c0
+        # Worker CPU (rayon or the thread pool) adds up well beyond wall time.
+        # Serial stays near 1.0; 1.5 leaves headroom for scheduler and
+        # measurement noise. A shorter run cannot tell the two apart.
+        if wall > 0.005:
+            _parallel_ok = cpu >= 1.5 * wall
+            if not _parallel_ok:
+                logger.warning(
+                    "parallel_prompt_encode: encoding the pieces used only one CPU "
+                    "in this process; encoding prompts serially from now on."
+                )
+    return encodings
+
+
+def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
     encode_kwargs = encode_kwargs or {}
     if (
-        _parallel_ok is False
+        _parallel_state() is False
         or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
@@ -352,22 +409,7 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)
-
-    check = _parallel_ok is None
-    if check:
-        w0, c0 = time.perf_counter(), time.process_time()
     encodings = _encode_chunks(backend, chunks)
-    if check:
-        wall, cpu = time.perf_counter() - w0, time.process_time() - c0
-        # Worker CPU (rayon or the thread pool) adds up well beyond wall time.
-        # Serial stays near 1.0; 1.5 leaves headroom for scheduler and
-        # measurement noise.
-        _parallel_ok = not (wall > 0.005 and cpu < 1.5 * wall)
-        if not _parallel_ok:
-            logger.warning(
-                "parallel_prompt_encode: encoding the pieces used only one CPU in "
-                "this process; using the original encode."
-            )
     return list(chain.from_iterable(e.ids for e in encodings))
 
 
