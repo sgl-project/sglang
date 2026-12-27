@@ -123,103 +123,13 @@ pub(super) struct ChatRequest {
     routing: PDRoutingFields,
 }
 
-/// A chat request with its raw JSON, which SGLang's renderers read for fields
-/// the typed request drops (`continue_final_message`, `task`, ...).
+/// A chat request with its validated raw JSON (`None` only when `messages` is empty
+/// so `model_error` still runs before `"messages cannot be empty"`).
 struct ChatBody {
     request: ChatRequest,
-    history: ChatHistory,
+    history: Option<ValidatedChat>,
     input_ids: Option<TokenIds>,
     ignore_eos: bool,
-}
-
-enum ChatHistory {
-    Typed(Value),
-    // The typed request accompanying this history contains only generation fields.
-    Validated(ValidatedChat),
-}
-
-impl ChatHistory {
-    /// Messages whose SGLang-valid shapes fall outside Dynamo's typed schema
-    /// (such as `latest_reminder`, `root` for SGLang/MiniMax-M3 validation
-    /// parity, non-system message-level `tools`, non-assistant `partial`,
-    /// optional non-user `content`/`tool_call_id`/`name`, assistant
-    /// `thinking`/`reasoning` or `tool_reference` content parts, and flexible
-    /// `tool_calls` shapes such as object or omitted `arguments` / omitted
-    /// `id`) validate and render through `ValidatedChat` so lowered and
-    /// non-lowered chat agree.
-    fn needs_raw_history(messages: &Value) -> bool {
-        messages.as_array().is_some_and(|items| {
-            items.iter().any(|message| {
-                let Some(role) = message["role"].as_str() else {
-                    return false;
-                };
-                if role.eq_ignore_ascii_case("root") || role.eq_ignore_ascii_case("latest_reminder")
-                {
-                    return true;
-                }
-                let is_system = role.eq_ignore_ascii_case("system");
-                let is_developer = role.eq_ignore_ascii_case("developer");
-                let is_assistant = role.eq_ignore_ascii_case("assistant");
-                let is_tool = role.eq_ignore_ascii_case("tool");
-                let is_function = role.eq_ignore_ascii_case("function");
-
-                if !is_system && message.get("tools").is_some_and(|tools| !tools.is_null()) {
-                    return true;
-                }
-                if !is_assistant
-                    && message
-                        .get("partial")
-                        .is_some_and(|partial| !partial.is_null())
-                {
-                    return true;
-                }
-                if (is_system || is_developer || is_tool)
-                    && message.get("content").is_none_or(Value::is_null)
-                {
-                    return true;
-                }
-                if (is_tool && message.get("tool_call_id").is_none_or(Value::is_null))
-                    || (is_function && message.get("name").is_none_or(Value::is_null))
-                {
-                    return true;
-                }
-                if message
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .is_some_and(|parts| {
-                        parts.iter().any(|part| match part["type"].as_str() {
-                            Some("tool_reference") => true,
-                            Some("thinking" | "reasoning") => is_assistant,
-                            _ => false,
-                        })
-                    })
-                {
-                    return true;
-                }
-                message
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .is_some_and(|calls| {
-                        calls.iter().any(|call| {
-                            call.get("id").is_none_or(Value::is_null)
-                                || call.get("type").is_none_or(Value::is_null)
-                                || call.get("function").is_some_and(|function| {
-                                    function
-                                        .get("arguments")
-                                        .is_none_or(|args| args.is_null() || args.is_object())
-                                })
-                        })
-                    })
-            })
-        })
-    }
-
-    fn body(&self) -> &Value {
-        match self {
-            Self::Typed(raw) => raw,
-            Self::Validated(chat) => chat.body(),
-        }
-    }
 }
 
 struct ParsedChatBody {
@@ -260,25 +170,6 @@ impl<'de> serde::de::IntoDeserializer<'de, serde_json::Error> for BorrowedValue<
     }
 }
 
-fn normalized_typed_role(role: &str) -> Option<&'static str> {
-    let canonical = if role.eq_ignore_ascii_case("system") {
-        "system"
-    } else if role.eq_ignore_ascii_case("assistant") {
-        "assistant"
-    } else if role.eq_ignore_ascii_case("tool") {
-        "tool"
-    } else if role.eq_ignore_ascii_case("function") {
-        "function"
-    } else if role.eq_ignore_ascii_case("developer") {
-        "developer"
-    } else if role.eq_ignore_ascii_case("root") {
-        "root"
-    } else {
-        return None;
-    };
-    (canonical != role).then_some(canonical)
-}
-
 fn deserialize_chat_fields<'a>(
     fields: &'a serde_json::Map<String, Value>,
     skip_effort: bool,
@@ -305,7 +196,9 @@ fn deserialize_validated_chat_request(
     empty_messages: &Value,
     tools: &Value,
 ) -> serde_json::Result<ChatRequest> {
-    let fields = raw.as_object().expect("validated chat request");
+    let Some(fields) = raw.as_object() else {
+        return ChatRequest::deserialize(raw);
+    };
     deserialize_chat_fields(fields, false, Some(empty_messages), Some(tools)).or_else(|error| {
         if fields
             .get("reasoning_effort")
@@ -332,11 +225,14 @@ impl ChatBody {
         }: ParsedChatBody,
         defaults: &super::ChatTemplateKwargs,
     ) -> serde_json::Result<Self> {
-        if input_ids.is_none() && !ChatHistory::needs_raw_history(&raw["messages"]) {
+        let empty_messages = Value::Array(Vec::new());
+        if input_ids.is_none() && raw["messages"].as_array().is_some_and(Vec::is_empty) {
             ChatFormatter::validate_metadata_flags(&raw).map_err(serde::de::Error::custom)?;
+            let request =
+                deserialize_validated_chat_request(&raw, &empty_messages, &empty_messages)?;
             return Ok(Self {
-                request: ChatRequest::from_fields(&raw)?,
-                history: ChatHistory::Typed(raw),
+                request,
+                history: None,
                 input_ids,
                 ignore_eos,
             });
@@ -345,11 +241,10 @@ impl ChatBody {
             ValidatedChat::with_tools(raw, defaults, super::template::STANDALONE_PREPARE_OPTIONS)
                 .map_err(serde::de::Error::custom)?;
         let tools = Value::Array(tools);
-        let empty_messages = Value::Array(Vec::new());
         let request = deserialize_validated_chat_request(history.body(), &empty_messages, &tools)?;
         Ok(Self {
             request,
-            history: ChatHistory::Validated(history),
+            history: Some(history),
             input_ids,
             ignore_eos,
         })
@@ -357,43 +252,18 @@ impl ChatBody {
 }
 
 impl ChatRequest {
+    /// Deserialize a typed Dynamo request for compatibility template fallback,
+    /// skipping SGLang-only `reasoning_effort` values after validating them.
     pub(super) fn from_fields(raw: &Value) -> serde_json::Result<Self> {
         Self::deserialize(raw).or_else(|error| {
             let Some(fields) = raw.as_object() else {
                 return Err(error);
             };
-            // Dynamo does not coerce SGLang's effort or case-insensitive roles.
-            // Only normalize when its ordinary parse fails and one is present.
-            let has_effort = fields
-                .get("reasoning_effort")
-                .is_some_and(|value| !value.is_null());
-            let has_mixed_case_role = fields
-                .get("messages")
-                .and_then(Value::as_array)
-                .is_some_and(|messages| {
-                    messages.iter().any(|message| {
-                        message["role"]
-                            .as_str()
-                            .and_then(normalized_typed_role)
-                            .is_some()
-                    })
-                });
-            if !has_effort && !has_mixed_case_role {
+            if fields.get("reasoning_effort").is_none_or(Value::is_null) {
                 return Err(error);
             }
-            if has_effort {
-                ChatFormatter::validate_chat_effort(raw).map_err(serde::de::Error::custom)?;
-            }
-            if !has_mixed_case_role {
-                return deserialize_chat_fields(fields, true, None, None);
-            }
-            let mut messages = fields["messages"].clone();
-            for message in messages.as_array_mut().into_iter().flatten() {
-                if let Some(lower) = message["role"].as_str().and_then(normalized_typed_role) {
-                    message["role"] = lower.into();
-                }
-            }
-            deserialize_chat_fields(fields, has_effort, Some(&messages), None)
+            ChatFormatter::validate_chat_effort(raw).map_err(serde::de::Error::custom)?;
+            deserialize_chat_fields(fields, true, None, None)
         })
     }
 }
@@ -450,6 +320,12 @@ async fn chat_completions(
         Ok(body) => body,
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, false),
     };
+    let Some(history) = history else {
+        if let Some(message) = model_error(&request.model, &state.core.served_model_name().await) {
+            return openai_error(StatusCode::BAD_REQUEST, message, false);
+        }
+        return openai_error(StatusCode::BAD_REQUEST, "messages cannot be empty", false);
+    };
     let raw = history.body();
     if input_ids.is_some()
         && let Err(error) = ChatFormatter::validate_pretokenized_chat(
@@ -465,14 +341,12 @@ async fn chat_completions(
     let tools =
         sglang_processor::chat_tool_definitions(request.tools.as_deref(), &request.messages);
     let messages = &raw["messages"];
-    let messages_empty = messages.as_array().is_none_or(Vec::is_empty);
     // Python logs the request once its request model and `_validate_request`
     // accept it, so only the checks this server shares with them (`n` above,
     // messages, media for a text-only model, tool definitions, tool choice)
     // come first; a request this server goes on to refuse, or to serve where
     // Python would refuse it, is logged.
     if state.core.logs_openai_requests()
-        && !messages_empty
         && (state.server_args.model_is_multimodal() || !contains_media(messages))
         && tools.as_ref().is_ok_and(|tools| {
             sglang_processor::tool_constraint(None, &tool_choice, tools, None).is_ok()
@@ -484,9 +358,6 @@ async fn chat_completions(
     }
     if let Some(message) = model_error(&request.model, &state.core.served_model_name().await) {
         return openai_error(StatusCode::BAD_REQUEST, message, false);
-    }
-    if messages_empty {
-        return openai_error(StatusCode::BAD_REQUEST, "messages cannot be empty", false);
     }
     let multimodal = state.server_args.model_config.is_multimodal;
     let (images, videos) = match if input_ids.is_some() {
@@ -608,14 +479,7 @@ async fn chat_completions(
             );
         };
         let defaults = &state.server_args.default_chat_template_kwargs;
-        let prepared = match &history {
-            ChatHistory::Typed(body) => {
-                render_chat(formatter, body, &request, defaults, render_declined)
-            }
-            ChatHistory::Validated(chat) => {
-                render_validated_chat(formatter, chat, defaults, render_declined)
-            }
-        };
+        let prepared = render_validated_chat(formatter, &history, defaults, render_declined);
         match prepared {
             Ok(prompt) => Some(prompt),
             Err(error) => {
@@ -3025,11 +2889,11 @@ mod tests {
     }
 
     #[test]
-    fn chat_request_from_fields_normalizes_effort_and_mixed_case_roles() {
+    fn chat_request_from_fields_handles_sglang_effort_retry() {
         use super::ChatRequest;
 
         assert_eq!(ChatRequest::from_fields(&serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "0.5"})).unwrap().request.messages.len(), 1);
-        assert_eq!(ChatRequest::from_fields(&serde_json::json!({"model": "model", "messages": [{"role": "ROOT", "content": "t"}, {"role": "SYSTEM", "content": "s"}, {"role": "user", "content": "hi"}, {"role": "Assistant", "content": "ok"}], "reasoning_effort": "off"})).unwrap().request.messages.len(), 4);
+        assert_eq!(ChatRequest::from_fields(&serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "off"})).unwrap().request.messages.len(), 1);
         for (bad, expected) in [
             (
                 serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "bogus"}),

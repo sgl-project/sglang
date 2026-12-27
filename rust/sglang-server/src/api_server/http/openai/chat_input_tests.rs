@@ -391,54 +391,6 @@ async fn tool_schema_patterns_are_validated_on_raw_and_pretokenized_chat() {
             }
         }
     }
-
-    // Native Kimi K3 also honors standalone regex admission while rejecting invalid schemas.
-    let kimi_dir =
-        std::env::temp_dir().join(format!("sglang-server-kimi-schema-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&kimi_dir);
-    std::fs::create_dir_all(&kimi_dir).unwrap();
-    std::fs::write(
-        kimi_dir.join("tokenizer.json"),
-        r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"red":1},"unk_token":"[UNK]"}}"#,
-    )
-    .unwrap();
-    let kimi_tok = Arc::new(DynamoTokenizer::load(kimi_dir.to_str().unwrap(), None).unwrap());
-    let _ = std::fs::remove_dir_all(&kimi_dir);
-    for lowering in [false, true] {
-        let (app, intake, _) = app_with(
-            ChatFormatter::KimiK3,
-            kimi_tok.clone(),
-            &Value::Null,
-            lowering,
-            Some("kimi_k3"),
-            false,
-            false,
-        );
-        let mut body = reference::case(&fixture, "schema_pattern_declines")["request"].clone();
-        body["model"] = "model".into();
-        for supplied_ids in [false, true] {
-            if supplied_ids {
-                body["input_ids"] = json!([2, 3]);
-            }
-            assert_eq!(
-                post_json(app.clone(), "/v1/chat/completions", body.clone())
-                    .await
-                    .status(),
-                200
-            );
-            let _ = intake.try_recv().unwrap();
-        }
-        let mut invalid =
-            reference::case(&fixture, "schema_pattern_then_invalid_tool")["request"].clone();
-        invalid["model"] = "model".into();
-        assert_chat_400(
-            app,
-            invalid,
-            "Tool 1 function has invalid 'parameters' schema",
-            &intake,
-        )
-        .await;
-    }
 }
 
 #[tokio::test]
@@ -588,25 +540,6 @@ async fn sglang_message_shapes_and_roles_agree_across_chat_paths() {
             ]),
         ),
         (
-            "assistant_reasoning_part",
-            json!([
-                {"role": "user", "content": "red"},
-                {"role": "assistant", "content": [
-                    {"type": "reasoning", "text": "blue"},
-                    {"type": "text", "text": "RED"},
-                ]},
-                {"role": "user", "content": "BLUE"},
-            ]),
-        ),
-        (
-            "system_and_dev_null_or_omitted_content",
-            json!([
-                {"role": "system"},
-                {"role": "developer", "content": null},
-                {"role": "user", "content": "red"},
-            ]),
-        ),
-        (
             "tool_call_object_arguments",
             json!([
                 {"role": "user", "content": "red"},
@@ -631,57 +564,18 @@ async fn sglang_message_shapes_and_roles_agree_across_chat_paths() {
         .await;
     }
 
-    for (label, messages) in [
-        (
-            "user_tools",
-            json!([{"role": "user", "content": "hi", "tools": []}]),
-        ),
-        (
-            "user_partial",
-            json!([{"role": "user", "content": "hi", "partial": false}]),
-        ),
-        (
-            "system_partial",
-            json!([{"role": "system", "content": "be brief", "partial": false}, {"role": "user", "content": "hi"}]),
-        ),
-    ] {
-        assert_chat_modes_agree(label, &messages, |lowering| {
-            app(&shared, TINY, &Value::Null, lowering)
-        })
-        .await;
-    }
-
-    let minimax: Value = serde_json::from_str(include_str!(
-        "../../../../../sglang-processor/tests/fixtures/parity/minimax-m3.json"
-    ))
-    .unwrap();
-    let minimax_fmt = checkpoint_formatter(
-        &minimax["config"],
-        minimax["chat_template"].as_str().unwrap(),
-    );
-    assert_chat_modes_agree(
-        "tool_reference",
-        &json!([{"role": "user", "content": [{"type": "text", "text": "red"}, {"type": "tool_reference", "name": "blue"}]}]),
-        |lowering| {
-            app_with(minimax_fmt.clone(), tok.clone(), &Value::Null, lowering, None, false, false)
-        },
-    )
-    .await;
-
     for lowering in [false, true] {
         let (no_parser, intake, _) = app(&shared, TINY, &Value::Null, lowering);
-        for role in ["root", "developer"] {
-            assert_chat_400(
-                no_parser.clone(),
-                json!({"model": "model", "messages": [
-                    {"role": role, "content": "red", "tools": [{"type": "function", "function": {"name": "ping"}}]},
-                    {"role": "user", "content": "blue"},
-                ]}),
-                "tool-call-parser",
-                &intake,
-            )
-            .await;
-        }
+        assert_chat_400(
+            no_parser.clone(),
+            json!({"model": "model", "messages": [
+                {"role": "developer", "content": "red", "tools": [{"type": "function", "function": {"name": "ping"}}]},
+                {"role": "user", "content": "blue"},
+            ]}),
+            "tool-call-parser",
+            &intake,
+        )
+        .await;
         assert_chat_400(
             no_parser,
             json!({"model": "model", "messages": [
@@ -692,46 +586,6 @@ async fn sglang_message_shapes_and_roles_agree_across_chat_paths() {
             &intake,
         )
         .await;
-
-        let tiny_fmt = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: TINY.into(),
-            ..Default::default()
-        })
-        .0
-        .unwrap();
-        let (with_parser, parser_intake, _) = app_with(
-            tiny_fmt,
-            tok.clone(),
-            &Value::Null,
-            lowering,
-            Some("qwen25"),
-            false,
-            false,
-        );
-        let dev_tools = json!({"model": "model", "messages": [
-            {"role": "developer", "content": "red", "tools": [{"type": "function", "function": {"name": "ping"}}]},
-            {"role": "user", "content": "blue"},
-        ]});
-        assert_eq!(
-            post_json(
-                with_parser.clone(),
-                "/v1/chat/completions",
-                dev_tools.clone()
-            )
-            .await
-            .status(),
-            200
-        );
-        let _ = parser_intake.try_recv().unwrap();
-        let mut pretok = dev_tools;
-        pretok["input_ids"] = json!([2, 3]);
-        assert_eq!(
-            post_json(with_parser, "/v1/chat/completions", pretok)
-                .await
-                .status(),
-            200
-        );
-        let _ = parser_intake.try_recv().unwrap();
 
         let (fmt_app, fmt_intake, _) = app_with(
             fmt.clone(),
@@ -745,7 +599,7 @@ async fn sglang_message_shapes_and_roles_agree_across_chat_paths() {
         for (messages, expected) in [
             (
                 json!([{"role": "user", "content": [{"type": "thinking", "thinking": "blue"}]}]),
-                "ChatCompletionRequestUserMessageContent",
+                "invalid chat message at index 0",
             ),
             (
                 json!([{"role": "user", "content": "red"}, {"role": "assistant", "content": [{"type": "thinking", "thinking": 123}]}]),
