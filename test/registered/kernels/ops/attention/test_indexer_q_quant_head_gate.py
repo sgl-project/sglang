@@ -128,5 +128,51 @@ def test_quant_head_gate_fp32_gate(use_ssmax, n_heads, tokens, scale_fmt):
         )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("scale_fmt", [None, "ue8m0"])
+def test_kpool_rotated_query_and_gate(scale_fmt):
+    from sglang.srt.layers.attention.dsa.dsa_indexer import rotate_activation
+    from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+        kpool_rotate_quant_query_and_scale_gate,
+    )
+
+    torch.manual_seed(0)
+    heads, dim = 32, 128
+    softmax_scale = dim**-0.5
+
+    def run(query, gate):
+        return kpool_rotate_quant_query_and_scale_gate(
+            query, gate, softmax_scale, round_scale=scale_fmt is not None
+        )
+
+    def check(query, gate, actual):
+        q, weights = actual
+        ref, scales = act_quant(rotate_activation(query), dim, scale_fmt)
+        assert torch.equal(q.view(torch.uint8), ref.view(torch.uint8))
+        torch.testing.assert_close(
+            weights, gate.unsqueeze(-1) * scales * softmax_scale, rtol=0, atol=0
+        )
+
+    query = torch.randn(1, heads, dim, device="cuda", dtype=torch.bfloat16)
+    for x in (
+        torch.zeros_like(query),
+        torch.full_like(query, 1e-6),
+        query.new_empty(2, heads, dim).normal_().mul_(500),
+        query.new_empty(8, heads, dim).normal_(),
+        query,
+    ):
+        gate = torch.randn(x.size(0), heads, device="cuda")
+        check(x, gate, run(x, gate))
+
+    gate = torch.randn(1, heads, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run(query, gate)
+    query.normal_()
+    gate.normal_()
+    graph.replay()
+    check(query, gate, captured)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
