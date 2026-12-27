@@ -58,7 +58,6 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -804,39 +803,27 @@ class MMSingleStreamBlock(nn.Module):
             and can_use_linear_gelu(self.linear1, x_mod)
         ):
             return False
-        l1 = self.linear1
-        l2 = self.linear2
-        if getattr(l1, "skip_bias_add", False) or getattr(l1, "gather_output", False):
-            return False
-        if isinstance(l2, BaseLayerWithLoRA) and l2.lora_active:
-            return False
+        l1, l2 = self.linear1, self.linear2
         if (
-            type(getattr(l2, "quant_method", None)) is not UnquantizedLinearMethod
-            or getattr(l2, "skip_bias_add", False)
-            or not getattr(l2, "input_is_parallel", False)
+            not isinstance(l2, RowParallelLinear)
+            or type(l2.quant_method) is not UnquantizedLinearMethod
+            or l2.skip_bias_add
+            or not l2.input_is_parallel
         ):
             return False
-        w1 = getattr(l1, "weight", None)
-        b1 = getattr(l1, "bias", None)
-        w2 = getattr(l2, "weight", None)
-        b2 = getattr(l2, "bias", None)
+
         local_attn_dim = self.local_num_attention_heads * self.head_dim
-        local_qkv_dim = 3 * local_attn_dim
-        if (
-            w1 is None
-            or b1 is None
-            or w2 is None
-            or not w2.is_cuda
-            or w1.ndim != 2
-            or w2.ndim != 2
-            or w1.shape[0] != local_qkv_dim + self.local_mlp_hidden_dim
-            or w1.shape[1] != x_mod.shape[-1]
-            or b1.shape[0] != w1.shape[0]
-            or w2.dtype != x_mod.dtype
-            or w2.shape[1] != local_attn_dim + self.local_mlp_hidden_dim
-        ):
-            return False
-        return b2 is None or (b2.is_cuda and b2.dtype == x_mod.dtype)
+        projection_dim = 3 * local_attn_dim + self.local_mlp_hidden_dim
+        w2, b2 = l2.weight, l2.bias
+        return (
+            l1.weight.shape == (projection_dim, x_mod.shape[-1])
+            and l1.bias.shape == (projection_dim,)
+            and w2.is_cuda
+            and w2.dtype == x_mod.dtype
+            and w2.ndim == 2
+            and w2.shape[1] == local_attn_dim + self.local_mlp_hidden_dim
+            and (b2 is None or (b2.is_cuda and b2.dtype == x_mod.dtype))
+        )
 
     def forward(
         self,
