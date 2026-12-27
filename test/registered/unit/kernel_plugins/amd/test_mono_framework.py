@@ -10,7 +10,6 @@ from unittest.mock import patch
 import torch
 from msgspec.structs import replace
 
-from sglang.kernels.plugin_kernels.amd import minimax_m31
 from sglang.kernels.plugin_kernels.amd import spec as registry
 from sglang.kernels.plugin_kernels.amd.spec import (
     DeviceLimits,
@@ -178,58 +177,6 @@ def switched(mode="decode", tokens=1, spec=SPEC):
     served = binding._served_keys(mode=mode, widths=WIDTHS, tokens=tokens)
     binding._install_forward(model=lm, built=built, served=served, spec=spec)
     return lm, built
-
-
-class TestMiniMaxOperators(CustomTestCase):
-    def setUp(self):
-        minimax_m31._check_api.cache_clear()
-        self.addCleanup(minimax_m31._check_api.cache_clear)
-
-    def test_local_compute_does_not_require_collectives(self):
-        """A packed-weight backend must never be reused for an incompatible ISA."""
-        package = "sgl_amd_mono.minimax_m31.ops"
-        fake = SimpleNamespace(API_VERSION=2)
-        gemm = SimpleNamespace(api=object())
-        device = SimpleNamespace(hip=SimpleNamespace(gcn_arch="gfx950"))
-        with (
-            patch.object(minimax_m31, "current_arch", return_value=device),
-            patch.dict(
-                sys.modules,
-                {package: fake, package + ".gemm": gemm, package + ".comm": None},
-            ),
-        ):
-            self.assertIs(minimax_m31.gemm(), gemm.api)
-            with self.assertRaises(ImportError):
-                minimax_m31.comm(4)
-            self.assertIsNone(minimax_m31.draft_prefix())
-            device.hip.gcn_arch = "gfx942"
-            with self.assertRaisesRegex(ImportError, "gfx942"):
-                minimax_m31.gemm()
-            device.hip = None
-            self.assertIsNone(minimax_m31.draft_prefix())
-
-    def test_optional_reader_is_resolved_on_attention(self):
-        reader = object()
-        family = SimpleNamespace()
-        with patch.object(minimax_m31, "attention", return_value=family):
-            self.assertIsNone(minimax_m31.draft_prefix())
-            family.try_verify = reader
-            self.assertIs(minimax_m31.draft_prefix(), reader)
-        with patch.object(minimax_m31, "attention", side_effect=OSError):
-            self.assertIsNone(minimax_m31.draft_prefix())
-
-    def test_incompatible_package_keeps_the_original_layout(self):
-        package = "sgl_amd_mono.minimax_m31.ops"
-        device = SimpleNamespace(hip=SimpleNamespace(gcn_arch="gfx950"))
-        with patch.object(minimax_m31, "current_arch", return_value=device):
-            for module in (None, SimpleNamespace(), SimpleNamespace(API_VERSION=1)):
-                with (
-                    self.subTest(module=module),
-                    patch.dict(sys.modules, {package: module}),
-                ):
-                    with self.assertRaises(ImportError):
-                        minimax_m31.gemm()
-                    self.assertIsNone(minimax_m31.draft_prefix())
 
 
 class TestMonokernelFramework(CustomTestCase):
@@ -672,6 +619,90 @@ class TestMonokernelFramework(CustomTestCase):
         self.assertEqual(deadline_s(None), MAX_DEADLINE_S)
         self.assertEqual(deadline_s(3600), MAX_DEADLINE_S)
         self.assertEqual(deadline_s(30), 15.0)
+
+
+class TestStandaloneOperators(CustomTestCase):
+    def setUp(self):
+        from sglang.kernels.plugin_kernels.amd import operators
+
+        self.ops = operators
+        self.enterContext(patch.dict(operators._REGISTRY, clear=True))
+        self.arch = SimpleNamespace(hip=SimpleNamespace(gcn_arch="test_isa"))
+        self.enterContext(
+            patch.object(operators, "current_arch", return_value=self.arch)
+        )
+        self.register = partial(
+            operators.register, devices=frozenset({"test_isa"}), api_version=(3, 0)
+        )
+
+    def test_only_compatible_factories_can_load(self):
+        """A newer major or an older minor can change the packed weight contract."""
+        self.assertIn("registered", self.ops.prepare("absent"))
+        path = "missing_provider:prepare_scale"
+        self.register(name="scale", path=path)
+        self.register(name="scale", path=path)
+        with self.assertRaisesRegex(ValueError, "scale"):
+            self.register(name="scale", path="other:prepare_scale")
+        self.register(name="new", path=path, api_version=(4, 0))
+        with patch.object(self.ops, "OPERATOR_API_VERSION", (3, 1)):
+            self.assertIn("API", self.ops.prepare("scale"))
+            self.assertIn("API", self.ops.prepare("new"))
+        self.assertIn("missing_provider", self.ops.prepare("scale"))
+        self.arch.hip = None
+        self.assertIn("HIP", self.ops.prepare("scale"))
+
+    def test_prepared_calls_keep_their_own_weights(self):
+        """The registry shares factory paths, never bound weights or device state."""
+
+        class Scale:
+            def __init__(self, weight):
+                self.weight = weight
+
+            def blocker(self, x):
+                return None if x.dtype == self.weight.dtype else "dtype mismatch"
+
+            def warm_up(self):
+                self.factor = self.weight.item()
+
+            def __call__(self, x):
+                return x * self.factor
+
+        self.register(name="a.scale", path="provider:prepare_scale", api_version=(3, 1))
+        self.register(name="b.scale", path="other:prepare_scale")
+        providers = {
+            "provider": SimpleNamespace(prepare_scale=Scale),
+            "other": SimpleNamespace(prepare_scale=lambda weight: Scale(-weight)),
+        }
+        with patch.dict(sys.modules, providers):
+            first = self.ops.prepare("a.scale", torch.tensor(2))
+            second = self.ops.prepare("b.scale", torch.tensor(3))
+            self.arch.hip.gcn_arch = "other_isa"
+            self.assertIn("other_isa", self.ops.prepare("a.scale", torch.tensor(5)))
+        first.warm_up()
+        second.warm_up()
+        self.assertIsNone(first.blocker(torch.tensor(1)))
+        self.assertEqual(second(first(torch.tensor(7))).item(), -42)
+
+    def test_only_refusal_allows_fallback(self):
+        """An OSError from packing is fatal even if the same error at import is safe."""
+
+        def pack(weight, *, supported):
+            if not supported:
+                return "unsupported layout"
+            weight.zero_()
+            raise OSError("packing failed")
+
+        self.register(name="pack", path="provider:prepare_pack")
+        with patch.dict(sys.modules, {"provider": SimpleNamespace(prepare_pack=pack)}):
+            weight = torch.ones(1)
+            with self.assertLogs(self.ops.logger, level="WARNING") as logs:
+                refusal = self.ops.prepare("pack", weight, supported=False)
+            self.assertIn("unsupported layout", refusal)
+            self.assertIn("unsupported layout", logs.output[0])
+            self.assertEqual(weight.item(), 1)
+            with self.assertRaisesRegex(OSError, "packing failed"):
+                self.ops.prepare("pack", weight, supported=True)
+            self.assertEqual(weight.item(), 0)
 
 
 if __name__ == "__main__":

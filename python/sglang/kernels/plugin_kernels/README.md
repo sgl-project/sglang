@@ -16,6 +16,7 @@ The code is split at the kernel/runtime boundary.
 kernels/plugin_kernels/      # provider contracts and registration
   megakernel/spec.py         #   shared megakernel contract and target-aware registry
   amd/spec.py                #   AMD monokernel contract and registry
+  amd/operators.py           #   standalone AMD operator factories
   <hardware>/<model>/        #   thin wrappers around the library's kernels
 srt/kernel_plugins/          # SGLang's integration
   nvidia/settings.py         #   NVIDIA provider launch settings
@@ -78,6 +79,48 @@ registrations loaded at startup.
 Installation in an out-of-tree model worker requires the platform execution
 lifecycle.
 
+## Prepared AMD operators
+
+A provider registers [standalone factories](amd/operators.py) from its
+existing `sglang.srt.plugins` entry point. Qualify each public operation by
+model and family. A factory binds the model's local state once. New kernel
+variants behind that factory need no SGLang registration.
+
+```python
+# In the provider's plugin entry point
+from sgl_amd_mono.common.operators import API
+from sglang.kernels.plugin_kernels.amd import operators
+
+operators.register(
+    name="example.gemm.linear",
+    path="sgl_amd_mono.example.ops.gemm:prepare_linear",
+    devices=SUPPORTED_ISAS,
+    api_version=API,
+)
+```
+
+The standalone API starts at `(3, 0)` and is independent of the whole-layer
+API. SGLang checks for the same major, a sufficient minor and a supported
+ISA before importing the factory. Mono dispatches on local tensors and
+physical rows. Only communication needs a group.
+
+```python
+# At model load, for an independent projection
+linear = operators.prepare("example.gemm.linear", weight, scales, max_rows=max_rows)
+if isinstance(linear, str):
+    linear = original_linear
+else:
+    linear.warm_up()
+```
+
+A factory returns a `Prepared` handle or a nonempty reason with the original
+weights untouched. Its `blocker(...)` checks call metadata without device
+work. For shared layouts the runtime must check every required operation
+and agree across ranks before packing in place. On refusal keep the
+original layout and backend, such as AITER. Warm accepted handles before
+graph capture and log the active routes. After packing or a partial write,
+propagate errors. Switching layouts requires reloading the checkpoint.
+
 ## Operators
 
 An external kernel exposed as an operator registers into its logical group
@@ -85,39 +128,3 @@ An external kernel exposed as an operator registers into its logical group
 backend=KernelBackend.PLUGIN,
 target="sglang.kernels.plugin_kernels.<hardware>.<model>.<module>:<function>")`;
 callers import the `ops.<group>` facade.
-
-### MiniMax M3.1 on AMD
-
-SGLang owns sharding, process groups and tensor layouts. The
-[model adapter](amd/minimax_m31.py) checks gfx950 and operator API 2.
-Each family loads independently from a flat module under
-`sgl_amd_mono/minimax_m31/ops/`. Whole-layer plugins keep their own API.
-
-| Call | What mono needs |
-| --- | --- |
-| `gemm().linear` | Local M, N, K, dtype and weight layout |
-| `attention().SparseDecodePlan(rows)` | Local query geometry, page layout and batch size |
-| `comm(group.world_size)` | A supported peer count. The caller supplies rank and group at setup. |
-| `draft_prefix()` | Bind `attention().try_verify` once for compatible FP8 pages. A missing reader or a decline before writing uses ordinary verification. |
-
-For example, an improved 32-row sparse decode belongs in the MiniMax attention
-module. With unchanged inputs, outputs and workspace ownership, only mono's
-implementation, selection rule and tests change. The same local operation
-can run wherever those tensors occur. Current IPC kernels require four peers.
-
-Keep compatible variants in flat files beside the model's family module
-in mono. The model owns schedules and selects by local layout and padded
-rows. The [add-kernel workflow](https://github.com/sgl-project/sgl-amd-mono/pull/380)
-covers reference tests, compilation and measurements.
-
-For a new selectable operation, `op_shapes()` reports covered shapes and
-`op_blocker(...)` checks the call's host metadata. A stateful
-`prepare_op(...)` binds a callable or returns a reason before any mutation.
-For example, MiniMax's `prepare_mxfp8_linear` makes a packed copy for
-standalone use. The TP4 loader keeps its in-place packing to save memory.
-Existing API 2 builds expose `tuned_shapes()` for MXFP8 coverage.
-
-Before packing any weights, check every required family and projection shape
-for the serving configuration. If coverage is incomplete, keep the original
-SGLang path, including AITER where configured. After packing, propagate
-errors. A different backend may interpret the same bytes differently.
