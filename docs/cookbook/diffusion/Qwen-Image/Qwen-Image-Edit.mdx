@@ -270,7 +270,7 @@ Test Environment:
 
 ### 5.1 Speedup Benchmark
 
-#### 5.1.1 Edit a image
+#### 5.1.1 Edit an image
 
 **Server Command**:
 
@@ -309,7 +309,7 @@ Peak Memory Median (MB):                 47959.35
 ============================================================
 ```
 
-#### 5.1.2 Edit a image with high concurrency
+#### 5.1.2 Edit an image with high concurrency
 
 **Benchmark Command**:
 

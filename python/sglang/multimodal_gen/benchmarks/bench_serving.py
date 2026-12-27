@@ -37,10 +37,8 @@ from sglang.multimodal_gen.benchmarks.datasets import (
     RequestFuncOutput,
     VBenchDataset,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    configure_logger,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.observability.logging import configure_logger
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.test.test_utils import print_divider, print_value_formatted
 from sglang.srt.utils.auth import admin_auth_headers
 from sglang.srt.utils.network import NetworkAddress

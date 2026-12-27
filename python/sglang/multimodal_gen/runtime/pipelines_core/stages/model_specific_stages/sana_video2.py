@@ -8,12 +8,12 @@ from diffusers import FlowMatchEulerDiscreteScheduler
 from diffusers.utils.torch_utils import randn_tensor
 from PIL import Image
 
+from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
+    select_sana_video_prompt_window,
+)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
-)
-from sglang.multimodal_gen.runtime.pipelines.sana_video import (
-    select_sana_video_prompt_window,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (

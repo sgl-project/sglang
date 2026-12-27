@@ -5,15 +5,14 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.arg_groups import overrides
 from sglang.srt.managers.scheduler_components import post_capture_transient
+from sglang.srt.mem_cache import kv_pool_setup
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
     PhaseConfig,
 )
-from sglang.srt.model_executor.model_runner_components import kv_pool_runtime
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -34,38 +33,38 @@ class TestPostCaptureHeadroom(CustomTestCase):
     def _budget(
         self,
         *,
-        explicit_fraction=None,
         transient_gb=0,
         mamba=False,
         prefill_backend=Backend.BREAKABLE,
         eager_gap=False,
+        running_requests=None,
+        captured_decode_max_bs=None,
         unreplayable=(),
         disaggregation_mode="null",
         indexer_logits_gb=0,
     ):
         config = MemoryPoolConfig(max_total_num_tokens=1024)
         pool = Mock(post_capture_backed_bytes=_BACKED_GB * _GIB, dtype="bfloat16")
-        raw = {"mem_fraction_static": explicit_fraction}
+        configurator = Mock()
+        configurator.config_from_budget.return_value = config
+        configurator.resolve_max_num_reqs.return_value = 16
         runner = SimpleNamespace(
             token_to_kv_pool=pool,
             device="cuda",
             gpu_id=0,
             pre_model_load_memory=32,
-            mem_fraction_static=explicit_fraction or 0.99,
-            server_args=SimpleNamespace(_raw_input=raw),
+            mem_fraction_static=0.99,
             post_capture_transient_bytes=int(transient_gb * _GIB),
             post_capture_unreplayable_shapes=list(unreplayable),
-            max_running_requests=16 if eager_gap else None,
+            post_capture_decode_max_bs=captured_decode_max_bs,
+            max_running_requests=16 if eager_gap else running_requests,
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=0),
             canary_manager=None,
-            kv_cache_configurator=Mock(),
             max_total_num_tokens=1_000_000,
             token_to_kv_pool_allocator=Mock(),
             req_to_token_pool=Mock(),
         )
-        runner.kv_cache_configurator.config_from_budget.return_value = config
-        runner.kv_cache_configurator.resolve_max_num_reqs.return_value = 16
         with (
             get_context().override_server_args(
                 disaggregation_mode=disaggregation_mode,
@@ -74,40 +73,38 @@ class TestPostCaptureHeadroom(CustomTestCase):
                     prefill=PhaseConfig(backend=prefill_backend, max_bs=16384),
                 ),
             ),
-            patch.object(kv_pool_runtime.torch.cuda, "synchronize"),
+            patch.object(kv_pool_setup.torch.cuda, "synchronize"),
             get_parallel().override(
                 world_group=SimpleNamespace(world_size=1, cpu_group=None)
             ),
             patch.object(
-                kv_pool_runtime, "get_available_gpu_memory", return_value=_FREE_GB
+                kv_pool_setup, "get_available_gpu_memory", return_value=_FREE_GB
             ),
             patch.object(
-                kv_pool_runtime,
+                kv_pool_setup,
                 "mambaish_config",
                 return_value=object() if mamba else None,
             ),
+            patch.object(kv_pool_setup, "get_device_memory_capacity", return_value=32),
             patch.object(
-                kv_pool_runtime, "get_device_memory_capacity", return_value=32
-            ),
-            patch.object(
-                kv_pool_runtime,
+                kv_pool_setup,
                 "pre_capture_activation_reserve_mb",
                 return_value=_ACTIVATION_RESERVE_GB * 1024,
             ),
+            patch.object(kv_pool_setup, "graph_pool_borrow_enabled", return_value=True),
             patch.object(
-                kv_pool_runtime, "graph_pool_borrow_enabled", return_value=True
+                kv_pool_setup, "mm_runtime_reservation_gb", return_value=_MM_GB
             ),
             patch.object(
-                kv_pool_runtime, "mm_runtime_reservation_gb", return_value=_MM_GB
-            ),
-            patch.object(
-                kv_pool_runtime,
+                kv_pool_setup,
                 "_dsa_indexer_logits_reserve_bytes",
                 return_value=int(indexer_logits_gb * _GIB),
             ),
         ):
-            kv_pool_runtime.compute_post_capture_kv_resize(runner)
-        args, _ = runner.kv_cache_configurator.config_from_budget.call_args
+            kv_pool_setup.compute_post_capture_kv_resize(
+                runner, kv_cache_configurator=configurator
+            )
+        args, _ = configurator.config_from_budget.call_args
         return args[0]
 
     def _expected(self, headroom_gb):
@@ -119,20 +116,14 @@ class TestPostCaptureHeadroom(CustomTestCase):
                 self.assertEqual(
                     self._budget(transient_gb=transient_gb),
                     self._expected(
-                        transient_gb + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB
+                        transient_gb + kv_pool_setup.POST_CAPTURE_FIXED_MARGIN_GB
                     ),
                 )
-
-    def test_explicit_fraction_keeps_its_headroom(self):
-        self.assertEqual(
-            self._budget(explicit_fraction=0.875, transient_gb=1.5),
-            self._expected(32 * (1 - 0.875)),
-        )
 
     def test_hybrid_linear_breakable_prefill_uses_measured_headroom(self):
         self.assertEqual(
             self._budget(mamba=True, transient_gb=1),
-            self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB),
+            self._expected(1 + kv_pool_setup.POST_CAPTURE_FIXED_MARGIN_GB),
         )
 
     def test_hybrid_linear_full_prefill_keeps_activation_reserve(self):
@@ -150,7 +141,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
                 transient_gb=1,
                 disaggregation_mode="decode",
             ),
-            self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB),
+            self._expected(1 + kv_pool_setup.POST_CAPTURE_FIXED_MARGIN_GB),
         )
 
     def test_unreplayable_worst_shape_keeps_activation_reserve(self):
@@ -164,13 +155,25 @@ class TestPostCaptureHeadroom(CustomTestCase):
     def test_dsa_indexer_logits_scratch_is_reserved(self):
         self.assertEqual(
             self._budget(transient_gb=1, indexer_logits_gb=2),
-            self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB) - 2 * _GIB,
+            self._expected(1 + kv_pool_setup.POST_CAPTURE_FIXED_MARGIN_GB) - 2 * _GIB,
         )
 
     def test_eager_decode_gap_keeps_activation_reserve(self):
         self.assertEqual(
             self._budget(eager_gap=True, transient_gb=1),
             self._expected(_ACTIVATION_RESERVE_GB),
+        )
+
+    def test_eager_decode_gap_reads_the_captured_max_bs(self):
+        # Configured max_bs 8 covers 8 running requests, but capture kept only
+        # batch sizes up to 4 (attention alignment), so 5..8 run eagerly.
+        self.assertEqual(
+            self._budget(running_requests=8, captured_decode_max_bs=4, transient_gb=1),
+            self._expected(_ACTIVATION_RESERVE_GB),
+        )
+        self.assertEqual(
+            self._budget(running_requests=8, captured_decode_max_bs=8, transient_gb=1),
+            self._expected(1 + kv_pool_setup.POST_CAPTURE_FIXED_MARGIN_GB),
         )
 
 
@@ -190,7 +193,7 @@ class TestExpandableSegmentsHint(CustomTestCase):
             with self.subTest(env=env):
                 with patch.dict(os.environ, env, clear=True):
                     self.assertIs(
-                        kv_pool_runtime.allocator_expandable_segments(), expected
+                        kv_pool_setup.allocator_expandable_segments(), expected
                     )
 
     def test_hint_is_logged_only_without_expandable_segments(self):
@@ -199,38 +202,17 @@ class TestExpandableSegmentsHint(CustomTestCase):
             with self.subTest(enabled=enabled):
                 with (
                     patch.object(
-                        kv_pool_runtime,
+                        kv_pool_setup,
                         "allocator_expandable_segments",
                         return_value=enabled,
                     ),
-                    self.assertLogs(kv_pool_runtime.logger, "INFO") as logs,
+                    self.assertLogs(kv_pool_setup.logger, "INFO") as logs,
                 ):
                     headroom._budget(transient_gb=1)
                 hinted = any(
                     "expandable_segments is off" in line for line in logs.output
                 )
                 self.assertIs(hinted, not enabled)
-
-
-class TestPostCaptureDecisionRecord(CustomTestCase):
-    def test_recorded_decision_must_match_runtime(self):
-        server_args = SimpleNamespace()
-        for recorded in (True, False):
-            overrides.record_post_capture_kv_sizing_plan(server_args, recorded)
-            with self.subTest(recorded=recorded):
-                with patch.object(
-                    overrides, "post_capture_kv_sizing_planned", return_value=recorded
-                ):
-                    self.assertEqual(
-                        overrides.post_capture_kv_sizing_plan(server_args), recorded
-                    )
-                with patch.object(
-                    overrides,
-                    "post_capture_kv_sizing_planned",
-                    return_value=not recorded,
-                ):
-                    with self.assertRaises(RuntimeError):
-                        overrides.post_capture_kv_sizing_plan(server_args)
 
 
 class TestDecodeGraphRunningCap(CustomTestCase):
@@ -258,18 +240,54 @@ class TestPostCaptureTransient(CustomTestCase):
     """The transient is the largest growth of the prefill replay and of the decode
     replay, or of one speculative step when there is a draft."""
 
-    def _measure(self, *, draft, disaggregation_mode="null"):
+    def _measure(
+        self,
+        *,
+        draft,
+        disaggregation_mode="null",
+        attn_dp_size=1,
+        has_prefill_graph=False,
+        all_ranks_max=None,
+    ):
         replays = []
+
+        def _replay(phase, *, replay_graph=True):
+            replays.append((phase, replay_graph))
+
+        prefill_runner = (
+            Mock(spec=post_capture_transient.PrefillCudaGraphRunner)
+            if has_prefill_graph
+            else None
+        )
         runner = SimpleNamespace(
-            replay_post_capture_shape=replays.append, post_capture_transient_bytes=0
+            replay_post_capture_shape=_replay,
+            token_to_kv_pool=None,
+            prefill_cuda_graph_runner=prefill_runner,
+            decode_cuda_graph_runner=None,
+            post_capture_transient_bytes=0,
+            post_capture_decode_max_bs=None,
         )
         scheduler = SimpleNamespace(
             tp_worker=SimpleNamespace(model_runner=runner),
             draft_worker=object() if draft else None,
         )
-        growth = {"prefill": 3 * _GIB, "decode": 1 * _GIB}
+        growth = {
+            ("prefill", True): 3 * _GIB,
+            ("prefill", False): 4 * _GIB,
+            ("decode", True): 1 * _GIB,
+        }
+        all_ranks_fn = (
+            (lambda values, *, op: [all_ranks_max])
+            if all_ranks_max is not None
+            else (lambda values, *, op: list(values))
+        )
         with (
             get_context().override_server_args(disaggregation_mode=disaggregation_mode),
+            get_parallel().override(
+                tp_size=attn_dp_size,
+                attn_dp_size=attn_dp_size,
+                moe_tp_size=attn_dp_size,
+            ),
             patch.object(
                 post_capture_transient,
                 "_peak_growth",
@@ -278,20 +296,41 @@ class TestPostCaptureTransient(CustomTestCase):
             patch.object(
                 post_capture_transient, "_speculative_step", return_value=5 * _GIB
             ),
+            patch.object(
+                post_capture_transient, "all_reduce_launch_ranks", all_ranks_fn
+            ),
         ):
             post_capture_transient.measure_post_capture_transient(scheduler)
         return replays, runner.post_capture_transient_bytes
 
     def test_decode_replay_without_a_draft(self):
-        self.assertEqual(self._measure(draft=False), (["prefill", "decode"], 3 * _GIB))
+        self.assertEqual(
+            self._measure(draft=False),
+            ([("prefill", True), ("decode", True)], 3 * _GIB),
+        )
 
     def test_speculative_step_replaces_the_decode_replay(self):
-        self.assertEqual(self._measure(draft=True), (["prefill"], 5 * _GIB))
+        self.assertEqual(self._measure(draft=True), ([("prefill", True)], 5 * _GIB))
 
     def test_pd_prefill_worker_runs_no_speculative_step(self):
         self.assertEqual(
             self._measure(draft=True, disaggregation_mode="prefill"),
-            (["prefill", "decode"], 3 * _GIB),
+            ([("prefill", True), ("decode", True)], 3 * _GIB),
+        )
+
+    def test_dp_attention_also_measures_eager_prefill_and_reduces_max(self):
+        self.assertEqual(
+            self._measure(draft=False, attn_dp_size=2, has_prefill_graph=True),
+            ([("prefill", True), ("prefill", False), ("decode", True)], 4 * _GIB),
+        )
+        self.assertEqual(
+            self._measure(
+                draft=False,
+                attn_dp_size=2,
+                has_prefill_graph=True,
+                all_ranks_max=6 * _GIB,
+            ),
+            ([("prefill", True), ("prefill", False), ("decode", True)], 6 * _GIB),
         )
 
 
@@ -324,7 +363,7 @@ class TestSpeculativeStepBacking(CustomTestCase):
                 model_runner=SimpleNamespace(token_to_kv_pool=target)
             ),
             draft_worker=SimpleNamespace(
-                _draft_model_runners=lambda: [
+                draft_model_runners=lambda: [
                     SimpleNamespace(token_to_kv_pool=draft),
                     SimpleNamespace(token_to_kv_pool=eager),
                 ]
@@ -362,21 +401,6 @@ class TestSpeculativeStepBacking(CustomTestCase):
         self.assertGreaterEqual(
             self._backed(decode_step=False, ahead=0), (self._REQS + 1) * self._PAGE
         )
-
-    def test_composite_pools_back_every_sub_pool(self):
-        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
-        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
-
-        swa = SWAKVPool.__new__(SWAKVPool)
-        swa.full_kv_pool, swa.swa_kv_pool = Mock(), Mock()
-        swa.ensure_backed_tokens(4096)
-        swa.full_kv_pool.ensure_backed_tokens.assert_called_once_with(4096)
-        swa.swa_kv_pool.ensure_backed_tokens.assert_called_once_with(4096)
-
-        hybrid = HybridLinearKVPool.__new__(HybridLinearKVPool)
-        hybrid.full_kv_pool = Mock()
-        hybrid.ensure_backed_tokens(4096)
-        hybrid.full_kv_pool.ensure_backed_tokens.assert_called_once_with(4096)
 
 
 if __name__ == "__main__":

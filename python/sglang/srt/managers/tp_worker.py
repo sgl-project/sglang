@@ -26,6 +26,7 @@ from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
+from sglang.srt.dllm.overlap import run_overlap as run_dllm_overlap
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -52,12 +53,14 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+from sglang.srt.mem_cache.kv_pool_setup import allocate_runner_memory_pool
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.graph_memory_usage import (
-    merge_graph_memory_usage,
-    merge_graph_time_usage,
+    summarize_graph_memory_usage,
+    summarize_graph_time_usage,
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
@@ -81,8 +84,8 @@ from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
     from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 
 logger = logging.getLogger(__name__)
@@ -127,15 +130,11 @@ class BaseTpWorker(ABC):
 
     @property
     def graph_memory_usage(self) -> dict[str, float]:
-        runners = self.model_runner_list or [self.model_runner]
-        return merge_graph_memory_usage(
-            *(runner.graph_memory_usage for runner in runners)
-        )
+        return summarize_graph_memory_usage(self.cuda_graph_runners())
 
     @property
     def graph_time_usage(self) -> dict[str, float]:
-        runners = self.model_runner_list or [self.model_runner]
-        return merge_graph_time_usage(*(runner.graph_time_usage for runner in runners))
+        return summarize_graph_time_usage(self.cuda_graph_runners())
 
     @property
     def weight_load_time(self) -> float:
@@ -146,6 +145,17 @@ class BaseTpWorker(ABC):
     def preloaded_weights_bytes(self) -> int:
         runners = self.model_runner_list or [self.model_runner]
         return sum(runner.preloaded_weights_bytes for runner in runners)
+
+    def cuda_graph_runners(self) -> list:
+        """The graph runners init_cuda_graphs() captured, for release at shutdown."""
+        return [
+            graph_runner
+            for runner in self.model_runner_list or [self.model_runner]
+            for graph_runner in (
+                runner.prefill_cuda_graph_runner,
+                runner.decode_cuda_graph_runner,
+            )
+        ]
 
     def get_pad_input_ids_func(self):
         return getattr(self.model_runner.model, "pad_input_ids", None)
@@ -424,6 +434,7 @@ class TpModelWorker(BaseTpWorker):
         sampling_params_pool: Optional[SamplingParamsPool] = None,
         *,
         draft_parallel_layout: DraftParallelLayout | None = None,
+        token_to_kv_pool: Optional[KVCache] = None,
     ):
         """Allocate KV cache pools only (no backends or cuda graphs)."""
         if req_to_token_pool is not None:
@@ -434,18 +445,32 @@ class TpModelWorker(BaseTpWorker):
         if token_to_kv_pool_allocator is not None:
             self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
             self.model_runner.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        self.model_runner.alloc_memory_pool(
-            memory_pool_config, draft_parallel_layout=draft_parallel_layout
+        if token_to_kv_pool is not None:
+            self.model_runner.token_to_kv_pool = token_to_kv_pool
+        self.model_runner.bind_memory_pool(
+            allocate_runner_memory_pool(
+                self.model_runner,
+                memory_pool_config,
+                draft_parallel_layout=draft_parallel_layout,
+            )
         )
         for mr in self.model_runner_list[1:]:
             mr.req_to_token_pool = self.req_to_token_pool
             mr.sampling_params_pool = self.model_runner.sampling_params_pool
             mr.token_to_kv_pool_allocator = self.token_to_kv_pool_allocator
-            mr.alloc_memory_pool(
-                memory_pool_config, draft_parallel_layout=draft_parallel_layout
+            if token_to_kv_pool is not None:
+                mr.token_to_kv_pool = token_to_kv_pool
+            mr.bind_memory_pool(
+                allocate_runner_memory_pool(
+                    mr,
+                    memory_pool_config,
+                    draft_parallel_layout=draft_parallel_layout,
+                )
             )
 
-        # Validation
+        self.assert_memory_pool_capacity()
+
+    def assert_memory_pool_capacity(self):
         assert self.model_runner.max_running_requests > 0, "max_running_request is zero"
         assert (
             min(
@@ -596,7 +621,12 @@ class TpModelWorker(BaseTpWorker):
                 kv_capacity,
                 self.model_config.context_len,
             )
-        single_token_read = is_nemotron_decision(self.model_config.hf_config)
+        is_beam_classifier = set(self.model_config.hf_config.architectures or ()) == {
+            "BeamForTokenClassification"
+        }
+        single_token_read = (
+            is_nemotron_decision(self.model_config.hf_config) or is_beam_classifier
+        )
         kv_page_overhead = 1
         if single_token_read and isinstance(allocator, BaseTokenToKVPoolAllocator):
             kv_page_overhead = allocator.page_size * kv_shard_size
@@ -612,6 +642,20 @@ class TpModelWorker(BaseTpWorker):
             single_token_read=single_token_read,
             kv_page_overhead=kv_page_overhead,
         )
+        if (
+            is_beam_classifier
+            and isinstance(allocator, SWATokenToKVPoolAllocator)
+            and not allocator.swa_req_ring
+        ):
+            swa_capacity = allocator.size_swa * kv_shard_size
+            swa_page_size = allocator.page_size * kv_shard_size
+            if is_cp_sharded_padded():
+                swa_capacity = from_cp_sharded(swa_capacity)
+                swa_page_size = from_cp_sharded(swa_page_size)
+            swa_input_limit = (
+                (swa_capacity - 1) // swa_page_size
+            ) * swa_page_size - swa_page_size
+            max_req_input_len = min(max_req_input_len, swa_input_limit)
         assert max_req_input_len >= 1, (
             f"No prompt fits: max_req_input_len={max_req_input_len} from "
             f"context_len={self.model_config.context_len} and "
@@ -640,6 +684,11 @@ class TpModelWorker(BaseTpWorker):
         forward_batch: ForwardBatch,
         batch: Optional[ScheduleBatch] = None,
     ) -> GenerationBatchResult:
+        if batch is not None and get_schedule().launches_before_result:
+            return run_dllm_overlap(
+                self.dllm_algorithm, self.model_runner, forward_batch, batch
+            )
+
         algo_states = None
         if self.dllm_algorithm.fdfo and batch is not None:
             algo_states = [req.dllm_algo_state for req in batch.reqs]
