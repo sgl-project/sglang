@@ -7,6 +7,12 @@ import functools
 import triton
 import triton.language as tl
 
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
+
+# Measured faster on MI355X and gfx1250 only; other GPUs keep fill_(0) plus a
+# 4-warp copy until they are measured.
+_USE_FUSED_ZERO_REST = is_gfx95_supported() or is_gfx1250_supported()
+
 
 @triton.jit(do_not_specialize=["dst_rows", "src_rows"])
 def memcpy_triton_kernel(
@@ -60,6 +66,9 @@ def memcpy_triton(dst, src, dim, offset, sz, offset_src, zero_rest=False):
     ``src`` to ``dst[offset:]``. ``zero_rest`` also zeroes every other row of ``dst``."""
     assert dim == 0, "dim != 0 unsupported"
     assert src.shape[1:] == dst.shape[1:], "src and dst must have same shape"
+    if zero_rest and not _USE_FUSED_ZERO_REST:
+        dst.fill_(0)
+        zero_rest = False
     grid_elems = dst.numel() if zero_rest else min(src.numel(), dst.numel())
     if grid_elems == 0:
         return
@@ -78,5 +87,5 @@ def memcpy_triton(dst, src, dim, offset, sz, offset_src, zero_rest=False):
         ZERO_REST=zero_rest,
         dst_rows=dst.shape[0],
         src_rows=src.shape[0],
-        num_warps=8,
+        num_warps=8 if _USE_FUSED_ZERO_REST else 4,
     )

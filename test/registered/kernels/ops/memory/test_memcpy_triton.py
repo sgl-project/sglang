@@ -20,6 +20,18 @@ _GLOBAL_ROWS = 64
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
 
 
+@pytest.fixture(params=[True, False], ids=["fused", "fill_then_copy"])
+def zero_rest_path(request, monkeypatch):
+    """Run both paths on every GPU, whichever one the hardware gate selects."""
+    _select_path(monkeypatch, fused=request.param)
+
+
+def _select_path(monkeypatch, fused: bool):
+    monkeypatch.setattr(
+        "sglang.kernels.ops.memory.memcpy_triton._USE_FUSED_ZERO_REST", fused
+    )
+
+
 def _buffers(offset_src: bool, hidden: int, dtype: torch.dtype):
     """(dst backing with one guard row, dst, src); offset_src is the scatter direction."""
     dst_rows, src_rows = (
@@ -44,7 +56,9 @@ def _expected(dst, src, offset: int, rows: int, offset_src: bool) -> torch.Tenso
 @pytest.mark.parametrize("rows", [0, 1, 17, _LOCAL_ROWS])
 @pytest.mark.parametrize("hidden", [3, 1000, 12288])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.int64])
-def test_zero_rest_overwrites_stale_rows(dtype, hidden, rows, offset, offset_src):
+def test_zero_rest_overwrites_stale_rows(
+    zero_rest_path, dtype, hidden, rows, offset, offset_src
+):
     from sglang.kernels.ops.memory.memcpy_triton import memcpy_triton
 
     backing, dst, src = _buffers(offset_src, hidden, dtype)
@@ -57,10 +71,11 @@ def test_zero_rest_overwrites_stale_rows(dtype, hidden, rows, offset, offset_src
 
 @pytest.mark.parametrize("offset_src", [True, False], ids=["scatter", "gather"])
 @pytest.mark.parametrize("hidden", [1, 1000])
-def test_zero_rest_stops_at_the_end_of_src(hidden, offset_src):
+def test_zero_rest_stops_at_the_end_of_src(monkeypatch, hidden, offset_src):
     """A count larger than the rows src holds must give zeros, not the memory after src."""
     from sglang.kernels.ops.memory.memcpy_triton import memcpy_triton
 
+    _select_path(monkeypatch, fused=True)
     held, count, offset = 9000, 18000, 100
     backing = torch.full((2 * count, hidden), 55, device=_DEVICE, dtype=torch.int32)
     src = backing[:held]
@@ -74,7 +89,7 @@ def test_zero_rest_stops_at_the_end_of_src(hidden, offset_src):
 
 
 @pytest.mark.parametrize("offset_src", [True, False], ids=["scatter", "gather"])
-def test_zero_rest_follows_counts_across_graph_replays(offset_src):
+def test_zero_rest_follows_counts_across_graph_replays(zero_rest_path, offset_src):
     from sglang.kernels.ops.memory.memcpy_triton import memcpy_triton
 
     _, dst, src = _buffers(offset_src, 1000, torch.bfloat16)
