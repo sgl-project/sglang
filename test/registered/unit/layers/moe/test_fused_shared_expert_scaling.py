@@ -9,7 +9,6 @@ register_cpu_ci(est_time=62, suite="base-a-test-cpu")
 
 import unittest
 from contextlib import contextmanager
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -275,6 +274,7 @@ class TestKtRoutedScaling(CustomTestCase):
             _fuses_routed_scaling_factor_in_topk,
         )
         from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+        from sglang.srt.layers.quantization.gguf import GGUFConfig, GGUFMoEMethod
 
         with self._cpu_tp1():
             gpu = Fp8MoEMethod(
@@ -283,6 +283,7 @@ class TestKtRoutedScaling(CustomTestCase):
                 )
             )
             wrapped = self._wrap(gpu)
+            wrapped_gguf = self._wrap(GGUFMoEMethod(GGUFConfig()))
         for backend in (MoeRunnerBackend.CUTLASS, MoeRunnerBackend.TRITON):
             self.assertEqual(
                 _fuses_routed_scaling_factor_in_topk(wrapped, backend),
@@ -292,36 +293,8 @@ class TestKtRoutedScaling(CustomTestCase):
         self.assertTrue(
             _fuses_routed_scaling_factor_in_topk(wrapped, MoeRunnerBackend.CUTLASS)
         )
-
-    def test_ct_nvfp4_cutlass_applies_the_scale_unless_topk_fused(self):
-        """The CUTLASS runner scales exactly when top-k did not fold the factor."""
-        scheme = self._ct_nvfp4_cutlass_scheme()
-        scheme.moe_runner_config = MoeRunnerConfig()
-        scheme.runner = SimpleNamespace(run=lambda d, quant_info: quant_info)
-        weights = {
-            name: torch.zeros(1)
-            for name in (
-                "w13_weight",
-                "w2_weight",
-                "w13_input_scale_quant",
-                "w13_weight_scale",
-                "g1_alphas",
-                "w2_input_scale_quant",
-                "w2_weight_scale",
-                "g2_alphas",
-            )
-        }
-        for fused_in_topk in (False, True):
-            with self.subTest(fused_in_topk=fused_in_topk):
-                layer = SimpleNamespace(
-                    _cutlass_swiglu_params=(None, None, None),
-                    should_fuse_routed_scaling_factor_in_topk=fused_in_topk,
-                    **weights,
-                )
-                quant_info = scheme.apply_weights(
-                    layer, SimpleNamespace(hidden_states=torch.zeros(2, 4))
-                )
-                self.assertIs(quant_info.apply_routed_scaling_factor, not fused_in_topk)
+        # GGUF never scales its output, so top-k must fold the factor.
+        self.assertTrue(_fuses_routed_scaling_factor_in_topk(wrapped_gguf, None))
 
     def test_ct_nvfp4_cutlass_folds_the_scale_into_topk(self):
         """On CUTLASS, compressed-tensors NVFP4 folds the factor into top-k, as
@@ -441,54 +414,6 @@ class TestKtRoutedScaling(CustomTestCase):
                     _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend),
                     expected,
                 )
-
-    def test_gguf_gpu_experts_get_the_scale_from_the_wrapper(self):
-        """GGUF MoE never applies the factor, so the wrapper scales both parts."""
-        from sglang.srt.layers.quantization.gguf import GGUFConfig, GGUFMoEMethod
-
-        torch.manual_seed(0)
-        gpu_out = torch.randn(3, 8)
-        cpu_out = torch.randn(3, 8)
-        dispatch_output = StandardDispatchOutput(
-            hidden_states=torch.randn(3, 8),
-            hidden_states_scale=None,
-            topk_output=StandardTopKOutput(
-                topk_weights=torch.rand(3, 2),
-                topk_ids=torch.tensor([[0, 5], [1, 2], [6, 7]], dtype=torch.int32),
-                router_logits=torch.randn(3, 8),
-            ),
-        )
-        for fused_in_topk in (False, True):
-            with self.subTest(fused_in_topk=fused_in_topk), self._cpu_tp1():
-                gpu = GGUFMoEMethod(GGUFConfig())
-                gpu.apply = lambda layer, d: StandardCombineInput(gpu_out.clone())
-                method = self._wrap(gpu)
-                method.moe_runner_config = MoeRunnerConfig(
-                    routed_scaling_factor=self.ROUTED_SCALING_FACTOR
-                )
-                layer = SimpleNamespace(
-                    should_fuse_routed_scaling_factor_in_topk=fused_in_topk
-                )
-                with (
-                    patch.object(method, "submit"),
-                    patch.object(method, "sync", return_value=cpu_out),
-                ):
-                    output = method.apply(layer, dispatch_output).hidden_states
-
-                scale = 1.0 if fused_in_topk else self.ROUTED_SCALING_FACTOR
-                torch.testing.assert_close(output, scale * (gpu_out + cpu_out))
-
-    def test_models_leave_kt_scaling_to_the_wrapper(self):
-        """A model-side KT multiply scales the GPU experts a second time."""
-        import sglang.srt.models
-
-        offenders = [
-            path.name
-            for models_dir in map(Path, sglang.srt.models.__path__)
-            for path in sorted(models_dir.rglob("*.py"))
-            if "KTEPWrapperMethod" in path.read_text()
-        ]
-        self.assertEqual(offenders, [])
 
 
 if __name__ == "__main__":

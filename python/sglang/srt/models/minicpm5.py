@@ -335,10 +335,11 @@ class MiniCPM5Moe(nn.Module):
 
     def _combine(self, routed_output, shared_output):
         scale = 1.0
+        fused_in_topk = is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
         if self._enable_a2a_moe:
-            if not is_routed_scaling_factor_fused_in_topk(self.topk.topk_config):
+            if not fused_in_topk:
                 scale = self.routed_scaling_factor
-        elif not _is_cuda and not _use_aiter:
+        elif not _is_cuda and not _use_aiter and not fused_in_topk:
             routed_output.mul_(self.routed_scaling_factor)
 
         if shared_output is None:
