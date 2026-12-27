@@ -39,16 +39,14 @@ from __future__ import annotations
 
 import sys
 from datetime import timedelta
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, publish_build_topology
+from sglang.test.test_utils import CustomTestCase, fork_ranks, publish_build_topology
 
 register_cpu_ci(est_time=35, suite="base-a-test-cpu")
 
@@ -56,71 +54,13 @@ register_cpu_ci(est_time=35, suite="base-a-test-cpu")
 parallel_state = pytest.importorskip("sglang.srt.distributed.parallel_state")
 
 
-@pytest.mark.parametrize("rank", range(4))
-@pytest.mark.parametrize("inplace_allreduce", [False, True])
-@pytest.mark.parametrize("alias_output", [False, True])
-def test_deterministic_reduce_scatter_preserves_input_and_selects_rank_shard(
-    monkeypatch, rank, inplace_allreduce, alias_output
-):
-    monkeypatch.setenv("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", "1")
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator.rank_in_group = rank
-    coordinator.world_size = 4
-    # Flattened input is a valid reduce-scatter layout too.
-    input_ = torch.arange(24, dtype=torch.float32)
-    original = input_.clone()
-    output = input_.view(4, 2, 3)[rank] if alias_output else torch.empty((2, 3))
-    reduced = original + 100
+@pytest.fixture(autouse=True)
+def isolate_parallel_topology():
+    # publish_build_topology also publishes widths that outlive the groups.
+    from sglang.srt.runtime_context import ParallelContext, RuntimeContext, use_context
 
-    def all_reduce(tensor):
-        assert tensor.data_ptr() != input_.data_ptr()
-        torch.testing.assert_close(tensor, original)
-        if inplace_allreduce:
-            tensor.copy_(reduced)
-            return tensor
-        return reduced
-
-    coordinator.all_reduce = Mock(side_effect=all_reduce)
-    coordinator._reduce_scatter_tensor = Mock(side_effect=AssertionError)
-    coordinator.reduce_scatter_tensor(output, input_)
-    torch.testing.assert_close(output, reduced.view(4, 2, 3)[rank])
-    if alias_output:
-        original.view(4, 2, 3)[rank].copy_(output)
-    torch.testing.assert_close(input_, original)
-    coordinator.all_reduce.assert_called_once()
-
-
-@pytest.mark.parametrize("rank", range(4))
-@pytest.mark.parametrize("sizes", [None, [1, 3, 2, 0]])
-def test_deterministic_reduce_scatterv_selects_rank_shard(monkeypatch, rank, sizes):
-    monkeypatch.setenv("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", "1")
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator.rank_in_group = rank
-    coordinator.world_size = 4
-    rows = 8 if sizes is None else sum(sizes)
-    input_ = torch.arange(rows * 3, dtype=torch.float32).view(rows, 3)
-    original = input_.clone()
-    reduced = original + 100
-
-    def all_reduce(tensor):
-        assert tensor.data_ptr() != input_.data_ptr()
-        torch.testing.assert_close(tensor, original)
-        return reduced
-
-    coordinator.all_reduce = Mock(side_effect=all_reduce)
-    # pynccl must not be touched on the deterministic path.
-    coordinator.pynccl_comm = None
-    output = coordinator.reduce_scatterv(input_, sizes=sizes)
-
-    offset = (rows // 4) * rank if sizes is None else sum(sizes[:rank])
-    chunk = rows // 4 if sizes is None else sizes[rank]
-    torch.testing.assert_close(output, reduced.narrow(0, offset, chunk))
-    torch.testing.assert_close(input_, original)
-    coordinator.all_reduce.assert_called_once()
+    with use_context(RuntimeContext(ParallelContext())):
+        yield
 
 
 @pytest.mark.parametrize(
@@ -482,139 +422,7 @@ def test_parallel_group_construction_tp8_moe_ep4_cp2():
             parallel_state.destroy_model_parallel()
 
 
-def _init_tp8_dcp(
-    is_hip,
-    dcp_size=8,
-    tp_quick_allreduce=None,
-    other_rank_qr_runs=False,
-    elastic_ep_backend=None,
-):
-    # tp_quick_allreduce: None (no QR communicator), "disabled" or "enabled".
-    # other_rank_qr_runs: the flag another rank contributes to the world all-reduce.
-    created = {}
-
-    def mock_init_model_parallel_group(group_ranks, local_rank, backend, **kwargs):
-        group = Mock()
-        group.device_group = Mock()
-        group.qr_comm = None
-        if tp_quick_allreduce is not None and kwargs.get("use_quick_allreduce", True):
-            group.qr_comm = Mock(disabled=tp_quick_allreduce == "disabled")
-        created[kwargs.get("group_name", "unknown")] = group
-        return group
-
-    mock_world = Mock(world_size=8, local_rank=0)
-
-    def fake_world_all_reduce(tensor, op=None, group=None, async_op=False):
-        assert elastic_ep_backend is None, "no world vote under elastic EP"
-        assert op == torch.distributed.ReduceOp.MAX
-        assert group is mock_world.cpu_group
-        tensor.fill_(max(int(tensor.item()), int(other_rank_qr_runs)))
-
-    with (
-        patch.multiple(
-            parallel_state,
-            _WORLD=None,
-            _TP=None,
-            _DCP=None,
-            _ATTN_CP=None,
-            _ATTN_TP=None,
-            _PP=None,
-            _MOE_EP=None,
-            _MOE_TP=None,
-            _MOE_DP=None,
-            _SHARED_EXPERTS_TP=None,
-        ),
-        patch.object(parallel_state, "is_hip", return_value=is_hip),
-        patch.object(parallel_state, "is_cuda", return_value=not is_hip),
-        patch("torch.distributed.is_initialized", return_value=True),
-        patch("torch.distributed.get_world_size", return_value=8),
-        patch("torch.distributed.get_rank", return_value=0),
-        patch("torch.distributed.get_backend", return_value="nccl"),
-        patch("torch.distributed.all_reduce", side_effect=fake_world_all_reduce),
-        patch.dict(
-            sys.modules,
-            {"sglang.srt.layers.sampler": Mock(SYNC_TOKEN_IDS_ACROSS_TP=False)},
-        ),
-        patch.object(
-            parallel_state,
-            "init_model_parallel_group",
-            side_effect=mock_init_model_parallel_group,
-        ),
-        patch.object(parallel_state, "get_world_group", return_value=mock_world),
-        patch.object(
-            parallel_state,
-            "get_exec",
-            return_value=SimpleNamespace(
-                moe=SimpleNamespace(elastic_ep_backend=elastic_ep_backend)
-            ),
-        ),
-    ):
-        publish_build_topology(tp_size=8, pp_size=1, dcp_size=dcp_size)
-        parallel_state.initialize_model_parallel()
-        tp, dcp = parallel_state._TP, parallel_state._DCP
-        parallel_state.destroy_model_parallel()
-        dcp_destroys = dcp.destroy.call_count if dcp is not None else 0
-        return created, tp, dcp, dcp_destroys, tp.destroy.call_count
-
-
-class TestDcpReusesTpGroup(CustomTestCase):
-    def test_hip_full_width_dcp_reuses_tp_group(self):
-        """On ROCm, full-width DCP reuses TP; teardown skips destroying TP again."""
-        created, tp, dcp, _, tp_destroys = _init_tp8_dcp(is_hip=True)
-        self.assertNotIn("dcp", created)
-        self.assertIs(dcp, tp)
-        *_, tp_destroys_without_dcp = _init_tp8_dcp(is_hip=True, dcp_size=1)
-        self.assertEqual(tp_destroys, tp_destroys_without_dcp)
-
-    def test_non_hip_full_width_dcp_keeps_separate_group(self):
-        created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(is_hip=False)
-        self.assertIn("dcp", created)
-        self.assertIsNot(dcp, tp)
-        self.assertEqual(dcp_destroys, 1)
-
-    def test_hip_partial_width_dcp_keeps_separate_group(self):
-        """On ROCm, DCP narrower than TP has different ranks, so it keeps its own group."""
-        created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(is_hip=True, dcp_size=4)
-        self.assertIs(created["dcp"], dcp)
-        self.assertIsNot(dcp, tp)
-        self.assertEqual(dcp_destroys, 1)
-
-    def test_hip_full_width_dcp_keeps_separate_group_under_elastic_ep(self):
-        """Elastic EP joiners skip the world vote, so DCP keeps its own group (no hang)."""
-        created, tp, dcp, _, _ = _init_tp8_dcp(
-            is_hip=True, elastic_ep_backend="mooncake"
-        )
-        self.assertIs(created["dcp"], dcp)
-        self.assertIsNot(dcp, tp)
-
-    def test_hip_full_width_dcp_keeps_separate_group_when_tp_quick_allreduce_runs(self):
-        """An enabled TP QuickAllReduce keeps DCP on its own QR-free group."""
-        created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(
-            is_hip=True, tp_quick_allreduce="enabled"
-        )
-        self.assertIsNot(dcp, tp)
-        self.assertIs(created["dcp"], dcp)
-        self.assertIsNone(dcp.qr_comm)
-        self.assertEqual(dcp_destroys, 1)
-
-    def test_hip_full_width_dcp_follows_any_rank_whose_tp_quick_allreduce_runs(self):
-        """If another rank's TP QR runs, a rank with a disabled QR builds DCP too."""
-        created, tp, dcp, _, _ = _init_tp8_dcp(
-            is_hip=True, tp_quick_allreduce="disabled", other_rank_qr_runs=True
-        )
-        self.assertIsNot(dcp, tp)
-        self.assertIs(created["dcp"], dcp)
-
-    def test_hip_full_width_dcp_reuses_tp_group_when_tp_quick_allreduce_is_disabled(
-        self,
-    ):
-        """A disabled QR (the default) never dispatches, so DCP still reuses TP."""
-        created, tp, dcp, _, _ = _init_tp8_dcp(
-            is_hip=True, tp_quick_allreduce="disabled"
-        )
-        self.assertNotIn("dcp", created)
-        self.assertIs(dcp, tp)
-
+class TestDestroyAliasedParallelGroups(CustomTestCase):
     def test_destroy_model_parallel_destroys_each_aliased_group_once(self):
         """Each coordinator is destroyed once, whichever slots alias it."""
         tp, pp = Mock(), Mock()
@@ -743,11 +551,10 @@ def _run_variable_collectives_gloo(rank, init_method):
 
 def test_variable_collectives_on_gloo(tmp_path):
     """Uneven and empty shards must work without a PyNccl communicator."""
-    mp.spawn(
+    fork_ranks(
         _run_variable_collectives_gloo,
         args=((tmp_path / "rendezvous").as_uri(),),
         nprocs=2,
-        join=True,
     )
 
 

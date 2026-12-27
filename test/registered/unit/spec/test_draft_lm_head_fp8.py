@@ -1,7 +1,4 @@
-"""The draft-private rowwise FP8 lm_head: quantizer, GEMM parity, and source isolation."""
-
 import contextlib
-import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -29,8 +26,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() < (8, 9),
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
     reason="CUDA SM >= 8.9 required",
 )
 
@@ -67,12 +63,11 @@ class TestFp8DraftLmHead(CustomTestCase):
         source = _head()
         source_copy = source.weight.data.clone()
         head = make_fp8_draft_lm_head(source)
-        # Source target BF16 weight must stay untouched.
         self.assertTrue(torch.equal(source.weight.data, source_copy))
-        self.assertIsNot(head.weight.data, source.weight.data)
+        self.assertNotEqual(head.weight.data_ptr(), source.weight.data_ptr())
         self.assertTrue(should_apply_lm_head_quant_method(head, head.quant_method))
 
-        from sglang.srt.layers.quantization.fp8_utils import (
+        from sglang.kernels.ops.quantization.fp8_kernel import (
             sglang_per_token_quant_fp8,
         )
 
@@ -94,7 +89,6 @@ class TestFp8DraftLmHead(CustomTestCase):
             self.assertLess(rel_bf16.item(), 5e-2, msg=f"shape={shape}")
             self.assertGreater(cos, 0.998, msg=f"shape={shape}")
 
-        # Empty batch returns empty output with expected trailing dim.
         empty = torch.empty((0, 2048), device="cuda", dtype=torch.bfloat16)
         empty_out = head.quant_method.apply(head, empty)
         self.assertEqual(empty_out.shape, (0, 4096))
@@ -103,19 +97,17 @@ class TestFp8DraftLmHead(CustomTestCase):
     def test_cuda_graph_capture_and_replay(self):
         head = make_fp8_draft_lm_head(_head(seed=3))
         x = torch.randn(4, 2048, device="cuda", dtype=torch.bfloat16)
-        ref = head.quant_method.apply(head, x)
-        # Warm up before capture.
         _ = head.quant_method.apply(head, x)
         torch.cuda.synchronize()
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             out = head.quant_method.apply(head, x)
+        x.normal_()
         g.replay()
-        torch.cuda.synchronize()
+        ref = head.quant_method.apply(head, x)
         torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
     def test_refresh_follows_new_weights_in_place(self):
-        """After an online weight update the draft reads new weights from the same buffers."""
         head = make_fp8_draft_lm_head(_head(seed=0))
         ptrs = {name: getattr(head, name).data_ptr() for name in _PARAMS}
         updated = _head(seed=1).weight.data
@@ -197,78 +189,37 @@ class TestFp8DraftHeadPlacement(CustomTestCase):
         self.assertEqual(regions, [(GPU_MEMORY_TYPE_WEIGHTS, True)])
 
     def test_eligibility_guards(self):
-        # Construct a mock head with >= _MIN_HEAD_ELEMENTS (256M elements).
-        big_head = SimpleNamespace(
-            weight=SimpleNamespace(
-                is_cuda=True,
-                dtype=torch.bfloat16,
-                dim=lambda: 2,
-                shape=(65536, 4096),
-                device=torch.device("cuda:0"),
-            ),
-            bias=None,
-            quant_method=None,
+        # An expanded CUDA tensor exercises the size threshold without a 512 MiB allocation.
+        big_head = nn.Module()
+        big_head.weight = torch.empty(1, dtype=torch.bfloat16, device="cuda").expand(
+            65536, 4096
         )
-        small_head = _head(rows=4096, cols=2048)
-        exec_ok = SimpleNamespace(
-            deterministic=SimpleNamespace(enable_deterministic_inference=False)
-        )
-        exec_det = SimpleNamespace(
-            deterministic=SimpleNamespace(enable_deterministic_inference=True)
-        )
-
+        deterministic = SimpleNamespace(enable_deterministic_inference=False)
         with (
             mock.patch(
-                "sglang.srt.layers.vocab_parallel_embedding.ParallelLMHead",
-                (SimpleNamespace, nn.Module),
+                "sglang.srt.layers.vocab_parallel_embedding.ParallelLMHead", nn.Module
             ),
             mock.patch(
-                "sglang.srt.layers.logits_processor.should_apply_lm_head_quant_method",
-                return_value=False,
+                "sglang.srt.runtime_context.get_exec",
+                return_value=SimpleNamespace(deterministic=deterministic),
             ),
-            mock.patch("sglang.srt.runtime_context.get_exec", return_value=exec_ok),
             mock.patch(
-                "torch.cuda.mem_get_info", return_value=(16 * 1024**3, 48 * 1024**3)
-            ),
+                "torch.cuda.mem_get_info", return_value=(16 << 30, 48 << 30)
+            ) as memory,
+            mock.patch("torch.cuda.get_device_capability") as capability,
         ):
-            for cap, expected in (
-                ((8, 0), False),
-                ((8, 6), False),
-                ((8, 9), True),
-                ((9, 0), True),
-                ((10, 0), True),
-                ((10, 3), True),
-                ((12, 1), True),
-            ):
-                with mock.patch("torch.cuda.get_device_capability", return_value=cap):
-                    self.assertIs(
-                        fp8_draft_lm_head_applies(big_head), expected, msg=f"cap={cap}"
-                    )
+            for cap in ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (12, 1)):
+                with self.subTest(cap=cap):
+                    capability.return_value = cap
+                    self.assertIs(fp8_draft_lm_head_applies(big_head), cap >= (8, 9))
 
-            # Small heads skip to avoid launch overhead.
-            with mock.patch("torch.cuda.get_device_capability", return_value=(10, 0)):
-                self.assertFalse(fp8_draft_lm_head_applies(small_head))
-
-            # Tight free VRAM skips to keep KV / graph headroom safe.
-            with (
-                mock.patch("torch.cuda.get_device_capability", return_value=(10, 0)),
-                mock.patch(
-                    "torch.cuda.mem_get_info", return_value=(1024**3, 24 * 1024**3)
-                ),
-            ):
-                self.assertFalse(fp8_draft_lm_head_applies(big_head))
-
-        # Deterministic inference disables FP8 draft head.
-        with (
-            mock.patch(
-                "sglang.srt.layers.vocab_parallel_embedding.ParallelLMHead",
-                SimpleNamespace,
-            ),
-            mock.patch("sglang.srt.runtime_context.get_exec", return_value=exec_det),
-            mock.patch("torch.cuda.get_device_capability", return_value=(10, 0)),
-        ):
+            self.assertFalse(fp8_draft_lm_head_applies(_head()))
+            deterministic.enable_deterministic_inference = True
+            self.assertFalse(fp8_draft_lm_head_applies(big_head))
+            deterministic.enable_deterministic_inference = False
+            memory.return_value = (1 << 30, 24 << 30)
             self.assertFalse(fp8_draft_lm_head_applies(big_head))
 
 
 if __name__ == "__main__":
-    sys.exit(unittest.main())
+    unittest.main()

@@ -221,6 +221,13 @@ def _raw_bits(tensor):
 class TestSmallFieldCopy(CustomTestCase):
     """SmallFieldCopyPlan must match try_small_copy: same bytes, same refusals."""
 
+    def test_plan_with_cuda_default_device(self):
+        with torch.device("cuda"):
+            src = torch.arange(8)
+            dst = torch.zeros_like(src)
+            self.assertTrue(SmallFieldCopyPlan()([dst], [src]))
+            self.assertTrue(torch.equal(dst, src))
+
     def test_bits_match_reference_copy(self):
         for n, strided in itertools.product((0, 1, 8, 128, 4096), (False, True)):
             with self.subTest(n=n, strided=strided):

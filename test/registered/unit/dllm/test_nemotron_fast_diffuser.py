@@ -674,6 +674,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         _embedding_preserve_last_token_id=False,
                         _lacks_decode_peer=lambda _r: False,
                         _validate_bidir_prompt_cut=lambda _r: None,
+                        _reject_over_mm_patch_budget=lambda _r: False,
                         enable_overlap=False,
                         max_req_input_len=8,
                         _bind_pp_arrival_prefetch=noop,

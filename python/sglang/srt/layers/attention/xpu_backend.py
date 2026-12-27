@@ -172,8 +172,8 @@ def _check_page_size_1_graph_compat(*, use_mla: bool, graphs_disabled: bool) -> 
     if not use_mla and not graphs_disabled:
         raise ValueError(
             "page_size 1 on the intel_xpu attention backend requires CUDA graph "
-            "disabled (it is off by default on XPU): the page_size 1 kernel path "
-            "cannot be captured."
+            "disabled; pass --disable-decode-cuda-graph and disable prefill graph "
+            "if enabled. The page_size 1 kernel path cannot be captured."
         )
 
 
@@ -435,7 +435,7 @@ class XPUAttentionBackend(AttentionBackend):
             self.use_mla or self._tree_expand_width <= TREE_EXPAND_MAX_DRAFT_TOKENS
         )
         self._tree_sliding_windows = tuple(
-            sorted({window for _, window in self._decode_layer_shapes if window >= 0})
+            sorted({shape[1] for shape in self._decode_layer_shapes if shape[1] >= 0})
         )
         self._tree_expand_scratch_width, self._tree_expand_scratch_page = (
             _tree_expand_scratch_layout(
@@ -491,13 +491,13 @@ class XPUAttentionBackend(AttentionBackend):
 
             # Encoder-decoder cross-/self-attention below uses a dynamic-shape
             # varlen KV gather (page_size=1 semantics) that cannot be captured.
-            # XPU disables CUDA graph by default, so this holds; the guard fails
-            # loudly if a future XPU graph path is force-enabled instead of
-            # silently mis-indexing through the paged graph-metadata path.
+            # The guard fails loudly if a graph is explicitly enabled instead
+            # of silently mis-indexing through the paged graph-metadata path.
             assert cuda_graph_fully_disabled(), (
                 "Encoder-decoder models (e.g. Whisper) on the intel_xpu attention "
-                "backend require CUDA graph disabled (off by default on XPU); the "
-                "graph decode path cannot run the varlen KV gather."
+                "backend require CUDA graph disabled; pass "
+                "--disable-decode-cuda-graph and disable prefill graph if enabled. "
+                "The graph decode path cannot run the varlen KV gather."
             )
         if self.page_size == 1:
             from sglang.srt.model_executor.cuda_graph_config import (
@@ -591,8 +591,8 @@ class XPUAttentionBackend(AttentionBackend):
 
         if not cuda_graph_fully_disabled():
             raise ValueError(
-                "DCP on intel_xpu requires CUDA graph disabled (it is off by "
-                "default on XPU)."
+                "DCP on intel_xpu requires CUDA graph disabled; pass "
+                "--disable-decode-cuda-graph and disable prefill graph if enabled."
             )
 
     def _set_kv_buffer_mha(
@@ -865,7 +865,7 @@ class XPUAttentionBackend(AttentionBackend):
                 ]
 
             # TODO: we need to test this part for llama 4 eagle case
-            self._init_local_attn_metadata(forward_batch, metadata, device)
+            self._init_local_attn_metadata(metadata, device)
         elif forward_batch.forward_mode.is_target_verify():
             if self.topk <= 1:
                 # The DSpark draft block forward reuses TARGET_VERIFY but feeds
@@ -898,7 +898,7 @@ class XPUAttentionBackend(AttentionBackend):
                     forward_batch.req_pool_indices, : metadata.max_seq_len_k
                 ]
 
-                self._init_local_attn_metadata(forward_batch, metadata, device)
+                self._init_local_attn_metadata(metadata, device)
             else:
                 metadata.cache_seqlens_int32 = forward_batch.seq_lens.to(torch.int32)
                 metadata.max_seq_len_q = self.speculative_num_draft_tokens
@@ -992,7 +992,7 @@ class XPUAttentionBackend(AttentionBackend):
 
             # Setup local attention if enabled
             if forward_batch.forward_mode == ForwardMode.EXTEND:
-                self._init_local_attn_metadata(forward_batch, metadata, device)
+                self._init_local_attn_metadata(metadata, device)
 
         # Encoder metadata for cross attention
         if forward_batch.encoder_lens is not None:
@@ -2946,7 +2946,6 @@ class XPUAttentionBackend(AttentionBackend):
 
     def _init_local_attn_metadata(
         self,
-        forwardbatch: ForwardBatch,
         metadata: FlashAttentionMetadata,
         device,
     ):
