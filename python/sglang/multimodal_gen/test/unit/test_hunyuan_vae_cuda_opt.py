@@ -15,12 +15,10 @@ from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     use_vae_decode_quality,
     use_vae_fast_path,
 )
-from sglang.multimodal_gen.runtime.models.vaes.hunyuan_vae_cuda_opt import (
-    maybe_optimize_hunyuan_vae,
-)
 from sglang.multimodal_gen.runtime.models.vaes.hunyuanvae import (
     AutoencoderKLHunyuanVideo,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required for Triton NDHWC VAE kernels"
@@ -160,18 +158,16 @@ def _vae_config(channels, *, attention=True):
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("use_autocast", [False, True])
-def test_hunyuan_vae_cuda_opt_quality_gating_and_accuracy(dtype, use_autocast):
-    torch.manual_seed(7)
-    config = _vae_config((32, 64, 64, 64))
+def _check_decode(channels, shape, dtype, *, use_autocast=False):
+    config = _vae_config(channels)
     vae_ref = AutoencoderKLHunyuanVideo(config).cuda().to(dtype).eval()
     vae_opt = AutoencoderKLHunyuanVideo(config).cuda().to(dtype).eval()
     vae_opt.load_state_dict(vae_ref.state_dict(), strict=True)
-    vae_opt = maybe_optimize_hunyuan_vae(vae_opt)
+    vae_opt = current_platform.optimize_vae(vae_opt)
 
+    conv = vae_opt.decoder.conv_in.conv
     z = torch.randn(
-        1, 4, 3, 6, 8, device="cuda", dtype=torch.float32 if use_autocast else dtype
+        shape, device="cuda", dtype=torch.float32 if use_autocast else dtype
     )
 
     with (
@@ -184,43 +180,37 @@ def test_hunyuan_vae_cuda_opt_quality_gating_and_accuracy(dtype, use_autocast):
         # Exact mode must restore the original layout after a lossless decode.
         with use_vae_decode_quality(vae_opt, "lossless"):
             opt_lossless = vae_opt._decode(z)
-            assert vae_opt.decoder._sgl_channels_last_3d is True
+            assert (
+                conv.weight.is_contiguous(memory_format=torch.channels_last_3d)
+                == current_platform.is_cuda()
+            )
 
         with use_vae_decode_quality(vae_opt, "exact"):
             opt_exact = vae_opt._decode(z)
-            assert vae_opt.decoder._sgl_channels_last_3d is False
+            assert conv.weight.is_contiguous()
 
     assert torch.equal(opt_exact, ref_exact)
     min_psnr = 60.0 if dtype == torch.float16 else 44.0
     assert _psnr(opt_lossless, ref_exact) >= min_psnr
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("use_autocast", [False, True])
+def test_hunyuan_vae_cuda_opt_quality_gating_and_accuracy(dtype, use_autocast):
+    torch.manual_seed(7)
+    _check_decode((32, 64, 64, 64), (1, 4, 3, 6, 8), dtype, use_autocast=use_autocast)
+
+
 def test_hunyuan_vae_cuda_opt_wide_head_bmm_attention():
     torch.manual_seed(11)
-    config = _vae_config((32, 64, 128, 320))
-    vae_ref = AutoencoderKLHunyuanVideo(config).cuda().half().eval()
-    vae_opt = AutoencoderKLHunyuanVideo(config).cuda().half().eval()
-    vae_opt.load_state_dict(vae_ref.state_dict(), strict=True)
-    vae_opt = maybe_optimize_hunyuan_vae(vae_opt)
-
-    z = torch.randn(1, 4, 3, 4, 4, device="cuda", dtype=torch.float16)
-    with torch.inference_mode():
-        with use_vae_decode_quality(vae_ref, "exact"):
-            ref_exact = vae_ref._decode(z)
-        with use_vae_decode_quality(vae_opt, "lossless"):
-            opt_lossless = vae_opt._decode(z)
-        with use_vae_decode_quality(vae_opt, "exact"):
-            opt_exact = vae_opt._decode(z)
-
-    assert torch.equal(opt_exact, ref_exact)
-    assert _psnr(opt_lossless, ref_exact) >= 60.0
+    _check_decode((32, 64, 128, 320), (1, 4, 3, 4, 4), torch.float16)
 
 
 def test_hunyuan_vae_cuda_opt_preserves_autograd_fallback():
     torch.manual_seed(9)
     config = _vae_config((32,) * 4, attention=False)
     vae = AutoencoderKLHunyuanVideo(config).cuda().eval()
-    vae = maybe_optimize_hunyuan_vae(vae)
+    vae = current_platform.optimize_vae(vae)
     z = torch.randn(1, 4, 2, 4, 4, device="cuda", requires_grad=True)
     with use_vae_fast_path(vae, True):
         out = vae._decode(z)
@@ -232,7 +222,7 @@ def test_hunyuan_vae_cuda_opt_falls_back_on_layerwise_offload_hooks():
     torch.manual_seed(11)
     config = _vae_config((32,) * 4, attention=False)
     vae = AutoencoderKLHunyuanVideo(config).cuda().to(torch.float16).eval()
-    vae = maybe_optimize_hunyuan_vae(vae)
+    vae = current_platform.optimize_vae(vae)
     z = torch.randn(1, 4, 2, 4, 4, device="cuda", dtype=torch.float16)
 
     up0 = vae.decoder.up_blocks[0]
