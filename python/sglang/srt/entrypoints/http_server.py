@@ -426,6 +426,9 @@ async def lifespan(fast_api_app: FastAPI):
     configure_decision_openapi_schemas(
         fast_api_app,
         fast_api_app.state.systemone_serving.question_encoder is not None,
+        sensenova=isinstance(
+            fast_api_app.state.systemone_serving.sensenova_decision_config, dict
+        ),
     )
 
     # Launch tool server
@@ -2367,23 +2370,34 @@ _BASE_DECISION_OPENAPI: weakref.WeakKeyDictionary[FastAPI, Any] = (
 )
 
 
-def configure_decision_openapi_schemas(fast_api_app: FastAPI, native: bool) -> None:
+def configure_decision_openapi_schemas(
+    fast_api_app: FastAPI, native: bool, *, sensenova: bool = False
+) -> None:
     base_openapi = _BASE_DECISION_OPENAPI.setdefault(fast_api_app, fast_api_app.openapi)
     fast_api_app.openapi_schema = None
-    if not native:
+    if not native and not sensenova:
         fast_api_app.openapi = base_openapi
         return
 
-    def _nemotron_decision_openapi():
+    if sensenova:
+        from sglang.srt.entrypoints.systemone.sensenova_decision import (
+            SenseNovaDecisionRequest,
+        )
+
+        route_models = (("/v1/systemone", SenseNovaDecisionRequest),)
+    else:
+        route_models = (
+            ("/v1/systemone", NemotronDecisionRequest),
+            ("/v1/decisions", NemotronDecisionsRequest),
+        )
+
+    def _checkpoint_decision_openapi():
         if fast_api_app.openapi_schema is not None:
             return fast_api_app.openapi_schema
         schema = copy.deepcopy(base_openapi())
         components = schema.setdefault("components", {}).setdefault("schemas", {})
         paths = schema.get("paths", {})
-        for route_path, model_cls in (
-            ("/v1/systemone", NemotronDecisionRequest),
-            ("/v1/decisions", NemotronDecisionsRequest),
-        ):
+        for route_path, model_cls in route_models:
             post = paths.get(route_path, {}).get("post")
             if not post or "requestBody" not in post:
                 continue
@@ -2398,7 +2412,7 @@ def configure_decision_openapi_schemas(fast_api_app: FastAPI, native: bool) -> N
         fast_api_app.openapi_schema = schema
         return schema
 
-    fast_api_app.openapi = _nemotron_decision_openapi
+    fast_api_app.openapi = _checkpoint_decision_openapi
 
 
 def _validate_decision_body(body, request_type):
@@ -2421,11 +2435,16 @@ async def systemone_decisions(
 ):
     """System One compatible decisions, answered by candidate scoring without generation."""
     serving = raw_request.app.state.systemone_serving
-    request_type = (
-        SystemOneRequest
-        if serving.question_encoder is None
-        else NemotronDecisionRequest
-    )
+    if serving.sensenova_decision_config is not None:
+        from sglang.srt.entrypoints.systemone.sensenova_decision import (
+            SenseNovaDecisionRequest,
+        )
+
+        request_type = SenseNovaDecisionRequest
+    elif serving.question_encoder is not None:
+        request_type = NemotronDecisionRequest
+    else:
+        request_type = SystemOneRequest
     return await serving.handle_request(
         _validate_decision_body(request, request_type), raw_request
     )
@@ -2783,6 +2802,7 @@ def _execute_server_warmup(server_args: ServerArgs):
             model_info.get("architectures") == ["Qwen3_5ForCausalLM"]
             and load_pointer_head(model.model_path, model.revision) is not None
         )
+        or model_info.get("architectures") == ["SenseNovaDecisionModel"]
     ):
         # A Clef or Kev checkpoint answers /v1/systemone decisions only.
         request_name = "/v1/systemone"

@@ -307,6 +307,7 @@ def _configure_tokenizer_manager_for_mm_tokenize(manager, pool, process_mm_data_
         is_embedding_gemma=False,
         joint_head_config=None,
         pointer_head=None,
+        sensenova_decision_config=None,
         context_len=16,
     )
     manager.is_generation = True

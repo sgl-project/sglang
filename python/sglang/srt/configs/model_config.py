@@ -46,6 +46,10 @@ from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     load_nemotron_decision_config,
 )
+from sglang.srt.configs.sensenova_decision import (
+    is_sensenova_decision,
+    load_sensenova_decision_config,
+)
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -544,6 +548,7 @@ def is_qwen3_5(config) -> bool:
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5ForCausalLM",
         "Qwen3_5MoeForCausalLM",
+        "SenseNovaDecisionModel",
     )
 
 
@@ -946,6 +951,11 @@ class ModelConfig:
         self.nemotron_decision_config = (
             load_nemotron_decision_config(self.model_path, revision)
             if is_nemotron_decision(self.hf_config)
+            else None
+        )
+        self.sensenova_decision_config = (
+            load_sensenova_decision_config(self.model_path, revision)
+            if is_sensenova_decision(self.hf_config)
             else None
         )
         self.decision_config = None
@@ -3204,6 +3214,7 @@ multimodal_model_archs = [
     "Qwen3VLMoeForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
+    "SenseNovaDecisionModel",
     "Qwen4ExpForConditionalGeneration",
     "InternS2PreviewForConditionalGeneration",
     "InternS2MobiusForConditionalGeneration",

@@ -79,6 +79,7 @@ from sglang.srt.configs.nemotron_decision import (
     nemotron_decision_packing_error,
     validate_packed_decision_request,
 )
+from sglang.srt.configs.sensenova_decision import parse_sensenova_decision_layout
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
@@ -2460,10 +2461,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _validate_joint_schema_request(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput], input_ids: List[int]
     ) -> None:
-        """A Clef or Kev checkpoint scores the spans of a decision layout, and nothing else."""
+        sensenova_cfg = self.model_config.sensenova_decision_config
         if (
             self.model_config.joint_head_config is None
             and self.model_config.pointer_head is None
+            and sensenova_cfg is None
         ):
             return
         if isinstance(obj, GenerateReqInput) or obj.decision_layout is None:
@@ -2486,7 +2488,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"The prompt has {len(input_ids)} tokens, but this server scores "
                 f"at most {limit} in one prefill"
             )
-        parse_decision_layout(obj.decision_layout, len(input_ids))
+        if sensenova_cfg is not None:
+            head_cfg = sensenova_cfg["head"]
+            parse_sensenova_decision_layout(
+                obj.decision_layout,
+                len(input_ids),
+                num_classes=int(head_cfg["num_classes"]),
+                input_ids=input_ids,
+                readout_token_id=self.model_config.hf_config.readout_token_id,
+                bbox_marker_ids=head_cfg["bbox"]["marker_token_ids"],
+                temporal_marker_ids=head_cfg["temporal"]["marker_token_ids"],
+            )
+        else:
+            parse_decision_layout(obj.decision_layout, len(input_ids))
 
     def _validate_mm_limits(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]

@@ -150,6 +150,7 @@ class ScoringManager(TokenizerManagerScoreMixin):
             decision_config=None,
             joint_head_config=None,
             pointer_head=None,
+            sensenova_decision_config=None,
         )
         pad, video = (
             tokenizer.encode(token, add_special_tokens=False)[0]
