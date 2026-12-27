@@ -864,13 +864,17 @@ async def execute_web_tool_calls(
     return [execution for execution in results if execution is not None]
 
 
-# A URL as an answer writes one: markdown brackets, quotes and the parentheses
-# around a link end it, while a pair balanced inside the URL stays part of it
-# (``/report(2)``, Wikipedia's ``(disambiguation)``), so a result is cited by
-# its whole URL and not as the prefix of a deeper page the answer links instead.
-_URL_CHAR = r"[^\s<>\"'`\[\]()\\{}]"
+# A URL as an answer writes one: markdown brackets, double quotes, backticks
+# and the parentheses around a link end it, while a pair balanced inside the
+# URL stays part of it (``/report(2)``, Wikipedia's ``(disambiguation)``), so a
+# result is cited by its whole URL and not as the prefix of a deeper page the
+# answer links instead. An apostrophe is valid in a path (``King's_College``);
+# a wrapping single quote is stripped with sentence punctuation after the match.
+# A trailing English possessive (``page's``) is not part of the cited URL unless
+# that longer spelling is itself a returned source (``McDonald's``).
+_URL_CHAR = r"[^\s<>\"`\[\]()\\{}]"
 _ANSWER_URL = re.compile(rf"https?://(?:{_URL_CHAR}|\({_URL_CHAR}*\))+")
-_URL_SENTENCE_PUNCTUATION = ".,;:!?"
+_URL_TRAILING_PUNCTUATION = ".,;:!?'"
 
 
 def build_url_citations(
@@ -883,7 +887,7 @@ def build_url_citations(
     """
     spans: dict[str, tuple[int, int]] = {}
     for match in _ANSWER_URL.finditer(answer):
-        url = match.group().rstrip(_URL_SENTENCE_PUNCTUATION)
+        url = match.group().rstrip(_URL_TRAILING_PUNCTUATION)
         if url and url not in spans:
             spans[url] = (match.start(), match.start() + len(url))
     titles: dict[str, str] = {}
@@ -894,17 +898,26 @@ def build_url_citations(
             url = item.get("final_url") or item.get("url")
             if url and url not in titles:
                 titles[url] = item.get("title") or url
-    citations = [
-        {
-            "type": "url_citation",
-            "url_citation": {
-                "url": url,
-                "title": title,
-                "start_index": spans[url][0],
-                "end_index": spans[url][1],
-            },
-        }
-        for url, title in titles.items()
-        if url in spans
-    ]
+    citations = []
+    for url, title in titles.items():
+        span = spans.get(url)
+        if span is None:
+            possessive = url + "'s"
+            # ``McDonald's`` is a source of its own; ``page's ranking`` is not.
+            if possessive in spans and possessive not in titles:
+                start, _ = spans[possessive]
+                span = (start, start + len(url))
+        if span is None:
+            continue
+        citations.append(
+            {
+                "type": "url_citation",
+                "url_citation": {
+                    "url": url,
+                    "title": title,
+                    "start_index": span[0],
+                    "end_index": span[1],
+                },
+            }
+        )
     return sorted(citations, key=lambda c: c["url_citation"]["start_index"])

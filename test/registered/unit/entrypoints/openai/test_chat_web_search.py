@@ -167,6 +167,98 @@ class TestWebToolContract(unittest.IsolatedAsyncioTestCase):
         normalize_assistant_tool_call_arguments(assistant.model_dump())
         self.assertEqual((tool.role, tool.content), ("tool", "Invalid"))
 
+    def test_an_apostrophe_in_a_url_cites_that_page(self):
+        """An apostrophe is valid in a URI path. Cutting the URL at ``'`` cited
+        ``/wiki/King`` when the answer linked ``/wiki/King's_College_London``,
+        or dropped the citation when search returned only the longer page.
+        A wrapping quote around the URL is still not part of the cited span.
+        """
+        short = "https://example.org/wiki/King"
+        target = "https://example.org/wiki/King's_College_London"
+        both = web_tools.WebToolExecution(
+            call_id="c1",
+            formatted_output="",
+            results=[
+                {"url": short, "title": "King"},
+                {"url": target, "title": "University"},
+            ],
+        )
+        for answer in (
+            target,
+            f"[University]({target})",
+            f"See {target}.",
+            f"See {target}, now.",
+            f"'{target}'",
+            f"'{target}'.",
+            f"'[University]({target})'",
+            f"See '{target}'.",
+        ):
+            with self.subTest(answer=answer):
+                (citation,) = web_tools.build_url_citations([both], answer)
+                span = citation["url_citation"]
+                self.assertEqual((span["url"], span["title"]), (target, "University"))
+                self.assertEqual(
+                    answer[span["start_index"] : span["end_index"]], target
+                )
+
+        university_only = web_tools.WebToolExecution(
+            call_id="c2",
+            formatted_output="",
+            results=[{"url": target, "title": "University"}],
+        )
+        (citation,) = web_tools.build_url_citations(
+            [university_only], f"[University]({target})"
+        )
+        span = citation["url_citation"]
+        self.assertEqual((span["url"], span["title"]), (target, "University"))
+        self.assertEqual(
+            f"[University]({target})"[span["start_index"] : span["end_index"]],
+            target,
+        )
+
+        king_only = web_tools.WebToolExecution(
+            call_id="c3",
+            formatted_output="",
+            results=[{"url": short, "title": "King"}],
+        )
+        self.assertEqual(
+            web_tools.build_url_citations([king_only], f"[University]({target})"),
+            [],
+        )
+
+        page = "https://example.com/page"
+        quoted_plain = web_tools.WebToolExecution(
+            call_id="c4",
+            formatted_output="",
+            results=[{"url": page, "title": "Page"}],
+        )
+        for answer in (
+            f"'{page}'",
+            f"'{page}'.",
+            f"See '{page}'.",
+            f"{page}'s ranking",
+        ):
+            with self.subTest(answer=answer):
+                (citation,) = web_tools.build_url_citations([quoted_plain], answer)
+                span = citation["url_citation"]
+                self.assertEqual(span["url"], page)
+                self.assertEqual(answer[span["start_index"] : span["end_index"]], page)
+
+        mcdonald = "https://en.wikipedia.org/wiki/McDonald's"
+        possessive_source = web_tools.WebToolExecution(
+            call_id="c5",
+            formatted_output="",
+            results=[{"url": mcdonald, "title": "McDonald's"}],
+        )
+        for answer in (mcdonald, f"See {mcdonald}.", f"'{mcdonald}'"):
+            with self.subTest(answer=answer):
+                (citation,) = web_tools.build_url_citations([possessive_source], answer)
+                span = citation["url_citation"]
+                self.assertEqual(span["url"], mcdonald)
+                self.assertEqual(
+                    answer[span["start_index"] : span["end_index"]], mcdonald
+                )
+
 
 class TestChatWebSearch(unittest.IsolatedAsyncioTestCase):
     """/v1/chat/completions requests that run the web tool loop.
