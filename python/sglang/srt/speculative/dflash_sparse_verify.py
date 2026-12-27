@@ -7,6 +7,7 @@ merged into the top-k of the full softcapped rows, and the chain sampler runs
 on that support instead of on the all-gathered full-vocab logits.
 """
 
+import itertools
 import logging
 from typing import Optional, Tuple
 
@@ -24,7 +25,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.utils import is_cuda
 
@@ -142,15 +143,41 @@ class DFlashSparseVerify:
     ) -> SparseSupport:
         """The top-k of the full softcapped rows, from this rank's vocab shard, with
         the values outside a row's top-p nucleus at -inf."""
-        num_rows, shard_width = logits_shard.shape
-        valid = _valid_width(tp_group.rank_in_group, shard_width, self._vocab_size)
+        local = self._shortlist(
+            rank=tp_group.rank_in_group,
+            logits_shard=logits_shard,
+            max_top_k=max_top_k,
+            sampling_info=sampling_info,
+        )
+        gathered = torch.empty(
+            (tp_group.world_size * local.shape[0], local.shape[1]),
+            dtype=local.dtype,
+            device=local.device,
+        )
+        tp_group.all_gather_into_tensor(gathered, local)
+        return self._merge(
+            gathered=gathered, max_top_k=max_top_k, sampling_info=sampling_info
+        )
+
+    def _shortlist(
+        self,
+        *,
+        rank: int,
+        logits_shard: torch.Tensor,
+        max_top_k: int,
+        sampling_info: SamplingBatchInfo,
+    ) -> torch.Tensor:
+        """What a rank sends: its shard's shortlist and, for a top-p, a last column
+        with the log-sum-exp of the shard."""
+        shard_width = logits_shard.shape[1]
+        valid = _valid_width(rank, shard_width, self._vocab_size)
         # Without the head's padding columns, which are no tokens.
         logits_shard = logits_shard[:, :valid].float().contiguous()
         need_top_p = sampling_info.facts.need_top_p
         local = pack_shard_topk(
             logits_shard,
             max_top_k=max_top_k,
-            col_offset=tp_group.rank_in_group * shard_width,
+            col_offset=rank * shard_width,
             extra=int(need_top_p),
         )
         if need_top_p:
@@ -160,25 +187,27 @@ class DFlashSparseVerify:
                 temperatures=sampling_info.temperatures,
                 out=local[:, -1].view(torch.float32),
             )
-        gathered = torch.empty(
-            (tp_group.world_size * num_rows, local.shape[1]),
-            dtype=local.dtype,
-            device=local.device,
-        )
-        tp_group.all_gather_into_tensor(gathered, local)
+        return local
+
+    def _merge(
+        self,
+        *,
+        gathered: torch.Tensor,
+        max_top_k: int,
+        sampling_info: SamplingBatchInfo,
+    ) -> SparseSupport:
         support = merge_shard_topk(
             gathered,
-            world=tp_group.world_size,
+            world=self._tp_size,
             softcap=self._softcap,
             max_top_k=max_top_k,
         )
-        if need_top_p:
+        if sampling_info.facts.need_top_p:
             # From gathered numbers only, so every rank keeps the same tokens.
+            shard_lse = gathered.view(self._tp_size, -1, gathered.shape[1])[:, :, -1]
             keep_nucleus(
                 support[0],
-                shard_lse=gathered.view(tp_group.world_size, num_rows, -1)[
-                    :, :, -1
-                ].view(torch.float32),
+                shard_lse=shard_lse.view(torch.float32),
                 temperatures=sampling_info.temperatures,
                 top_ks=sampling_info.top_ks,
                 top_ps=sampling_info.top_ps,
@@ -192,44 +221,41 @@ class DFlashSparseVerify:
         device: torch.device,
         block_size: int,
         selector_top_k: int,
+        shard_width: int,
         tp_group,
     ) -> None:
         """Compile the kernels at the top_k cap, for one and two requests (both
-        row-count specializations), without a collective."""
-        shard_width = self._vocab_size // self._tp_size
+        row-count specializations), with and without a top-p, and without a
+        collective. ``shard_width``: columns of the head's vocab shard."""
         top_k = _SPARSE_VERIFY_MAX_TOP_K
-        if shard_topk_width(top_k) > shard_width:
+        last_valid = _valid_width(self._tp_size - 1, shard_width, self._vocab_size)
+        if shard_topk_width(top_k) > last_valid:
             return
         fp32 = torch.float32
         q_shape = (block_size - 1, selector_top_k)
-        for bs in (1, 2):
-            local = pack_shard_topk(
-                torch.zeros((bs * block_size, shard_width), dtype=fp32, device=device),
-                max_top_k=top_k,
-                col_offset=tp_group.rank_in_group * shard_width,
+        for bs, need_top_p in itertools.product((1, 2), (False, True)):
+            sampling_info = SamplingBatchInfo(
+                temperatures=torch.ones((bs, 1), dtype=fp32, device=device),
+                top_ps=torch.full((bs,), 0.95, dtype=fp32, device=device),
+                top_ks=torch.full((bs,), top_k, dtype=torch.int32, device=device),
+                min_ps=torch.zeros((bs,), dtype=fp32, device=device),
+                facts=SamplingFacts.from_top_ks(
+                    top_k, top_k, need_top_p=need_top_p, need_min_p=False
+                ),
+                vocab_size=self._vocab_size,
             )
-            temps = torch.ones((bs, 1), dtype=fp32, device=device)
-            top_ks = torch.full((bs,), top_k, dtype=torch.int32, device=device)
-            lse = torch.zeros((self._tp_size, bs * block_size), device=device)
-            shard_softcap_logsumexp(
-                torch.zeros((bs * block_size, shard_width), dtype=fp32, device=device),
-                softcap=self._softcap,
-                temperatures=temps,
-                out=lse[0],
-            )
-            sup_vals, sup_ids = merge_shard_topk(
-                local.repeat(self._tp_size, 1),
-                world=self._tp_size,
-                softcap=self._softcap,
+            local = self._shortlist(
+                rank=tp_group.rank_in_group,
+                logits_shard=torch.zeros(
+                    (bs * block_size, shard_width), dtype=fp32, device=device
+                ),
                 max_top_k=top_k,
+                sampling_info=sampling_info,
             )
-            keep_nucleus(
-                sup_vals,
-                shard_lse=lse,
-                temperatures=temps,
-                top_ks=top_ks,
-                top_ps=torch.ones((bs,), dtype=fp32, device=device),
+            sup_vals, sup_ids = self._merge(
+                gathered=local.repeat(self._tp_size, 1),
                 max_top_k=top_k,
+                sampling_info=sampling_info,
             )
             sparse_chain_speculative_sampling(
                 sup_vals=sup_vals,
@@ -239,8 +265,8 @@ class DFlashSparseVerify:
                 ),
                 q_ids=torch.zeros((bs, *q_shape), dtype=torch.int64, device=device),
                 q_vals=torch.zeros((bs, *q_shape), dtype=fp32, device=device),
-                temperatures=temps,
-                top_ks=top_ks,
+                temperatures=sampling_info.temperatures,
+                top_ks=sampling_info.top_ks,
                 max_top_k=top_k,
                 vocab_size=self._vocab_size,
                 uniform_samples=torch.zeros(

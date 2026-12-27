@@ -1418,6 +1418,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 device=self.device,
                 block_size=int(self.block_size),
                 selector_top_k=self.selector.top_k,
+                shard_width=unwrap_lora_layer(
+                    self.target_worker.model_runner.model.lm_head
+                ).num_embeddings_per_partition,
                 tp_group=get_parallel().tp_group,
             )
 

@@ -7,6 +7,7 @@ from unittest import mock
 
 import pytest
 import torch
+import triton
 
 from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
 from sglang.kernels.ops.speculative.dspark.dspark_accept import accept_sampling
@@ -423,6 +424,60 @@ def test_verify_defers_the_vocab_shard_in_the_lm_head_dtype(dtype):
     assert torch.equal(refilled, want)
     if dtype != torch.float32:
         assert refilled.data_ptr() == buffer.data_ptr()
+
+
+@pytest.mark.parametrize("world", [2, 8])
+@pytest.mark.parametrize("block", [8, 16])
+def test_prewarm_compiles_every_kernel_a_step_launches(monkeypatch, world, block):
+    """Triton compiles a kernel again for strides or counts it has not seen, so a
+    warm-up with other shapes than a step's leaves that wait to the first requests."""
+    from sglang.kernels.ops.speculative import dflash_sparse_verify as ops
+
+    monkeypatch.setitem(globals(), "BLOCK", block)
+    kernels = [
+        k for k in vars(ops).values() if isinstance(k, triton.runtime.JITFunction)
+    ]
+    device = torch.cuda.current_device()
+
+    def variants():
+        return {k.__name__: set(k.device_caches[device][0]) for k in kernels}
+
+    for rank in range(world):
+        for kernel in kernels:
+            kernel.device_caches.pop(device, None)
+        _sparse_verify(world).prewarm(
+            device=torch.device("cuda"),
+            block_size=block,
+            selector_top_k=SELECTOR_TOP_K,
+            shard_width=-(-VOCAB // HEAD_PADDING) * HEAD_PADDING // world,
+            tp_group=SimpleNamespace(rank_in_group=rank),
+        )
+        warm = variants()
+        assert warm["_keep_nucleus_kernel"] and warm["_sparse_chain_accept_kernel"]
+        for bs, top_ps in ((1, None), (3, None), (1, [0.95]), (4, [0.95] * 4)):
+            raw, cands, q_ids, q_rows, info, draft_input = _make_case(
+                bs=bs, top_ks=[64] * bs, top_ps=top_ps, temperature=1.0, seed=bs
+            )
+            verify = _sparse_verify(world)
+            shard = _rank_shards(raw, world)[rank]
+            packed = torch.zeros(
+                bs * block, 256 + int(bool(top_ps)), dtype=torch.int32, device="cuda"
+            )
+            support = verify.support(
+                tp_group=_SimulatedTpGroup(world, rank, [packed] * world),
+                logits_shard=shard,
+                max_top_k=64,
+                sampling_info=info,
+            )
+            verify.accept(
+                candidates=cands,
+                support=support,
+                candidate_ids=q_ids,
+                q_rows=q_rows,
+                sampling_info=info,
+                max_top_k=64,
+            )
+            assert variants() == warm
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
