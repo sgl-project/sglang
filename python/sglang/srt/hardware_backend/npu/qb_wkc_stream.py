@@ -23,9 +23,9 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.hardware_backend.npu.utils import get_dsa_gather_stream
@@ -223,8 +223,7 @@ def prepare_qb_wkc_stream_shards(model: torch.nn.Module) -> None:
         )
 
 
-@dataclass
-class _PairSlot:
+class _PairSlot(msgspec.Struct):
     q_b_buf: torch.Tensor
     w_kc_buf: torch.Tensor
     layer_id: int = -1
