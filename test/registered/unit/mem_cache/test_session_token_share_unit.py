@@ -12,6 +12,8 @@
 And for non-streaming sessions, that a close (explicit or by the timeout
 reaper) does not free media a request still reads: one unfinished, or one a
 launched step still carries.
+
+And that all ranks drop a session in the same step, whatever their own clocks.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -476,6 +478,41 @@ class TestSessionTeardown(CustomTestCase):
         self._reap()
         self.assertNotIn("s", self.controller)
         self.assertIsNone(item.feature)
+
+
+class TestSessionExpiryAcrossRanks(CustomTestCase):
+    """Ranks whose own clocks differ drop a session in the same step; else one
+    refuses a turn the other prefills, and their collectives hang."""
+
+    def test_timeout_and_renewal_follow_the_leader_clock(self):
+        ranks = [SessionController(MagicMock()) for _ in range(2)]
+
+        def step(leader_clock, own_clocks, action=None):
+            """The sessions each rank has after one step."""
+            for controller, own_clock in zip(ranks, own_clocks, strict=True):
+                with patch("time.monotonic", return_value=own_clock):
+                    controller.maybe_reap(leader_clock)
+                    if action is not None:
+                        action(controller)
+            return [list(controller.sessions) for controller in ranks]
+
+        def open_session(controller):
+            controller.open(
+                OpenSessionReqInput(capacity_of_str_len=0, session_id="s", timeout=10.0)
+            )
+
+        def finish_turn(controller):
+            req = controller.get("s").create_req(
+                _recv("r", [1]), tokenizer=None, vocab_size=VOCAB
+            )
+            req.finish_outside_step(FINISH_LENGTH(length=1))
+
+        step(100.0, (100.0, 100.002), open_session)
+        step(105.0, (105.0, 105.002), finish_turn)
+        # Past the timeout since the open, not since the turn.
+        self.assertEqual(step(114.0, (114.0, 114.0)), [["s"], ["s"]])
+        # Rank 1 measures 9.999 s since the turn on its own clock.
+        self.assertEqual(step(115.001, (115.001, 115.001)), [[], []])
 
 
 class TestSessionShareHistory(CustomTestCase):

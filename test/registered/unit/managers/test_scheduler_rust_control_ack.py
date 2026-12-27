@@ -38,7 +38,7 @@ def _scheduler(rust_server):
     only the dispatch loop's own reply logic is under test."""
     scheduler = object.__new__(scheduler_module.Scheduler)
     scheduler.scheduler_stage_metrics = None
-    scheduler.session_controller = SimpleNamespace(maybe_reap=MagicMock())
+    scheduler.request_receiver = SimpleNamespace(last_header=None)
     scheduler._request_dispatcher = MagicMock(return_value=None)
     scheduler.flush_wrapper = SimpleNamespace(check_pending=MagicMock())
     scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())

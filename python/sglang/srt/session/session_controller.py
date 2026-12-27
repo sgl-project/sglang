@@ -116,6 +116,7 @@ class Session:
         tree_cache: Optional[BasePrefixCache] = None,
         mm_eviction_supported: bool = True,
         attention_eviction: bool = False,
+        clock: Callable[[], float] = time.monotonic,
     ):
         if attention_eviction and not streaming:
             raise ValueError("Attention eviction requires a streaming session.")
@@ -127,7 +128,8 @@ class Session:
         self.max_retained_mm_items = max_retained_mm_items
         self._tree_cache = tree_cache
         self.mm_eviction_supported = mm_eviction_supported
-        self.last_active_time: float = time.monotonic()
+        self._clock = clock
+        self.last_active_time: float = clock()
         # rid -> that turn's request; a new turn may continue from any of them.
         self.turns: Dict[str, Req] = {}
         self.close_on_finish: bool = False
@@ -161,7 +163,7 @@ class Session:
     def is_timed_out(self) -> bool:
         if self.timeout is None:
             return False
-        return time.monotonic() - self.last_active_time > self.timeout
+        return self._clock() - self.last_active_time > self.timeout
 
     @staticmethod
     def _strip_bos_token(req: TokenizedGenerateReqInput, tokenizer) -> None:
@@ -492,12 +494,12 @@ class Session:
             if self.streaming:
                 new_req.session = None
         elif self.streaming:
-            self.last_active_time = time.monotonic()
+            self.last_active_time = self._clock()
             # turns is NOT updated here; finish_req() handles it.
             self._inflight_req = new_req
             new_req.shares_history = bool(session_params.share_history)
         else:
-            self.last_active_time = time.monotonic()
+            self.last_active_time = self._clock()
             self.turns[req.rid] = new_req
 
         return new_req
@@ -681,7 +683,7 @@ class Session:
         if abort_message is not None:
             new_req.set_finish_with_abort(abort_message)
         else:
-            self.last_active_time = time.monotonic()
+            self.last_active_time = self._clock()
             new_req.inherits_session_context = True
             new_req.multimodal_inputs = mm_inputs
             new_req.bind_multimodal_cache_namespace()
@@ -888,6 +890,9 @@ class SessionController:
         self.share_history_supported = share_history_supported
         self.mm_eviction_supported = mm_eviction_supported
         self.attention_eviction_supported = attention_eviction_supported
+        # Seconds on the shard leader's monotonic clock, as of this step; a rank's
+        # own clock would expire a session in a different step than its peers.
+        self._now: float = 0.0
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
 
@@ -947,6 +952,7 @@ class SessionController:
                 tree_cache=self.tree_cache,
                 mm_eviction_supported=self.mm_eviction_supported,
                 attention_eviction=bool(getattr(recv_req, "attention_eviction", False)),
+                clock=lambda: self._now,
             )
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"
@@ -1001,6 +1007,7 @@ class SessionController:
         )
 
     def maybe_reap(self, now: float, interval: float = 1.0):
+        self._now = now
         # reap sessions every second
         if now - self._last_reap_time > interval:
             self._last_reap_time = now

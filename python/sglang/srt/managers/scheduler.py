@@ -2932,8 +2932,10 @@ class Scheduler(
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
     def process_input_requests(self, recv_reqs: List):
-        now = time.monotonic()
-        self.session_controller.maybe_reap(now)
+        # No header before the first receive, and no session either.
+        header = self.request_receiver.last_header
+        if header is not None:
+            self.session_controller.maybe_reap(header.clock_s)
 
         linker = (
             self.tree_cache.linker
