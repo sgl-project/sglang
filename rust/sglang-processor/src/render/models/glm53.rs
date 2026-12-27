@@ -41,8 +41,7 @@ pub(crate) fn render(
     input: ChatInput,
 ) -> Result<(String, String), RenderError> {
     let format = input.format();
-    let (args, kwargs_continuation) =
-        prepare_model_jinja_args(request, defaults, input, Default::default(), false)?;
+    let args = prepare_model_jinja_args(request, defaults, input, Default::default(), false)?;
     let tools = template_tools(request, input)?;
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
@@ -67,7 +66,6 @@ pub(crate) fn render(
         tools,
         args,
         format,
-        kwargs_continuation,
     )?;
     Ok((prompt, prefix))
 }

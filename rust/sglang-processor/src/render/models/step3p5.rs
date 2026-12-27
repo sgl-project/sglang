@@ -50,8 +50,7 @@ pub(crate) fn render(
     if messages.is_empty() {
         return Err("Messages cannot be empty.".into());
     }
-    let (args, kwargs_continuation) =
-        prepare_model_jinja_args(request, defaults, input, Default::default(), true)?;
+    let args = prepare_model_jinja_args(request, defaults, input, Default::default(), true)?;
     let tools = template_tools(request, input)?;
     let mut messages: Vec<Value> = messages
         .iter()
@@ -79,7 +78,6 @@ pub(crate) fn render(
         tools,
         args,
         format,
-        kwargs_continuation,
     )?;
     Ok((prompt, prefix))
 }

@@ -54,7 +54,7 @@ pub(crate) fn render(
         .map(engine_message)
         .collect::<Result<_, _>>()?;
     validate(request, &messages).map_err(RenderError::Failed)?;
-    let (args, kwargs_continuation) = prepare_model_jinja_args(
+    let args = prepare_model_jinja_args(
         request,
         defaults,
         input,
@@ -120,7 +120,6 @@ pub(crate) fn render(
         tools,
         args,
         format,
-        kwargs_continuation,
     )?;
     if media.is_some() && prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images {
         return Err(RenderError::Declined(

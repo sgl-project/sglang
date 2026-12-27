@@ -32,8 +32,7 @@ pub(crate) fn render(
         return Err("Messages cannot be empty.".into());
     }
     let continuing = continues_final_message(request)?;
-    let (args, kwargs_continuation) =
-        prepare_model_jinja_args(request, defaults, input, Default::default(), true)?;
+    let args = prepare_model_jinja_args(request, defaults, input, Default::default(), true)?;
     let tools = template_tools(request, input)?;
     let mut messages = prepare_messages(messages)?;
     let prefix = split_jinja_continuation(&mut messages, continuing, format);
@@ -54,7 +53,6 @@ pub(crate) fn render(
         tools,
         args,
         format,
-        kwargs_continuation,
     )?;
     Ok((prompt, prefix))
 }

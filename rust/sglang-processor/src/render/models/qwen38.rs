@@ -53,8 +53,7 @@ pub(crate) fn render(
     input: ChatInput,
 ) -> Result<(String, String), RenderError> {
     let format = input.format();
-    let (args, kwargs_continuation) =
-        prepare_model_jinja_args(request, defaults, input, Default::default(), false)?;
+    let args = prepare_model_jinja_args(request, defaults, input, Default::default(), false)?;
     let tools = template_tools(request, input)?;
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
@@ -77,15 +76,7 @@ pub(crate) fn render(
     let has_unrepresentable_number =
         has_unrepresentable_number || messages.iter().any(has_negative_zero_or_huge_int_float);
     decline_unrepresentable_numbers(has_unrepresentable_number, &messages)?;
-    let prompt = render_model_jinja(
-        formatter,
-        None,
-        messages,
-        tools,
-        args,
-        format,
-        kwargs_continuation,
-    )?;
+    let prompt = render_model_jinja(formatter, None, messages, tools, args, format)?;
     Ok((prompt, prefix))
 }
 
