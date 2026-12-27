@@ -206,18 +206,21 @@ pub enum DecodePolicyKind {
 /// which in PD mode is every decode rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum DpRankPolicy {
-    /// The rank with the fewest requests this router has in flight on it.
+    /// Fewest local in-flight requests. For PD decode with fresh reports from
+    /// all ranks, scan every rank and minimize reported requests plus
+    /// replica-scaled unreported dispatches minus local completions, with a
+    /// replica-staggered tie-break.
     #[default]
     #[value(name = "least_in_flight")]
     LeastInFlight,
-    /// The worker's ranks in turn.
+    /// The worker's ranks in turn from a random starting rank.
     #[value(name = "round_robin")]
     RoundRobin,
     /// The rank expected to hold the fewest KV tokens by the engine's
     /// `--load-publish-endpoint` feed: tokens in use plus queued, with every
     /// request the rank holds charged a typical request's KV. Ties,
     /// and a worker without a fresh reading for every rank, fall back to
-    /// `least_in_flight`.
+    /// local in-flight counts.
     #[value(name = "least_tokens")]
     LeastTokens,
 }
@@ -699,6 +702,8 @@ pub enum BalancedBy {
     PrefillTokens,
     /// Engine-reported running requests.
     RunningRequests,
+    /// Estimated prefill queue time in milliseconds. Requires fresh estimates.
+    QueueMs,
 }
 
 impl BalancedBy {
@@ -707,6 +712,7 @@ impl BalancedBy {
         match self {
             Self::PrefillTokens => 1_024,
             Self::RunningRequests => 4,
+            Self::QueueMs => 1_500,
         }
     }
 }
@@ -792,6 +798,16 @@ pub struct AffinityConfig {
     /// Request header signalling that the session ends after this request,
     /// reclaiming its active-session slot immediately.
     pub session_end_header: String,
+    /// This replica's 0-based position among `replica_count` identically
+    /// configured router replicas. With both set, cold prefill dispatch reads
+    /// only Router-local in-flight load and breaks ties with a rotating cursor
+    /// offset by `replica_index * pool_len / replica_count` over a URL-stable
+    /// order, so independent replicas stripe a cold burst deterministically
+    /// instead of colliding on the same workers.
+    pub replica_index: Option<usize>,
+    /// See `replica_index`; `None` on either falls back to peer-discovered
+    /// replica coordinates when available, else keeps the sampled fallback.
+    pub replica_count: Option<usize>,
 }
 
 impl Default for AffinityConfig {
@@ -824,6 +840,8 @@ impl Default for AffinityConfig {
             max_active_sessions_per_worker: None,
             session_admission_wait_ms: DEFAULT_SESSION_ADMISSION_WAIT_MS,
             session_end_header: DEFAULT_SESSION_END_HEADER.to_string(),
+            replica_index: None,
+            replica_count: None,
         }
     }
 }

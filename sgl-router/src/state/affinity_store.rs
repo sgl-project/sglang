@@ -373,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn capped_bind_enforces_limit_supports_migration_rollback_and_explicit_release() {
+    fn failed_migration_keeps_binding_until_a_slot_opens() {
         let store = AffinityStore::new(Duration::from_secs(60));
         let (a, b) = (worker("a"), worker("b"));
         let fleet = [a.clone(), b.clone()];
@@ -382,7 +382,6 @@ mod tests {
             store.try_bind_with_cap("s1".into(), &a, &fleet, 2),
             Ok(CapBindOutcome::Bound(w)) if w.id == a.id
         ));
-        // Duplicate continuation on existing key does not double-count.
         assert!(matches!(
             store.try_bind_with_cap("s1".into(), &a, &fleet, 2),
             Ok(CapBindOutcome::Existing(w)) if w.id == a.id
@@ -391,14 +390,11 @@ mod tests {
 
         assert!(store.try_bind_with_cap("s2".into(), &a, &fleet, 2).is_ok());
         assert_eq!(store.active_sessions_on(&a.id), 2);
-        // Third session on worker a is rejected at cap=2.
         assert!(store.try_bind_with_cap("s3".into(), &a, &fleet, 2).is_err());
         assert_eq!(store.active_sessions_on(&a.id), 2);
 
-        // Fill worker b to cap=2.
         assert!(store.try_bind_with_cap("s3".into(), &b, &fleet, 2).is_ok());
         assert!(store.try_bind_with_cap("s4".into(), &b, &fleet, 2).is_ok());
-        // Migration of s1 from a -> b fails atomically because b is full; s1 stays on a.
         assert!(store
             .try_bind_with_cap("s1".into(), &b, &fleet[1..], 2)
             .is_err());
@@ -406,9 +402,8 @@ mod tests {
         assert_eq!(store.active_sessions_on(&a.id), 2);
         assert_eq!(store.active_sessions_on(&b.id), 2);
 
-        // Explicit release frees a slot on b and allows atomic migration from a -> b.
         assert!(store.release("s3"));
-        assert!(!store.release("s3")); // idempotent
+        assert!(!store.release("s3"));
         assert_eq!(store.active_sessions_on(&b.id), 1);
 
         assert!(matches!(
@@ -421,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_capped_binds_never_exceed_cap_or_double_count_continuations() {
+    fn concurrent_new_and_shared_keys_obey_session_cap() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Barrier;
 
@@ -430,42 +425,26 @@ mod tests {
         let fleet = [engine.clone()];
         let cap = 32usize;
         let bound_new = AtomicUsize::new(0);
-        let start = Arc::new(Barrier::new(8));
-
+        let start = Barrier::new(8);
         std::thread::scope(|scope| {
-            // 4 threads racing 200 distinct newcomer keys against cap=32.
-            for t in 0..4 {
-                let store = Arc::clone(&store);
-                let engine = Arc::clone(&engine);
-                let fleet = fleet.clone();
-                let start = Arc::clone(&start);
-                let bound_new = &bound_new;
+            let bind = |key| {
+                if let Ok(CapBindOutcome::Bound(_)) =
+                    store.try_bind_with_cap(key, &engine, &fleet, cap)
+                {
+                    bound_new.fetch_add(1, Ordering::Relaxed);
+                }
+            };
+            for thread in 0..8 {
+                let start = &start;
                 scope.spawn(move || {
                     start.wait();
-                    for i in 0..200 {
-                        let key = format!("new-{t}-{i}");
-                        if let Ok(CapBindOutcome::Bound(_)) =
-                            store.try_bind_with_cap(key, &engine, &fleet, cap)
-                        {
-                            bound_new.fetch_add(1, Ordering::Relaxed);
+                    if thread < 4 {
+                        for i in 0..200 {
+                            bind(format!("new-{thread}-{i}"));
                         }
-                    }
-                });
-            }
-            // 4 threads hammering duplicate binds on the SAME key "shared-key".
-            for _ in 0..4 {
-                let store = Arc::clone(&store);
-                let engine = Arc::clone(&engine);
-                let fleet = fleet.clone();
-                let start = Arc::clone(&start);
-                let bound_new = &bound_new;
-                scope.spawn(move || {
-                    start.wait();
-                    for _ in 0..500 {
-                        if let Ok(CapBindOutcome::Bound(_)) =
-                            store.try_bind_with_cap("shared-key".into(), &engine, &fleet, cap)
-                        {
-                            bound_new.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        for _ in 0..500 {
+                            bind("shared-key".into());
                         }
                     }
                 });

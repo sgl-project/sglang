@@ -366,56 +366,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_cap_admits_continuations_waits_for_release_and_leaves_no_id_unchanged() {
+    async fn session_cap_only_blocks_new_sessions_until_release() {
         let store = AffinityStore::new(Duration::from_secs(60));
-        let load = EngineReportedLoadTable::new();
-        let mut policy = SessionAwarePolicy::new(Arc::clone(&store), load);
+        let mut policy =
+            SessionAwarePolicy::new(Arc::clone(&store), EngineReportedLoadTable::new());
         policy.config.max_active_sessions_per_worker = Some(1);
         policy.config.session_admission_wait_ms = 500;
-        let policy = Arc::new(policy);
-
         let model = ModelId("m".into());
-        let fleet = vec![worker("e0")];
+        let fleet = [worker("e0")];
 
-        // First session binds e0 and consumes its single slot.
-        let p1 = policy.pick(&fleet, &req(&model, Some("s1"))).await.unwrap();
-        assert_eq!(p1.engine.id.0, "e0");
-        assert_eq!(p1.reason, "assigned");
-        assert_eq!(store.active_sessions_on(&fleet[0].id), 1);
+        for (session, reason) in [
+            (Some("s1"), "assigned"),
+            (Some("s1"), "session_primary"),
+            (None, "no_session"),
+        ] {
+            let pick = policy.pick(&fleet, &req(&model, session)).await.unwrap();
+            assert_eq!(pick.engine.id.0, "e0");
+            assert_eq!(pick.reason, reason);
+            assert_eq!(store.active_sessions_on(&fleet[0].id), 1);
+        }
 
-        // Continuation of s1 never queues and never double-counts.
-        let p1_cont = policy.pick(&fleet, &req(&model, Some("s1"))).await.unwrap();
-        assert_eq!(p1_cont.engine.id.0, "e0");
-        assert_eq!(p1_cont.reason, "session_primary");
-        assert_eq!(store.active_sessions_on(&fleet[0].id), 1);
-
-        // Request without session ID bypasses the session cap unchanged.
-        let no_id = policy.pick(&fleet, &req(&model, None)).await.unwrap();
-        assert_eq!(no_id.engine.id.0, "e0");
-        assert_eq!(no_id.reason, "no_session");
-        assert_eq!(store.active_sessions_on(&fleet[0].id), 1);
-
-        // Newcomer s2 waits until s1 is explicitly released, then admits immediately.
-        let p_clone = Arc::clone(&policy);
-        let fleet_clone = fleet.clone();
-        let model_clone = model.clone();
-        let waiter = tokio::spawn(async move {
-            p_clone
-                .pick(&fleet_clone, &req(&model_clone, Some("s2")))
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(!waiter.is_finished());
+        let newcomer = req(&model, Some("s2"));
+        let pending = policy.pick(&fleet, &newcomer);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
         assert!(policy.release_session(&model, "default", Stage::Plain, "s1"));
-
-        let p2 = waiter.await.unwrap().unwrap();
-        assert_eq!(p2.engine.id.0, "e0");
-        assert_eq!(p2.reason, "assigned");
+        let pick = pending.await.unwrap();
+        assert_eq!(pick.engine.id.0, "e0");
+        assert_eq!(pick.reason, "assigned");
         assert_eq!(store.active_sessions_on(&fleet[0].id), 1);
     }
 
     #[tokio::test]
-    async fn session_cap_bounded_wait_times_out_and_idle_expiry_reclaims_slot() {
+    async fn session_cap_timeout_and_idle_expiry() {
         let clock = Arc::new(MockClock::new(Instant::now()));
         let store = AffinityStore::with_clock(Duration::from_secs(10), clock.clone());
         let load = EngineReportedLoadTable::new();
@@ -427,7 +410,6 @@ mod tests {
         let fleet = vec![worker("e0")];
 
         policy.pick(&fleet, &req(&model, Some("s1"))).await.unwrap();
-        // s2 times out cleanly after bounded wait while s1 holds the slot (e.g. tool-wait).
         let err = policy
             .pick(&fleet, &req(&model, Some("s2")))
             .await
@@ -435,7 +417,6 @@ mod tests {
         assert!(matches!(err, PickError::NoAdmissibleEngine(_)));
         assert_eq!(store.active_sessions_on(&fleet[0].id), 1);
 
-        // Idle expiry frees the slot so s2 can now be admitted.
         clock.advance(Duration::from_secs(15));
         assert_eq!(store.sweep_expired(), 1);
         assert_eq!(store.active_sessions_on(&fleet[0].id), 0);
@@ -446,10 +427,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_cap_preserves_kv_capacity_admission_limits() {
+    async fn session_cap_respects_inflight_limit() {
         let store = AffinityStore::new(Duration::from_secs(60));
-        let load = EngineReportedLoadTable::new();
-        let mut policy = SessionAwarePolicy::new(Arc::clone(&store), Arc::clone(&load));
+        let mut policy =
+            SessionAwarePolicy::new(Arc::clone(&store), EngineReportedLoadTable::new());
         policy.config.max_active_sessions_per_worker = Some(4);
         policy.config.session_admission_wait_ms = 20;
         policy.admission = Arc::new(AdmissionLimits {
@@ -463,7 +444,6 @@ mod tests {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let fleet = vec![w];
 
-        // Even though session slots are free (0 < 4), KV/inflight admission rejects immediately.
         let err = policy
             .pick(&fleet, &req(&model, Some("s1")))
             .await
