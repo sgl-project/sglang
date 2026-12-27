@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
-from sglang.srt.mem_cache import kv_pool_setup
+from sglang.srt.mem_cache import post_capture_kv_resize
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -78,28 +78,37 @@ class TestCanaryHeadroom(CustomTestCase):
                     decode=PhaseConfig(backend=Backend.FULL, max_bs=8)
                 ),
             ),
-            patch.object(kv_pool_setup.torch.cuda, "synchronize"),
+            patch.object(post_capture_kv_resize.torch.cuda, "synchronize"),
             get_parallel().override(
                 world_group=SimpleNamespace(world_size=1, cpu_group=None)
             ),
-            patch.object(kv_pool_setup, "get_available_gpu_memory", return_value=20),
-            patch.object(kv_pool_setup, "mambaish_config", return_value=None),
-            patch.object(kv_pool_setup, "get_device_memory_capacity", return_value=32),
             patch.object(
-                kv_pool_setup,
+                post_capture_kv_resize, "get_available_gpu_memory", return_value=20
+            ),
+            patch.object(post_capture_kv_resize, "mambaish_config", return_value=None),
+            patch.object(
+                post_capture_kv_resize, "get_device_memory_capacity", return_value=32
+            ),
+            patch.object(
+                post_capture_kv_resize,
                 "pre_capture_activation_reserve_mb",
                 return_value=8 * 1024,
             ),
             patch.object(
-                kv_pool_setup, "graph_pool_borrow_enabled", return_value=graph_borrow
+                post_capture_kv_resize,
+                "graph_pool_borrow_enabled",
+                return_value=graph_borrow,
             ),
-            patch.object(kv_pool_setup, "mm_runtime_reservation_gb", return_value=1),
+            patch.object(
+                post_capture_kv_resize, "mm_runtime_reservation_gb", return_value=1
+            ),
         ):
-            resize = kv_pool_setup.compute_post_capture_kv_resize(
+            resize = post_capture_kv_resize.compute_post_capture_kv_resize(
                 runner,
                 kv_cache_configurator=configurator,
                 draft_runners=tuple(
                     SimpleNamespace(
+                        model=None,
                         canary_manager=m,
                         token_to_kv_pool=p,
                         kv_loc_space_scale=1,
