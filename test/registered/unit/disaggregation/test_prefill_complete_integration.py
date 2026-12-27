@@ -2359,11 +2359,16 @@ class TestDecodeReadinessWiring(CustomTestCase):
         s._process_hicache_events = Mock()
         s.resolve_waiting_queue_bootstrap = Mock()
         s.process_prefill_chunk = Mock()
-        s.dp_attn_adapter.maybe_prepare_mlp_sync_batch.return_value = None
+        order = []
+        req.disagg_kv_sender.signal_decode_readiness = lambda: order.append("ready")
+        # The last step before the batch goes back to the loop to launch.
+        s.dp_attn_adapter.maybe_prepare_mlp_sync_batch = lambda batch: order.append(
+            "launch"
+        )
         s.get_next_disagg_prefill_batch_to_run(
             running_batch=SimpleNamespace(batch_is_full=False), last_batch=None
         )
-        req.disagg_kv_sender.signal_decode_readiness.assert_called_once()
+        self.assertEqual(order, ["ready", "launch"])
 
     def test_pp_scheduled_batch_reaches_pacer_before_launch(self):
         req = _paced_req("r", input_len=PACED_CHUNK)

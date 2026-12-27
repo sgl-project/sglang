@@ -332,24 +332,35 @@ class TestPrefillCompleteResult(CustomTestCase):
         scheduler.send_kv.assert_called_once_with(req)
 
     def test_final_result_feeds_pacer_lead_and_still_signals_readiness(self):
-        """The pacer learns its schedule-to-result lead only here, and a request
-        it has not signaled yet must still reach decode."""
+        """The pacer learns its schedule-to-result lead only here, while the
+        request still awaits decode. A request it has not signaled yet must
+        still reach decode, once its token is accepted and it is queued."""
         override = get_context().override_server_args(
             disaggregation_decode_allocation_policy="just_in_time"
         )
         override.install()
         self.addCleanup(override.restore)
         scheduler = _Scheduler()
-        pacer = Mock()
-        scheduler.disagg_prefill_bootstrap_queue.readiness_pacer = pacer
+        observed = []
+        scheduler.disagg_prefill_bootstrap_queue.readiness_pacer = SimpleNamespace(
+            on_prefill_finished=lambda r: observed.append(
+                ("finished", r.rid, r.pending_bootstrap)
+            )
+        )
         req = _Req()
         req.to_finish = None
         req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+        req.disagg_kv_sender.signal_decode_readiness = lambda: observed.append(
+            (
+                "ready",
+                list(req.output_ids),
+                req in scheduler.disagg_prefill_transfer_queue,
+            )
+        )
         move([req], scheduler.prefill_launched_reqs)
         with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"):
             scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
-        pacer.on_prefill_finished.assert_called_once_with(req)
-        req.disagg_kv_sender.signal_decode_readiness.assert_called_once()
+        self.assertEqual(observed, [("finished", req.rid, True), ("ready", [11], True)])
 
     @patch(
         "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
