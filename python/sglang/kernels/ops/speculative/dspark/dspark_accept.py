@@ -729,9 +729,9 @@ def softmax_temp(
 ) -> torch.Tensor:
     num_rows = logits.shape[0]
     bs = num_rows // rows_per_request
-    assert bs * rows_per_request == num_rows, (
-        f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
-    )
+    assert (
+        bs * rows_per_request == num_rows
+    ), f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
     temp_per_row = torch.repeat_interleave(
         temperatures.reshape(bs).to(torch.float32), rows_per_request, dim=0
     )
@@ -872,9 +872,9 @@ def softmax_temp_triton(
 ) -> torch.Tensor:
     num_rows, vocab = logits.shape[0], logits.shape[-1]
     bs = num_rows // rows_per_request
-    assert bs * rows_per_request == num_rows, (
-        f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
-    )
+    assert (
+        bs * rows_per_request == num_rows
+    ), f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
     if logits.stride(-1) != 1:
         logits = logits.contiguous()
     temperatures = temperatures.reshape(bs).to(torch.float32).contiguous()
@@ -946,9 +946,9 @@ def softmax_temp_flashinfer(
         )
     num_rows = logits.shape[0]
     bs = num_rows // rows_per_request
-    assert bs * rows_per_request == num_rows, (
-        f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
-    )
+    assert (
+        bs * rows_per_request == num_rows
+    ), f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
     temp_per_row = torch.repeat_interleave(
         temperatures.reshape(bs).to(torch.float32), rows_per_request, dim=0
     ).contiguous()
@@ -1286,7 +1286,7 @@ def finalize_accept_lens(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["bs"])
 def _finalize_accept_lens_kernel(
     correct_len_ptr,
     cap_trim_ptr,
