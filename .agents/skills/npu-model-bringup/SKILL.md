@@ -17,7 +17,7 @@ For a continuation, [resume](#resume--failure-rules) the existing run. Otherwise
 - Full model name and precision, platform (A3/A5), SSH alias or `[user@]host:port`, dedicated target weights directory, existing container or trusted image. For missing weights require an approved source, revision and destination; never broaden the mount. Repository and image choices must not depend on private defaults.
 - New container: require explicit approval for that image, privileged mode, host network and IPC. Only the exact model directory is mounted read-only as user data by default; never bind a host home, workspace or parent weights directory. Existing container: verify its ID and approved mounts; do not recreate or restart it.
 - `static-only` by default: no model load, service, device compute, profiling or benchmark. With authorized `direct` access, independent probes may use a subset. Full-model loads, services and formal measurements default to all authorized logical devices. Idle is not authorization. Honor `stop_after`, inspection-only and narrower scope.
-- **Accuracy is [G2: EvalScope GPQA-Diamond](references/gates.md#g2-gpqa-diamond-accuracy) only**: all 198 questions, 0-shot, one run, native accuracy ≥70% by default. Use **16 concurrent requests, max_tokens=65536**. Default to `temperature=1.0`, `top_p=0.95` and omit `top_k`. Even at temperature zero, different tokens or logprobs alone are not a failed gate. Never require an independent engine as a prerequisite.
+- **S3 checks one real answer; S6 measures accuracy.** Do not run GPQA on the untuned baseline or on each tuning candidate. Different tokens or logprobs alone are not a failed gate. No independent engine is required.
 - Fix workload, percentile, concurrency policy and any user budget. Choose a unique run ID and private coordinator directory. Record the skill `VERSION` and commit or snapshot hash separately from the serving revision.
 
 ## Dispatch and ownership
@@ -56,7 +56,7 @@ Resolve `invalid`; follow up only on gaps for `partial`. To recover missing note
 
 Give **three specialist workers** the same summary, static contract and pinned paths. Run concurrently when possible. No device use or model edits. Each writes findings as they go. Stop when each baseline gap has evidence and a concrete S2 test. Skip duplicate surveys and defer tuning research.
 
-1. **Architecture** — [model contract](references/model-contract.md#follow-up-only-where-needed): text path, loader, quantization including KV, driver and GPQA generation settings.
+1. **Architecture** — [model contract](references/model-contract.md#follow-up-only-where-needed): text path, loader, quantization including KV, driver and a simple test question.
 2. **Knowledge** — [KB and history](references/model-contract.md#related-prs): actual KB and PR/commit searches, applicable fixes, gaps and boundary tests.
 3. **Operators** — [operator catalog](references/operator-catalog.md): required text operations vs installed ABI and compatible implementations. Flag assumptions pending architecture evidence.
 
@@ -70,11 +70,9 @@ Reproduce, patch and retest. Verify the combined changes with a real text reques
 
 ### S3 BASELINE
 
-Keep the [service owner](references/adaptation.md#s3-acceptance-and-baseline) and reuse the verified S2 service and matching evidence. Launch only if needed. PM formally checks [G1–G4](references/gates.md#g1-loader--config), fills gaps and records an unprofiled baseline. A smoke test is not acceptance. Latency misses are tuning inputs, not correctness failures.
+Keep the [service owner](references/adaptation.md#s3-acceptance-and-baseline) and reuse the verified S2 service and matching evidence. For the answer check, reuse [one real answer](references/gates.md#one-real-answer-s2s3) or send one `curl` request. Record an unprofiled AISBench baseline. Latency misses are tuning inputs, not correctness failures.
 
-Run the [GPQA example](assets/eval/eval_gpqa.sh) on the full, uninstrumented deployment before tuning. Only a valid low score, a concrete correctness defect or an explicit reproducibility request warrants [precision debugging](references/precision-debugging.md). Never block on a short generation, absence of golden logits or token drift alone.
-
-**S4/S5 entry check, including resume:** before delegating or starting tuning, verify baseline G1–G4 pass against `reports/gates.md` and the raw evidence. A missing or invalid GPQA run is not a pass. Stay in S3, fix the issue and repeat the full gate. Record decisions in `STATE.md`. Recheck G2 on the actual final configuration before delivery; do not transfer a score across changed inference paths.
+**S4/S5 entry, including resume:** verify G1 (loading), G3 (state) and G4 (serving, including the answer) in `reports/gates.md` against raw evidence. Leave `G2=pending` until S6; this needs no waiver. Do not relabel a known failure or unresolved hang as pending. Fix and retest actual defects. Record decisions in `STATE.md`.
 
 ### Measurement contract (S3–S5)
 
@@ -111,6 +109,8 @@ Assign [targeted experiments](references/performance-tuning.md#s5-improve-and-co
 6. Independent verification worker checks finalists against official results, AB/BA, quality and rollback. PM selects best eligible points or reports misses. Do not stop at the first SLO pass or invent a time budget.
 
 ### S6 DELIVER
+
+Before shutdown, run [G2: EvalScope GPQA-Diamond](references/gates.md#g2-gpqa-diamond-accuracy) on the final uninstrumented deployment, separately from timing. Require all 198 questions and native accuracy ≥70% by default. A smoke answer cannot substitute. Fix an invalid evaluation or [diagnose a valid low score](references/precision-debugging.md), then repeat the full gate. Recheck affected gates and measurements after repairs. Never declare full acceptance without G1–G4 passing on the delivered configuration.
 
 Have the owner drain and stop only this run's service. PM verifies cleanup. A delivery worker drafts the report from the evidence index, including actual scripts, commits and hashes, patches, quality and performance, failures, gaps, rollback and redacted findings. PM audits and issues `reports/final-report.md`, syncs approved scripts and reports unresolved gates. Never commit, push or publish without authorization.
 

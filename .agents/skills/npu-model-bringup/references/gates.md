@@ -27,7 +27,7 @@ Use the formal AISBench total only. Keep the original reports, per-request detai
 - If timing is flagged invalid, check the resolved model-level stream setting and raw event times. Keep suspect latency diagnostic; never silence the warning or promote an invalid run.
 - For the default scenario use per-request TTFT (first token minus start) or TPOT (elapsed after first token divided by output length minus one). Compute p95 over all successful formal requests using linear interpolation, in ms, before rounding. Require P < 6,000 ms or D < 20 ms respectively; equality fails. Do not substitute average or another percentile. Record input tokens/s for P and output tokens/s for D, both from the official total. Per-card throughput uses physical packages.
 - Compare like phases with the same workload, precision, input digest, device set and concurrency. For topology trials change only the parallel split and its required dependencies. Establish a fresh control at the chosen split before claiming any subsequent feature gain. A concurrency sweep locates operating points, not a feature speedup.
-- Check actual execution and G1–G4 regressions. Joint eligibility requires both phases on the same configuration and concurrency apart from phase flags. Report non-dominated points when throughput trades off; never add P and D rates or promote incomplete pairs.
+- Check actual execution and regressions in G1, G3 and G4. Defer G2 to S6. Joint eligibility requires both phases on the same configuration and concurrency apart from phase flags. Report non-dominated points when throughput trades off; never add P and D rates or promote incomplete pairs.
 - For each [S4/S5 experiment](performance-tuning.md), record the hypothesis, applicability, effective path, patch/config SHA, P and D results or gaps, quality, rollback, decision and next action. A rejected flag alone is not an adaptation attempt. Separate tool errors from experiment failures.
 
 ## Evidence rules
@@ -52,9 +52,11 @@ Evidence: `trials/<id>/results/g1_*.log` (or json), key mapping report, `gates.m
 
 ## G2 GPQA-Diamond accuracy
 
+**S6 only, before shutdown.** During S3–S5, keep `G2=pending` and use the [G4 answer check](#one-real-answer-s2s3). A run that stops before S6 has no formal accuracy result.
+
 **Only EvalScope on the full served model decides accuracy.** Use the [GPQA script](../assets/eval/eval_gpqa.sh) and the exact tool and data prepared by E0. The named benchmark is `gpqa_diamond` (its evaluation split is named `train`), 198 questions, zero-shot, one prediction each, seed 42, built-in rule grading, primary metric `accuracy` (the `acc` alias). No subset, reused predictions, external judge, manual scoring or best-of retries. AISBench GSM8K is performance only.
 
-1. Lock the served model, quantization, topology, template and sampling. Use `eval_batch_size=16` and `max_tokens=65536` (an output cap, not a forced length). Check `/server_info`, the served ID and room for the longest rendered prompt **plus** 65,536 output tokens. Confirm a real request reaches a final answer. Resolve insufficient context or silent clamping before evaluation.
+1. Lock the served model, quantization, topology, template and sampling. Use `eval_batch_size=16` and `max_tokens=65536` (an output cap, not a forced length). Default to `temperature=1.0`, `top_p=0.95` and omit `top_k`. Check `/server_info`, the served ID and room for the longest rendered prompt **plus** 65,536 output tokens. Confirm a real request reaches a final answer. Resolve insufficient context or silent clamping before evaluation.
 2. Run once on the full, uninstrumented service, separately from load tests. Require the correct model and dataset, 198 requested, successful and scored, no execution errors or truncation, and a finite native accuracy. Keep incorrect and unparseable completed answers in the native score. Never remove difficult questions. Check `execution_summary`, the primary metric, predictions and reviews, not shell success alone.
 3. **Pass** if valid accuracy is ≥70% (at least 139/198). **Fail** if valid and below 70% (including 50–60%). This default screens for obvious degradation, not parity with a published result. Only an explicit user decision before testing may replace the floor. For a low score inspect failed answers, template, quantization and actual dispatch; repair the cause and rerun all 198 under the locked criteria.
 4. **Invalid/blocked** if data, configuration, service, scorer, output budget or report is incomplete or wrong. Fix the test and repeat it in a fresh trial, preserving both attempts. Do not infer a low score or grant a pass. No independent logits or second inference engine are required. Token, logprob and tensor comparisons are diagnostic only.
@@ -78,10 +80,22 @@ Evidence: comparison scripts/results, graph-mode toggle logs, acceptance-rate lo
 - Real tokenizer requests (use actual tokenizer geometry; not synthetic token ids only) succeed.
 - Take `/metrics` snapshots before and after measurement windows. Record TTFT/TPOT p50/p95 and available tail metrics, throughput, preemption count (zero for stable acceptance unless explained), KV utilization and running/waiting counts. Use formal AISBench per-request results for the latency decision.
 - Separate server cold-boot/warmup from the measurement window; record warmup requests.
-- Confirm a real completion reaches the final answer channel, not only a length-truncated reasoning trace. Link the [G2 report](#g2-gpqa-diamond-accuracy); do not run a second scorer.
 - Record trial `meta.json` with all identity fields.
 
-Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, probe script + output, metrics before/after snapshots, trial `meta.json`, accuracy report.
+### One real answer (S2–S3)
+
+Reuse a completed, checkable S2 answer from the same deployment. Otherwise, ask one simple question. For example, in a fresh private trial directory, substitute the verified served ID and loopback port:
+
+```bash
+curl -qfsS --noproxy '*' http://127.0.0.1:30000/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"<served-id>","messages":[{"role":"user","content":"I had 12 apples and gave away 5. How many remain? Answer briefly."}],"max_tokens":512}' \
+    -o reply.json
+```
+
+Check the HTTP result, `choices[0].finish_reason` and `choices[0].message.content`. The final answer must be complete, coherent and correct for the question (here, seven apples; wording may vary). HTTP 200 alone, an empty answer, a loop or unrelated text is not a pass. If cut off, allow more output and retry. Investigate genuine failures before tuning. This is a serving check, not an accuracy score; leave G2 pending.
+
+Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, request and private response, metrics before/after snapshots, trial `meta.json`.
 
 ## Failure triage matrix
 
@@ -115,7 +129,7 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - target: <alias> / container <container> / weight <path>
 - npu_access_mode: <direct|static-only>
 - stop_after: <stage or ->
-- gates: G1=pending|pass|fail|blocked, G2=..., G3=..., G4=...
+- gates: G1=pending, G2=pending, G3=pending, G4=pending
 - current_trial: <trial-id or ->
 - workers: <role, worker ID or inline reason, assigned files, evidence path, status>
 - in_flight: <unsubmitted | unknown | job ID/PID + receipt | terminal + cleanup evidence>
