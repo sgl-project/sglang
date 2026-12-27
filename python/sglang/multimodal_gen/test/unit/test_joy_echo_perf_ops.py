@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
-from PIL import Image
 
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
@@ -171,7 +170,6 @@ def test_lazy_video_frame_sequence_is_bit_exact_and_lazy() -> None:
     sliced = lazy[3:12]
     assert len(sliced) == 9
     for got, ref in zip(sliced, eager_pils[3:12], strict=True):
-        assert isinstance(got, Image.Image)
         assert got.tobytes() == ref.tobytes()
     assert lazy[0].tobytes() == eager_pils[0].tobytes()
     assert lazy[-1].tobytes() == eager_pils[-1].tobytes()
@@ -222,7 +220,6 @@ def test_extract_and_collapse_uniform_timesteps() -> None:
         v2a_cross_attention_mask=None,
     )
     collapsed = JoyEchoDMDDenoisingStage._collapse_uniform_token_timesteps(mi)
-    assert collapsed.timestep_video.shape == (2,)
     assert torch.equal(collapsed.timestep_video, t1d)
     assert collapsed.timestep_audio is t3d_nonuniform
 

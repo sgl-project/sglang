@@ -28,7 +28,15 @@ def can_use_piecewise_modulate(
     x: torch.Tensor,
     split: int | None,
     *mods: torch.Tensor | None,
+    update: torch.Tensor | None = None,
 ) -> bool:
+    if update is not None and (
+        update.shape != x.shape
+        or not update.is_contiguous()
+        or update.dtype != x.dtype
+        or update.device != x.device
+    ):
+        return False
     if (
         split is None
         or torch.compiler.is_compiling()
@@ -39,22 +47,14 @@ def can_use_piecewise_modulate(
     ):
         return False
     batch, tokens, hidden = x.shape
-    if (
-        batch <= 0
-        or split <= 0
-        or split >= tokens
-        or hidden <= 0
-        or hidden > _MAX_PIECEWISE_HIDDEN
-    ):
+    if not (batch > 0 and 0 < split < tokens and 0 < hidden <= _MAX_PIECEWISE_HIDDEN):
         return False
     for m in mods:
         if m is None:
             continue
         if (
-            not m.is_cuda
-            or m.device != x.device
+            m.device != x.device
             or m.dtype != x.dtype
-            or m.ndim != 3
             or m.shape != (batch, 2, hidden)
             or m.stride(-1) != 1
         ):
@@ -393,13 +393,7 @@ def piecewise_residual_gate_add(
     gate: torch.Tensor,
     split: int,
 ) -> torch.Tensor:
-    if (
-        update.shape == residual.shape
-        and update.is_contiguous()
-        and update.dtype == residual.dtype
-        and update.device == residual.device
-        and can_use_piecewise_modulate(residual, split, gate)
-    ):
+    if can_use_piecewise_modulate(residual, split, gate, update=update):
         batch, tokens, hidden = residual.shape
         block_d = triton.next_power_of_2(hidden)
         out = torch.empty_like(residual)
@@ -464,13 +458,7 @@ def piecewise_gated_resnorm(
     split: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if (
-        update.shape == residual.shape
-        and update.is_contiguous()
-        and update.dtype == residual.dtype
-        and update.device == residual.device
-        and can_use_piecewise_modulate(residual, split, gate)
-    ):
+    if can_use_piecewise_modulate(residual, split, gate, update=update):
         batch, tokens, hidden = residual.shape
         block_d = triton.next_power_of_2(hidden)
         res_out = torch.empty_like(residual)
@@ -507,13 +495,7 @@ def piecewise_gated_resnorm_modulate(
     split: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if (
-        update.shape == residual.shape
-        and update.is_contiguous()
-        and update.dtype == residual.dtype
-        and update.device == residual.device
-        and can_use_piecewise_modulate(residual, split, gate, scale, shift)
-    ):
+    if can_use_piecewise_modulate(residual, split, gate, scale, shift, update=update):
         batch, tokens, hidden = residual.shape
         block_d = triton.next_power_of_2(hidden)
         res_out = torch.empty_like(residual)
@@ -559,14 +541,8 @@ def piecewise_res_rmsnorm_dual_modulate(
     *,
     gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if (
-        update.shape == residual.shape
-        and update.is_contiguous()
-        and update.dtype == residual.dtype
-        and update.device == residual.device
-        and can_use_piecewise_modulate(
-            residual, split, scale1, shift1, scale2, shift2, gate
-        )
+    if can_use_piecewise_modulate(
+        residual, split, scale1, shift1, scale2, shift2, gate, update=update
     ):
         batch, tokens, hidden = residual.shape
         block_d = triton.next_power_of_2(hidden)
