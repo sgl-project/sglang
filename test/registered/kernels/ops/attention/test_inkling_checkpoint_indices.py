@@ -800,6 +800,13 @@ class TestInklingCheckpointIndices(CustomTestCase):
             stack.enter_context(
                 patch.object(eagle.EAGLEDraftExtendCudaGraphRunner, "capture")
             )
+            stack.enter_context(
+                patch.object(
+                    eagle.EAGLEDraftExtendCudaGraphRunner,
+                    "captures_top1",
+                    return_value=False,
+                )
+            )
             return eagle.EAGLEDraftExtendCudaGraphRunner(worker).buffers
 
     def _make_draft_checkpoint_runner(self, multilayer, static, tracking, fused=False):
@@ -1038,6 +1045,12 @@ class TestInklingCheckpointIndices(CustomTestCase):
             patch.object(eagle, "maybe_flashinfer_autotune_speculative_draft"),
             patch.object(eagle, "set_dp_buffer_len"),
             patch.object(eagle, "set_is_extend_in_batch"),
+            # Stock capture; test_eagle_draft_extend_cuda_graph_runner covers top-1.
+            patch.object(
+                eagle.EAGLEDraftExtendCudaGraphRunner,
+                "captures_top1",
+                return_value=False,
+            ),
         ):
             if multilayer:
                 batch = runner.get_forward_batch(4)

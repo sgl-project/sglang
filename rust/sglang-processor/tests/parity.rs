@@ -74,6 +74,14 @@ fn check(fixture: &Value) {
     let encoder = tokenizer
         .as_ref()
         .and_then(|_| select_chat_formatter(&formatter_options(fixture, source)).0);
+    let fast_encoder = match encoder.as_ref() {
+        Some(encoder @ (ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_))) => {
+            let mut fast_encoder = encoder.clone();
+            assert!(fast_encoder.enable_deepseek_fastokens().unwrap(), "{model}");
+            Some(fast_encoder)
+        }
+        _ => None,
+    };
     for case in fixture["cases"].as_array().unwrap() {
         let name = format!("{model} {}", case["name"]);
         let override_formatter = case.get("chat_template").map(|template| {
@@ -85,6 +93,7 @@ fn check(fixture: &Value) {
             override_formatter.as_ref().unwrap_or(&default_formatter),
             tokenizer.as_ref(),
             encoder.as_ref(),
+            fast_encoder.as_ref(),
             case,
         );
         // `known_gap` marks a divergence the processor cannot fix itself, such as one
@@ -102,6 +111,7 @@ fn check_case(
     formatter: &ChatFormatter,
     tokenizer: Option<&DynamoTokenizer>,
     encoder: Option<&ChatFormatter>,
+    fast_encoder: Option<&ChatFormatter>,
     case: &Value,
 ) -> Result<(), String> {
     let defaults: HashMap<String, Value> = (case["default_chat_template_kwargs"].as_object())
@@ -184,6 +194,18 @@ fn check_case(
     if ids.len() as u64 != case["token_count"] || common::token_digest(&ids) != case["token_sha256"]
     {
         return Err(format!("token ids differ ({} tokens)", ids.len()));
+    }
+    if let Some(fast_encoder) = fast_encoder {
+        let fast_ids = fast_encoder
+            .encode_request(request.clone(), &defaults)
+            .ok_or("fastokens did not provide a DeepSeek encoder")?
+            .map_err(|error| error.to_string())?;
+        if fast_ids != ids {
+            return Err(format!(
+                "fastokens token ids differ ({} tokens)",
+                fast_ids.len()
+            ));
+        }
     }
     Ok(())
 }

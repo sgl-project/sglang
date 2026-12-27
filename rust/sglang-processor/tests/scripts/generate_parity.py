@@ -139,6 +139,15 @@ def generate(fixture_path):
         model_path=path,
         tool_call_parser=fixture.get("tool_call_parser"),
         chunked_prefill_size=4096,
+        # Step3p7 requires trust_remote_code for config loading; Step5's
+        # `model_overrides/step5.py` requires language_model_only on text runs.
+        trust_remote_code=(
+            "Step3p7ForConditionalGeneration" in (config.get("architectures") or [])
+        ),
+        language_model_only=(
+            not fixture.get("multimodal", False)
+            and "Step5ForConditionalGeneration" in (config.get("architectures") or [])
+        ),
     )
     publish(server_args, role="tokenizer")
     # SGLang's loader, whose fixes for transformers v5 the engine's tokenizer gets.

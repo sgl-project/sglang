@@ -352,7 +352,7 @@ for (const path of walk(CONFIGS)) {
           checkH3(`${hw} 1x${count}`, { hw, nodes: 1, gpus_per_node: count, placement: "resident" }, { tp_size: 1, ulysses_degree: count, ring_degree: 1 });
         }
       }
-      const custom = validateResolved(selectionOf({ hw: "b200", nodes: 1, gpus_per_node: 2, placement: "resident" }), "H3 legal custom");
+      const custom = validateResolved(selectionOf({ hw: "b300", nodes: 1, gpus_per_node: 2, placement: "resident" }), "H3 legal custom");
       if (custom?.builder.errors?.length || custom?.builder.verification?.serve !== "unverified") {
         fail(where, "H3 legal custom topology must be copyable and Unverified");
       }

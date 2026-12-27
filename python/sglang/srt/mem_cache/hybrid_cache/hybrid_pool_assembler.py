@@ -52,6 +52,7 @@ from sglang.srt.mem_cache.pool_host.page_interleave import (
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_cache.component_type import (
     ComponentType,
@@ -1920,11 +1921,15 @@ def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
 
 def _build_sidecar_host_pool(
     *, config: HostPoolConfig, root: Any, root_host_pool: Any
-) -> DSAIndexerPoolHost | QSAIndexerPoolHost:
+) -> DSAIndexerPoolHost | QSAIndexerPoolHost | SdsaIndexerPoolHost:
     if config.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS:
-        return _build_qsa_indexer_host_pool(
-            config=config, root_host_pool=root_host_pool
+        # One key per token is SDSA's; compressed keys are QSA's.
+        build = (
+            _build_sdsa_indexer_host_pool
+            if config.buffer_info.compress_ratio == 1
+            else _build_qsa_indexer_host_pool
         )
+        return build(config=config, root_host_pool=root_host_pool)
     host = DSAIndexerPoolHost(
         config.buffer_info,
         layer_mapping=config.device_to_host_layer,
@@ -1972,6 +1977,28 @@ def _build_qsa_indexer_host_pool(
             f"device_to_host_layer={config.device_to_host_layer}"
         )
     return QSAIndexerPoolHost(
+        info,
+        num_host_pages=root_host_pool.page_num,
+        layout=root_host_pool.layout,
+        device=root_host_pool.device,
+        pin_memory=root_host_pool.pin_memory,
+        allocator_type=_get_allocator_type(),
+    )
+
+
+def _build_sdsa_indexer_host_pool(
+    *, config: HostPoolConfig, root_host_pool: Any
+) -> SdsaIndexerPoolHost:
+    info = config.buffer_info
+    if info.page_size != root_host_pool.page_size or any(
+        host != device for device, host in config.device_to_host_layer.items()
+    ):
+        raise ValueError(
+            f"{config.pool_name}: SDSA index host requires {root_host_pool.page_size}-token "
+            f"pages with every device layer, got page_size={info.page_size}, "
+            f"device_to_host_layer={config.device_to_host_layer}"
+        )
+    return SdsaIndexerPoolHost(
         info,
         num_host_pages=root_host_pool.page_num,
         layout=root_host_pool.layout,
