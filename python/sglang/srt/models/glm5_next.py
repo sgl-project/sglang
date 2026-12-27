@@ -2151,6 +2151,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
             DeepseekV2WeightLoaderMixin.post_load_weights(
                 self, is_nextn=is_nextn, weight_names=weight_names
             )
+        # SGLANG_OPT_H146_ABS6: the normal load path ends here (w_kc is set by the mixin above)
+        if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):
+            from sglang.srt.models.deepseek_common import h146_abs6 as _h146
+
+            if _h146.ENABLED:
+                _h146.prepare_model(self)
 
     def post_load_weights(self, is_nextn: bool = False, weight_names=None):
         if self.encoder_only:

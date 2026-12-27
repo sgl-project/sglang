@@ -87,7 +87,7 @@ def prepare_model(model) -> int:
         if ok:
             attn._h146_state = _State(attn)
             n += 1
-    logger.info("H146 ABS6: %d target DSA layers prepared (cfg %s)", n, _cfg())
+    logger.warning("H146 ABS6: %d target DSA layers prepared (cfg %s)", n, _cfg())
     return n
 
 
