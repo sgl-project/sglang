@@ -277,14 +277,37 @@ def store_cache_fp8(
     page_size: int = 0,
     is_fnuz: bool = False,
 ) -> None:
-    """Fused scale, FP8 e4m3 cast, and scatter into NHD or HND KV caches.
+    """``store_cache`` for an e4m3 cache fed BF16/FP16 K/V: divide by the scale,
+    cast and scatter in one launch, byte-identical to the eager saturated e4m3
+    cast followed by ``store_cache``.
 
-    Coverage: CUDA SM89+ (``float8_e4m3fn``) and ROCm (``float8_e4m3fn`` or
-    ``float8_e4m3fnuz`` via ``is_fnuz``); power-of-two head dims; 2-D/3-D NHD
-    ``[slots, ...]`` or 4-D HND ``[pages, heads, page_size, head_dim]`` caches
-    with unit last-dim stride. Rejects e5m2 (eager overflows to inf). Slot 0
-    is the reserved padding slot and skipped; slots outside ``[0, size_limit)``
-    trigger a device assert.
+    Coverage: CUDA SM89+ (Triton has no FP8 conversion below) and ROCm
+    (``float8_e4m3fn`` or ``float8_e4m3fnuz``), e4m3 only (an eager e5m2 cast
+    overflows to inf, this one saturates), 2-D/3-D NHD slot rows or 4-D HND
+    pages with unit last-dim stride, power-of-two head dims.
+    ``set_kv_buffer_prefix_valid_tiled_fp8`` is the variant for a padded
+    [batch, block] slot table; it has no padding slot, bounds check, strided
+    source or asymmetric K/V width.
+
+    Args:
+        k (torch.Tensor): Keys [tokens, heads, DK], contiguous in the last dim.
+        v (torch.Tensor): Values [tokens, heads, DV], contiguous in the last dim.
+        k_cache (torch.Tensor): Key cache [slots, ...] (NHD) or
+            [pages, heads, page_size, DK] (HND), one byte an element.
+        v_cache (torch.Tensor): Value cache [slots, ...] (NHD) or
+            [pages, heads, page_size, DV] (HND).
+        indices (torch.Tensor): Slot of each token (contiguous copy taken if
+            not). Slot 0 is the reserved padding slot: writes to it are skipped.
+        k_scale (torch.Tensor): 0-dim device key scale; ``k_scale_host`` when None.
+        v_scale (torch.Tensor): 0-dim device value scale; ``v_scale_host`` when None.
+        k_scale_host (float): Host key scale, 1.0 for no scale.
+        v_scale_host (float): Host value scale, 1.0 for no scale.
+        size_limit (int): Valid slot bound, the cache slot capacity when 0. A
+            slot outside [0, size_limit) fails a device assert.
+        page_size (int): Tokens per HND page (inferred from ``k_cache.shape[2]``
+            when 0); must be 0 or 1 for NHD caches.
+        is_fnuz (bool): Treat byte-typed caches as ``float8_e4m3fnuz`` instead
+            of ``float8_e4m3fn``.
     """
     n, h, dk = k.shape
     dv = v.shape[-1]

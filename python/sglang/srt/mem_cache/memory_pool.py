@@ -3615,6 +3615,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         cache_v: torch.Tensor,
         dcp_kv_mask,
     ) -> bool:
+        """fp8 pool fed bf16/fp16 K/V on NHD or HND layouts: the cast can
+        run inside the scatter (store_cache_fp8) instead of two aten casts."""
         return (
             (_is_cuda or _is_hip)
             and _fp8_fused_prefix_valid_supported()
