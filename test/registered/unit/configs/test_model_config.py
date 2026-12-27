@@ -182,6 +182,35 @@ class TestDraftModelConfig(CustomTestCase):
                 (hidden_size, hidden_size * hc_mult),
             )
 
+    def test_standalone_loads_a_qwen3_moe_draft_as_a_plain_model(self):
+        """STANDALONE passes no target hidden states, so a Qwen3-MoE draft must
+        keep its own class; only MTP algorithms may load it as an MTP head."""
+        with TemporaryDirectory() as path:
+            with open(os.path.join(path, "config.json"), "w") as f:
+                json.dump(
+                    {
+                        "model_type": "qwen3_moe",
+                        "architectures": ["Qwen3MoeForCausalLM"],
+                        "hidden_size": 64,
+                        "num_hidden_layers": 2,
+                        "num_attention_heads": 2,
+                        "num_key_value_heads": 1,
+                        "head_dim": 32,
+                    },
+                    f,
+                )
+            for algorithm, architecture in (
+                ("STANDALONE", "Qwen3MoeForCausalLM"),
+                ("NEXTN", "Qwen3MoeForCausalLMMTP"),
+            ):
+                with self.subTest(algorithm=algorithm):
+                    config = ModelConfig(
+                        model_path=path,
+                        is_draft_model=True,
+                        speculative_algorithm=algorithm,
+                    )
+                    self.assertEqual(config.hf_config.architectures, [architecture])
+
     def test_native_ling_dspark_draft_drops_inherited_quantization(self):
         for arch in ("LingV3ForCausalLMDSparkMLA", "DSparkDraftModel"):
             with self.subTest(arch=arch):
