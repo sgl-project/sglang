@@ -10564,3 +10564,108 @@ fn access_events_skip_the_host_only_child_of_a_dropped_subtree() {
         vec![(last_access, 2)]
     );
 }
+
+#[test]
+fn fallible_eviction_errors_leave_core_usable() {
+    let mut tc = core();
+    let empty_tracker = HashMap::new();
+
+    assert!(matches!(
+        tc.try_evict_device_start(SWA, 4),
+        Err(TreeCoreRuntimeError::ComponentNotEnabled {
+            component_type: SWA
+        })
+    ));
+    assert!(matches!(
+        tc.try_evict_device_next_node(FULL, &empty_tracker),
+        Err(TreeCoreRuntimeError::EvictionNotInProgress {
+            component_type: FULL
+        })
+    ));
+    assert!(matches!(
+        tc.try_evict_device_end(FULL),
+        Err(TreeCoreRuntimeError::EvictionNotInProgress {
+            component_type: FULL
+        })
+    ));
+    assert!(matches!(
+        tc.try_finish_mamba_state_eviction(0),
+        Err(TreeCoreRuntimeError::ComponentNotEnabled {
+            component_type: MAMBA
+        })
+    ));
+    assert!(matches!(
+        tc.try_finish_swa_state_eviction(0),
+        Err(TreeCoreRuntimeError::ComponentNotEnabled {
+            component_type: SWA
+        })
+    ));
+    assert!(matches!(
+        tc.try_start_joint_eviction(),
+        Err(TreeCoreRuntimeError::JointEvictionNotConfigured)
+    ));
+    assert!(matches!(
+        tc.try_next_joint_eviction_victim(),
+        Err(TreeCoreRuntimeError::JointEvictionNotInProgress)
+    ));
+    assert!(matches!(
+        tc.try_end_joint_eviction(),
+        Err(TreeCoreRuntimeError::JointEvictionNotInProgress)
+    ));
+
+    let hybrid_params = CacheInitParams {
+        swa_sliding_window_size: Some(4),
+        mamba_cache_chunk_size: Some(2),
+        ..CacheInitParams::default()
+    };
+    let mut hybrid: UnifiedTreeCore<Vec<i64>> =
+        UnifiedTreeCore::new(hybrid_params, vec![FULL, SWA, MAMBA]);
+    hybrid.try_evict_device_start(MAMBA, 4).unwrap();
+    assert!(matches!(
+        hybrid.try_finish_mamba_state_eviction(999),
+        Err(TreeCoreRuntimeError::NoMatchingPendingInternalEviction {
+            component_type: MAMBA
+        })
+    ));
+    hybrid.try_evict_device_end(MAMBA).unwrap();
+    hybrid.try_evict_device_start(SWA, 4).unwrap();
+    assert!(matches!(
+        hybrid.try_finish_swa_state_eviction(999),
+        Err(TreeCoreRuntimeError::NoMatchingPendingInternalEviction {
+            component_type: SWA
+        })
+    ));
+    hybrid.try_evict_device_end(SWA).unwrap();
+    let hybrid_key = vec![1, 2, 3, 4];
+    let mut hybrid_insert = insert_params(&hybrid_key, &[10, 11, 12, 13]);
+    hybrid_insert.mamba_value = Some(Tensor::from_slice(&[99i64]));
+    let inserted = hybrid.insert(&hybrid_insert);
+    assert!(inserted.last_device_node_id.is_some());
+    assert_eq!(
+        hybrid
+            .match_prefix(&match_params(&hybrid_key))
+            .full_kv_hit_length,
+        4
+    );
+
+    tc.try_evict_device_start(FULL, 4).unwrap();
+    assert!(matches!(
+        tc.try_evict_device_start(FULL, 4),
+        Err(TreeCoreRuntimeError::EvictionAlreadyInProgress {
+            component_type: FULL
+        })
+    ));
+    tc.try_evict_device_end(FULL).unwrap();
+
+    tc.insert(&insert_params(&vec![1, 2, 3, 4], &[10, 11, 12, 13]));
+    assert_eq!(
+        tc.match_prefix(&match_params(&vec![1, 2, 3, 4]))
+            .device_prefix_len,
+        4
+    );
+
+    tc.try_evict_device_start(FULL, 4).unwrap();
+    let (victim, _step) = tc.try_evict_device_next_node(FULL, &empty_tracker).unwrap();
+    assert!(victim.is_some());
+    tc.try_evict_device_end(FULL).unwrap();
+}

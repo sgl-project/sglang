@@ -1062,7 +1062,7 @@ fn hash_str_to_int64_takes_the_first_sixteen_hex_chars_signed() {
 }
 
 #[test]
-#[should_panic(expected = "byte index 16 is out of bounds")]
+#[should_panic(expected = "hash must be at least 16 hex chars")]
 fn hash_str_to_int64_panics_on_a_short_string() {
     hash_str_to_int64("abc");
 }
@@ -1089,6 +1089,58 @@ fn get_hash_str_panics_on_a_wrong_length_prior() {
 #[should_panic(expected = "page_size must be positive")]
 fn get_hash_str_panics_on_a_zero_page_size() {
     get_hash_str::<Vec<i64>>(&[1, 2], None, 0);
+}
+
+#[test]
+fn try_get_hash_str_rejects_invalid_inputs_without_panicking() {
+    assert!(matches!(
+        try_get_hash_str::<Vec<i64>>(&[1, 2], None, 0),
+        Err(TreeCoreRuntimeError::InvalidHashInput(_))
+    ));
+    assert!(matches!(
+        try_get_hash_str::<Vec<i64>>(&[1, 2], Some("abcd"), 2),
+        Err(TreeCoreRuntimeError::InvalidHashInput(_))
+    ));
+    assert!(matches!(
+        try_get_hash_str::<Vec<i64>>(&[1, 2], Some(&"z".repeat(64)), 2),
+        Err(TreeCoreRuntimeError::InvalidHashInput(_))
+    ));
+    assert!(matches!(
+        try_get_hash_str::<Vec<i64>>(&[1, 2], Some(&"é".repeat(32)), 2),
+        Err(TreeCoreRuntimeError::InvalidHashInput(_))
+    ));
+}
+
+#[test]
+fn try_hash_str_to_int64_rejects_invalid_inputs_without_panicking() {
+    let valid = format!("34fb5c825de7ca4a{}", "0".repeat(48));
+    assert_eq!(
+        try_hash_str_to_int64(&valid).unwrap(),
+        0x34fb5c825de7ca4a_i64
+    );
+    assert!(matches!(
+        try_hash_str_to_int64("abc"),
+        Err(TreeCoreRuntimeError::InvalidHashInput(_))
+    ));
+    assert!(matches!(
+        try_hash_str_to_int64(&"z".repeat(64)),
+        Err(TreeCoreRuntimeError::InvalidHashInput(_))
+    ));
+    assert!(matches!(
+        try_hash_str_to_int64("+1234567890abcde"),
+        Err(TreeCoreRuntimeError::InvalidHashInput(_))
+    ));
+    // Multi-byte UTF-8 crossing byte index 16 must report non-hex without panicking.
+    assert!(matches!(
+        try_hash_str_to_int64("0123456789abcdeé"),
+        Err(TreeCoreRuntimeError::InvalidHashInput(
+            "hash must be a hex digest"
+        ))
+    ));
+    assert!(matches!(
+        try_hash_str_to_int64(&"é".repeat(16)),
+        Err(TreeCoreRuntimeError::InvalidHashInput(_))
+    ));
 }
 
 #[test]

@@ -159,9 +159,8 @@ pub fn tree_core_runtime_error(error: TreeCoreRuntimeError) -> PyErr {
     match error {
         TreeCoreRuntimeError::NodeAccess(error) => node_access_error(error),
         error @ (TreeCoreRuntimeError::ComponentNotEnabled { .. }
-        | TreeCoreRuntimeError::InvalidComponentSizeDelta { .. }) => {
-            PyValueError::new_err(error.to_string())
-        }
+        | TreeCoreRuntimeError::InvalidComponentSizeDelta { .. }
+        | TreeCoreRuntimeError::InvalidHashInput(_)) => PyValueError::new_err(error.to_string()),
         error => PyRuntimeError::new_err(error.to_string()),
     }
 }
@@ -1569,7 +1568,8 @@ macro_rules! __tree_core_methods {
                 request_cnt: usize,
             ) -> PyResult<()> {
                 let ct = parse_component_type(component_type)?;
-                py.detach(|| self.core().evict_device_start(ct, request_cnt));
+                py.detach(|| self.core().try_evict_device_start(ct, request_cnt))
+                    .map_err(tree_core_runtime_error)?;
                 Ok(())
             }
 
@@ -1584,8 +1584,9 @@ macro_rules! __tree_core_methods {
             ) -> PyResult<EvictDeviceNextNodeResultBinding> {
                 let ct = parse_component_type(component_type)?;
                 let baseline = tracker_from_py(tracker)?;
-                let (node_id, result) =
-                    py.detach(move || self.core().evict_device_next_node(ct, &baseline));
+                let (node_id, result) = py
+                    .detach(move || self.core().try_evict_device_next_node(ct, &baseline))
+                    .map_err(tree_core_runtime_error)?;
                 let made_progress = node_id.is_some()
                     || result.mamba_backup_node_id.is_some()
                     || result.swa_backup_node_id.is_some()
@@ -1613,7 +1614,9 @@ macro_rules! __tree_core_methods {
                 py: Python<'_>,
                 node_id: NodeId,
             ) -> PyResult<EvictDeviceNextNodeResultBinding> {
-                let result = py.detach(move || self.core().finish_mamba_state_eviction(node_id));
+                let result = py
+                    .detach(move || self.core().try_finish_mamba_state_eviction(node_id))
+                    .map_err(tree_core_runtime_error)?;
                 self.internal_eviction_finish_to_py(py, result)
             }
 
@@ -1623,7 +1626,9 @@ macro_rules! __tree_core_methods {
                 py: Python<'_>,
                 node_id: NodeId,
             ) -> PyResult<EvictDeviceNextNodeResultBinding> {
-                let result = py.detach(move || self.core().finish_swa_state_eviction(node_id));
+                let result = py
+                    .detach(move || self.core().try_finish_swa_state_eviction(node_id))
+                    .map_err(tree_core_runtime_error)?;
                 self.internal_eviction_finish_to_py(py, result)
             }
 
@@ -1677,7 +1682,8 @@ macro_rules! __tree_core_methods {
             /// Finish a component's device-eviction walk.
             fn evict_device_end(&self, py: Python<'_>, component_type: u8) -> PyResult<()> {
                 let ct = parse_component_type(component_type)?;
-                py.detach(|| self.core().evict_device_end(ct));
+                py.detach(|| self.core().try_evict_device_end(ct))
+                    .map_err(tree_core_runtime_error)?;
                 Ok(())
             }
 
@@ -4169,17 +4175,20 @@ macro_rules! tree_core_binding {
 
 // Only UnifiedTreeCore has the joint Full/SWA eviction walk.
 impl<K: ChildKeyType + Send + Sync> TreeCoreBinding<UnifiedTreeCore<K>> {
-    fn start_joint_eviction(&self, py: Python<'_>) {
-        py.detach(|| self.core().start_joint_eviction());
+    fn start_joint_eviction(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.core().try_start_joint_eviction())
+            .map_err(tree_core_runtime_error)
     }
 
-    fn next_joint_eviction_victim(&self, py: Python<'_>) -> Option<(u8, NodeId)> {
-        py.detach(|| self.core().next_joint_eviction_victim())
-            .map(|(ct, node_id)| (ct as u8, node_id))
+    fn next_joint_eviction_victim(&self, py: Python<'_>) -> PyResult<Option<(u8, NodeId)>> {
+        py.detach(|| self.core().try_next_joint_eviction_victim())
+            .map(|victim| victim.map(|(ct, node_id)| (ct as u8, node_id)))
+            .map_err(tree_core_runtime_error)
     }
 
-    fn end_joint_eviction(&self, py: Python<'_>) {
-        py.detach(|| self.core().end_joint_eviction());
+    fn end_joint_eviction(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.core().try_end_joint_eviction())
+            .map_err(tree_core_runtime_error)
     }
 }
 
@@ -4194,24 +4203,18 @@ macro_rules! unified_tree_core_bindings {
             $key,
             {
                 fn start_joint_eviction(&self, py: Python<'_>) -> PyResult<()> {
-                    catch_native_panic(|| {
-                        self.inner.start_joint_eviction(py);
-                        Ok(())
-                    })
+                    catch_native_panic(|| self.inner.start_joint_eviction(py))
                 }
 
                 fn next_joint_eviction_victim(
                     &self,
                     py: Python<'_>,
                 ) -> PyResult<Option<(u8, NodeId)>> {
-                    catch_native_panic(|| Ok(self.inner.next_joint_eviction_victim(py)))
+                    catch_native_panic(|| self.inner.next_joint_eviction_victim(py))
                 }
 
                 fn end_joint_eviction(&self, py: Python<'_>) -> PyResult<()> {
-                    catch_native_panic(|| {
-                        self.inner.end_joint_eviction(py);
-                        Ok(())
-                    })
+                    catch_native_panic(|| self.inner.end_joint_eviction(py))
                 }
             };
             )+
@@ -4251,29 +4254,19 @@ fn get_hash_str(
     catch_native_panic(|| {
         let raw = py_array_to_vec_i64(py, token_ids)?;
         validate_media_boundaries(&media_boundaries, raw.len())?;
-        if page_size == 0 {
-            return Err(PyValueError::new_err("page_size must be positive"));
-        }
-        if let Some(prior_hash) = prior_hash.as_deref().filter(|hash| !hash.is_empty())
-            && (prior_hash.len() != 64 || !prior_hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        {
-            return Err(PyValueError::new_err(
-                "prior_hash must be a 64-character hexadecimal digest",
-            ));
-        }
         if let Some(token_id) = raw.iter().find(|token_id| **token_id < 0) {
             return Err(PyValueError::new_err(format!(
                 "token id {token_id} must be a non-negative int64"
             )));
         }
-        Ok(py.detach(move || {
+        py.detach(move || {
             if !media_boundaries.is_empty() && is_bigram {
                 let key = <Vec<(MediaToken, MediaToken)> as ChildKeyType>::key_with_media(
                     Cow::Owned(raw),
                     &media_boundaries,
                 )
                 .into_owned();
-                crate::node::get_hash_str::<Vec<(MediaToken, MediaToken)>>(
+                crate::node::try_get_hash_str::<Vec<(MediaToken, MediaToken)>>(
                     &key,
                     prior_hash.as_deref(),
                     page_size,
@@ -4284,14 +4277,23 @@ fn get_hash_str(
                     &media_boundaries,
                 )
                 .into_owned();
-                crate::node::get_hash_str::<Vec<MediaToken>>(&key, prior_hash.as_deref(), page_size)
+                crate::node::try_get_hash_str::<Vec<MediaToken>>(
+                    &key,
+                    prior_hash.as_deref(),
+                    page_size,
+                )
             } else if is_bigram {
                 let key = <Vec<(i64, i64)> as ChildKeyType>::key_from(Cow::Owned(raw)).into_owned();
-                crate::node::get_hash_str::<Vec<(i64, i64)>>(&key, prior_hash.as_deref(), page_size)
+                crate::node::try_get_hash_str::<Vec<(i64, i64)>>(
+                    &key,
+                    prior_hash.as_deref(),
+                    page_size,
+                )
             } else {
-                crate::node::get_hash_str::<Vec<i64>>(&raw, prior_hash.as_deref(), page_size)
+                crate::node::try_get_hash_str::<Vec<i64>>(&raw, prior_hash.as_deref(), page_size)
             }
-        }))
+        })
+        .map_err(tree_core_runtime_error)
     })
 }
 
