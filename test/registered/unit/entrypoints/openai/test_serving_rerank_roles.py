@@ -222,6 +222,19 @@ class TestServingRerankTemplateRoles(CustomTestCase):
 
         self.assertIn("<Instruct>: Any instruction<Query>", prompts[0])
 
+    def test_text_content_parts_use_text_reranker_path(self):
+        """Text-only content parts are still text for a text-only reranker."""
+        request = V1RerankReqInput(
+            query=[{"type": "text", "text": "What is the capital of France?"}],
+            documents=[[{"type": "text", "text": "Paris is the capital of France."}]],
+        )
+
+        prompts = self._prompts(QWEN3_RERANKER_CHECKPOINT_TEMPLATE, request)
+
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("<Query>: What is the capital of France?\n", prompts[0])
+        self.assertIn("<Document>: Paris is the capital of France.", prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

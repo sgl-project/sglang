@@ -366,8 +366,7 @@ class OpenAIServingRerank(OpenAIServingBase):
 
         # Cross-encoder rerank: Create pairs of [query, document] for each document.
         # Note: Cross-encoder only supports text-only content
-        if request.is_multimodal():
-            # Extract text for cross-encoder (multimodal not supported)
+        if request.has_content_parts():
             query_text = _extract_text_from_content(request.query)
             doc_texts = [_extract_text_from_content(doc) for doc in request.documents]
             pairs = [[query_text, doc] for doc in doc_texts]

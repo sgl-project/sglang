@@ -1979,14 +1979,30 @@ class V1RerankReqInput(BaseModel):
             raise ValueError("Value error, parameter top_n should be larger than 0.")
         return v
 
+    @staticmethod
+    def _has_media(content: RerankContent) -> bool:
+        return isinstance(content, list) and any(
+            isinstance(
+                part,
+                (
+                    ChatCompletionMessageContentImagePart,
+                    ChatCompletionMessageContentVideoPart,
+                ),
+            )
+            for part in content
+        )
+
     def is_multimodal(self) -> bool:
-        """Check if the request contains any multimodal content."""
-        if isinstance(self.query, list):
-            return True
-        for doc in self.documents:
-            if isinstance(doc, list):
-                return True
-        return False
+        """Check if the request contains image or video content parts."""
+        return self._has_media(self.query) or any(
+            self._has_media(doc) for doc in self.documents
+        )
+
+    def has_content_parts(self) -> bool:
+        """Whether the query or a document is given as a list of content parts."""
+        return isinstance(self.query, list) or any(
+            isinstance(doc, list) for doc in self.documents
+        )
 
 
 class RerankResponse(BaseModel):
