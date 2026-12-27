@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_DISABLE_SP_PAD_MASK: bool
     SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK: bool
     SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG: bool
+    SGLANG_DIFFUSION_DISABLE_GPU_YUV420P: bool
     SGLANG_DIFFUSION_DISABLE_MAPPED_COURIER: bool
     SGLANG_DIFFUSION_HOST_SPILL_DIR: str
     SGLANG_DIFFUSION_DISABLE_HOST_SPILL: bool
@@ -281,6 +282,9 @@ _register_bool("SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK")
 # Encode large compressed PNG outputs with Pillow on one thread instead of
 # the strip-parallel encoder; pixels are identical either way.
 _register_bool("SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG")
+# Kill-switch: pipe x264 video output to ffmpeg as rgb24, which ffmpeg converts
+# to yuv420p on one CPU thread, instead of yuv420p converted on the GPU.
+_register_bool("SGLANG_DIFFUSION_DISABLE_GPU_YUV420P")
 # Select a built-in platform or an installed platform entry point.
 # Empty means automatic plugin activation followed by built-in detection.
 _register_str("SGLANG_DIFFUSION_PLATFORM_OVERRIDE", "")

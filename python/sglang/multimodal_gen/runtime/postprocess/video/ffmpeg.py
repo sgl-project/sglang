@@ -43,6 +43,7 @@ def cuda_video_ffmpeg_command(
     crf: int,
     x264_preset: Optional[str],
     wav_path: Optional[str],
+    input_pix_fmt: str = "rgb24",
 ) -> list[str]:
     command = [
         resolve_ffmpeg_exe(),
@@ -54,7 +55,7 @@ def cuda_video_ffmpeg_command(
         "-s",
         f"{width}x{height}",
         "-pix_fmt",
-        "rgb24",
+        input_pix_fmt,
         "-r",
         f"{fps:.02f}",
         "-i",

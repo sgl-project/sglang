@@ -1,6 +1,7 @@
 import io
 import shutil
 import struct
+import subprocess
 import zlib
 
 import numpy as np
@@ -369,6 +370,45 @@ def test_x264_auto_thread_count(monkeypatch, height, available_cpus, expected_th
     )
 
     assert x264.x264_auto_thread_count(height) == expected_threads
+
+
+def test_gpu_yuv420p_conversion_matches_ffmpeg():
+    """CudaVideoEncoder's own yuv420p conversion stays within rounding of what the
+    pinned ffmpeg makes of the same rgb24 frame."""
+    height, width = 48, 64
+    rows, cols = torch.meshgrid(
+        torch.arange(height), torch.arange(width), indexing="ij"
+    )
+    rgb = torch.stack([2 * cols, 2 * rows + 20, 128 + cols - rows]).to(torch.uint8)
+    reference = subprocess.run(
+        [
+            x264.resolve_ffmpeg_exe(),
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{width}x{height}",
+            "-i",
+            "pipe:0",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "pipe:1",
+        ],
+        input=rgb.permute(1, 2, 0).contiguous().numpy().tobytes(),
+        capture_output=True,
+        check=True,
+    ).stdout
+    expected = np.frombuffer(reference, dtype=np.uint8).astype(np.int16)
+    converted = video_encoder._rgb24_to_yuv420p(rgb.unsqueeze(1))[0].numpy()
+    error = np.abs(converted.astype(np.int16) - expected)
+    luma = height * width
+    assert error[:luma].max() <= 1
+    assert error[luma:].max() <= 2
 
 
 def test_video_direct_save_short_circuits_materialization(tmp_path, monkeypatch):

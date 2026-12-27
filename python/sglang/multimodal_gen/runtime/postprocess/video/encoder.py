@@ -4,6 +4,7 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 import atexit
+import math
 
 try:
     import fcntl
@@ -227,6 +228,35 @@ def _cuda_video_conversion_chunk_frames(video: torch.Tensor) -> int:
     return _conversion_chunk_frames(num_frames, height, width, video.element_size())
 
 
+# BT.601 limited range, as in ffmpeg's rgb24 -> yuv420p conversion:
+# (offset, (R, G, B weights)) for Y, U and V.
+_BT601_LIMITED_YUV = (
+    (16.0, (0.256788, 0.504129, 0.097906)),
+    (128.0, (-0.148223, -0.290993, 0.439216)),
+    (128.0, (0.439216, -0.367788, -0.071427)),
+)
+
+
+def _rgb24_to_yuv420p(rgb: torch.Tensor) -> torch.Tensor:
+    """[3, t, H, W] uint8 RGB -> [t, H * W * 3 // 2] uint8 yuv420p frames, each
+    chroma sample from its 2x2 block's mean color."""
+    num_frames, height, width = rgb.shape[1:]
+    out = torch.empty(
+        (num_frames, height * width * 3 // 2), dtype=torch.uint8, device=rgb.device
+    )
+    start = 0
+    for index, (offset, (red, green, blue)) in enumerate(_BT601_LIMITED_YUV):
+        # one float32 plane at a time keeps within _conversion_chunk_frames' budget
+        plane = rgb[0].float().mul_(red)
+        plane = plane.add_(rgb[1], alpha=green).add_(rgb[2], alpha=blue)
+        if index:
+            plane = torch.nn.functional.avg_pool2d(plane, 2)
+        plane = plane.add_(offset).round_().clamp_(0, 255).view(num_frames, -1)
+        out[:, start : start + plane.shape[1]] = plane
+        start += plane.shape[1]
+    return out
+
+
 def _enlarge_ffmpeg_stdin_pipe(pipe: Any) -> None:
     """Enlarge ffmpeg stdin pipe to 1 MiB on Linux to reduce pipe wakeups."""
     if pipe is None or fcntl is None:
@@ -317,6 +347,12 @@ class CudaVideoEncoder:
         audio_np = None if deferred_audio else _normalize_audio_to_numpy(audio)
         if (deferred_audio or audio_np is not None) and scipy_wavfile is None:
             return None
+        # odd sizes stay rgb24: yuv420p rounds its chroma planes up
+        yuv420p = (
+            not envs.SGLANG_DIFFUSION_DISABLE_GPU_YUV420P
+            and height % 2 == 0
+            and width % 2 == 0
+        )
 
         def write_wav(audio_np: np.ndarray) -> None:
             selected_sr = _pick_audio_sample_rate(
@@ -342,6 +378,7 @@ class CudaVideoEncoder:
                 crf=crf,
                 x264_preset=x264_preset,
                 wav_path=wav_path,
+                input_pix_fmt="yuv420p" if yuv420p else "rgb24",
             )
             chunk_frames = _conversion_chunk_frames(
                 max(1, num_frames), height, width, element_size
@@ -355,6 +392,7 @@ class CudaVideoEncoder:
                 chunk_frames=chunk_frames,
                 queued_chunks=max(1, -(-max_queued_frames // chunk_frames)),
                 wav_path=wav_path,
+                yuv420p=yuv420p,
                 write_audio=(
                     (lambda: write_wav(_normalize_audio_to_numpy(deferred_audio())))
                     if deferred_audio
@@ -377,12 +415,18 @@ class CudaVideoEncoder:
         queued_chunks: int,
         wav_path: Optional[str],
         write_audio: Optional[Callable[[], None]] = None,
+        yuv420p: bool = False,
     ):
         self.save_file_path = save_file_path
         self._command = command
         self._device = device
         self._height = height
         self._width = width
+        self._yuv420p = yuv420p
+        # one frame as ffmpeg reads it from the pipe
+        self._frame_shape = (
+            (height * width * 3 // 2,) if yuv420p else (height, width, 3)
+        )
         self._chunk_frames = chunk_frames
         self._wav_path = wav_path
         self._frames_queued = 0
@@ -436,7 +480,10 @@ class CudaVideoEncoder:
                 f"VIDEO_CHUNK frames {first}-{first + end - start} convert"
             ):
                 chunk = (frames[:, start:end] * 255).clamp_(0, 255).to(torch.uint8)
-                chunk = chunk.permute(1, 2, 3, 0).contiguous()
+                if self._yuv420p:
+                    chunk = _rgb24_to_yuv420p(chunk)
+                else:
+                    chunk = chunk.permute(1, 2, 3, 0).contiguous()
                 ready = torch.cuda.Event()
                 ready.record(stream)
             self._put((chunk, ready))
@@ -499,7 +546,7 @@ class CudaVideoEncoder:
         self._thread.join()
 
     def _pipe_frames(self) -> None:
-        frame_bytes = self._height * self._width * 3
+        frame_bytes = math.prod(self._frame_shape)
         try:
             if self._write_audio is not None:
                 self._write_audio()
@@ -512,7 +559,7 @@ class CudaVideoEncoder:
             with (
                 torch.cuda.device(self._device),
                 _acquire_cuda_video_buffer(
-                    (self._chunk_frames, self._height, self._width, 3)
+                    (self._chunk_frames, *self._frame_shape)
                 ) as (array, frames),
                 memoryview(array).cast("B") as staged,
             ):
