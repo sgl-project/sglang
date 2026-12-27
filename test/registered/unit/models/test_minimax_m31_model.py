@@ -158,13 +158,41 @@ class TestMiniMaxM31Rocm(CustomTestCase):
             proj = minimax_m3._FusedQKVIndexProj(
                 method, weight, scales, 128, [128, 128], torch.bfloat16
             )
-        self.assertFalse(proj._m31_akr_mxfp8)
+        self.assertIsNone(proj._m31_linear)
         method.process_weights_after_loading_block_quant.assert_called_once_with(proj)
         self.assertEqual(proj.weight.data_ptr(), weight.data_ptr())
         self.assertEqual(proj.weight_scale_inv.data_ptr(), scales.data_ptr())
         x = torch.zeros(1, 128, dtype=torch.bfloat16)
         self.assertIs(proj(x), method.apply.return_value)
         method.apply.assert_called_once_with(proj, x, None)
+
+    def test_prepared_projection_never_retries_a_failed_launch(self):
+        from sglang.kernels.plugin_kernels.amd import operators
+
+        method = Mock(use_mxfp8=True, convert_mxfp8_to_block=True)
+        handle = Mock(side_effect=RuntimeError("kernel failed"))
+        with (
+            patch.object(minimax_m3, "_is_gfx95_supported", True),
+            patch.object(minimax_m3, "tp4_enabled", return_value=True, create=True),
+            patch.object(
+                minimax_m3, "get_parallel", return_value=SimpleNamespace(attn_tp_size=4)
+            ),
+            patch.object(operators, "prepare", return_value=handle) as prepare,
+        ):
+            proj = minimax_m3._FusedQKVIndexProj(
+                method,
+                torch.empty(2560, 6144, device="meta", dtype=torch.float8_e4m3fn),
+                torch.empty(2560, 192, device="meta", dtype=torch.uint8),
+                6144,
+                [2304, 256],
+                torch.bfloat16,
+            )
+        self.assertEqual(prepare.call_args.args[0], "minimax_m31.mxfp8_linear")
+        handle.warm_up.assert_called_once_with()
+        with self.assertRaisesRegex(RuntimeError, "kernel failed"):
+            proj(torch.empty(1, 6144, device="meta", dtype=torch.bfloat16))
+        method.process_weights_after_loading_block_quant.assert_not_called()
+        method.apply.assert_not_called()
 
     def test_quark_pool_size_matches_storage(self):
         """Budget all three packed streams, including index K, on each TP4 rank."""
@@ -334,7 +362,8 @@ class TestMiniMaxM31Forward(CustomTestCase):
 
     def test_binding_next_layer_keeps_parameter_names(self):
         """Binding a layer to the next layer's norm and attention must not register
-        them as its submodules; that renames their parameters and the loader skips them."""
+        them as its submodules; that renames their parameters and the loader skips them.
+        """
         layer = object.__new__(MiniMaxM3DecoderLayer)
         nn.Module.__init__(layer)
         layer.bind_next_for_mega_moe(nn.LayerNorm(2), nn.Linear(2, 2))

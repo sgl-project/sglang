@@ -82,7 +82,7 @@ def _row_major(layer):
         and s.element_size() == 1
         and s.shape == (w.shape[0], w.shape[1] // 32)
         and layer.bias is None
-        and not getattr(layer, "_m31_akr_mxfp8", False),
+        and getattr(layer, "_m31_linear", None) is None,
         "row-major E4M3 weights with block-32 UE8M0 scales before reshuffling",
     )
     return w, s.detach().view(torch.uint8)
@@ -216,7 +216,7 @@ class Prefill:
             proj = attn._fused_qkv_index
             _require(
                 proj is not None
-                and proj._m31_akr_mxfp8
+                and proj._m31_linear is not None
                 and proj.weight.shape == (2560, 6144),
                 "packed MXFP8 QKV and index weights",
             )

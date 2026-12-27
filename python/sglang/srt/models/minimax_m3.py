@@ -278,7 +278,7 @@ class _FusedQKVIndexProj(nn.Module):
         self.logical_widths = logical_widths
         self.orig_dtype = orig_dtype
         self.input_scale = None
-        self._m31_akr_mxfp8 = False
+        self._m31_linear = None
         if weight_scale_inv is not None:
             self.register_parameter(
                 "weight_scale_inv", nn.Parameter(weight_scale_inv, requires_grad=False)
@@ -290,10 +290,10 @@ class _FusedQKVIndexProj(nn.Module):
                 and getattr(quant_method, "use_mxfp8", False)
                 and get_parallel().attn_tp_size == 4
             ):
-                from sglang.srt.models.minimax_common.amd import m31_akr_qkv
+                from sglang.srt.models.minimax_common.amd import m31_qkv
 
-                self._m31_akr_mxfp8 = m31_akr_qkv.prepare(self)
-                if self._m31_akr_mxfp8:
+                self._m31_linear = m31_qkv.prepare(self)
+                if self._m31_linear is not None:
                     return
             # The loader skips this module (see ``_qm``), so run the weight
             # post-process here instead of process_weights_after_loading.
@@ -309,10 +309,8 @@ class _FusedQKVIndexProj(nn.Module):
                 quant_method._process_mxfp8_linear_weight_scale(self)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._m31_akr_mxfp8:
-            from sglang.srt.models.minimax_common.amd import m31_akr_qkv
-
-            return m31_akr_qkv.project(self, x)
+        if self._m31_linear is not None:
+            return self._m31_linear(x)
         return self._qm.apply(self, x, None)
 
 
@@ -321,7 +319,7 @@ def prepare_minimax_m3_weights(model: nn.Module) -> None:
     tp4 = _is_gfx95_supported and tp4_enabled()
     if tp4:
         from sglang.srt.models.minimax_common.amd import (
-            m31_akr_projection,
+            m31_projection,
             minimax_m3_sp,
         )
 
@@ -332,13 +330,13 @@ def prepare_minimax_m3_weights(model: nn.Module) -> None:
         if isinstance(module, MiniMaxM3Attention):
             module.maybe_build_fused_qkv_index()
             if tp4:
-                m31_akr_projection.install_o(module)
+                m31_projection.install_o(module)
         elif (
             tp4
             and isinstance(module, MiniMaxM3DecoderLayer)
             and not module.is_layer_sparse
         ):
-            m31_akr_projection.install_dense(module.mlp)
+            m31_projection.install_dense(module.mlp)
         elif tp4 and isinstance(module, _hip.moe_cls()):
             module.prepare_mxfp4_moe()
     if tp4:
@@ -1843,7 +1841,7 @@ class MiniMaxM3Attention(nn.Module):
         if (
             _is_gfx95_supported
             and sp_qkv is None
-            and getattr(self._fused_qkv_index, "_m31_akr_mxfp8", False)
+            and getattr(self._fused_qkv_index, "_m31_linear", None) is not None
             and forward_batch.forward_mode.is_target_verify()
         ):
             from sglang.srt.models.minimax_common.amd import m31_live_adapter
@@ -2155,14 +2153,14 @@ class MiniMaxM3DecoderLayer(nn.Module):
         attn, ffn = self.stage_facts(config, layer_id)
         if self._norm_quant is not None:
             if type(self) is MiniMaxM3DecoderLayer and tp4_enabled():
-                from sglang.srt.models.minimax_common.amd.m31_akr_qkv import (
-                    AkrQkvReadout,
+                from sglang.srt.models.minimax_common.amd.m31_qkv import (
+                    MXFP8QKVReadout,
                 )
 
                 attn = dataclasses.replace(
-                    attn, read=AkrQkvReadout(attention=self.self_attn)
+                    attn, read=MXFP8QKVReadout(attention=self.self_attn)
                 )
-                from sglang.srt.models.minimax_common.amd.m31_akr_post_norm import (
+                from sglang.srt.models.minimax_common.amd.m31_post_norm import (
                     PostNormReadout,
                 )
 
@@ -2428,7 +2426,7 @@ class MiniMaxM3Model(nn.Module):
             sp = getattr(self, "_m31_sp", None)
             gathered = None
             if sp is not None and input_embeds is None:
-                from sglang.srt.models.minimax_common.amd.m31_akr_qkv import (
+                from sglang.srt.models.minimax_common.amd.m31_qkv import (
                     gather_input,
                 )
 
@@ -2737,9 +2735,9 @@ class MiniMaxM3SparseForCausalLM(MiniMaxDSparkProjection, nn.Module):
 
     def precompile_kernels_after_loading(self) -> None:
         if getattr(self.model, "_m31_sp", None) is not None:
-            from sglang.srt.models.minimax_common.amd import m31_akr_post_norm
+            from sglang.srt.models.minimax_common.amd import m31_post_norm
 
-            m31_akr_post_norm.install(self)
+            m31_post_norm.install(self)
         if _uses_push_plane_fusion():
             from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                 register_fused_all_reduce_comm,

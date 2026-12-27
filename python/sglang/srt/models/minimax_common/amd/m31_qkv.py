@@ -7,7 +7,6 @@ and add+norm producer must agree on the code layout even for partial tiles.
 
 from __future__ import annotations
 
-import functools
 import logging
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -22,54 +21,46 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.runtime_context import get_forward
 
+logger = logging.getLogger(__name__)
 
-class AkrQkvInput(NamedTuple):
+
+class MXFP8QKVInput(NamedTuple):
     codes: torch.Tensor
     scales: torch.Tensor
     # The tiled code shape can include padding. Carry the true row count.
     rows: int
 
 
-@functools.cache
-def _report(route: str):
-    logging.getLogger(__name__).info("M3.1 gfx950 MXFP8 QKV+index %s", route)
-
-
-def prepare(proj) -> bool:
-    """Run once, before converting to block FP8. No fallback after packing."""
-    w, s = proj.weight.data, proj.weight_scale_inv.data
+def prepare(proj):
+    """Let the original quantization method handle incompatible checkpoint layouts."""
+    widths = tuple(proj.logical_widths)
     if (
         proj.orig_dtype != torch.bfloat16
-        or tuple(proj.logical_widths) != (2304, 256)
-        or tuple(w.shape) != (2560, 6144)
-        or tuple(s.shape) != (2560, 192)
-        or w.dtype != torch.float8_e4m3fn
-        or s.dtype != torch.uint8
-        or not w.is_cuda
-        or w.device != s.device
-        or not w.is_contiguous()
-        or not s.is_contiguous()
+        or widths != (2304, 256)
+        or proj.weight.shape != (2560, 6144)
     ):
-        return False
-    proj._m31_linear = mono.prepare("mxfp8_linear", w, s, max_rows=32768, inplace=True)
-    proj._m31_linear.warm_up()
-    _report("packed and warmed")
-    return True
-
-
-def project(proj, x):
-    if not isinstance(x, (AkrQkvInput, torch.Tensor)):
-        raise ValueError("M3.1 MXFP8 QKV expects BF16 or its own packed codes")
-    _report(
-        "consuming fused Gemma norm codes"
-        if isinstance(x, AkrQkvInput)
-        else "consuming BF16"
+        logger.warning_once(
+            "Keeping the checkpoint QKV method for dtype=%s, widths=%s, weight=%s",
+            proj.orig_dtype,
+            widths,
+            tuple(proj.weight.shape),
+        )
+        return None
+    # This is the last point at which the unmodified checkpoint is available.
+    linear = mono.optional(
+        "mxfp8_linear",
+        proj.weight.data,
+        proj.weight_scale_inv.data,
+        max_rows=32768,
+        inplace=True,
     )
-    return proj._m31_linear(x)
+    if linear is not None:
+        linear.warm_up()
+    return linear
 
 
 @dataclass(frozen=True)
-class AkrQkvReadout(NormQuantReadout):
+class MXFP8QKVReadout(NormQuantReadout):
     """Preserve the regular readout when no compatible add can be fused."""
 
     attention: object = None
@@ -85,7 +76,7 @@ class AkrQkvReadout(NormQuantReadout):
     ):
         proj = self.attention._fused_qkv_index
         if (
-            getattr(proj, "_m31_akr_mxfp8", False)
+            getattr(proj, "_m31_linear", None) is not None
             and not quant_format
             and update.is_plain_add
             and residual is not None
@@ -98,7 +89,7 @@ class AkrQkvReadout(NormQuantReadout):
             )
             if result is not None:
                 q, scales, res = result
-                return AkrQkvInput(q, scales, hidden_states.shape[0]), res
+                return MXFP8QKVInput(q, scales, hidden_states.shape[0]), res
         return super().update_and_read(
             update, hidden_states, residual, norm, quant_format, post_residual_addition
         )
@@ -120,9 +111,8 @@ def gather_input(model, input_ids, batch):
         or is_in_breakable_cuda_graph()
         or get_forward().sp_active
         or getattr(model.layers[0], "_is_layer_to_capture", False)
-        or not getattr(
-            model.layers[0].self_attn._fused_qkv_index, "_m31_akr_mxfp8", False
-        )
+        or getattr(model.layers[0].self_attn._fused_qkv_index, "_m31_linear", None)
+        is None
     ):
         return None
     first = model.layers[0]
@@ -133,4 +123,4 @@ def gather_input(model, input_ids, batch):
         norm.variance_epsilon,
         first.self_attn._fused_qkv_index._m31_linear,
     )
-    return AkrQkvInput(codes, scales, rows), residual
+    return MXFP8QKVInput(codes, scales, rows), residual

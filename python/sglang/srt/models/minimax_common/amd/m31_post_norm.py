@@ -89,11 +89,11 @@ def _supported(p):
 
 def _check_layers(model, device):
     """Validate every adjacent pair before replacing either TP reduction."""
-    from .m31_akr_projection import AkrProjection
+    from .m31_projection import MXFP8Projection
 
     def packed(proj):
         return (
-            isinstance(proj.quant_method, AkrProjection)
+            isinstance(proj.quant_method, MXFP8Projection)
             and proj.quant_method.linear is not None
         )
 
@@ -137,7 +137,7 @@ def _check_layers(model, device):
         if attn is not None:
             qkv = attn._fused_qkv_index
             if not (
-                getattr(qkv, "_m31_akr_mxfp8", False)
+                getattr(qkv, "_m31_linear", None) is not None
                 and qkv.weight.device == device
                 and qkv.weight.shape == (2560, 6144)
                 and qkv.weight.dtype == torch.float8_e4m3fn
@@ -186,9 +186,9 @@ def _ffn_and_read(decoder, layer, x, batch, owned_residual=False):
         owned_residual=owned_residual,
     )
     if attn is not None:
-        from .m31_akr_qkv import AkrQkvInput
+        from .m31_qkv import MXFP8QKVInput
 
-        out = AkrQkvInput(*out, x.shape[0])
+        out = MXFP8QKVInput(*out, x.shape[0])
     return out, updated
 
 
