@@ -172,7 +172,7 @@ def _rowwise_scaled_mm_supported() -> bool:
 
 
 def on_hipblaslt(m: int, n: int, k: int) -> bool:
-    """Whether an [N, K] weight's GEMM at M rows runs on hipBLASLt when the caller enables it (else on CK)."""
+    """Whether an [N, K] weight's GEMM at M rows runs on hipBLASLt."""
     return m in HIPBLASLT_ROWS.get((n, k), ()) and _rowwise_scaled_mm_supported()
 
 
@@ -202,12 +202,12 @@ def fp8_prefill_gemm(
     xq: torch.Tensor,
     xs: torch.Tensor,
     fp8_weight,
-    hipblaslt: bool = False,
+    *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``(xq * xs[:, None]) @ (wq * ws[:, None]).T`` in BF16: activation scales [M], channel scales [N], both FP32.
     A ``preshuffle_weight`` runs aiter's FlyDSL preshuffle kernel with its launch, into ``out`` (a row block of a
-    preallocated output) when given; otherwise, with ``hipblaslt``, hipBLASLt's row-wise FP8 GEMM where
+    preallocated output) when given; otherwise, hipBLASLt's row-wise FP8 GEMM where
     ``on_hipblaslt``, else aiter's CK a8w8 GEMM."""
     if len(fp8_weight) == 3:
         wq, ws, (tile_m, tile_n, tile_k, async_copy, waves_per_eu, lds_stage) = (
@@ -234,7 +234,7 @@ def fp8_prefill_gemm(
         return out
     assert out is None
     wq, ws = fp8_weight
-    if hipblaslt and on_hipblaslt(xq.shape[0], *wq.shape):
+    if on_hipblaslt(xq.shape[0], *wq.shape):
         return torch._scaled_mm(
             xq, wq.t(), xs.view(-1, 1), ws.view(1, -1), out_dtype=torch.bfloat16
         )
@@ -243,16 +243,14 @@ def fp8_prefill_gemm(
     )
 
 
-def fp8_prefill_gemm_into(
-    out: torch.Tensor, xq, xs, fp8_weight, hipblaslt: bool = False
-) -> None:
+def fp8_prefill_gemm_into(out: torch.Tensor, xq, xs, fp8_weight) -> None:
     """``fp8_prefill_gemm`` written into ``out``, a row block of a preallocated output (CK runs without split-K: no
     tuned config for these shapes)."""
     if len(fp8_weight) == 3:
         fp8_prefill_gemm(xq, xs, fp8_weight, out=out)
         return
     wq, ws = fp8_weight
-    if hipblaslt and on_hipblaslt(xq.shape[0], *wq.shape):
+    if on_hipblaslt(xq.shape[0], *wq.shape):
         torch._scaled_mm(
             xq,
             wq.t(),
@@ -281,4 +279,4 @@ def warm_hipblaslt_widths(fp8_weights) -> None:
             if on_hipblaslt(m, n, k):
                 xq = torch.zeros((m, k), device=weight[0].device, dtype=F8)
                 xs = torch.ones(m, device=xq.device, dtype=torch.float32)
-                fp8_prefill_gemm(xq, xs, weight, hipblaslt=True)
+                fp8_prefill_gemm(xq, xs, weight)

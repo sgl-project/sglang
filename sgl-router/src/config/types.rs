@@ -204,18 +204,21 @@ pub enum DecodePolicyKind {
 /// which in PD mode is every decode rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum DpRankPolicy {
-    /// The rank with the fewest requests this router has in flight on it.
+    /// Fewest local in-flight requests. For PD decode with fresh reports from
+    /// all ranks, scan every rank and minimize reported requests plus
+    /// replica-scaled unreported dispatches minus local completions, with a
+    /// replica-staggered tie-break.
     #[default]
     #[value(name = "least_in_flight")]
     LeastInFlight,
-    /// The worker's ranks in turn.
+    /// The worker's ranks in turn from a random starting rank.
     #[value(name = "round_robin")]
     RoundRobin,
     /// The rank expected to hold the fewest KV tokens by the engine's
     /// `--load-publish-endpoint` feed: tokens in use plus queued, with every
     /// request the rank holds charged a typical request's KV. Ties,
     /// and a worker without a fresh reading for every rank, fall back to
-    /// `least_in_flight`.
+    /// local in-flight counts.
     #[value(name = "least_tokens")]
     LeastTokens,
 }
@@ -697,6 +700,8 @@ pub enum BalancedBy {
     PrefillTokens,
     /// Engine-reported running requests.
     RunningRequests,
+    /// Estimated prefill queue time in milliseconds. Requires fresh estimates.
+    QueueMs,
 }
 
 impl BalancedBy {
@@ -705,6 +710,7 @@ impl BalancedBy {
         match self {
             Self::PrefillTokens => 1_024,
             Self::RunningRequests => 4,
+            Self::QueueMs => 1_500,
         }
     }
 }
@@ -733,6 +739,16 @@ pub struct AffinityConfig {
     pub stable_pair: bool,
     pub mode: AffinityMode,
     pub balanced_by: BalancedBy,
+    /// Reorg balanced affinity: move a request off its prefix owner only when
+    /// the owner's load exceeds `load_factor` times the alternative's.
+    ///
+    /// With [`BalancedBy::PrefillTokens`] each side also carries this request's
+    /// own uncached tokens, which on the alternative is the whole prompt, so the
+    /// bar is roughly `load_factor * (alternative_waiting + prompt_tokens)` and
+    /// scales with prompt length, as does the cost of a wrong move: one full
+    /// re-prefill. The alternative comes from power-of-two, already the lighter
+    /// of two samples, so a low factor fires on ordinary variance rather than on
+    /// a hotspot. Tuning guidance lives in the DP/DPA router guide.
     pub load_factor: f64,
     /// `None` uses [`BalancedBy::default_gap`]; read through [`Self::load_gap`].
     pub load_gap: Option<u64>,
@@ -771,6 +787,16 @@ pub struct AffinityConfig {
     /// request without one uses every prefill worker whose bucket admits its
     /// context.
     pub route_by_uncached_tokens: bool,
+    /// This replica's 0-based position among `replica_count` identically
+    /// configured router replicas. With both set, cold prefill dispatch reads
+    /// only Router-local in-flight load and breaks ties with a rotating cursor
+    /// offset by `replica_index * pool_len / replica_count` over a URL-stable
+    /// order, so independent replicas stripe a cold burst deterministically
+    /// instead of colliding on the same workers.
+    pub replica_index: Option<usize>,
+    /// See `replica_index`; `None` on either falls back to peer-discovered
+    /// replica coordinates when available, else keeps the sampled fallback.
+    pub replica_count: Option<usize>,
 }
 
 impl Default for AffinityConfig {
@@ -782,7 +808,7 @@ impl Default for AffinityConfig {
             stable_pair: false,
             mode: AffinityMode::Soft,
             balanced_by: BalancedBy::PrefillTokens,
-            load_factor: 2.0,
+            load_factor: 4.0,
             load_gap: None,
             session_affinity_mode: SessionAffinityMode::Bucket,
             pressure_guard: true,
@@ -800,6 +826,8 @@ impl Default for AffinityConfig {
             saturation_queue_floor: None,
             min_load_choices: DEFAULT_MIN_LOAD_CHOICES,
             route_by_uncached_tokens: false,
+            replica_index: None,
+            replica_count: None,
         }
     }
 }
@@ -808,6 +836,24 @@ impl AffinityConfig {
     /// Balanced-mode minimum difference, in the `balanced_by` metric's unit.
     pub fn load_gap(&self) -> u64 {
         self.load_gap.unwrap_or(self.balanced_by.default_gap())
+    }
+
+    /// Whether a prefix match of `matched_tokens` against a prompt of
+    /// `input_tokens` passes the cache-affinity hit thresholds. A match backed
+    /// by a remembered media placement (`remembered`) is exempt from the
+    /// absolute token floor, which counts routing tokens and none of the image
+    /// KV and vision encoding the placement stands for; the ratio floor still
+    /// applies.
+    pub fn is_cache_hit(&self, input_tokens: u64, matched_tokens: u64, remembered: bool) -> bool {
+        let ratio = matched_tokens as f64 / input_tokens.max(1) as f64;
+        matched_tokens > 0
+            && (remembered
+                || self
+                    .cache_affinity_min_matched_tokens
+                    .is_none_or(|min| matched_tokens >= min))
+            && self
+                .cache_affinity_min_match_ratio
+                .is_none_or(|min| ratio >= min)
     }
 }
 
@@ -967,6 +1013,20 @@ pub enum ConfigError {
          leave the decode pool empty. The two selectors must differ."
     )]
     IdenticalPdSelectors,
+    #[error(
+        "discovery.k8s: `{selector}_selector` requires label `{key}` to equal two \
+         different values at once — equality terms are ANDed, so it can never match \
+         an EndpointSlice and the {selector} pool would stay empty. Remove or fix \
+         the conflicting term."
+    )]
+    UnsatisfiablePdSelector { selector: &'static str, key: String },
+    #[error(
+        "discovery.k8s: `prefill_selector`'s equality terms are a subset of \
+         `decode_selector`'s, so every slice matching decode also matches prefill — \
+         classify_mode checks prefill first, and the decode pool would stay empty. \
+         Add a term to `prefill_selector` that decode slices do not carry."
+    )]
+    PrefillSelectorCoversDecode,
 }
 
 /// An empty selector matches every slice, which is invalid for a PD role.
@@ -975,7 +1035,7 @@ pub(crate) fn is_selector_empty(selector: &str) -> bool {
 }
 
 /// Normalize validated equality terms for comparison, matching runtime whitespace
-/// and `=`/`==` handling. Term order does not affect matching.
+/// and `=`/`==` handling. Term order and repetition do not affect matching.
 fn canonical_selector(selector: &str) -> Vec<(&str, &str)> {
     let mut terms: Vec<_> = selector
         .split(',')
@@ -990,7 +1050,15 @@ fn canonical_selector(selector: &str) -> Vec<(&str, &str)> {
         })
         .collect();
     terms.sort_unstable();
+    terms.dedup();
     terms
+}
+
+/// A key demanded at two different values can never match: equality terms are
+/// ANDed at runtime. Takes `canonical_selector` output; sorted and deduped, a
+/// repeated key sits adjacent and only with differing values.
+fn conflicting_key<'a>(terms: &[(&'a str, &'a str)]) -> Option<&'a str> {
+    terms.windows(2).find(|w| w[0].0 == w[1].0).map(|w| w[0].0)
 }
 
 /// Check the equality-only grammar supported by client-side PD matching.
@@ -1052,9 +1120,27 @@ pub fn resolve_mode(
                     return Err(ConfigError::EmptyPdSelector { selector });
                 }
             }
+            let prefill_terms = canonical_selector(prefill);
+            let decode_terms = canonical_selector(decode);
+            for (selector, terms) in [("prefill", &prefill_terms), ("decode", &decode_terms)] {
+                if let Some(key) = conflicting_key(terms) {
+                    return Err(ConfigError::UnsatisfiablePdSelector {
+                        selector,
+                        key: key.to_string(),
+                    });
+                }
+            }
             // Prefill wins when both selectors match, leaving decode empty.
-            if canonical_selector(prefill) == canonical_selector(decode) {
+            if prefill_terms == decode_terms {
                 return Err(ConfigError::IdenticalPdSelectors);
+            }
+            // Fewer terms match more slices, so prefill terms being a subset of
+            // decode's means every decode match is also a prefill match.
+            if prefill_terms
+                .iter()
+                .all(|t| decode_terms.binary_search(t).is_ok())
+            {
+                return Err(ConfigError::PrefillSelectorCoversDecode);
             }
             Ok(K8sDiscoveryMode::PdDisaggregation {
                 prefill_selector: prefill.to_string(),
@@ -1313,6 +1399,92 @@ mod k8s_discovery_config_tests {
         assert!(
             matches!(err, ConfigError::IdenticalPdSelectors),
             "expected IdenticalPdSelectors, got {err:?}",
+        );
+    }
+
+    #[test]
+    fn mode_pd_rejects_identical_selectors_with_repeated_terms() {
+        let err = resolve_mode(
+            None,
+            Some("app=sglang,role=prefill,app==sglang"),
+            Some("app=sglang,role=prefill"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::IdenticalPdSelectors),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn mode_pd_rejects_prefill_selector_covering_decode() {
+        // Prefill's terms are a strict subset of decode's: every decode slice
+        // also matches prefill and is classified Prefill, starving decode.
+        let err =
+            resolve_mode(None, Some("app=sglang"), Some("app=sglang,role=decode")).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::PrefillSelectorCoversDecode),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn mode_pd_rejects_covering_prefill_despite_alias_and_whitespace() {
+        let err = resolve_mode(
+            None,
+            Some(" app == sglang "),
+            Some("app=sglang, role=decode"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::PrefillSelectorCoversDecode),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn mode_pd_accepts_decode_selector_subset_of_prefill() {
+        // The reverse direction works: prefill-labeled slices are taken first,
+        // and slices matching only the broader decode selector reach Decode.
+        let m = resolve_mode(None, Some("app=sglang,role=prefill"), Some("app=sglang"))
+            .expect("decode subset of prefill is a working config");
+        assert_eq!(
+            m,
+            K8sDiscoveryMode::PdDisaggregation {
+                prefill_selector: "app=sglang,role=prefill".to_string(),
+                decode_selector: "app=sglang".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn mode_pd_rejects_unsatisfiable_prefill_selector() {
+        // app=a AND app=b can never hold, so the prefill pool would stay empty.
+        let err = resolve_mode(None, Some("app=a,app=b"), Some("app=a")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::UnsatisfiablePdSelector {
+                    selector: "prefill",
+                    ref key,
+                } if key == "app"
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn mode_pd_rejects_unsatisfiable_decode_selector() {
+        let err = resolve_mode(None, Some("zone=east"), Some("app=a,app=b")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::UnsatisfiablePdSelector {
+                    selector: "decode",
+                    ref key,
+                } if key == "app"
+            ),
+            "got {err:?}"
         );
     }
 

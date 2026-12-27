@@ -124,7 +124,7 @@ fastokens = [
 
 # Monokernels for gfx950 (--enable-amd-monokernel); the ROCm image checks out this pin too.
 monokernels_hip = [
-  "sgl-amd-mono @ git+https://github.com/sgl-project/sgl-amd-mono.git@db7d660600d631c1c8870a698f878ee071b9dd78",
+  "sgl-amd-mono @ git+https://github.com/sgl-project/sgl-amd-mono.git@454c36b3e3bc1923fe68bd9db7b27e1e3550e7ab",
 ]
 
 # HIP (Heterogeneous-computing Interface for Portability) for AMD
@@ -178,10 +178,12 @@ srt_hpu = ["sglang[runtime_common]"]
 
 # https://docs.sglang.io/hardware-platforms/sail
 srt_sail = [
+  "apache-tvm-ffi==0.1.11",
   "deep_gemm>=1.1.0",
   "flash-attn",
   "flashinfer-python",
   "flash-mla",
+  "pla",
   "sailify==1.0.0",
   "sglang[runtime_common]",
   "torch",

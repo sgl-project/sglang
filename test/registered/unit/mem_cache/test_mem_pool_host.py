@@ -9,14 +9,12 @@ import unittest.mock
 from functools import partial
 from types import SimpleNamespace
 
-import msgspec
 import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyBufferInfo,
     IndexKeyLayout,
-    MambaStateBufferInfo,
     MLABufferInfo,
     MLASplitBuffers,
 )
@@ -34,7 +32,6 @@ from sglang.srt.mem_cache.memory_pool_host import (
     LogicalHostPool,
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry, base, common
-from sglang.srt.mem_cache.pool_host import mamba as mamba_pool_host
 from sglang.srt.mem_cache.pool_host.dsa import (
     DSAIndexerPoolHost,
 )
@@ -1034,6 +1031,42 @@ class TestHostPoolGroup(CustomTestCase):
         self.assertEqual(group.available_size(PoolName.KV), 0)
         self.assertEqual(group.available_size(PoolName.MAMBA), 0)
 
+    def test_alloc_reclaims_shortfall_instead_of_full_need_size(self):
+        """Reclaim only the slot shortfall on a partially free host pool."""
+        group = self._group(kv=4, swa=4)
+        held = group.alloc(3, pool=PoolName.SWA)
+        self.assertEqual(group.available_size(PoolName.SWA), 1)
+
+        reclaimed: list[int] = []
+
+        def reclaim(count: int) -> int:
+            reclaimed.append(count)
+            return group.free(held[:count], pool=PoolName.SWA)
+
+        allocated = group.alloc(3, pool=PoolName.SWA, reclaim=reclaim)
+        self.assertIsNotNone(allocated)
+        self.assertEqual(reclaimed, [2])
+        self.assertEqual(group.available_size(PoolName.SWA), 0)
+
+        # Sharded pools can fail alloc() with free slots elsewhere;
+        # fall back to need_size when shortfall is non-positive.
+        group_sharded = self._group(kv=4, swa=4)
+        fallback_reclaimed: list[int] = []
+        swa_pool = group_sharded.get_pool(PoolName.SWA)
+        real_alloc = swa_pool.alloc
+        attempts = [0]
+
+        def fail_once(size: int):
+            attempts[0] += 1
+            return None if attempts[0] == 1 else real_alloc(size)
+
+        with unittest.mock.patch.object(swa_pool, "alloc", side_effect=fail_once):
+            allocated = group_sharded.alloc(
+                2, pool=PoolName.SWA, reclaim=fallback_reclaimed.append
+            )
+        self.assertIsNotNone(allocated)
+        self.assertEqual(fallback_reclaimed, [2])
+
     def test_write_rolls_back_unsubmitted_pools_on_side_allocation_failure(self):
         from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
             HybridCacheController,
@@ -1142,6 +1175,7 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
         pool = object.__new__(DSATokenToKVPool)
         pool.__dict__.update(
             layer_num=5,
+            skip_kv_layers=[False] * 5,
             device="cpu",
             layer_shard_enabled=False,
             store_dtype=torch.bfloat16,
@@ -1295,6 +1329,44 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
             torch.testing.assert_close(pool.kv_buffer[layer], expected)
         self.assertEqual(pool.kv_buffer[1].shape[0], 0)
         pool.index_key_cache.move.assert_called_once_with(tgt, src)
+
+    def test_kv_sharing_compacts_mla_and_indexer_layers(self):
+        pool = self._stub()
+        for i in (2, 4):
+            pool.skip_kv_layers[i] = True
+            pool.kv_buffer[i] = pool.kv_buffer[i][:0]
+            pool.data_ptrs[i] = 0
+        for i in (1, 3):
+            pool.skip_topk_layers[i] = True
+            pool.index_key_cache.buffer[i] = pool.index_key_cache.buffer[i][:0]
+
+        kv, indexer = pool.get_device_pool_infos()
+        self.assertEqual(kv.layer_ids, (0, 1, 3))
+        self.assertEqual(indexer.layer_ids, (0, 2, 4))
+        self.assertEqual(
+            kv.buffer_info.data_ptrs.tolist(),
+            [pool.kv_buffer[i].data_ptr() for i in kv.layer_ids],
+        )
+
+        kwargs = dict(
+            host_to_device_ratio=2,
+            host_size=0,
+            page_size=pool.page_size,
+            layout="layer_first",
+            pin_memory=False,
+            device="cpu",
+            device_capacity_tokens=pool.size,
+            start_layer=pool.start_layer,
+            end_layer=pool.end_layer,
+        )
+        with self.assertRaisesRegex(ValueError, "target_layer_num=3"):
+            MLATokenToKVPoolHost(
+                kv.buffer_info, target_layer_num=pool.layer_num, **kwargs
+            )
+
+        host = MLATokenToKVPoolHost(kv.buffer_info, target_layer_num=3, **kwargs)
+        self.addCleanup(host.destroy)
+        self.assertEqual(host.layer_num, 3)
 
 
 class TestHostPagePadding(CustomTestCase):
@@ -1496,7 +1568,7 @@ class TestHostPagePadding(CustomTestCase):
 
 
 class TestMLAKvSplitMappingLengths(CustomTestCase):
-    """Exercise split MLA host allocation, storage metadata, and transfer views."""
+    """Exercise split MLA host allocation and storage metadata."""
 
     @staticmethod
     def _pool(
@@ -1505,8 +1577,6 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
         index_page_size=16,
         packed_int8=False,
         layout="page_first_kv_split",
-        draft_indexer_pools=0,
-        draft_index_page_size=None,
     ):
         layer_num = 3
         kv_dtype = torch.int8 if packed_int8 else torch.bfloat16
@@ -1539,50 +1609,8 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
             device=torch.device("cpu"),
             packed_fp8=packed_fp8 or packed_int8,
         )
-        drafts = ()
-        if draft_indexer_pools:
-            native = msgspec.structs.replace(
-                info.buffers,
-                k=torch.empty((3, 5, 16, 1, 512), dtype=torch.bfloat16),
-                v=torch.empty((3, 5, 16, 1, 64), dtype=torch.bfloat16),
-                index_k=torch.empty(
-                    (2, 5, index_page_size, 1, 128), dtype=torch.bfloat16
-                ),
-                index_scales=torch.empty(
-                    (2, 5, index_page_size, 1), dtype=torch.float32
-                ),
-                index_layer_indices=(0, 2),
-            )
-            draft = msgspec.structs.replace(
-                native,
-                k=native.k[:1].clone(),
-                v=native.v[:1].clone(),
-                index_k=torch.empty(
-                    (1, 5, draft_index_page_size or index_page_size, 1, 128),
-                    dtype=torch.bfloat16,
-                ),
-                index_scales=torch.empty(
-                    (1, 5, draft_index_page_size or index_page_size, 1),
-                    dtype=torch.float32,
-                ),
-                index_layer_indices=(0,),
-            )
-            info = msgspec.structs.replace(
-                info, buffers=native, native_buffers=lambda: native
-            )
-            drafts = tuple(
-                msgspec.structs.replace(
-                    info,
-                    buffers=draft,
-                    native_buffers=lambda: draft,
-                    layer_indices=(0,),
-                    device_layer_num=1,
-                )
-                for _ in range(draft_indexer_pools)
-            )
         return MLATokenToKVPoolHost(
             info,
-            draft_buffer_infos=drafts,
             host_to_device_ratio=0,
             host_size=0,
             page_size=16,
@@ -1594,136 +1622,6 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
             target_layer_num=layer_num,
             host_token_capacity=80,
         )
-
-    def test_npu_draft_indexer_transfer_bindings(self):
-        module = "sglang.srt.mem_cache.pool_host.mla"
-        indices = torch.arange(16, 32)
-        for layout, host_axis, backup_op, load_op in (
-            (
-                "page_first_kv_split",
-                1,
-                "transfer_kv_all_layer_kv_split_lf_pf",
-                "transfer_kv_per_layer_kv_split_pf_lf",
-            ),
-            (
-                "layer_first_kv_split",
-                0,
-                "transfer_kv_all_layer_kv_split",
-                "transfer_kv_per_layer_kv_split",
-            ),
-        ):
-            for index_page_size in (16, 4):
-                with self.subTest(layout=layout, index_page_size=index_page_size):
-                    pool = self._pool(
-                        layout=layout,
-                        index_page_size=index_page_size,
-                        draft_indexer_pools=1,
-                    )
-                    self.addCleanup(pool.destroy)
-                    pool._init_npu_transfer_bindings()
-                    draft = pool._native_infos[1].buffers
-                    _, _, _, draft_key, draft_scale, _ = pool._npu_pool_bindings[1]
-                    draft_host = (draft_key, draft_scale)
-                    _, _, _, target_key, target_scale, _ = pool._npu_pool_bindings[0]
-                    target_buffers = (target_key, target_scale)
-                    self.assertEqual(
-                        pool.get_mapping_lengths(),
-                        [pool.k_buffer.nbytes, pool.v_buffer.nbytes]
-                        + [
-                            target.nbytes + draft_buffer.nbytes
-                            for target, draft_buffer in zip(target_buffers, draft_host)
-                        ],
-                    )
-                    self.assertEqual(pool.index_k_buffer.shape[host_axis], 3)
-                    self.assertEqual(pool.index_k_scale_buffer.shape[host_axis], 3)
-                    self.assertEqual(target_key.shape[host_axis], 2)
-                    self.assertEqual(target_scale.shape[host_axis], 2)
-                    pointers, sizes = pool.get_page_buffer_meta(indices)
-                    storage_buffers = pool.get_hybrid_pool_buffer()
-                    if host_axis == 1:
-                        storage_pages = [buf[1] for buf in storage_buffers]
-                    else:
-                        storage_pages = [
-                            layer[1] for buf in storage_buffers for layer in buf
-                        ]
-                    self.assertEqual(
-                        pointers, [page.data_ptr() for page in storage_pages]
-                    )
-                    self.assertEqual(sizes, [page.nbytes for page in storage_pages])
-                    self.assertEqual(
-                        sum(sizes), sum(pool.get_mapping_lengths()) // pool.page_num
-                    )
-                    with (
-                        unittest.mock.patch(
-                            f"{module}.{backup_op}", create=True
-                        ) as backup,
-                        unittest.mock.patch(f"{module}.{load_op}", create=True) as load,
-                    ):
-                        pool.backup_from_device_all_layer(
-                            None, indices, indices, "kernel_ascend"
-                        )
-                        copies_per_pool = 1 if index_page_size == pool.page_size else 2
-                        self.assertEqual(backup.call_count, 2 * copies_per_pool)
-                        unsharded_args = backup.call_args.kwargs
-                        backup.reset_mock()
-                        pool._layer_shard_enabled = True
-                        pool.backup_from_device_all_layer(
-                            None, indices, indices, "kernel_ascend"
-                        )
-                        self.assertEqual(backup.call_count, 2 * copies_per_pool)
-                        pool.load_to_device_per_layer(
-                            None, indices, indices, 3, "kernel_ascend", is_draft=True
-                        )
-                        self.assertEqual(load.call_count, copies_per_pool)
-                        key = "index_k" if copies_per_pool == 1 else "k"
-                        for args in (
-                            unsharded_args,
-                            backup.call_args.kwargs,
-                            load.call_args.kwargs,
-                        ):
-                            self.assertEqual(args["page_size"], index_page_size)
-                            self.assertEqual(
-                                args[f"device_{key}"].data_ptr(),
-                                draft.index_k.data_ptr(),
-                            )
-                            self.assertEqual(
-                                args[f"host_{key}"].data_ptr(), draft_host[0].data_ptr()
-                            )
-                            self.assertEqual(
-                                args["host_index_k_scale"].data_ptr(),
-                                draft_host[1].data_ptr(),
-                            )
-
-    def test_npu_draft_indexers_share_host_allocations(self):
-        for layout in ("page_first_kv_split", "layer_first_kv_split"):
-            with self.subTest(layout=layout):
-                with self.assertRaisesRegex(ValueError, "differs from the target"):
-                    self._pool(
-                        layout=layout, draft_indexer_pools=1, draft_index_page_size=4
-                    )
-
-                pool = self._pool(layout=layout, draft_indexer_pools=2)
-                self.addCleanup(pool.destroy)
-                pool._init_npu_transfer_bindings()
-                shared_buffers = (pool.index_k_buffer, pool.index_k_scale_buffer)
-                _, _, _, first_key, first_scale, _ = pool._npu_pool_bindings[1]
-                _, _, _, second_key, second_scale, _ = pool._npu_pool_bindings[2]
-                self.assertEqual(
-                    pool.get_mapping_lengths(),
-                    [pool.k_buffer.nbytes, pool.v_buffer.nbytes]
-                    + [buffer.nbytes for buffer in shared_buffers],
-                )
-                for shared, first_draft, second_draft in zip(
-                    shared_buffers, (first_key, first_scale), (second_key, second_scale)
-                ):
-                    storage_ptr = shared.untyped_storage().data_ptr()
-                    self.assertEqual(
-                        first_draft.untyped_storage().data_ptr(), storage_ptr
-                    )
-                    self.assertEqual(
-                        second_draft.untyped_storage().data_ptr(), storage_ptr
-                    )
-                    self.assertNotEqual(first_draft.data_ptr(), second_draft.data_ptr())
 
     def test_kv_split_books_each_buffer_as_its_own_mapping(self):
         rows = 5 * 16
@@ -1874,97 +1772,6 @@ class TestStridedStateDetection(CustomTestCase):
         raw = torch.zeros(num_slots * envelope)
         view = torch.as_strided(raw, size=(num_slots, per_slot), stride=(envelope, 1))
         self.assertTrue(MambaPoolHost._slots_are_strided(view))
-
-
-def _mamba_state(layers, slots, strided=False):
-    if strided:
-        # Slot views into a wider envelope, as unified memory lays them out.
-        return MambaStateBufferInfo(
-            temporal=torch.randn(layers, slots, 2, 6)[..., :3],
-            conv=(torch.randn(layers, slots, 4, 10)[..., :5],),
-        )
-    return MambaStateBufferInfo(
-        temporal=torch.randn(layers, slots, 2, 3),
-        conv=(torch.randn(layers, slots, 4, 5),),
-    )
-
-
-class TestMambaXpuBackupDispatch(CustomTestCase):
-    """On XPU, transfer_kv_mamba_lf_pf takes one layer-first source tensor."""
-
-    SLOTS = 6
-
-    def _backup(self, mtp_draft_buffer_infos, strided=False, chunk_bytes=None):
-        target = _mamba_state(layers=2, slots=self.SLOTS, strided=strided)
-        host = MambaPoolHost(
-            target,
-            host_to_device_ratio=2,
-            host_size=0,
-            device_capacity=self.SLOTS,
-            layout="page_first",
-            pin_memory=False,
-            mtp_draft_buffer_infos=mtp_draft_buffer_infos,
-        )
-        sources = []
-
-        def lf_pf(*, src_layers, dst, src_indices, dst_indices, **_):
-            # Reference semantics: dst[dst_i, layer, 0] = src_layers[layer][src_i].
-            self.assertIsInstance(src_layers, torch.Tensor)
-            sources.append(src_layers)
-            for layer in range(src_layers.shape[0]):
-                dst[dst_indices, layer, 0] = src_layers[layer][src_indices]
-
-        device_indices = torch.tensor([4, 1, 3])
-        host_indices = torch.tensor([0, 5, 2])
-        with (
-            unittest.mock.patch.object(mamba_pool_host, "_use_xpu_mamba_ops", True),
-            unittest.mock.patch.object(
-                mamba_pool_host,
-                "_XPU_STACK_CHUNK_BYTES",
-                chunk_bytes or mamba_pool_host._XPU_STACK_CHUNK_BYTES,
-            ),
-            unittest.mock.patch.object(
-                mamba_pool_host, "transfer_kv_mamba_lf_pf", lf_pf, create=True
-            ),
-        ):
-            host.backup_from_device_all_layer(
-                None, host_indices, device_indices, "kernel"
-            )
-        try:
-            layers = (target, *mtp_draft_buffer_infos)
-            device_temporal = torch.cat([info.temporal for info in layers])
-            device_conv = torch.cat([info.conv[0] for info in layers])
-            for host_buf, device_buf in (
-                (host.temporal_buffer, device_temporal),
-                (host.conv_buffer[0], device_conv),
-            ):
-                for layer in range(device_buf.shape[0]):
-                    torch.testing.assert_close(
-                        host_buf[host_indices, layer, 0],
-                        device_buf[layer][device_indices],
-                    )
-        finally:
-            host.destroy()
-        return target, sources
-
-    def test_mtp_draft_layers_are_stacked(self):
-        # Draft layers are separate allocations, so src_layers arrives as a list.
-        _, sources = self._backup((_mamba_state(layers=1, slots=self.SLOTS),))
-        self.assertEqual([tuple(s.shape[:2]) for s in sources], [(3, 3), (3, 3)])
-
-    def test_mtp_draft_layers_with_strided_slots(self):
-        # The strided-slot fallback reads `src_layers.device`, so the draft list
-        # must already be one tensor when it runs.
-        draft = _mamba_state(layers=1, slots=self.SLOTS, strided=True)
-        _, sources = self._backup((draft,), strided=True)
-        self.assertEqual([tuple(s.shape[:2]) for s in sources], [(3, 3), (3, 3)])
-
-    def test_each_chunk_keeps_its_src_and_dst_slots_paired(self):
-        # A 1-byte cap gives one slot per chunk, so a src/dst slice mismatch
-        # across chunks lands state in the wrong host slot.
-        draft = _mamba_state(layers=1, slots=self.SLOTS)
-        _, sources = self._backup((draft,), chunk_bytes=1)
-        self.assertEqual([tuple(s.shape[:2]) for s in sources], [(3, 1)] * 6)
 
 
 if __name__ == "__main__":

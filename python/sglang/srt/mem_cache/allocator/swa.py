@@ -300,6 +300,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def size_full(self):
         return self._size_full
 
+    @property
+    def sub_allocators(self) -> tuple:
+        return (self.full_attn_allocator, self.swa_attn_allocator)
+
     def debug_print(self) -> str:
         msg = ""
         msg += f"#swa-available-size: {self.swa_available_size()}, "
@@ -776,7 +780,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.swa_free_group = []
         self.swa_page_ids_group = []
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         return self._kvcache.get_cpu_copy(
             indices,
             mamba_indices=mamba_indices,

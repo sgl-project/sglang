@@ -857,6 +857,11 @@ class TboForwardBatchPreparer:
                 token_ids_logprobs=None,
                 extend_input_logprob_token_ids_gpu=None,
                 next_token_logits_buffer=None,
+                # The parent initializes recurrent state once before the children run.
+                mamba_cow_rows=(),
+                mamba_cow_src_indices=None,
+                mamba_cow_dst_indices=None,
+                mamba_clear_indices=None,
                 # The aux packer runs in the parent model forward, not per child.
                 aux_hidden_states_buffer=None,
                 # A one-request batch's bound; a split batch has none to give.
