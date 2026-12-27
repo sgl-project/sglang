@@ -179,9 +179,9 @@ def _can_fuse_mla_qka_rmsnorm(module, q: torch.Tensor, k_nope: torch.Tensor) -> 
         or k_nope.stride(1) != 1
         or q.stride(0) % 16 != 0
         or k_nope.stride(0) % 16 != 0
+        or torch.compiler.is_compiling()
         or q.data_ptr() % 32 != 0
         or k_nope.data_ptr() % 32 != 0
-        or torch.compiler.is_compiling()
     ):
         return False
     from sglang.kernels.fused_op import get_fused_op_backend
