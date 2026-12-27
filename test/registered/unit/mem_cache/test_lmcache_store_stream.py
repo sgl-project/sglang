@@ -1,5 +1,7 @@
+import atexit
 import importlib.util
 import sys
+from array import array
 from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 from unittest import mock
@@ -7,8 +9,10 @@ from unittest import mock
 import pytest
 import torch
 
-from sglang.srt.mem_cache.base_prefix_cache import MatchResult
-from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.kv.plan import TREE_TOKEN, TreeSlot
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -37,11 +41,32 @@ def cache_class():
 def test_store_orders_indices_and_producer_event_on_forward_stream(
     cache_class, store_raises, device_type
 ):
-    cache = cache_class.__new__(cache_class)
     caller = object()
     forward = SimpleNamespace(
         device=torch.device(f"{device_type}:0"), wait_stream=mock.Mock()
     )
+    # The Python tree can own CPU indices without allocating accelerator KV.
+    cache = cache_class(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=None,
+            page_size=1,
+            tree_slots=(TreeSlot(component="FULL", family=TREE_TOKEN),),
+            tree_core_backend="python",
+        ),
+        model_config=SimpleNamespace(model_path="model"),
+        tp_size=1,
+        tp_rank=0,
+        lmcache_config_file=None,
+        forward_stream=forward,
+    )
+    atexit.unregister(cache.shutdown)
+    tokens = array("q", range(256))
+    cache.insert(
+        InsertParams(key=RadixKey(tokens, cache_salt="salt"), value=torch.arange(256))
+    )
+    path_device_indices = cache.path_device_indices
     active = [caller]
     sequence = []
     forward.wait_stream.side_effect = lambda stream: sequence.append(("wait", stream))
@@ -56,10 +81,10 @@ def test_store_orders_indices_and_producer_event_on_forward_stream(
             active.pop()
             sequence.append(("exit", stream))
 
-    def indices(_):
+    def indices(node):
         assert active[-1] is forward, "GPU indices prepared outside producer stream"
         sequence.append(("indices", forward))
-        return torch.arange(256)
+        return path_device_indices(node)
 
     def submit(*args, **kwargs):
         # The connector records the producer event on the current stream.
@@ -69,17 +94,7 @@ def test_store_orders_indices_and_producer_event_on_forward_stream(
             raise RuntimeError("store failed")
         return object()
 
-    cache._forward_stream = forward
-    cache.tree_core = SimpleNamespace(page_size=1, is_eagle=False)
-    cache._mamba_component = None
-    cache._pending_stores = []
-    cache._pending_store_counts = {}
-    cache.path_device_indices = mock.Mock(side_effect=indices)
-    cache.inc_lock_ref = mock.Mock(
-        return_value=SimpleNamespace(to_dec_params=lambda: "lock")
-    )
-    cache.dec_lock_ref = mock.Mock()
-    cache.lmcache_connector = mock.Mock(chunk_size=256)
+    cache.lmcache_connector.chunk_size = 256
     cache.lmcache_connector.get_store_start.return_value = 0
     cache.lmcache_connector.submit_store.side_effect = submit
     device_module = SimpleNamespace(
@@ -93,14 +108,8 @@ def test_store_orders_indices_and_producer_event_on_forward_stream(
         _user_cache_salt="salt",
         media_prefix_identity=None,
     )
-    matched = MatchResult(
-        device_prefix_len=256,
-        last_device_node=7,
-        last_host_node=None,
-        best_match_node=7,
-    )
     with (
-        mock.patch.object(UnifiedRadixCache, "match_prefix", return_value=matched),
+        mock.patch.object(cache, "path_device_indices", side_effect=indices),
         mock.patch.object(
             torch, "get_device_module", return_value=device_module
         ) as get_device_module,
@@ -110,7 +119,7 @@ def test_store_orders_indices_and_producer_event_on_forward_stream(
             side_effect=AssertionError("Store must use the producer device backend"),
         ),
     ):
-        cache._submit_store(req, list(range(256)))
+        cache._submit_store(req, tokens)
 
     forward.wait_stream.assert_called_once_with(caller)
     get_device_module.assert_called_once_with(forward.device)
@@ -123,10 +132,14 @@ def test_store_orders_indices_and_producer_event_on_forward_stream(
         "exit",
     ]
     if store_raises:
-        cache.dec_lock_ref.assert_called_once_with(7, "lock")
+        assert cache.protected_size() == 0
         assert not cache._pending_stores
         assert not cache._pending_store_counts
     else:
-        cache.dec_lock_ref.assert_not_called()
+        assert cache.protected_size() == 256
         assert len(cache._pending_stores) == 1
         assert cache._pending_store_counts == {"request": 1}
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

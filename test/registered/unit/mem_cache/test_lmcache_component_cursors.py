@@ -1,3 +1,4 @@
+import atexit
 import importlib.util
 import sys
 from types import ModuleType, SimpleNamespace
@@ -15,6 +16,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.kv.plan import (
     TREE_TOKEN,
     TREE_WINDOW,
@@ -62,8 +64,31 @@ def cache_class():
     return module.LMCacheUnifiedRadixCache
 
 
+def _make_cache(cache_class, *, minimum=0):
+    cache = cache_class(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=None,
+            page_size=1,
+            tree_slots=SLOTS[:1],
+            tree_core_backend="python",
+        ),
+        model_config=SimpleNamespace(model_path="model"),
+        tp_size=2,
+        tp_rank=0,
+        lmcache_config_file=None,
+        forward_stream=None,
+        min_retrieve_tokens=minimum,
+    )
+    # The fake connector has no service to shut down at process exit.
+    atexit.unregister(cache.shutdown)
+    cache.lmcache_connector.chunk_size = 256
+    return cache
+
+
 def _cache_and_request(cache_class, *, swa_enabled, swa_cursor=0):
-    cache = cache_class.__new__(cache_class)
+    cache = _make_cache(cache_class)
     cache.is_swa_enabled = swa_enabled
     cache._index_slots(SLOTS)
     cache.components = {FIRST_WINDOW: SimpleNamespace(window_sub_pool=FIRST)}
@@ -196,18 +221,15 @@ def test_mamba_publication_snapshots_component_cursors(cache_class, swa_enabled)
 def test_lmcache_lookup_admission_uses_rank_common_upper_bound(
     cache_class, minimum, length, local, submits
 ):
-    cache = cache_class.__new__(cache_class)
-    cache._external_flows = {}
-    cache._min_retrieve_tokens = minimum
-    cache.tree_core = SimpleNamespace(
-        page_size=1, is_eagle=False, prefetch_anchor_info=lambda _: (None, None)
-    )
-    cache.lmcache_connector = mock.Mock(chunk_size=256)
+    cache = _make_cache(cache_class, minimum=minimum)
     handle = CacheRequestHandle("request", 0)
     tokens = list(range(length))
 
     cache.prefetch_from_storage(
-        handle, None, tokens[local:], matched_prefix_tokens=tokens[:local]
+        handle,
+        cache.root_node_handle(),
+        tokens[local:],
+        matched_prefix_tokens=tokens[:local],
     )
 
     assert cache.lmcache_connector.submit_lookup.called is submits
@@ -232,7 +254,7 @@ def test_lmcache_lookup_admission_uses_rank_common_upper_bound(
 def test_lmcache_short_hit_releases_locks_and_preserves_rank_consensus(
     cache_class, minimum, total, local, peer_local, expected_hit, release_end, cost_load
 ):
-    cache = cache_class.__new__(cache_class)
+    cache = _make_cache(cache_class, minimum=minimum)
     handle = CacheRequestHandle("request", 0)
     flow = SimpleNamespace(
         cancelled=False,
@@ -240,18 +262,13 @@ def test_lmcache_short_hit_releases_locks_and_preserves_rank_consensus(
         key=RadixKey(list(range(1024))),
         lookup=object(),
     )
-    cache._external_flows = {handle.rid: flow}
-    cache._min_retrieve_tokens = minimum
-    cache.prefetch_loaded_tokens_by_reqid = {}
+    cache._external_flows[handle.rid] = flow
     cache._load_cost_profile = (
         mock.Mock(should_load=mock.Mock(return_value=cost_load))
         if cost_load is not None
         else None
     )
-    cache._load_cost_model_name = "model"
-    cache._load_cost_world_size = 2
-    cache.prefetch_loaded_storage_start_by_reqid = {handle: 999}
-    cache.lmcache_connector = mock.Mock(chunk_size=256)
+    cache.prefetch_loaded_storage_start_by_reqid[handle] = 999
     cache.lmcache_connector.poll_lookup.return_value = total
     cache.lmcache_connector.parallel_all_reduce.side_effect = lambda tensor, _: (
         tensor.fill_(peer_local)
@@ -301,11 +318,10 @@ def test_lmcache_short_hit_releases_locks_and_preserves_rank_consensus(
 
 
 def test_lmcache_pending_lookup_keeps_its_flow(cache_class):
-    cache = cache_class.__new__(cache_class)
+    cache = _make_cache(cache_class)
     handle = CacheRequestHandle("request", 0)
     flow = SimpleNamespace(cancelled=False, total_hit=None, lookup=object())
-    cache._external_flows = {handle.rid: flow}
-    cache.lmcache_connector = mock.Mock()
+    cache._external_flows[handle.rid] = flow
     cache.lmcache_connector.poll_lookup.return_value = None
 
     assert not cache.check_prefetch_progress(handle)

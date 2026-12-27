@@ -1,5 +1,6 @@
 import copy
 import json
+import sys
 from dataclasses import asdict, replace
 
 import pytest
@@ -125,3 +126,7 @@ def test_profile_file_is_loaded_once(tmp_path):
     path.unlink()
     assert not policy.should_load(KEY)
     assert policy.should_load(replace(KEY, external_tokens=256))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
