@@ -173,6 +173,7 @@ class MuseGlimmerMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
         self._enable_silu_fp4_quant_fusion = False
+        self._use_dense_silu_nvfp4 = False
         self._masked_m_cache: dict = {}
         self._down_input_scale_inv_1d = None
         maybe_enable_silu_fp4_quant_fusion(self)

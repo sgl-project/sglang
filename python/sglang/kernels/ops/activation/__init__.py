@@ -254,3 +254,10 @@ register_op(
     target="sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120:"
     "nvfp4_swiglu_quant_bf16_lowm",
 )
+
+register_op(
+    "activation.silu_and_mul_nvfp4",
+    KernelBackend.JIT,
+    spec.CUDA_SM12X,
+    module="silu_and_mul_nvfp4",
+)

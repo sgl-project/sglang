@@ -17,6 +17,8 @@ from typing import Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.activation.silu_and_mul_nvfp4 import silu_and_mul_nvfp4
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_forward
 from sglang.srt.utils import print_info_once
@@ -59,6 +61,16 @@ def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
         from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize  # noqa: F401
     except ImportError:
         return
+    from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+        uses_default_nvfp4_quantization,
+    )
+
+    mlp._use_dense_silu_nvfp4 = (
+        down.params_dtype == torch.bfloat16
+        and torch.version.cuda is not None
+        and current_arch().is_sm(12)
+        and uses_default_nvfp4_quantization()
+    )
     mlp._enable_silu_fp4_quant_fusion = True
     mlp.down_proj._accepts_prequantized_fp4 = True
     print_info_once("Enabled fused SiLU+mul+FP4-quant for dense MLP down_proj input.")
@@ -97,6 +109,17 @@ def silu_and_mul_fp4_quant(
             scale = down.input_scale_inv
         mlp._down_input_scale_inv_1d = scale.reshape(1)
     num_tokens = gate_up.shape[0]
+    if (
+        mlp._use_dense_silu_nvfp4
+        and gate_up.is_cuda
+        and gate_up.is_contiguous()
+        and not torch.compiler.is_compiling()
+        and gate_up.data_ptr() % 32 == 0
+        and num_tokens <= 65535
+        and gate_up.numel() // 2 <= 2**31 - 1
+    ):
+        return silu_and_mul_nvfp4(gate_up, mlp._down_input_scale_inv_1d)
+
     masked_m = mlp._masked_m_cache.get(num_tokens)
     if masked_m is None:
         masked_m = torch.tensor([num_tokens], dtype=torch.int32, device=gate_up.device)

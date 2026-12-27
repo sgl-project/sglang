@@ -111,6 +111,7 @@ class Qwen2MLP(nn.Module):
         self.activation_quant = DenseSiluAndMulQuant(self.down_proj)
         # Off unless the decoder layer enables the fused SiLU+mul+NVFP4 quant path.
         self._enable_silu_fp4_quant_fusion = False
+        self._use_dense_silu_nvfp4 = False
         self._masked_m_cache: dict = {}
         self._down_input_scale_inv_1d = None
 

@@ -113,9 +113,12 @@ class TestSiluFp4QuantFusionGates(CustomTestCase):
         method.quant_config = SimpleNamespace(is_awq=is_awq)
         mlp = SimpleNamespace(
             _enable_silu_fp4_quant_fusion=False,
+            _use_dense_silu_nvfp4=False,
             gate_up_proj=SimpleNamespace(quant_method=method),
             down_proj=SimpleNamespace(
-                quant_method=method, input_size_per_partition=down_proj_k
+                quant_method=method,
+                input_size_per_partition=down_proj_k,
+                params_dtype=torch.bfloat16,
             ),
         )
         flashinfer = SimpleNamespace(silu_and_mul_scaled_nvfp4_experts_quantize=None)
@@ -154,6 +157,7 @@ class TestSiluFp4QuantFusionCompressedTensors(CustomTestCase):
     def _mlp(gate_up_scheme, down_scheme, down_proj_k: int = 128) -> SimpleNamespace:
         return SimpleNamespace(
             _enable_silu_fp4_quant_fusion=False,
+            _use_dense_silu_nvfp4=False,
             _masked_m_cache={},
             _down_input_scale_inv_1d=None,
             gate_up_proj=SimpleNamespace(quant_method=object(), scheme=gate_up_scheme),
@@ -161,6 +165,7 @@ class TestSiluFp4QuantFusionCompressedTensors(CustomTestCase):
                 quant_method=object(),
                 scheme=down_scheme,
                 input_size_per_partition=down_proj_k,
+                params_dtype=torch.bfloat16,
                 _accepts_prequantized_fp4=False,
             ),
         )

@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <sgl_kernel/tensor.h>
+
+#include <sgl_kernel/nvfp4_quant.cuh>
+
+namespace sglang {
+
+template <int kNumThreads>
+__global__ void __launch_bounds__(kNumThreads) dense_silu_nvfp4_kernel(
+    const bf16_t* __restrict__ x,
+    const float* __restrict__ scale,
+    uint64_t* __restrict__ out,
+    uint8_t* __restrict__ sf,
+    int32_t blocks) {
+  using namespace device;
+  using namespace nvfp4;
+  const int32_t block = blockIdx.x * kNumThreads + threadIdx.x;
+  if (block >= blocks) return;
+  const int32_t row = blockIdx.y;
+  const int32_t idx = row * blocks + block;
+  BF16Block gate, up;
+  gate.load<true>(x, idx + row * blocks);
+  up.load<true>(x, idx + (row + 1) * blocks);
+  const float g = scale[0];
+  const float inv = ptx::rcp_approx_ftz(g);
+  bf16x2_t amax = cast<bf16x2_t>(fp32x2_t{0.0f, 0.0f});
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    auto a = cast<fp32x2_t>(gate.v[i]);
+    auto u = cast<fp32x2_t>(up.v[i]);
+    a.x = __fdiv_rn(a.x, 1.0f + __expf(-a.x));
+    a.y = __fdiv_rn(a.y, 1.0f + __expf(-a.y));
+    // The block maximum must see the rounded activation.
+    gate.v[i] = cast<bf16x2_t>(math::mul_f32x2(a, u));
+    amax = ptx::max_bf16x2(amax, ptx::abs_bf16x2(gate.v[i]));
+  }
+  const auto m = cast<fp32x2_t>(amax);
+  uint8_t byte;
+  out[idx] = quantize_block_bf16(gate, fmaxf(m.x, m.y), g, inv, ptx::rcp_approx_ftz(6.0f), byte);
+  sf[scale_offset(row, block, blocks)] = byte;
+}
+
+template <int kNumThreads>
+void dense_silu_nvfp4(
+    tvm::ffi::TensorView x, tvm::ffi::TensorView scale, tvm::ffi::TensorView out, tvm::ffi::TensorView sf) {
+  using namespace host;
+  auto rows = SymbolicSize{"rows"};
+  auto cols = SymbolicSize{"cols"};
+  auto dev = SymbolicDevice{};
+  TensorMatcher({rows, cols}).with_dtype<bf16_t>().with_device<kDLCUDA>(dev).ensure_alignment(32).verify(x);
+  const int64_t m = rows.unwrap(), k = cols.unwrap() / 2;
+  RuntimeCheck(cols.unwrap() % 128 == 0 && k > 0 && m > 0 && m <= 65535 && k <= INT32_MAX / m, "Invalid gate/up shape");
+  TensorMatcher({1}).with_dtype<float>().with_device(dev).verify(scale);
+  TensorMatcher({m, k / 2}).with_dtype<uint8_t>().with_device(dev).ensure_alignment(8).verify(out);
+  TensorMatcher({div_ceil(m, int64_t{128}) * 128, k / 16}).with_dtype<uint8_t>().with_device(dev).verify(sf);
+  LaunchKernel(dim3(div_ceil(k / 16, int64_t{kNumThreads}), m), kNumThreads, x.device())(
+      dense_silu_nvfp4_kernel<kNumThreads>,
+      static_cast<const bf16_t*>(x.data_ptr()),
+      static_cast<const float*>(scale.data_ptr()),
+      static_cast<uint64_t*>(out.data_ptr()),
+      static_cast<uint8_t*>(sf.data_ptr()),
+      static_cast<int32_t>(k / 16));
+}
+}  // namespace sglang
