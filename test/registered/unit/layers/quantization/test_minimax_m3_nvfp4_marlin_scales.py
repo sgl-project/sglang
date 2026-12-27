@@ -13,7 +13,7 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.layers.quantization import marlin_utils_fp4
+from sglang.srt.layers.quantization import marlin_utils_fp4, minimax_m3_nvfp4
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4MoE
 from sglang.srt.model_loader.weight_utils import initialize_dummy_weights
 from sglang.test.test_utils import CustomTestCase
@@ -21,6 +21,15 @@ from sglang.test.test_utils import CustomTestCase
 
 class _ReachedWeightPrep(Exception):
     pass
+
+
+def _marlin_scheme() -> MiniMaxM3Nvfp4MoE:
+    """The scheme as a GPU older than Blackwell gets it, which runs Marlin."""
+    platform = SimpleNamespace(is_hip=False, is_gfx95=False, is_blackwell=False)
+    with mock.patch.object(minimax_m3_nvfp4, "get_platform", return_value=platform):
+        scheme = MiniMaxM3Nvfp4MoE()
+    assert scheme.use_marlin
+    return scheme
 
 
 def _layer(intermediate_size: int, w1: float, w3: float) -> torch.nn.Module:
@@ -47,7 +56,7 @@ class TestMiniMaxM3Nvfp4MarlinScales(CustomTestCase):
         """Scales 2e-9 and 8e-9 pass torch.allclose, yet Marlin would run the
         up projection at one quarter of its checkpoint value; a padded shard
         refuses them and leaves every parameter as loaded."""
-        scheme = object.__new__(MiniMaxM3Nvfp4MoE)
+        scheme = _marlin_scheme()
         for size, w1, w3, raises in (
             (96, 1.0, 4.0, True),
             (96, 2e-9, 8e-9, True),
@@ -84,7 +93,7 @@ class TestMiniMaxM3Nvfp4MarlinScales(CustomTestCase):
     def test_dummy_loaded_padded_shard_reaches_weight_prep(self):
         """--load-format dummy sets NVFP4 global weight scales to ones, so a
         dummy-loaded padded shard is not refused for unequal gate and up scales."""
-        scheme = object.__new__(MiniMaxM3Nvfp4MoE)
+        scheme = _marlin_scheme()
         layer = _layer(96, 1.0, 4.0)
         initialize_dummy_weights(layer)
         with mock.patch.object(
