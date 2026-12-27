@@ -16,6 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     HELIOS_GATED_RESIDUAL,
@@ -345,6 +346,7 @@ class HeliosSelfAttention(nn.Module):
             and not self.tp_rmsnorm
             and _is_cuda
             and q.is_cuda
+            and current_arch().is_sm_at_least(9)
             and cos_sin_cache is not None
             and rotary_emb is not None
             and not torch.is_grad_enabled()

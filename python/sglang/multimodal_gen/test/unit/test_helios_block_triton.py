@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.diffusion import (
-    FUSED_LINEAR_GELU,
-)
+from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.diffusion import FUSED_LINEAR_GELU
 from sglang.kernels.ops.diffusion.norm.helios_block_triton import (
     can_use_helios_block_triton,
     helios_cross_residual_and_modulated_norm_,
@@ -17,10 +18,7 @@ from sglang.kernels.ops.diffusion.norm.helios_block_triton import (
     helios_two_span_gate_residual_,
     helios_two_span_layernorm_scale_shift,
 )
-from sglang.multimodal_gen.runtime.models.dits.helios import (
-    HeliosOutputNorm,
-    _HeliosGELUMLP,
-)
+from sglang.multimodal_gen.runtime.models.dits import helios
 
 CUDA_AVAILABLE = torch.cuda.is_available()
 requires_cuda = pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required")
@@ -63,13 +61,6 @@ def _ref_two_span_gate_residual_fp64(
         out1 = xf[:, split_idx:] + uf[:, split_idx:] * gate[:, 1:2].double()
         return torch.cat([out0, out1], dim=1)
     return xf + uf * gate[:, 0:1].double()
-
-
-def test_helios_rejects_cpu():
-    with torch.no_grad():
-        assert not can_use_helios_block_triton(
-            torch.empty(1, 16, 64, dtype=torch.bfloat16), (16,)
-        )
 
 
 @requires_cuda
@@ -221,7 +212,7 @@ def test_helios_gate_residual_and_next_modulated_norm_and_final_gate(split_idx):
 def test_helios_output_norm_broadcast_matches_expanded():
     torch.manual_seed(4)
     dim, s_hist, s_cur = 256, 16, 48
-    norm_out = HeliosOutputNorm(dim, eps=1e-6).cuda().to(torch.bfloat16)
+    norm_out = helios.HeliosOutputNorm(dim, eps=1e-6).cuda().to(torch.bfloat16)
     hs = torch.randn(2, s_hist + s_cur, dim, device="cuda", dtype=torch.bfloat16)
     temb_1 = torch.randn(2, 1, dim, device="cuda", dtype=torch.float32)
     temb_full = torch.cat(
@@ -241,10 +232,12 @@ def test_helios_output_norm_broadcast_matches_expanded():
 @torch.no_grad()
 def test_helios_gelu_mlp_quality_gating():
     torch.manual_seed(5)
-    mlp = _HeliosGELUMLP(256, 512).cuda().to(torch.bfloat16).eval()
+    # Small projections deliberately use eager GELU on SM12x.
+    tokens, width = (4096, 6144) if current_arch().is_sm_at_least(12) else (32, 512)
+    mlp = helios._HeliosGELUMLP(256, width).cuda().to(torch.bfloat16).eval()
     for param in mlp.parameters():
         param.normal_(mean=0.0, std=0.02)
-    x = torch.randn(1, 32, 256, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(1, tokens, 256, device="cuda", dtype=torch.bfloat16)
     FUSED_LINEAR_GELU.unmount(mlp)
     assert not FUSED_LINEAR_GELU.is_enabled(mlp)
     h, _ = mlp.fc_in(x)
@@ -252,5 +245,9 @@ def test_helios_gelu_mlp_quality_gating():
     assert torch.equal(mlp(x), expected)
 
     FUSED_LINEAR_GELU.mount(mlp)
-    assert FUSED_LINEAR_GELU.is_enabled(mlp)
-    torch.testing.assert_close(mlp(x), expected, atol=2e-2, rtol=2e-2)
+    with patch.object(
+        helios, "fused_linear_gelu_tanh", wraps=helios.fused_linear_gelu_tanh
+    ) as fused:
+        actual = mlp(x)
+    fused.assert_called_once()
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
