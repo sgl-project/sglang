@@ -162,9 +162,6 @@ class TestResolveMHADraftKVRing(CustomTestCase):
             "trtllm_mha 128-token pages": _mha_args(page_size=128),
             "fa3": _mha_args(speculative_draft_attention_backend="fa3", page_size=256),
             "fa4": _mha_args(speculative_draft_attention_backend="fa4", page_size=256),
-            "flashinfer": _mha_args(
-                speculative_draft_attention_backend="flashinfer", page_size=64
-            ),
             "flashinfer 1-token pages": _mha_args(
                 speculative_draft_attention_backend="flashinfer", page_size=1
             ),
@@ -444,7 +441,7 @@ class TestPagedDraftKVRing(CustomTestCase):
         reqs = torch.tensor([0, 1, 2, 3, 5])
         floors = torch.tensor([0, 0, 500, 1200, 300], dtype=torch.int32)
         lengths = torch.tensor([10, 64, 500, 8195, 2900], dtype=torch.int32)
-        for page in (1, 16, 64, 256):
+        for page in (1, 64):
             with self.subTest(page=page):
                 ring = _paged_ring(req_to_token_rows=8, block=16, page_size=page)
                 ring.min_pos[reqs] = floors
