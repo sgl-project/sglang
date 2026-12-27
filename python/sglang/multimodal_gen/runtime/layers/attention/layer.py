@@ -3134,6 +3134,33 @@ def _captures_cudnn_attention(
     )
 
 
+def _has_extra_attention_inputs(args: tuple, kwargs: dict) -> bool:
+    if any(arg is not None for arg in args[3:]):
+        return True
+    return any(
+        kwargs.get(key) is not None
+        for key in (
+            "attn_mask",
+            "attn_mask_meta",
+            "seq_lens",
+            "replicated_q",
+            "replicated_k",
+            "replicated_v",
+            "q_prefix",
+            "k_prefix",
+            "v_prefix",
+        )
+    ) or any(
+        bool(kwargs.get(key))
+        for key in (
+            "num_replicated_prefix",
+            "num_replicated_suffix",
+            "num_replicated_kv_prefix",
+            "qkv_pre_all_to_all",
+        )
+    )
+
+
 def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
     """Whether an attention call can execute directly inside the captured graph."""
     # Opt-in for model paths with fixed-shape dense attention. SP,
@@ -3181,39 +3208,14 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
             getattr(attn_layer, "skip_sequence_parallel", False)
             or kwargs.get("skip_sequence_parallel_override", False)
         )
-        has_extra_pos_args = len(args) > 3 and any(a is not None for a in args[3:])
-        has_dynamic_or_masked_kwargs = any(
-            kwargs.get(key) is not None
-            for key in (
-                "attn_mask",
-                "attn_mask_meta",
-                "seq_lens",
-                "replicated_q",
-                "replicated_k",
-                "replicated_v",
-                "q_prefix",
-                "k_prefix",
-                "v_prefix",
-            )
-        ) or any(
-            bool(kwargs.get(key))
-            for key in (
-                "num_replicated_prefix",
-                "num_replicated_suffix",
-                "num_replicated_kv_prefix",
-                "qkv_pre_all_to_all",
-            )
-        )
         if (
-            (_safe_sequence_parallel_world_size() == 1 or effective_skip_sp)
-            and not has_extra_pos_args
-            and not has_dynamic_or_masked_kwargs
-        ):
+            _safe_sequence_parallel_world_size() == 1 or effective_skip_sp
+        ) and not _has_extra_attention_inputs(args, kwargs):
             return True
 
-    if _can_capture_2rank_ipc_dense_attention(attn_layer, args, kwargs):
-        return True
-    return False
+    return mode is True and _can_capture_2rank_ipc_dense_attention(
+        attn_layer, args, kwargs
+    )
 
 
 def _can_capture_2rank_ipc_dense_attention(
@@ -3227,27 +3229,27 @@ def _can_capture_2rank_ipc_dense_attention(
     can stay inside a single captured CUDA graph segment across NVLink peers.
     """
     if (
-        getattr(attn_layer, "capture_dense_attention", False) is not True
-        or not isinstance(attn_layer, USPAttention)
+        not isinstance(attn_layer, USPAttention)
         or isinstance(attn_layer, UlyssesAttention_VSA)
         or not current_platform.is_cuda()
         or _safe_sequence_parallel_world_size() != 2
         or get_ulysses_parallel_world_size() != 2
         or get_ring_parallel_world_size() != 1
-        or getattr(attn_layer, "enable_packed_qkv_input_a2a", False)
-        or getattr(attn_layer, "skip_sequence_parallel", False)
+        or attn_layer.enable_packed_qkv_input_a2a
+        or attn_layer.skip_sequence_parallel
         or bool(kwargs.get("skip_sequence_parallel_override", False))
         or ulysses_fp8_exchange.request_wants_fp8_exchange()
     ):
         return False
 
-    attn_impl = getattr(attn_layer, "attn_impl", None)
-    offer = getattr(attn_impl, "ulysses_qkv_format", None)
+    attn_impl = attn_layer.attn_impl
     if (
         envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT
-        and offer is not None
         and len(args) >= 3
-        and offer(args[0], args[1], args[2], get_sp_group().ulysses_group) is not None
+        and attn_impl.ulysses_qkv_format(
+            args[0], args[1], args[2], get_sp_group().ulysses_group
+        )
+        is not None
     ):
         return False
 
@@ -3278,9 +3280,7 @@ def _can_capture_2rank_ipc_dense_attention(
         and isinstance(k, torch.Tensor)
         and isinstance(v, torch.Tensor)
         and q.is_cuda
-        and q.ndim == 4
-        and k.ndim == 4
-        and v.ndim == 4
+        and q.ndim == k.ndim == v.ndim == 4
         and q.dtype == k.dtype == v.dtype
         and q.shape[0] == k.shape[0] == v.shape[0]
         and q.shape[2] % 2 == 0
@@ -3289,30 +3289,7 @@ def _can_capture_2rank_ipc_dense_attention(
     ):
         return False
 
-    has_extra_pos_args = len(args) > 3 and any(a is not None for a in args[3:])
-    has_dynamic_or_masked_kwargs = any(
-        kwargs.get(key) is not None
-        for key in (
-            "attn_mask",
-            "attn_mask_meta",
-            "seq_lens",
-            "replicated_q",
-            "replicated_k",
-            "replicated_v",
-            "q_prefix",
-            "k_prefix",
-            "v_prefix",
-        )
-    ) or any(
-        bool(kwargs.get(key))
-        for key in (
-            "num_replicated_prefix",
-            "num_replicated_suffix",
-            "num_replicated_kv_prefix",
-            "qkv_pre_all_to_all",
-        )
-    )
-    if has_extra_pos_args or has_dynamic_or_masked_kwargs:
+    if _has_extra_attention_inputs(args, kwargs):
         return False
 
     from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (

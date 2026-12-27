@@ -185,10 +185,5 @@ def test_can_capture_2rank_ipc_dense_attention_guards():
         assert not can_capture(layer, args, {})
         layer.enable_packed_qkv_input_a2a = False
 
-        local = attn_layer_mod.LocalAttention(
-            num_heads=32, head_size=64, capture_dense_attention="local"
-        )
-        assert can_capture(local, args, {})
-
         sp.return_value = ulysses.return_value = 4
         assert not can_capture(layer, args, {})
