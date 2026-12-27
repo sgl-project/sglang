@@ -4389,12 +4389,8 @@ class DeepseekV4Model(nn.Module):
         # collective replaces N per-layer all-reduces on small-batch decode/verify.
         if (
             len(engrams) > 1
-            and getattr(forward_batch, "engram_staged_rows", None) is None
-            and all(
-                (embed := getattr(e, "embed", None)) is not None
-                and embed.uses_tp_all_reduce()
-                for e in engrams
-            )
+            and forward_batch.engram_staged_rows is None
+            and all(e.embed.uses_tp_all_reduce() for e in engrams)
         ):
             embs = batched_tp_engram_lookup(engrams, hash_slices)
         else:
