@@ -12,12 +12,12 @@ from sglang.multimodal_gen.configs.models.vaes.hunyuanvae import (
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     use_vae_decode_quality,
+    vae_fast_path_state,
 )
 from sglang.multimodal_gen.runtime.models.vaes.hunyuan15_vae_cuda_opt import (
     _launch_conv_out_factored,
     _launch_dcae_unpack_add,
     _launch_norm_silu_pad,
-    maybe_optimize_hunyuan15_vae,
 )
 from sglang.multimodal_gen.runtime.models.vaes.hunyuanvae import (
     AutoencoderKLHunyuanVideo15,
@@ -25,6 +25,7 @@ from sglang.multimodal_gen.runtime.models.vaes.hunyuanvae import (
     HunyuanVideoCausalConv3d,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanRMS_norm
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(),
@@ -48,6 +49,15 @@ def _make_tiny_hy15_vae(
     cfg.load_encoder = False
     torch.manual_seed(seed)
     return AutoencoderKLHunyuanVideo15(cfg).to(device="cuda", dtype=dtype).eval()
+
+
+def _optimize_vae(vae):
+    # ROCm exposes torch.cuda but does not install the NDHWC decoder.
+    vae = current_platform.optimize_vae(vae)
+    with use_vae_decode_quality(vae, "lossless"):
+        enabled, _ = vae_fast_path_state(vae)
+        assert enabled == current_platform.is_cuda()
+    return vae
 
 
 def _psnr(a: torch.Tensor, b: torch.Tensor, peak: float = 2.0) -> float:
@@ -171,10 +181,11 @@ def test_full_decoder_exact_bit_identical_and_lossless_high_psnr(dtype, shape):
     with torch.inference_mode():
         ref_orig = vae.decoder(z).clone()
 
-    maybe_optimize_hunyuan15_vae(vae)
-    gate = vae.decoder._sgl_gate
-    maybe_optimize_hunyuan15_vae(vae)
-    assert vae.decoder._sgl_gate is gate
+    vae = _optimize_vae(vae)
+    if current_platform.is_cuda():
+        gate = vae.decoder._sgl_gate
+        vae = current_platform.optimize_vae(vae)
+        assert vae.decoder._sgl_gate is gate
 
     with torch.inference_mode():
         with use_vae_decode_quality(vae, "exact"):
@@ -200,7 +211,7 @@ def test_full_decoder_handles_non_3_out_channels_and_grad_fallback():
     z = torch.randn(1, 8, 3, 4, 4, device="cuda", dtype=torch.float16) * 0.3
     with torch.inference_mode():
         ref = vae.decoder(z).clone()
-    maybe_optimize_hunyuan15_vae(vae)
+    vae = _optimize_vae(vae)
 
     with torch.inference_mode(), use_vae_decode_quality(vae, "lossless"):
         out = vae.decoder(z)
@@ -218,7 +229,7 @@ def test_decoder_with_conv_shortcut():
     z = torch.randn(1, 8, 3, 4, 4, device="cuda", dtype=torch.float16) * 0.2
     with torch.inference_mode():
         ref = vae.decoder(z).clone()
-    maybe_optimize_hunyuan15_vae(vae)
+    vae = _optimize_vae(vae)
     with torch.inference_mode():
         with use_vae_decode_quality(vae, "exact"):
             out_ex = vae.decoder(z).clone()
@@ -234,17 +245,21 @@ def test_full_decoder_under_cuda_autocast_fp16(z_dtype):
     z = torch.randn(1, 8, 3, 4, 4, device="cuda", dtype=z_dtype) * 0.25
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
         ref = vae.decoder(z).clone()
-    maybe_optimize_hunyuan15_vae(vae)
+    vae = _optimize_vae(vae)
+    conv = vae.decoder.conv_in.conv
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
         with use_vae_decode_quality(vae, "exact"):
             out_ex = vae.decoder(z).clone()
-        assert vae.decoder._sgl_hy15_is_cl3d is False
+        assert conv.weight.is_contiguous()
         with use_vae_decode_quality(vae, "lossless"):
             out_lo = vae.decoder(z).clone()
-        assert vae.decoder._sgl_hy15_is_cl3d is True
+        assert (
+            conv.weight.is_contiguous(memory_format=torch.channels_last_3d)
+            == current_platform.is_cuda()
+        )
         with use_vae_decode_quality(vae, "exact"):
             out_ex2 = vae.decoder(z).clone()
-        assert vae.decoder._sgl_hy15_is_cl3d is False
+        assert conv.weight.is_contiguous()
     assert torch.equal(out_ex, ref)
     assert torch.equal(out_ex2, ref)
     assert out_lo.dtype == ref.dtype
