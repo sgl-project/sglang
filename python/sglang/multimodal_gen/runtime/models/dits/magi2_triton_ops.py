@@ -117,6 +117,7 @@ if _HAS_TRITON:
         single_mod_id,
         OUT_DIM: tl.constexpr,
         OUT_PAD: tl.constexpr,
+        DOT_PRECISION: tl.constexpr,
         BLOCK_T: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
@@ -181,8 +182,7 @@ if _HAS_TRITON:
             phi = tl.load(
                 phi_ptrs, mask=k_mask[:, None] & o_mask[None, :], other=0.0
             ).to(tl.float32)
-            # Exact FP32 matmul (ieee precision, matches torch.matmul(fp32, fp32)!)
-            acc_out += tl.dot(xw, phi, input_precision="tf32x3")
+            acc_out += tl.dot(xw, phi, input_precision=DOT_PRECISION)
 
         rstd = tl.math.rsqrt(acc_ss * (1.0 / width) + eps)
         res = acc_out * rstd[:, None]
@@ -610,6 +610,7 @@ def fused_mhc_norm_project(
         single_mod_id=single_mod_id,
         OUT_DIM=out_dim,
         OUT_PAD=out_pad,
+        DOT_PRECISION="ieee" if torch.version.hip else "tf32x3",
         BLOCK_T=block_t,
         BLOCK_K=block_k,
         num_warps=8,
