@@ -44,7 +44,7 @@ def fit_within(
         )
         return None
     height, width = (
-        min(bucket, round(side * scale / 2) * 2)
+        min(bucket, max(2, round(side * scale / 2) * 2))
         for bucket, side in zip(bucket_hw, sr_hw, strict=True)
     )
     return height, width
@@ -62,6 +62,10 @@ def resolve_target_hw(
         raise ValueError(
             f"sr_target_resize_mode must be 'fit' or 'exact', got {mode!r}"
         )
+    if spec is not None and not isinstance(spec, str):
+        raise ValueError(
+            f"sr_target_resolution must be a string or None, got {spec!r}"
+        )
     if spec is None or spec.lower() == "none":
         return None
     key = spec.lower()
@@ -71,13 +75,20 @@ def resolve_target_hw(
             TARGET_RESOLUTIONS[key], key=lambda hw: abs(hw[1] / hw[0] - source_ratio)
         )
     else:
-        parts = key.split("x")
-        if len(parts) != 2 or not all(part.strip().isdigit() for part in parts):
+        parts = [part.strip() for part in key.split("x")]
+        if len(parts) != 2 or not all(
+            part.isascii() and part.isdigit() for part in parts
+        ):
             raise ValueError(
                 f"sr_target_resolution must be one of {sorted(TARGET_RESOLUTIONS)} or "
                 f"WxH (e.g. 1280x720), got {spec!r}"
             )
         width, height = (int(part) for part in parts)
+        if width <= 0 or height <= 0:
+            raise ValueError(
+                "sr_target_resolution WxH dimensions must be positive "
+                f"(e.g. 1280x720), got {spec!r}"
+            )
         bucket = (height, width)
     if mode == "exact":
         return bucket
