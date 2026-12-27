@@ -842,6 +842,7 @@ def apply_aiter_small_moe_sort_patch() -> bool:
     if orig_fp4_quant is not None and not _leads_with(orig_fp4_quant, _QUANT_PARAMS):
         orig_fp4_quant = None
     resolve_activation_dtype = getattr(fm, "resolve_activation_dtype", None)
+    from sglang.kernels.ops.moe.rocm_dsv4_tp_router import take_sorted_routes
 
     def stage1_quant_dtype(hidden_states, w1, topk_ids, args, kwargs):
         # must agree with fused_moe's own q_dtype_a, or the emitted quant goes unused
@@ -952,6 +953,25 @@ def apply_aiter_small_moe_sort_patch() -> bool:
         # newer aiter passes a caller-owned moe_buf as output=; only the small
         # sort below takes it, the other sorts leave it to aiter
         output = orig_kwargs.get("output")
+        # routes the DeepSeek-V4 TP router gate wrote with their stage1 quant
+        if not output_aux and not return_local_topk_ids and expert_mask is None:
+            routed = (
+                take_sorted_routes(
+                    topk_ids,
+                    topk_weights,
+                    num_experts=int(num_experts),
+                    model_dim=int(model_dim),
+                    moebuf_dtype=moebuf_dtype,
+                    block_size=int(block_size),
+                    accumulate=accumulate,
+                    output=output,
+                )
+                if num_local_tokens is None and set(orig_kwargs) <= {"output"}
+                else None
+            )
+            if routed is not None:
+                _emitted_quant.set(routed[1])
+                return routed[0]
         small_sort = not output_aux and not return_local_topk_ids
         plain_sort = small_sort and output is None
         # an accumulating stage2 sums into a pending addend instead of a zeroed moe_buf
