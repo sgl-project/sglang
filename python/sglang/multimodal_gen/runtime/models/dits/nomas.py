@@ -11,7 +11,6 @@ each rank holds its local heads only.
 
 import torch
 from diffusers.models.embeddings import PixArtAlphaTextProjection
-from msgspec import Struct
 from torch import nn
 from torch.nn import functional as F
 
@@ -22,6 +21,7 @@ from sglang.multimodal_gen.configs.models.dits.nomas import (
 from sglang.multimodal_gen.runtime.layers.kvcache.nomas_segment_cache import (
     NomasAttentionPlan,
     NomasCache,
+    NomasSegmentContext,
 )
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
@@ -32,12 +32,12 @@ from sglang.multimodal_gen.runtime.layers.quantization.quanto_int8 import (
     QuantoInt8LinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.visual_embedding import ModulateProjection
-from sglang.multimodal_gen.runtime.loader.nomas_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.nomas import (
     NomasInt8Config,
     configure_nomas_int8,
     resolve_nomas_checkpoint_quantization,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
@@ -76,16 +76,6 @@ def _add_camera_residual(img, values):
     out = torch.empty_like(img, dtype=torch.result_type(img, values))
     torch.add(img.unflatten(1, axes), values.unsqueeze(2), out=out.unflatten(1, axes))
     return out
-
-
-class NomasSegmentContext(Struct, frozen=True):
-    """Request-local metadata shared by the Euler steps of one segment."""
-
-    attention: NomasAttentionPlan
-    rope: tuple[torch.Tensor, torch.Tensor]
-    shape: tuple[int, int, int]
-    history_length: int
-    frame_offset: int
 
 
 class NomasTextRefiner(nn.Module):
@@ -528,12 +518,7 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 video_windows=video_windows,
                 hide_cached_action_tails=hide_cached_action_tails,
             )
-        if (
-            _context.shape != (t, h, w)
-            or _context.history_length != cache.valid_length
-            or _context.frame_offset != cache.frame_offset
-        ):
-            raise ValueError("stale Nomas segment context; rebuild after cache changes")
+        _context.validate((t, h, w), cache)
         attention, rope = _context.attention, _context.rope
         # Sequence parallel: this rank owns video tokens [lo, hi); text is replicated.
         lo, hi = local_token_range(t * h * w, self.parallel)

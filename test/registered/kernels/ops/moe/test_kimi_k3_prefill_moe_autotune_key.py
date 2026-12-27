@@ -69,6 +69,7 @@ def _situ_moe_layer():
         moe_ep_rank=1,
         top_k=TOPK,
         use_cuda_mxfp4_decode_moe=False,
+        use_cuda_mxfp4_prefill_moe=False,
     )
 
 
