@@ -125,6 +125,8 @@ def _backed_slots_ctx(
 
 def _prepare_launch(batch: ScheduleBatch, model_runner) -> None:
     """As the scheduler does at each launch."""
+    # No step has been served yet; the scheduler counts them from 1.
+    batch.forward_iter = 0
     batch.sampling_info.set_launch_state(
         batch.reqs,
         model_runner.sampling_params_pool.gather(
