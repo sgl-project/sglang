@@ -22,7 +22,6 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.attention.deepseek_v4_rope import precompute_freqs_cis
 from sglang.kernels.ops.attention.dsv4 import (
     CompressorDecodePlan,
     compress_norm_rope_store,
@@ -36,10 +35,6 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks_hip import (
     with_candidate_page8_table,
 )
 from sglang.kernels.ops.attention.dsv4.compress import CompressorPrefillPlan
-from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
-    _fp4_e2m1_code_rne,
-    quantize_fp4_indexer_tensor,
-)
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
     LOW_RATIO_PAGE_TABLE_BUCKET,
     FP4KWriteMetadata,
@@ -54,18 +49,15 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
     index_k_page8_views,
     index_q_rope_pack_flydsl,
     index_q_rope_pack_weights_flydsl,
-    indexer_head_weights,
     pack_fp4_query_flydsl,
     prepare_fp4_decode_workspace,
     prepare_fp4_k_write_metadata,
     prepare_fp4_prefill_workspace,
     prepare_fp4_rowgroup_decode_workspace,
     prepare_fp4_rowgroup_prefill_workspace,
-    read_fp4_index_k_split,
     rowgroup_paged_mqa_logits,
     rowgroup_prefill_query_start_loc,
     rowgroup_table_columns,
-    store_fp4_index_k_cache_split,
 )
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope_hip import (
     index_k_norm_rope_pack_store_split,
@@ -76,19 +68,32 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_schedule_hip import (
 from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
     rope_tail_fake_quant_fp4,
 )
+from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
 from sglang.kernels.ops.attention.dsv4.topk import (
     plan_topk_v2,
     topk_transform_paged_v2,
 )
+from sglang.kernels.ops.gemm.dsv4_indexer_head_weights_hip import indexer_head_weights
 from sglang.kernels.ops.gemm.router_gemv_hip import rocm_router_gemv_split_k
+from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache_hip import (
+    store_fp4_index_k_cache_split,
+)
+from sglang.kernels.ops.quantization.fp4_indexer_quant import (
+    _fp4_e2m1_code_rne,
+    quantize_fp4_indexer_tensor,
+)
 from sglang.srt.utils import get_device, is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kernels.deepseek_v4.common import (
     ceil_ue8m0_exp_ref,
     fp4_e2m1_code_ref,
+    make_legacy_context,
+)
+from sglang.test.kernels.deepseek_v4.fp4_index_k_reference import (
+    read_fp4_index_k_split,
 )
 
-register_amd_ci(est_time=60, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 pytestmark = pytest.mark.skipif(
     not (is_hip() and is_gfx95_supported()),
@@ -477,6 +482,17 @@ def test_fp4_e2m1_code_rne_lean_matches() -> None:
     assert torch.equal(lean, ref)
 
 
+def _assert_index_k_cache(payload, scale, transformed, loc, num_pages):
+    ref_fp4, ref_sf = _ref_quantize_fp4_indexer(transformed)
+    expected_payload, expected_scale = _ref_store_fp4_index_cache(
+        ref_fp4, ref_sf, loc, num_pages
+    )
+    torch.testing.assert_close(
+        _canonical_zero(payload.view(torch.uint8)), _canonical_zero(expected_payload)
+    )
+    torch.testing.assert_close(scale, expected_scale)
+
+
 @pytest.mark.parametrize("num_tokens", [1, 16, 96])
 def test_fp4_index_cache_store_layout(num_tokens: int) -> None:
     """Scattered slots land in the paged layout and touch nothing else."""
@@ -495,16 +511,8 @@ def test_fp4_index_cache_store_layout(num_tokens: int) -> None:
 
     _write_index_k_cache(x, norm_weight, cos, sin, positions, loc, payload, scale)
 
-    ref_fp4, ref_sf = _ref_quantize_fp4_indexer(
-        _ref_k_transform(x, norm_weight, cos, sin, positions)
-    )
-    expected_payload, expected_scale = _ref_store_fp4_index_cache(
-        ref_fp4, ref_sf, loc, num_pages
-    )
-    torch.testing.assert_close(
-        _canonical_zero(payload.view(torch.uint8)), _canonical_zero(expected_payload)
-    )
-    torch.testing.assert_close(scale, expected_scale)
+    transformed = _ref_k_transform(x, norm_weight, cos, sin, positions)
+    _assert_index_k_cache(payload, scale, transformed, loc, num_pages)
 
 
 # 17 and 33 straddle the 16-token scale shuffle tile, 65 the 64-token page.
@@ -520,10 +528,7 @@ def test_fp4_fused_norm_rope_store_layout(num_tokens: int) -> None:
         torch.arange(1, num_tokens + 1, device=get_device(), dtype=torch.int64)
         * compress_ratio
     )
-    req_pool_indices = torch.arange(num_tokens, device=get_device(), dtype=torch.int64)
-    plan = CompressorDecodePlan.generate_legacy(
-        compress_ratio, req_pool_indices, seq_lens
-    )
+    plan = make_legacy_context(num_tokens, compress_ratio).make_decode_plan(seq_lens)
     loc = torch.arange(num_tokens, device=get_device(), dtype=torch.int64)
     rope_len = int(seq_lens.max().item()) + 1
     cos, sin, freqs_cis = _rope_tables(rope_len)
@@ -547,16 +552,8 @@ def test_fp4_fused_norm_rope_store_layout(num_tokens: int) -> None:
 
     # The plan drives RoPE off the compression boundary, not the token index.
     torch.testing.assert_close(metadata.positions, seq_lens - compress_ratio)
-    ref_fp4, ref_sf = _ref_quantize_fp4_indexer(
-        _ref_k_transform(kv, norm_weight, cos, sin, metadata.positions)
-    )
-    expected_payload, expected_scale = _ref_store_fp4_index_cache(
-        ref_fp4, ref_sf, metadata.slots, num_pages
-    )
-    torch.testing.assert_close(
-        _canonical_zero(payload.view(torch.uint8)), _canonical_zero(expected_payload)
-    )
-    torch.testing.assert_close(scale, expected_scale)
+    transformed = _ref_k_transform(kv, norm_weight, cos, sin, metadata.positions)
+    _assert_index_k_cache(payload, scale, transformed, metadata.slots, num_pages)
 
 
 @pytest.mark.parametrize("batch_size", [1, 5, 17])
@@ -878,6 +875,14 @@ def _run_logits(case, *, is_decode: bool, decode_ws=None, prefill_ws=None):
     )
 
 
+def _scheduled_logits(case, *, is_decode: bool):
+    if is_decode:
+        ws = prepare_fp4_decode_workspace(case["page_table"], case["c4_seq_lens"])
+        return _run_logits(case, is_decode=True, decode_ws=ws)
+    ws = prepare_fp4_prefill_workspace(case["page_table"], case["c4_seq_lens"])
+    return _run_logits(case, is_decode=False, prefill_ws=ws)
+
+
 def _assert_logits_agree(logits: torch.Tensor, case) -> None:
     """Check each row over its own context, against FP4 operands and bf16.
 
@@ -916,22 +921,14 @@ def _assert_logits_agree(logits: torch.Tensor, case) -> None:
 def test_decode_paged_mqa_logits(batch: int, seq_len: int) -> None:
     torch.manual_seed(batch * 100 + seq_len)
     case = _build_logits_case(batch, seq_len)
-    workspace = prepare_fp4_decode_workspace(case["page_table"], case["c4_seq_lens"])
-
-    logits = _run_logits(case, is_decode=True, decode_ws=workspace)
-
-    _assert_logits_agree(logits, case)
+    _assert_logits_agree(_scheduled_logits(case, is_decode=True), case)
 
 
 @pytest.mark.parametrize("batch,seq_len", [(1, 256), (3, 512)])
 def test_prefill_paged_mqa_logits(batch: int, seq_len: int) -> None:
     torch.manual_seed(batch * 200 + seq_len)
     case = _build_logits_case(batch, seq_len)
-    workspace = prepare_fp4_prefill_workspace(case["page_table"], case["c4_seq_lens"])
-
-    logits = _run_logits(case, is_decode=False, prefill_ws=workspace)
-
-    _assert_logits_agree(logits, case)
+    _assert_logits_agree(_scheduled_logits(case, is_decode=False), case)
 
 
 def _verify_rows_case(case, rows_per_request: int):
@@ -971,11 +968,7 @@ def test_rowgroup_decode_logits_match_varctx(
     case = _verify_rows_case(
         _build_logits_case(batch, seq_len, shuffle_pages=True), rows_per_request
     )
-    varctx = _run_logits(
-        case,
-        is_decode=True,
-        decode_ws=prepare_fp4_decode_workspace(case["page_table"], case["c4_seq_lens"]),
-    )
+    varctx = _scheduled_logits(case, is_decode=True)
     grouped_ws = prepare_fp4_rowgroup_decode_workspace(
         case["page_table"], rows_per_request
     )
@@ -1223,9 +1216,9 @@ def _selected_slots(page_indices: torch.Tensor) -> list[list[int]]:
 
 
 # ---------------------------------------------------------------------------
-# DeepSeek-V4 C4 decode / DSpark target-verify on the row-group kernel
-# (SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP): the backend builds a row-group decode
-# workspace for both modes and the indexer scores verify rows as decode rows.
+# DeepSeek-V4 C4 decode / DSpark target-verify on the row-group kernel: the
+# backend builds a row-group decode workspace for both modes and the indexer
+# scores verify rows as decode rows.
 # ---------------------------------------------------------------------------
 
 _C4_RATIO = 4
@@ -1321,11 +1314,7 @@ def _c4_rowgroup_ws(case, rows_per_request=None, **kwargs):
 
 def _c4_schedule_logits(case):
     """Today's path: decode on the varctx kernel, target-verify on the prefill kernel."""
-    if case["rows_per_request"] == 1:
-        ws = prepare_fp4_decode_workspace(case["page_table"], case["c4_seq_lens"])
-        return _run_logits(case, is_decode=True, decode_ws=ws)
-    ws = prepare_fp4_prefill_workspace(case["page_table"], case["c4_seq_lens"])
-    return _run_logits(case, is_decode=False, prefill_ws=ws)
+    return _scheduled_logits(case, is_decode=case["rows_per_request"] == 1)
 
 
 def _c4_topk(case, logits):
@@ -1676,14 +1665,7 @@ def test_logits_with_ragged_context_lengths(is_decode: bool) -> None:
     # 0 on the FP4 path, and such a row must not disturb its neighbours.
     ctx_lens = [17, 512, 1, 300, 0, 64, 129, 511]
     case = _build_logits_case(len(ctx_lens), 512, ctx_lens=ctx_lens)
-    if is_decode:
-        ws = prepare_fp4_decode_workspace(case["page_table"], case["c4_seq_lens"])
-        logits = _run_logits(case, is_decode=True, decode_ws=ws)
-    else:
-        ws = prepare_fp4_prefill_workspace(case["page_table"], case["c4_seq_lens"])
-        logits = _run_logits(case, is_decode=False, prefill_ws=ws)
-
-    _assert_logits_agree(logits, case)
+    _assert_logits_agree(_scheduled_logits(case, is_decode=is_decode), case)
 
 
 @pytest.mark.parametrize("is_decode", [True, False])
@@ -1691,14 +1673,7 @@ def test_logits_follow_shuffled_page_table(is_decode: bool) -> None:
     """Pages of a sequence are neither contiguous nor ordered under a radix cache."""
     torch.manual_seed(31 if is_decode else 32)
     case = _build_logits_case(4, 384, ctx_lens=[384, 300, 129, 384], shuffle_pages=True)
-    if is_decode:
-        ws = prepare_fp4_decode_workspace(case["page_table"], case["c4_seq_lens"])
-        logits = _run_logits(case, is_decode=True, decode_ws=ws)
-    else:
-        ws = prepare_fp4_prefill_workspace(case["page_table"], case["c4_seq_lens"])
-        logits = _run_logits(case, is_decode=False, prefill_ws=ws)
-
-    _assert_logits_agree(logits, case)
+    _assert_logits_agree(_scheduled_logits(case, is_decode=is_decode), case)
 
 
 @pytest.mark.parametrize("is_decode", [True, False])
@@ -1706,19 +1681,9 @@ def test_pinned_schedule_matches_unpinned_logits(is_decode: bool) -> None:
     """A pinned workspace only preplans the grid; the logits must not move."""
     torch.manual_seed(11 if is_decode else 12)
     case = _build_logits_case(2, 384)
-    if is_decode:
-        workspace = prepare_fp4_decode_workspace(
-            case["page_table"], case["c4_seq_lens"]
-        )
-        pinned = _run_logits(case, is_decode=True, decode_ws=workspace)
-    else:
-        workspace = prepare_fp4_prefill_workspace(
-            case["page_table"], case["c4_seq_lens"]
-        )
-        pinned = _run_logits(case, is_decode=False, prefill_ws=workspace)
     # Prefill scores are views of one pooled block, so the second call would
     # otherwise hand back the same memory and compare it against itself.
-    pinned = pinned.clone()
+    pinned = _scheduled_logits(case, is_decode=is_decode).clone()
     unpinned = _run_logits(case, is_decode=is_decode)
 
     seq_len = case["seq_len"]

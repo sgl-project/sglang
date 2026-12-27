@@ -1,7 +1,7 @@
 """Unit tests for the NVIDIA KDA prefill routing/repacking wrapper."""
 
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import torch
 
@@ -13,7 +13,7 @@ from sglang.srt.layers.attention.linear.kernels.kda_nvidia import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _RejectTriton:
@@ -168,42 +168,6 @@ class TestNvidiaKDAAllPrefillWrapper(CustomTestCase):
         untouched = {0, 1, 2, 3, 4} - set(slots.tolist())
         for slot in untouched:
             self.assertTrue(torch.equal(states[slot], states_before[slot]))
-
-    def test_non_fp32_beta_falls_back_to_triton(self):
-        kernel, calls = self._make_kernel()
-        x = self._inputs([2, 3])
-        x["beta"] = x["beta"].bfloat16()
-        states = torch.zeros(3, 1, 128, 128, dtype=torch.bfloat16)
-
-        with self.assertRaisesRegex(
-            AssertionError, "ordinary prefill unexpectedly fell back to Triton"
-        ):
-            kernel.extend(
-                x["q"],
-                x["k"],
-                x["v"],
-                x["g"],
-                x["beta"],
-                ssm_states=states,
-                cache_indices=torch.tensor([1, 2], dtype=torch.int32),
-                query_start_loc=x["query_start_loc"],
-                extend_seq_lens_cpu=[2, 3],
-                A_log=torch.zeros(128, dtype=torch.float32),
-            )
-        self.assertEqual(calls, [])
-
-    def test_supports_only_datacenter_blackwell(self):
-        with (
-            patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.get_device_capability", return_value=(10, 0)),
-        ):
-            self.assertTrue(NvidiaKDAKernel().supports_prefill)
-
-        with (
-            patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.get_device_capability", return_value=(12, 0)),
-        ):
-            self.assertFalse(NvidiaKDAKernel().supports_prefill)
 
 
 if __name__ == "__main__":

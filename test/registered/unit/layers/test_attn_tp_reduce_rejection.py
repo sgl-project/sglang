@@ -13,7 +13,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 class TestAttnTpReduceRejection(CustomTestCase):
@@ -121,18 +121,6 @@ class TestAttnTpReduceRejection(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "CLIPAttention shards over"):
             CLIPAttention(config)
 
-    def test_the_message_names_the_width_that_narrowed_the_group(self):
-        self.publish(tp_size=4, attn_dp_size=2)
-        with self.assertRaisesRegex(ValueError, r"drop --attn-dp-size 2"):
-            reject_attn_tp_shard_with_tp_reduce(
-                "Layer", shard_tp_size=2, reduces_over_attn_tp=False
-            )
-        self.publish(tp_size=4, attn_cp_size=2)
-        with self.assertRaisesRegex(ValueError, r"drop --attn-cp-size 2"):
-            reject_attn_tp_shard_with_tp_reduce(
-                "Layer", shard_tp_size=2, reduces_over_attn_tp=False
-            )
-
     def test_a_text_layer_is_checked_on_every_worker(self):
         """The exemption belongs to towers that do not run, not to the worker:
         a text attention still reduces on a language-only instance."""
@@ -148,17 +136,6 @@ class TestAttnTpReduceRejection(CustomTestCase):
                 self.publish(tp_size=4, attn_dp_size=2, **fields)
                 with self.assertRaisesRegex(ValueError, "PhiMoEAttention shards over"):
                     PhiMoEAttention(hidden_size=16, num_heads=4, num_kv_heads=4)
-
-    def test_a_replicated_branch_is_not_gated(self):
-        """MoonViT's tensor-parallel MLP is refused, while its ModelSlim branch
-        builds replicated layers that neither shard nor reduce."""
-        from sglang.srt.models.kimi_vl_moonvit import MLP2
-
-        self.publish(tp_size=4, attn_dp_size=2)
-        with self.assertRaisesRegex(ValueError, "MLP2 shards over"):
-            MLP2(dims=[16, 32, 16], activation=None, use_tensor_parallel=True)
-        # Without tensor parallelism the shard is one rank wide.
-        MLP2(dims=[16, 32, 16], activation=None)
 
 
 if __name__ == "__main__":

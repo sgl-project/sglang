@@ -10,14 +10,18 @@ from sglang.kernels.ops.attention.dsv4 import (
     CompressorPrefillPlan,
     compress_forward,
 )
-from sglang.srt.utils import get_device
+from sglang.srt.utils import get_device, is_xpu
+
+_is_xpu = is_xpu()
 
 
 @dataclass
 class LegacyContext:
     """Per-request ring buffer (no req_to_token / full_to_swa).
 
-    `req_pool_indices[i]` directly maps to the request's ring base slot.
+    `req_pool_indices[i]` directly maps to the request's ring base slot: the ring
+    is one compress window wide (8 slots for c4, 128 for c128), so the plans come
+    from the production planner's request-ring mode with `ring_size` = window.
     """
 
     bs: int
@@ -39,26 +43,69 @@ class LegacyContext:
             page = rid
         return page * self.compress_ratio + position % self.compress_ratio
 
+    @property
+    def ring_size(self) -> int:
+        return self.pages_per_req * self.compress_ratio
+
+    def _ring_plan_kwargs(self) -> dict:
+        # The request-ring planner never reads req_to_token / full_to_state, and
+        # `swa_page_size` only has to be a multiple of `ring_size`.
+        device = self.req_pool_indices.device
+        return dict(
+            compress_ratio=self.compress_ratio,
+            req_pool_indices=self.req_pool_indices,
+            req_to_token=torch.zeros((1, 1), dtype=torch.int32, device=device),
+            full_to_state=torch.zeros((1,), dtype=torch.int64, device=device),
+            swa_page_size=self.ring_size,
+            ring_size=self.ring_size,
+            # c128 always uses the request ring; the flag is c4-only.
+            use_req_ring=self.compress_ratio == 4,
+        )
+
     def make_prefill_plan(
         self,
         seq_lens_cpu: torch.Tensor,
         extend_lens_cpu: torch.Tensor,
         num_q_tokens: int,
     ) -> CompressorPrefillPlan:
-        return CompressorPrefillPlan.generate_legacy(
-            compress_ratio=self.compress_ratio,  # type: ignore
-            req_pool_indices=self.req_pool_indices,
+        if _is_xpu:
+            # The XPU plan builder has no request-ring mode; its legacy planner
+            # builds the per-request ring plan directly.
+            from sgl_kernel import plan_compress_prefill_legacy
+
+            # One 16-byte CompressPlan and one 8-byte WritePlan per query token.
+            pin_buffer = torch.empty(
+                num_q_tokens * (16 + 8), dtype=torch.uint8, pin_memory=True
+            )
+            plan_c, plan_w = plan_compress_prefill_legacy(
+                self.req_pool_indices,
+                seq_lens_cpu,
+                extend_lens_cpu,
+                pin_buffer,
+                int(num_q_tokens),
+                int(self.compress_ratio),
+                False,
+            )
+            return CompressorPrefillPlan(
+                self.compress_ratio, plan_c, plan_w, pin_buffer
+            )
+        return CompressorPrefillPlan.generate(
             seq_lens=seq_lens_cpu,
             extend_lens=extend_lens_cpu,
             num_q_tokens=num_q_tokens,
-            device=torch.device(get_device()),
+            **self._ring_plan_kwargs(),
         )
 
     def make_decode_plan(self, seq_lens_gpu: torch.Tensor) -> CompressorDecodePlan:
-        return CompressorDecodePlan.generate_legacy(
-            compress_ratio=self.compress_ratio,  # type: ignore
-            req_pool_indices=self.req_pool_indices,
-            seq_lens=seq_lens_gpu,
+        if _is_xpu:
+            from sgl_kernel import plan_compress_decode_legacy
+
+            plan_d = plan_compress_decode_legacy(
+                self.req_pool_indices, seq_lens_gpu, self.compress_ratio
+            )
+            return CompressorDecodePlan(self.compress_ratio, torch.from_dlpack(plan_d))
+        return CompressorDecodePlan.generate(
+            seq_lens=seq_lens_gpu, **self._ring_plan_kwargs()
         )
 
 
@@ -255,3 +302,63 @@ def fp4_e2m1_code_ref(x: torch.Tensor) -> torch.Tensor:
         idx += (ax > threshold).to(torch.uint8)
     sign = ((x < 0) & (idx != 0)).to(torch.uint8) * 8
     return idx | sign
+
+
+# DSV4 FP4 index-K row: 128 values as 64 packed e2m1 bytes plus four ue8m0
+# exponents (one per 32 values), stored page-major as 64 payload bytes per slot
+# followed by 4 scale bytes per slot.
+_INDEX_HEAD_DIM = 128
+_INDEX_FP4_DIM = _INDEX_HEAD_DIM // 2
+_INDEX_GROUP_SIZE = 32
+_INDEX_SCALE_GROUPS = _INDEX_HEAD_DIM // _INDEX_GROUP_SIZE
+_INDEX_SCALE_BYTES = 4
+_INDEX_PAGE_SIZE = 64
+
+
+def quantize_fp4_indexer_ref(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Torch ``quantize_fp4_indexer_tensor`` (default rounding): packed e2m1 codes
+    uint8 ``[n, 64]`` and the four ue8m0 exponents packed into int32 ``[n]``."""
+    x = x.contiguous().view(-1, _INDEX_HEAD_DIM).float()
+    groups = x.view(-1, _INDEX_SCALE_GROUPS, _INDEX_GROUP_SIZE)
+    scale_raw = (groups.abs().amax(dim=-1) / 6.0).clamp_min(1.0e-4)
+    scale_exp = ceil_ue8m0_exp_ref(scale_raw)
+    scale = (scale_exp << 23).contiguous().view(torch.float32)
+
+    scaled = (groups / scale.unsqueeze(-1)).view(-1, _INDEX_HEAD_DIM)
+    code = fp4_e2m1_code_ref(scaled)
+    packed = (code[:, 0::2].to(torch.int16) | (code[:, 1::2].to(torch.int16) << 4)).to(
+        torch.uint8
+    )
+
+    packed_sf = scale_exp[:, 0].clone()
+    for group_id in range(1, _INDEX_SCALE_GROUPS):
+        packed_sf |= scale_exp[:, group_id] << (8 * group_id)
+    return packed, packed_sf
+
+
+def store_fp4_index_cache_ref(
+    x_fp4: torch.Tensor,
+    x_sf: torch.Tensor,
+    loc: torch.Tensor,
+    num_pages: int,
+) -> torch.Tensor:
+    """The 64-slot paged index-K cache after writing row ``i`` to slot ``loc[i]``."""
+    expected = torch.zeros(
+        num_pages,
+        _INDEX_PAGE_SIZE * (_INDEX_FP4_DIM + _INDEX_SCALE_BYTES),
+        device=x_fp4.device,
+        dtype=torch.uint8,
+    )
+    sf_shifts = torch.arange(0, 32, 8, device=x_fp4.device, dtype=torch.int32)
+    for token_id in range(x_fp4.shape[0]):
+        cache_loc = int(loc[token_id].item())
+        page = cache_loc // _INDEX_PAGE_SIZE
+        offset = cache_loc % _INDEX_PAGE_SIZE
+        expected[page, offset * _INDEX_FP4_DIM : (offset + 1) * _INDEX_FP4_DIM] = x_fp4[
+            token_id
+        ]
+        sf_start = _INDEX_PAGE_SIZE * _INDEX_FP4_DIM + offset * _INDEX_SCALE_BYTES
+        expected[page, sf_start : sf_start + _INDEX_SCALE_BYTES] = (
+            (x_sf[token_id] >> sf_shifts) & 0xFF
+        ).to(torch.uint8)
+    return expected

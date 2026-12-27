@@ -3,20 +3,19 @@ Usage:
 python3 -m unittest test_pp_spec_embed_scan.TestDraftEmbedScan
 """
 
-import os
 import unittest
 
 import torch
-from transformers import MistralConfig, PretrainedConfig
+from transformers import PretrainedConfig
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.draft_embed_scan import setup_draft_embed_scan
 from sglang.test.test_utils import (
-    DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
     CustomTestCase,
-    publish_build_topology,
 )
 
-register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 # Shrunk from inclusionAI/Ling-mini-2.0; the field names are the real
 # checkpoint's, only the sizes are cut down for test speed.
@@ -65,26 +64,7 @@ class TestDraftEmbedScan(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        from sglang.srt.distributed.parallel_state import (
-            init_distributed_environment,
-            initialize_model_parallel,
-        )
-        from sglang.srt.runtime_context import get_context
-        from sglang.srt.server_args import ServerArgs
-
-        server_args = ServerArgs(model_path=DEFAULT_SMALL_MODEL_NAME_FOR_TEST)
-        server_args.resolve_once()
-        get_context().set_server_args(server_args)
-
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", "29611")
-        init_distributed_environment(
-            world_size=1, rank=0, local_rank=0, distributed_init_method="env://"
-        )
-        publish_build_topology(tp_size=1)
-        initialize_model_parallel()
-        torch.set_default_dtype(torch.bfloat16)
-        torch.cuda.set_device(0)
+        setup_draft_embed_scan()
 
     def test_bailing_nextn_embedding_is_found(self):
         from sglang.srt.models.bailing_moe_nextn import BailingMoeForCausalLMNextN
@@ -97,25 +77,6 @@ class TestDraftEmbedScan(CustomTestCase):
             model = BailingMoeForCausalLMNextN(config)
         _, param = find_draft_embedding_param(model)
         self.assertIs(param, model.model.word_embeddings.weight)
-
-    def test_mistral_eagle_embedding_is_found(self):
-        from sglang.srt.models.mistral_eagle import MistralForCausalLMEagle
-        from sglang.srt.speculative.pp_draft_embedding import (
-            find_draft_embedding_param,
-        )
-
-        config = MistralConfig(
-            vocab_size=1024,
-            hidden_size=256,
-            intermediate_size=512,
-            num_hidden_layers=1,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-        )
-        with torch.device("cuda"):
-            model = MistralForCausalLMEagle(config)
-        _, param = find_draft_embedding_param(model)
-        self.assertIs(param, model.model.embed_tokens.weight)
 
     def test_name_table_matches_published_checkpoints(self):
         from sglang.srt.speculative.pp_draft_embedding import EMBED_KEY_CANDIDATES

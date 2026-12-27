@@ -9,13 +9,11 @@ from typing import Iterator
 
 import numpy as np
 import torch
-import torchvision.transforms.functional as TF
-from PIL import Image
 
 from sglang.multimodal_gen.configs.pipeline_configs import WanI2V480PConfig
-from sglang.multimodal_gen.configs.pipeline_configs.base import ModelTaskType
 from sglang.multimodal_gen.configs.pipeline_configs.mova import MOVAPipelineConfig
-from sglang.multimodal_gen.configs.task_type import get_request_task_type
+from sglang.multimodal_gen.configs.task_type import ModelTaskType, get_request_task_type
+from sglang.multimodal_gen.runtime.cache.conditioning import cached_condition_image
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     expand_request_outputs,
 )
@@ -28,7 +26,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.vision import load_image, load_video
+from sglang.multimodal_gen.runtime.utils.vision import (
+    load_image,
+    load_video,
+    preprocess_image,
+)
 
 logger = init_logger(__name__)
 
@@ -79,7 +81,15 @@ class InputValidationStage(PipelineStage):
         self.vae_image_processor = vae_image_processor
 
     def load_condition_image(self, image):
-        return load_image(image)
+        return cached_condition_image(image, load_image)
+
+    def _load_condition_path(self, path):
+        if path.endswith(".mp4"):
+            return load_video(path, max_frames=1)[0]
+        return self.load_condition_image(path)
+
+    def _load_condition_images(self, paths):
+        return [self._load_condition_path(path) for path in paths]
 
     def iter_sequential_requests(
         self, batch: Req, server_args: ServerArgs
@@ -203,8 +213,8 @@ class InputValidationStage(PipelineStage):
                 batch.condition_image = [batch.condition_image]
 
             processed_images = []
-            final_image = batch.condition_image[-1]
             config = server_args.pipeline_config
+            final_image = config.output_size_condition_image(batch.condition_image)
             config.preprocess_vae_image(batch, self.vae_image_processor)
 
             for img in batch.condition_image:
@@ -262,18 +272,17 @@ class InputValidationStage(PipelineStage):
             ow, oh = _best_output_size(iw, ih, dw, dh, max_area)
 
             scale = max(ow / iw, oh / ih)
-            img = img.resize((round(iw * scale), round(ih * scale)), Image.LANCZOS)
-            logger.debug("resized condition image to: %sx%s", img.height, img.width)
-
-            # center-crop
-            x1 = (img.width - ow) // 2
-            y1 = (img.height - oh) // 2
-            img = img.crop((x1, y1, x1 + ow, y1 + oh))
-            assert img.width == ow and img.height == oh
-
-            # to tensor
-            img = TF.to_tensor(img).sub_(0.5).div_(0.5).to(self.device).unsqueeze(1)
-            img = img.unsqueeze(0)
+            rw, rh = round(iw * scale), round(ih * scale)
+            img = (
+                preprocess_image(
+                    img,
+                    device=self.device,
+                    size=(rw, rh),
+                    crop=((rh - oh) // 2, (rw - ow) // 2, oh, ow),
+                )
+                .contiguous()
+                .unsqueeze(2)
+            )
             batch.height = oh
             batch.width = ow
             # TODO: should we store in a new field: pixel values?
@@ -330,12 +339,7 @@ class InputValidationStage(PipelineStage):
                 image = image[0]  # not support multi image input yet.
 
             max_area = server_args.pipeline_config.max_area
-            if hasattr(batch, "height") and hasattr(batch, "width"):
-                aspect_ratio = batch.height / batch.width
-            else:
-                aspect_ratio = (
-                    batch.sampling_params.height / batch.sampling_params.width
-                )
+            aspect_ratio = batch.height / batch.width
             mod_value = (
                 server_args.pipeline_config.vae_config.arch_config.scale_factor_spatial
                 * server_args.pipeline_config.dit_config.arch_config.patch_size[1]
@@ -344,7 +348,6 @@ class InputValidationStage(PipelineStage):
                 max_area, aspect_ratio, mod_value
             )
 
-            config = server_args.pipeline_config
             image, (final_w, final_h) = (
                 server_args.pipeline_config.preprocess_condition_image(
                     image, width, height, self.vae_image_processor
@@ -437,32 +440,14 @@ class InputValidationStage(PipelineStage):
         # @TODO(Wei) hard-coded for wan2.2 5b ti2v for now. Should put this in image_encoding stage
         if batch.image_path is not None:
             if isinstance(batch.image_path, list):
-                batch.condition_image = []
-                for path in batch.image_path:
-                    if path.endswith(".mp4"):
-                        image = load_video(path)[0]
-                    else:
-                        image = self.load_condition_image(path)
-                    batch.condition_image.append(image)
-
-                # Use the first image for size reference
-                condition_image_width = batch.condition_image[0].width
-                condition_image_height = batch.condition_image[0].height
-                batch.original_condition_image_size = (
-                    condition_image_width,
-                    condition_image_height,
-                )
+                batch.condition_image = self._load_condition_images(batch.image_path)
+                image = batch.condition_image[0]
             else:
-                if batch.image_path.endswith(".mp4"):
-                    image = load_video(batch.image_path)[0]
-                else:
-                    image = self.load_condition_image(batch.image_path)
+                image = self._load_condition_path(batch.image_path)
                 batch.condition_image = image
-                condition_image_width, condition_image_height = (
-                    image.width,
-                    image.height,
-                )
-                batch.original_condition_image_size = image.size
+
+            condition_image_width, condition_image_height = image.size
+            batch.original_condition_image_size = image.size
 
             if (
                 get_request_task_type(batch, server_args.pipeline_config)

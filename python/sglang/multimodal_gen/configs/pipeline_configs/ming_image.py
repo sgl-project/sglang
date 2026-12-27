@@ -8,10 +8,8 @@ from sglang.multimodal_gen.configs.models.encoders.ming_image import (
     MingImageEncoderConfig,
 )
 from sglang.multimodal_gen.configs.models.vaes.qwenimage import QwenImageVAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.base import (
-    ImagePipelineConfig,
-    ModelTaskType,
-)
+from sglang.multimodal_gen.configs.pipeline_configs.base import ImagePipelineConfig
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
 
 @dataclass
@@ -104,8 +102,16 @@ def register():
     register_configs(
         sampling_param_cls=MingImageLayerSamplingParams,
         pipeline_config_cls=MingImageLayerPipelineConfig,
-        hf_model_paths=["inclusionAI/Ming-Image-0.1-Design-Layer"],
-        model_detectors=[lambda model: "ming-image-0.1-design-layer" in model.lower()],
+        hf_model_paths=[
+            "inclusionAI/Ming-Image-0.1-Design-Layer",
+            "inclusionAI/Ming-Image-0.2-Design-Layer",
+        ],
+        model_detectors=[
+            lambda model: any(
+                f"ming-image-{version}-design-layer" in model.lower()
+                for version in ("0.1", "0.2")
+            )
+        ],
     )
     register_configs(
         sampling_param_cls=MingImageSamplingParams,
