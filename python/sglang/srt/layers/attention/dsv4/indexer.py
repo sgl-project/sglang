@@ -32,6 +32,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
@@ -1168,7 +1169,9 @@ class C4Indexer(nn.Module):
         q_lora_quant=None,
     ) -> Tuple[IndexerQuery, torch.Tensor]:
         # q_lora_quant: fp8 group quant of this q_lora already made for the attention wq_b.
-        q, _ = self.wq_b(q_lora if q_lora_quant is None else q_lora_quant)
+        q, _ = apply_fp8_projection(
+            self.wq_b, q_lora if q_lora_quant is None else q_lora_quant
+        )
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.use_fp4_indexer and is_hip():
             q_fp4, q_scale = aiter_q_indexer_fp4(
