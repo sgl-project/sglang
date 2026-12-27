@@ -81,14 +81,10 @@ class TestTlxBackend(CustomTestCase):
         backend.kv_cache_is_vectorized_5d = False
         backend.use_muse_attention_paths = False
         backend._muse_ck_block_prefill = False
-        backend.muse_reuse_extend_metadata = False
-        backend.muse_reuse_verify_lengths = False
         backend.muse_extend_fp8_q = False
         backend.muse_extend_gluon = False
-        backend.muse_extend_swa_gluon = False
         backend.muse_extend_fly = False
         backend._muse_extend_fp8_logged = False
-        backend.muse_verify_kernels = frozenset()
         backend.dcp_world_size = 1
         backend.kv_cache_dtype = args["k"].dtype
         backend.input_dtype = args["out"].dtype
@@ -222,6 +218,41 @@ class TestTlxBackend(CustomTestCase):
             kwargs["q"].view(torch.uint8), expected_q.view(torch.uint8)
         )
         self.assertTrue(backend._tlx_fallback_reasons)
+
+    def test_fp8_prefill_q_stays_unquantized_on_utlx(self):
+        backend, batch, layer, args, reference = self.case((17, 129), (17, 2048))
+        backend._fp8_prefill_q_enabled = True
+        with patch.object(
+            backend, "_quantize_q_fp8", wraps=backend._quantize_q_fp8
+        ) as quantize:
+            output = backend.forward_extend(
+                args["q"], None, None, layer, batch, save_kv_cache=False
+            )
+        quantize.assert_not_called()
+        self.assert_accuracy(output, reference)
+        self.assertFalse(backend._tlx_fallback_reasons)
+        self.assertTrue(any(key[0] == "extend" for key in backend._tlx_dispatched))
+
+    def test_fp8_prefill_q_routed_to_aiter_is_quantized(self):
+        backend, batch, layer, args, _ = self.case((17, 129), (17, 2048))
+        backend._fp8_prefill_q_enabled = True
+        backend._tlx_phases = frozenset({"decode"})
+        expected_q, expected_descale = backend._quantize_q_fp8(args["q"])
+
+        with patch(
+            "sglang.srt.layers.attention.aiter_backend.unified_attention"
+        ) as aiter_attention:
+            backend.forward_extend(
+                args["q"], None, None, layer, batch, save_kv_cache=False
+            )
+
+        aiter_attention.assert_called_once()
+        kwargs = aiter_attention.call_args.kwargs
+        self.assertIs(kwargs["q_descale"], expected_descale)
+        torch.testing.assert_close(
+            kwargs["q"].view(torch.uint8), expected_q.view(torch.uint8)
+        )
+        self.assertFalse(backend._tlx_dispatched)
 
     def test_verify_graph_replay_updates_lengths_and_pages(self):
         backend, batch, layer, args, _ = self.case((8, 8), (71, 2051), 31)

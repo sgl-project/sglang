@@ -2236,14 +2236,14 @@ class AiterAttnBackend(AttentionBackend):
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         # Startup excludes Muse, including generic fallbacks; per-call gates
         # preserve already prepared Q and speculative/diffusion modes.
-        if (
-            self._fp8_prefill_q_enabled
-            and q_descale is None
-            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
-        ):
-            q_u, q_descale = self._quantize_q_fp8(q_u)
         self._run_unified_attention(
             forward_mode=forward_batch.forward_mode,
+            quantize_q_for_aiter=(
+                self._fp8_prefill_q_enabled
+                and q_descale is None
+                and forward_batch.forward_mode
+                in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            ),
             q=q_u,
             k=k_paged,
             v=v_paged,

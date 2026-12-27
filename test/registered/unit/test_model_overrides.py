@@ -2042,7 +2042,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 reason = _tlx_tree_verify_reason(view, topk)
                 self.assertEqual(reason is not None, rejected)
                 if rejected:
-                    self.assertIn("tree-masked target verify", reason)
+                    self.assertIn(
+                        "is not supported when target verify runs on the tlx", reason
+                    )
 
     def test_deterministic_bf16_moe_runner_selection_and_guards(self):
         """Under --enable-deterministic-inference on SM100/103/107, unquantized
