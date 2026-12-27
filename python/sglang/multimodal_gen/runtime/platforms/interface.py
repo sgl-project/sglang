@@ -28,6 +28,7 @@ logger = init_logger(__name__)
 class AttentionBackendEnum(enum.Enum):
     FA2 = enum.auto()
     FLASHINFER_FA2 = enum.auto()
+    FLASHINFER_CUTE_DSL = enum.auto()
     FA = enum.auto()
     SLIDING_TILE_ATTN = enum.auto()
     TORCH_SDPA = enum.auto()
@@ -48,8 +49,6 @@ class AttentionBackendEnum(enum.Enum):
     SAGE_SLA_ATTN = enum.auto()
     LASER_ATTN = enum.auto()
     ASCEND_SPARSE_ATTN = enum.auto()
-    BLOCK_SPARSE_ATTN = enum.auto()
-    RAIN_FUSION_ATTN = enum.auto()
     SOL_ATTN = enum.auto()
     SUBBLOCK_SPARSE_ATTN = enum.auto()
     CUBE_SPARSE_ATTN = enum.auto()
@@ -73,8 +72,6 @@ class AttentionBackendEnum(enum.Enum):
             AttentionBackendEnum.SAGE_SLA_ATTN,
             AttentionBackendEnum.SPARGE_ATTN,
             AttentionBackendEnum.LASER_ATTN,
-            AttentionBackendEnum.BLOCK_SPARSE_ATTN,
-            AttentionBackendEnum.RAIN_FUSION_ATTN,
             AttentionBackendEnum.ASCEND_SPARSE_ATTN,
             AttentionBackendEnum.SOL_ATTN,
             AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,

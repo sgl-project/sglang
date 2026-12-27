@@ -300,14 +300,12 @@ def _fused_mamba_state_scatter_with_mask_kernel(
 
     src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
 
-    # Bounds check to avoid illegal memory access
-    if not (
-        (dst_idx >= 0)
-        & (dst_idx < dst_req_size)
-        & (src_idx >= 0)
-        & (src_idx < src_req_size)
-        & (step_idx < src_step_size)
-    ):
+    # Separate bounds checks also lower safely on the HGGC Triton backend.
+    if dst_idx < 0 or dst_idx >= dst_req_size:
+        return
+    if src_idx < 0 or src_idx >= src_req_size:
+        return
+    if step_idx >= src_step_size:
         return
 
     # Compute base offsets
@@ -324,7 +322,7 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     mask = offsets < elem_per_entry
 
     # Load from source and store to destination
-    data = tl.load(src_ptr + src_offset + offsets, mask=mask)
+    data = tl.load(src_ptr + src_offset + offsets, mask=mask, other=0.0)
     tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
 
 
@@ -495,13 +493,11 @@ def _fused_conv_window_scatter_with_mask_kernel(
     else:
         src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
 
-    if not (
-        (dst_idx >= 0)
-        & (dst_idx < dst_req_size)
-        & (src_idx >= 0)
-        & (src_idx < src_req_size)
-        & (step_idx < src_step_size)
-    ):
+    if dst_idx < 0 or dst_idx >= dst_req_size:
+        return
+    if src_idx < 0 or src_idx >= src_req_size:
+        return
+    if step_idx >= src_step_size:
         return
 
     start = pid_block * BLOCK_SIZE

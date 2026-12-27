@@ -4,12 +4,12 @@ from unittest.mock import Mock, patch
 
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.mem_cache import kv_pool_setup
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
     PhaseConfig,
 )
-from sglang.srt.model_executor.model_runner_components import kv_pool_runtime
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -49,6 +49,9 @@ class TestCanaryHeadroom(CustomTestCase):
             draft_pools = tuple(
                 SimpleNamespace(post_capture_active=False) for _ in drafts
             )
+        configurator = Mock()
+        configurator.config_from_budget.return_value = config
+        configurator.resolve_max_num_reqs.return_value = 16
         runner = SimpleNamespace(
             token_to_kv_pool=pool,
             device="cuda",
@@ -58,18 +61,16 @@ class TestCanaryHeadroom(CustomTestCase):
             # 2 GiB measured plus the 2 GiB fixed margin: the 4 GiB these tests assume.
             post_capture_transient_bytes=2 * _GIB,
             post_capture_unreplayable_shapes=[],
+            post_capture_decode_max_bs=None,
             model=SimpleNamespace(modules=lambda: ()),
             max_running_requests=16 if eager_gap else None,
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=6 * _GIB),
             canary_manager=target,
-            kv_cache_configurator=Mock(),
             max_total_num_tokens=1_000_000,
             token_to_kv_pool_allocator=Mock(),
             req_to_token_pool=Mock(),
         )
-        runner.kv_cache_configurator.config_from_budget.return_value = config
-        runner.kv_cache_configurator.resolve_max_num_reqs.return_value = 16
         with (
             get_context().override_server_args(
                 disaggregation_mode="null",
@@ -77,29 +78,33 @@ class TestCanaryHeadroom(CustomTestCase):
                     decode=PhaseConfig(backend=Backend.FULL, max_bs=8)
                 ),
             ),
-            patch.object(kv_pool_runtime.torch.cuda, "synchronize"),
+            patch.object(kv_pool_setup.torch.cuda, "synchronize"),
             get_parallel().override(
                 world_group=SimpleNamespace(world_size=1, cpu_group=None)
             ),
-            patch.object(kv_pool_runtime, "get_available_gpu_memory", return_value=20),
-            patch.object(kv_pool_runtime, "mambaish_config", return_value=None),
+            patch.object(kv_pool_setup, "get_available_gpu_memory", return_value=20),
+            patch.object(kv_pool_setup, "mambaish_config", return_value=None),
+            patch.object(kv_pool_setup, "get_device_memory_capacity", return_value=32),
             patch.object(
-                kv_pool_runtime, "get_device_memory_capacity", return_value=32
-            ),
-            patch.object(
-                kv_pool_runtime,
+                kv_pool_setup,
                 "pre_capture_activation_reserve_mb",
                 return_value=8 * 1024,
             ),
             patch.object(
-                kv_pool_runtime, "graph_pool_borrow_enabled", return_value=graph_borrow
+                kv_pool_setup, "graph_pool_borrow_enabled", return_value=graph_borrow
             ),
-            patch.object(kv_pool_runtime, "mm_runtime_reservation_gb", return_value=1),
+            patch.object(kv_pool_setup, "mm_runtime_reservation_gb", return_value=1),
         ):
-            resize = kv_pool_runtime.compute_post_capture_kv_resize(
+            resize = kv_pool_setup.compute_post_capture_kv_resize(
                 runner,
+                kv_cache_configurator=configurator,
                 draft_runners=tuple(
-                    SimpleNamespace(canary_manager=m, token_to_kv_pool=p)
+                    SimpleNamespace(
+                        canary_manager=m,
+                        token_to_kv_pool=p,
+                        kv_loc_space_scale=1,
+                        req_to_token_pool=SimpleNamespace(),
+                    )
                     for m, p in zip(drafts, draft_pools)
                 ),
             )
@@ -107,7 +112,7 @@ class TestCanaryHeadroom(CustomTestCase):
         runner.token_to_kv_pool_allocator.resize.assert_called_once_with(config)
         runner.req_to_token_pool.reset_aux_cache_allocator.assert_called_once_with()
         self.assertEqual(resize.max_total_num_tokens, config.max_total_num_tokens)
-        args, kwargs = runner.kv_cache_configurator.config_from_budget.call_args
+        args, kwargs = configurator.config_from_budget.call_args
         self.assertEqual(kwargs, {"cap_tokens": 1_000_000})
         return args[0]
 

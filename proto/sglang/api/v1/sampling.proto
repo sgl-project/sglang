@@ -105,6 +105,18 @@ message SamplingParams {
   // so generation runs to a stop condition or the context limit. An explicit
   // max_new_tokens wins.
   optional bool use_remaining_context = 29;
+  // Exempt reasoning tokens from string/regex stop matching; stops only apply
+  // once reasoning closes (default false for OpenAI parity; enabled on Anthropic
+  // /v1/messages when thinking is active).
+  optional bool ignore_stop_in_reasoning = 30 [
+    (sglang.json.v1.field_json).null_policy = NULL_POLICY_RESETS_DEFAULT,
+    (sglang.json.v1.field_json).default_bool = false
+  ];
+  // Stop only on stop_token_ids, ignoring model/tokenizer EOS token IDs.
+  optional bool stop_token_ids_only = 31 [
+    (sglang.json.v1.field_json).null_policy = NULL_POLICY_RESETS_DEFAULT,
+    (sglang.json.v1.field_json).default_bool = false
+  ];
 }
 
 message WatermarkRequestConfig {
