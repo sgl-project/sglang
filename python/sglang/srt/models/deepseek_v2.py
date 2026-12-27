@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import contextmanager, nullcontext
 from functools import cached_property
 from typing import (
@@ -296,6 +297,64 @@ _enable_pcg_dsv2_dual_stream = (
 )
 
 
+_H147_DENSE = os.environ.get("SGLANG_OPT_H147_DENSE", "0") == "1"
+
+
+def _h147_get(mlp, x):
+    """SGLANG_OPT_H147_DENSE=1: the NVFP4 dense MLP (TP shard I = 1536, H = 4096, swiglu_limit 10) at M <= 8 as one
+    launch (sglang.kernels.ops.gemm.h147_dense_mlp). Built on the first eager call (never under capture); None ->
+    the stock path (prefill, other shapes, other quantizations)."""
+    st = getattr(mlp, "_h147", False)
+    if st is None:
+        return None
+    if st is not False:
+        return st
+    if torch.cuda.is_current_stream_capturing() or torch.compiler.is_compiling():
+        return None
+    mlp._h147 = None
+    try:
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4LinearMethod
+
+        gu, dn = mlp.gate_up_proj, mlp.down_proj
+        ok = (
+            _is_cuda
+            and not mlp.is_replicated
+            and mlp.swiglu_limit is not None
+            and float(mlp.swiglu_limit) == 10.0
+            and isinstance(getattr(gu, "quant_method", None), ModelOptFp4LinearMethod)
+            and isinstance(getattr(dn, "quant_method", None), ModelOptFp4LinearMethod)
+            and gu.quant_method.quant_mode == "w4a4"
+            and dn.quant_method.quant_mode == "w4a4"
+            and x.dtype == torch.bfloat16
+            and x.shape[1] == 4096
+            and gu.output_size_per_partition == 2 * 1536
+            and dn.output_size_per_partition == 4096
+            and tuple(gu.weight.shape) == (3072, 2048)
+            and tuple(dn.weight.shape) == (4096, 768)
+            and getattr(gu, "weights_padding_cols", 0) == 0
+            and getattr(dn, "weights_padding_cols", 0) == 0
+            and not getattr(gu, "_accepts_prequantized_fp4", False)
+            and not getattr(gu.quant_method.quant_config, "is_awq", False)
+        )
+        if not ok:
+            logger.info("H147: dense MLP not eligible (stock path)")
+            return None
+        from sglang.kernels.ops.gemm import h147_dense_mlp as hk
+
+        sgu = hk.unswizzle_scale(gu.weight_scale_interleaved, 3072, 256)
+        sdn = hk.unswizzle_scale(dn.weight_scale_interleaved, 4096, 96)
+        wgu = gu.weight.view(torch.uint8)
+        pw = hk.prepare_weights(wgu[:1536], wgu[1536:], sgu[:1536], sgu[1536:], dn.weight.view(torch.uint8), sdn)
+        mlp._h147 = hk.H147DenseMlp(
+            pw[0], pw[1], gu.alpha, dn.alpha, gu.input_scale_inv, dn.input_scale_inv, defs=hk.defs_from_env()
+        )
+        logger.info("H147: fused NVFP4 dense MLP at M <= 8 enabled")
+    except Exception:
+        logger.exception("H147: build failed (stock path)")
+        mlp._h147 = None
+    return mlp._h147
+
+
 class DeepseekV2MLP(nn.Module):
     def __init__(
         self,
@@ -361,6 +420,16 @@ class DeepseekV2MLP(nn.Module):
     ):
         if self.is_replicated and x.shape[0] == 0:
             return x
+
+        if (
+            _H147_DENSE
+            and gateup_pre_quant is None
+            and isinstance(x, torch.Tensor)
+            and 1 <= x.shape[0] <= 8
+        ):
+            fused = _h147_get(self, x)
+            if fused is not None:
+                return fused(x)
 
         if (
             getattr(self, "_enable_nvfp4_gemm_swiglu_fusion", False)
