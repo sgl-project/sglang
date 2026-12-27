@@ -535,5 +535,88 @@ def test_ragged_cutoff_preserves_distribution(block):
         assert abs(observed.item() - expected) < 0.004, (sequence, observed, expected)
 
 
+@pytest.mark.skipif(
+    DEVICE != "cuda" or torch.version.hip is not None, reason="CUDA only"
+)
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("greedy_draft", [False, True])
+def test_dspark_seeded_verification(filtered, greedy_draft):
+    """Draft randomness must not change a seeded target prefix or bonus."""
+    from sglang.srt.layers.sampler import multinomial_with_seed
+
+    batch, width, vocab = 8, 4, 128
+    rows = torch.arange(batch, device=DEVICE)
+    seeds = rows + 731
+    prefix = (rows * 17 + 3).int()
+    temperatures = torch.ones(batch, 1, device=DEVICE)
+    weights = torch.zeros(batch, vocab, device=DEVICE)
+    weights[:, :4] = torch.tensor([8, 5, 2, 1], device=DEVICE)
+    logits = weights.log().repeat_interleave(width, dim=0)
+
+    # Token IDs are already sorted by descending probability. The nucleus
+    # keeps the first three tokens, whose joint mass is 15/16.
+    probs = weights / 16
+    if filtered:
+        probs[:, 3] = 0
+    draws = torch.cat(
+        [multinomial_with_seed(probs.log(), seeds, prefix + i) for i in range(width)],
+        dim=1,
+    )
+    # One row in the truncated batch is greedy. The other rows must
+    # retain their own seeded draws even next to that row.
+    greedy_mask = rows == (3 if filtered else -1)
+    draws[greedy_mask] = 0
+    matched = rows % width
+    candidates = torch.full((batch, width), 77, device=DEVICE)
+    match = torch.arange(width - 1, device=DEVICE) < matched[:, None]
+    candidates[:, 1:] = torch.where(match, draws[:, :-1], 77)
+    draft = candidates[:, 1:].contiguous()
+    scores = None
+    if not greedy_draft:
+        scores = torch.full((batch, width - 1, vocab), -torch.inf, device=DEVICE)
+        scores.scatter_(-1, draft.unsqueeze(-1), 0.0)
+    block = DraftBlockResult(
+        draft_tokens=draft,
+        corrected_logits=scores,
+        greedy_mask=greedy_mask,
+        temperatures=temperatures.view(-1),
+        greedy_draft=greedy_draft,
+    )
+    info = SimpleNamespace(
+        facts=SamplingFacts(
+            seeded=True,
+            any_greedy=filtered,
+            need_top_k=filtered,
+            need_top_p=filtered,
+        ),
+        sampling_seeds=seeds,
+        temperatures=temperatures,
+        top_ks=torch.full_like(rows, 4 if filtered else vocab, dtype=torch.int32),
+        top_ps=torch.full((batch,), 0.9 if filtered else 1.0, device=DEVICE),
+        min_ps=torch.zeros(batch, device=DEVICE),
+    )
+    info.top_ks[greedy_mask] = 1
+    cap = torch.where(rows < width, width, 2).int()
+    expected = torch.minimum(matched, cap - 1)
+    for _ in range(2):
+        torch.rand(batch * width, device=DEVICE)
+        lengths, bonus_tokens, trim = accept_draft_tokens(
+            candidates=candidates,
+            target_logits=logits,
+            draft_block=block,
+            sampling_info=info,
+            draft_input=SimpleNamespace(
+                max_top_k=4 if filtered else None, uniform_top_k_value=None
+            ),
+            gamma=width - 1,
+            verify_num_draft_tokens=width,
+            cutoff_layout=SimpleNamespace(verify_lens=cap),
+            prefix_lens=prefix,
+        )
+        assert torch.equal(lengths, expected)
+        assert torch.equal(bonus_tokens, draws[rows, expected])
+        assert torch.equal(trim, matched - expected)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
