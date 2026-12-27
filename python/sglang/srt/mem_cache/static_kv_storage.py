@@ -495,6 +495,7 @@ class StaticKVStorage:
             torch.get_device_module(ids.device).current_stream().wait_stream(
                 self._free_fence
             )
+
     def record_forward(
         self,
         forward_done,
