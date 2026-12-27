@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
@@ -37,6 +38,7 @@ from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.inkling2.processor import Inkling2MultimodalProcessor
 from sglang.srt.multimodal.media_artifacts.base import MediaArtifactInput
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors import muse_spark_omni as muse_spark_omni_mod
 from sglang.srt.multimodal.processors.deepseek_v41 import DeepseekV41ImageProcessor
 from sglang.srt.multimodal.processors.kimi_common import kimi_image_identity
 from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
@@ -668,9 +670,16 @@ class TestArtifactProcessorsSkipRedundantTensorHashing(CustomTestCase):
             audio_config=SimpleNamespace(patch_sizes=[2, 2]),
             to_dict=lambda: {"model_type": "muse_spark"},
         )
-        proc = MuseSpark1xOmniMultimodalProcessor(
-            cfg, args, tok, None, skip_mm_pool=True
-        )
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        with patch.object(
+            muse_spark_omni_mod,
+            "get_model",
+            return_value=SimpleNamespace(model_path=tmpdir.name, revision=None),
+        ):
+            proc = MuseSpark1xOmniMultimodalProcessor(
+                cfg, args, tok, None, skip_mm_pool=True
+            )
         self.addCleanup(proc.shutdown)
         return proc
 
