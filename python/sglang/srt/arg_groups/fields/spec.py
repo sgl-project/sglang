@@ -31,8 +31,24 @@ class Spec(msgspec.Struct):
     # -------------------------------------------------------------------------
     speculative_algorithm: A[
         Optional[str],
-        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
+        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO, CLOVER. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
     ] = None
+    speculative_clover_accept_rule: A[
+        Literal["threshold", "exact"],
+        "Clover draft acceptance: probability threshold or exact verify argmax match. "
+        "Neither rule provides distribution-preserving stochastic acceptance.",
+    ] = "threshold"
+    speculative_clover_accept_ratio: A[
+        float,
+        "Clover threshold-rule ceiling (Medusa typical-acceptance epsilon). "
+        "Binds only below the entropy term, which never exceeds the delta, "
+        "so the default 1.0 leaves it inactive. (Optional)",
+    ] = 1.0
+    speculative_clover_accept_delta: A[
+        float,
+        "Clover threshold-rule entropy factor (Medusa typical-acceptance delta). "
+        "The 0.6 default matches the reference Clover serving implementation.",
+    ] = 0.6
     uno_lora_path: A[Optional[str], "Path to the UNO draft LoRA checkpoint."] = None
     speculative_draft_model_path: A[
         Optional[str],
@@ -70,7 +86,8 @@ class Spec(msgspec.Struct):
     ] = None
     speculative_dflash_block_size: A[
         Optional[int],
-        "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
+        "DFLASH draft input block size. Equal to --speculative-num-draft-tokens "
+        "except for DMTP checkpoints whose verify window includes an extra proposal.",
     ] = None
     speculative_domino_candidate_pool_size: A[
         int,
@@ -251,6 +268,7 @@ class Spec(msgspec.Struct):
                 "megamoe",
                 "deepep_v2",
                 "pplx",
+                "mscclpp",
                 "ascend_ops",
             ],
             resolvable=True,

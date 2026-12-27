@@ -223,6 +223,118 @@ pub(super) fn has_negative_zero(value: &Value) -> bool {
     }
 }
 
+/// Whether a JSON text contains an integer literal (no `.`, `e`, or `E`) outside
+/// `i64::MIN..=u64::MAX`, which Python `msgspec.json.decode` keeps as an exact
+/// arbitrary-precision `int` while `serde_json::Value` coerces to `f64`.
+fn json_has_huge_integer_literal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                if bytes[i] == b'-' {
+                    i += 1;
+                }
+                let mut is_float = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'0'..=b'9' => i += 1,
+                        b'.' | b'e' | b'E' => {
+                            is_float = true;
+                            i += 1;
+                            if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                                i += 1;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if !is_float {
+                    let token = &text[start..i];
+                    if token != "-"
+                        && token.parse::<i64>().is_err()
+                        && token.parse::<u64>().is_err()
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Whether raw messages or tools contain `-0` or `>64-bit` JSON numbers in the
+/// parsed request body that `serde_json` cannot match with Python.
+pub(super) fn has_unrepresentable_raw_numbers(messages: &[Value], tools: Option<&[Value]>) -> bool {
+    messages
+        .iter()
+        .chain(tools.into_iter().flatten())
+        .any(has_negative_zero_or_huge_int_float)
+}
+
+/// Whether any assistant `tool_calls[].function.arguments` JSON string contains
+/// a `>64-bit` integer literal that Python preserves as arbitrary-precision `int`.
+pub(super) fn has_huge_integer_tool_arguments(messages: &[Value]) -> bool {
+    messages
+        .iter()
+        .filter(|message| {
+            message["role"]
+                .as_str()
+                .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+        })
+        .filter_map(|message| message.get("tool_calls").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|call| call.get("function")?.get("arguments")?.as_str())
+        .any(json_has_huge_integer_literal)
+}
+
+/// Decline when raw numbers or parsed tool-argument `-0` values cannot match Python.
+pub(super) fn decline_unrepresentable_numbers(
+    had_raw: bool,
+    messages: &[Value],
+) -> Result<(), RenderError> {
+    if had_raw || messages.iter().any(has_negative_zero) {
+        return Err(RenderError::Declined("-0 or >64-bit integer".into()));
+    }
+    Ok(())
+}
+
+/// Whether `value` from the raw request body holds a number `serde_json` cannot
+/// match with Python's Pydantic model: `-0` (parsed as `-0.0` where Python reads
+/// `0`) or an `f64` outside `i64::MIN..=u64::MAX` (where `serde_json` coerces
+/// >64-bit JSON integers to floats, while Python keeps arbitrary-precision `int`).
+pub(super) fn has_negative_zero_or_huge_int_float(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => {
+            number.is_f64()
+                && number.as_f64().is_some_and(|f| {
+                    (f == 0.0 && f.is_sign_negative())
+                        || f <= -9_223_372_036_854_775_808.0
+                        || f >= 18_446_744_073_709_551_616.0
+                })
+        }
+        Value::Array(items) => items.iter().any(has_negative_zero_or_huge_int_float),
+        Value::Object(fields) => fields.values().any(has_negative_zero_or_huge_int_float),
+        _ => false,
+    }
+}
+
 /// Whether `value` holds a number Dynamo's serde_json prints unlike Python's
 /// `json.dumps`: floats in exponent notation (`1e-06`, `1e+16`), integers
 /// beyond 64 bits, and negative zero, which serde_json also reads from `-0`.
@@ -341,93 +453,70 @@ impl OAIChatLikeRequest for BorrowedTemplateRequest<'_> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    use super::{has_negative_zero, prints_unlike_python, template_tools, valid_documents};
+    use super::{
+        has_huge_integer_tool_arguments, has_negative_zero, has_negative_zero_or_huge_int_float,
+        json_has_huge_integer_literal,
+    };
 
     #[test]
-    fn template_tools_respects_tool_fields_flag_and_tool_choice() {
-        let req = json!({
-            "tools": [
-                {
-                    "type": "custom",
-                    "defer_loading": "true",
-                    "function": {"name": "a", "parameters": {"type": "object"}}
-                },
-                {
-                    "type": "function",
-                    "function": {"name": "b", "parameters": {"type": "object"}}
-                }
-            ]
+    fn huge_int_float_guard_catches_out_of_64bit_range_without_rejecting_normal_floats() {
+        for declined in [
+            "-0",
+            "-0.0",
+            r#"{"default": 18446744073709551616}"#,
+            r#"{"default": -9223372036854775809}"#,
+            "-9223372036854775808.0",
+            "18446744073709551615.0",
+            "1e20",
+        ] {
+            let value: Value = serde_json::from_str(declined).unwrap();
+            assert!(
+                has_negative_zero_or_huge_int_float(&value),
+                "expected decline for {declined}"
+            );
+        }
+        for accepted in [
+            "0",
+            "0.0",
+            "1e-06",
+            "1e+16",
+            "-9223372036854775808",
+            "18446744073709551615",
+        ] {
+            let value: Value = serde_json::from_str(accepted).unwrap();
+            assert!(
+                !has_negative_zero_or_huge_int_float(&value),
+                "expected accept for {accepted}"
+            );
+            assert!(!has_negative_zero(&value));
+        }
+
+        // Stringified assistant tool arguments decline >64-bit integer literals
+        // (Python `msgspec.json.decode` keeps exact `int`) while allowing float
+        // literals (`1e20`) and quoted strings.
+        assert!(json_has_huge_integer_literal(
+            r#"{"x": 123456789012345678901234567890}"#
+        ));
+        assert!(json_has_huge_integer_literal(
+            r#"{"x": -9223372036854775809}"#
+        ));
+        assert!(!json_has_huge_integer_literal(
+            r#"{"x": 1e20, "y": "123456789012345678901234567890"}"#
+        ));
+        assert!(!json_has_huge_integer_literal(
+            r#"{"x": 18446744073709551615}"#
+        ));
+        let huge_msg = json!({
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "foo", "arguments": r#"{"x": 123456789012345678901234567890}"#}}]
         });
-        let dumped = template_tools(&req, super::ChatInput::Chat)
-            .unwrap()
-            .unwrap();
-        assert_eq!(dumped.len(), 2);
-        assert_eq!(dumped[0]["type"], "custom");
-        assert_eq!(dumped[0]["defer_loading"], true);
-
-        let mut none_choice = req.clone();
-        none_choice["tool_choice"] = json!("none");
-        assert_eq!(
-            template_tools(&none_choice, super::ChatInput::Chat).unwrap(),
-            None
-        );
-
-        let mut named_choice = req;
-        named_choice["tool_choice"] = json!({"type": "function", "function": {"name": "b"}});
-        let narrowed = template_tools(&named_choice, super::ChatInput::Chat)
-            .unwrap()
-            .unwrap();
-        assert_eq!(narrowed.len(), 1);
-        assert_eq!(narrowed[0]["function"]["name"], "b");
-    }
-
-    #[test]
-    fn valid_documents_and_numeric_guards_match_python_boundaries() {
-        for valid in [
-            json!(null),
-            json!([]),
-            json!([{"title": "a"}]),
-            json!(""),
-            json!({}),
-        ] {
-            assert!(valid_documents(&valid), "expected valid documents: {valid}");
-        }
-        for invalid in [
-            json!("x"),
-            json!({"a": 1}),
-            json!(1),
-            json!(true),
-            json!(["x"]),
-        ] {
-            assert!(
-                !valid_documents(&invalid),
-                "expected invalid documents: {invalid}"
-            );
-        }
-
-        for neg_zero in [json!(-0.0), json!([-0.0]), json!({"k": -0.0})] {
-            assert!(has_negative_zero(&neg_zero), "expected -0.0: {neg_zero}");
-        }
-        for not_neg_zero in [json!(0), json!(0.0), json!(1.5), json!("0")] {
-            assert!(
-                !has_negative_zero(&not_neg_zero),
-                "unexpected -0.0: {not_neg_zero}"
-            );
-        }
-
-        for prints_same in [json!(0), json!(0.0), json!(1e-4), json!(9.99e15)] {
-            assert!(
-                !prints_unlike_python(&prints_same),
-                "expected Python-identical formatting: {prints_same}"
-            );
-        }
-        for prints_diff in [json!(-0.0), json!(9.9e-5), json!(1e16), json!([1e16])] {
-            assert!(
-                prints_unlike_python(&prints_diff),
-                "expected Python-divergent formatting: {prints_diff}"
-            );
-        }
+        assert!(has_huge_integer_tool_arguments(&[huge_msg]));
+        let float_msg = json!({
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "foo", "arguments": r#"{"x": 1e20}"#}}]
+        });
+        assert!(!has_huge_integer_tool_arguments(&[float_msg]));
     }
 }

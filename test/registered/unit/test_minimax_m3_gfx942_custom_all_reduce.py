@@ -1,8 +1,8 @@
 """On gfx942 the MiniMax-M3.1 Quark export keeps custom all-reduce within its KV heads."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_amd_ci(est_time=2, stage="base-b", runner_config="1-gpu-small-amd")
 
 import unittest
 from types import SimpleNamespace
