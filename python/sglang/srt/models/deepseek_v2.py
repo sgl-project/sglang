@@ -213,6 +213,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_gfx95_supported,
     _is_hip,
+    _is_mlu,
     _is_musa,
     _is_npu,
     _is_xpu,
@@ -244,12 +245,14 @@ from sglang.srt.utils.aiter import (
     use_aiter,
     use_aiter_bpreshuffle_gfx95,
     use_aiter_gfx95,
+    use_aiter_gfx942,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
 _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _use_aiter_gfx95 = use_aiter_gfx95()
+_use_aiter_gfx942 = use_aiter_gfx942()
 if _use_aiter:
     from sglang.srt.layers.rocm_linear_utils import aiter_dsv3_router_gemm
 
@@ -891,11 +894,8 @@ class DeepseekV2MoE(nn.Module):
             serves_fused_mxfp4=serves_fused_mxfp4,
             prefix=add_prefix("experts", prefix),
             uses_expert_location=uses_expert_location,
-            # Not Qwen3.5-specific: any block-FP8 FusedMoE layer may defer finalize.
-            enable_qwen35_fp8_deferred_finalize=(
-                envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
-                and self.is_mistral_large_4
-            ),
+            # Mistral Large 4 can use the Qwen3.5 block-FP8 finalize path.
+            enable_qwen35_fp8_deferred_finalize=self.is_mistral_large_4,
         )
 
         if self.is_hash and not (is_nextn and is_deepseek_v4):
@@ -1023,6 +1023,7 @@ class DeepseekV2MoE(nn.Module):
                 or get_moe_a2a_backend().is_deepep_v2()
                 or get_moe_a2a_backend().is_ascend_ops()
                 or get_moe_a2a_backend().is_mscclpp()
+                or get_moe_a2a_backend().is_mlu()
                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
                 or envs.SGLANG_SHARED_EXPERT_TP1.get()
             )
@@ -1037,6 +1038,10 @@ class DeepseekV2MoE(nn.Module):
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )
+            if _is_cpu:
+                # shared_expert_cpu needs 2D W8A16 weights
+                self.shared_experts.gate_up_proj.cpu_w8a16_only = True
+                self.shared_experts.down_proj.cpu_w8a16_only = True
             # Flags must be set before weight load so
             # process_weights_after_loading sees them and builds the
             # [Up, Gate]-interleaved weight + scale.
@@ -1146,6 +1151,7 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_flashinfer()
             or get_moe_a2a_backend().is_deepep_v2()
             or get_moe_a2a_backend().is_ascend_ops()
+            or get_moe_a2a_backend().is_mlu()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
@@ -1715,6 +1721,7 @@ class DeepseekV2MoE(nn.Module):
             not _is_cuda
             and not _is_musa
             and not _is_xpu
+            and not _is_mlu
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
             or isinstance(self.experts.quant_method, KTEPWrapperMethod)
         ):
@@ -1858,6 +1865,7 @@ class DeepseekV2MoE(nn.Module):
                 else None
             ),  # block_size
             True,  # is_vnni
+            self.shared_experts.swiglu_limit,  # limit
         )
         if self.reduce_results:
             final_hidden_states = post_experts_all_reduce(final_hidden_states)
@@ -2518,6 +2526,10 @@ class DeepseekV2AttentionMLA(
                 prefix=add_prefix("q_b_proj", prefix),
                 parallel_group="attn_tp",
             )
+            if _is_cpu:
+                # qkv_proj_with_rope needs 2D W8A16 weights
+                self.fused_qkv_a_proj_with_mqa.cpu_w8a16_only = True
+                self.q_b_proj.cpu_w8a16_only = True
         else:
             self.q_proj = ColumnParallelLinear(
                 self.hidden_size,
@@ -2582,6 +2594,14 @@ class DeepseekV2AttentionMLA(
                 if enable_flashindexer:
                     indexer_kwargs["enable_flashindexer"] = True
                 self.indexer = indexer_cls(**indexer_kwargs)
+                if (
+                    _use_aiter_gfx942
+                    and is_glm_moe_dsa(config)
+                    and indexer_cls is not IndexerKPool
+                ):
+                    # MI300X, GLM-5.3 TP8, 100k keys: level at 250 rows, 3.6x at 6,000;
+                    # 64 is Kimi-K3's gfx950 value, not tuned below 250 rows
+                    self.indexer.tp_split_min_rows = 64
 
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,
@@ -2690,6 +2710,9 @@ class DeepseekV2AttentionMLA(
         self.w_kc = None
         self.w_vc = None
         self.w_scale = 1.0
+        # w_vc dequantized to bf16 for the gfx942 torch.bmm V absorb, kept by
+        # post_load_weights for a per-tensor FP8 w_vc there; None otherwise.
+        self.w_vc_bf16 = None
 
         # Full-head Q/absorb weights for --dcp-replicate-q-proj, gathered once
         # pre-CUDA-graph-capture by the model runner; None unless replicate is on.
@@ -2741,6 +2764,7 @@ class DeepseekV2AttentionMLA(
         tensor_attrs = [
             (self, "w_kc", 0),
             (self, "w_vc", 0),
+            (self, "w_vc_bf16", 0),
             (self, "w_scale_k", 0),
             (self, "w_scale_v", 0),
         ]
@@ -4002,8 +4026,10 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        from sglang.srt.platforms import current_platform
+
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
