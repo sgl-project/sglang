@@ -476,10 +476,7 @@ struct PerTokenGroupQuant8bitV2Kernel {
           masked_m);
     };
 
-    if (masked_layout) {
-      host::RuntimeCheck(
-          is_column_major && scale_ue8m0 && fuse_silu_and_mul,
-          "masked v2 quantization requires fused SiLU and column-major UE8M0 scales");
+    if (masked_layout && is_column_major && scale_ue8m0 && fuse_silu_and_mul) {
       launch_with_config(TypeTag<MaskedLayoutScheduler>{}, std::true_type{}, std::true_type{}, std::true_type{});
       return;
     }
