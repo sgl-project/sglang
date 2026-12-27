@@ -560,9 +560,7 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
         )
         # Re-validating with an inference tensor clears the stale signature.
         validator(MultimodalInputs(mm_items=[reused_item]))
-        self.assertNotIn(
-            glm5_next._VALIDATED_GRID_SIGNATURE_ATTR, reused_item.__dict__
-        )
+        self.assertNotIn(glm5_next._VALIDATED_GRID_SIGNATURE_ATTR, reused_item.__dict__)
 
     def test_finalize_shm_features_returns_early_for_text_only_batch(self):
         from array import array
@@ -605,7 +603,9 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
         with (
             patch(
                 "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
-                side_effect=AssertionError("text-only batch must skip has_shm_features"),
+                side_effect=AssertionError(
+                    "text-only batch must skip has_shm_features"
+                ),
             ),
             patch(
                 "sglang.srt.managers.scheduler_components.request_receiver.torch.zeros",

@@ -4274,8 +4274,7 @@ class Scheduler(
             mm_input_error = recv_req.mm_inputs.message
 
         batch_ingress = (
-            mm_input_error is None
-            and self._can_batch_linker_ingress_request(recv_req)
+            mm_input_error is None and self._can_batch_linker_ingress_request(recv_req)
         )
         if not batch_ingress:
             self._flush_linker_ingress_batch()

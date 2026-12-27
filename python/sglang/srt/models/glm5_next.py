@@ -2153,9 +2153,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
     @classmethod
-    def build_mm_input_validator(
-        cls, hf_config
-    ) -> Optional[MultimodalInputValidator]:
+    def build_mm_input_validator(cls, hf_config) -> Optional[MultimodalInputValidator]:
         vision_config = getattr(hf_config, "vision_config", None)
         if vision_config is None:
             return None
@@ -2343,10 +2341,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         for item_idx, item in enumerate(items):
             feature = item.feature
             grid = getattr(item, grid_attr, None)
-            prevalidated = (
-                Glm5NextForConditionalGeneration._has_valid_grid_signature(
-                    item, grid_attr, feature, grid
-                )
+            prevalidated = Glm5NextForConditionalGeneration._has_valid_grid_signature(
+                item, grid_attr, feature, grid
             )
             if not prevalidated:
                 feature, grid = (
