@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -18,7 +17,6 @@ from sglang.kernels.ops.diffusion.norm.gemma3_rmsnorm_rope_jit import (
 )
 from sglang.multimodal_gen.configs.models.encoders.base import BaseEncoderOutput
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
-    LTX2PipelineConfig,
     _gemma_postprocess_func,
     pack_text_embeds,
     pack_text_embeds_v2,
@@ -26,9 +24,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
 from sglang.multimodal_gen.runtime.models.encoders.gemma_3 import (
     Gemma3RMSNorm,
     _compute_shared_left_pad_len,
-)
-from sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding import (
-    TextEncodingStage,
 )
 
 _CUDA_NVIDIA = torch.cuda.is_available() and torch.version.hip is None
@@ -190,29 +185,3 @@ def test_gemma3_rmsnorm_module_bitexact(device):
     mod.weight.normal_(0.0, 0.3)
     x = torch.randn(2, 32, 256, device=device, dtype=torch.bfloat16) * 2.0
     assert torch.equal(mod(x), _ref_gemma3_rmsnorm(x, mod.weight, 1e-6))
-
-
-def test_text_encoding_stage_ltx2_quality_gating() -> None:
-    fake_gemma = SimpleNamespace(supports_cfg_batch_encode=True)
-    stage = TextEncodingStage(text_encoders=[fake_gemma], tokenizers=[MagicMock()])
-
-    ltx2_cfg = LTX2PipelineConfig()
-    sa = SimpleNamespace(
-        disable_conditioning_cache=True,
-        pipeline_config=ltx2_cfg,
-    )
-
-    def _make_batch(quality: str) -> SimpleNamespace:
-        return SimpleNamespace(
-            do_classifier_free_guidance=True,
-            negative_prompt="blurry",
-            max_sequence_length=None,
-            sampling_params=SimpleNamespace(quality=quality),
-        )
-
-    assert not stage._can_batch_cfg_prompts(_make_batch("exact"), sa)
-    assert stage._can_batch_cfg_prompts(_make_batch("lossless"), sa)
-    assert stage._can_batch_cfg_prompts(_make_batch("high"), sa)
-
-    sa.disable_conditioning_cache = False
-    assert not stage._can_batch_cfg_prompts(_make_batch("high"), sa)

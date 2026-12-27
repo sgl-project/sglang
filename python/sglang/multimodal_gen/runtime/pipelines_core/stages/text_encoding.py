@@ -144,6 +144,11 @@ def stack_tensors(name: str, tensors: list[torch.Tensor]) -> torch.Tensor:
     return torch.stack(tensors, dim=0)
 
 
+def _allow_lossless_text_encoding(batch: Req) -> bool:
+    params = getattr(batch, "sampling_params", None)
+    return quality_allows(getattr(params, "quality", "lossless"), "lossless")
+
+
 class TextEncodingStage(ConditionEncodingStage):
     """
     Stage for encoding text prompts into embeddings for diffusion models.
@@ -220,16 +225,13 @@ class TextEncodingStage(ConditionEncodingStage):
         self, batch: Req, server_args: ServerArgs, all_indices: list[int]
     ):
         """Encode negative conditioning through the shared encoder cache."""
-        quality = getattr(
-            getattr(batch, "sampling_params", None), "quality", "lossless"
-        )
         with prefer_conditioning_cache():
             return self.encode_text(
                 batch.negative_prompt,
                 server_args,
                 encoder_index=all_indices,
                 return_attention_mask=True,
-                allow_lossless=quality_allows(quality, "lossless"),
+                allow_lossless=_allow_lossless_text_encoding(batch),
             )
 
     def _append_positive_text_outputs(
@@ -340,16 +342,12 @@ class TextEncodingStage(ConditionEncodingStage):
             )
 
     def _can_batch_cfg_prompts(self, batch: Req, server_args: ServerArgs) -> bool:
-        quality = getattr(
-            getattr(batch, "sampling_params", None), "quality", "lossless"
-        )
         if (
-            not quality_allows(quality, "lossless")
-            or not batch.do_classifier_free_guidance
+            not batch.do_classifier_free_guidance
             or not isinstance(batch.negative_prompt, str)
             or batch.max_sequence_length is not None
             or not self.text_encoders
-            or not getattr(server_args, "disable_conditioning_cache", False)
+            or not server_args.disable_conditioning_cache
         ):
             return False
         if not all(
@@ -357,10 +355,9 @@ class TextEncodingStage(ConditionEncodingStage):
             for enc in self.text_encoders
         ):
             return False
-        pipeline_cfg = server_args.pipeline_config
-        if not getattr(pipeline_cfg, "supports_batched_cfg_tokenization", False):
-            return False
-        return True
+        return getattr(
+            server_args.pipeline_config, "supports_batched_cfg_tokenization", False
+        )
 
     @torch.no_grad()
     def forward(
@@ -383,12 +380,9 @@ class TextEncodingStage(ConditionEncodingStage):
         all_indices: list[int] = list(range(len(self.text_encoders)))
 
         max_seq_length = batch.max_sequence_length
-        quality = getattr(
-            getattr(batch, "sampling_params", None), "quality", "lossless"
-        )
-        allow_lossless = quality_allows(quality, "lossless")
+        allow_lossless = _allow_lossless_text_encoding(batch)
 
-        if self._can_batch_cfg_prompts(batch, server_args):
+        if allow_lossless and self._can_batch_cfg_prompts(batch, server_args):
             pos_texts = (
                 [prompt_text] if isinstance(prompt_text, str) else list(prompt_text)
             )
