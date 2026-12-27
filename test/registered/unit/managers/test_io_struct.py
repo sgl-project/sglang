@@ -189,11 +189,11 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
 
     def _round_trip(self, req):
         with patch.object(io_struct, "_USE_PICKLE_IPC", False):
-            req.wrap_pickle_fields()
+            req.encode_ipc_fields()
             # The DP controller re-sends the decoded request before it is unwrapped.
             forwarded = msgpack_decode(msgpack_encode(req))
             decoded = msgpack_decode(msgpack_encode(forwarded))
-            decoded.unwrap_pickle_fields()
+            decoded.decode_ipc_fields()
         return decoded
 
     def _round_trip_generate(self, mm_inputs):
@@ -297,13 +297,15 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             ):
                 tx.bind("inproc://mm-test")
                 rx.connect("inproc://mm-test")
-                req.wrap_pickle_fields()
+                req.encode_ipc_fields()
                 io_struct.sock_send(tx, req)
                 received = io_struct.sock_recv(rx)
+                self.assertIsInstance(received.time_stats, io_struct.RequestTiming)
+                self.assertEqual(received.time_stats.source, "api")
                 codec = io_struct.request_batch_wire()
                 raw_batch = codec.dumps([received])
                 (relayed,) = codec.loads(np.frombuffer(raw_batch, dtype=np.uint8))
-                relayed.unwrap_pickle_fields()
+                relayed.decode_ipc_fields()
                 self.assertIsInstance(relayed.time_stats, APIServerReqTimeStats)
                 self.assertEqual(
                     relayed.mm_inputs.mm_items[0].model_specific_data["grid"],
@@ -341,16 +343,16 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 req.mm_inputs.mm_items[0].model_specific_data["grid"], [(2, 3, 4)]
             )
             (native_out,) = io_struct.request_batch_wire().loads(native_raw)
-            native_out.unwrap_pickle_fields()
+            native_out.decode_ipc_fields()
             self.assertIsInstance(native_out.time_stats, APIServerReqTimeStats)
             self.assertEqual(
                 native_out.mm_inputs.mm_items[0].model_specific_data["grid"],
                 [(2, 3, 4)],
             )
 
-            # Already-wrapped Python ingress uses PreparedRequestBatchWire with zero
+            # Already-encoded Python ingress uses PreparedRequestBatchWire with zero
             # redundant struct copies or media-field walks.
-            req.wrap_pickle_fields()
+            req.encode_ipc_fields()
             wire = io_struct.request_batch_wire(prepared=True)
             self.assertIs(wire, io_struct.PreparedRequestBatchWire)
             with (
@@ -361,7 +363,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             ):
                 prepared_raw = wire.dumps([req])
             (prepared_out,) = wire.loads(prepared_raw)
-            prepared_out.unwrap_pickle_fields()
+            prepared_out.decode_ipc_fields()
             self.assertIsInstance(prepared_out.time_stats, APIServerReqTimeStats)
             self.assertEqual(
                 prepared_out.mm_inputs.mm_items[0].model_specific_data["grid"],
@@ -641,7 +643,6 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
 
     def test_array_ext_wire_format_and_stats_fast_path(self):
         from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
-        from sglang.srt.utils.media_wire import encode_media
         from sglang.srt.utils.msgpack_utils import _pack_buffer_ext
 
         arr = array("q", [1, 42, -7])
@@ -652,31 +653,28 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
 
         with patch.object(io_struct, "uses_multimodal_ipc", return_value=True):
             stats = APIServerReqTimeStats(created_time=12.5, first_token_time=13.25)
-            wrapped = io_struct.wrap_as_pickle(stats)
-            self.assertEqual(
-                wrapped.data,
-                encode_media(("stats", "APIServerReqTimeStats", stats.encode_json())),
-            )
-            restored = io_struct.unwrap_from_pickle(wrapped)
+            with patch.object(io_struct, "MediaEncoder", side_effect=AssertionError):
+                timing = io_struct.encode_time_stats(stats)
+            self.assertEqual(timing.source, "api")
+            restored = io_struct.decode_time_stats(timing)
             self.assertIsInstance(restored, APIServerReqTimeStats)
             self.assertEqual(restored.encode_json(), stats.encode_json())
 
-            # Nested list/tuple state (e.g. tracing metadata) still falls back safely.
-            nested = {"disagg_mode": None, "enable_metrics": False, "tags": [1, (2, 3)]}
-            with patch.object(stats, "encode_json", return_value=nested):
-                wrapped_nested = io_struct.wrap_as_pickle(stats)
-            self.assertEqual(
-                wrapped_nested.data,
-                encode_media(("stats", "APIServerReqTimeStats", nested)),
-            )
-            restored_nested = io_struct.unwrap_from_pickle(wrapped_nested)
-            self.assertEqual(restored_nested.tags, [1, (2, 3)])
+            state = stats.encode_json()
+            state["trace_ctx"] = {
+                "tracing_enable": True,
+                "last_span_context": {"trace_id": 2**100, "span_id": 7},
+            }
+            with patch.object(stats, "encode_json", return_value=state):
+                timing = io_struct.encode_time_stats(stats)
+            decoder = msgspec.msgpack.Decoder(io_struct.RequestTiming)
+            decoded = decoder.decode(msgspec.msgpack.encode(timing))
+            with patch.object(APIServerReqTimeStats, "decode_json") as restore:
+                io_struct.decode_time_stats(decoded)
+            restore.assert_called_once_with(state)
 
-            forged = io_struct.PickleWrapper(
-                encode_media(("stats", "NotATimeStats", {}))
-            )
-            with self.assertRaisesRegex(ValueError, "Invalid multimodal IPC field"):
-                io_struct.unwrap_from_pickle(forged)
+            with self.assertRaises(msgspec.ValidationError):
+                decoder.decode(msgspec.msgpack.encode(["unknown", None, {}]))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_empty_cpu_tensor_restore_ignores_default_device(self):
@@ -1787,9 +1785,9 @@ class TestKvHintsTransport(CustomTestCase):
             stream=False,
             kv_hints=decode_kv_hints_envelope(copy.deepcopy(self.ENVELOPE)),
         )
-        tokenized.wrap_pickle_fields()
+        tokenized.encode_ipc_fields()
         decoded = msgpack_decode(msgpack_encode(tokenized))
-        decoded.unwrap_pickle_fields()
+        decoded.decode_ipc_fields()
 
         self.assertEqual(decoded.kv_hints, tokenized.kv_hints)
 
