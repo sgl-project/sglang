@@ -5,8 +5,8 @@ import hashlib
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Collection
-from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
+from collections.abc import Callable, Collection
+from typing import TYPE_CHECKING, Any, Iterable, Optional, Protocol, runtime_checkable
 
 import msgspec
 import torch
@@ -19,6 +19,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import XPUGraphRunner
+from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -29,7 +30,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.graph_memory_usage import (
     merge_graph_memory_usage,
     merge_graph_time_usage,
@@ -37,6 +38,8 @@ from sglang.srt.model_executor.graph_memory_usage import (
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.hook_manager import register_forward_hooks
 from sglang.srt.model_executor.runner import (
+    BaseCudaGraphRunner,
+    BaseRunner,
     EagerRunner,
     PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
@@ -58,7 +61,6 @@ from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.runner.base_runner import BaseRunner
 
 logger = logging.getLogger(__name__)
 _deep_gemm_layout_memory_budget_initialized = False
@@ -439,6 +441,39 @@ def release_decode_cuda_graph(
         current_platform.synchronize()
 
 
+@runtime_checkable
+class _CleanableGraphRunner(Protocol):
+    def cleanup(self) -> None: ...
+
+
+def release_graph_runners(
+    *, runners: Iterable[Optional[BaseRunner | _CleanableGraphRunner]]
+) -> int:
+    """Free the captured graphs of every graph runner in ``runners``, once each,
+    and return how many were freed. Eager and CPU runners hold none; anything
+    else is reported, not skipped silently."""
+    cleanups: dict[int, Callable[[], None]] = {}
+    for runner in runners:
+        if isinstance(runner, BaseCudaGraphRunner):
+            cleanups[id(runner)] = runner.backend.cleanup
+        elif isinstance(runner, _CleanableGraphRunner):
+            cleanups[id(runner)] = runner.cleanup
+        elif runner is not None and not isinstance(
+            runner, (BaseRunner, CPUGraphRunner)
+        ):
+            logger.warning(
+                "Not releasing graphs held by %s: not a graph runner",
+                type(runner).__name__,
+            )
+    if not cleanups:
+        return 0
+    current_platform.synchronize()
+    for cleanup in cleanups.values():
+        cleanup()
+    current_platform.synchronize()
+    return len(cleanups)
+
+
 def drop_elastic_cuda_graph_state(
     *, decode_runner: Optional[BaseRunner], eager_runner: EagerRunner
 ) -> None:
@@ -681,6 +716,14 @@ def capture_prefill_graph(
     # each row can contain at most context_length tokens. Their product is
     # therefore the largest aggregate-token bucket capture can represent.
     max_capture_tokens = max_capture_requests * context_length
+    prefill_attn_backend = model_runner.attn_backend.resolve(ForwardMode.EXTEND)
+    token_limit = prefill_attn_backend.prefill_cuda_graph_max_tokens
+    if token_limit is not None:
+        # The runner rounds each capture bucket up to the shard alignment.
+        alignment = get_cuda_graph_batch_size_alignment()
+        max_capture_tokens = min(
+            max_capture_tokens, token_limit - token_limit % alignment
+        )
     capture_num_tokens = sorted(
         num_tokens
         for num_tokens in prefill_config.bs

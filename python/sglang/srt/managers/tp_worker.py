@@ -26,6 +26,7 @@ from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
+from sglang.srt.dllm.overlap import run_overlap as run_dllm_overlap
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -82,6 +83,7 @@ from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
     from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
@@ -147,6 +149,17 @@ class BaseTpWorker(ABC):
     def preloaded_weights_bytes(self) -> int:
         runners = self.model_runner_list or [self.model_runner]
         return sum(runner.preloaded_weights_bytes for runner in runners)
+
+    def cuda_graph_runners(self) -> list:
+        """The graph runners init_cuda_graphs() captured, for release at shutdown."""
+        return [
+            graph_runner
+            for runner in self.model_runner_list or [self.model_runner]
+            for graph_runner in (
+                runner.prefill_cuda_graph_runner,
+                runner.decode_cuda_graph_runner,
+            )
+        ]
 
     def get_pad_input_ids_func(self):
         return getattr(self.model_runner.model, "pad_input_ids", None)
@@ -425,6 +438,7 @@ class TpModelWorker(BaseTpWorker):
         sampling_params_pool: Optional[SamplingParamsPool] = None,
         *,
         draft_parallel_layout: DraftParallelLayout | None = None,
+        token_to_kv_pool: Optional[KVCache] = None,
     ):
         """Allocate KV cache pools only (no backends or cuda graphs)."""
         if req_to_token_pool is not None:
@@ -435,6 +449,8 @@ class TpModelWorker(BaseTpWorker):
         if token_to_kv_pool_allocator is not None:
             self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
             self.model_runner.token_to_kv_pool_allocator = token_to_kv_pool_allocator
+        if token_to_kv_pool is not None:
+            self.model_runner.token_to_kv_pool = token_to_kv_pool
         self.model_runner.alloc_memory_pool(
             memory_pool_config, draft_parallel_layout=draft_parallel_layout
         )
@@ -442,6 +458,8 @@ class TpModelWorker(BaseTpWorker):
             mr.req_to_token_pool = self.req_to_token_pool
             mr.sampling_params_pool = self.model_runner.sampling_params_pool
             mr.token_to_kv_pool_allocator = self.token_to_kv_pool_allocator
+            if token_to_kv_pool is not None:
+                mr.token_to_kv_pool = token_to_kv_pool
             mr.alloc_memory_pool(
                 memory_pool_config, draft_parallel_layout=draft_parallel_layout
             )
@@ -660,6 +678,11 @@ class TpModelWorker(BaseTpWorker):
         forward_batch: ForwardBatch,
         batch: Optional[ScheduleBatch] = None,
     ) -> GenerationBatchResult:
+        if batch is not None and get_schedule().launches_before_result:
+            return run_dllm_overlap(
+                self.dllm_algorithm, self.model_runner, forward_batch, batch
+            )
+
         algo_states = None
         if self.dllm_algorithm.fdfo and batch is not None:
             algo_states = [req.dllm_algo_state for req in batch.reqs]

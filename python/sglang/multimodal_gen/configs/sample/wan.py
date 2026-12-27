@@ -455,7 +455,7 @@ class Wan_Animate_2_14B_SamplingParam(Wan2_2_Base_SamplingParams):
         fps = int(req.fps)
 
         # Don't write next to a supplied reference: it can be read-only.
-        from sglang.multimodal_gen.runtime.server_warmup import _warmup_uploads_dir
+        from sglang.multimodal_gen.runtime.warmup.server import _warmup_uploads_dir
 
         video_path = os.path.join(
             _warmup_uploads_dir(server_args),
