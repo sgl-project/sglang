@@ -92,7 +92,7 @@ select_chat_formatter(&ChatFormatterOptions) -> (Option<ChatFormatter>, Option<S
 load_chat_formatter(tokenizer_config, model_path, model_type, chat_template) -> Result<ChatFormatter, TemplateError>
 ChatFormatter::from_tokenizer_config_with_options(config, model_type, hf_chat_template_name) -> Result<ChatFormatter, TemplateError>
 ChatFormatter::render_prompt(&dyn OAIChatLikeRequest) -> Result<RenderedPrompt, TemplateError>
-ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // generic HF Jinja (`JinjaTemplate`), Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8, StepFun
+ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // generic HF Jinja (`JinjaTemplate`), Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Kimi K3.1, Legacy, MiniMax-M3, Qwen3.8, StepFun
 ChatFormatter::render_request_with_media(serde_json::Value, &default_kwargs) -> Result<MediaPrompt, TemplateError>  // MiniMax-M3
 ChatFormatter::media_placeholders() -> MediaPlaceholders  // MiniMax-M3
 ChatFormatter::render_template(&CreateChatCompletionRequest, &TemplateArgs) -> Result<(RenderedPrompt, String), TemplateError>
@@ -116,6 +116,7 @@ ValidatedChat::{new, with_tools, body, prepare}
 ValidatedTokenizeChat::{new, body, prepare, prepare_compat}
 PreparedChat::{new, into_text, encode(&dyn TextTokenizer)}
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
+ChatFormatter::kimi_k3_for(model_type, model_source) -> ChatFormatter
 ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::encode_multimodal_request(serde_json::Value, &default_kwargs) -> Option<Result<EncodedPrompt, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::adds_special_tokens_on_encode() -> bool

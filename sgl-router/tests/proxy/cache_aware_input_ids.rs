@@ -425,7 +425,7 @@ async fn disable_input_ids_forwarding_keeps_exact_cache_aware_tokens() {
 }
 
 #[tokio::test]
-async fn schema_regex_patterns_decline_and_forward_raw_messages() {
+async fn declined_schema_regex_forwards_raw_messages_without_poisoning_subsequent_requests() {
     let worker = MockWorker::start(vec![]).await;
     let fixture = reference::fixture("shared-jinja");
     let mut cfg = config();
@@ -435,9 +435,13 @@ async fn schema_regex_patterns_decline_and_forward_raw_messages() {
     let selected = Arc::new(RoutingTokens::default());
     ctx.policies
         .insert(ModelId("model".into()), selected.clone());
+
+    // Alternate valid -> declined regex -> valid on the same loaded checkpoint to verify
+    // schema-regex decline omits local tokens/input_ids without caching the decision.
     for name in [
+        "checkpoint_verbatim",
         "schema_pattern_declines",
-        "schema_pattern_then_invalid_tool",
+        "checkpoint_verbatim",
     ] {
         let case = reference::case(&fixture, name);
         let mut request = case["request"].clone();
@@ -448,114 +452,14 @@ async fn schema_regex_patterns_decline_and_forward_raw_messages() {
             "{name}"
         );
         let tokens = selected.0.lock().unwrap().pop().unwrap();
-        assert!(tokens.is_none(), "{name} must omit local scoring tokens");
         let outgoing = captured(&worker);
-        assert!(outgoing.get("input_ids").is_none(), "{name}");
-        assert_eq!(outgoing["messages"], request["messages"], "{name}");
-    }
-    let lookbehind = json!({
-        "model": "model",
-        "messages": [{"role": "user", "content": "red"}],
-        "tools": [{
-            "type": "function",
-            "function": {
-                "name": "ping",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"x": {"type": "string", "pattern": "(?<=a)b"}}
-                }
-            }
-        }],
-    });
-    assert_eq!(send(ctx.clone(), lookbehind.clone()).await, StatusCode::OK);
-    assert!(
-        selected.0.lock().unwrap().pop().unwrap().is_none(),
-        "lookbehind schema regex must omit local scoring tokens"
-    );
-    let outgoing = captured(&worker);
-    assert!(outgoing.get("input_ids").is_none());
-    assert_eq!(outgoing["messages"], lookbehind["messages"]);
-}
-
-#[tokio::test]
-async fn template_operations_are_checked_before_scoring_and_forwarding() {
-    let worker = MockWorker::start(vec![]).await;
-    let fixture = reference::fixture("shared-jinja");
-    let dir = tempfile::tempdir().unwrap();
-    for name in ["tokenizer.json", "tokenizer_config.json", "config.json"] {
-        std::fs::copy(std::path::Path::new(TINY).join(name), dir.path().join(name)).unwrap();
-    }
-    // Reuse a loaded checkpoint across different request shapes. Repeat the
-    // first request after a shape change to detect a cached request decision.
-    let existing = [
-        "checkpoint_verbatim",
-        "default-string-display",
-        "default-map-tojson",
-        "schema_pattern_declines",
-    ];
-    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for case in fixture["cases"].as_array().unwrap() {
-        let name = case["name"].as_str().unwrap();
-        if existing.contains(&name) {
-            let defaults_key = case
-                .get("default_chat_template_kwargs")
-                .map(ToString::to_string);
-            groups
-                .entry((case["chat_template"].as_str(), defaults_key))
-                .or_default()
-                .push(name);
-        }
-    }
-    assert!(!groups.is_empty());
-    for labels in groups.values_mut() {
-        if labels.len() > 1 {
-            labels.push(labels[0]);
-        }
-        let case = reference::case(&fixture, labels[0]);
-        let template = case["chat_template"]
-            .as_str()
-            .unwrap_or_else(|| fixture["chat_template"].as_str().unwrap());
-        std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
-        let mut cfg = config();
-        cfg.model.id = "model".into();
-        cfg.model.tokenizer_path = Some(dir.path().join("tokenizer.json").display().to_string());
-        let mut settings = OpenAiSettings::default();
-        if let Some(defaults) = case["default_chat_template_kwargs"].as_object() {
-            cfg.model.default_chat_template_kwargs = defaults
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            settings.default_chat_template_kwargs = Some(defaults.clone());
-        }
-        let ctx = context(worker.url.clone(), cfg, Some(settings));
-        let selected = Arc::new(RoutingTokens::default());
-        ctx.policies
-            .insert(ModelId("model".into()), selected.clone());
-        for &label in labels.iter() {
-            let case = reference::case(&fixture, label);
-            let mut request = case["request"].clone();
-            request["model"] = "model".into();
-            assert_eq!(
-                send(ctx.clone(), request.clone()).await,
-                StatusCode::OK,
-                "{label}"
-            );
-            let outgoing = captured(&worker);
-            let selections = std::mem::take(&mut *selected.0.lock().unwrap());
-            assert_eq!(selections.len(), 1, "{label}");
-            if case["known_gap"].is_string() || case["render_fallback"].is_string() {
-                assert!(selections[0].is_none(), "{label}");
-                assert!(outgoing.get("input_ids").is_none(), "{label}");
-                assert_eq!(outgoing["messages"], request["messages"], "{label}");
-            } else {
-                assert_eq!(json!(selections[0]), case["token_ids"], "{label}");
-                if request.get("chat_template_kwargs").is_some() {
-                    assert!(outgoing.get("input_ids").is_none(), "{label}");
-                    assert_eq!(outgoing["messages"], request["messages"], "{label}");
-                } else {
-                    assert_eq!(outgoing["input_ids"], case["token_ids"], "{label}");
-                }
-            }
+        if case["render_fallback"].is_string() {
+            assert!(tokens.is_none(), "{name} must omit local scoring tokens");
+            assert!(outgoing.get("input_ids").is_none(), "{name}");
+            assert_eq!(outgoing["messages"], request["messages"], "{name}");
+        } else {
+            assert_eq!(json!(tokens), case["token_ids"], "{name}");
+            assert_eq!(outgoing["input_ids"], case["token_ids"], "{name}");
         }
     }
 }

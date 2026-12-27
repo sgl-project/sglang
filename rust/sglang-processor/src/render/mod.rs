@@ -918,6 +918,7 @@ impl ChatFormatter {
             return false;
         }
         let is_kimi_k3 = matches!(self, Self::KimiK3 | Self::KimiK31);
+        let is_native_family = is_kimi_k3 || self.owns_tokenizer();
         let reasoning = reasoning_parser.map(str::to_ascii_lowercase);
         if matches!(self, Self::Legacy(_)) && reasoning.is_some() {
             return false;
@@ -930,7 +931,7 @@ impl ChatFormatter {
             Some(
                 "deepseek-r1" | "deepseek-v3" | "glm45" | "qwen3" | "qwen3-thinking" | "step3"
                 | "step3p5",
-            ) => true,
+            ) => !is_native_family,
             Some(_) => false,
         };
         if !reasoning_ok {
@@ -945,7 +946,7 @@ impl ChatFormatter {
             Some(
                 "qwen25" | "qwen3_coder" | "deepseekv3" | "deepseekv31" | "glm45" | "glm47"
                 | "hermes" | "llama3" | "mistral" | "pythonic" | "step3" | "step3p5" | "minimax-m2",
-            ) => true,
+            ) => !is_native_family,
             Some(_) => false,
         }
     }
@@ -2098,10 +2099,22 @@ mod tests {
             false
         ));
         assert!(!ChatFormatter::KimiK3.compatible_with_parsers(Some("deepseek-v4"), None, true));
+        assert!(!ChatFormatter::KimiK3.compatible_with_parsers(Some("qwen3"), None, true));
+        assert!(!ChatFormatter::KimiK3.compatible_with_parsers(None, Some("qwen25"), true));
         assert_eq!(
             ChatFormatter::DeepSeekV4(None).forwarding_scope(),
             ChatForwardingScope::Never
         );
         assert!(!ChatFormatter::DeepSeekV4(None).compatible_with_parsers(None, None, true));
+        let ds_tok = json!({
+            "added_tokens": [],
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0}},
+        })
+        .to_string();
+        let dsv4 = ChatFormatter::deepseek_v4(false, Some(&ds_tok)).unwrap();
+        assert!(dsv4.compatible_with_parsers(Some("deepseek-v4"), Some("deepseekv4"), false));
+        assert!(!dsv4.compatible_with_parsers(Some("qwen3"), None, true));
+        assert!(!dsv4.compatible_with_parsers(None, Some("qwen25"), true));
     }
 }

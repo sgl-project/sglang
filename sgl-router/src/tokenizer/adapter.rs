@@ -425,19 +425,29 @@ fn download_tokenizer(repo_id: &str) -> Result<std::path::PathBuf> {
 }
 
 /// Pure asset-selection logic backing [`ModelFiles::processor_source`].
-fn resolve_processor_source_with<F>(
+fn resolve_processor_source_with<F, C>(
     local_dir: Option<&Path>,
     repo_files: Option<&std::collections::HashSet<String>>,
+    cached_tokenizer: C,
     mut download: F,
 ) -> Result<Option<String>>
 where
     F: FnMut(&str) -> Result<std::path::PathBuf>,
+    C: FnOnce() -> Option<std::path::PathBuf>,
 {
     if let Some(dir) = local_dir {
         return Ok(Some(dir.to_string_lossy().into_owned()));
     }
     let Some(names) = repo_files else {
-        tracing::warn!("HuggingFace repo listing unavailable; omitting shared processor source");
+        if let Some(dir) = cached_tokenizer()
+            .and_then(|path| path.parent().map(|dir| dir.to_string_lossy().into_owned()))
+        {
+            return Ok(Some(dir));
+        }
+        tracing::warn!(
+            "HuggingFace repo listing unavailable and no cached tokenizer snapshot found; \
+             omitting shared processor source"
+        );
         return Ok(None);
     };
     let mut snapshot_dir: Option<String> = None;
@@ -495,8 +505,8 @@ fn download_repo_file(repo_id: &str, file: &str) -> Result<std::path::PathBuf> {
 }
 
 /// List the files an HF repo ships. `None` (with a warning) when the listing
-/// fails, e.g. offline with a warm cache; the caller then attempts each
-/// download individually, which is cache-first.
+/// fails, e.g. offline with a warm cache; callers fall back to the already
+/// cached snapshot directory or individual cache-first downloads.
 fn list_repo_files(repo_id: &str) -> Option<std::collections::HashSet<String>> {
     use hf_hub::api::sync::ApiBuilder;
     if cfg!(feature = "fips") {
@@ -514,7 +524,7 @@ fn list_repo_files(repo_id: &str) -> Option<std::collections::HashSet<String>> {
         Ok(info) => Some(info.siblings.into_iter().map(|s| s.rfilename).collect()),
         Err(e) => {
             tracing::warn!(repo = %repo_id, error = %format!("{e:#}"),
-                "could not list HuggingFace repo files; trying sibling downloads individually");
+                "could not list HuggingFace repo files; falling back to local cache");
             None
         }
     }
@@ -528,7 +538,7 @@ pub struct ModelFiles {
     source: String,
     /// Directory of a local `tokenizer.json`; `None` for an HF repo id.
     local_dir: Option<std::path::PathBuf>,
-    /// Repo listing; `None` when it failed and downloads are attempted blindly.
+    /// Repo listing; `None` when the Hub listing failed.
     repo_files: Option<std::collections::HashSet<String>>,
 }
 
@@ -585,6 +595,10 @@ impl ModelFiles {
         resolve_processor_source_with(
             self.local_dir.as_deref(),
             self.repo_files.as_ref(),
+            || {
+                self.path("tokenizer.json")
+                    .or_else(|| self.path("tiktoken.model"))
+            },
             |name| download_repo_file(&self.source, name),
         )
     }
@@ -963,18 +977,36 @@ mod cache_tests {
 
         // Local directory short-circuits without calling download.
         let mut called = 0;
-        let local = resolve_processor_source_with(Some(Path::new("/tmp/model")), None, |_| {
-            called += 1;
-            unreachable!("local_dir should not invoke download")
-        })
+        let local = resolve_processor_source_with(
+            Some(Path::new("/tmp/model")),
+            None,
+            || unreachable!("local_dir should not check cached_tokenizer"),
+            |_| {
+                called += 1;
+                unreachable!("local_dir should not invoke download")
+            },
+        )
         .unwrap();
         assert_eq!(local.as_deref(), Some("/tmp/model"));
         assert_eq!(called, 0);
 
-        // Missing repo listing omits shared processor source without probing.
-        let omitted = resolve_processor_source_with(None, None, |_| {
-            unreachable!("missing repo listing should not probe downloads")
-        })
+        // Missing repo listing falls back to the cached tokenizer snapshot dir when warm,
+        // or returns `Ok(None)` without probing when cold.
+        let warm_offline = resolve_processor_source_with(
+            None,
+            None,
+            || Some(Path::new("/cache/offline/tokenizer.json").to_path_buf()),
+            |_| unreachable!("warm offline cache should not probe downloads"),
+        )
+        .unwrap();
+        assert_eq!(warm_offline.as_deref(), Some("/cache/offline"));
+
+        let omitted = resolve_processor_source_with(
+            None,
+            None,
+            || None,
+            |_| unreachable!("missing repo listing should not probe downloads"),
+        )
         .unwrap();
         assert_eq!(omitted, None);
 
@@ -993,10 +1025,15 @@ mod cache_tests {
         .map(str::to_owned)
         .collect();
         let mut downloaded = Vec::new();
-        let dir = resolve_processor_source_with(None, Some(&repo_files), |name| {
-            downloaded.push(name.to_owned());
-            Ok(Path::new("/cache/snap").join(name))
-        })
+        let dir = resolve_processor_source_with(
+            None,
+            Some(&repo_files),
+            || None,
+            |name| {
+                downloaded.push(name.to_owned());
+                Ok(Path::new("/cache/snap").join(name))
+            },
+        )
         .unwrap();
         assert_eq!(dir.as_deref(), Some("/cache/snap"));
         assert!(downloaded.contains(&"tokenizer_config.json".to_owned()));
@@ -1014,16 +1051,22 @@ mod cache_tests {
             ["additional_chat_templates/tool_use.jinja".to_owned()]
                 .into_iter()
                 .collect();
-        let dir = resolve_processor_source_with(None, Some(&additional_only), |name| {
-            Ok(Path::new("/cache/snap").join(name))
-        })
+        let dir = resolve_processor_source_with(
+            None,
+            Some(&additional_only),
+            || None,
+            |name| Ok(Path::new("/cache/snap").join(name)),
+        )
         .unwrap();
         assert_eq!(dir.as_deref(), Some("/cache/snap"));
 
         // Listing-guided download errors propagate directly.
-        let err = resolve_processor_source_with(None, Some(&repo_files), |_| {
-            Err(anyhow::anyhow!("download failed: HTTP 403"))
-        })
+        let err = resolve_processor_source_with(
+            None,
+            Some(&repo_files),
+            || None,
+            |_| Err(anyhow::anyhow!("download failed: HTTP 403")),
+        )
         .unwrap_err();
         assert!(format!("{err:#}").contains("HTTP 403"), "{err:#}");
     }

@@ -160,8 +160,17 @@ async fn strict_lowering_returns_before_dispatch_and_still_serves_supported_requ
     assert!(engine.captured_json().await["sampling_params"].is_object());
 }
 
-#[tokio::test]
-async fn strict_lowering_returns_service_unavailable_on_mixed_worker_settings() {
+fn strict_router(
+    router_defaults: serde_json::Map<String, Value>,
+    workers: Vec<(
+        &str,
+        String,
+        Option<sglang_processor::openai::OpenAiSettings>,
+    )>,
+) -> (
+    std::sync::Arc<sgl_router::server::app_context::AppContext>,
+    Router,
+) {
     use sgl_router::discovery::{ModelId, WorkerId, WorkerSpec};
     use sgl_router::policies::factory::build_registry;
     use sgl_router::proxy::Proxy;
@@ -170,17 +179,13 @@ async fn strict_lowering_returns_service_unavailable_on_mixed_worker_settings() 
     use sgl_router::state::kv_events::BlockSizeOracle;
     use sgl_router::tokenizer::TokenizerRegistry;
     use sgl_router::workers::{EngineProfile, WireProtocol, WorkerRegistry};
-    use sglang_processor::openai::OpenAiSettings;
     use std::sync::Arc;
 
-    let (w1, w2) = (
-        MockWorker::start(vec![]).await,
-        MockWorker::start(vec![]).await,
-    );
     let mut cfg = crate::common::cache_aware_fixture::config();
     cfg.server.strict_openai_lowering = true;
+    cfg.model.default_chat_template_kwargs = router_defaults.into_iter().collect();
     let registry = WorkerRegistry::default();
-    let add = |id: &str, url: String, openai: Option<Arc<OpenAiSettings>>| {
+    for (id, url, openai) in workers {
         registry
             .add_with_cb(
                 WorkerSpec {
@@ -192,27 +197,42 @@ async fn strict_lowering_returns_service_unavailable_on_mixed_worker_settings() 
                 },
                 None,
                 EngineProfile {
-                    openai,
+                    openai: openai.map(Arc::new),
                     ..WireProtocol::default().into()
                 },
             )
             .unwrap();
-    };
-    add("w1", w1.url.clone(), Some(Arc::default()));
-    // Second worker has not been introspected yet (or disagrees on OpenAI settings).
-    add("w2", w2.url.clone(), None);
-
+    }
     let (tree, oracle) = (Arc::new(HashTree::new()), BlockSizeOracle::new());
     oracle.try_set(1).unwrap();
     let policies = build_registry(&cfg, tree, oracle).unwrap();
-    let ctx = AppContext::new(
+    let ctx = Arc::new(AppContext::new(
         cfg.clone(),
         Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap()),
         Arc::new(Proxy::new(Duration::from_secs(5)).unwrap()),
         Arc::new(registry),
         Arc::new(policies),
+    ));
+    let app = build_router(ctx.clone());
+    (ctx, app)
+}
+
+#[tokio::test]
+async fn strict_lowering_returns_service_unavailable_on_mixed_worker_settings() {
+    use sglang_processor::openai::OpenAiSettings;
+
+    let (w1, w2) = (
+        MockWorker::start(vec![]).await,
+        MockWorker::start(vec![]).await,
     );
-    let app = build_router(Arc::new(ctx));
+    let (_ctx, app) = strict_router(
+        serde_json::Map::new(),
+        vec![
+            ("w1", w1.url.clone(), Some(OpenAiSettings::default())),
+            // Second worker has not been introspected yet (or disagrees on OpenAI settings).
+            ("w2", w2.url.clone(), None),
+        ],
+    );
 
     for (uri, body) in [
         ("/v1/completions", json!({"model": MODEL, "prompt": "hi"})),
@@ -232,16 +252,7 @@ async fn strict_lowering_returns_service_unavailable_on_mixed_worker_settings() 
 
 #[tokio::test]
 async fn strict_lowering_returns_service_unavailable_for_incompatible_chat_forwarding_scopes() {
-    use sgl_router::discovery::{ModelId, WorkerId, WorkerSpec};
-    use sgl_router::policies::factory::build_registry;
-    use sgl_router::proxy::Proxy;
-    use sgl_router::server::app::build_router;
-    use sgl_router::server::app_context::AppContext;
-    use sgl_router::state::kv_events::BlockSizeOracle;
-    use sgl_router::tokenizer::TokenizerRegistry;
-    use sgl_router::workers::{EngineProfile, WireProtocol, WorkerRegistry};
     use sglang_processor::openai::OpenAiSettings;
-    use std::sync::Arc;
 
     struct ScopeCase {
         label: &'static str,
@@ -324,37 +335,10 @@ async fn strict_lowering_returns_service_unavailable_for_incompatible_chat_forwa
 
     for case in cases {
         let engine = MockWorker::start(vec![]).await;
-        let mut cfg = crate::common::cache_aware_fixture::config();
-        cfg.server.strict_openai_lowering = true;
-        cfg.model.default_chat_template_kwargs = case.router_defaults.into_iter().collect();
-        let registry = WorkerRegistry::default();
-        registry
-            .add_with_cb(
-                WorkerSpec {
-                    id: WorkerId("w1".into()),
-                    url: engine.url.clone(),
-                    mode: WorkerMode::Plain,
-                    model_ids: vec![ModelId(MODEL.into())],
-                    ..Default::default()
-                },
-                None,
-                EngineProfile {
-                    openai: Some(Arc::new(case.worker_settings)),
-                    ..WireProtocol::default().into()
-                },
-            )
-            .unwrap();
-        let (tree, oracle) = (Arc::new(HashTree::new()), BlockSizeOracle::new());
-        oracle.try_set(1).unwrap();
-        let policies = build_registry(&cfg, tree, oracle).unwrap();
-        let ctx = Arc::new(AppContext::new(
-            cfg.clone(),
-            Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap()),
-            Arc::new(Proxy::new(Duration::from_secs(5)).unwrap()),
-            Arc::new(registry),
-            Arc::new(policies),
-        ));
-        let app = build_router(ctx.clone());
+        let (ctx, app) = strict_router(
+            case.router_defaults,
+            vec![("w1", engine.url.clone(), Some(case.worker_settings))],
+        );
 
         let chat_req = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]});
         let (status, resp) = post(&app, "/v1/chat/completions", chat_req).await;
