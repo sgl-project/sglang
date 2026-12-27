@@ -2929,7 +2929,7 @@ def test_qsa_rejects_hnd_kv_cache_early_and_in_paged_prefill(monkeypatch):
             forward_mode=ForwardMode.DECODE,
             spec_info=None,
         )
-    pb = object.__new__(QwenSparseAttnBackend)
+    pb = QwenSparseAttnBackend()
     pb._token_to_kv_pool = vec5d
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     for b in (None, ns(resolve=lambda _m: object())):
@@ -2989,13 +2989,22 @@ def test_qsa_prewarm_uses_two_slot_scratch_without_dequantizing_fp4_pool(monkeyp
         qsa_compress_ratio=4,
         qsa_compressed_dtype=bf16,
     )
-    fa = object.__new__(RadixAttention)
-    torch.nn.Module.__init__(fa)
-    fa.layer_id, fa.tp_q_head_num, fa.tp_k_head_num, fa.head_dim = 0, 6, 1, 256
-    be = object.__new__(QwenSparseAttnBackend)
-    be.device, be.dtype, be.token_to_kv_pool = torch.device("cpu"), torch.float16, pool
-    be.req_to_token = torch.zeros((2, 64), dtype=torch.int32)
-    be.req_to_token_pool = ns(req_to_token=be.req_to_token)
+    fa = RadixAttention(
+        num_heads=6,
+        head_dim=256,
+        scaling=256**-0.5,
+        num_kv_heads=1,
+        layer_id=0,
+    )
+    req_to_token = torch.zeros((2, 64), dtype=torch.int32)
+    be = QwenSparseAttnBackend(
+        ns(
+            device=torch.device("cpu"),
+            token_to_kv_pool=pool,
+            req_to_token_pool=ns(req_to_token=req_to_token),
+        )
+    )
+    be.dtype = torch.float16
 
     cap = []
     sa._prefill_config_table.cache_clear()
