@@ -200,36 +200,34 @@ _FLUX_RESNORM_MAX_TOKENS = 4608
 _FLUX_SINGLE_PACKED_QKV_MAX_TOKENS = 8192
 
 
-def _is_unquantized_plain_linear(layer: nn.Module, device: torch.device) -> bool:
-    if isinstance(layer, BaseLayerWithLoRA) and layer.lora_active:
-        return False
-    if layer._forward_hooks or layer._forward_pre_hooks:
-        return False
-    if not isinstance(layer, ColumnParallelLinear):
-        return False
-    if not isinstance(layer.quant_method, UnquantizedLinearMethod):
-        return False
-    if layer.tp_size > 1 and layer.gather_output:
-        return False
-    w = getattr(layer, "weight", None)
+def _is_unquantized_plain_linear(
+    layer: nn.Module, device: torch.device, *, split_output: bool = False
+) -> bool:
     if (
-        w is None
-        or not w.is_cuda
-        or w.device != device
-        or w.dim() != 2
-        or not w.is_contiguous()
+        not isinstance(layer, ColumnParallelLinear)
+        or not isinstance(layer.quant_method, UnquantizedLinearMethod)
+        or (isinstance(layer, BaseLayerWithLoRA) and layer.lora_active)
+        or layer._forward_hooks
+        or layer._forward_pre_hooks
+        or (layer.tp_size > 1 and (split_output or layer.gather_output))
     ):
         return False
-    b = getattr(layer, "bias", None)
-    if b is not None and (
-        not b.is_cuda
-        or b.device != device
-        or b.dim() != 1
-        or not b.is_contiguous()
-        or b.dtype != w.dtype
-    ):
-        return False
-    return True
+    w, b = layer.weight, layer.bias
+    return (
+        w.is_cuda
+        and w.device == device
+        and w.ndim == 2
+        and w.is_contiguous()
+        and (
+            b is None
+            or (
+                b.device == device
+                and b.ndim == 1
+                and b.dtype == w.dtype
+                and (split_output or b.is_contiguous())
+            )
+        )
+    )
 
 
 def _get_or_pack_rows(
@@ -335,35 +333,14 @@ def _try_flux_fused_resnorm(
 
 
 def _can_split_single_proj_out(proj_out: nn.Module, x: torch.Tensor) -> bool:
-    if (
-        not request_allows_lossless()
-        or torch.compiler.is_compiling()
-        or torch.is_grad_enabled()
-        or not x.is_cuda
-        or not isinstance(proj_out, ColumnParallelLinear)
-        or proj_out.tp_size != 1
-        or not isinstance(proj_out.quant_method, UnquantizedLinearMethod)
-        or (isinstance(proj_out, BaseLayerWithLoRA) and proj_out.lora_active)
-        or proj_out._forward_hooks
-        or proj_out._forward_pre_hooks
-    ):
-        return False
-    w = getattr(proj_out, "weight", None)
-    if (
-        w is None
-        or not w.is_cuda
-        or w.device != x.device
-        or w.dtype != x.dtype
-        or w.dim() != 2
-        or not w.is_contiguous()
-    ):
-        return False
-    b = getattr(proj_out, "bias", None)
-    if b is not None and (
-        not b.is_cuda or b.device != x.device or b.dtype != x.dtype or b.dim() != 1
-    ):
-        return False
-    return True
+    return (
+        request_allows_lossless()
+        and not torch.compiler.is_compiling()
+        and not torch.is_grad_enabled()
+        and x.is_cuda
+        and _is_unquantized_plain_linear(proj_out, x.device, split_output=True)
+        and proj_out.weight.dtype == x.dtype
+    )
 
 
 class FluxAdaLayerNormZero(AdaLayerNormZero):
@@ -1937,6 +1914,7 @@ class FluxTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             gather_output=True,
         )
 
+        self._flux_qkv_packed_device: torch.device | None = None
         self.layer_names = [
             "transformer_blocks",
             "single_transformer_blocks",
@@ -1944,18 +1922,18 @@ class FluxTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
 
     def _maybe_pack_qkv_weights(self, device: torch.device) -> None:
         if (
-            getattr(self, "_flux_qkv_packed_device", None) == device
+            self._flux_qkv_packed_device == device
             or not request_allows_lossless()
             or torch.compiler.is_compiling()
             or torch.is_grad_enabled()
-            or not device.type == "cuda"
+            or device.type != "cuda"
             or torch.cuda.is_current_stream_capturing()
         ):
             return
         packed_any = False
         for block in self.transformer_blocks:
-            attn = getattr(block, "attn", None)
-            if attn is None or attn.use_fused_qkv or attn.use_offline_qk_rotation:
+            attn = block.attn
+            if attn.use_fused_qkv or attn.use_offline_qk_rotation:
                 continue
             qkv = (attn.to_q, attn.to_k, attn.to_v)
             if rows_of_one_buffer([l.weight.data for l in qkv]) is None:
@@ -1967,8 +1945,8 @@ class FluxTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     if _get_or_pack_rows(aqkv, device) is not None:
                         packed_any = True
         for block in self.single_transformer_blocks:
-            attn = getattr(block, "attn", None)
-            if attn is None or attn.use_fused_qkv or attn.use_offline_qk_rotation:
+            attn = block.attn
+            if attn.use_fused_qkv or attn.use_offline_qk_rotation:
                 continue
             qkv = (attn.to_q, attn.to_k, attn.to_v)
             if rows_of_one_buffer([l.weight.data for l in qkv]) is None:
