@@ -567,7 +567,7 @@ class TestSharedPrefixKvIndexReuse(CustomTestCase):
             lock=TreeLock(node=vnode, receipt=None),
             kv=ReqKvInfo(),
         )
-        self.assertIsNone(_shared_prefix_cache_key(id(cache), r_virt))
+        self.assertIsNone(_shared_prefix_cache_key(r_virt))
 
         private = [
             _make_matched_req(
@@ -598,12 +598,6 @@ class TestSharedPrefixKvIndexReuse(CustomTestCase):
         with patch.object(UnifiedRadixCache, "is_session_owned", return_value=True):
             lookup_pair(*reqs)
 
-        _, _, cache2 = _make_cache_env(device)
-        k1 = _shared_prefix_cache_key(id(cache), reqs[0])
-        k2 = _shared_prefix_cache_key(id(cache2), reqs[0])
-        self.assertIsNotNone(k1)
-        self.assertIsNotNone(k2)
-        self.assertNotEqual(k1, k2)
         for req in reqs:
             _release_req(pool, cache, req)
         cache.evict(EvictParams(num_tokens=1024))

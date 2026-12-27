@@ -37,7 +37,6 @@ from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.runtime_context import attention_backends, get_parallel, get_schedule
 from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import (
@@ -407,13 +406,12 @@ def _prefix_kv_indices(batch: ScheduleBatch, req: Req) -> tuple[torch.Tensor, bo
 
 
 def _shared_prefix_cache_key(
-    tree_cache_id: int,
     req: Req,
     *,
     private_load_indices: Any = None,
     external_flows: Any = None,
     custom_is_session_owned: Any = None,
-) -> Optional[tuple[int, int, int, Optional[str], int]]:
+) -> Optional[tuple[int, int, Optional[str], int]]:
     """Key for reusing a read-only prefix index tensor within one batch allocation.
 
     Returns None for any request whose prefix may not come purely from a shared,
@@ -423,11 +421,8 @@ def _shared_prefix_cache_key(
     prefix_len = req.prefix_len
     if prefix_len <= 0 or req.kv.holds_kv:
         return None
-    last_node = getattr(req, "last_node", None)
-    if last_node is None:
-        return None
-    lock = getattr(req, "lock", None)
-    if lock is None:
+    last_node, lock = req.last_node, req.lock
+    if last_node is None or lock is None:
         return None
     if type(last_node) is int:
         if type(lock.node) is not int or lock.node != last_node:
@@ -437,37 +432,26 @@ def _shared_prefix_cache_key(
         if is_virtual_node(last_node) or lock.node is not last_node:
             return None
         node_tag, node_id = 1, id(last_node)
-    if (
-        getattr(req, "session", None) is not None
-        or getattr(req, "session_cut", None) is not None
-        or (custom_is_session_owned is not None and custom_is_session_owned(req))
-    ):
+    if req.session is not None or req.session_cut is not None:
+        return None
+    if custom_is_session_owned is not None and custom_is_session_owned(req):
+        return None
+    if req.host_loaded_length > 0 or req.host_hit_length > 0:
         return None
     if (
-        getattr(req, "host_loaded_length", 0) > 0
-        or getattr(req, "host_hit_length", 0) > 0
+        req.multimodal_inputs is not None
+        or req.mm_cache_proof is not None
+        or req.input_embeds is not None
+        or req.media_prefix_identity.boundaries
     ):
         return None
-    if (
-        getattr(req, "multimodal_inputs", None) is not None
-        or getattr(req, "mm_cache_proof", None) is not None
-        or getattr(req, "input_embeds", None) is not None
-    ):
+    if private_load_indices and req.rid in private_load_indices:
         return None
-    media_id = getattr(req, "media_prefix_identity", EMPTY_MEDIA_PREFIX)
-    if media_id is not EMPTY_MEDIA_PREFIX and getattr(media_id, "boundaries", ()):
+    if external_flows and req.rid in external_flows:
         return None
-    if (
-        private_load_indices is not None
-        and getattr(req, "rid", None) in private_load_indices
-    ):
+    if req.extra_key is not None and not isinstance(req.extra_key, str):
         return None
-    if external_flows is not None and getattr(req, "rid", None) in external_flows:
-        return None
-    extra_key = getattr(req, "extra_key", None)
-    if extra_key is not None and not isinstance(extra_key, str):
-        return None
-    return (tree_cache_id, node_tag, node_id, extra_key, prefix_len)
+    return node_tag, node_id, req.extra_key, prefix_len
 
 
 def _batch_prefix_kv_indices(
@@ -491,14 +475,8 @@ def _batch_prefix_kv_indices(
         return [t for t, _ in prefixes], [in_place for _, in_place in prefixes]
 
     linker = getattr(tree_cache, "linker", None)
-    private_load_indices = (
-        getattr(linker, "private_load_indices", None) if linker is not None else None
-    )
-    if not private_load_indices:
-        private_load_indices = None
+    private_load_indices = getattr(linker, "private_load_indices", None)
     external_flows = getattr(tree_cache, "_external_flows", None)
-    if not external_flows:
-        external_flows = None
     # BasePrefixCache.is_session_owned only returns True when req.session is set,
     # which _shared_prefix_cache_key already rejects; only call custom overrides.
     custom_is_session_owned = (
@@ -508,14 +486,12 @@ def _batch_prefix_kv_indices(
         else None
     )
 
-    tree_cache_id = id(tree_cache)
     prefix_tensors: list[torch.Tensor] = []
     prefix_in_place: list[bool] = []
-    prefix_cache: dict[tuple[int, int, int, Optional[str], int], torch.Tensor] = {}
+    prefix_cache: dict[tuple[int, int, Optional[str], int], torch.Tensor] = {}
 
     for req in reqs:
         key = _shared_prefix_cache_key(
-            tree_cache_id,
             req,
             private_load_indices=private_load_indices,
             external_flows=external_flows,
