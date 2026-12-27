@@ -373,36 +373,47 @@ def _http_session(trust_env: bool) -> requests.Session:
 def _warmup_cache(
     url: str,
     input_ids: List[List[int]],
-    input_len: int,
     cache_hit_rate: float,
     dataset_name: str = "random",
     image_data: Optional[List] = None,
     trust_env: bool = True,
-):
+) -> int:
     """Warm up the cache by sending prefix tokens to populate the radix/prefix cache.
+
+    Each request contributes ``cache_hit_rate`` of its own length, so a
+    mixed-length batch (``--input-len-list``) warms the requested fraction
+    of every prompt instead of one mean-length prefix truncated at the end
+    of each short prompt. Requests whose prefix rounds down to zero tokens
+    are left out. Returns the number of prompt tokens sent, for the
+    caller's /metrics accounting.
 
     Args:
         url: Server URL
         input_ids: List of input token id lists
-        input_len: Length of input tokens
-        cache_hit_rate: Fraction of input tokens to cache (0.0-1.0)
+        cache_hit_rate: Fraction of each input's tokens to cache (0.0-1.0)
         dataset_name: Name of the dataset (used to determine if image data should be included)
         image_data: Optional image data for VLM models
         trust_env: False to skip the environment's proxy (see `_http_session`)
     """
-    cached_token_len = int(input_len * cache_hit_rate)
-    if cached_token_len <= 0:
-        return
+    prefixes = []
+    prefix_image_data = []
+    for index, ids in enumerate(input_ids):
+        cached_token_len = int(len(ids) * cache_hit_rate)
+        if cached_token_len <= 0:
+            continue
+        prefixes.append(ids[:cached_token_len])
+        if image_data is not None:
+            prefix_image_data.append(image_data[index])
+    if not prefixes:
+        return 0
 
+    total_cached_tokens = sum(len(prefix) for prefix in prefixes)
     print(
         f"Warming up cache with {cache_hit_rate * 100:.1f}% hit rate "
-        f"({cached_token_len} tokens per request)"
+        f"({total_cached_tokens} tokens across {len(prefixes)} requests)"
     )
-    # Create prefix input_ids for cache warming
-    cache_warmup_input_ids = [ids[:cached_token_len] for ids in input_ids]
-
     cache_warmup_payload = {
-        "input_ids": cache_warmup_input_ids,
+        "input_ids": prefixes,
         "sampling_params": {
             "temperature": 0.0,
             "max_new_tokens": 1,  # Minimal output, just to populate cache
@@ -412,7 +423,7 @@ def _warmup_cache(
     }
     if dataset_name == "mmmu" and image_data is not None:
         # include image data in cache warmup
-        cache_warmup_payload["image_data"] = image_data
+        cache_warmup_payload["image_data"] = prefix_image_data
 
     with _http_session(trust_env) as session:
         warmup_response = session.post(
@@ -422,6 +433,7 @@ def _warmup_cache(
         )
     warmup_response.raise_for_status()
     print("Cache warmup completed")
+    return total_cached_tokens
 
 
 def _flush_cache_with_retry(
@@ -821,16 +833,12 @@ def run_one_case(
     # Warm up cache if cache_hit_rate > 0.0, each prefix on the listener (DP
     # rank) that serves its prompt below.
     if bench_args.cache_hit_rate > 0.0:
-        if prompt_tokens_sent is not None:
-            cached_token_len = int(input_len * bench_args.cache_hit_rate)
-            prompt_tokens_sent += sum(len(ids[:cached_token_len]) for ids in input_ids)
         for gen_base, indices in zip(
             gen_bases, _round_robin_parts(len(input_ids), len(gen_bases))
         ):
-            _warmup_cache(
+            warmed_tokens = _warmup_cache(
                 url=gen_base,
                 input_ids=[input_ids[i] for i in indices],
-                input_len=input_len,
                 cache_hit_rate=bench_args.cache_hit_rate,
                 dataset_name=bench_args.dataset_name,
                 image_data=(
@@ -838,6 +846,8 @@ def run_one_case(
                 ),
                 trust_env=not listener_urls,
             )
+            if prompt_tokens_sent is not None:
+                prompt_tokens_sent += warmed_tokens
 
     # Turn on profiler
     profile_link = None
@@ -1260,7 +1270,7 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
     if bench_args.skip_token_capacity_check:
         skip_token_capacity_threshold = float("inf")
 
-    # Router /get_server_info responses carry "router_manager"; worker
+    # Router /server_info responses carry "router_manager"; worker
     # responses never do, so its presence confirms a router by design.
     if not internal_states and server_info.get("router_manager"):
         print(

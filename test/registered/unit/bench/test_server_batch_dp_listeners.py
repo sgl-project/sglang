@@ -409,5 +409,61 @@ class TestConnectWithBaseUrl(CustomTestCase):
         self.assertIn("--model-path is required unless --base-url", stderr.getvalue())
 
 
+class TestWarmupCachePrefixes(CustomTestCase):
+    """Cache warming sends each request's own fraction, not a mean prefix."""
+
+    def _warmup(self, input_ids, cache_hit_rate, **kwargs):
+        sent = {}
+
+        class _Session:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def post(self, url, json, timeout):
+                sent["url"] = url
+                sent["payload"] = json
+                return SimpleNamespace(raise_for_status=lambda: None)
+
+        with patch.object(server_batch, "_http_session", lambda trust_env: _Session()):
+            warmed = server_batch._warmup_cache(
+                "http://localhost:30000", input_ids, cache_hit_rate, **kwargs
+            )
+        return warmed, sent.get("payload")
+
+    def test_mixed_lengths_warm_the_requested_fraction_of_each(self):
+        input_ids = [list(range(16)), list(range(1024))]
+        warmed, payload = self._warmup(input_ids, 0.5)
+        self.assertEqual([len(ids) for ids in payload["input_ids"]], [8, 512])
+        self.assertEqual(warmed, 520)
+
+        warmed, payload = self._warmup(input_ids, 1.0)
+        self.assertEqual([len(ids) for ids in payload["input_ids"]], [16, 1024])
+        self.assertEqual(warmed, 1040)
+
+    def test_equal_lengths_are_unchanged(self):
+        warmed, payload = self._warmup([[1] * 64, [2] * 64], 0.5)
+        self.assertEqual(payload["input_ids"], [[1] * 32, [2] * 32])
+        self.assertEqual(warmed, 64)
+
+    def test_prefix_rounding_to_zero_is_left_out_with_its_image(self):
+        warmed, payload = self._warmup(
+            [[1] * 4, [2] * 100],
+            0.1,
+            dataset_name="mmmu",
+            image_data=["short", "long"],
+        )
+        self.assertEqual(payload["input_ids"], [[2] * 10])
+        self.assertEqual(payload["image_data"], ["long"])
+        self.assertEqual(warmed, 10)
+
+    def test_no_prefix_sends_nothing(self):
+        warmed, payload = self._warmup([[1] * 4], 0.1)
+        self.assertEqual(warmed, 0)
+        self.assertIsNone(payload)
+
+
 if __name__ == "__main__":
     unittest.main()
