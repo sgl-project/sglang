@@ -29,6 +29,7 @@ from sglang.kernels.ops.attention.fa4_sm120.paged_kv import Sm120PagedKVManager
 from sglang.kernels.ops.attention.fa4_sm120.policy import (
     LOW_HD_DECODE_SHAPES,
     LOW_HD_DECODE_TILE_N,
+    is_low_hd_small_paged_query,
     low_hd_paged_decode_tile_m,
     visible_decode_seqlen_k,
 )
@@ -539,6 +540,12 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             and total_q_rows == seqlen_q * num_head_kv * qhead_per_kvhead
             and (is_causal or is_local)
             and not is_short_compact_q
+            and not is_low_hd_small_paged_query(
+                head_dim=head_dim,
+                head_dim_v=head_dim_v,
+                paged_kv=paged_kv,
+                seqlen_q=seqlen_q,
+            )
         )
         candidates = fallback_candidates
         if can_select_qualified_tile:

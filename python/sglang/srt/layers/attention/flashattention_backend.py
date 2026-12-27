@@ -2321,7 +2321,7 @@ class FlashAttentionBackend(AttentionBackend):
                 and causal
                 and not use_cascade_attn
                 and not use_local_attn
-                and not is_swa_layer
+                and not (is_swa_layer and metadata.swa_spec_metadata is not None)
                 and not self.fa_skip_kv_cache
                 and not layer.is_cross_attention
                 and score_mod is None
@@ -3584,6 +3584,8 @@ class FlashAttentionBackend(AttentionBackend):
                     "cache_seqlens"
                 ][:bs]
                 metadata.max_seq_len_q = self.speculative_num_draft_tokens
+                if self._decode_uses_static_max_seqlen_k and encoder_lens is None:
+                    metadata.max_seq_len_k = self.max_kv_len
                 metadata.cu_seqlens_q = self.target_verify_metadata["cu_seqlens_q"][
                     : bs + 1
                 ]
@@ -3949,9 +3951,7 @@ class FlashAttentionBackend(AttentionBackend):
                     verify_lens = seq_lens
                     verify_delta = self.speculative_num_draft_tokens
 
-                # Page table built on-device (self-guards on cache_seqlens);
-                # max_seq_len_k left unset -- unread here (scheduler_metadata is
-                # normal-decode-only).
+                # Page table built on-device (self-guards on cache_seqlens).
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )

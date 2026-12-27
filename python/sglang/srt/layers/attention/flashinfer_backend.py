@@ -5,6 +5,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_spec,
 )
 
 """
@@ -60,7 +61,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -288,10 +289,11 @@ def fast_prefill_plan(
     self._paged_kv_last_page_len_buf.copy_(
         paged_kv_last_page_len, non_blocking=non_blocking
     )
-    self._paged_kv_indices_buf[: len(paged_kv_indices)].copy_(
-        paged_kv_indices,
-        non_blocking=(paged_kv_indices.device == self.device) and non_blocking,
-    )
+    if paged_kv_indices is not self._paged_kv_indices_buf:
+        self._paged_kv_indices_buf[: len(paged_kv_indices)].copy_(
+            paged_kv_indices,
+            non_blocking=(paged_kv_indices.device == self.device) and non_blocking,
+        )
 
     if custom_mask is not None:
         # EAGLE's mask remains data-dependent: pack every actual tree-mask
@@ -352,6 +354,30 @@ def fast_prefill_plan(
         False,  # fixed_uniform_q_len
     ]
     self._plan_info = self._cached_module.plan(*args)
+
+
+def _dflash_verify_host_seq_lens(
+    seq_lens_cpu: Optional[torch.Tensor],
+    bs: int,
+    spec_info: Optional[SpecInput],
+    forward_batch: ForwardBatch,
+    in_capture: bool,
+) -> Optional[torch.Tensor]:
+    if seq_lens_cpu is None:
+        return None
+    host_seq_lens = seq_lens_cpu[:bs]
+    if (
+        spec_info is None
+        or spec_info.spec_input_type != SpecInputType.DFLASH_VERIFY
+        or spec_info.custom_mask is not None
+    ):
+        return host_seq_lens
+    if in_capture:
+        return host_seq_lens + spec_info.num_tokens_per_req
+    if not isinstance(forward_batch, ForwardBatch) and forward_batch.num_padding > 0:
+        host_seq_lens = host_seq_lens.clone()
+        host_seq_lens[-forward_batch.num_padding :] += spec_info.num_tokens_per_req
+    return host_seq_lens
 
 
 class FlashInferAttnBackend(AttentionBackend):
@@ -954,10 +980,13 @@ class FlashInferAttnBackend(AttentionBackend):
                 plan=forward_batch.iteration_ids,
             )
         elif forward_mode.is_target_verify():
+            target_seq_lens_cpu = _dflash_verify_host_seq_lens(
+                seq_lens_cpu, bs, spec_info, forward_batch, in_capture
+            )
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
                 seq_lens[:bs],
-                seq_lens_cpu[:bs] if seq_lens_cpu is not None else None,
+                target_seq_lens_cpu,
                 seq_lens_sum,
                 prefix_lens=None,
                 prefill_wrappers=self.prefill_cuda_graph_metadata[bs],
@@ -1039,24 +1068,14 @@ class FlashInferAttnBackend(AttentionBackend):
             and forward_mode.is_target_verify()
             and spec_info is not None
             and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
-            and getattr(spec_info, "custom_mask", None) is None
+            and spec_info.custom_mask is None
+            and not (
+                spec_info.capture_hidden_mode == CaptureHiddenMode.NULL
+                and get_spec().speculative_draft_window_size is not None
+            )
             and self.prefill_backend == "fa2"
-            # Host-rebuilt layout only matches full attention (single wrapper);
-            # SWA/cross-attn keep the plain plan().
-            and self.dispatch_reason is None
+            and self.dispatch_reason in (None, WrapperDispatch.SLIDING_WINDOW)
         ):
-            # DFLASH target-verify replays are shape-static per
-            # (bs, draft_token_num): qo_indptr is a constant arange stride of
-            # num_tokens_per_req, and the batch carries seq_lens_cpu =
-            # prefix + draft_token_num (dspark_draft._run_forward /
-            # dspark_verify.run_non_compact / dflash_worker_v2 all add the
-            # verify window host-side), which equals the device kv length
-            # generate_attn_arg_prefill produces. The host-kwargs assembly in
-            # call_begin_forward therefore applies verbatim; installing the
-            # sync-free plan removes three blocking .to("cpu") reads per
-            # replay that otherwise stall the CPU behind the in-flight graph.
-            # EAGLE uses the separate opt-in branch below because it must
-            # also pack its actual tree mask on every replay.
             for w in self.prefill_cuda_graph_metadata[bs]:
                 w.begin_forward = partial(fast_prefill_plan, w)
 
@@ -2399,6 +2418,7 @@ class FlashInferIndicesUpdaterPrefill:
                 fixed_split_size=fixed_split_size,
                 multi_item_params=multi_item_params,
                 cross_attention_custom_mask=swa_paged_custom_mask,
+                seq_lens_cpu=seq_lens_cpu,
                 window=window if wrapper_id == 0 else None,
                 plan=plan,
             )
@@ -2531,6 +2551,49 @@ class FlashInferIndicesUpdaterPrefill:
         runner_ids = self.attn_backend.runner_ids
         use_swa_source = use_sliding_window_kv_pool and runner_ids.reads_are_translated
         read_kind = IdSpaceKind.SLIDING_WINDOW if use_swa_source else IdSpaceKind.FULL
+        uses_fast_prefill = (
+            isinstance(wrapper_paged.begin_forward, partial)
+            and wrapper_paged.begin_forward.func is fast_prefill_plan
+        )
+        paged_plan_kwargs = {}
+        kv_indptr_host = None
+        if uses_fast_prefill:
+            num_tokens_per_req = (
+                spec_info.num_tokens_per_req if spec_info is not None else None
+            )
+            assert seq_lens_cpu is not None, (
+                "fast_prefill_plan replay requires host-known seq_lens_cpu (got None)"
+            )
+            assert num_tokens_per_req is not None and num_tokens_per_req > 0, (
+                f"fast_prefill_plan replay requires num_tokens_per_req > 0 (got {num_tokens_per_req})"
+            )
+            kv_lens_host = seq_lens_cpu.to(torch.int32)
+            eagle_verify = spec_info.spec_input_type == SpecInputType.EAGLE_VERIFY
+            if eagle_verify:
+                kv_lens_host = kv_lens_host + num_tokens_per_req
+            if window is not None:
+                kv_lens_host = torch.clamp(
+                    kv_lens_host, max=window.window + num_tokens_per_req
+                )
+            qo_indptr_host = torch.arange(
+                0,
+                (bs + 1) * num_tokens_per_req,
+                step=num_tokens_per_req,
+                dtype=torch.int32,
+                device="cpu",
+            )
+            kv_indptr_host = torch.zeros(bs + 1, dtype=torch.int32, device="cpu")
+            kv_indptr_host[1:] = torch.cumsum(kv_lens_host, dim=0)
+            paged_plan_kwargs = dict(
+                qo_indptr_host=qo_indptr_host,
+                kv_indptr_host=kv_indptr_host,
+                kv_lens_host=kv_lens_host,
+                max_q_len=num_tokens_per_req,
+                max_kv_len=int(kv_lens_host.max()),
+            )
+            if eagle_verify:
+                paged_plan_kwargs["uniform_verify_width"] = num_tokens_per_req
+
         if spec_info is None:
             assert prefix_lens is not None
             assert len(seq_lens) == len(req_pool_indices)
@@ -2573,6 +2636,12 @@ class FlashInferIndicesUpdaterPrefill:
             assert isinstance(spec_info, SpecInput)
             # Every mode reads from its window read's first token on; a mask
             # it returns carries the window.
+            dflash_buf_kwargs = (
+                {"kv_indices_buf": wrapper_paged._paged_kv_indices_buf}
+                if uses_fast_prefill
+                and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+                else {}
+            )
             kv_indices, kv_indptr, qo_indptr, custom_mask = (
                 spec_info.generate_attn_arg_prefill(
                     req_pool_indices=req_pool_indices,
@@ -2582,6 +2651,7 @@ class FlashInferIndicesUpdaterPrefill:
                     plan=plan,
                     kind=read_kind,
                     window=window,
+                    **dflash_buf_kwargs,
                 )
             )
 
@@ -2601,7 +2671,9 @@ class FlashInferIndicesUpdaterPrefill:
 
         if use_sliding_window_kv_pool and not use_swa_source:
             assert self._swa_kv_pool is not None
-            kv_last_index = kv_indptr[-1]
+            kv_last_index = (
+                int(kv_indptr_host[-1]) if kv_indptr_host is not None else kv_indptr[-1]
+            )
             kv_indices[:kv_last_index] = self._swa_space.ids(kv_indices[:kv_last_index])
 
         # cached part
@@ -2639,49 +2711,11 @@ class FlashInferIndicesUpdaterPrefill:
                 "on custom_mask."
             )
 
-        # fast_prefill_plan (installed at capture) is sync-free: it needs the
-        # host-known qo/kv layout from the caller. Assert rather than silently
-        # fall back to plan()'s blocking D2H on the replay hot-path.
-        paged_plan_kwargs = {}
-        num_tokens_per_req = (
-            spec_info.num_tokens_per_req if spec_info is not None else None
-        )
-        uses_fast_prefill = (
-            hasattr(wrapper_paged.begin_forward, "func")
-            and wrapper_paged.begin_forward.func is fast_prefill_plan
-        )
         if uses_fast_prefill:
-            assert seq_lens_cpu is not None, (
-                "fast_prefill_plan replay requires host-known seq_lens_cpu (got None)"
+            assert (
+                use_custom_mask is None
+                or spec_info.spec_input_type == SpecInputType.EAGLE_VERIFY
             )
-            assert num_tokens_per_req is not None and num_tokens_per_req > 0, (
-                f"fast_prefill_plan replay requires num_tokens_per_req > 0 (got {num_tokens_per_req})"
-            )
-            seq_lens_cpu_i32 = seq_lens_cpu.to(torch.int32)
-            eagle_verify = spec_info.spec_input_type == SpecInputType.EAGLE_VERIFY
-            assert use_custom_mask is None or eagle_verify
-            if eagle_verify:
-                # EAGLE carries the committed prefix length; its generated KV
-                # layout includes the complete candidate window after it.
-                seq_lens_cpu_i32 = seq_lens_cpu_i32 + num_tokens_per_req
-            qo_indptr_host = torch.arange(
-                0,
-                (bs + 1) * num_tokens_per_req,
-                step=num_tokens_per_req,
-                dtype=torch.int32,
-                device="cpu",
-            )
-            kv_indptr_host = torch.zeros(bs + 1, dtype=torch.int32, device="cpu")
-            kv_indptr_host[1:] = torch.cumsum(seq_lens_cpu_i32, dim=0)
-            paged_plan_kwargs = dict(
-                qo_indptr_host=qo_indptr_host,
-                kv_indptr_host=kv_indptr_host,
-                kv_lens_host=seq_lens_cpu_i32,
-                max_q_len=num_tokens_per_req,
-                max_kv_len=int(seq_lens_cpu_i32.max()),
-            )
-            if eagle_verify:
-                paged_plan_kwargs["uniform_verify_width"] = num_tokens_per_req
 
         # The kernel masks the window itself unless a mask carries it: the
         # window selects the module with the per-element window mask compiled

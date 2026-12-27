@@ -30,11 +30,13 @@ def _fused_sandwich_residual_rmsnorm_kernel(
     sandwich_weight_ptr,
     out_weight_ptr,
     eps,
+    out_eps,
     x_scale,
     residual_scale,
     hidden_dim: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     HAS_OUT_NORM: tl.constexpr,
+    SCALED: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
     row = tl.program_id(axis=0).to(tl.int64)
@@ -62,15 +64,18 @@ def _fused_sandwich_residual_rmsnorm_kernel(
     )
     # `depth_scaled_residual` casts the residual to the branch dtype first.
     residual = residual.to(act_dtype).to(tl.float32)
-    xs = (x * x_scale).to(act_dtype).to(tl.float32)
-    rs = (residual * residual_scale).to(act_dtype).to(tl.float32)
-    combined = (xs + rs).to(act_dtype)
+    if SCALED:
+        xs = (x * x_scale).to(act_dtype).to(tl.float32)
+        rs = (residual * residual_scale).to(act_dtype).to(tl.float32)
+        combined = (xs + rs).to(act_dtype)
+    else:
+        combined = (x + residual).to(act_dtype)
     out_offsets = row * hidden_dim + offsets
     tl.store(combined_ptr + out_offsets, combined, mask=mask)
 
     if HAS_OUT_NORM:
         c = combined.to(tl.float32)
-        rstd2 = tl.rsqrt(tl.sum(c * c, axis=0) / hidden_dim + eps)
+        rstd2 = tl.rsqrt(tl.sum(c * c, axis=0) / hidden_dim + out_eps)
         tl.store(out_ptr + out_offsets, (c * rstd2 * w2).to(act_dtype), mask=mask)
 
 
@@ -83,6 +88,7 @@ def fused_sandwich_residual_rmsnorm(
     x_scale: float,
     residual_scale: float,
     *,
+    out_eps: Optional[float] = None,
     enable_pdl: bool = False,
 ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
     """Return `(next_norm(combined), combined)`; the first is None without `out_weight`.
@@ -91,6 +97,7 @@ def fused_sandwich_residual_rmsnorm(
     `sandwich_weight` is the post-norm weight applied to `branch` before the
     combine; `out_weight` is the following norm's weight (None returns only the
     combined stream, for the last layer of a non-final pipeline stage).
+    `out_eps` overrides `eps` for the following norm when the two epsilons differ.
     `enable_pdl` launches with programmatic dependent launch; the caller must
     check that the device supports it.
     """
@@ -114,6 +121,7 @@ def fused_sandwich_residual_rmsnorm(
         sandwich_weight,
         out_weight,
         eps,
+        eps if out_eps is None else out_eps,
         x_scale,
         residual_scale,
         out,
@@ -130,6 +138,7 @@ def _fused_sandwich_residual_rmsnorm(
     sandwich_weight: torch.Tensor,
     out_weight: Optional[torch.Tensor],
     eps: float,
+    out_eps: float,
     x_scale: float,
     residual_scale: float,
     out: Optional[torch.Tensor],
@@ -150,11 +159,13 @@ def _fused_sandwich_residual_rmsnorm(
         sandwich_weight,
         out_weight if out_weight is not None else sandwich_weight,
         eps=eps,
+        out_eps=out_eps,
         x_scale=x_scale,
         residual_scale=residual_scale,
         hidden_dim=hidden_dim,
         BLOCK_SIZE=triton.next_power_of_2(hidden_dim),
         HAS_OUT_NORM=out_weight is not None,
+        SCALED=x_scale != 1.0 or residual_scale != 1.0,
         USE_PDL=enable_pdl,
         num_warps=8,
         enable_fp_fusion=False,
@@ -198,13 +209,17 @@ class BeamSandwichResidualRMSNormOp(BaseFusedOp):
         sandwich_weight: torch.Tensor,
         out_weight: Optional[torch.Tensor],
         eps: float,
-        scales: tuple[float, float],
+        scales: tuple[float, float] = (1.0, 1.0),
+        out_eps: Optional[float] = None,
     ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
         branch = _rmsnorm_native(branch, sandwich_weight, eps)
         residual = residual.to(branch.dtype)
-        combined = branch * scales[0] + residual * scales[1]
+        if scales != (1.0, 1.0):
+            combined = branch * scales[0] + residual * scales[1]
+        else:
+            combined = branch + residual
         out = (
-            _rmsnorm_native(combined, out_weight, eps)
+            _rmsnorm_native(combined, out_weight, eps if out_eps is None else out_eps)
             if out_weight is not None
             else None
         )
@@ -217,7 +232,8 @@ class BeamSandwichResidualRMSNormOp(BaseFusedOp):
         sandwich_weight: torch.Tensor,
         out_weight: Optional[torch.Tensor],
         eps: float,
-        scales: tuple[float, float],
+        scales: tuple[float, float] = (1.0, 1.0),
+        out_eps: Optional[float] = None,
     ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
         from sglang.kernels.jit.utils import is_arch_support_pdl
 
@@ -228,5 +244,6 @@ class BeamSandwichResidualRMSNormOp(BaseFusedOp):
             out_weight,
             eps,
             *scales,
+            out_eps=out_eps,
             enable_pdl=is_arch_support_pdl(),
         )
