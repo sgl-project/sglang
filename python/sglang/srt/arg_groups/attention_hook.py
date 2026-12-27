@@ -660,6 +660,19 @@ def handle_linear_attn_backend(server_args: Any):
             f"got an SSM state dtype of {state_dtype!r}"
         )
 
+    # FlashInfer GDN decode and verify read the state pool directly and have no
+    # float16 path on any architecture.
+    if (
+        "flashinfer" in (decode, verify)
+        and get_platform().is_cuda
+        and ssm_state_dtype(server_args) == "float16"
+    ):
+        raise ValueError(
+            "FlashInfer linear-attention decode and verify do not support "
+            "--mamba-ssm-dtype float16; use float32 or bfloat16, or the triton "
+            "backend."
+        )
+
     # SM100+ FlashInfer GDN prefill requires CUDA 13+ (CuTe DSL kernel)
     # for correctness and best performance.
     prefill = cfg.linear_attn_prefill_backend or cfg.linear_attn_backend

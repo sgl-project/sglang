@@ -401,9 +401,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         *,
         A_log_dtype: Optional[torch.dtype] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # dt_bias has the model dtype; the FlashInfer kernels reject float16.
+        dt_bias_dtype = torch.float32 if dt_bias.dtype == torch.float16 else None
         return (
             self._prepare_parameter("A_log", A_log, dtype=A_log_dtype),
-            self._prepare_parameter("dt_bias", dt_bias),
+            self._prepare_parameter("dt_bias", dt_bias, dtype=dt_bias_dtype),
         )
 
     def _mutable_inputs_are_aligned(
