@@ -1160,8 +1160,12 @@ class ShmFeatureReceiverCache:
             self.misses += 1
             min_s = self._sender_min_live_seq.get(sid, ref.min_live_seq)
             dropped = self._prune_sender_locked(sid, min_s, prot)
-            if (old := self._entries.pop(fkey, None)) is not None:
-                self._remove_entry_locked(old, dropped)
+            current = self._entries.get(fkey)
+            if current is not None and current.seq > ref.entry_seq:
+                # A pinned pre-flush ref can arrive after the same key was republished.
+                cacheable = False
+            elif current is not None:
+                self._remove_entry_locked(self._entries.pop(fkey), dropped)
             floor = self._cleared_floor.get(sid, 0)
             if floor and ref.min_live_seq > floor:
                 floor = self._cleared_floor.pop(sid) and 0
