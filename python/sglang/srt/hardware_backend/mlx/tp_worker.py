@@ -122,6 +122,10 @@ class MlxTpModelWorker(TpModelWorker):
         self._req_retraction_count: dict[str, int] = {}
         self._mlx_pool_initialized = False
 
+    def alloc_memory_pool(self, *args, **kwargs):
+        self._validate_memory_pool()
+        return None
+
     def get_pad_input_ids_func(self):
         """Override since the stub ModelRunner has no real model."""
         return None

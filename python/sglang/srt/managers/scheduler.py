@@ -435,6 +435,9 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.window_retirement import protect_prefill_windows
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.model_runner_components.kv_pool_runtime import (
+    compute_post_capture_kv_resize,
+)
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -1388,17 +1391,22 @@ class Scheduler(
         if self.draft_worker is not None:
             preloaded_weights_bytes += self.draft_worker.preloaded_weights_bytes
         self.tp_worker.model_runner.account_preloaded_weights(preloaded_weights_bytes)
-        self.tp_worker.alloc_memory_pool(
+        configurator = self.tp_worker.alloc_memory_pool(
             draft_parallel_layout=(
                 self.draft_worker.draft_parallel_layout
                 if self.draft_worker is not None
                 else None
             )
         )
+        return (
+            configurator
+            if configurator is not None and configurator.post_capture_kv_active
+            else None
+        )
 
     def init_memory_pools(self):
         """Allocate KV cache pools for target and draft workers."""
-        self.init_target_memory_pool()
+        post_capture_configurator = self.init_target_memory_pool()
         # Lands the retraction backend on the disagg bag before the draft
         # worker's HiCache plan and CPU-retraction registration read it.
         kv_cache_builder.resolve_decode_retraction_backup(tp_worker=self.tp_worker)
@@ -1419,6 +1427,7 @@ class Scheduler(
                     (draft_kv_ring.pool,) if draft_kv_ring is not None else ()
                 ),
             )
+        return post_capture_configurator
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
@@ -1485,7 +1494,7 @@ class Scheduler(
 
         # Prepare KV cache pools for all workers
         tic = time.perf_counter()
-        self.init_memory_pools()
+        post_capture_configurator = self.init_memory_pools()
         self.kv_cache_allocation_time = time.perf_counter() - tic
         if self.enable_unified_memory:
             # The first compaction move must not happen while serving with a
@@ -1519,13 +1528,16 @@ class Scheduler(
                 measure_post_capture_transient(self)
         if model_runner.token_to_kv_pool.post_capture_active:
             tic = time.perf_counter()
-            model_runner.post_capture_resize_kv_pool(
+            resize = compute_post_capture_kv_resize(
+                model_runner,
+                kv_cache_configurator=post_capture_configurator,
                 draft_runners=(
                     self.draft_worker.draft_model_runners()
                     if self.draft_worker is not None
                     else ()
-                )
+                ),
             )
+            model_runner.apply_post_capture_kv_resize(resize)
             self.kv_cache_allocation_time += time.perf_counter() - tic
         kv_cache_builder.agree_on_stage_request_capacity(tp_worker=self.tp_worker)
 

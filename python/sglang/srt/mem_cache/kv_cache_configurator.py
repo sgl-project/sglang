@@ -399,6 +399,8 @@ class KVCacheConfigResult(msgspec.Struct, frozen=True, kw_only=True):
     token_to_kv_pool: KVCache
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     memory_pool_config: MemoryPoolConfig
+    loc_space_scale: int = 1
+    modelslim_cache_layout: Optional[Any] = None
 
 
 class _InitializedPools(msgspec.Struct, frozen=True, kw_only=True):
@@ -481,6 +483,38 @@ def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) ->
         else 1
     )
     return dcp_size // execution_width
+
+
+def hybrid_swa_token_capacity(
+    *,
+    allocator: BaseTokenToKVPoolAllocator,
+    full_capacity: Optional[int],
+    swa_capacity: Optional[int],
+) -> int:
+    if get_memory().enable_unified_memory:
+        capacity = allocator.size_full
+        max_total_tokens = get_schedule().max_total_tokens
+        return (
+            min(capacity, max_total_tokens)
+            if max_total_tokens is not None
+            else capacity
+        )
+    return full_capacity or swa_capacity
+
+
+def logical_token_capacity(
+    *,
+    max_total_num_tokens: int,
+    is_hybrid_swa: bool,
+    loc_space_scale: int = 1,
+) -> int:
+    """Request tokens a pool of `max_total_num_tokens` per-rank rows holds."""
+    # SWA allocators never widen under DCP.
+    if is_hybrid_swa:
+        return max_total_num_tokens
+    # Target rows widen into attn_dcp_size ids; a draft that spans the
+    # widened space carries that widening in its own size (loc_space_scale).
+    return max_total_num_tokens * get_parallel().attn_dcp_size // loc_space_scale
 
 
 @dataclass(slots=True, kw_only=True)
@@ -601,32 +635,12 @@ class KVCacheConfigurator:
                 use_mla_backend=self.use_mla_backend,
             )
 
-    def hybrid_swa_token_capacity(
-        self,
-        *,
-        allocator: BaseTokenToKVPoolAllocator,
-        full_capacity: Optional[int],
-        swa_capacity: Optional[int],
-    ) -> int:
-        if get_memory().enable_unified_memory:
-            capacity = allocator.size_full
-            max_total_tokens = get_schedule().max_total_tokens
-            return (
-                min(capacity, max_total_tokens)
-                if max_total_tokens is not None
-                else capacity
-            )
-        return full_capacity or swa_capacity
-
     def logical_token_capacity(self, *, max_total_num_tokens: int) -> int:
         """Request tokens a pool of `max_total_num_tokens` per-rank rows holds."""
-        # SWA allocators never widen under DCP.
-        if self.is_hybrid_swa:
-            return max_total_num_tokens
-        # Target rows widen into attn_dcp_size ids; a draft that spans the
-        # widened space carries that widening in its own size (loc_space_scale).
-        return (
-            max_total_num_tokens * get_parallel().attn_dcp_size // self.loc_space_scale
+        return logical_token_capacity(
+            max_total_num_tokens=max_total_num_tokens,
+            is_hybrid_swa=self.is_hybrid_swa,
+            loc_space_scale=self.loc_space_scale,
         )
 
     def _resolve_kv_shard(self) -> None:
@@ -781,6 +795,8 @@ class KVCacheConfigurator:
             token_to_kv_pool=pools.token_to_kv_pool,
             token_to_kv_pool_allocator=pools.token_to_kv_pool_allocator,
             memory_pool_config=config,
+            loc_space_scale=self.loc_space_scale,
+            modelslim_cache_layout=self.modelslim_cache_layout,
         )
 
     @property

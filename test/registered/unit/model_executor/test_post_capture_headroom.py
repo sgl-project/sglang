@@ -45,6 +45,9 @@ class TestPostCaptureHeadroom(CustomTestCase):
     ):
         config = MemoryPoolConfig(max_total_num_tokens=1024)
         pool = Mock(post_capture_backed_bytes=_BACKED_GB * _GIB, dtype="bfloat16")
+        configurator = Mock()
+        configurator.config_from_budget.return_value = config
+        configurator.resolve_max_num_reqs.return_value = 16
         runner = SimpleNamespace(
             token_to_kv_pool=pool,
             device="cuda",
@@ -58,13 +61,10 @@ class TestPostCaptureHeadroom(CustomTestCase):
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=0),
             canary_manager=None,
-            kv_cache_configurator=Mock(),
             max_total_num_tokens=1_000_000,
             token_to_kv_pool_allocator=Mock(),
             req_to_token_pool=Mock(),
         )
-        runner.kv_cache_configurator.config_from_budget.return_value = config
-        runner.kv_cache_configurator.resolve_max_num_reqs.return_value = 16
         with (
             get_context().override_server_args(
                 disaggregation_mode=disaggregation_mode,
@@ -105,8 +105,10 @@ class TestPostCaptureHeadroom(CustomTestCase):
                 return_value=int(indexer_logits_gb * _GIB),
             ),
         ):
-            kv_pool_runtime.compute_post_capture_kv_resize(runner)
-        args, _ = runner.kv_cache_configurator.config_from_budget.call_args
+            kv_pool_runtime.compute_post_capture_kv_resize(
+                runner, kv_cache_configurator=configurator
+            )
+        args, _ = configurator.config_from_budget.call_args
         return args[0]
 
     def _expected(self, headroom_gb):

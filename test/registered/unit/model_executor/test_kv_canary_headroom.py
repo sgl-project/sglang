@@ -49,6 +49,9 @@ class TestCanaryHeadroom(CustomTestCase):
             draft_pools = tuple(
                 SimpleNamespace(post_capture_active=False) for _ in drafts
             )
+        configurator = Mock()
+        configurator.config_from_budget.return_value = config
+        configurator.resolve_max_num_reqs.return_value = 16
         runner = SimpleNamespace(
             token_to_kv_pool=pool,
             device="cuda",
@@ -64,13 +67,10 @@ class TestCanaryHeadroom(CustomTestCase):
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=6 * _GIB),
             canary_manager=target,
-            kv_cache_configurator=Mock(),
             max_total_num_tokens=1_000_000,
             token_to_kv_pool_allocator=Mock(),
             req_to_token_pool=Mock(),
         )
-        runner.kv_cache_configurator.config_from_budget.return_value = config
-        runner.kv_cache_configurator.resolve_max_num_reqs.return_value = 16
         with (
             get_context().override_server_args(
                 disaggregation_mode="null",
@@ -99,11 +99,12 @@ class TestCanaryHeadroom(CustomTestCase):
         ):
             resize = kv_pool_runtime.compute_post_capture_kv_resize(
                 runner,
+                kv_cache_configurator=configurator,
                 draft_runners=tuple(
                     SimpleNamespace(
                         canary_manager=m,
                         token_to_kv_pool=p,
-                        kv_cache_configurator=SimpleNamespace(loc_space_scale=1),
+                        kv_loc_space_scale=1,
                         req_to_token_pool=SimpleNamespace(),
                     )
                     for m, p in zip(drafts, draft_pools)
@@ -113,7 +114,7 @@ class TestCanaryHeadroom(CustomTestCase):
         runner.token_to_kv_pool_allocator.resize.assert_called_once_with(config)
         runner.req_to_token_pool.reset_aux_cache_allocator.assert_called_once_with()
         self.assertEqual(resize.max_total_num_tokens, config.max_total_num_tokens)
-        args, kwargs = runner.kv_cache_configurator.config_from_budget.call_args
+        args, kwargs = configurator.config_from_budget.call_args
         self.assertEqual(kwargs, {"cap_tokens": 1_000_000})
         return args[0]
 
