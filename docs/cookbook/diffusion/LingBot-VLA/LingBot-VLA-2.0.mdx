@@ -1,6 +1,6 @@
 ---
-title: LingBot-VLA-2.0
-description: Serve Robbyant's LingBot-VLA-2.0 Base and RoboTwin action policies on a single GPU.
+title: LingBot-VLA 2.0
+description: Serve Robbyant's LingBot-VLA 2.0 Base and RoboTwin action policies on a single GPU.
 tag: dVLA
 modalities: [action]
 use_cases: [robotics]
@@ -11,7 +11,7 @@ capabilities: [moe]
 
 ## 1. Model Introduction
 
-LingBot-VLA-2.0 uses a Qwen3-VL backbone and a flow-matching mixture-of-experts (MoE) action expert to predict 50 actions from a language instruction, RGB frames, and robot state. The Base checkpoint exposes the model's normalized action space. The RoboTwin checkpoint adds the camera mapping and joint normalization used by the simulator.
+LingBot-VLA 2.0 uses a Qwen3-VL backbone and a flow-matching mixture-of-experts (MoE) action expert to predict 50 actions from a language instruction, RGB frames, and robot state. The Base checkpoint exposes the model's normalized action space. The RoboTwin checkpoint adds the camera mapping and joint normalization used by the simulator.
 
 | Official checkpoint | RGB cameras | State and returned actions |
 | --- | --- | --- |

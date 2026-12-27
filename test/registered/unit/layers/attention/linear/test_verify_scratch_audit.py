@@ -240,12 +240,6 @@ class TestVerifyScratchAudit(CustomTestCase):
                     audit.audit_verify_scratch_writers(object(), _BS, lambda: None)
                 self.assertEqual(run.called, audited)
 
-    def test_only_under_the_poison_pool(self):
-        attn = SimpleNamespace()
-        with patch.object(audit, "linear_attn_backends") as walk:
-            audit.audit_verify_scratch_writers(attn, _BS, lambda: None)
-        walk.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main()

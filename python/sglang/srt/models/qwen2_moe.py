@@ -479,6 +479,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         or get_moe_a2a_backend().is_flashinfer_megamoe()
                         or get_moe_a2a_backend().is_megamoe()
                         or get_moe_a2a_backend().is_ascend_fuseep()
+                        or get_moe_a2a_backend().is_mscclpp()
                     )
                     else {}
                 ),
@@ -669,10 +670,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             is_npu()
             and envs.SGLANG_NPU_USE_MULTI_STREAM.get()
             and forward_batch.forward_mode.is_cuda_graph()
+            and hidden_states.shape[0] > 0
         )
         enable_cuda_shared_overlap = (
             _is_cuda
-            and envs.SGLANG_ENABLE_QWEN_DEEPEP_SHARED_OVERLAP.get()
             # Breakable CUDA graph joins side streams before the eager DeepEP
             # break, so this path cannot overlap the two expert computations.
             and not is_in_breakable_cuda_graph()
@@ -690,8 +691,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     wait_share_stream,
                 )
 
+                # shared_input holds a reference to the clone until wait_share_stream().
+                # Otherwise the main stream could reuse its memory before the shared stream reads it.
+                shared_input = hidden_states.clone()
                 shared_output = shared_expert_on_independent_stream(
-                    hidden_states.clone(), self._forward_shared_experts
+                    shared_input, self._forward_shared_experts
                 )
             elif enable_cuda_shared_overlap:
                 current_stream = torch.cuda.current_stream()
@@ -929,7 +933,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         fused_finalize_gate = (
             use_fused_gate
             and _is_cuda
-            and envs.SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION.get()
             and hidden_states.dtype == torch.bfloat16
             and hidden_dim == _FUSED_FINALIZE_GATE_HIDDEN_DIM
             and self.topk.topk_config.top_k == _FUSED_FINALIZE_GATE_TOP_K
