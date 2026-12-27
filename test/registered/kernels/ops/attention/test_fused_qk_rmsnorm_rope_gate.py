@@ -252,9 +252,6 @@ class TestFusedQKRMSNormRoPEGate(CustomTestCase):
                 )
 
     def test_qwen35_bf16_rounding_parity_and_iters_invariance(self):
-        """Verify Qwen3.5 GQA shape (32Q, 2KV, D=256, R=64) preserves exact BF16
-        rounding boundary, non-rotated tail [64:256], gate layout, and bit-exact
-        invariance across iters=1 (T=128) vs iters=2 (T=512)."""
         torch.manual_seed(42)
         num_q_heads, num_kv_heads, head_dim, rotary_dim = 32, 2, 256, 64
         q_gate_dim = num_q_heads * 2 * head_dim
@@ -279,84 +276,40 @@ class TestFusedQKRMSNormRoPEGate(CustomTestCase):
                     cache = rope.cos_sin_cache.to(dtype)
                     axis_map = None
 
-                # Compare against scalar reference kernel (exact BF16 rounding position)
-                ref_q, ref_k, ref_g = _run_scalar_ref_kernel(
-                    q_gate,
-                    k,
-                    q_weight,
-                    k_weight,
-                    cache,
-                    pos_full,
-                    self.eps,
-                    num_q_heads,
-                    num_kv_heads,
-                    head_dim,
-                    rotary_dim,
-                    has_gate=True,
-                    mrope_axis_map=axis_map,
-                )
-                opt_q, opt_k, opt_g = fused_qk_gemma_rmsnorm_rope_gate(
-                    q_gate,
-                    k,
-                    q_weight,
-                    k_weight,
-                    cache,
-                    pos_full,
-                    self.eps,
-                    num_q_heads,
-                    num_kv_heads,
-                    head_dim,
-                    rotary_dim,
-                    has_gate=True,
-                    mrope_axis_map=axis_map,
-                )
-                # At most 1 BF16 ULP from fp32 sum reduction order; >99.99% bit-exact
-                self.assertGreater((opt_q == ref_q).float().mean().item(), 0.9999)
-                self.assertGreater((opt_k == ref_k).float().mean().item(), 0.9999)
-                # Check both rotary [0:64] and non-rotated pass-through [64:256]
-                opt_q_h = opt_q.view(tokens, num_q_heads, head_dim)
-                ref_q_h = ref_q.view(tokens, num_q_heads, head_dim)
-                torch.testing.assert_close(
-                    opt_q_h[..., :rotary_dim].float(),
-                    ref_q_h[..., :rotary_dim].float(),
-                    atol=2e-2,
-                    rtol=1e-2,
-                )
-                torch.testing.assert_close(
-                    opt_q_h[..., rotary_dim:].float(),
-                    ref_q_h[..., rotary_dim:].float(),
-                    atol=2e-2,
-                    rtol=1e-2,
-                )
-                torch.testing.assert_close(
-                    opt_k.float(), ref_k.float(), atol=2e-2, rtol=1e-2
-                )
+                def run(kernel, rows):
+                    return kernel(
+                        q_gate[:rows],
+                        k[:rows],
+                        q_weight,
+                        k_weight,
+                        cache,
+                        pos_full[..., :rows],
+                        self.eps,
+                        num_q_heads,
+                        num_kv_heads,
+                        head_dim,
+                        rotary_dim,
+                        has_gate=True,
+                        mrope_axis_map=axis_map,
+                    )
+
+                ref_q, ref_k, ref_g = run(_run_scalar_ref_kernel, tokens)
+                opt_q, opt_k, opt_g = run(fused_qk_gemma_rmsnorm_rope_gate, tokens)
+                for actual, expected in ((opt_q, ref_q), (opt_k, ref_k)):
+                    self.assertGreater(
+                        (actual == expected).float().mean().item(), 0.9999
+                    )
+                    torch.testing.assert_close(
+                        actual.float(), expected.float(), atol=2e-2, rtol=1e-2
+                    )
                 torch.testing.assert_close(opt_g, ref_g, atol=0, rtol=0)
 
-                # Verify iters=1 (T=128) matches iters=2 (T=512) bit-for-bit
-                pos_128 = pos_full[:, :128] if use_mrope else pos_full[:128]
-                q128, k128, g128 = fused_qk_gemma_rmsnorm_rope_gate(
-                    q_gate[:128],
-                    k[:128],
-                    q_weight,
-                    k_weight,
-                    cache,
-                    pos_128,
-                    self.eps,
-                    num_q_heads,
-                    num_kv_heads,
-                    head_dim,
-                    rotary_dim,
-                    has_gate=True,
-                    mrope_axis_map=axis_map,
-                )
-                torch.testing.assert_close(q128, opt_q[:128], atol=0, rtol=0)
-                torch.testing.assert_close(k128, opt_k[:128], atol=0, rtol=0)
-                torch.testing.assert_close(g128, opt_g[:128], atol=0, rtol=0)
+                # The 128- and 512-token launches use different iteration counts.
+                prefix = run(fused_qk_gemma_rmsnorm_rope_gate, 128)
+                for short, full in zip(prefix, (opt_q, opt_k, opt_g), strict=True):
+                    torch.testing.assert_close(short, full[:128], atol=0, rtol=0)
 
     def test_edge_shapes_and_layouts(self):
-        """Cover empty/single token, non-gated layout, FP16, full rotary, TP=8,
-        non-power-of-2 dims, large head_dim=512, and non-divisible KV packing."""
         torch.manual_seed(7)
         device = "cuda"
         cases = [
@@ -392,21 +345,9 @@ class TestFusedQKRMSNormRoPEGate(CustomTestCase):
                     axis_map = None
                     positions = torch.arange(T, device=device, dtype=torch.int64)
 
-                q_out, k_out, g_out = fused_qk_gemma_rmsnorm_rope_gate(
-                    q_gate,
-                    k,
-                    qw,
-                    kw,
-                    cache,
-                    positions,
-                    self.eps,
-                    nq,
-                    nkv,
-                    hd,
-                    rd,
-                    has_gate=has_gate,
-                    mrope_axis_map=axis_map,
-                )
+                args = (q_gate, k, qw, kw, cache, positions, self.eps, nq, nkv, hd, rd)
+                kwargs = dict(has_gate=has_gate, mrope_axis_map=axis_map)
+                q_out, k_out, g_out = fused_qk_gemma_rmsnorm_rope_gate(*args, **kwargs)
                 self.assertEqual(q_out.shape, (T, nq * hd))
                 self.assertEqual(k_out.shape, (T, nkv * hd))
                 if not has_gate:
@@ -416,21 +357,7 @@ class TestFusedQKRMSNormRoPEGate(CustomTestCase):
                 if T == 0:
                     continue
 
-                ref_q, ref_k, ref_g = _run_scalar_ref_kernel(
-                    q_gate,
-                    k,
-                    qw,
-                    kw,
-                    cache,
-                    positions,
-                    self.eps,
-                    nq,
-                    nkv,
-                    hd,
-                    rd,
-                    has_gate=has_gate,
-                    mrope_axis_map=axis_map,
-                )
+                ref_q, ref_k, ref_g = _run_scalar_ref_kernel(*args, **kwargs)
                 tol = 5e-3 if dtype == torch.float16 else 2e-2
                 torch.testing.assert_close(
                     q_out.float(), ref_q.float(), atol=tol, rtol=tol
