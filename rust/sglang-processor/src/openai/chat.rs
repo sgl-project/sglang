@@ -950,6 +950,9 @@ fn valid_message(message: &Value) -> bool {
         return false;
     };
     let role = message.get("role").and_then(Value::as_str);
+    // Python's `ChatCompletionMessageGenericParam` requires assistant tool calls
+    // to name their function; other generic roles may omit it.
+    let assistant = role.is_some_and(|role| role.eq_ignore_ascii_case("assistant"));
     let text_content = |content: &Value| match content {
         Value::String(_) => true,
         Value::Array(parts) => parts.iter().all(text_part),
@@ -967,9 +970,15 @@ fn valid_message(message: &Value) -> bool {
                     p == "commentary" || p == "final_answer"
                 })
                 && optional(message, "tool_calls", |calls| {
-                    calls
-                        .as_array()
-                        .is_some_and(|calls| calls.iter().all(valid_tool_call))
+                    calls.as_array().is_some_and(|calls| {
+                        calls.iter().all(|call| {
+                            valid_tool_call(call)
+                                && (!assistant
+                                    || call["function"]["name"]
+                                        .as_str()
+                                        .is_some_and(|name| !name.is_empty()))
+                        })
+                    })
                 })
                 // Non-empty tools never get here.
                 && optional(message, "tools", |tools| {
@@ -1734,6 +1743,9 @@ mod tests {
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": null}]}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"type": null, "function": {}}]}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": {"arguments": 1}}]}]),
+            json!([{"role": "assistant", "content": null, "tool_calls": [{"function": {"arguments": "{}"}}]}]),
+            json!([{"role": "Assistant", "content": null, "tool_calls": [{"function": {"name": null, "arguments": "{}"}}]}]),
+            json!([{"role": "assistant", "content": null, "tool_calls": [{"function": {"name": "", "arguments": "{}"}}]}]),
         ] {
             assert_eq!(
                 unsupported(messages.clone()),
@@ -1741,6 +1753,20 @@ mod tests {
                 "{messages}"
             );
         }
+    }
+
+    /// Only assistant tool calls need a function name: Python's validator
+    /// leaves calls on the other generic roles alone.
+    #[test]
+    fn only_assistant_tool_calls_require_a_name() {
+        let named = json!([{"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+        ]}]);
+        assert_eq!(unsupported(named), None);
+        let system = json!([{"role": "system", "content": null, "tool_calls": [
+            {"function": {"arguments": "{}"}}
+        ]}]);
+        assert_eq!(unsupported(system), None);
     }
 
     #[test]
