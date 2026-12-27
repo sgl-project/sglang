@@ -249,9 +249,14 @@ def match_kv_cache(
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():
-        match_result = zero_match_result(
-            tree_cache, match_result, extra_key=req.extra_key
-        )
+        from sglang.srt.session.streaming_session import is_virtual_node
+
+        # Keep a streaming session's private hit: the turn holds the session's row,
+        # and a zero prefix would rewrite the row and strand its pages.
+        if not is_virtual_node(match_result.last_device_node):
+            match_result = zero_match_result(
+                tree_cache, match_result, extra_key=req.extra_key
+            )
     if req.bidir_prefix_len >= 0:
         # The state block attends to itself in full, so a partial match is a miss.
         state_hit = max(
