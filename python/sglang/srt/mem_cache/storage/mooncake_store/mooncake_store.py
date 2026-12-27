@@ -42,9 +42,11 @@ from sglang.srt.runtime_context import get_schedule
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600  # 10min
 DEFAULT_TENANT_ID = "default"
-# Keys per existence or session call, and how many such calls run at once. More
-# or longer calls hold up the lookups of other servers on the same master.
-METADATA_KEYS_PER_CALL = 256
+# Keys per existence check and per session open, and how many such calls run at once.
+# More or longer calls hold up other servers on the same master; a check costs it less
+# per key, so shorter ones would spend their time on the call itself.
+EXIST_KEYS_PER_CALL = 1024
+SESSION_KEYS_PER_CALL = 256
 METADATA_EXECUTOR = ThreadPoolExecutor(4, thread_name_prefix="mooncake-metadata")
 # This thread's request context, for a call that finishes on other threads.
 _REQUEST_CONTEXT: ContextVar[Optional[dict]] = ContextVar(
@@ -2311,15 +2313,21 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         return self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
 
     def _batch_exist(self, key_strs: List[str]) -> List[int]:
-        return self._split_metadata_call(self.store.batch_is_exist, key_strs)
+        return self._split_metadata_call(
+            self.store.batch_is_exist, key_strs, EXIST_KEYS_PER_CALL
+        )
 
     def start_get_sessions(self, key_strs: List[str]) -> List[int]:
-        return self._split_metadata_call(self.store.batch_get_session_start, key_strs)
+        return self._split_metadata_call(
+            self.store.batch_get_session_start, key_strs, SESSION_KEYS_PER_CALL
+        )
 
-    def _split_metadata_call(self, call, key_strs: List[str]) -> List[int]:
-        """``call(key_strs)`` as parallel calls of ``METADATA_KEYS_PER_CALL`` keys:
-        the master serves a call on one thread, 0.3 to 1.5 us per key."""
-        if len(key_strs) <= METADATA_KEYS_PER_CALL:
+    def _split_metadata_call(
+        self, call, key_strs: List[str], keys_per_call: int
+    ) -> List[int]:
+        """``call(key_strs)`` as parallel calls of ``keys_per_call`` keys: the master
+        serves a call on one thread."""
+        if len(key_strs) <= keys_per_call:
             return list(call(key_strs))
         context = _REQUEST_CONTEXT.get()
 
@@ -2331,9 +2339,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         futures = [
             METADATA_EXECUTOR.submit(
-                call_in_context, key_strs[start : start + METADATA_KEYS_PER_CALL]
+                call_in_context, key_strs[start : start + keys_per_call]
             )
-            for start in range(0, len(key_strs), METADATA_KEYS_PER_CALL)
+            for start in range(0, len(key_strs), keys_per_call)
         ]
         # No call may outlive this one: a caller closes the sessions it opened.
         wait(futures)

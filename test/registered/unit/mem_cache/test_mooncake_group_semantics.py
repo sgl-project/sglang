@@ -536,9 +536,9 @@ class TestMooncakeGroupSemantics(CustomTestCase):
             return [0] * len(keys)
 
         fake_store.batch_is_exist, fake_store.batch_get_session_start = exist, start
-        keys = [str(i) for i in range(1000)]
+        keys = [str(i) for i in range(3000)]
         self.assertEqual(
-            store._batch_exist(keys), [int(i % 3 == 0) for i in range(1000)]
+            store._batch_exist(keys), [int(i % 3 == 0) for i in range(3000)]
         )
         with self.assertRaisesRegex(RuntimeError, "Injected session failure"):
             store.start_get_sessions(keys)
