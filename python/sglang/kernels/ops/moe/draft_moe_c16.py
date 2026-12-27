@@ -43,8 +43,13 @@ typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned short
 #define NT 256
 #define GUR (2 * IL / CPS)          // 32 shuffled gate_up rows per CTA
 #define GU_KB 64
-#define CH_KB 2
-#define NCH (GU_KB / CH_KB)         // 32 chunks of 8 KB
+#ifndef CH_KB
+#define CH_KB 2                     // K blocks (4 KB each for this CTA's 32 rows) per ring chunk
+#endif
+#ifndef TMAT
+#define TMAT 0                      // 1: gate_up chunks by one 4D tensor-map copy (box 64 x 32 rows x CH_KB) instead of 4 KB bulk copies
+#endif
+#define NCH (GU_KB / CH_KB)
 #define CH_BYTES (CH_KB * GUR * 128)
 #define DNR (HID / CPS)             // 256 down rows per CTA
 #define DN_KB (IL / 64)             // 4
@@ -78,6 +83,12 @@ typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned short
 #endif
 #ifndef DKM
 #define DKM 0
+#endif
+#ifndef BIAS_RND
+#define BIAS_RND 0
+#endif
+#ifndef LGB
+#define LGB 0
 #endif
 #define SPIN_GUARD(k) if (SPINMAX && ++spin_ > SPINMAX) { if (p.err) atomicAdd(p.err + (k), 1); break; }
 #define OFF_RING (DN_KB * DN_KB_BYTES)
@@ -163,7 +174,19 @@ static __device__ __forceinline__ void bulk(u32 dst, const void* src, u32 bytes,
 }
 #define BARC() asm volatile("bar.sync 1, 256;" ::: "memory")
 
-extern "C" __global__ void __launch_bounds__(THREADS, 1) h117_draft_moe(const __grid_constant__ Params p) {
+struct __align__(64) TMap { u64 v[16]; };
+static __device__ __forceinline__ void tma4(u32 dst, const TMap* tm, int c0, int c1, int c2, int c3, u32 bar) {
+#if EVF
+  asm volatile("{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0;"
+               " cp.async.bulk.tensor.4d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%2, %3, %4, %5}], [%6], pol; }"
+               :: "r"(dst), "l"((u64)tm), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(bar) : "memory");
+#else
+  asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5}], [%6];"
+               :: "r"(dst), "l"((u64)tm), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(bar) : "memory");
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(THREADS, 1) h117_draft_moe(const __grid_constant__ Params p, const __grid_constant__ TMap tm) {
   extern __shared__ __align__(1024) unsigned char dsm[];
   __shared__ __align__(8) u64 full[NS], empty[NS], dbar[DN_KB];
   __shared__ float s_part[3][8];
@@ -186,6 +209,9 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1) h117_draft_moe(const __
       for (int k = 0; k < DN_KB; ++k) mbar_init(sa(&dbar[k]), 1);
       asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#if TMAT
+      asm volatile("prefetch.tensormap [%0];" :: "l"((u64)&tm) : "memory");
+#endif
     }
   } else {
     s_dn[tid] = p.dn_rows[rank * DNR + tid];
@@ -207,6 +233,9 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1) h117_draft_moe(const __
     for (int qq = 0; qq < 9; ++qq) {
 #if BIAS_BF16
       bsv[qq] = bf2f(((const u16*)p.bias)[lane + 32 * qq]);
+#elif BIAS_RND
+      // trtllm-gen DeepSeek routing: biasVal = OutputT(bias) with OutputT = bf16 (the routing output type)
+      bsv[qq] = bf2f(f2bf(((const float*)p.bias)[lane + 32 * qq]));
 #else
       bsv[qq] = ((const float*)p.bias)[lane + 32 * qq];
 #endif
@@ -272,6 +301,10 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1) h117_draft_moe(const __
     }
 #endif
     float sg[9]; u32 key[9];
+#if LGB
+#pragma unroll
+    for (int qq = 0; qq < 9; ++qq) lg[qq] = bf2f(f2bf(lg[qq]));   // probe: logits as bf16 before the sigmoid
+#endif
 #pragma unroll
     for (int qq = 0; qq < 9; ++qq) { sg[qq] = sigm(lg[qq]); key[qq] = okey(sg[qq] + bsv[qq]); }
     float mysg = 0.f, ssum = 0.f; int myid = 0;
@@ -326,9 +359,13 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1) h117_draft_moe(const __
         const int s = c % NS;
         if (c >= NS) mbar_wait(sa(&empty[s]), ((c / NS) - 1) & 1);
         mbar_expect(sa(&full[s]), CH_BYTES);
+#if TMAT
+        tma4(ring + s * CH_BYTES, &tm, 0, rank * GUR, c * CH_KB, e, sa(&full[s]));
+#else
 #pragma unroll
         for (int i = 0; i < CH_KB; ++i)
           bulk(ring + s * CH_BYTES + i * GUR * 128, gsrc + (u64)(c * CH_KB + i) * (2 * IL) * 64, GUR * 128, sa(&full[s]));
+#endif
         if (c == DNA - 1) {
           for (int k = 0; k < DN_KB; ++k) {
             mbar_expect(sa(&dbar[k]), DN_KB_BYTES);
@@ -428,7 +465,7 @@ extern "C" __global__ void __launch_bounds__(THREADS, 1) h117_draft_moe(const __
 }
 """
 
-_DEFAULT_DEFS = dict(NS=8, ROUTER=0, SIG=1, WSUM=1, WF=1, ACT=0, EVF=1, DKM=1)
+_DEFAULT_DEFS = dict(NS=5, CH_KB=4, TMAT=1, ROUTER=0, SIG=1, WSUM=1, WF=1, ACT=0, EVF=1, DKM=1, LGB=0)
 
 
 @functools.lru_cache(maxsize=None)
@@ -441,9 +478,9 @@ def _kernel(bias_bf16: bool, wout_bf16: bool, defs: tuple):
     major, minor = torch.cuda.get_device_capability()
     opts = ["-std=c++17", f"-DTHREADS={THREADS}", f"-DBIAS_BF16={int(bias_bf16)}", f"-DWOUT_BF16={int(wout_bf16)}"]
     opts += [f"-D{k}={v}" for k, v in sorted(d.items())]
-    name = "h117_draft_moe_v4_b%d%d_%s" % (int(bias_bf16), int(wout_bf16), "_".join(f"{k}{v}" for k, v in sorted(d.items())))
+    name = "h117_draft_moe_v7_b%d%d_%s" % (int(bias_bf16), int(wout_bf16), "_".join(f"{k}{v}" for k, v in sorted(d.items())))
     cubin = jit.compile_source(SOURCE, name, f"sm_{major}{minor}a", tuple(opts))
-    dyn = 4 * 32768 + d["NS"] * 8192 + HID * 2
+    dyn = 4 * 32768 + d["NS"] * d["CH_KB"] * 4096 + HID * 2
     k = jit.load(cubin, "h117_draft_moe", (THREADS, 1, 1), dyn)
     cu = jit.driver()
     A = cu.CUfunction_attribute
@@ -522,6 +559,33 @@ class DraftMoeC16:
         self.lgx = torch.zeros(NE, dtype=torch.int64, device=device)
         self.hx = torch.zeros(TOPK * IL, dtype=torch.int32, device=device)
         self.err = torch.zeros(2, dtype=torch.int32, device=device)
+        self._tmaps = {}
+
+    def _tmap(self, w13, d):
+        """4D tensor map over the trtllm block-layout w13 [E][64 kb][512 rows][64] (box 64 x 32 x CH_KB x 1); a dummy
+        64 B blob when TMAT=0 (the kernel never reads it)."""
+        key = (w13.data_ptr(), d["CH_KB"], d["TMAT"])
+        tm = self._tmaps.get(key)
+        if tm is not None:
+            return tm
+        from sgl_nvidia_mega.common import jit
+
+        cu = jit.driver()
+        if not d["TMAT"]:
+            tm = (ctypes.c_uint64 * 16)()
+        else:
+            dims = [cu.cuuint64_t(v) for v in (64, 2 * IL, 64, NE)]
+            strides = [cu.cuuint64_t(v) for v in (128, 2 * IL * 128, 64 * 2 * IL * 128)]
+            box = [cu.cuuint32_t(v) for v in (64, 2 * IL // 16, d["CH_KB"], 1)]
+            es = [cu.cuuint32_t(1)] * 4
+            T = cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_BFLOAT16
+            (tm,) = jit.check(cu.cuTensorMapEncodeTiled(
+                T, 4, w13.data_ptr(), dims, strides, box, es,
+                cu.CUtensorMapInterleave.CU_TENSOR_MAP_INTERLEAVE_NONE, cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_NONE,
+                cu.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                cu.CUtensorMapFloatOOBfill.CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE), "cuTensorMapEncodeTiled")
+        self._tmaps[key] = tm
+        return tm
 
     def kernel(self, bias_bf16=False, wout_bf16=True):
         return _kernel(bias_bf16, wout_bf16, self.defs)
@@ -550,7 +614,7 @@ class DraftMoeC16:
         P.lg_out = 0 if self.lg_out is None else self.lg_out.data_ptr()
         P.ts = 0 if self.ts is None else self.ts.data_ptr()
         P.scale, P.limit = float(scale), float(limit)
-        jit.launch(k, (16 * TOPK, 1, 1), [P], torch.cuda.current_stream().cuda_stream)
+        jit.launch(k, (16 * TOPK, 1, 1), [P, self._tmap(w13, d)], torch.cuda.current_stream().cuda_stream)
         return out, wout, self.perm
 
 
