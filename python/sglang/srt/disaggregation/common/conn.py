@@ -710,11 +710,10 @@ class CommonKVManager(BaseKVManager):
 
     def _has_sharded_draft_ring(self) -> bool:
         """Whether this rank carries a head-sharded paged MHA draft KV ring."""
-        state_types = getattr(self.kv_args, "state_types", None) or ()
         return (
-            StateType.DRAFT_RING in state_types
-            and bool(getattr(self.kv_args, "draft_kv_ring_paged", False))
-            and not bool(getattr(self.kv_args, "draft_kv_ring_whole_heads", False))
+            StateType.DRAFT_RING in getattr(self.kv_args, "state_types", ())
+            and self.kv_args.draft_kv_ring_paged
+            and not self.kv_args.draft_kv_ring_whole_heads
         )
 
     def _is_aux_writer(self, *, dst_tp_rank: int, dst_attn_tp_size: int) -> bool:

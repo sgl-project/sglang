@@ -685,45 +685,28 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return None
 
     def _draft_ring_registered_tp(self, decode_tp_size: int) -> Tuple[int, int]:
-        registered_tp_size = self.attn_tp_size
-        engine_rank = getattr(self.kv_args, "engine_rank", None)
-        registered_tp_rank = (
-            engine_rank % registered_tp_size
-            if engine_rank is not None
-            else getattr(self, "attn_tp_rank", 0)
-        )
-        if registered_tp_size != decode_tp_size:
-            (registered_tp_size, registered_tp_rank), _ = self._registered_attn_tp_cp()
-        return registered_tp_size, registered_tp_rank
+        if self.attn_tp_size != decode_tp_size:
+            return self._registered_attn_tp_cp()[0]
+        return self.attn_tp_size, self.kv_args.engine_rank % self.attn_tp_size
 
     def _draft_ring_rows_replicated(
         self, src_lens: List[int], dst_lens: List[int]
     ) -> bool:
-        if not getattr(self.kv_args, "draft_kv_ring_whole_heads", False):
-            return False
-        return bool(src_lens) and list(src_lens) == list(dst_lens)
+        return (
+            self.kv_args.draft_kv_ring_whole_heads
+            and bool(src_lens)
+            and list(src_lens) == list(dst_lens)
+        )
 
     def _is_request_row_writer(
         self,
         *,
         registered_tp_size: int,
-        registered_tp_rank: int,
         decode_tp_size: int,
         decode_tp_rank: int,
     ) -> bool:
-        if registered_tp_size == decode_tp_size:
-            return True
-        if getattr(self, "kv_shard_state_peer_only", False) or (
-            "aux_writer_tp" in self.__dict__
-        ):
-            return self._is_aux_writer(
-                dst_tp_rank=decode_tp_rank,
-                dst_attn_tp_size=decode_tp_size,
-            )
-        dst_rank_in_group = decode_tp_rank % decode_tp_size
-        return (
-            dst_rank_in_group * registered_tp_size // decode_tp_size
-            == registered_tp_rank
+        return registered_tp_size == decode_tp_size or self._is_aux_writer(
+            dst_tp_rank=decode_tp_rank, dst_attn_tp_size=decode_tp_size
         )
 
     def _state_component_is_whole_slot(self, *, state_type, decode_tp_size) -> bool:
@@ -736,9 +719,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return self.attn_tp_size == decode_tp_size
         if state_type == StateType.DSA:
             return True
-        if state_type == StateType.DRAFT_RING and getattr(
-            self.kv_args, "draft_kv_ring_paged", False
-        ):
+        if state_type == StateType.DRAFT_RING and self.kv_args.draft_kv_ring_paged:
             registered_tp_size, _ = self._draft_ring_registered_tp(decode_tp_size)
             return registered_tp_size == decode_tp_size
         if state_type == StateType.REQUEST_ROW:
@@ -3146,7 +3127,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         ):
             raise RuntimeError("DRAFT_RING buffer layout mismatch")
 
-        src_heads = int(getattr(self.kv_args, "draft_kv_ring_head_num", 0) or 0)
+        src_heads = self.kv_args.draft_kv_ring_head_num
         if src_heads <= 0:
             raise RuntimeError(
                 "A DFLASH MHA draft KV ring needs the same attention TP size "
@@ -3397,7 +3378,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 raise RuntimeError(f"{st} buffer layout mismatch")
                             if not self._is_request_row_writer(
                                 registered_tp_size=registered_attn_tp_size,
-                                registered_tp_rank=registered_attn_tp_rank,
                                 decode_tp_size=decode_tp_size,
                                 decode_tp_rank=decode_tp_rank,
                             ):
@@ -3425,12 +3405,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if len(src_ptrs) != len(dst_keys) or src_lens != dst_lens:
                     raise RuntimeError(f"{st} buffer layout mismatch")
                 if st == StateType.REQUEST_ROW:
-                    registered_attn_tp_size, registered_attn_tp_rank = (
-                        self._draft_ring_registered_tp(decode_tp_size)
+                    registered_attn_tp_size, _ = self._draft_ring_registered_tp(
+                        decode_tp_size
                     )
                     if not self._is_request_row_writer(
                         registered_tp_size=registered_attn_tp_size,
-                        registered_tp_rank=registered_attn_tp_rank,
                         decode_tp_size=decode_tp_size,
                         decode_tp_rank=decode_tp_rank,
                     ):
