@@ -1,6 +1,7 @@
 import importlib
 import sys
 from collections import defaultdict
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -12,8 +13,22 @@ from sglang.kernels.ops.gemm.hc_seam import (
     hc_gated_combine,
     hc_seam,
 )
+from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
+from sglang.srt.environ import envs
+from sglang.srt.layers.hyperconnection import GatedResidual
+from sglang.srt.layers.layer_boundary import layer_stack
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.qwen4_exp import (
+    Qwen4ExpLayerExtensionMixin,
+    _MixStreams,
+    _SeamRead,
+)
+from sglang.srt.runtime_context import ParallelContext, RuntimeContext, use_context
 from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.parallel_groups import parallel_scope
+from sglang.test.test_utils import publish_build_topology
 
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
@@ -138,56 +153,102 @@ def test_first_call_compiles_every_tile_config_once(monkeypatch):
     assert variants() == [6, 3, 3]
 
 
-def _gated_residual(s):
-    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+class _Layer(Qwen4ExpLayerExtensionMixin, torch.nn.Module):
+    """The model's hyper-connection wiring around an attention and an FFN that return
+    their input."""
 
-    cfg = HyperConnectionConfig(
-        hc_count=HC,
-        hidden_size=HS,
-        params_dtype=torch.bfloat16,
-        hc_lowrank=LOWRANK,
-        rms_norm_eps=EPS,
-        hc_per_branch_norm=True,
-    )
-    # The model loader builds layers under a bf16 default dtype.
+    def __init__(self, layer_id):
+        super().__init__()
+        self.attn = self.mlp = torch.nn.Identity()
+        config = Qwen4ExpTextConfig(hidden_size=HS, hc_count=HC, hc_lowrank=LOWRANK)
+        self._init_qwen4_exp_layer_extensions(config, layer_id)
+
+    def forward(self, hidden_states, batch):
+        hidden_states = self._prepare_attn_stage(hidden_states, batch, None)
+        hidden_states = self.attn_boundary.finish(self.attn(hidden_states), batch)
+        return self._run_ffn_stage(hidden_states, batch)
+
+
+def _layers_and_mixer(seam):
+    """Two layers and the final mixer; their weights do not depend on ``seam``."""
     default = torch.get_default_dtype()
+    # The model loader builds layers under a bf16 default dtype.
     torch.set_default_dtype(torch.bfloat16)
     try:
-        m = GatedResidual(cfg).cuda()
+        with (
+            envs.SGLANG_ENABLE_QWEN4_HC_SEAM.override(seam),
+            torch.device("cuda"),
+            layer_stack(),
+        ):
+            layers = [_Layer(i) for i in range(2)]
+            mixer = GatedResidual(
+                layers[0].attn_hyper_connection.config, use_combine=False
+            )
     finally:
         torch.set_default_dtype(default)
-    with torch.no_grad():
-        m.hc_norm.weight.copy_(s["norm_w"])
-        m.input_mix_weight_down.weight.copy_(s["w_down"])
-        m.input_mix_weight_up.weight.copy_(s["w_up"])
-        m.block_inject_weight.weight.copy_(s["w_inject"])
-    return m
-
-
-@torch.no_grad()
-def test_gated_residual_seam_matches_stock(monkeypatch):
-    """Mix, combine, mix across one boundary: the seam path against the stock path."""
-    import sglang.srt.layers.hyperconnection as hcm
-
     gen = torch.Generator(device="cuda").manual_seed(0)
-    prev, cur = _gated_residual(_stage(gen)), _gated_residual(_stage(gen))
-    y, r, _ = _activations(gen, 32)
+    for p in torch.nn.ModuleList([*layers, mixer]).parameters():
+        p.normal_(std=0.04, generator=gen)
+    return layers, mixer
 
-    def boundary():
-        mixed0, res0 = prev.mix(r)
-        r1 = prev.combine(y, res0)
-        mixed1, _ = cur.mix(r1)
-        return res0[1], mixed0, r1, mixed1
 
-    _, *stock = boundary()
-    monkeypatch.setattr(hcm, "_HC_SEAM", True)
-    normed, *seam = boundary()
-    assert normed is hcm.SEAM_NORMED
-    mixed0, r1, mixed1 = seam
-    assert _rel_l2(mixed0, stock[0]) < 1e-2
-    # R' differs from stock only where the two gates' fp32 sums round differently.
-    assert (r1 == stock[1]).float().mean().item() > 0.99
-    assert _rel_l2(mixed1, stock[2]) < 1e-2
+@pytest.fixture
+def single_gpu():
+    with use_context(RuntimeContext(ParallelContext())):
+        publish_build_topology()
+        yield
+
+
+@pytest.mark.parametrize("relayed", [True, False])
+@torch.no_grad()
+def test_layers_on_the_seam_match_stock(single_gpu, relayed):
+    """Every write-back lands once, whether the next layer's read folds the FFN's in
+    or, as before a PLE layer, a combine of its own writes it."""
+
+    def run(seam):
+        layers, mixer = _layers_and_mixer(seam)
+        _, hidden_states, _ = _activations(torch.Generator("cuda").manual_seed(1), 32)
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        residual_batch.start(batch)
+        prepared = None
+        reads = [layer.attn_hyper_connection for layer in layers[1:]] + [mixer]
+        for layer, next_hc in zip(layers, reads):
+            with layer.hc_norms(prepared, next_hc if relayed else None) as norms:
+                hidden_states = layer(hidden_states, batch)
+            prepared = norms.output
+        return hidden_states, _MixStreams(mixer, prepared)(hidden_states), prepared
+
+    streams, mixed, prepared = run(seam=True)
+    assert isinstance(prepared, _SeamRead) == relayed
+    stock_streams, stock_mixed, _ = run(seam=False)
+    assert _rel_l2(streams, stock_streams) < 1e-2
+    assert _rel_l2(mixed, stock_mixed) < 1e-2
+
+
+@pytest.mark.parametrize("min_rows", [1, 20])
+@torch.no_grad()
+def test_attn_tp_slice_carries_the_seam_gate(single_gpu, min_rows):
+    """A rank that keeps its slice of the attention's rows writes both outputs back
+    with the gates of those rows, also where the slice falls below the row window."""
+    y, r, _ = _activations(torch.Generator("cuda").manual_seed(1), 32)
+    groups = ("tp", "attn_tp", "moe_tp")
+    rank_1_of_2 = {f"{g}_rank": 1 for g in groups} | {f"{g}_size": 2 for g in groups}
+
+    def run(seam):
+        with envs.SGLANG_QWEN4_HC_SEAM_MIN_ROWS.override(min_rows):
+            layer = _layers_and_mixer(seam)[0][0]
+        attn, ffn = layer.attn_boundary.declaration, layer.ffn_boundary.declaration
+        with layer.hc_norms(None, None):
+            _, residual = attn.read.read(r, None)
+            with parallel_scope(**rank_1_of_2):
+                residual = attn.update.slice_residual_attn_tp(residual)
+            mixed, residual = ffn.read.update_and_read(
+                attn.update, y[16:], residual, None
+            )
+            return mixed, ffn.update.update(y[:16], residual)
+
+    for got, stock in zip(run(seam=True), run(seam=False)):
+        assert _rel_l2(got, stock) < 1e-2
 
 
 if __name__ == "__main__":

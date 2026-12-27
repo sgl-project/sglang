@@ -386,6 +386,7 @@ class Envs:
     # ROCm gfx950: run each Qwen4 hyper-connection boundary of a batch of
     # MIN..MAX rows as one fused Triton seam (combine + norm + low-rank mix).
     # Validated up to 193 rows; the kernel accepts up to 256.
+    # With SGLANG_ROCM_GFX950_HC also set, the seam takes these rows and that path the rest.
     SGLANG_ENABLE_QWEN4_HC_SEAM = EnvBool(False)
     SGLANG_QWEN4_HC_SEAM_MIN_ROWS = EnvInt(1)
     SGLANG_QWEN4_HC_SEAM_MAX_ROWS = EnvInt(193)

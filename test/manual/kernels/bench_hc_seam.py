@@ -3,7 +3,7 @@
 Each arm runs BOUNDARIES boundaries with distinct weights inside one CUDA graph; the median replay is divided by
 BOUNDARIES. inter = hc_gated_combine + mix-only seam (EP1: every boundary); intra = combine fused into the seam.
 
-    python benchmark/kernels/bench_hc_seam.py --rows 16,32,64,128,193
+    python test/manual/kernels/bench_hc_seam.py --rows 16,32,64,128,193
 """
 
 import argparse
@@ -11,8 +11,8 @@ import statistics
 
 import torch
 
-import sglang.srt.layers.hyperconnection as hcm
 from sglang.kernels.ops.gemm.hc_seam import HC, HS, LOWRANK, hc_gated_combine, hc_seam
+from sglang.srt.environ import envs
 from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
 
 D = HC * HS
@@ -74,10 +74,11 @@ def main():
     ap.add_argument("--replays", type=int, default=200)
     args = ap.parse_args()
     rows_list = [int(x) for x in args.rows.split(",")]
-    hcm._HC_SEAM = False  # the stock arm, whatever SGLANG_ENABLE_QWEN4_HC_SEAM says
     gen = torch.Generator(device="cuda").manual_seed(0)
     torch.set_default_dtype(torch.bfloat16)  # as the model loader builds the layers
-    mods = [(_module(gen), _module(gen)) for _ in range(args.boundaries)]
+    # The stock arm, whatever SGLANG_ENABLE_QWEN4_HC_SEAM says.
+    with envs.SGLANG_ENABLE_QWEN4_HC_SEAM.override(False):
+        mods = [(_module(gen), _module(gen)) for _ in range(args.boundaries)]
     torch.set_default_dtype(torch.float32)
 
     def acts(rows):

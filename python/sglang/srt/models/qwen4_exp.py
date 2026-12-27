@@ -1774,8 +1774,7 @@ class _MixStreams:
         )[0]
 
 
-@dataclass
-class _SeamRead:
+class _SeamRead(msgspec.Struct, frozen=True):
     """A read the HC seam already ran inside the write-back that produced its
     residual (``residuals[0]``): its output and residuals, as ``mix`` returns them."""
 
