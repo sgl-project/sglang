@@ -50,6 +50,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.kv_pool_setup import (
     allocate_runner_memory_pool,
+    build_kv_cache_configurator,
     compute_post_capture_kv_resize,
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
@@ -682,13 +683,16 @@ class KVCacheBuilder:
             if self.draft_worker is not None:
                 preloaded_weights_bytes += self.draft_worker.preloaded_weights_bytes
             runner.account_preloaded_weights(preloaded_weights_bytes)
-            configurator = allocate_runner_memory_pool(
+            configurator = build_kv_cache_configurator(
                 runner,
                 draft_parallel_layout=(
                     self.draft_worker.draft_parallel_layout
                     if self.draft_worker is not None
                     else None
                 ),
+            )
+            runner.bind_memory_pool(
+                allocate_runner_memory_pool(runner, configurator=configurator)
             )
             if configurator.post_capture_kv_active:
                 self._post_capture_configurator = configurator

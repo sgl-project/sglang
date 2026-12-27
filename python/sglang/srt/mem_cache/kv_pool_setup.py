@@ -41,6 +41,7 @@ from sglang.srt.utils.device import get_available_gpu_memory, get_device_memory_
 if TYPE_CHECKING:
     from sglang.srt.configs.draft_parallel import DraftParallelLayout
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigResult
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.server_args import ServerArgs
@@ -160,12 +161,18 @@ def allocate_runner_memory_pool(
     memory_pool_config: Optional[MemoryPoolConfig] = None,
     *,
     draft_parallel_layout: DraftParallelLayout | None = None,
-) -> KVCacheConfigurator:
-    configurator = build_kv_cache_configurator(
-        model_runner,
-        memory_pool_config=memory_pool_config,
-        draft_parallel_layout=draft_parallel_layout,
-    )
+    configurator: Optional[KVCacheConfigurator] = None,
+) -> KVCacheConfigResult:
+    if configurator is None:
+        configurator = build_kv_cache_configurator(
+            model_runner,
+            memory_pool_config=memory_pool_config,
+            draft_parallel_layout=draft_parallel_layout,
+        )
+    else:
+        assert memory_pool_config is None and draft_parallel_layout is None, (
+            "Pass memory_pool_config and draft_parallel_layout to build_kv_cache_configurator"
+        )
     expert_slots = None
     if get_exec().moe.enable_paged_experts and (
         get_exec().moe.paged_experts_num_resident in (None, "auto")
@@ -181,8 +188,7 @@ def allocate_runner_memory_pool(
     )
     if expert_slots is not None:
         expert_slots.size(result.max_total_num_tokens)
-    model_runner.bind_memory_pool(result)
-    return configurator
+    return result
 
 
 class PostCaptureKVResize(msgspec.Struct, frozen=True, kw_only=True):

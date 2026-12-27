@@ -447,10 +447,12 @@ class TpModelWorker(BaseTpWorker):
             self.model_runner.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         if token_to_kv_pool is not None:
             self.model_runner.token_to_kv_pool = token_to_kv_pool
-        allocate_runner_memory_pool(
-            self.model_runner,
-            memory_pool_config,
-            draft_parallel_layout=draft_parallel_layout,
+        self.model_runner.bind_memory_pool(
+            allocate_runner_memory_pool(
+                self.model_runner,
+                memory_pool_config,
+                draft_parallel_layout=draft_parallel_layout,
+            )
         )
         for mr in self.model_runner_list[1:]:
             mr.req_to_token_pool = self.req_to_token_pool
@@ -458,10 +460,12 @@ class TpModelWorker(BaseTpWorker):
             mr.token_to_kv_pool_allocator = self.token_to_kv_pool_allocator
             if token_to_kv_pool is not None:
                 mr.token_to_kv_pool = token_to_kv_pool
-            allocate_runner_memory_pool(
-                mr,
-                memory_pool_config,
-                draft_parallel_layout=draft_parallel_layout,
+            mr.bind_memory_pool(
+                allocate_runner_memory_pool(
+                    mr,
+                    memory_pool_config,
+                    draft_parallel_layout=draft_parallel_layout,
+                )
             )
 
         self.assert_memory_pool_capacity()

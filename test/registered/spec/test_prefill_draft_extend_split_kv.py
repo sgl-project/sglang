@@ -138,7 +138,7 @@ def _build_runner(model_dir: str):
     )
     from sglang.srt.mem_cache.kv_pool_setup import allocate_runner_memory_pool
 
-    allocate_runner_memory_pool(runner)
+    runner.bind_memory_pool(allocate_runner_memory_pool(runner))
     runner.init_attention_backends()
     runner.init_cuda_graphs()
     return runner
