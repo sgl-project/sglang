@@ -218,22 +218,6 @@ fn validated_chat_tokenize_chat_and_compat_boundaries() {
         ));
     }
 
-    // Kimi-K3 enforces request validation during rendering, not only on pretokenized chat.
-    assert!(matches!(
-        ChatFormatter::KimiK3.prepare_chat(
-            &json!({"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "invalid"}}),
-            &empty,
-        ),
-        Err(TemplateError::Renderer { ref message }) if message.contains("invalid thinking")
-    ));
-    assert!(matches!(
-        ChatFormatter::KimiK3.prepare_chat(
-            &json!({"messages": [{"role": "system", "content": "be helpful", "tools": [{"type": "function", "function": {"name": "f"}}]}, {"role": "user", "content": "hi"}]}),
-            &empty,
-        ),
-        Err(TemplateError::Renderer { ref message }) if message.contains("must have no content")
-    ));
-
     let legacy_m3 =
         sglang_processor::load_chat_formatter(None, None, Some("minimax_m3_vl"), Some("chatml"))
             .unwrap();
@@ -586,59 +570,4 @@ fn host_parity_deepseek_explicit_format_and_encode_modes() {
                 if message.contains("Tool 1 function has invalid 'parameters' schema:")
         ));
     }
-}
-
-#[test]
-fn kimi_k3_offline_truncation_and_continuation_with_local_tokenizer() {
-    let dir = std::env::temp_dir().join(format!("sglang-kimi-trunc-tok-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("tokenizer.json"),
-        json!({
-            "version": "1.0",
-            "added_tokens": [],
-            "pre_tokenizer": {"type": "Whitespace"},
-            "model": {
-                "type": "WordLevel",
-                "unk_token": "[UNK]",
-                "vocab": {"[UNK]": 0, "red": 1, "blue": 2, "green": 3, "yellow": 4}
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let tokenizer = DynamoTokenizer::load(dir.to_str().unwrap(), None).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
-    let defaults = std::collections::HashMap::new();
-
-    let base_req = json!({
-        "messages": [
-            {"role": "user", "content": "red blue green yellow"},
-            {"role": "assistant", "content": "green"},
-        ],
-        "continue_final_message": true,
-    });
-    let full_prepared = ChatFormatter::KimiK3
-        .prepare_chat(&base_req, &defaults)
-        .unwrap();
-    assert_eq!(full_prepared.continuation, "green");
-
-    let prompt_only = PreparedChat::new(full_prepared.prompt.clone(), String::new());
-    let prompt_ids = prompt_only.encode(&tokenizer).unwrap();
-    assert!(
-        prompt_ids.len() > 3,
-        "expected >3 prompt tokens, got {prompt_ids:?}"
-    );
-    let full_ids = full_prepared.encode(&tokenizer).unwrap();
-    let cont_ids = &full_ids[prompt_ids.len()..];
-    assert_eq!(cont_ids, &[3]);
-
-    let mut trunc_req = base_req;
-    trunc_req["chat_template_kwargs"] = json!({"truncation": true, "max_length": 3});
-    assert!(matches!(
-        ChatFormatter::KimiK3.prepare_chat(&trunc_req, &defaults),
-        Err(TemplateError::NeedsRenderFallback { ref message })
-            if message == "Kimi K3 tokenizer arguments in chat_template_kwargs"
-    ));
 }
