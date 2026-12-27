@@ -88,6 +88,40 @@ def test_png_output_saving_skips_pillow_row_filters_when_uncompressed(
     np.testing.assert_array_equal(np.array(Image.open(output_path)), frame)
 
 
+def test_sample_to_uint8_frames_preserves_channel_first_numpy():
+    rgb = np.arange(4 * 5 * 3, dtype=np.uint8).reshape(4, 5, 3)
+    chw = np.moveaxis(rgb, -1, 0)
+    frames = output_utils._sample_to_uint8_frames(chw)
+    assert len(frames) == 1
+    np.testing.assert_array_equal(frames[0], rgb)
+
+    video = np.arange(2 * 4 * 5 * 3, dtype=np.uint8).reshape(2, 4, 5, 3)
+    cthw = np.moveaxis(video, -1, 0)
+    frames = output_utils._sample_to_uint8_frames(cthw)
+    assert len(frames) == 2
+    np.testing.assert_array_equal(np.stack(frames), video)
+
+
+def test_sample_to_uint8_frames_scales_channel_first_floats():
+    chw = np.full((3, 4, 5), 0.5, dtype=np.float32)
+    frames = output_utils._sample_to_uint8_frames(chw)
+    assert len(frames) == 1
+    assert frames[0].shape == (4, 5, 3)
+    np.testing.assert_array_equal(frames[0], np.full((4, 5, 3), 127, np.uint8))
+
+
+def test_sample_to_uint8_frames_preserves_uint8_tensor_values():
+    video = torch.arange(3 * 2 * 4 * 5, dtype=torch.uint8).reshape(3, 2, 4, 5)
+    frames = output_utils._sample_to_uint8_frames(video)
+    assert len(frames) == 2
+    np.testing.assert_array_equal(np.stack(frames), video.permute(1, 2, 3, 0).numpy())
+
+    image = video[:, 0]
+    frames = output_utils._sample_to_uint8_frames(image)
+    assert len(frames) == 1
+    np.testing.assert_array_equal(frames[0], image.permute(1, 2, 0).numpy())
+
+
 def _png_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
     chunks, offset = [], 8
