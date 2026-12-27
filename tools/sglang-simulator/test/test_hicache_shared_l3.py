@@ -5,11 +5,17 @@ from __future__ import annotations
 import json
 import multiprocessing as mp
 import os
+import subprocess
+import time
 from pathlib import Path
+from queue import Queue
 from types import SimpleNamespace
 
 import pytest
 import torch
+from sglang_simulator.dataset import GenericRequest
+from sglang_simulator.simulation.manager import ConfigManager, StateManager
+from sglang_simulator.simulation.sglang.cache_controller import C_HiCacheController
 from sglang_simulator.simulation.sglang.hicache_storage import (
     C_StorageBackendFactory,
     MockHiCacheStorage,
@@ -99,6 +105,31 @@ def _child_storage_worker(
                 reply_queue.put(("ok", store.clear()))
     finally:
         store.close()
+
+
+def _delayed_offline_writer(
+    storage_path: str,
+    cfg: HiCacheStorageConfig,
+    inst_dir: str,
+    ready_event: mp.Event,
+) -> None:
+    os.environ["SGLANG_SIMULATOR_OUTPUT_MODE"] = "OFFLINE"
+    store = MockHiCacheStorage(
+        storage_config=cfg, storage_path=storage_path, default_page_bytes=100
+    )
+    try:
+        StateManager.set_global_clock(0.10)
+        store.on_offline_profile_start(inst_dir)
+        ready_event.set()
+        time.sleep(0.05)
+        with store.scheduled_write(free_at=0.10, bandwidth=1000.0):
+            store.set("coord_page")
+        StateManager.set_global_clock(0.60)
+        store.publish_offline_frontier()
+        store.on_offline_profile_stop()
+    finally:
+        store.close()
+        StateManager.reset()
 
 
 def test_cross_process_live_visibility_and_clear(tmp_path: Path):
@@ -458,3 +489,402 @@ def test_iter_folded_parallel_layouts_enumerates_replica_lanes():
                 seen.append((p.tp_rank, p.attn_cp_rank, p.attn_tp_rank, p.attn_tp_size))
 
     assert seen == [(4, 0, 0, 2), (5, 0, 1, 2), (6, 1, 0, 2), (7, 1, 1, 2)]
+
+
+def test_platform_config_wires_and_validates_disk_and_memory_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg_path = tmp_path / "sim_config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "platform": {
+                    "accelerator": {"name": "a100_sxm", "hbm_capacity_gb": 80},
+                    "disk_capacity_gb": 2.5,
+                    "memory_capacity_gb": 64.0,
+                    "disk_read_bandwidth_gb": 8,
+                    "disk_write_bandwidth_gb": 4,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SGLANG_SIMULATOR_CONFIG_PATH", str(cfg_path))
+    ConfigManager.reset_config_cache()
+    try:
+        platform = ConfigManager.get_platform_config()
+        assert platform.disk_capacity == pytest.approx(2.5e9)
+        assert platform.memory_capacity == pytest.approx(64.0e9)
+
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "platform": {
+                        "accelerator": {"name": "a100_sxm"},
+                        "disk_capacity_gb": -1,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        ConfigManager.reset_config_cache()
+        with pytest.raises(ValueError, match="platform.disk_capacity_gb"):
+            ConfigManager.get_platform_config()
+    finally:
+        ConfigManager.reset_config_cache()
+
+
+def test_shared_l3_global_lru_eviction_read_touch_and_oversized_rejection(
+    tmp_path: Path,
+):
+    storage_path = str(tmp_path / "lru_shared.db")
+    tp2_r0 = _make_storage_config(tp_rank=0, tp_size=2, model_name="qwen3-8b-bf16")
+    tp2_r1 = _make_storage_config(tp_rank=1, tp_size=2, model_name="qwen3-8b-bf16")
+    tp2_folded = _make_storage_config(tp_rank=0, tp_size=2, model_name="qwen3-8b-bf16")
+    tp2_folded._sim_folded_configs = (tp2_r0, tp2_r1)
+
+    inst_a = MockHiCacheStorage(
+        tp2_folded,
+        storage_path=storage_path,
+        max_capacity_bytes=600,
+        default_page_bytes=100,
+    )
+    inst_b = MockHiCacheStorage(
+        tp2_folded,
+        storage_path=storage_path,
+        max_capacity_bytes=600,
+        default_page_bytes=100,
+    )
+    idx = torch.arange(1, dtype=torch.int64)
+    try:
+        assert inst_a.batch_set_v1(["p0", "p1"], idx) == [True, True]
+        assert inst_b.batch_set_v1(["p2"], idx) == [True]
+        assert inst_a.get_used_bytes() == 600
+
+        assert inst_b.batch_get_v1(["p0"], idx) == [True]
+
+        assert inst_a.batch_set_v1(["p3"], idx) == [True]
+        assert inst_b.get_used_bytes() == 600
+        assert inst_b.exists("p0")
+        assert not inst_b.exists("p1")
+        assert inst_b.exists("p2")
+        assert inst_b.exists("p3")
+
+        oversized_val = torch.empty(350, dtype=torch.uint8, device="meta")
+        assert not inst_a.set("too_big", oversized_val)
+        assert inst_b.get_used_bytes() == 600
+        assert inst_b.exists("p0") and inst_b.exists("p2") and inst_b.exists("p3")
+    finally:
+        inst_a.close()
+        inst_b.close()
+
+
+def test_serialized_l3_write_bandwidth_and_causal_ready_at_visibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    cfg_path = tmp_path / "bw_config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "platform": {
+                    "accelerator": {"name": "a100_sxm", "hbm_capacity_gb": 80},
+                    "disk_write_bandwidth_gb": 1e-6,
+                    "disk_read_bandwidth_gb": 8,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SGLANG_SIMULATOR_CONFIG_PATH", str(cfg_path))
+    ConfigManager.reset_config_cache()
+
+    storage_path = str(tmp_path / "write_timing.db")
+    cfg = _make_storage_config(tp_rank=0, tp_size=1, model_name="qwen3-8b-bf16")
+    writer_store = MockHiCacheStorage(
+        cfg, storage_path=storage_path, default_page_bytes=100
+    )
+    reader_store = MockHiCacheStorage(
+        cfg, storage_path=storage_path, default_page_bytes=100
+    )
+
+    class _DummyController:
+        def __init__(self):
+            self.enable_storage = True
+            self.backup_skip = False
+            self.storage_backend = writer_store
+            self.backup_queue = Queue()
+            self.ack_backup_queue = Queue()
+
+        def terminate_prefetch(self, op):
+            return 0, []
+
+        def _storage_hit_query(self, op):
+            return [], 0
+
+        def append_host_mem_release(self, host_indices):
+            pass
+
+        def _page_backup_or_log(self, op):
+            idx = torch.arange(len(op.hash_value), dtype=torch.int64)
+            self.storage_backend.batch_set_v1(op.hash_value, idx)
+
+    C_HiCacheController.hook(_DummyController)
+    controller = _DummyController()
+
+    try:
+        StateManager.set_global_clock(1.00)
+        controller.backup_queue.put(
+            SimpleNamespace(hash_value=["w0", "w1"], pool_transfers=None)
+        )
+        controller.handle_backup_operation()
+        assert controller.sim_disk_write_free_at == pytest.approx(1.20)
+
+        StateManager.set_global_clock(1.05)
+        controller.backup_queue.put(
+            SimpleNamespace(hash_value=["w2"], pool_transfers=None)
+        )
+        controller.handle_backup_operation()
+        assert controller.sim_disk_write_free_at == pytest.approx(1.30)
+
+        StateManager.set_global_clock(1.09)
+        assert reader_store.batch_exists(["w0", "w1", "w2"]) == 0
+        StateManager.set_global_clock(1.10)
+        assert reader_store.batch_exists(["w0", "w1", "w2"]) == 1
+        StateManager.set_global_clock(1.25)
+        assert reader_store.batch_exists(["w0", "w1", "w2"]) == 2
+        StateManager.set_global_clock(1.30)
+        assert reader_store.batch_exists(["w0", "w1", "w2"]) == 3
+
+        with writer_store.scheduled_write(free_at=5.0, bandwidth=1000.0):
+            writer_store.set("w0")
+        StateManager.set_global_clock(1.30)
+        assert reader_store.exists("w0")
+
+        writer_store.on_offline_profile_stop()
+        StateManager.set_global_clock(0.0)
+        assert reader_store.batch_exists(["w0", "w1", "w2"]) == 3
+    finally:
+        writer_store.close()
+        reader_store.close()
+        StateManager.reset()
+        ConfigManager.reset_config_cache()
+
+
+def test_offline_profile_flush_drains_final_batch_hicache_backups_before_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from sglang_simulator.simulation.sglang.scheduler import C_SchedulerHook
+    from sglang_simulator.simulation.types import SimulationMode
+
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.server_args import ServerArgs
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_DIR", str(tmp_path / "out"))
+    monkeypatch.setattr(C_SchedulerHook, "SIM_MODE", SimulationMode.OFFLINE)
+    monkeypatch.setattr(
+        "sglang_simulator.simulation.sglang.scheduler.validate_simulator_server_args",
+        lambda _args: None,
+    )
+    monkeypatch.setattr(
+        "sglang_simulator.simulation.sglang.scheduler.validate_required_class_hooks",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        ConfigManager,
+        "_raw_config",
+        {"platform": {"accelerator": {"name": "a100_sxm"}}},
+    )
+
+    storage_path = str(tmp_path / "profile_drain.db")
+    cfg = _make_storage_config(tp_rank=0, tp_size=1, model_name="qwen3-8b-bf16")
+    store = MockHiCacheStorage(cfg, storage_path=storage_path, default_page_bytes=100)
+
+    class ProfileReq:
+        pass
+
+    class _DummyScheduler:
+        disaggregation_mode = None
+        rust_server = None
+
+        def __init__(self, server_args):
+            self.server_args = server_args
+            self._request_dispatcher = SimpleNamespace(_mapping={ProfileReq: None})
+            self.tp_worker = SimpleNamespace(
+                model_runner=SimpleNamespace(
+                    simulation_predictor=None, simulation_ready_at=1.0
+                )
+            )
+            self.storage_clocks: list[float] = []
+            self.controller = SimpleNamespace(
+                sim_disk_write_free_at=2.5,
+                storage_backend=store,
+            )
+            self.tree_cache = SimpleNamespace(cache_controller=self.controller)
+            self._pending_key = "final_batch_page"
+
+        def init_request_dispatcher(self):
+            return None
+
+        def recv_requests(self):
+            return []
+
+        def _create_generation_req(self, *a, **kw):
+            return None
+
+        def init_req_max_new_tokens(self, *a, **kw):
+            return None
+
+        def process_batch_result(self, *a, **kw):
+            return None
+
+        def get_new_batch_prefill(self, *a, **kw):
+            return None
+
+        def get_new_prebuilt_batch(self, *a, **kw):
+            return None
+
+        def run_batch(self, *a, **kw):
+            return None
+
+        def _prefetch_kvcache(self, *a, **kw):
+            return None
+
+        def _process_hicache_events(self, should_retry_storage_prefetch: bool = True):
+            self.storage_clocks.append(StateManager.get_global_clock())
+            if self._pending_key is not None:
+                with store.scheduled_write(free_at=4.0, bandwidth=1000.0):
+                    store.set(self._pending_key)
+                self._pending_key = None
+
+    C_SchedulerHook.hook(_DummyScheduler)
+    args = ServerArgs(
+        model_path=str(Path(__file__).parent / "assets" / "qwen3-8b"),
+        device="cpu",
+        load_format="dummy",
+        skip_tokenizer_init=True,
+    )
+    with get_parallel().override(pp_size=1, pp_rank=0, attn_tp_size=1, attn_tp_rank=0):
+        sched = _DummyScheduler(args)
+    sched.init_request_dispatcher()
+    stop_handler = sched._request_dispatcher._mapping[ProfileReq]
+
+    try:
+        C_SchedulerHook.REQ_DISPATCHER.profile_active = False
+        start_req = SimpleNamespace(req_type=SimpleNamespace(name="START_PROFILE"))
+        assert stop_handler(start_req).success
+        assert C_SchedulerHook.REQ_DISPATCHER.profile_active is True
+        assert sched.storage_clocks == []
+
+        StateManager.set_global_clock(3.75)
+        out = stop_handler(start_req)
+        assert out.success
+        assert C_SchedulerHook.REQ_DISPATCHER.profile_active is False
+        assert sched.storage_clocks == [3.75, 3.75]
+        assert StateManager.get_global_clock() == 0.0
+        assert sched.controller.sim_disk_write_free_at == 0.0
+        assert store.exists("final_batch_page")
+    finally:
+        C_SchedulerHook.REQ_DISPATCHER.profile_active = False
+        store.close()
+        StateManager.reset()
+        ConfigManager.reset_config_cache()
+
+
+def test_shared_l3_snapshot_and_restore_preserves_entries_and_lru_order(
+    tmp_path: Path,
+):
+    storage_path = str(tmp_path / "snapshot.db")
+    cfg = _make_storage_config(tp_rank=0, tp_size=1, model_name="qwen3-8b-bf16")
+    store = MockHiCacheStorage(
+        cfg,
+        storage_path=storage_path,
+        max_capacity_bytes=200,
+        default_page_bytes=100,
+    )
+    try:
+        assert store.set("warm_0")
+        assert store.set("warm_1")
+        assert store.get("warm_0") is not None
+
+        snapshot = MockHiCacheStorage.snapshot_state(storage_path)
+
+        assert store.set("trial_0")
+        assert store.set("trial_1")
+        assert not store.exists("warm_0") and not store.exists("warm_1")
+
+        MockHiCacheStorage.restore_state(storage_path, snapshot)
+        assert store.exists("warm_0") and store.exists("warm_1")
+        assert not store.exists("trial_0") and not store.exists("trial_1")
+        assert store.get_used_bytes() == 200
+
+        assert store.set("round1_new")
+        assert store.exists("warm_0")
+        assert not store.exists("warm_1")
+        assert store.exists("round1_new")
+    finally:
+        store.close()
+
+
+def test_offline_pass_coordination_synchronizes_clocks_excludes_sleep_and_recovers_dead_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    storage_path = str(tmp_path / "frontier_sync.db")
+    cfg = _make_storage_config(tp_rank=0, tp_size=1, model_name="qwen3-8b-bf16")
+    inst_writer = str(tmp_path / "inst_writer")
+    inst_reader = str(tmp_path / "inst_reader")
+    inst_dead = str(tmp_path / "inst_dead")
+
+    ctx = mp.get_context("fork")
+    ready_ev = ctx.Event()
+    writer_proc = ctx.Process(
+        target=_delayed_offline_writer,
+        args=(storage_path, cfg, inst_writer, ready_ev),
+    )
+
+    reader: MockHiCacheStorage | None = None
+    try:
+        with MockHiCacheStorage.offline_pass_coordination(
+            storage_path,
+            {inst_writer: 0.10, inst_reader: 0.50, inst_dead: 0.05},
+        ):
+            dead_proc = subprocess.Popen(["true"])
+            dead_proc.wait(timeout=5)
+            dead_pid = dead_proc.pid
+
+            writer_proc.start()
+            assert ready_ev.wait(timeout=10)
+
+            reader = MockHiCacheStorage(
+                cfg, storage_path=storage_path, default_page_bytes=100
+            )
+            reader._conn().execute(
+                "UPDATE hicache_clock_frontier SET owner_pid = ? WHERE instance_id = ?",
+                (dead_pid, str(Path(inst_dead).resolve())),
+            )
+
+            StateManager.set_global_clock(0.50)
+            reader.on_offline_profile_start(inst_reader)
+            tick_start = time.time()
+            StateManager.set_last_real_time_ts(tick_start)
+
+            reader.wait_for_offline_frontier(timeout_s=10.0)
+            after_wait = time.time()
+
+            assert reader.exists("coord_page")
+            assert StateManager._prediction_time_since_tick > 0.01
+            assert StateManager.elapsed_without_prediction(after_wait) < (
+                after_wait - tick_start
+            )
+            reader.on_offline_profile_stop()
+            writer_proc.join(timeout=10)
+            assert writer_proc.exitcode == 0
+    finally:
+        if writer_proc.is_alive():
+            writer_proc.terminate()
+            writer_proc.join(timeout=5)
+        if reader is not None:
+            reader.close()
+        StateManager.reset()

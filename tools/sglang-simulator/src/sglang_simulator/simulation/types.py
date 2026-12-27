@@ -146,8 +146,10 @@ class PlatformConfig:
     memory_write_bandwidth_gb: Optional[float] = None
     num_device_per_node: int = 8
 
-    # Bandwidth properties (in bytes, converted from GB)
+    # Capacity and bandwidth properties (in bytes, converted from GB)
+    disk_capacity = _bandwidth_property("disk_capacity_gb")
     disk_read_bandwidth = _bandwidth_property("disk_read_bandwidth_gb")
     disk_write_bandwidth = _bandwidth_property("disk_write_bandwidth_gb")
+    memory_capacity = _bandwidth_property("memory_capacity_gb")
     memory_read_bandwidth = _bandwidth_property("memory_read_bandwidth_gb")
     memory_write_bandwidth = _bandwidth_property("memory_write_bandwidth_gb")

@@ -126,6 +126,13 @@ The maintained tests define the supported first-version scope:
   BLOCKING serving through `sgl-router`, plus OFFLINE 1P1D, 2P1D, 1P2D,
   2P2D and 1P3D runs through the repository-level
   [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py).
+- [`test/test_hicache_shared_l3.py`](test/test_hicache_shared_l3.py) and
+  [`test/test_simulation_shared_l3_e2e.py`](test/test_simulation_shared_l3_e2e.py):
+  shared L3 HiCache simulation across processes, including deployment key
+  scoping, byte-accurate global LRU eviction, write-bandwidth visibility, and
+  cross-instance KV cache reuse in `BLOCKING` mode and coordinated multi-engine
+  `OFFLINE` runs (co-located replicas and
+  [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py)).
 
 From `tools/sglang-simulator`:
 
@@ -472,6 +479,21 @@ from its `/server_info`, pass that value to the simulator's `--max-total-tokens`
 and verify that the simulator reports the same capacity. Set the host-to-device
 cache size ratio with the native `--hicache-ratio` option.
 
+For shared L3 global store simulation, enable `--enable-hierarchical-cache`
+with any registered `--hicache-storage-backend` (for example `file` or
+`mooncake`), optionally combined with `--hicache-write-policy write_through`
+and `--hicache-storage-key-scheme unified`. Processes sharing
+`SGLANG_SIMULATOR_HICACHE_STORAGE_KEYS_PATH` coordinate through one persistent
+SQLite WAL key store without materializing KV payloads: keys follow SGLang's
+rank-suffix or unified key layout across folded TP/CP/DCP lanes, writes advance
+per-page visibility from `platform.disk_write_bandwidth_gb`, reads pace L3-to-L2
+prefetches from `platform.disk_read_bandwidth_gb`, and optional
+`platform.disk_capacity_gb` enforces byte-accurate global LRU eviction across
+instances. For `OFFLINE` multi-instance runs with causal cross-instance L3
+visibility and multi-round routing rollback, wrap concurrent passes in
+`MockHiCacheStorage.offline_pass_coordination(...)` and pair trial-round cache
+flushes with `MockHiCacheStorage.snapshot_state` / `restore_state`.
+
 Supported predictors:
 
 | Predictor | Purpose |
@@ -796,6 +818,8 @@ module, with actual scheduler handoff checked separately by all five E2E cases:
 ```bash
 python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
 python3 -m pytest -v tools/sglang-simulator/test/test_simulation_pd_e2e.py
+python3 -m pytest -q tools/sglang-simulator/test/test_hicache_shared_l3.py
+python3 -m pytest -q tools/sglang-simulator/test/test_simulation_shared_l3_e2e.py
 ```
 
 Keep the existing offline/blocking compatibility suite enabled as well. These
