@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Sequence, Optional
+from typing import Any, Optional, Sequence
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
@@ -657,8 +657,7 @@ def trim_dflash_tight_vram_prefill_buckets(server_args: Any):
         or len(prefill_cfg.bs) <= 8
     ):
         return
-    locked = getattr(server_args, "_cuda_graph_config_locked", set())
-    if (Phase.PREFILL, "bs") in locked:
+    if (Phase.PREFILL, "bs") in server_args._cuda_graph_config_locked:
         return
 
     gpu_mem_mb = get_device_memory_capacity(cfg.device)

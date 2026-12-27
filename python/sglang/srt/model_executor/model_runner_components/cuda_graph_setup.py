@@ -716,7 +716,7 @@ def capture_prefill_graph(
         and model_runner.spec_algorithm.is_dflash()
         and len(capture_num_tokens) > 8
         and (Phase.PREFILL, "bs")
-        not in getattr(model_runner.server_args, "_cuda_graph_config_locked", set())
+        not in model_runner.server_args._cuda_graph_config_locked
         and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
     ):
         from sglang.srt.arg_groups.cuda_graph_hook import (

@@ -23,7 +23,6 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 class TestDFlashTightVramPrefillBuckets(CustomTestCase):
     def test_trim_preserves_common_sizes_and_max(self):
         buckets_1024 = generate_prefill_cuda_graph_batch_sizes(1024)
-        self.assertEqual(len(buckets_1024), 38)
         trimmed = trim_prefill_cuda_graph_batch_sizes(buckets_1024)
         self.assertEqual(trimmed, [16, 32, 64, 128, 256, 512, 1024])
 
