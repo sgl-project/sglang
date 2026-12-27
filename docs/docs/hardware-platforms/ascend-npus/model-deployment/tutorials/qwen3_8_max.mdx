@@ -71,7 +71,7 @@ The validated configuration in this tutorial deploys the W4A8 variant (approxima
 nodes (`--tp-size 64`, 64 dies in total). The BF16 checkpoint alone weighs approximately 4.8TB and requires additional nodes.
 </Info>
 
-For the hardware specifications (memory per die, dies per card),
+For the hardware specifications (memory per die and dies per card),
 see [Ascend NPU Reference — Hardware](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
 
 ## Installation
@@ -115,8 +115,8 @@ docker exec -it "$NAME" bash
 ```
 
 <Tip>
-- If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
-  container, for example: `-v /path/to/models:/models`.
+If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
+container, for example: `-v /path/to/models:/models`.
 </Tip>
 
 ## Online service deployment
@@ -220,8 +220,9 @@ done
 ## Functional verification
 
 The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
-Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
-`docker exec -it ${NAME} bash` session) and invoke the model:
+Once the logs print `The server is fired up and ready to roll!`, open another terminal on the host (or run
+`docker exec -it sglang-qwen3-8-max bash` to enter another container session; replace the container name if you
+changed `NAME` during installation) and invoke the model:
 
 ```shell
 curl http://127.0.0.1:30000/v1/chat/completions \

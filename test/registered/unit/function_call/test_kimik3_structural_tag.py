@@ -16,11 +16,14 @@ from sglang.srt.function_call.kimik3_format import (
     ARGUMENT_CLOSE,
     CALL_CLOSE,
     MESSAGE_CLOSE,
+    RESPONSE_CLOSE,
+    RESPONSE_OPEN,
     THINK_CLOSE,
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
 from sglang.srt.function_call.kimik3_structural_tag import (
+    get_kimik3_answer_structural_tag,
     get_kimik3_auto_tool_call_structural_tag,
     get_kimik3_structural_tag,
 )
@@ -275,6 +278,77 @@ def test_named_tool_choice_forces_only_the_selected_tool():
 
     assert _accepts(grammar, _tools_section(forecast_call))
     assert not _accepts(grammar, _tools_section(_valid_weather_call()))
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_named_tool_choice_respects_parallel_tool_calls(strict):
+    tools = [_tool(strict=strict), _tool("forecast", strict=strict)]
+    choice = ToolChoice(function=ToolChoiceFuncName(name="forecast"))
+    first = _call(
+        "forecast",
+        1,
+        _argument("city", "string", "London"),
+        _argument("days", "number", "2"),
+    )
+    second = _call(
+        "forecast",
+        2,
+        _argument("city", "string", "Paris"),
+        _argument("days", "number", "3"),
+    )
+
+    parallel = _grammar(tools, tool_choice=choice, parallel_tool_calls=True)
+    assert _accepts(parallel, _tools_section(first))
+    assert _accepts(parallel, _tools_section(first, second))
+    assert not _accepts(parallel, _tools_section(first, _valid_weather_call(index=2)))
+    assert not _accepts(parallel, _tools_section(first) + _tools_section(second))
+
+    single = _grammar(tools, tool_choice=choice, parallel_tool_calls=False)
+    assert _accepts(single, _tools_section(first))
+    assert not _accepts(single, _tools_section(first, second))
+
+
+def test_named_tool_choice_rejects_response_prose_but_allows_empty_close():
+    tools = [_tool(), _tool("forecast")]
+    choice = ToolChoice(function=ToolChoiceFuncName(name="forecast"))
+    call = _tools_section(
+        _call(
+            "forecast",
+            1,
+            _argument("city", "string", "London"),
+            _argument("days", "number", "2"),
+        )
+    )
+
+    grammar = _grammar(tools, tool_choice=choice, thinking_mode=False)
+    assert _accepts(grammar, call + MESSAGE_CLOSE)
+    assert _accepts(grammar, RESPONSE_CLOSE + call + MESSAGE_CLOSE)
+    for bad in (
+        RESPONSE_CLOSE + MESSAGE_CLOSE,
+        " " + RESPONSE_CLOSE + call,
+        "Checking." + RESPONSE_CLOSE + call,
+        f"{RESPONSE_OPEN}Checking.{RESPONSE_CLOSE}{call}",
+    ):
+        assert not _accepts(grammar, bad)
+
+    thinking = _grammar(tools, tool_choice=choice, thinking_mode=True)
+    assert _accepts(thinking, "plan" + THINK_CLOSE + call + MESSAGE_CLOSE)
+    assert not _accepts(
+        thinking, f"plan{THINK_CLOSE}{RESPONSE_OPEN}Hi{RESPONSE_CLOSE}{call}"
+    )
+
+
+def test_call_index_regex_is_bounded():
+    tools = [_tool()]
+    choices = ["required", ToolChoice(function=ToolChoiceFuncName(name="weather"))]
+    for choice in choices:
+        grammar = _grammar(tools, tool_choice=choice)
+        for valid in (1, 9999):
+            assert _accepts(grammar, _tools_section(_valid_weather_call(index=valid)))
+        for invalid in ("0", "01", "10000", "1111111111"):
+            assert not _accepts(
+                grammar, _tools_section(_valid_weather_call(index=invalid))
+            )
 
 
 def test_non_strict_tool_keeps_xtml_structure_and_loose_parameters():
@@ -842,6 +916,50 @@ def test_output_may_start_inside_the_prefilled_response():
     assert _accepts(none, "Sunny.<|close|>response<|sep|>" + MESSAGE_CLOSE)
     assert not _accepts(none, "<|close|>response<|sep|>" + MESSAGE_CLOSE)
     assert not _accepts(none, "Sunny.<|close|>response<|sep|>" + call)
+
+
+def test_answer_structural_tag_admits_json_or_tool_calls():
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": False,
+    }
+    answer_fmt = xgr.structural_tag.JSONSchemaFormat(json_schema=schema, style="json")
+    tag = get_kimik3_answer_structural_tag([_tool()], answer_fmt, strict_arguments=True)
+    grammar = xgr.Grammar.from_structural_tag(tag)
+
+    assert _accepts(
+        grammar,
+        '<|open|>response<|sep|>{"answer": "ok"}<|close|>response<|sep|>'
+        + MESSAGE_CLOSE,
+    )
+    assert _accepts(
+        grammar,
+        '<|open|>response<|sep|>\n{"answer": "ok"}<|close|>response<|sep|>'
+        + MESSAGE_CLOSE,
+    )
+    assert _accepts(grammar, _tools_section(_valid_weather_call()) + MESSAGE_CLOSE)
+    assert _accepts(
+        grammar,
+        "<|open|>response<|sep|>\n<|close|>response<|sep|>"
+        + _tools_section(_valid_weather_call())
+        + MESSAGE_CLOSE,
+    )
+    assert not _accepts(
+        grammar, "<|open|>response<|sep|>plain prose<|close|>response<|sep|>"
+    )
+
+    none_tag = get_kimik3_answer_structural_tag([], answer_fmt)
+    none_grammar = xgr.Grammar.from_structural_tag(none_tag)
+    assert _accepts(
+        none_grammar,
+        '<|open|>response<|sep|>{"answer": "ok"}<|close|>response<|sep|>'
+        + MESSAGE_CLOSE,
+    )
+    assert not _accepts(
+        none_grammar, _tools_section(_valid_weather_call()) + MESSAGE_CLOSE
+    )
 
 
 if __name__ == "__main__":

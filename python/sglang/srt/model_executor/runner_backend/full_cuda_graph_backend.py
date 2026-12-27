@@ -18,7 +18,7 @@ torch.cuda.CUDAGraph per shape.
 from __future__ import annotations
 
 import logging
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -40,11 +40,16 @@ from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
     replay_until_settled,
     save_recurrent_state,
 )
+from sglang.srt.model_executor.runner_backend_utils.skippable_graph_nodes import (
+    SKIPPABLE,
+)
 from sglang.srt.model_executor.runner_utils.pool import (
     GraphPoolPrecarve,
     get_or_create_global_graph_memory_pool,
     graph_pool_capture_scope,
     graph_pool_replay_scope,
+    release_global_graph_memory_pool,
+    sync_graph_pool_reader_events,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
@@ -169,13 +174,18 @@ class FullCudaGraphBackend(BaseGraphBackend):
     @contextmanager
     def capture_session(self, stream: torch.cuda.Stream):
         if self._pool is None:
-            self._pool = get_or_create_global_graph_memory_pool(self._device_module)
+            self._pool = get_or_create_global_graph_memory_pool(
+                self._device_module, holder=self
+            )
         set_graph_pool_id(self._pool)
         self._capture_stream = stream
         try:
             yield
         finally:
             self._capture_stream = None
+            # A failed first warmup leaves no graph keeping the pool alive.
+            if not self._graphs:
+                self.cleanup()
 
     def capture_one(
         self,
@@ -237,7 +247,13 @@ class FullCudaGraphBackend(BaseGraphBackend):
             self._reuse_output_buffer = self._output_buffer is not None
         del warmup_output
 
-        graph = torch.cuda.CUDAGraph()
+        # A kept raw graph lets a replay switch captured regions off (SKIPPABLE).
+        keep_graph = SKIPPABLE.keep_graph and SKIPPABLE.supported
+        graph = (
+            torch.cuda.CUDAGraph(keep_graph=True)
+            if keep_graph
+            else torch.cuda.CUDAGraph()
+        )
 
         graph_ctx: Callable[..., AbstractContextManager]
         if (
@@ -256,6 +272,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         with (
             graph_pool_capture_scope(),
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
+            SKIPPABLE.capturing() if keep_graph else nullcontext(),
         ):
             self._precarve.mint()
             out = forward_fn()
@@ -267,6 +284,8 @@ class FullCudaGraphBackend(BaseGraphBackend):
                 if shared_output is not None:
                     out = shared_output
 
+        if keep_graph:
+            graph.instantiate()
         _upload_cuda_graph(graph, self._capture_stream)
 
         if profiler is not None:
@@ -290,23 +309,28 @@ class FullCudaGraphBackend(BaseGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
+        graph = self._graphs[shape_key]
+        SKIPPABLE.apply(graph)
         with graph_pool_replay_scope():
             if not has_replay_hooks():
-                self._graphs[shape_key].replay()
+                graph.replay()
             else:  # a step may need replaying (paged experts' disk tier)
                 restore = save_recurrent_state(
                     self._cuda_graph_runner.model_runner.req_to_token_pool,
                     static_forward_batch.req_pool_indices,
                 )
-                self._graphs[shape_key].replay()
-                replay_until_settled(self._graphs[shape_key].replay, restore)
+                graph.replay()
+                replay_until_settled(graph.replay, restore)
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
+        sync_graph_pool_reader_events()
         for graph in self._graphs.values():
+            SKIPPABLE.forget(graph)
             graph.reset()
         self._graphs.clear()
         self._outputs.clear()
         self._capture_inputs.clear()
         self._output_buffer = None
+        release_global_graph_memory_pool(self._pool, holder=self)
         self._pool = None

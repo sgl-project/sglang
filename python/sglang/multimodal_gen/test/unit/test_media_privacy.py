@@ -332,10 +332,10 @@ def test_object_upload_metadata_and_logs(caplog):
 
 
 def test_request_logger_requires_opt_in_for_reproduction_inputs():
-    from sglang.multimodal_gen.runtime.server_args import ServerArgs
-    from sglang.multimodal_gen.runtime.utils.request_logger import (
+    from sglang.multimodal_gen.runtime.observability.request_logger import (
         DiffusionRequestLogger,
     )
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
     assert ServerArgs.log_requests is False and ServerArgs.log_requests_level == 0
     req = SimpleNamespace(
@@ -357,7 +357,7 @@ def test_request_logger_requires_opt_in_for_reproduction_inputs():
 
 
 def test_ci_request_logger_records_full_prompts_once(monkeypatch):
-    from sglang.multimodal_gen.runtime.utils.request_logger import (
+    from sglang.multimodal_gen.runtime.observability.request_logger import (
         DiffusionRequestLogger,
     )
 
