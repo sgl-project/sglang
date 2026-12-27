@@ -2,7 +2,6 @@
 HunyuanVideo and JoyEcho."""
 
 import unittest
-from contextlib import nullcontext
 from dataclasses import astuple
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -158,7 +157,6 @@ class TestJoyEchoDenoisingHostOverhead(CustomTestCase):
         stage._get_ltx_prompt_attention_mask = lambda *_, **__: None
         stage._build_ltx2_base_model_kwargs = lambda *_: {}
         stage._build_ltx2_model_kwargs = lambda *_, **__: {}
-        stage._ltx2_model_forward_context = lambda *_: nullcontext()
         stage._ltx2_call_current_model = lambda *_: (video * 0.5, audio * 0.25)
         stage._ltx2_apply_clean_latent_mask = lambda latents, ctx: latents
         stage._sample_sp_consistent_noise = lambda latents, *_, **__: torch.ones_like(
@@ -173,17 +171,22 @@ class TestJoyEchoDenoisingHostOverhead(CustomTestCase):
             scheduler=SimpleNamespace(sigmas=sigmas_device),
             extra={"joy_echo_sigmas": (sigmas, sigmas_device)},
             is_ltx23_variant=True,
+            use_ltx23_hq_timestep_semantics=False,
             reserved_frames_mask=None,
             z=None,
         )
         batch = SimpleNamespace(
+            quality="lossless",
             prompt_embeds=[None],
             audio_prompt_embeds=[None],
             did_sp_shard_latents=False,
             did_sp_shard_audio_latents=False,
             extra={},
         )
-        step = SimpleNamespace(step_index=step_index, current_model=None)
+        stage._mounted_quality = batch.quality
+        step = SimpleNamespace(
+            step_index=step_index, current_model=SimpleNamespace(), attn_metadata=None
+        )
         stage._run_denoising_step(ctx, step, batch, None)
         latents = (ctx.latents, ctx.audio_latents)
         return [t.as_subclass(torch.Tensor) for t in latents], model_sigmas
@@ -216,12 +219,17 @@ class TestJoyEchoDenoisingHostOverhead(CustomTestCase):
             "memory_downscale_factor": 1,
         }
         batch = SimpleNamespace(
+            quality="lossless",
             extra={"joy_echo_memory": memory_info},
             did_sp_shard_latents=False,
             fps=24.0,
         )
         ctx = SimpleNamespace(
-            latent_height=2, latent_width=3, latent_num_frames_for_model=2, extra={}
+            latent_height=2,
+            latent_width=3,
+            latent_num_frames_for_model=2,
+            denoise_mask=None,
+            extra={},
         )
         server_args = SimpleNamespace(pipeline_config=None)
 
