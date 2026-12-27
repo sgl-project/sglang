@@ -24,7 +24,6 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.distributed.pp_copy_engine import (
-    NUM_SLOTS,
     PPCopyEngineTransport,
     agree_on_copy_engine,
     copy_engine_refusal,
@@ -1353,10 +1352,10 @@ class SchedulerPPMixin:
         )
         if refusal is None:
             device = torch.device(model_runner.device, model_runner.gpu_id)
-            refusal, slot_bytes = agree_on_copy_engine(
+            refusal, staging_bytes = agree_on_copy_engine(
                 cpu_group=parallel.pp_group.cpu_group,
                 device=device,
-                slot_bytes=self._pp_copy_engine_slot_bytes(model_runner),
+                staging_bytes=self._pp_copy_engine_staging_bytes(model_runner),
             )
         if refusal is None:
             self.pp_copy_engine, refusal = set_up_pp_copy_engine(
@@ -1364,20 +1363,19 @@ class SchedulerPPMixin:
                 device_group=parallel.pp_group.device_group,
                 rank=parallel.pp_group.rank_in_group,
                 world_size=parallel.pp_group.world_size,
-                slot_bytes=slot_bytes,
+                staging_bytes=staging_bytes,
                 device=device,
             )
         if refusal is None:
             logger.info(
-                "PP transport: copy_engine, %d staging slots of %.1f MiB",
-                NUM_SLOTS,
-                slot_bytes / (1 << 20),
+                "PP transport: copy_engine, %.1f MiB of staging",
+                staging_bytes / (1 << 20),
             )
         else:
             reason = f" ({refusal})" if disaggregation_mode == "prefill" else ""
             logger.info("PP transport: nccl%s", reason)
 
-    def _pp_copy_engine_slot_bytes(self: Scheduler, model_runner) -> int:
+    def _pp_copy_engine_staging_bytes(self: Scheduler, model_runner) -> int:
         """Bytes of the largest proxy this stage receives: one prefill forward of
         the chunk size, or of the prefill token budget that dynamic chunking may
         reach or that bounds an unchunked prefill."""
@@ -1425,7 +1423,7 @@ class SchedulerPPMixin:
         if staged is None:
             self._pp_copy_engine_proxy_staged = None
             logger.warning_once(
-                "A PP proxy exceeds a copy-engine staging slot; sending it over NCCL."
+                "A PP proxy exceeds the copy-engine staging; sending it over NCCL."
             )
             return None
         descriptor, self._pp_copy_engine_proxy_staged = staged

@@ -1,22 +1,22 @@
 """Pipeline-parallel proxy transport over copy engines, without SM or CPU waits.
 
-Each PP rank owns `NUM_SLOTS` staging slots and two flag words in symmetric memory,
-mapped by every rank of the PP group, and sends its proxies to the next rank. The
+Each PP rank owns one staging buffer and two flag words in symmetric memory, mapped
+by every rank of the PP group, and sends its proxies to the next rank. The
 small sampled outputs stay on NCCL.
 
     sender, message n:   wait for its forward (event)
-                         wait own empty >= n - NUM_SLOTS   (slot free again)
-                         copy the tensors into slot n % NUM_SLOTS
+                         wait own empty >= n - 1   (the previous message was pulled)
+                         copy the tensors into its staging buffer
                          write the receiver's full = n
     receiver, message n: wait own full >= n
-                         copy the slot from the sender's staging into fresh tensors
+                         copy the sender's staging buffer into fresh tensors
                          write the sender's empty = n
 
 Copies run on copy engines (cuMemcpyDtoDAsync), a flag write is a one-word memset and
 a wait is a stream memory operation, so a receive posted early holds no SM while the
 forward runs, unlike an NCCL receive kernel. The sender's next forward only has to wait
 for its own staging copy, never for the receiver. The metadata of every message (keys,
-shapes, dtypes, slot offsets) travels on the PP group's CPU channel, in send order.
+shapes, dtypes, offsets) travels on the PP group's CPU channel, in send order.
 """
 
 from __future__ import annotations
@@ -38,9 +38,6 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Staging slots per rank: the sender stages a message while the receiver still
-# pulls the previous one.
-NUM_SLOTS = 2
 _IMEX_CHANNELS = "/dev/nvidia-caps-imex-channels"
 # The staging layout aligns every tensor so copies stay on full transfer granules.
 _ALIGN_BYTES = 256
@@ -57,10 +54,9 @@ class CopyEngineEntry(msgspec.Struct, frozen=True, array_like=True):
 
 
 class CopyEngineDescriptor(msgspec.Struct, frozen=True, array_like=True):
-    """The CPU-side half of one message: sequence number, slot and tensor layout."""
+    """The CPU-side half of one message: sequence number and tensor layout."""
 
     seq: int
-    slot: int
     entries: Tuple[CopyEngineEntry, ...]
 
 
@@ -112,7 +108,7 @@ class _Driver:
 def plan_layout(
     tensors: Sequence[Tuple[str, torch.Tensor]],
 ) -> Tuple[Tuple[CopyEngineEntry, ...], int]:
-    """Aligned offset of each tensor in a staging slot, and the bytes they span."""
+    """Aligned offset of each tensor in the staging buffer, and the bytes they span."""
     entries: List[CopyEngineEntry] = []
     offset = 0
     for key, tensor in tensors:
@@ -191,11 +187,11 @@ def _vote(cpu_group, refusal: Optional[str]) -> Optional[str]:
 
 
 def agree_on_copy_engine(
-    *, cpu_group, device: torch.device, slot_bytes: int
+    *, cpu_group, device: torch.device, staging_bytes: int
 ) -> Tuple[Optional[str], int]:
     """Collective over the PP group's CPU group, which every rank must enter: why
     the ranks keep NCCL (None: they all can run the copy engine), and the largest
-    slot any rank needs for its incoming messages."""
+    staging buffer any rank needs for its incoming messages."""
     from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
         in_one_nvlink_domain,
     )
@@ -210,7 +206,7 @@ def agree_on_copy_engine(
     probe = (
         reachable,
         _drv is not None,
-        slot_bytes,
+        staging_bytes,
         socket.gethostname(),
         imex,
     )
@@ -230,7 +226,7 @@ def agree_on_copy_engine(
 
 class PPCopyEngineTransport:
     """Copy-engine sends to the next PP rank and receives from the previous one,
-    over this rank's staging slots and flags and every PP rank's, mapped here."""
+    over this rank's staging and flags and every PP rank's, mapped here."""
 
     def __init__(
         self,
@@ -241,7 +237,7 @@ class PPCopyEngineTransport:
         peer_flag_ptrs: Tuple[int, ...],
         rank: int,
         world_size: int,
-        slot_bytes: int,
+        staging_bytes: int,
         send_stream: torch.cuda.Stream,
         recv_stream: torch.cuda.Stream,
         device_module,
@@ -249,7 +245,7 @@ class PPCopyEngineTransport:
     ):
         self._staging = staging
         self._flags = flags
-        self._slot_bytes = slot_bytes
+        self._staging_bytes = staging_bytes
         self._send_stream = send_stream
         self._recv_stream = recv_stream
         self._device_module = device_module
@@ -277,19 +273,18 @@ class PPCopyEngineTransport:
     ) -> Optional[Tuple[CopyEngineDescriptor, torch.Event]]:
         """Stage `tensors` for the next rank once `ready_event` fires. Returns the
         descriptor to send on the CPU channel and the event after the staging copy
-        (the sources may be reused after it), or None when they exceed a slot."""
+        (the sources may be reused after it), or None when they do not fit."""
         entries, end = plan_layout(tensors)
-        if end > self._slot_bytes:
+        if end > self._staging_bytes:
             return None
         seq = self._send_seq + 1
-        slot = seq % NUM_SLOTS
-        base = self._staging.data_ptr() + slot * self._slot_bytes
+        base = self._staging.data_ptr()
         stream = self._send_stream
         with self._device_module.stream(stream):
             if ready_event is not None:
                 stream.wait_event(ready_event)
-            if seq > NUM_SLOTS:
-                self._driver.wait(stream, self._own_empty, seq - NUM_SLOTS)
+            if seq > 1:
+                self._driver.wait(stream, self._own_empty, seq - 1)
             for (_, source), entry in zip(tensors, entries):
                 if source.numel() == 0:
                     # An idle attention-DP rank's proxy has 0 rows; the flags still go.
@@ -308,7 +303,7 @@ class PPCopyEngineTransport:
             done = self._device_module.Event()
             done.record(stream)
         self._send_seq = seq
-        return CopyEngineDescriptor(seq=seq, slot=slot, entries=entries), done
+        return CopyEngineDescriptor(seq=seq, entries=entries), done
 
     def recv(
         self, descriptor: CopyEngineDescriptor, *, device
@@ -320,7 +315,6 @@ class PPCopyEngineTransport:
                 f"PP copy-engine message {descriptor.seq} received after "
                 f"{self._recv_seq}; messages must arrive in send order"
             )
-        base = self._prev_staging + descriptor.slot * self._slot_bytes
         stream = self._recv_stream
         out: Dict[str, torch.Tensor] = {}
         with self._device_module.stream(stream):
@@ -331,7 +325,7 @@ class PPCopyEngineTransport:
                     self._driver.copy(
                         stream,
                         tensor.data_ptr(),
-                        base + entry.offset,
+                        self._prev_staging + entry.offset,
                         tensor.numel() * tensor.element_size(),
                     )
                 out[entry.key] = tensor
@@ -344,7 +338,7 @@ class PPCopyEngineTransport:
 
 def _connect_nccl_neighbours(group, rank: int, world_size: int, device) -> None:
     """Create the PP ring's NCCL pair communicators now: NCCL creates one on first use
-    and blocks the host until the peer joins, which a slot fallback would otherwise do
+    and blocks the host until the peer joins, which a fallback would otherwise do
     mid-run, while the ring's gloo sends may wait on this host. One global pair order
     keeps these blocking joins from forming a cycle."""
     probe = torch.zeros(1, device=device)
@@ -363,14 +357,12 @@ def _connect_nccl_neighbours(group, rank: int, world_size: int, device) -> None:
 
 
 def _allocate_staging(
-    *, rank: int, slot_bytes: int, device: torch.device
+    *, rank: int, staging_bytes: int, device: torch.device
 ) -> Tuple[Optional[Tuple[torch.Tensor, torch.Tensor]], Optional[str]]:
     import torch.distributed._symmetric_memory as symm_mem
 
     try:
-        staging = symm_mem.empty(
-            (NUM_SLOTS * slot_bytes,), dtype=torch.uint8, device=device
-        )
+        staging = symm_mem.empty((staging_bytes,), dtype=torch.uint8, device=device)
         flags = symm_mem.empty((2,), dtype=torch.int32, device=device)
         flags.zero_()
     except Exception as e:
@@ -405,7 +397,7 @@ def _check_ring(
     staging: torch.Tensor,
     flags: torch.Tensor,
     peer_ptrs: Tuple[Tuple[int, ...], Tuple[int, ...]],
-    slot_bytes: int,
+    staging_bytes: int,
     cpu_group,
     rank: int,
     world_size: int,
@@ -428,7 +420,7 @@ def _check_ring(
             peer_flag_ptrs=peer_ptrs[1],
             rank=rank,
             world_size=world_size,
-            slot_bytes=slot_bytes,
+            staging_bytes=staging_bytes,
             send_stream=driver.create_stream(device),
             recv_stream=driver.create_stream(device),
             device_module=torch.cuda,
@@ -462,14 +454,14 @@ def set_up_pp_copy_engine(
     device_group,
     rank: int,
     world_size: int,
-    slot_bytes: int,
+    staging_bytes: int,
     device: torch.device,
 ) -> Tuple[Optional[PPCopyEngineTransport], Optional[str]]:
     """Collective over the PP group: allocate, map and check every rank's staging
-    slots and flags, the ranks voting after each step. On a refusal every rank
+    and flags, the ranks voting after each step. On a refusal every rank
     drops what it allocated and returns the reason; otherwise the transport."""
     allocated, refusal = _allocate_staging(
-        rank=rank, slot_bytes=slot_bytes, device=device
+        rank=rank, staging_bytes=staging_bytes, device=device
     )
     refusal = _vote(cpu_group, refusal)
     if refusal is not None:
@@ -488,7 +480,7 @@ def set_up_pp_copy_engine(
         staging=staging,
         flags=flags,
         peer_ptrs=peer_ptrs,
-        slot_bytes=slot_bytes,
+        staging_bytes=staging_bytes,
         cpu_group=cpu_group,
         rank=rank,
         world_size=world_size,

@@ -81,8 +81,8 @@ class Parallel(msgspec.Struct):
             help="'auto' sends each stage's hidden states to the next with copy "
             "engines on a PD prefill server on NVIDIA CUDA with attention TP size 1 "
             "when every pipeline rank reaches the others over NVLink, and with NCCL "
-            "otherwise. The copy engine takes two staging slots per rank, each the "
-            "size of the largest prefill chunk's stage message, before the KV cache "
+            "otherwise. The copy engine takes a staging buffer the size of the "
+            "largest prefill chunk's stage message on every rank, before the KV cache "
             "is sized. 'nccl' turns it off.",
             choices=["auto", "nccl"],
         ),

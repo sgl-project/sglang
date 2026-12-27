@@ -94,11 +94,8 @@ def _run(streams):
     return [(s.name, s.ops[0]) for s in streams if s.ops]
 
 
-def _ring(world_size, slot_bytes=4096):
-    staging = [
-        torch.zeros(ce.NUM_SLOTS * slot_bytes, dtype=torch.uint8)
-        for _ in range(world_size)
-    ]
+def _ring(world_size, staging_bytes=4096):
+    staging = [torch.zeros(staging_bytes, dtype=torch.uint8) for _ in range(world_size)]
     flags = [torch.zeros(2, dtype=torch.int32) for _ in range(world_size)]
     return [
         ce.PPCopyEngineTransport(
@@ -108,7 +105,7 @@ def _ring(world_size, slot_bytes=4096):
             peer_flag_ptrs=tuple(t.data_ptr() for t in flags),
             rank=rank,
             world_size=world_size,
-            slot_bytes=slot_bytes,
+            staging_bytes=staging_bytes,
             send_stream=_Stream(f"send{rank}"),
             recv_stream=_Stream(f"recv{rank}"),
             device_module=_DeviceModule,
@@ -129,10 +126,10 @@ def _message(i):
 
 
 class TestCopyEngineProtocol(CustomTestCase):
-    def test_ring_delivers_messages_in_order_without_overwriting_unpulled_slots(self):
-        """With two slots, a sender many messages ahead must wait until the receiver
-        pulled a slot before restaging it; otherwise the receiver reads a later
-        message's bytes for an earlier one."""
+    def test_ring_delivers_messages_in_order_without_overwriting_unpulled_ones(self):
+        """A sender many messages ahead must wait until the receiver pulled the last
+        one before staging the next; otherwise the receiver reads a later message's
+        bytes for an earlier one."""
         sender, receiver = _ring(2)
         sent = []
         for i in range(5):
@@ -144,7 +141,7 @@ class TestCopyEngineProtocol(CustomTestCase):
         self.assertEqual(
             [op[0] for _, op in blocked],
             ["wait"],
-            "message 3 must wait for a free slot",
+            "message 2 must wait until message 1 was pulled",
         )
         for descriptor, tensors in sent:
             out, pulled = receiver.recv(descriptor, device="cpu")
@@ -197,10 +194,10 @@ class TestCopyEngineProtocol(CustomTestCase):
         kinds = [op[0] for op in receiver._recv_stream.ops]
         self.assertEqual(kinds, ["wait", "copy", "copy", "write", "record"])
 
-    def test_message_larger_than_a_slot_is_refused_before_anything_is_queued(self):
+    def test_message_larger_than_the_staging_is_refused_before_anything_is_queued(self):
         """The caller then sends it over NCCL: a flag wait or a used sequence number
         left behind would stall the next copy-engine message."""
-        sender, _ = _ring(2, slot_bytes=256 + 40)
+        sender, _ = _ring(2, staging_bytes=256 + 40)
         tensors = [(key, torch.zeros(10, dtype=torch.float32)) for key in "abc"]
         self.assertIsNone(sender.send(tensors, ready_event=None))
         self.assertFalse(sender.send_stream.ops)
@@ -220,7 +217,7 @@ class _Transport:
         if not self.staged:
             return None
         return ce.CopyEngineDescriptor(
-            seq=len(self.sent), slot=0, entries=()
+            seq=len(self.sent), entries=()
         ), f"staged{len(self.sent)}"
 
     def recv(self, descriptor, device):
@@ -278,7 +275,7 @@ class TestCopyEngineScheduling(CustomTestCase):
         self.assertFalse(any(isinstance(v, torch.Tensor) for v in sent[0].values()))
         self.assertIn(pp_mod._COPY_ENGINE_KEY, sent[0])
 
-    def test_message_larger_than_a_slot_goes_over_nccl_with_its_tensors(self):
+    def test_message_larger_than_the_staging_goes_over_nccl_with_its_tensors(self):
         """A proxy that falls back to NCCL leaves no staging event behind, or the
         next forward would be fenced on it instead of on the NCCL send."""
         transport = _Transport(staged=False)
@@ -299,7 +296,7 @@ class TestCopyEngineScheduling(CustomTestCase):
         inbound = [
             {
                 "__msg_type__": "proxy",
-                pp_mod._COPY_ENGINE_KEY: ce.CopyEngineDescriptor(1, 1, ()),
+                pp_mod._COPY_ENGINE_KEY: ce.CopyEngineDescriptor(1, ()),
             },
             {"__msg_type__": "output", "next_token_ids": torch.zeros(1)},
         ]
@@ -347,17 +344,17 @@ class TestCopyEngineSelection(CustomTestCase):
 
     def test_one_rank_without_the_copy_engine_keeps_every_rank_on_nccl(self):
         """A rank alone on NCCL would leave its peers waiting on staging flags that
-        are never written; every rank also sizes its slot for the largest peer."""
+        are never written; every rank also sizes its staging for the largest peer."""
         with tempfile.TemporaryDirectory() as tmp:
             fork_ranks(_vote_worker, args=(os.path.join(tmp, "store"),), nprocs=2)
 
-    def test_slot_holds_the_largest_prefill_proxy_exactly(self):
+    def test_staging_holds_the_largest_prefill_proxy_exactly(self):
         """Every tensor a prefill proxy can carry must fit, or every chunk goes over
         NCCL, DSA top-k indices included. One more token must not fit."""
         hidden, topk = 7, 5
         for name, topk_size in (("plain", None), ("dsa", topk)):
             with self.subTest(name):
-                slot = ce.proxy_message_bytes(
+                staging = ce.proxy_message_bytes(
                     num_tokens=33,
                     hidden_size=hidden,
                     dtype=torch.bfloat16,
@@ -377,8 +374,8 @@ class TestCopyEngineSelection(CustomTestCase):
                         tensors.append(("topk_indices", indices))
                     return tensors
 
-                self.assertEqual(ce.plan_layout(message(33))[1], slot)
-                self.assertGreater(ce.plan_layout(message(34))[1], slot)
+                self.assertEqual(ce.plan_layout(message(33))[1], staging)
+                self.assertGreater(ce.plan_layout(message(34))[1], staging)
 
     def test_one_rank_failing_setup_keeps_every_rank_out_of_the_next_step(self):
         """A rank that cannot allocate its staging (no IMEX channel, out of memory)
@@ -400,13 +397,13 @@ def _vote_worker(rank, store_path):
         ),
         mock.patch.object(ce, "_drv", object() if rank == 0 else None),
     ):
-        refusal, slot_bytes = ce.agree_on_copy_engine(
+        refusal, staging_bytes = ce.agree_on_copy_engine(
             cpu_group=dist.group.WORLD,
             device=torch.device("cpu"),
-            slot_bytes=100 * (rank + 1),
+            staging_bytes=100 * (rank + 1),
         )
     assert refusal is not None, rank
-    assert slot_bytes == 200, slot_bytes
+    assert staging_bytes == 200, staging_bytes
     dist.destroy_process_group()
 
 
@@ -430,7 +427,7 @@ def _setup_worker(rank, store_path):
             device_group=dist.group.WORLD,
             rank=rank,
             world_size=2,
-            slot_bytes=256,
+            staging_bytes=256,
             device=torch.device("cpu"),
         )
     assert transport is None and refusal == "out of memory", (rank, refusal)
