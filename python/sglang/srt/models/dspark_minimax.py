@@ -198,42 +198,22 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
             projected.addmm_(tap, block)
         return self.hidden_norm(projected)
 
-    def _project_packed_taps(self, taps, packed):
-        from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
-
-        op = mono.gemm().concat
-        rows = taps[0].shape[0]
-        comm = getattr(self, "_m31_fc_comm", None)
-        # Captured batches use the graph-safe gather already owned by the model.
-        if torch.cuda.is_current_stream_capturing():
-            comm = None
-        result = packed.new_empty((rows, 6144 if comm is not None else 1536))
-        for start in range(0, rows, op.MAX_ROWS):
-            part = slice(start, start + op.MAX_ROWS)
-            block = [tap[part] for tap in taps]
-            if comm is not None:
-                comm(block, result[part])
-            else:
-                op.bf16_concat_linear(block, packed, out=result[part])
-        return self.hidden_norm(
-            result if comm is not None else self._fc_gatherer(result)
-        )
-
     def project_target_hidden(self, target_hidden):
-        packed = getattr(self, "_m31_fc_packed", None)
+        linear = getattr(self, "_m31_fc_linear", None)
         separated = isinstance(target_hidden, (list, tuple))
-        if packed is not None:
-            taps = target_hidden if separated else target_hidden.split(6144, dim=-1)
-            if len(taps) == 5 and all(
-                t.ndim == 2
-                and t.shape == (taps[0].shape[0], 6144)
-                and t.dtype == torch.bfloat16
-                and t.stride(1) == 1
-                and t.stride(0) % 8 == 0
-                and t.device == packed.device
-                for t in taps
-            ):
-                return self._project_packed_taps(taps, packed)
+        if linear is not None:
+            taps = (
+                target_hidden
+                if separated
+                else target_hidden.split(
+                    self.target_hidden_width // self.num_context_features, dim=-1
+                )
+            )
+            if linear.blocker(taps) is None:
+                gather = getattr(self, "_m31_fc_comm", None)
+                if gather is not None and not torch.cuda.is_current_stream_capturing():
+                    return self.hidden_norm(gather(taps))
+                return self.hidden_norm(self._fc_gatherer(linear(taps)))
         if separated:
             target_hidden = torch.cat(target_hidden, dim=-1)
         if target_hidden.shape[-1] != self.target_hidden_width:
@@ -266,30 +246,21 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
             or weight.shape != (1536, 30720)
         ):
             return
-        op = mono.gemm().concat
         weight = weight.detach().contiguous()
-        packed = op.pack_weight(weight)
         full = tensor_model_parallel_all_gather(weight, dim=0).contiguous()
-        if hasattr(self, "_m31_fc_packed"):
-            # The eager communicator and captured projections retain these pointers.
-            self._m31_fc_packed.copy_(packed)
+        if hasattr(self, "_m31_fc_linear"):
+            # Captured calls and the eager communicator keep these pointers.
+            self._m31_fc_linear.reload(weight)
             self._m31_fc_full_w.copy_(full)
             return
-        self._m31_fc_packed = packed
+        self._m31_fc_linear = mono.prepare("concat_linear", weight)
+        self._m31_fc_linear.warm_up()
         self._m31_fc_full_w = full
-        dummy = weight.new_empty((op.MAX_ROWS, 30720))
-        op.warmup_concat_linear(
-            list(dummy.split(6144, dim=-1)), self._m31_fc_packed, max_rows=op.MAX_ROWS
-        )
         parallel = get_parallel()
         if m31_akr_post_norm._supported(parallel):
             tp = parallel.tp_group
-            comm = mono.comm(tp.world_size).concat_comm
-            self._m31_fc_comm = comm.ConcatLinearComm(
-                self._m31_fc_packed,
-                tp.rank_in_group,
-                tp.cpu_group,
-                max_rows=op.MAX_ROWS,
+            self._m31_fc_comm = mono.prepare(
+                "concat_gather", self._m31_fc_linear, tp.rank_in_group, tp.cpu_group
             )
             tp.on_destroy(self._m31_fc_comm.close)
             self._m31_fc_comm.warm_up()

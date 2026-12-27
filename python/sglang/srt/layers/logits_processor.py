@@ -119,28 +119,12 @@ def minimax_gfx950_lm_head(
     hidden: torch.Tensor, lm_head: nn.Module, out: Optional[torch.Tensor] = None
 ) -> Optional[torch.Tensor]:
     """Use the shared MiniMax BF16 tile only at measured decode widths."""
-    packed = getattr(lm_head, "_minimax_gfx950_weight", None)
-    if (
-        packed is None
-        or hidden.ndim != 2
-        or not 0 < hidden.shape[0] <= 2048
-        or hidden.shape[1] != 6144
-        or hidden.dtype != torch.bfloat16
-        or hidden.device != packed.device
-        or not hidden.is_contiguous()
-    ):
+    head = getattr(lm_head, "_m31_head", None)
+    if head is None or head.blocker(hidden) is not None:
         return None
-    if out is not None and (
-        out.dtype != torch.bfloat16
-        or out.device != hidden.device
-        or out.shape != (hidden.shape[0], 50016)
-        or not out.is_contiguous()
-    ):
+    if out is not None and head.blocker(hidden, out=out) is not None:
         out = None
-    from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
-
-    op = mono.gemm().lm_head
-    return op.bf16_gemm_n50016_k6144(hidden, packed, out=out, shuffled=True)
+    return head(hidden, out=out)
 
 
 def _aiter_lm_head_ok(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -637,9 +621,10 @@ def gathered_shards_to_float32(
     if out is None:
         out = torch.empty((rows, width), dtype=torch.float32, device=logits.device)
     else:
-        assert tuple(out.shape) == (rows, width), (
-            f"out shape {tuple(out.shape)} != ({rows}, {width})"
-        )
+        assert tuple(out.shape) == (
+            rows,
+            width,
+        ), f"out shape {tuple(out.shape)} != ({rows}, {width})"
         assert out.dtype == torch.float32, f"out dtype {out.dtype} != float32"
     if rows == 0:
         return out

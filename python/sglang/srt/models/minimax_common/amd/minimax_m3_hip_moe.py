@@ -33,7 +33,6 @@ class MiniMaxM3MoEGfx950(MiniMaxM3MoE):
     @torch.no_grad()
     def prepare_mxfp4_moe(self):
         """Pack MX weights before AITER transforms the checkpoint tensors."""
-        kernels = mono.moe().experts
         from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
             QuarkW4A4MXFp4MoE,
         )
@@ -77,34 +76,27 @@ class MiniMaxM3MoEGfx950(MiniMaxM3MoE):
             down.weight,
             scale(down),
         )
-        reason = kernels.unsupported_reason(
+        self._mxfp4_moe = mono.prepare(
+            "mxfp4_moe",
+            self.gate.weight,
+            self.e_score_correction_bias,
             *weights,
             swiglu=(
                 cfg.swiglu_alpha,
                 cfg.swiglu_limit,
                 getattr(cfg, "swiglu_beta", 1.0),
             ),
-        )
-        if reason is not None:
-            raise ValueError(f"Unsupported M3.1 MoE weights: {reason}")
-        packed = [x.detach().view(torch.uint8) for x in weights]
-        shared = kernels.SharedWeights.from_row_major(*packed[4:])
-        self._mxfp4_weights = kernels.MoeWeights.from_row_major(
-            self.gate.weight.detach().float(),
-            self.e_score_correction_bias.detach(),
-            *packed[:4],
-            shared=shared,
             routed_scaling_factor=self.routed_scaling_factor,
+            full=getattr(self, "_m31_sp_shared_full", None),
         )
-        # Keep the expert parameters registered and their loaders intact. Only
-        # one layout fits in the serving budget. The view has the loader shape,
-        # while the MiniMax kernel reads the same storage with its own tile dimensions.
-        w = self._mxfp4_weights
-        for param, data in zip(weights[:4], (w.w13, w.w13_scale, w.w2, w.w2_scale)):
+        self._m31_sp_shared_full = None
+        # Reuse the loader's parameter objects. Only one layout fits in memory.
+        for param, data in zip(
+            weights[:4], self._mxfp4_moe.routed_parameters, strict=True
+        ):
             param.data = data.view(param.dtype).view_as(param)
-        routed._amd_kernels_mxfp4 = True
-        kernels.warm_up_mxfp4_moe(w)
-        self._mxfp4_moe = kernels.mxfp4_moe
+        routed._m31_mono_packed = True
+        self._mxfp4_moe.warm_up()
 
     def forward_normal(
         self, hidden_states: torch.Tensor
@@ -121,7 +113,7 @@ class MiniMaxM3MoEGfx950(MiniMaxM3MoE):
                 raise ValueError(
                     "MiniMax MXFP4 MoE requires BF16 and immediate finalization"
                 )
-            return self._mxfp4_moe(hidden_states.contiguous(), self._mxfp4_weights)
+            return self._mxfp4_moe(hidden_states.contiguous())
         if hidden_states.shape[0] > 0:
             # the alt-stream overlap of the parent is CUDA-only (alt_stream is None on ROCm)
             shared_output = self._forward_shared_experts(shared_input)

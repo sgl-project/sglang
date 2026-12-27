@@ -724,9 +724,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             if copy_numel_counter.copied_numel == 0:
                 return
 
-            assert current_loaded <= target_loaded_numel, (
-                f"target_loaded_numel={target_loaded_numel}, current_loaded={current_loaded}"
-            )
+            assert (
+                current_loaded <= target_loaded_numel
+            ), f"target_loaded_numel={target_loaded_numel}, current_loaded={current_loaded}"
 
             # Delay online quantization until all tensor shards (e.g. w1 and w3) are loaded, to avoid having to re-quantize later on.
             if is_w13 and layer._w13_loaded_numel == target_loaded_numel:
@@ -999,7 +999,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         layer.w2_weight_scale = torch.nn.Parameter(w2_weight_scale, requires_grad=False)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if getattr(layer, "_amd_kernels_mxfp4", False):
+        if getattr(layer, "_m31_mono_packed", False):
             # The M3.1 MoE runs the entire block and already packed the weights.
             return
 
@@ -1220,9 +1220,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         assert (
             self.is_checkpoint_mxfp4_serialized and self.dequantization_config is None
         ), "The W4A16 triton path only supports serialized MXFP4 checkpoints."
-        assert self.moe_runner_config.activation == "silu", (
-            f"The W4A16 triton path only supports silu, got {self.moe_runner_config.activation}"
-        )
+        assert (
+            self.moe_runner_config.activation == "silu"
+        ), f"The W4A16 triton path only supports silu, got {self.moe_runner_config.activation}"
         cfg = self.moe_runner_config
         if cfg.gemm1_beta not in (None, 1, 1.0):
             raise NotImplementedError(

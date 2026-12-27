@@ -101,20 +101,22 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
         ):
             return
 
-        from sglang.srt.layers.attention.minimax_sparse_ops.amd_index_cp import (
-            IndexPool,
-        )
+        from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
         group = self.indexer_cp.group
         self._tp4_batches = {}
-        self._amd_index_pool = IndexPool(
+        self._m31_sparse = mono.prepare("sparse_attention", group.device, Nvfp4Cache)
+        self._m31_sparse.warm_up()
+        self._amd_index_pool = mono.prepare(
+            "verify_index",
             group.cpu_group,
             group.device,
             self.max_kv_len,
             self.speculative_num_draft_tokens,
+            self._m31_sparse,
         )
-        group.on_destroy(self._amd_index_pool.cp.close)
-        self._amd_index_pool.warmup()
+        group.on_destroy(self._amd_index_pool.close)
+        self._amd_index_pool.warm_up()
 
     def _init_platform_extensions(self, spec) -> None:
         init_sparse_backend(self, spec)
@@ -196,12 +198,7 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
         if self._amd_index_pool is None or not forward_batch.seq_lens.numel():
             return
 
-        from sglang.srt.layers.attention.minimax_sparse_ops.amd_index_cp import (
-            IndexStep,
-        )
-
-        self._verify_indexer = IndexStep(
-            self._amd_index_pool,
+        self._verify_indexer = self._amd_index_pool(
             self.req_to_token,
             forward_batch.req_pool_indices,
             self._linear_verify_meta.seq_lens,
@@ -248,9 +245,6 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
             from sglang.kernels.ops.attention.minimax_sparse.prefill.m31_batch_packed import (
                 PrefillWorkspace,
             )
-            from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
-                AmdFp8PrefillIndexer,
-            )
 
             ext = forward_batch.extend_seq_lens_cpu
             if ext:
@@ -260,7 +254,7 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
             _, cu_seqlens, lengths, prefix_lens, rows, _, _ = meta
             indexer = None
             if self.uses_fp8_index_query(forward_batch):
-                indexer = AmdFp8PrefillIndexer(
+                indexer = self._m31_sparse.prefill_index(
                     self.req_to_token,
                     forward_batch.req_pool_indices,
                     cu_seqlens,
@@ -273,7 +267,7 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
             self._tp4_batches[key] = (
                 meta,
                 indexer,
-                PrefillWorkspace(),
+                PrefillWorkspace(self._m31_sparse),
                 self._max_seqlen_q,
                 self._max_seqlen_k,
             )

@@ -53,7 +53,7 @@ def _supports_target(model) -> bool:
         type(proc) is LogitsProcessor
         and head.weight.shape == (WIDTH, 6144)
         and head.weight.dtype == torch.bfloat16
-        and getattr(head, "_minimax_gfx950_weight", None) is not None
+        and getattr(head, "_m31_head", None) is not None
         and not hasattr(head, "apply_lora")
         and (
             not should_apply_lm_head_quant_method(head, method)
@@ -134,28 +134,9 @@ class Tp4OwnerLogits:
             for cyclic in ((False, True) if bs < CYCLIC_MIN_BATCH else (True,))
         }
         max_rows = MAX_BATCH * STRIDE
-        collectives = mono.comm(group.world_size)
-        self.target = collectives.vocab_exchange.RowAllToAll(
-            self.rank, group.cpu_group, device, max_rows=max_rows
-        )
+        self.target = mono.prepare("vocab_exchange", group.cpu_group, device, max_rows)
         group.on_destroy(self.target.close)
-        self.target.warmup()
-        projections = mono.gemm()
-        self.project = projections.lm_head.bf16_gemm_n50016_k6144
-        gemm = projections.lm_head_host
-        gemm.warmup_bf16_gemm_n50016_k6144(device, shuffled=True, mode="publish")
-        # The GEMM selects a rotating IPC slot with a device counter. This view
-        # identifies a publication without synchronizing to read the counter.
-        self.published = (
-            self.target.pool[: self.target.slot_bytes]
-            .view(torch.bfloat16)
-            .view(max_rows, WIDTH)
-        )
-        self.decisions = collectives.gather_sampler.SamplerAllGather(
-            self.rank, group.cpu_group, device
-        )
-        group.on_destroy(self.decisions.close)
-        self.decisions.warmup()
+        self.target.warm_up()
         self.zeros = torch.zeros(MAX_BATCH + 1, dtype=torch.int32, device=device)
         self.tokens = torch.empty((MAX_BATCH, STRIDE), dtype=torch.int64, device=device)
         self.lengths = torch.empty(MAX_BATCH, dtype=torch.int32, device=device)
@@ -177,7 +158,6 @@ class Tp4OwnerLogits:
 
     def init_draft(self, sampler):
         self.target.reset_after_capture()
-        self.decisions.reset_after_capture()
         self.graphs = LocalVerifyGraphs(self.device)
         if sampler is not None and _DraftWalk.supported(sampler):
             # Reserve even when every captured draft uses the cyclic exchange.
@@ -206,25 +186,12 @@ class Tp4OwnerLogits:
         ):
             return None
         layout = self.layouts[bs, bs >= CYCLIC_MIN_BATCH]
-        self.project(
-            hidden,
-            lm_head._minimax_gfx950_weight,
-            shuffled=True,
-            row_indices=layout.target.indices,
-            publish=self.target.slot(),
-        )
+        marker = self.target.publish(lm_head._m31_head, hidden, layout.target.indices)
         self.target_batch = bs
-        return self.published[: hidden.shape[0]]
+        return marker
 
     def _restore_target(self, bs, layout):
-        """On fallback, read the slot number and undo its rank-major ordering."""
-        offset = ((int(self.target.counter.item()) - 1) & 1) * self.target.slot_bytes
-        raw = (
-            self.target.pool[offset : offset + self.target.slot_bytes]
-            .view(torch.bfloat16)
-            .view(-1, WIDTH)
-        )
-        return raw.index_select(0, layout.restore[: bs * STRIDE])
+        return self.target.restore(layout.restore[: bs * STRIDE])
 
     def _restore_draft(self, bs, dst):
         """Return cyclic full rows to the stock per-rank vocabulary layout."""
@@ -242,7 +209,7 @@ class Tp4OwnerLogits:
         desc = output.next_token_logits_layout
         logits = output.next_token_logits
         published = (
-            logits is not None and logits.data_ptr() == self.published.data_ptr()
+            logits is not None and logits.data_ptr() == self.target.published.data_ptr()
         )
         cyclic = self.target_batch >= CYCLIC_MIN_BATCH
         if (
@@ -376,7 +343,7 @@ class Tp4OwnerLogits:
 
     def gather(self, layout, lengths, bonus):
         bs, n = layout.decisions.numel(), layout.size
-        self.decisions(
+        self.target.decisions(
             bonus.view(n, 1),
             lengths.to(torch.int32).contiguous(),
             self.zeros[:n],
@@ -421,8 +388,7 @@ class _DraftWalk:
                 and w.is_contiguous()
                 for w in (head.markov_w1.weight, head.markov_w2.weight)
             )
-            and getattr(sampler.model.lm_head, "_minimax_gfx950_weight", None)
-            is not None
+            and getattr(sampler.model.lm_head, "_m31_head", None) is not None
             and get_spec().speculative_dspark_lm_head_dtype in (None, "mxfp8")
             and getattr(sampler.model, "logits_mup_width_multiplier", None) is None
             and sampler.confidence_out is None
@@ -433,154 +399,41 @@ class _DraftWalk:
     def __init__(self, group, cache, sampler):
         from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
-        rank, device = group.rank_in_group, cache.device
-        self.cache = cache
-        collectives = mono.comm(group.world_size)
-        self.exchange = collectives.vocab_exchange.RowAllToAll(
-            rank, group.cpu_group, device, max_rows=MAX_BATCH * GAMMA
+        head = sampler.markov_head
+        self.op = mono.prepare(
+            "draft_walk",
+            group.cpu_group,
+            cache,
+            sampler._noise.key,
+            head.markov_w1.weight,
+            head.markov_w2.weight,
         )
-        group.on_destroy(self.exchange.close)
-        self.gather = collectives.gather_tokens.I64C7AllGather(
-            rank, group.cpu_group, device
-        )
-        group.on_destroy(self.gather.close)
-        self.exchange.warmup()
-        self.gather.warmup()
-        projections = mono.gemm()
-        self.packed = projections.vocab_project
-        self.packed.warmup_bf16_gemm_packed_rows(device)
-        sampling = mono.sampling()
-        partials = sampling.sample_partials
-        partials.warmup_gumbel_partials_bias(device)
-        self.partials = partials.gumbel_partials_bias
-        combine = sampling.sample_combine
-        combine.warmup_gumbel_combine_markov_embed(device)
-        self.combine = combine.gumbel_combine_markov_embed_packed
-        head = sampler.model.lm_head
-        self.mx_weight = None
-        q = getattr(head, "_minimax_gfx950_mxfp8_q", None)
-        scales = getattr(head, "_minimax_gfx950_mxfp8_s", None)
-        if q is not None and scales is not None:
-            self.mx_weight = (q, scales)
-            projection = projections.draft_head
-            projection.warmup_mxfp8_gemm_n50016_k6144(device, publish=True)
-            projection.warmup_mxfp8_gemm_n50016_k6144(device, publish=False)
-            self.project = projection.mxfp8_gemm_n50016_k6144
-        self.w1 = sampler.markov_head.markov_w1.weight
-        self.w2 = sampler.markov_head.markov_w2.weight
-        self.w2_shard = self.w2[rank * WIDTH : (rank + 1) * WIDTH].contiguous()
-        self.small = collectives.SamplerWalk(rank, group.cpu_group, device)
-        group.on_destroy(self.small.close)
-        self.small.warmup(self.w1, self.w2_shard, gamma=GAMMA)
-
-        capacity = MAX_BATCH // WORLD
-        blocks = partials.NB
-        self.base = torch.empty_like(cache)
-        self.bias = cache.new_empty((capacity, VOCAB))
-        self.maxima = torch.empty(
-            (capacity, blocks), dtype=torch.float32, device=device
-        )
-        self.indices = torch.empty((capacity, blocks), dtype=torch.int64, device=device)
-        self.tokens = torch.empty((capacity, GAMMA), dtype=torch.int64, device=device)
-        self.last = torch.empty(capacity, dtype=torch.int64, device=device)
-        self.latent = cache.new_empty((self.packed.padded_rows(capacity), 256))
-        self.slots = torch.arange(capacity, dtype=torch.int32, device=device)
-        self.rows = torch.arange(capacity, dtype=torch.int64, device=device)
-
-        # Use global request positions, independent of graph padding and rank.
-        key = int(sampler._noise.key)
-        seeds = [
-            (key ^ ((i + 1) * 0x9E3779B97F4A7C15)) & 0x7FFFFFFFFFFFFFFF
-            for i in range(rank, MAX_BATCH, WORLD)
-        ]
-        self.seeds = torch.tensor(seeds, dtype=torch.int64, device=device)
+        group.on_destroy(self.op.close)
+        self.op.warm_up()
 
     def reset_after_capture(self):
-        self.exchange.reset_after_capture()
-        self.gather.reset_after_capture()
-        self.small.reset_after_capture()
+        self.op.reset_after_capture()
 
     def propose(self, sampler, hidden, anchor) -> bool:
         bs = anchor.shape[0]
         noise = sampler._noise
         out = sampler.out[: bs * GAMMA].view(bs, GAMMA)
         ids = sampler.verify_ids[:bs] if sampler.verify_ids is not None else None
-        temps = sampler.params.step_temperatures[:bs]
-        if self.small.supports(bs, GAMMA, WIDTH, 256):
-            logits, _ = sampler._base_logits(hidden)
-            self.small.walk(
-                w1=self.w1,
-                w2_shard=self.w2_shard,
-                base_logits=logits.view(bs, GAMMA, WIDTH),
-                anchor=anchor,
-                out=out,
-                corrected_out=sampler.step_logits[:bs],
-                temperatures=temps,
-                key=noise.key,
-                offset=noise.offset,
-                verify_ids=ids,
-            )
-            return True
-        if not CYCLIC_MIN_BATCH <= bs <= MAX_BATCH:
-            return False
-        owner = sampler._m31_owner
-        layout = owner.layouts[bs, True]
-        self._project_rows(owner, sampler.model.lm_head, hidden, layout)
-        self._walk(layout, anchor, temps, noise)
-        noise.offset.add_(1)
-        self.gather(self.tokens[: layout.size], layout.decisions, layout.capacity, out)
-        if ids is not None:
-            torch.cat([anchor[:, None], out], dim=1, out=ids)
-        return True
-
-    def _project_rows(self, owner, lm_head, hidden, layout):
-        rows = layout.draft.indices
-        if self.mx_weight is not None:
-            self.project(
-                hidden, self.mx_weight, row_indices=rows, publish=self.exchange.slot()
-            )
-        else:
-            owner.project(
-                hidden,
-                lm_head._minimax_gfx950_weight,
-                shuffled=True,
-                row_indices=rows,
-                publish=self.exchange.slot(),
-            )
-        self.exchange.pull(
-            rows.numel(), layout.draft.counts, self.base[: layout.size].flatten(0, 1)
+        layout = (
+            sampler._m31_owner.layouts.get((bs, True))
+            if bs >= CYCLIC_MIN_BATCH
+            else None
         )
-
-    def _walk(self, layout, anchor, temps, noise):
-        n = layout.size
-        prev = anchor[layout.local].long().contiguous()
-        temperatures = temps[layout.local].contiguous()
-        positions = noise.offset.expand(n).contiguous()
-        packed = self.latent[: self.packed.padded_rows(n)]
-        self.packed.pack_bf16_rows(self.w1, prev, packed)
-        for step in range(GAMMA):
-            self.packed.bf16_gemm_packed_rows(packed, self.w2, n, self.bias[:n])
-            self.partials(
-                self.base[:n, step],
-                self.slots[:n],
-                temperatures,
-                self.seeds[:n],
-                positions,
-                self.cache[:n],
-                step,
-                self.bias[:n],
-                self.rows[:n],
-                self.maxima[:n],
-                self.indices[:n],
-                pos_offset=0,
-            )
-            self.combine(
-                self.maxima[:n],
-                self.indices[:n],
-                self.rows[:n],
-                self.w1,
-                self.tokens[:n],
-                step,
-                self.last[:n],
-                packed,
-            )
+        return self.op(
+            hidden,
+            anchor,
+            sampler.params.step_temperatures[:bs],
+            noise.key,
+            noise.offset,
+            out,
+            ids,
+            layout=layout,
+            head=sampler.model.lm_head._m31_head,
+            base_logits=sampler._base_logits,
+            corrected=sampler.step_logits,
+        )

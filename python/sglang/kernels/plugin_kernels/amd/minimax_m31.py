@@ -1,74 +1,65 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MiniMax M3.1 operators are independent of the whole-layer monokernel."""
+"""Resolve the MiniMax operator set before any rank changes checkpoint layout."""
 
 from functools import cache
 
-from sglang.kernels.arch import current_arch
+# Stable operation names. Mono owns dispatch, all kernel choices and row layouts.
+_REQUIRED = (
+    "concat_gather",
+    "concat_linear",
+    "draft_block",
+    "draft_commit",
+    "draft_qkv",
+    "draft_verify",
+    "draft_walk",
+    "lm_head",
+    "mxfp4_moe",
+    "mxfp8_linear",
+    "prefill_exchange",
+    "qkv_insert",
+    "residual",
+    "sparse_attention",
+    "top_p",
+    "verify_index",
+    "vocab_exchange",
+    "vocab_gather",
+)
+_PREFIX = "minimax_m31."
+
+
+def unavailable() -> str | None:
+    """Resolve every factory while the model can still select its stock backend."""
+    from . import operators
+
+    for name in _REQUIRED:
+        factory = operators._resolve(_PREFIX + name)
+        if isinstance(factory, str):
+            return f"{name}: {factory}"
+    return None
+
+
+def prepare(name, /, *args, **kwargs):
+    """A backend chosen for packed weights cannot retry in the original layout."""
+    from . import operators
+
+    op = operators.prepare(_PREFIX + name, *args, **kwargs)
+    if isinstance(op, str):
+        raise ValueError(f"Cannot prepare MiniMax {name}: {op}")
+    return op
+
+
+def optional(name, /, *args, **kwargs):
+    """Optional fusions can decline before writing to the caller's buffers."""
+    from . import operators
+
+    op = operators.prepare(_PREFIX + name, *args, **kwargs)
+    return None if isinstance(op, str) else op
 
 
 @cache
-def _check_api(isa: str) -> None:
-    if isa != "gfx950":
-        raise ImportError(f"MiniMax M3.1 operators require gfx950, got {isa}")
-
-    # Check the lightweight package before importing any device implementations.
-    from sgl_amd_mono.minimax_m31.ops import API_VERSION
-
-    if API_VERSION != 2:
-        raise ImportError(f"MiniMax M3.1 requires operator API 2, got {API_VERSION}")
-
-
-def _check_device():
-    hip = current_arch().hip
-    _check_api(hip.gcn_arch if hip else "non-HIP")
-
-
-def attention():
-    _check_device()
-    from sgl_amd_mono.minimax_m31.ops.attention import api
-
-    return api
-
-
-def gemm():
-    _check_device()
-    from sgl_amd_mono.minimax_m31.ops.gemm import api
-
-    return api
-
-
-def moe():
-    _check_device()
-    from sgl_amd_mono.minimax_m31.ops.moe import api
-
-    return api
-
-
-def norm():
-    _check_device()
-    from sgl_amd_mono.minimax_m31.ops.norm import api
-
-    return api
-
-
-def sampling():
-    _check_device()
-    from sgl_amd_mono.minimax_m31.ops.sampling import api
-
-    return api
-
-
-def comm(world_size: int):
-    """Only peer operations require a communication group of a supported size."""
-    _check_device()
-    from sgl_amd_mono.minimax_m31.ops.comm import for_world_size
-
-    return for_world_size(world_size)
-
-
 def draft_prefix():
-    """The ordinary FP8 verify path can consume the same prefix without mono."""
-    try:
-        return getattr(attention(), "try_verify", None)
-    except (ImportError, OSError):
-        return None
+    """The ordinary FP8 reader can consume the same prefix if this op declines."""
+    op = optional("draft_verify")
+    if op is not None:
+        op.warm_up()
+    return op

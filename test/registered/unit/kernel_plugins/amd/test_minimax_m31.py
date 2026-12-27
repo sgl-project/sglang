@@ -2,7 +2,7 @@
 """MiniMax-M3.1 TP4 must select the same layouts before and after resolution."""
 
 import unittest
-from types import SimpleNamespace
+from unittest.mock import patch
 
 from transformers import PretrainedConfig
 
@@ -12,10 +12,9 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.minimax_vl import MiniMaxM3VLConfig
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.minimax_m31 import (
-    _MXFP8_SHAPES,
     _compatible,
     _environment_compatible,
-    _projection_blocker,
+    _kernels_ready,
     tp4_enabled,
 )
 from sglang.srt.server_args import ServerArgs
@@ -120,15 +119,16 @@ class TestMiniMaxM31TP4(CustomTestCase):
             with self.subTest(field=field):
                 self.assertFalse(_compatible(_args(**{field: value}), hf, "quark"))
 
-    def test_full_projection_coverage_before_repacking(self):
-        self.assertIsNotNone(_projection_blocker(SimpleNamespace()))
-        gemm = SimpleNamespace(tuned_shapes=lambda: _MXFP8_SHAPES)
-        self.assertIsNone(_projection_blocker(gemm))
-        for shape in _MXFP8_SHAPES:
-            with self.subTest(shape=shape):
-                # A newer query can refuse a shape even if the legacy query accepts it.
-                gemm.mxfp8_linear_shapes = lambda shape=shape: _MXFP8_SHAPES - {shape}
-                self.assertIn(str(shape), _projection_blocker(gemm))
+    def test_missing_operation_preserves_original_backend(self):
+        from sglang.kernels.plugin_kernels.amd import operators
+
+        def resolve(name):
+            return "plugin is incomplete" if name.endswith(".mxfp4_moe") else self.fail
+
+        with patch.object(operators, "_resolve", side_effect=resolve):
+            with self.assertLogs(level="WARNING") as log:
+                self.assertFalse(_kernels_ready())
+            self.assertIn("mxfp4_moe: plugin is incomplete", log.output[-1])
 
     def test_checkpoint_contract(self):
         args, hf = _args(), _checkpoint()

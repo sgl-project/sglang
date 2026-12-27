@@ -193,19 +193,12 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
     if (
         torch.version.hip
         and dtype in (None, "mxfp8")
-        and getattr(lm_head, "_minimax_gfx950_mxfp8_q", None) is not None
-        and getattr(lm_head, "_minimax_gfx950_mxfp8_s", None) is not None
+        and getattr(lm_head, "_m31_head", None) is not None
         and hidden.ndim == 2
         and hidden.shape[0] > 0
-        and hidden.shape[1] == 6144
+        and hidden.shape[1] == weight.shape[1]
     ):
-        from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
-
-        op = mono.gemm().draft_head
-        return op.mxfp8_gemm_n50016_k6144(
-            hidden.to(torch.bfloat16).contiguous(),
-            (lm_head._minimax_gfx950_mxfp8_q, lm_head._minimax_gfx950_mxfp8_s),
-        )
+        return lm_head._m31_head.project_draft(hidden.to(torch.bfloat16).contiguous())
     if dtype is not None and weight.is_floating_point() and hidden.shape[0] > 0:
         if dtype == "fp8" and weight.shape[-1] % 16 == 0:
             return _fp8_lm_head_matmul(hidden, lm_head)

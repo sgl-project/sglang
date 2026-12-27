@@ -103,9 +103,7 @@ class TestPrefillLanes(CustomTestCase):
 class TestMiniMaxAmdVerify(CustomTestCase):
     def test_ragged_prefill(self):
         from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
-        from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
-            AmdFp8PrefillIndexer,
-        )
+        from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
         from sglang.srt.plugins import load_plugins
         from sglang.test.quant_ref_utils import break_fp4_bytes, nvfp4_kv_quantize
 
@@ -146,7 +144,7 @@ class TestMiniMaxAmdVerify(CustomTestCase):
         ints_sizes = ints(sizes)
 
         def run():
-            plan = AmdFp8PrefillIndexer(
+            plan = mono.prepare("sparse_attention", "cuda", Nvfp4Cache).prefill_index(
                 table,
                 ids,
                 cu,

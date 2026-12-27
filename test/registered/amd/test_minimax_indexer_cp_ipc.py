@@ -21,10 +21,7 @@ CASES = ((64, 8, False, 2, 1),)
 
 def _run_tp4_index(rank: int, port: int):
     from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
-    from sglang.srt.layers.attention.minimax_sparse_ops.amd_index_cp import (
-        IndexPool,
-        IndexStep,
-    )
+    from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
     from sglang.srt.plugins import load_plugins
 
     device = torch.device(f"cuda:{rank}")
@@ -39,8 +36,11 @@ def _run_tp4_index(rank: int, port: int):
         # beyond it to exercise the rank-owned selector's overflow path.
         boundary = 128 * 8192 + 8
         bound = boundary + 64 * 128
-        pool = IndexPool(dist.group.WORLD, device, bound, 8)
-        pool.warmup()
+        attention = mono.prepare("sparse_attention", device, Nvfp4Cache)
+        pool = mono.prepare(
+            "verify_index", dist.group.WORLD, device, bound, 8, attention
+        )
+        pool.warm_up()
         raw = torch.zeros(2, 9216, dtype=torch.uint8, device=device)
         cache = Nvfp4Cache(
             raw[:, :8192].view(2, 128, 64), raw[:, 8192:].view(2, 128, 8)
@@ -60,7 +60,7 @@ def _run_tp4_index(rank: int, port: int):
             q = torch.ones((count * 8, 1, 128), dtype=torch.bfloat16, device=device)
 
             def select():
-                step = IndexStep(pool, table, ids, lens, limit)
+                step = pool(table, ids, lens, limit)
                 top, _ = step(q, cache, 0, 1)
                 return top
 
@@ -76,7 +76,7 @@ def _run_tp4_index(rank: int, port: int):
                 lens.sub_(128)
     finally:
         if pool is not None:
-            pool.cp.close()
+            pool.close()
         dist.destroy_process_group()
 
 

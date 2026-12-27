@@ -36,7 +36,7 @@ class AiterTunedLmHeadMethod(UnquantizedEmbeddingMethod):
         x = x.to(dtype)
         # The native checkpoint reaches this method before either the
         # target or DSpark's generic unquantized projection.
-        if bias is None and hasattr(layer, "_minimax_gfx950_weight"):
+        if bias is None and hasattr(layer, "_m31_head"):
             from sglang.srt.layers.logits_processor import minimax_gfx950_lm_head
 
             logits = minimax_gfx950_lm_head(x, layer)

@@ -6,8 +6,6 @@ projection restores head parallelism for attention. Large batches interleave
 two lanes on one stream, in causal order even across a split request.
 """
 
-import ctypes
-import os
 from contextvars import ContextVar
 
 import torch
@@ -90,7 +88,7 @@ def _row_major(layer):
     return w, s.detach().view(torch.uint8)
 
 
-def _pack(gemm, layer, tp=None):
+def _pack(layer, tp=None):
     w, s = _row_major(layer)
     if tp is None:
         # Preserve the original registered weights for the decode path.
@@ -99,11 +97,10 @@ def _pack(gemm, layer, tp=None):
     else:
         _require(w.shape == (6144, 2048), "a [6144, 2048] o_proj shard")
         w, s = _gather_k(w, tp), _gather_k(s, tp)
-    _require(gemm.preshuffle_mxfp8_weight_(w, s), f"a tuned MXFP8 GEMM for {w.shape}")
-    return w, s
+    return mono.prepare("mxfp8_linear", w, s, max_rows=MAX_BATCH, inplace=True)
 
 
-def _pack_shared_full(moe, shared, tp):
+def _gather_shared(shared, tp):
     gate, down = shared.gate_up_proj, shared.down_proj
     if (
         gate.weight.shape != (1536, 6144)
@@ -114,7 +111,7 @@ def _pack_shared_full(moe, shared, tp):
         return None
     w13, s13 = _row_major(gate)
     w2, s2 = _row_major(down)
-    return moe.SharedFullWeights.from_row_major(
+    return (
         _gather_gate_up(w13, tp),
         _gather_gate_up(s13, tp),
         _gather_k(w2, tp),
@@ -132,7 +129,6 @@ def pack_before_quant(model):
         model.start_layer == 0 and model.end_layer == 60, "the full 60-layer model"
     )
     _require(model.use_gemma_norm and model.finalize_norm is None, "Gemma norms")
-    gemm, moe = mono.gemm().linear, mono.moe().experts
     local_shared = get_disagg().disaggregation_mode != "decode"
     for layer in model.layers:
         attn = layer.self_attn
@@ -150,57 +146,18 @@ def pack_before_quant(model):
                 and norm.weight.dtype == torch.bfloat16,
                 "BF16 Gemma RMSNorm weights of width 6144",
             )
-        attn._m31_sp_o = _pack(gemm, attn.o_proj, tp)
+        attn._m31_sp_o = _pack(attn.o_proj, tp)
         mlp = layer.mlp
         if layer.is_layer_sparse:
             mlp._m31_sp_shared_full = (
-                _pack_shared_full(moe, mlp.shared_experts, tp)
+                _gather_shared(mlp.shared_experts, tp)
                 if local_shared and mlp.shared_experts is not None
                 else None
             )
         else:
             _require(mlp.fuse_swiglu_oai_mxfp8, "the dense SwiGLU-OAI MLP")
-            mlp._m31_sp_up = _pack(gemm, mlp.gate_up_proj)
-            mlp._m31_sp_down = _pack(gemm, mlp.down_proj)
-
-
-def _verify_ipc_runtime(tp, device, paired):
-    """Check every rank before allocating shared buffers or waiting on peers."""
-    collectives = mono.comm(tp.world_size)
-    host = collectives.ipc
-    runtime = collectives.hip_runtime
-
-    def address(symbol):
-        return ctypes.cast(symbol, ctypes.c_void_p).value
-
-    error = None
-    try:
-        torch_lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
-        handles = [runtime.load_hip_runtime()]
-        if paired:
-            sdma = collectives.sdma
-            handles.append(sdma.hip())
-            if address(sdma.hsa().hsa_init) != address(torch_lib.hsa_init):
-                raise RuntimeError("SDMA and PyTorch selected different HSA runtimes")
-
-        stream = torch.cuda.Stream(device=device)
-        stream.synchronize()
-        for lib in handles:
-            # Ordinal alone can match even with the wrong runtime on device 0.
-            if address(lib.hipGetDevice) != address(torch_lib.hipGetDevice):
-                raise RuntimeError("IPC and PyTorch selected different HIP runtimes")
-            ordinal = ctypes.c_int(-1)
-            rc = lib.hipGetDevice(ctypes.byref(ordinal))
-            stream_rc = lib.hipStreamQuery(ctypes.c_void_p(stream.cuda_stream))
-            if rc or ordinal.value != device.index or stream_rc:
-                raise RuntimeError(
-                    f"HIP IPC verification failed {rc=} {stream_rc=} "
-                    f"ordinal={ordinal.value} expected={device.index}"
-                )
-    except Exception as exc:
-        error = repr(exc)
-    errors = host.exchange(error, tp.rank_in_group, 4, tp.cpu_group)
-    _require(not any(errors), f"matching ROCm IPC runtimes on all ranks, got {errors}")
+            mlp._m31_sp_up = _pack(mlp.gate_up_proj)
+            mlp._m31_sp_down = _pack(mlp.down_proj)
 
 
 def _attention(attn, projected, positions, fb, padded, paired):
@@ -253,12 +210,6 @@ class Prefill:
         if not self.enabled:
             return
         tp = _tp()
-        self.rank = tp.rank_in_group
-        collectives = mono.comm(tp.world_size)
-        self.lib = collectives.handoffs
-        self.gemm = mono.gemm().linear
-        moe = mono.moe().experts
-        moe.set_dbo_query(_OVERLAP.get)
         weights = None
         for layer in model.layers:
             attn = layer.self_attn
@@ -274,35 +225,29 @@ class Prefill:
                 _gather(proj.weight_scale_inv, tp),
             )
             if layer.is_layer_sparse:
-                weights = layer.mlp._mxfp4_weights
+                weights = layer.mlp._mxfp4_moe.weights
                 _require(
                     weights is not None and weights.shared_weights is not None,
                     "MXFP4 MoE with separate shared experts",
                 )
             else:
                 for w in (layer.mlp._m31_sp_up, layer.mlp._m31_sp_down):
-                    self.gemm.warmup_mxfp8_gemm_weight(*w, MAX_BATCH, torch.bfloat16)
+                    w.warm_up()
         _require(weights is not None, "at least one MoE layer")
         first = model.layers[0].self_attn
-        device = first._m31_sp_o[0].device
-        _verify_ipc_runtime(tp, device, paired)
-        args = (self.rank, tp.cpu_group, device)
-        self.single = self.lib.SeqParallelHandoffs(*args, MAX_BATCH)
-        tp.on_destroy(self.single.close)
-        self.single.warm_up(*first._m31_sp_o, weights)
-        slab = collectives.qkv_peer
-        slab.warmup_qkv_peer_slab(device)
-        moe.warm_up_shared_dense_full(device)
+        self.exchange = mono.prepare(
+            "prefill_exchange",
+            tp.cpu_group,
+            first._m31_sp_o,
+            weights,
+            MAX_BATCH,
+            paired=paired,
+            overlap=_OVERLAP.get,
+        )
+        tp.on_destroy(self.exchange.close)
+        self.exchange.warm_up()
         self.pair = None
-        self.dual = []
         if paired:
-            # Disjoint SDMA engines keep the two producers independent.
-            for engines in ((2, 4, 6), (3, 5, 7)):
-                lane = self.lib.SdmaSeqParallelHandoffs(
-                    *args, MAX_BATCH // 2, preferred_engines=engines
-                )
-                tp.on_destroy(lane.close)
-                self.dual.append(lane)
             self.pair = Pair()
             # Destruction runs in reverse registration order. Join the workers
             # before closing IPC handles and tearing down the CPU group.
@@ -313,10 +258,7 @@ class Prefill:
             not self.enabled
             or fb.forward_mode != ForwardMode.EXTEND
             or fb.can_run_tbo
-            or x.dtype != torch.bfloat16
-            or x.ndim != 2
-            or x.shape[1] != self.lib.H
-            or torch.cuda.is_current_stream_capturing()
+            or self.exchange.blocker(x) is not None
             or is_in_breakable_cuda_graph()
         ):
             return ()
@@ -329,14 +271,15 @@ class Prefill:
         mlp, post = layer.mlp, layer.post_attention_layernorm
         args = (
             out,
-            *layer.self_attn._m31_sp_o,
+            layer.self_attn._m31_sp_o.weight,
+            layer.self_attn._m31_sp_o.scales,
             residual,
             post.weight,
             post.variance_epsilon,
         )
         if layer.is_layer_sparse:
-            weights = mlp._mxfp4_weights
-            shared = None if last else mlp._m31_sp_shared_full
+            weights = mlp._mxfp4_moe.weights
+            shared = None if last else mlp._mxfp4_moe.full
             if shared is not None:
                 features, residual, local = lane.attention_moe(
                     *args, weights, shared_full=shared, **kwargs
@@ -344,21 +287,15 @@ class Prefill:
             else:
                 features, residual = lane.attention_moe(*args, weights, **kwargs)
                 local = None
-            partial = mlp._mxfp4_moe(features, weights, return_partials=True)
+            partial = mlp._mxfp4_moe(features, return_partials=True)
             return partial, residual, local
 
         codes, scales, residual = lane.attention_dense(*args, **kwargs)
-        up = self.gemm.mxfp8_gemm(
-            codes,
-            scales,
-            *mlp._m31_sp_up,
-            torch.bfloat16,
-            activation_scale_preshuffled=True,
-        )
+        up = mlp._m31_sp_up.row_major(codes, scales)
         activated = swiglu_no_interleaved_with_alpha_and_limit(
             up, mlp.swiglu_alpha, mlp.swiglu_limit
         )
-        return self.gemm.mxfp8_linear(activated, *mlp._m31_sp_down), residual, None
+        return mlp._m31_sp_down(activated), residual, None
 
     def run(self, model, x, positions, fb, cuts):
         paired = len(cuts) == 2
@@ -378,7 +315,7 @@ class Prefill:
             for i in sorted(captures)
             if i and project is None
         }
-        residuals = [self.lib.shard(x[cut], self.rank) for cut in cuts]
+        residuals = [self.exchange(x[cut]) for cut in cuts]
 
         def run_lane(i, lane, **kwargs):
             nonlocal hidden, features
@@ -447,13 +384,13 @@ class Prefill:
                 ):
                     token = _OVERLAP.set(True)
                     try:
-                        run_lane(i, self.dual[i], between=switch)
+                        run_lane(i, self.exchange.dual[i], between=switch)
                     finally:
                         _OVERLAP.reset(token)
 
             self.pair.run(worker)
         else:
-            run_lane(0, self.single)
+            run_lane(0, self.exchange.single)
         if project is not None:
             return hidden, features
         for snapshot in snapshots.values():

@@ -11,36 +11,6 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
-# Local (N, K) for the TP4 attention, expert-shared, dense and draft projections.
-# A missing mode or physical M anywhere makes the original layout the only safe
-# choice for the entire load. After repacking we cannot call a row-major fallback.
-_MXFP8_SHAPES = frozenset(
-    {
-        (1280, 6144),
-        (1536, 6144),
-        (2304, 6144),
-        (2560, 6144),
-        (6144, 768),
-        (6144, 2048),
-        (6144, 3072),
-        (6144, 6144),
-        (6144, 8192),
-    }
-)
-
-
-def _projection_blocker(gemm) -> str | None:
-    # API 2 also covers wheels released before the standard shape query.
-    shapes = getattr(gemm, "mxfp8_linear_shapes", None)
-    if shapes is None:
-        shapes = getattr(gemm, "tuned_shapes", None)
-    if not callable(shapes):
-        return "missing MXFP8 shape query"
-    missing = _MXFP8_SHAPES.difference(shapes())
-    if missing:
-        return f"missing packed MXFP8 coverage for {sorted(missing)}"
-    return None
-
 
 def _is_m31_quark(hf_config) -> bool:
     from sglang.srt.arg_groups.model_overrides.minimax_m3_hip import is_m31_quark_export
@@ -153,26 +123,12 @@ def _environment_compatible() -> bool:
     )
 
 
-def _kernels_ready(world_size: int) -> bool:
-    from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
+def _kernels_ready() -> bool:
+    from sglang.kernels.plugin_kernels.amd.minimax_m31 import unavailable
 
-    try:
-        # Resolve the entire serving path before converting the first weight.
-        gemm = mono.gemm()
-        if reason := _projection_blocker(gemm.linear):
-            logger.warning("MiniMax-M3.1 TP4 disabled: %s", reason)
-            return False
-        # These optional imports for linear-only users are required by DSpark.
-        for name in ("concat", "draft_head", "gate_up", "lm_head", "vocab_project"):
-            if getattr(gemm, name, None) is None:
-                raise ImportError(f"missing MiniMax GEMM operation {name}")
-        mono.attention()
-        mono.moe()
-        mono.norm()
-        mono.sampling()
-        mono.comm(world_size)
-    except (ImportError, OSError) as exc:
-        logger.warning("MiniMax-M3.1 TP4 disabled: %s", exc)
+    reason = unavailable()
+    if reason is not None:
+        logger.warning("MiniMax-M3.1 TP4 disabled: %s", reason)
         return False
     return True
 
@@ -184,7 +140,7 @@ def _enabled(cfg, hf_config, quantization) -> bool:
         get_platform().is_hip
         and _environment_compatible()
         and _compatible(cfg, hf_config, quantization)
-        and _kernels_ready(cfg.tp_size)
+        and _kernels_ready()
     )
 
 

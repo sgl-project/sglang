@@ -19,15 +19,12 @@ logger = logging.getLogger(__name__)
 def prepare_op(model):
     if not envs.SGLANG_DSPARK_STACKED_CTX_KV.get():
         return
-    op = mono.attention().draft_commit
-    if op is None:
-        logger.info("Using per-layer MiniMax draft commits")
-        return
     norm = model.layers[0].self_attn.k_norm
-    op.warmup_commit_fp8_prefix(
-        norm.weight.device, norm.weight.dtype, norm.variance_epsilon
+    op = mono.prepare(
+        "draft_commit", norm.weight.device, norm.weight.dtype, norm.variance_epsilon
     )
-    model._m31_commit_fp8 = op.commit_fp8_prefix
+    op.warm_up()
+    model._m31_commit_fp8 = op
 
 
 class _PrefixWrite(msgspec.Struct, frozen=True):

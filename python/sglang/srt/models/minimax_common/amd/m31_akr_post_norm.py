@@ -53,7 +53,7 @@ def _reduce_and_read(x, residual, batch, norm):
     decoder = getattr(norm, "_m31_post_norm", None)
     if not _eligible(x, residual, batch, norm, decoder):
         return None
-    return decoder.add_rmsnorm(
+    return decoder(
         residual, norm.weight, norm.variance_epsilon, partial=x, owned_residual=True
     )
 
@@ -93,7 +93,8 @@ def _check_layers(model, device):
 
     def packed(proj):
         return (
-            isinstance(proj.quant_method, AkrProjection) and proj.quant_method._packed
+            isinstance(proj.quant_method, AkrProjection)
+            and proj.quant_method.linear is not None
         )
 
     def gemma(norm):
@@ -143,7 +144,7 @@ def _check_layers(model, device):
             ):
                 raise ValueError(f"Expected packed MXFP8 QKV following layer {i}")
         if layer.is_layer_sparse:
-            if mlp._mxfp4_moe is None or mlp._mxfp4_weights.shared_weights is None:
+            if mlp._mxfp4_moe is None or mlp._mxfp4_moe.weights.shared_weights is None:
                 raise ValueError(f"Expected MXFP4 MoE with shared expert at layer {i}")
         elif mlp.down_proj.reduce_results or not (
             packed(mlp.gate_up_proj) and packed(mlp.down_proj)
@@ -171,10 +172,10 @@ def _ffn_and_read(decoder, layer, x, batch, owned_residual=False):
     if not layer.is_layer_sparse:
         output = mlp(x, forward_batch=batch)
     elif attn is None:
-        output = mlp._mxfp4_moe(x, mlp._mxfp4_weights)
+        output = mlp._mxfp4_moe(x)
     else:
-        slots, shared = mlp._mxfp4_moe(x, mlp._mxfp4_weights, return_partials=True)
-    out, updated = decoder.add_rmsnorm(
+        slots, shared = mlp._mxfp4_moe(x, return_partials=True)
+    out, updated = decoder(
         residual,
         norm.weight,
         norm.variance_epsilon,
@@ -191,7 +192,7 @@ def _ffn_and_read(decoder, layer, x, batch, owned_residual=False):
     return out, updated
 
 
-def _install_vocab_gather(model, tp, host, device):
+def _install_vocab_gather(model, tp, device):
     """The target owns the IPC mapping. The draft borrows the same embedding."""
     from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -208,15 +209,14 @@ def _install_vocab_gather(model, tp, host, device):
         and embed.weight.device == device
         and embed.output_dtype is None
     )
-    if not all(host.exchange(eligible, tp.rank_in_group, tp.cpu_group)):
+    vg = mono.optional(
+        "vocab_gather", tp.cpu_group, embed.weight.detach() if eligible else None
+    )
+    if vg is None:
         return
-    collectives = mono.comm(tp.world_size)
-    gather = collectives.vocab_gather
-    norm = collectives.vocab_norm
-    vg = gather.VocabGather(embed.weight.detach(), tp.rank_in_group, tp.cpu_group)
     tp.on_destroy(vg.close)
     vg.warm_up()
-    norm.warmup_vocab_gather_gemma_mxfp8(vg, model.layers[0].input_layernorm.weight)
+    vg.warm_up_norm(model.layers[0].input_layernorm.weight)
     embed._m31_vocab_gather = vg
     embed._m31_vocab_gather_norm_warmed = True
 
@@ -232,47 +232,29 @@ def install(target):
     from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
     tp = get_parallel().tp_group
-    collectives = mono.comm(tp.world_size)
-    ar = collectives.reduce_residual
-    host = collectives.reduce_residual_host
-    rank = tp.rank_in_group
     device = torch.device("cuda", torch.cuda.current_device())
-    peers = host.exchange(device.index, rank, tp.cpu_group)
-    # All ranks must agree before any rank opens peer handles.
     error = None
     try:
-        reason = ar.unsupported_reason(tp.world_size, 6144)
-        if reason:
-            raise ValueError(reason)
-        if len(set(peers)) != 4 or not all(
-            torch.cuda.can_device_access_peer(device.index, peer)
-            for peer in peers
-            if peer != device.index
-        ):
-            raise ValueError("Expected four peer-accessible devices")
         if tp.qr_comm is not None and not tp.qr_comm.disabled:
             raise ValueError("Expected uncompressed TP reductions")
         _check_layers(target.model, device)
-        host.check_ipc(device)
-    except Exception as exc:
-        error = repr(exc)
-    errors = host.exchange(error, rank, tp.cpu_group)
-    if any(errors):
-        logger.warning("MiniMax TP4 fused residuals unavailable: %s", errors)
-        return
-
+    except (ValueError, RuntimeError) as exc:
+        error = str(exc)
     norm = target.model.layers[0].post_attention_layernorm
-    decoder = ar.DecoderArNorm(
-        rank,
+    decoder = mono.optional(
+        "residual",
         tp.cpu_group,
-        device,
         norm.weight.detach(),
         norm.variance_epsilon,
-        moe=target.model.layers[3].mlp._mxfp4_weights,
+        target.model.layers[3].mlp._mxfp4_moe,
+        local_error=error,
     )
+    if decoder is None:
+        return
     tp.on_destroy(decoder.close)
+    decoder.warm_up()
     target._m31_post_norm_capture = decoder.capture
-    _install_vocab_gather(target.model, tp, host, device)
+    _install_vocab_gather(target.model, tp, device)
     ffn_and_read = partial(_ffn_and_read, decoder)
     for layer in target.model.layers:
         layer.post_attention_layernorm._m31_post_norm = decoder

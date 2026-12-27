@@ -61,10 +61,8 @@ def prepare(model):
         return
     if envs.SGLANG_DSPARK_STACKED_CTX_KV.get():
         model._mxfp8_ctx_kv_cache = _stacked_kv(projections)
-    qknr = mono.attention().draft_qkv
-    qknr.warmup_qkv_norm_rope_inplace(
-        16, 1, model.layers[0].self_attn.q_norm.weight.device
-    )
+    qknr = mono.prepare("draft_qkv", model.layers[0].self_attn.q_norm.weight.device)
+    qknr.warm_up()
     for layer in model.layers:
         attn = layer.self_attn
         mlp = layer.decoder_layer.mlp
@@ -82,45 +80,28 @@ def prepare(model):
             and attn.num_heads == 16
             and attn.num_kv_heads == 1
         ):
-            attn._m31_fly_qknr_fn = qknr.qkv_norm_rope_inplace
+            attn._m31_fly_qknr_fn = qknr
             attn._m31_fly_qknr_cs = attn.rotary_emb.cos_sin_cache_as(torch.bfloat16)
     model._m31_draft_ready = True
 
 
-def _can_fuse(model, tp, device):
-    """All ranks must agree before opening peer handles or recording graphs."""
-    collectives = mono.comm(tp.world_size)
-    host = collectives.reduce_residual_host
-    ar = collectives.reduce_residual
-    peers = host.exchange(device.index, tp.rank_in_group, tp.cpu_group)
+def _can_fuse(model, device):
     layers = [layer.decoder_layer for layer in model.layers]
     norms = [model.norm]
     for layer in layers:
         norms.extend((layer.input_layernorm, layer.post_attention_layernorm))
-    supported = (
-        not ar.unsupported_reason(tp.world_size, 6144)
-        and torch.cuda.device_count() >= tp.world_size
-        and len(set(peers)) == tp.world_size
-        and all(
-            torch.cuda.can_device_access_peer(device.index, peer)
-            for peer in peers
-            if peer != device.index
-        )
-        and all(
-            isinstance(norm, GemmaRMSNorm)
-            and norm.weight.shape == (6144,)
-            and norm.weight.dtype == torch.bfloat16
-            and norm.weight.device == device
-            and norm.weight.is_contiguous()
-            for norm in norms
-        )
-        and all(
-            not layer.self_attn.o_proj.reduce_results
-            and not layer.mlp.down_proj.reduce_results
-            for layer in layers
-        )
+    return all(
+        isinstance(norm, GemmaRMSNorm)
+        and norm.weight.shape == (6144,)
+        and norm.weight.dtype == torch.bfloat16
+        and norm.weight.device == device
+        and norm.weight.is_contiguous()
+        for norm in norms
+    ) and all(
+        not layer.self_attn.o_proj.reduce_results
+        and not layer.mlp.down_proj.reduce_results
+        for layer in layers
     )
-    return all(host.exchange(supported, tp.rank_in_group, tp.cpu_group))
 
 
 def install_fused_runtime(model):
@@ -135,12 +116,25 @@ def install_fused_runtime(model):
     parallel = get_parallel()
     tp = parallel.tp_group
     device = model.norm.weight.device
-    if not m31_akr_post_norm._supported(parallel) or not _can_fuse(model, tp, device):
+    if not m31_akr_post_norm._supported(parallel):
         logger.info("MiniMax draft using separate residual updates for this TP layout")
         return
-    runtime = _DraftRuntime(tp, device, model.layers[0].decoder_layer)
+    first = model.layers[0].decoder_layer
+    norm = first.input_layernorm
+    runtime = mono.optional(
+        "draft_block",
+        tp.cpu_group,
+        norm.weight,
+        norm.variance_epsilon,
+        first.mlp.gate_up_proj.quant_method.linear,
+        eligible=_can_fuse(model, device),
+    )
+    if runtime is None:
+        return
+    tp.on_destroy(runtime.close)
+    runtime.warm_up()
     model._m31_draft_runtime = runtime
-    model._m31_post_norm_capture = runtime.comm.capture
+    model._m31_post_norm_capture = runtime.capture
     logger.info("Enabled MiniMax TP4 draft projection and fused residual updates")
 
 
@@ -149,64 +143,7 @@ def warmup_vocab_gather_norm(model):
     vg = getattr(model.embed_tokens, "_m31_vocab_gather", None)
     if vg is not None and hasattr(model, "_m31_draft_runtime"):
         weight = model.layers[0].decoder_layer.input_layernorm.weight
-        model._m31_draft_runtime.vocab.warmup_vocab_gather_gemma_mxfp8(vg, weight)
-
-
-class _DraftRuntime:
-    def __init__(self, tp, device, first):
-        norm = mono.norm().rmsnorm
-        collectives = mono.comm(tp.world_size)
-        comm = collectives.reduce_norm
-        activation = mono.norm().swiglu
-        projections = mono.gemm()
-        gate = projections.gate_up
-        self.vocab = collectives.vocab_norm
-        self.gemm = projections.linear
-        self.norm = norm.gemma_rmsnorm_mxfp8
-        self.swiglu = activation.swiglu_oai_mxfp8
-        self.gate_swiglu = gate.mxfp8_gateup_swiglu_bf16
-        self.comm = comm.Bf16ArNormComm(tp.rank_in_group, tp.cpu_group, device)
-        tp.on_destroy(self.comm.close)
-        self.comm.warm_up(
-            first.input_layernorm.weight, first.input_layernorm.variance_epsilon
-        )
-        activation.warmup_swiglu_oai_mxfp8(device=device, forms=("bf16_chain",))
-        norm.warmup_gemma_rmsnorm_mxfp8(device=device)
-        codes = torch.zeros((16, 6144), dtype=torch.float8_e4m3fn, device=device)
-        scales = torch.full((32, 192), 127, dtype=torch.uint8, device=device)
-        gu = first.mlp.gate_up_proj
-        gate.warmup_mxfp8_gateup_swiglu_bf16(
-            codes, scales, gu.weight, gu.weight_scale_inv, forms=("bf16_chain",)
-        )
-
-    def down_partial(self, mlp, q, scales, rows):
-        gate, down = mlp.gate_up_proj, mlp.down_proj
-        # The draft rounds intermediate activations to BF16, unlike the target.
-        if rows <= 8 and q.shape[0] == 16:
-            act = self.gate_swiglu(
-                q,
-                scales,
-                gate.weight,
-                gate.weight_scale_inv,
-                rows,
-                mlp.swiglu_alpha,
-                1.0,
-                mlp.swiglu_limit,
-                form="bf16_chain",
-            )
-            return self.gemm.mxfp8_linear(
-                act, down.weight, down.weight_scale_inv, torch.bfloat16
-            )
-        gate_up = self.gemm.mxfp8_gemm_prequant(
-            q, scales, gate.weight, gate.weight_scale_inv, torch.bfloat16, rows
-        )
-        tile = self.gemm.prequant_code_tile_rows(rows, 6144, 3072, torch.bfloat16)
-        codes, scales = self.swiglu(
-            gate_up, mlp.swiglu_alpha, 1.0, mlp.swiglu_limit, tile, form="bf16_chain"
-        )
-        return self.gemm.mxfp8_gemm_prequant(
-            codes, scales, down.weight, down.weight_scale_inv, torch.bfloat16, rows
-        )
+        vg.warm_up_norm(weight)
 
 
 def forward_fused(model, input_ids, positions, forward_batch, input_embeds):
@@ -216,25 +153,22 @@ def forward_fused(model, input_ids, positions, forward_batch, input_embeds):
     rows = input_ids.numel() if input_embeds is None else input_embeds.shape[0]
     if not 1 <= rows <= 2048 or get_forward().sp_active:
         return None
-    comm, gemm = runtime.comm, runtime.gemm
-    qkv_tile = gemm.prequant_code_tile_rows(rows, 2304, 6144, torch.bfloat16)
-    gate_tile = gemm.prequant_code_tile_rows(rows, 6144, 6144, torch.bfloat16)
+    qkv = model.layers[0].self_attn.qkv_proj.quant_method.linear
 
     norm = model.layers[0].decoder_layer.input_layernorm
     vg = getattr(model.embed_tokens, "_m31_vocab_gather", None)
     if input_embeds is None and vg is not None:
-        q, scales, residual = runtime.vocab.vocab_gather_gemma_mxfp8(
+        q, scales, residual = vg.normalized(
             input_ids.reshape(-1).contiguous(),
-            vg,
             norm.weight,
             norm.variance_epsilon,
-            qkv_tile,
+            qkv,
         )
     else:
         residual = (
             model.forward_embed(input_ids) if input_embeds is None else input_embeds
         )
-        q, scales = runtime.norm(residual, norm.weight, norm.variance_epsilon, qkv_tile)
+        q, scales = runtime.normalize(residual, norm.weight, norm.variance_epsilon, qkv)
 
     for i, wrapper in enumerate(model.layers):
         layer = wrapper.decoder_layer
@@ -244,30 +178,26 @@ def forward_fused(model, input_ids, positions, forward_batch, input_embeds):
             forward_batch=forward_batch,
         )
         norm = layer.post_attention_layernorm
-        q, scales, residual = comm.ar_add_rmsnorm_mxfp8(
-            partial,
-            residual,
-            norm.weight,
-            norm.variance_epsilon,
-            code_tile_rows=gate_tile,
-            owned_residual=True,
+        mlp = layer.mlp
+        gate = mlp.gate_up_proj.quant_method.linear
+        q, scales, residual = runtime(
+            partial, residual, norm.weight, norm.variance_epsilon, gate
         )
-        partial = runtime.down_partial(layer.mlp, q, scales, rows)
+        partial = runtime.down_partial(
+            gate,
+            mlp.down_proj.quant_method.linear,
+            q,
+            scales,
+            rows,
+            mlp.swiglu_alpha,
+            mlp.swiglu_limit,
+        )
         if i + 1 == len(model.layers):
-            hidden, _ = comm.ar_add_rmsnorm(
-                partial,
-                residual,
-                model.norm.weight,
-                model.norm.variance_epsilon,
-                owned_residual=True,
+            hidden, _ = runtime(
+                partial, residual, model.norm.weight, model.norm.variance_epsilon
             )
             return hidden
         norm = model.layers[i + 1].decoder_layer.input_layernorm
-        q, scales, residual = comm.ar_add_rmsnorm_mxfp8(
-            partial,
-            residual,
-            norm.weight,
-            norm.variance_epsilon,
-            code_tile_rows=qkv_tile,
-            owned_residual=True,
+        q, scales, residual = runtime(
+            partial, residual, norm.weight, norm.variance_epsilon, qkv
         )

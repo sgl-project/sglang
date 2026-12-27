@@ -55,25 +55,13 @@ def prepare_lm_head(lm_head) -> None:
         or getattr(lm_head, "bias", None) is not None
     ):
         return
-    shuffle_weight = mono.gemm().lm_head.shuffle_weight
-
-    packed = shuffle_weight(weight.detach())
-    prev = getattr(lm_head, "_minimax_gfx950_weight", None)
-    if prev is None:
-        lm_head.register_buffer("_minimax_gfx950_weight", packed, persistent=False)
-    else:
-        prev.copy_(packed)
-
-    projection = mono.gemm().draft_head
-    wq, ws = projection.pack_mxfp8_weight(weight.detach())
-    prev_q = getattr(lm_head, "_minimax_gfx950_mxfp8_q", None)
-    if prev_q is None:
-        lm_head.register_buffer("_minimax_gfx950_mxfp8_q", wq, persistent=False)
-        lm_head.register_buffer("_minimax_gfx950_mxfp8_s", ws, persistent=False)
-        projection.preallocate_workspace(1024, weight.device)
-    else:
-        prev_q.copy_(wq)
-        lm_head._minimax_gfx950_mxfp8_s.copy_(ws)
+    head = getattr(lm_head, "_m31_head", None)
+    if head is not None:
+        head.reload(weight.detach())
+        return
+    head = mono.prepare("lm_head", weight.detach())
+    head.warm_up()
+    lm_head._m31_head = head
 
 
 def init_attention(attn) -> None:

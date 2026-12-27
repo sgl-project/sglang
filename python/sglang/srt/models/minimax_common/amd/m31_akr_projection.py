@@ -84,27 +84,24 @@ class AkrProjection(LinearMethodBase):
     """For checkpoint-loaded TP4 projections. No FP8 block fallback after packing."""
 
     def __init__(self, shape):
-        self.gemm = mono.gemm().linear
+        self.linear = None
         self.shape = shape
-        self._packed = False
 
     def restore_weights_before_loading(self, layer):
-        # Checkpoint tensors are reloaded in-place and retain row-major shapes.
-        self._packed = False
+        self.linear = None
 
     def process_weights_after_loading(self, layer):
-        if self._packed:
+        if self.linear is not None:
             raise RuntimeError("M3.1 MXFP8 projection already shuffled")
         _check(layer, self.shape)
-        gemm = self.gemm
-
-        w, s = layer.weight.data, layer.weight_scale_inv.data
-        if not gemm.preshuffle_mxfp8_weight_(w, s):
-            raise ValueError(
-                f"The MiniMax kernel rejected MXFP8 projection {self.shape}"
-            )
-        self._packed = True
-        gemm.warmup_mxfp8_gemm_weight(w, s, 32768, torch.bfloat16)
+        self.linear = mono.prepare(
+            "mxfp8_linear",
+            layer.weight.data,
+            layer.weight_scale_inv.data,
+            max_rows=32768,
+            inplace=True,
+        )
+        self.linear.warm_up()
         _report(self.shape)
 
     def apply(self, layer, x, bias=None):
@@ -113,58 +110,17 @@ class AkrProjection(LinearMethodBase):
     def apply_into(self, layer, x, output_tensor, bias=None):
         if self.shape == (1280, 6144):
             _report_consumed("stacked five-layer draft KV MXFP8")
-        if not self._packed or bias is not None:
+        if self.linear is None or bias is not None:
             raise ValueError("M3.1 MXFP8 requires a packed projection without bias")
-        if (
-            isinstance(x, tuple)
-            and len(x) == 3
-            and (
+        if isinstance(x, tuple):
+            if not (
                 getattr(layer, "_m31_accepts_prequant", False)
                 or (self.shape == O and getattr(layer, "_m31_mxfp8_decode", False))
-            )
-        ):
-            gemm = self.gemm
-
-            codes, scales, m = x
-            if (
-                type(m) is not int
-                or m <= 0
-                or codes.dtype != torch.float8_e4m3fn
-                or codes.device != layer.weight.device
-                or scales.device != layer.weight.device
-                or scales.dtype != torch.uint8
-                or output_tensor is not None
             ):
-                raise ValueError("M3.1 expected MXFP8 codes and UE8M0 scales")
-            tile = gemm.prequant_code_tile_rows(m, *self.shape)
-            rows = (m + tile - 1) // tile * tile if tile else m
-            if (
-                codes.shape != (rows, self.shape[1])
-                or scales.shape != ((rows + 31) // 32 * 32, self.shape[1] // 32)
-                or not codes.is_contiguous()
-                or not scales.is_contiguous()
-            ):
-                raise ValueError("M3.1 projection MXFP8 layout mismatch")
+                raise ValueError("Projection does not accept prequantized input")
             _report_consumed(
                 "fused attention MXFP8 codes and scales"
                 if self.shape == O
                 else "draft MXFP8 codes and scales"
             )
-            return gemm.mxfp8_gemm_prequant(
-                codes, scales, layer.weight, layer.weight_scale_inv, torch.bfloat16, m
-            )
-        if (
-            not isinstance(x, torch.Tensor)
-            or x.dtype != torch.bfloat16
-            or x.ndim != 2
-            or x.shape[1] != self.shape[1]
-            or x.device != layer.weight.device
-        ):
-            raise ValueError(f"M3.1 MXFP8 expected BF16 [M,{self.shape[1]}]")
-        if output_tensor is not None and self.shape != O:
-            raise ValueError("Only M3.1 O projection supports an output arena")
-        gemm = self.gemm
-
-        return gemm.mxfp8_linear(
-            x, layer.weight, layer.weight_scale_inv, torch.bfloat16, out=output_tensor
-        )
+        return self.linear(x, out=output_tensor)

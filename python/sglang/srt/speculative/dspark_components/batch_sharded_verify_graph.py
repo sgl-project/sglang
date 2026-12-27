@@ -35,9 +35,8 @@ class LocalVerifyGraphs:
     def __init__(self, device):
         from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
-        self.top_p = mono.sampling().top_p
-        self.top_p.warmup_top_p_mask(device)
-        self.top_p.warmup_fused_temp_top_p_softmax(device)
+        self.top_p = mono.prepare("top_p", device, temperature_softmax)
+        self.top_p.warm_up()
         self.device = device
         capacity = MAX_BATCH // WORLD
         self.ids = torch.zeros((capacity, STRIDE), device=device, dtype=torch.int64)
@@ -61,18 +60,7 @@ class LocalVerifyGraphs:
     def _target_probs(self, n: int):
         logits = self.target[: n * STRIDE]
         temps, top_ps = self.temps[:n], self.top_ps[:n]
-        if logits.shape[0] <= 128:
-            probs = self.top_p.fused_temp_top_p_softmax(logits, temps, top_ps, STRIDE)
-        else:
-            scaled = logits.float() / temps.repeat_interleave(STRIDE)[:, None]
-            thresholds = top_ps.repeat_interleave(STRIDE)
-            # Each tile stays in the split top-p kernel's shared-memory range.
-            for tile in range(0, logits.shape[0], 64):
-                self.top_p.top_p_mask(
-                    scaled[tile : tile + 64], thresholds[tile : tile + 64]
-                )
-            unit = scaled.new_ones((scaled.shape[0], 1))
-            probs = temperature_softmax(scaled, unit, batch_invariant=True)
+        probs = self.top_p(logits, temps, top_ps, STRIDE)
         return probs.view(n, STRIDE, VOCAB)
 
     def _verify(self, bs: int, n: int):

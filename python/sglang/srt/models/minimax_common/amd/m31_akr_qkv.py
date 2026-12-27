@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MiniMax M3.1 TP4 target QKV + index projection on gfx950 amd-kernels.
+"""MiniMax M3.1 TP4 target QKV + index projection on gfx950.
 
 Keep this MXFP8 path independent of the [128,128] block FP8 path. The GEMM
 and add+norm producer must agree on the code layout even for partial tiles.
@@ -51,28 +51,21 @@ def prepare(proj) -> bool:
         or not s.is_contiguous()
     ):
         return False
-    gemm = mono.gemm().linear
-
-    if not gemm.preshuffle_mxfp8_weight_(w, s):
-        raise ValueError("The MiniMax kernel rejected M3.1 MXFP8 QKV+index weights")
-    # Warm all selection buckets through the supported prefill budget before
-    # graph capture. The library deduplicates by shape, dtype and device.
-    gemm.warmup_mxfp8_gemm_weight(w, s, 32768, torch.bfloat16)
+    proj._m31_linear = mono.prepare("mxfp8_linear", w, s, max_rows=32768, inplace=True)
+    proj._m31_linear.warm_up()
     _report("packed and warmed")
     return True
 
 
 def project(proj, x):
-    gemm = mono.gemm().linear
-
-    w, s = proj.weight, proj.weight_scale_inv
-    if isinstance(x, AkrQkvInput):
-        _report("consuming fused Gemma norm codes")
-        return gemm.mxfp8_gemm_prequant(x.codes, x.scales, w, s, torch.bfloat16, x.rows)
-    if not isinstance(x, torch.Tensor) or x.dtype != torch.bfloat16:
+    if not isinstance(x, (AkrQkvInput, torch.Tensor)):
         raise ValueError("M3.1 MXFP8 QKV expects BF16 or its own packed codes")
-    _report("consuming BF16")
-    return gemm.mxfp8_linear(x, w, s, torch.bfloat16)
+    _report(
+        "consuming fused Gemma norm codes"
+        if isinstance(x, AkrQkvInput)
+        else "consuming BF16"
+    )
+    return proj._m31_linear(x)
 
 
 @dataclass(frozen=True)
@@ -100,16 +93,11 @@ class AkrQkvReadout(NormQuantReadout):
             and isinstance(norm, GemmaRMSNorm)
             and hidden_states.shape[0] > 0
         ):
-            add_rmsnorm = mono.norm().residual_norm.add_rmsnorm
-
-            if add_rmsnorm.add_rmsnorm_ok(hidden_states, residual, norm.weight):
-                q, scales, res = add_rmsnorm.gemma_add_rmsnorm_mxfp8_for(
-                    hidden_states,
-                    residual,
-                    norm.weight,
-                    norm.variance_epsilon,
-                    proj.weight,
-                )
+            result = proj._m31_linear.add_norm(
+                hidden_states, residual, norm.weight, norm.variance_epsilon
+            )
+            if result is not None:
+                q, scales, res = result
                 return AkrQkvInput(q, scales, hidden_states.shape[0]), res
         return super().update_and_read(
             update, hidden_states, residual, norm, quant_format, post_residual_addition
@@ -137,15 +125,12 @@ def gather_input(model, input_ids, batch):
         )
     ):
         return None
-    op = mono.comm(embeds.tp_size).vocab_norm
-    gemm = mono.gemm().linear
-    norm = model.layers[0].input_layernorm
-    tile = gemm.prequant_code_tile_rows(rows, 2560, 6144, torch.bfloat16)
-    codes, scales, residual = op.vocab_gather_gemma_mxfp8(
+    first = model.layers[0]
+    norm = first.input_layernorm
+    codes, scales, residual = gather.normalized(
         input_ids.reshape(-1).contiguous(),
-        gather,
         norm.weight,
         norm.variance_epsilon,
-        tile,
+        first.self_attn._fused_qkv_index._m31_linear,
     )
     return AkrQkvInput(codes, scales, rows), residual

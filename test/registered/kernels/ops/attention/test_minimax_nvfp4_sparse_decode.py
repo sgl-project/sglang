@@ -141,12 +141,11 @@ def test_gluon_decode_hands_o_proj_the_separate_quant_bytes(bs, out_quant):
 @pytest.mark.parametrize("rows", [8, 160, 264])
 def test_tp4_decode_uses_updated_page_on_replay(rows):
     """Both the fused merge and single-chunk kernels must follow the new page map."""
-    from sglang.kernels.ops.attention.minimax_sparse.decode.m31_sparse_adapter import (
-        SparseDecode,
-    )
+    from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
     from sglang.srt.plugins import load_plugins
 
     load_plugins()
+    attention = mono.prepare("sparse_attention", "cuda", Nvfp4Cache)
     # Two NVFP4 pages with K zero and V +1/-1 (E2M1 2/A with E4M3 scale 1).
     raw = torch.zeros((2, 18432), dtype=torch.uint8, device="cuda")
     raw[:, 8192:9216] = 0x38
@@ -167,7 +166,7 @@ def test_tp4_decode_uses_updated_page_on_replay(rows):
     top[:, :, 0] = 0
 
     def run():
-        step = SparseDecode(table, lengths, slots)
+        step = attention.decode(table, lengths, slots)
         return step.try_launch(q, k, v, top, "", None, None, None)
 
     run()
