@@ -192,7 +192,7 @@ export const PopularModels = ({
                     i === active ? "rgba(255, 255, 255, 0.92)" : "rgba(255, 255, 255, 0.55)",
                   transition: reduceMotion
                     ? "none"
-                    : "width 0.25s ease, background 0.25s ease",
+                    : "background 0.25s ease",
                 }}
               />
             </button>
@@ -475,7 +475,7 @@ export const PopularModels = ({
             className="sg-pop-track"
             style={{
               transform: `translateX(calc(${active} * (-100% - 24px) + var(--sg-pop-drag, 0px)))`,
-              transition: reduceMotion || instantTrack ? "none" : "transform 0.45s ease",
+              transition: reduceMotion || instantTrack ? "none" : "transform 0.3s cubic-bezier(0.32, 0.72, 0, 1)",
             }}
           >
             {models.map((m, i) => (isHero ? heroSlide(m, i) : compactSlide(m, i)))}

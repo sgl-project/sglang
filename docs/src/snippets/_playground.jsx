@@ -2924,7 +2924,7 @@ export const Playground = ({ config }) => {
   const closeSelect = () => {
     const key = openSelectKey;
     const menu = document.getElementById(`sg-pg-select-menu-${String(key).replace(/[^a-zA-Z0-9_-]/g, "-")}`);
-    closeWithExit(menu, 110, () => setOpenSelectKey((cur) => (cur === key ? null : cur)));
+    closeWithExit(menu, () => setOpenSelectKey((cur) => (cur === key ? null : cur)));
   };
   const syncSelectMenuLayout = (selectKey, optionCount) => {
     const trigger = selectTriggerRefs.current[selectKey];
@@ -3030,20 +3030,28 @@ export const Playground = ({ config }) => {
   const activeDialogRef = useRef(null);
   const [modalSwap, setModalSwap] = useState(false);
   // Plays the CSS exit on `el`, then commits the state change that unmounts it.
-  const closeWithExit = (el, ms, commit) => {
+  const closeWithExit = (el, commit) => {
     if (!el || !el.isConnected || scrollBehavior() === "instant") {
       commit();
       return;
     }
     if (el.dataset.closing) return;
-    el.dataset.closing = "true";
-    // Counts from the first painted frame, so a slow page still shows the exit.
-    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(commit, ms)));
+    const token = String(performance.now());
+    el.dataset.closing = token;
+    Promise.allSettled(el.getAnimations().map((a) => a.finished)).then(() => {
+      if (el.dataset.closing === token) commit();
+    });
+  };
+  const cancelExit = (el) => {
+    if (!el || !el.dataset.closing) return false;
+    delete el.dataset.closing;
+    return true;
   };
   const closeModal = () => {
-    closeWithExit(activeDialogRef.current, 150, () => setModal((cur) => (cur === modal ? null : cur)));
+    closeWithExit(activeDialogRef.current, () => setModal((cur) => (cur === modal ? null : cur)));
   };
   const openModal = (next, triggerEl) => {
+    if (modal === next && cancelExit(activeDialogRef.current)) return;
     setModalSwap(modal !== null);
     if (modal === null) {
       modalTriggerRef.current = triggerEl
@@ -3802,7 +3810,7 @@ export const Playground = ({ config }) => {
           disabled={isDisabled}
           title={opts.disabled ? (opts.disabledReason || "Not available") : ""}
           onClick={() => {
-            if (isOpen) closeSelect();
+            if (isOpen) cancelExit(document.getElementById(menuId)) || closeSelect();
             else openMenu();
           }}
           onKeyDown={(e) => {

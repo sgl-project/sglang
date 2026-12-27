@@ -82,13 +82,22 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   // Plays the menu's CSS exit, then unmounts it.
   const closeMobileSelect = () => {
     const menu = document.getElementById("sgc-dir-mobile-menu");
-    if (!menu || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    if (!menu || !menu.isConnected || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       setMobileSelectOpen(false);
       return;
     }
     if (menu.dataset.closing) return;
-    menu.dataset.closing = "true";
-    setTimeout(() => setMobileSelectOpen(false), 110);
+    const token = String(performance.now());
+    menu.dataset.closing = token;
+    Promise.allSettled(menu.getAnimations().map((a) => a.finished)).then(() => {
+      if (menu.dataset.closing === token) setMobileSelectOpen(false);
+    });
+  };
+  const cancelMobileSelectExit = () => {
+    const menu = document.getElementById("sgc-dir-mobile-menu");
+    if (!menu || !menu.dataset.closing) return false;
+    delete menu.dataset.closing;
+    return true;
   };
   const popoverTimerRef = useRef(null);
   const popoverStateRef = useRef(popoverState);
@@ -1403,7 +1412,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                   aria-activedescendant={mobileSelectOpen ? `sgc-dir-mobile-opt-${mobileSelectIdx}` : undefined}
                   aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}
                   onClick={() => {
-                    if (mobileSelectOpen) closeMobileSelect();
+                    if (mobileSelectOpen) cancelMobileSelectExit() || closeMobileSelect();
                     else openMobileMenu();
                   }}
                   onKeyDown={(e) => {
