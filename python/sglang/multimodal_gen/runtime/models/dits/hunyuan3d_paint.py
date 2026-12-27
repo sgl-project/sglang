@@ -13,8 +13,13 @@ from einops import rearrange
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context_or_none,
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
+    is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.models.dits.stable_diffusion import (
     BasicTransformerBlock,
@@ -31,30 +36,9 @@ from sglang.multimodal_gen.runtime.models.dits.stable_diffusion import (
 _FA3_MIN_SEQ_LEN = 4096
 
 
-@lru_cache(maxsize=1)
-def _get_forward_context_helpers():
-    try:
-        from sglang.multimodal_gen.runtime.managers.forward_context import (
-            get_forward_context_or_none,
-            request_allows_lossless,
-        )
-
-        return get_forward_context_or_none, request_allows_lossless
-    except Exception:
-        return None, None
-
-
 def _allow_fast_paint_attn() -> bool:
-    get_ctx, allows_lossless = _get_forward_context_helpers()
-    if get_ctx is None or allows_lossless is None:
-        return True
-    try:
-        ctx = get_ctx()
-        if ctx is None or ctx.forward_batch is None:
-            return True
-        return bool(allows_lossless())
-    except Exception:
-        return True
+    ctx = get_forward_context_or_none()
+    return ctx is None or ctx.forward_batch is None or request_allows_lossless()
 
 
 @lru_cache(maxsize=1)
@@ -63,7 +47,7 @@ def _get_sm90_fa3_fn():
         import sgl_fa3
 
         return sgl_fa3.flash_attn_with_kvcache
-    except Exception:
+    except (ImportError, OSError, AttributeError):
         return None
 
 
@@ -341,7 +325,11 @@ class Hunyuan3DPaintTransformerBlock(nn.Module):
                 hidden_states = hidden_states + a1(
                     normalized, attention_mask=attention_mask
                 )
-        elif attention_mask is None and not torch.is_grad_enabled() and normalized.is_cuda:
+        elif (
+            attention_mask is None
+            and not torch.is_grad_enabled()
+            and normalized.is_cuda
+        ):
             fused_a1 = self._get_fused_a1_weight()
             if fused_a1 is not None:
                 qkv1 = F.linear(normalized, fused_a1)
@@ -657,13 +645,7 @@ class Hunyuan3DPaintUNet(nn.Module, LayerwiseOffloadableModuleMixin):
     def learned_text_clip_gen(self) -> torch.Tensor:
         return self.unet.learned_text_clip_gen
 
-    def _is_layerwise_offloaded(self) -> bool:
-        manager = getattr(self, "_layerwise_offload_manager", None)
-        return manager is not None and getattr(manager, "enabled", True)
-
     def _ensure_channels_last(self, device: torch.device) -> None:
-        if device.type != "cuda" or self._is_layerwise_offloaded():
-            return
         ptrs = (
             self.unet.conv_in.weight.data_ptr(),
             self.unet_dual.conv_in.weight.data_ptr(),
@@ -753,9 +735,7 @@ class Hunyuan3DPaintUNet(nn.Module, LayerwiseOffloadableModuleMixin):
         camera_gen = rearrange(
             camera_info_gen + self.max_num_ref_images, "b n -> (b n)"
         )
-        encoder_gen = encoder_hidden_states.unsqueeze(1).repeat(
-            1, num_generated, 1, 1
-        )
+        encoder_gen = encoder_hidden_states.unsqueeze(1).repeat(1, num_generated, 1, 1)
         encoder_gen = rearrange(encoder_gen, "b n l c -> (b n) l c")
 
         cond_parts: list[torch.Tensor] = []
@@ -826,7 +806,7 @@ class Hunyuan3DPaintUNet(nn.Module, LayerwiseOffloadableModuleMixin):
         use_fast_cuda = (
             sample.is_cuda
             and not torch.is_grad_enabled()
-            and not self._is_layerwise_offloaded()
+            and not is_layerwise_offloaded_module(self)
         )
         if use_fast_cuda:
             self._ensure_channels_last(sample.device)

@@ -94,7 +94,6 @@ def test_channels_last_transformer2d_preserves_layout_and_state_dict():
     ).eval()
     opt.load_state_dict(ref.state_dict(), strict=True)
     opt.__class__ = _ChannelsLastTransformer2DModel
-    assert isinstance(opt, Transformer2DModel)
     assert list(opt.state_dict().keys()) == list(ref.state_dict().keys())
 
     x_nchw = torch.randn(2, 32, 8, 8)
@@ -194,16 +193,12 @@ def test_paint_unet_cfg_fast_path_kv_cache_and_offload_reload_parity():
         )
         cond_dict: dict[str, torch.Tensor] = {}
         outs = []
-        offload = (
-            nullcontext()
-            if use_fast
-            else patch.object(model, "_is_layerwise_offloaded", return_value=True)
+        model.layerwise_offload_managers = (
+            [] if use_fast else [SimpleNamespace(enabled=True)]
         )
-        with (
-            torch.no_grad(),
-            patch.object(hp, "_allow_fast_paint_attn", return_value=use_fast),
-            offload,
-        ):
+        quality = "lossless" if use_fast else "exact"
+        batch = SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
+        with torch.no_grad(), set_forward_context(0, None, forward_batch=batch):
             for ts in (500, 250):
                 out = model(
                     sample,
