@@ -34,7 +34,7 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig  # noqa: E402
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput  # noqa: E402
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
-from sglang.srt.mem_cache import kv_pool_setup  # noqa: E402
+from sglang.srt.mem_cache import kv_cache_configurator  # noqa: E402
 from sglang.srt.mem_cache.kv_cache_configurator import (  # noqa: E402
     KVCacheConfigResult,
     KVCacheConfigurator,
@@ -282,7 +282,7 @@ class TestRunnerRuntimeConstruction(CustomTestCase):
                 runner.max_running_requests,
             )
         )
-        result = kv_pool_setup.allocate_runner_memory_pool(
+        result = kv_cache_configurator.allocate_runner_memory_pool(
             runner, configurator=SimpleNamespace(configure=lambda **kwargs: pools)
         )
         ModelRunner.bind_memory_pool(runner, result)
@@ -315,9 +315,13 @@ class TestRunnerRuntimeConstruction(CustomTestCase):
                 runner.model_config.hf_config = KimiLinearConfig()
                 runner.server_args = SimpleNamespace(enable_scala=enable_scala)
                 with patch.object(
-                    kv_pool_setup, "is_post_capture_kv_active", return_value=False
+                    kv_cache_configurator,
+                    "is_post_capture_kv_active",
+                    return_value=False,
                 ):
-                    configurator = kv_pool_setup.build_kv_cache_configurator(runner)
+                    configurator = kv_cache_configurator.build_kv_cache_configurator(
+                        runner
+                    )
                 self.assertIs(type(configurator), configurator_cls)
                 self.assertIs(
                     configurator.mambaish_config, runner.model_config.hf_config
