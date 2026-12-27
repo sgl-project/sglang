@@ -284,12 +284,7 @@ class LTX2AVDecodingStage(DecodingStage):
                             {} if on_frames is None else {"on_frames": on_frames}
                         )
                         with use_vae_decode_quality(
-                            vae,
-                            getattr(
-                                getattr(batch, "sampling_params", None),
-                                "quality",
-                                getattr(batch, "quality", "lossless"),
-                            ),
+                            vae, getattr(batch, "quality", "lossless")
                         ):
                             decode_output = vae.decode(latents, **decode_kwargs)
 

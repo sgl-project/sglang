@@ -1595,6 +1595,7 @@ class LTX2VideoDecoder3d(nn.Module):
         self.patch_size_t = patch_size_t
         self.out_channels = out_channels * patch_size**2
         self.is_causal = is_causal
+        self._conv_out_padded_weight_cache = None
 
         if upsample_type is None:
             upsample_type = ("spatiotemporal",) * len(block_out_channels)
@@ -1764,7 +1765,7 @@ class LTX2VideoDecoder3d(nn.Module):
                     c_out_orig = w.shape[0]
                     c_out_pad = ((c_out_orig + 63) // 64) * 64
                     w_sig = (w.data_ptr(), w._version, w.dtype, w.device, c_out_pad)
-                    cached = getattr(self, "_conv_out_padded_weight_cache", None)
+                    cached = self._conv_out_padded_weight_cache
                     if cached is None or cached[0] != w_sig:
                         w_pad = torch.empty(
                             (c_out_pad, *w.shape[1:]),

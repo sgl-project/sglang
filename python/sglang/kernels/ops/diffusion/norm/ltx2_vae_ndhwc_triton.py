@@ -250,6 +250,17 @@ def _upsample3d_residual_ndhwc_kernel(
                     tl.store(out_ptr + out_base + c_offs, val, mask=c_mask)
 
 
+def _can_use_ndhwc(x: torch.Tensor) -> bool:
+    return (
+        x.is_cuda
+        and torch.version.hip is None
+        and not torch.compiler.is_compiling()
+        and not (torch.is_grad_enabled() and x.requires_grad)
+        and x.dtype in _SUPPORTED_DTYPES
+        and _is_channels_last_3d_dense(x)
+    )
+
+
 def can_use_pad3d_ndhwc(
     x: torch.Tensor,
     left: int,
@@ -257,25 +268,12 @@ def can_use_pad3d_ndhwc(
     pad_h: int,
     pad_w: int,
 ) -> bool:
-    if not (
-        isinstance(x, torch.Tensor)
-        and x.is_cuda
-        and torch.version.hip is None
-        and not torch.compiler.is_compiling()
-        and not (torch.is_grad_enabled() and x.requires_grad)
-        and x.dtype in _SUPPORTED_DTYPES
-        and _is_channels_last_3d_dense(x)
-    ):
+    if not _can_use_ndhwc(x):
         return False
-    _, _, t, h, w = x.shape
-    if left < 0 or right < 0 or pad_h < 0 or pad_w < 0:
-        return False
-    if t <= 0 or h <= 0 or w <= 0:
-        return False
-    # Reflection pad requires pad < dim (matching PyTorch reflection_pad3d).
-    if (pad_h > 0 and pad_h >= h) or (pad_w > 0 and pad_w >= w):
-        return False
-    return True
+    # Reflection padding is smaller than the spatial extent on each axis.
+    return (
+        left >= 0 and right >= 0 and 0 <= pad_h < x.shape[3] and 0 <= pad_w < x.shape[4]
+    )
 
 
 def pad3d_ndhwc_replicate_reflect(
@@ -427,15 +425,7 @@ def can_use_upsample3d_residual_ndhwc(
     upscale_factor: int,
     trim_start: int,
 ) -> bool:
-    if not (
-        isinstance(conv_out, torch.Tensor)
-        and conv_out.is_cuda
-        and torch.version.hip is None
-        and not torch.compiler.is_compiling()
-        and not (torch.is_grad_enabled() and conv_out.requires_grad)
-        and conv_out.dtype in _SUPPORTED_DTYPES
-        and _is_channels_last_3d_dense(conv_out)
-    ):
+    if not _can_use_ndhwc(conv_out):
         return False
     st, sh, sw = stride
     stride_prod = st * sh * sw
@@ -447,9 +437,7 @@ def can_use_upsample3d_residual_ndhwc(
         return False
     if residual_in is not None:
         if not (
-            isinstance(residual_in, torch.Tensor)
-            and residual_in.is_cuda
-            and residual_in.device == conv_out.device
+            residual_in.device == conv_out.device
             and residual_in.dtype == conv_out.dtype
             and not (torch.is_grad_enabled() and residual_in.requires_grad)
             and _is_channels_last_3d_dense(residual_in)
