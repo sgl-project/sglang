@@ -50,23 +50,39 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
+# TP4 gathers up to the 8 MB push slot (m * n * 2 bytes), across SM100/SM103/SM107.
+TP4_MAX_TOKENS = 1024
+
+
+def _is_sm10x_arch() -> bool:
+    arch = current_arch()
+    return arch.is_sm(10, 0) or arch.is_sm(10, 3) or arch.is_sm(10, 7)
+
+
 def gemm_ag_supported(
-    comm: Optional[WorkspaceLease], x: torch.Tensor, weight: torch.Tensor
+    comm: Optional[WorkspaceLease],
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    pooler: bool = False,
 ) -> bool:
+    """``pooler`` selects the pre-expert projection's rule across SM100/103/107, where TP4
+    gathers up to TP4_MAX_TOKENS. The unpooler keeps its SM103 / SM100-TP8 rules."""
     if comm is None or not comm.has_multicast or comm.world_size < 2:
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
         return False
     m, k = x.shape
     n = weight.shape[0]
+    pooler_arch = pooler and _is_sm10x_arch()
+    max_tokens = TP4_MAX_TOKENS if pooler_arch and comm.world_size == 4 else MAX_TOKENS
     return (
-        1 <= m <= MAX_TOKENS
+        1 <= m <= max_tokens
         and (
             m <= SMALL_PROJECTION_MAX_TOKENS
             or (
                 comm.world_size in (4, 8)
                 and n in (4096, 8192)
-                and current_arch().is_sm(10, 3)
+                and (current_arch().is_sm(10, 3) or pooler_arch)
             )
             or (
                 comm.world_size in (4, 8)
@@ -85,6 +101,20 @@ def gemm_ag_supported(
         and n % (comm.world_size * _VEC) == 0
         and m * n * 2 <= comm.request.push_slot_bytes
         and weight.is_contiguous()
+    )
+
+
+def all_gather_supported(
+    comm: Optional[WorkspaceLease], num_tokens: int, hidden_size: int
+) -> bool:
+    """Whether :func:`all_gather` can gather ``num_tokens`` bf16 rows of ``hidden_size``."""
+    return (
+        comm is not None
+        and comm.has_multicast
+        and comm.world_size >= 2
+        and 1 <= num_tokens <= MAX_TOKENS
+        and hidden_size % (comm.world_size * _VEC) == 0
+        and num_tokens * hidden_size * 2 <= comm.request.push_slot_bytes
     )
 
 
