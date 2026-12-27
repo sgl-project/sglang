@@ -99,7 +99,8 @@ renders the model:
      is present, and the server's `--tool-call-parser` (whereas checkpoint
      template discovery and `--hf-chat-template-name` live in
      `TemplateManager.load_chat_template`, and `--reasoning-parser` configures
-     response-template continuation checks and legacy reasoning prefix policies).
+     response-template continuation checks and fail-closed legacy reasoning
+     declines).
      If the deployment depends on a parser override, set `tool_call_parser` or
      `reasoning_parser` in the fixture and mirror Python's precedence in
      `select_chat_formatter` (`ChatFormatterOptions` carries `tool_call_parser`,

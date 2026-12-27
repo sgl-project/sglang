@@ -225,7 +225,7 @@ impl LegacyFormatter {
         add_generation_prompt: bool,
         enable_thinking: Option<&Value>,
     ) -> Result<String, TemplateError> {
-        self.check_enable_thinking_suffix(continuing, enable_thinking)?;
+        self.check_reasoning_prefix(continuing, add_generation_prompt, enable_thinking)?;
         if !continuing && add_generation_prompt {
             messages.push((self.spec.roles.1.clone(), String::new()));
         }
@@ -236,14 +236,17 @@ impl LegacyFormatter {
         Ok(prompt)
     }
 
-    fn check_enable_thinking_suffix(
+    fn check_reasoning_prefix(
         &self,
         continuing: bool,
+        add_generation_prompt: bool,
         enable_thinking: Option<&Value>,
     ) -> Result<(), TemplateError> {
         if !continuing
-            && self.spec.has_enable_thinking_suffix
-            && enable_thinking.is_some_and(|value| !value.is_null())
+            && add_generation_prompt
+            && (self.has_reasoning_parser
+                || (self.spec.has_enable_thinking_suffix
+                    && enable_thinking.is_some_and(|value| !value.is_null())))
         {
             return Err(TemplateError::NeedsRenderFallback {
                 message: "the Python legacy reasoning prefix".into(),
@@ -1766,5 +1769,10 @@ mod tests {
                     if message.contains("legacy reasoning prefix")
             ));
         }
+        assert!(matches!(
+            r1_fmt.render_prompt(&typed_user),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message.contains("legacy reasoning prefix")
+        ));
     }
 }
