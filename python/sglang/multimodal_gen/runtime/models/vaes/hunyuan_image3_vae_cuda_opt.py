@@ -512,12 +512,12 @@ def winograd_conv3d_sympad(
         or conv.padding != (1, 1, 1)
         or conv.dilation != (1, 1, 1)
         or conv.groups != 1
-        or getattr(conv, "padding_mode", "zeros") != "zeros"
+        or conv.padding_mode != "zeros"
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
     if residual is not None and (
-        residual.shape != (1, conv.out_channels, x.size(2), x.size(3), x.size(4))
+        residual.shape != (1, conv.out_channels, *x.shape[2:])
         or residual.dtype != x.dtype
         or not residual.is_contiguous(memory_format=torch.channels_last_3d)
     ):
