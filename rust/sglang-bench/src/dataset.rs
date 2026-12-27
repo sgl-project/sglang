@@ -200,7 +200,9 @@ fn sample_sharegpt(
         if prompt_len < 2 || output_len < 2 {
             continue;
         }
+        // Python's `if context_len` treats 0 as unset (no context limit).
         if let Some(context_len) = args.sharegpt_context_len
+            && context_len > 0
             && prompt_len + output_len > context_len
         {
             continue;
@@ -376,5 +378,52 @@ mod tests {
         std::fs::write(&path, b"[]").unwrap();
         assert!(load_sharegpt_pairs(&path, &mut StdRng::seed_from_u64(1)).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A ShareGPT context limit prunes rows longer than it; `0` is Python's
+    /// unset (falsy) limit, not "drop everything", which left no rows at all.
+    #[test]
+    fn sharegpt_context_len_zero_means_no_limit() {
+        let mut config: serde_json::Value = serde_json::from_str(
+            r#"{
+                "model": {
+                    "type": "WordLevel",
+                    "vocab": {"<unk>": 0, "this": 1, "is": 2, "a": 3, "prompt": 4,
+                              "ok": 5, "answer": 6},
+                    "unk_token": "<unk>"
+                },
+                "pre_tokenizer": {"type": "Whitespace"}
+            }"#,
+        )
+        .unwrap();
+        tokenizers::canonicalize_value(&mut config).unwrap();
+        let tokenizer = tokenizers::from_json(&serde_json::to_string(&config).unwrap()).unwrap();
+        let corpus = std::env::temp_dir().join(format!(
+            "sgl-bench-sharegpt-context-{}.json",
+            std::process::id()
+        ));
+        // The prompt is 4 tokens and the fixed output 4: total 8.
+        std::fs::write(
+            &corpus,
+            serde_json::to_vec(&serde_json::json!([
+                {"conversations": [{"value": "this is a prompt"}, {"value": "ok answer"}]}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let rows = |context_len| {
+            let args = Args {
+                dataset_name: DatasetName::Sharegpt,
+                num_prompts: 1,
+                sharegpt_output_len: Some(4),
+                sharegpt_context_len: context_len,
+                ..Default::default()
+            };
+            sample_sharegpt(&args, &tokenizer, &corpus, &mut StdRng::seed_from_u64(3)).unwrap()
+        };
+        assert_eq!(rows(Some(0)).len(), 1, "0 is no limit");
+        assert_eq!(rows(Some(8)).len(), 1, "the limit is inclusive");
+        assert!(rows(Some(7)).is_empty(), "a row above the limit is pruned");
+        std::fs::remove_file(&corpus).unwrap();
     }
 }
