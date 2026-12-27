@@ -112,17 +112,9 @@ if _HAS_TRITON:
             .to(tl.int32)
         )
 
-        # Coalesced Y stores for row h0 and row h1
-        y0 = tl.clamp(
-            ((16829 * r0 + 33039 * g0 + 6416 * b0 + 32768) >> 16) + 16,
-            16,
-            235,
-        ).to(tl.uint8)
-        y1 = tl.clamp(
-            ((16829 * r1 + 33039 * g1 + 6416 * b1 + 32768) >> 16) + 16,
-            16,
-            235,
-        ).to(tl.uint8)
+        # For uint8 RGB these coefficients bound Y to [16, 235] and U/V to [16, 240].
+        y0 = (((16829 * r0 + 33039 * g0 + 6416 * b0 + 32768) >> 16) + 16).to(tl.uint8)
+        y1 = (((16829 * r1 + 33039 * g1 + 6416 * b1 + 32768) >> 16) + 16).to(tl.uint8)
 
         out_frame = out_ptr + t * frame_bytes
         tl.store(out_frame + h0 * W + w_offs, y0, mask=w_mask)
@@ -140,16 +132,8 @@ if _HAS_TRITON:
         g4 = g_even + g_odd
         b4 = b_even + b_odd
 
-        u = tl.clamp(
-            ((-9714 * r4 - 19070 * g4 + 28784 * b4 + 131072) >> 18) + 128,
-            16,
-            240,
-        ).to(tl.uint8)
-        v = tl.clamp(
-            ((28784 * r4 - 24103 * g4 - 4681 * b4 + 131072) >> 18) + 128,
-            16,
-            240,
-        ).to(tl.uint8)
+        u = (((-9714 * r4 - 19070 * g4 + 28784 * b4 + 131072) >> 18) + 128).to(tl.uint8)
+        v = (((28784 * r4 - 24103 * g4 - 4681 * b4 + 131072) >> 18) + 128).to(tl.uint8)
 
         uv_w = bw * BLOCK_HALF_W + tl.arange(0, BLOCK_HALF_W).to(tl.int64)
         uv_mask = uv_w < half_w
@@ -208,24 +192,12 @@ def rgb_to_yuv420p_uint8(frames: torch.Tensor) -> torch.Tensor:
     # Pure PyTorch fallback (CPU / non-Triton devices) — bit-exact to Triton kernel.
     rgb = (frames.float() * 255.0).clamp_(0.0, 255.0).to(torch.uint8).to(torch.int32)
     r, g, b = rgb[0], rgb[1], rgb[2]
-    y = (
-        (((16829 * r + 33039 * g + 6416 * b + 32768) >> 16) + 16)
-        .clamp_(16, 235)
-        .to(torch.uint8)
-    )
+    y = (((16829 * r + 33039 * g + 6416 * b + 32768) >> 16) + 16).to(torch.uint8)
     r4 = r.view(num_frames, half_h, 2, half_w, 2).sum(dim=(2, 4))
     g4 = g.view(num_frames, half_h, 2, half_w, 2).sum(dim=(2, 4))
     b4 = b.view(num_frames, half_h, 2, half_w, 2).sum(dim=(2, 4))
-    u = (
-        (((-9714 * r4 - 19070 * g4 + 28784 * b4 + 131072) >> 18) + 128)
-        .clamp_(16, 240)
-        .to(torch.uint8)
-    )
-    v = (
-        (((28784 * r4 - 24103 * g4 - 4681 * b4 + 131072) >> 18) + 128)
-        .clamp_(16, 240)
-        .to(torch.uint8)
-    )
+    u = (((-9714 * r4 - 19070 * g4 + 28784 * b4 + 131072) >> 18) + 128).to(torch.uint8)
+    v = (((28784 * r4 - 24103 * g4 - 4681 * b4 + 131072) >> 18) + 128).to(torch.uint8)
     out[:, :y_plane] = y.reshape(num_frames, y_plane)
     out[:, y_plane : y_plane + uv_plane] = u.reshape(num_frames, uv_plane)
     out[:, y_plane + uv_plane :] = v.reshape(num_frames, uv_plane)
