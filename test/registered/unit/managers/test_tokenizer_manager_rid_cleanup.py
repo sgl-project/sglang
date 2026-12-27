@@ -2741,11 +2741,12 @@ class TestLoRARequestLifecycle(CustomTestCase):
             with self.subTest(status_code=status_code):
                 asyncio.run(drive(status_code, expected_exception))
 
-    async def _drive_parallel_request(self, fail_second_warmup=False):
+    async def _drive_parallel_request(self, fail_second_warmup=False, stream=False):
         tm = _make_tm_for_generate(self, enable_lora=True)
         obj = GenerateReqInput(
             text=["first", "second"],
             lora_path="adapter",
+            stream=stream,
             sampling_params={"n": 2, "max_new_tokens": 4},
         )
         tm._tokenize_one_request = AsyncMock(
@@ -2772,6 +2773,9 @@ class TestLoRARequestLifecycle(CustomTestCase):
                 warmup = await asyncio.wait_for(sent.get(), timeout=1)
                 self.assertEqual(warmup.lora_id, "adapter")
                 self.assertEqual(warmup.sampling_params.max_new_tokens, 0)
+                state = tm.rid_to_state[warmup.rid]
+                self.assertFalse(state.obj.stream)
+                self.assertIs(warmup.time_stats, state.time_stats)
                 reason = None
                 if fail_second_warmup and i == 1:
                     reason = {
@@ -2813,7 +2817,11 @@ class TestLoRARequestLifecycle(CustomTestCase):
 
     def test_second_parallel_warmup_failure_releases_all_references(self):
         """A failed warmup must return references even after earlier warmups finish."""
-        asyncio.run(self._drive_parallel_request(fail_second_warmup=True))
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                asyncio.run(
+                    self._drive_parallel_request(fail_second_warmup=True, stream=stream)
+                )
 
     async def _drive_parallel_lora_failure(self, mode, pickle_ipc, fail_at=1):
         tm = _make_tm_for_generate(self, enable_lora=True)

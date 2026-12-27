@@ -4268,8 +4268,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
                 tokenized_obj.sampling_params.max_new_tokens = 0
                 tokenized_obj.stream = False
+                tmp_obj.stream = False
                 self._init_req_state(tmp_obj)
                 state = self.rid_to_state[tmp_obj.rid]
+                tokenized_obj.time_stats = state.time_stats
                 request_states[tmp_obj.rid] = state
                 # The prompt goes out first as this warmup: its first initial
                 # request's unsent count moves to the warmup and ends when the
