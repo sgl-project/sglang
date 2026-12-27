@@ -1126,7 +1126,9 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
 
         source_weight = embedding.weight
         self._use_head_sharding = False
-        self.total_ngram_heads = (len(head_bounds) - 1) if head_bounds is not None else 0
+        self.total_ngram_heads = (
+            (len(head_bounds) - 1) if head_bounds is not None else 0
+        )
         self.local_ngram_heads = self.total_ngram_heads
         self.head_shard_start = 0
         self.head_shard_end = self.total_ngram_heads
@@ -1616,7 +1618,7 @@ class Qwen4ExpPLELayer(nn.Module):
         offloaded_embedding = self.ple_embedding.ngram_embedding
         embed_dim = (
             offloaded_embedding.local_ngram_heads * offloaded_embedding.embedding_dim
-            if getattr(offloaded_embedding, "_use_head_sharding", False)
+            if offloaded_embedding._use_head_sharding
             and not get_attn_tp_context().input_scattered
             else self.ple_embed_dim
         )
@@ -1672,7 +1674,7 @@ class Qwen4ExpPLELayer(nn.Module):
         offloaded_embedding = self.ple_embedding.ngram_embedding
         local_heads = (
             offloaded_embedding.local_ngram_heads
-            if getattr(offloaded_embedding, "_use_head_sharding", False)
+            if offloaded_embedding._use_head_sharding
             and not get_attn_tp_context().input_scattered
             else self.ple_embedding.ngram_heads
         )
