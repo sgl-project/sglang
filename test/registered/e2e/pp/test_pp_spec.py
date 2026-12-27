@@ -1,8 +1,3 @@
-"""
-Usage:
-python3 -m unittest test_pp_spec.TestPPSpecConsistency.test_pp_matches_non_pp
-"""
-
 import os
 import unittest
 from types import SimpleNamespace
@@ -25,8 +20,7 @@ from sglang.test.test_utils import (
 
 register_cuda_ci(est_time=441, stage="extra-b", runner_config="4-gpu-h100")
 
-# topk=1 chains and a topk=2 tree: the relayed topology is constant for the
-# former and data-dependent for the latter, so both shapes are covered.
+# chain (topk=1) has fixed topology; tree (topk=2) has data-dependent topology.
 SPEC_SHAPES = {
     "chain": ("2", "1", "3"),  # num_steps, eagle_topk, num_draft_tokens
     "tree": ("2", "2", "4"),
@@ -34,14 +28,6 @@ SPEC_SHAPES = {
 
 
 class TestPPSpecConsistency(CustomTestCase):
-    """PP x speculative decoding must match plain speculative decoding.
-
-    Every PP stage rebuilds the verify tree from state relayed by the last
-    stage, so a mis-sized proxy buffer or a mis-rebuilt tree shows up as an
-    accuracy drop or as speculation that never gets accepted -- not as a
-    crash. Pin both.
-    """
-
     model = DEFAULT_TARGET_MODEL_EAGLE
     max_tokens = 512
 
@@ -108,9 +94,7 @@ class TestPPSpecConsistency(CustomTestCase):
                 f"no-PP: {base_score:.2%}, PP2: {pp_score:.2%}"
             ),
         )
-        # A relay that loses the drafted tree still produces correct output --
-        # the bonus token is force-accepted and the rest is rejected -- so
-        # accuracy alone cannot tell drafting from a no-op. Acceptance can.
+        # Accuracy alone passes if drafting degenerates to bonus-only; check acceptance too.
         self.assertGreaterEqual(
             pp_accept,
             base_accept - 0.2,
@@ -128,8 +112,7 @@ class TestPPSpecConsistency(CustomTestCase):
 
 
 class TestPPSpecHybridConsistency(TestPPSpecConsistency):
-    """Hybrid GDN target with its own MTP head: every non-last stage must commit
-    the accepted recurrent state, or accuracy drops while acceptance looks normal."""
+    """Hybrid GDN + MTP: verifies non-last stages commit accepted recurrent state."""
 
     model = try_cached_model(DEFAULT_HYBRID_GDN_SMALL_MODEL_NAME_FOR_TEST)
     max_tokens = 2048
@@ -159,16 +142,10 @@ class TestPPSpecHybridConsistency(TestPPSpecConsistency):
 
 
 class TestPPSpecGate(CustomTestCase):
-    """The gate is off by default, and the combinations the relay cannot
-    reproduce identically on every stage are rejected rather than silently
-    mis-rebuilt."""
-
     def _server_args(self, **overrides):
         from sglang.srt.server_args import ServerArgs
         from sglang.test.mock_model.utils import MOCK_MODEL_PATH
 
-        # Argument validation only reads the config, so the small mock model
-        # keeps these cases off the GPU entirely.
         args = dict(
             model_path=MOCK_MODEL_PATH,
             pp_size=2,
@@ -181,8 +158,7 @@ class TestPPSpecGate(CustomTestCase):
         )
         args.update(overrides)
         server_args = ServerArgs(**args)
-        # check_server_args reads resolution-filled fields (served_model_name,
-        # chunked_prefill_size); the bare constructor leaves them None.
+        # Populate resolved fields required by check_server_args.
         server_args.resolve_once()
         return server_args
 
@@ -195,24 +171,16 @@ class TestPPSpecGate(CustomTestCase):
         os.environ["SGLANG_ENABLE_PP_SPEC"] = "1"
         try:
             self._server_args().check_server_args()
-            # DP attention partitions the batch per DP rank, so the stages
-            # would no longer rebuild the same verify tree.
             with self.assertRaises(AssertionError):
                 self._server_args(tp_size=2, attn_dp_size=2).check_server_args()
-            # Adaptive spec changes num_draft_tokens at runtime, which the
-            # relay slices results with.
             with self.assertRaises(AssertionError):
                 self._server_args(
                     speculative_adaptive=True, speculative_num_steps=3
                 ).check_server_args()
-            # The relay carries an EAGLE-shaped tree; other algorithms would
-            # be mis-rebuilt on the non-last stages.
             with self.assertRaises(AssertionError):
                 self._server_args(
                     speculative_algorithm="NGRAM", speculative_draft_model_path=None
                 ).check_server_args()
-            # PD prefill needs the RelayPayload draft fields the gated flow
-            # does not carry.
             with self.assertRaises(AssertionError):
                 self._server_args(disaggregation_mode="prefill").check_server_args()
         finally:

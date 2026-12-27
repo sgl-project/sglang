@@ -19,12 +19,6 @@ GSM8K_BASELINE_ACCURACY = 0.93
 
 
 class _Qwen3MoePPCompatMixin:
-    """Launch a Qwen3 MoE server combining PP with another parallel strategy and
-    check GSM8K accuracy. Concrete subclasses set ``parallel_args`` (and
-    optionally ``server_env``); this mixin is not a TestCase so it is never
-    collected on its own.
-    """
-
     model = QWEN3_MOE_MODEL_PATH
     parallel_args: list = []
     server_env = None
@@ -75,8 +69,6 @@ class _Qwen3MoePPCompatMixin:
 
 
 class TestQwen3MoePPxCP(_Qwen3MoePPCompatMixin, CustomTestCase):
-    """PP x CP: pp_size=2 x attn_cp_size=2 (tp_size=2, moe_dp_size=1)."""
-
     parallel_args = [
         "--tp-size",
         "2",
@@ -93,8 +85,6 @@ class TestQwen3MoePPxCP(_Qwen3MoePPCompatMixin, CustomTestCase):
 
 
 class TestQwen3MoePPxDP(_Qwen3MoePPCompatMixin, CustomTestCase):
-    """PP x DP: pp_size=2 x attn_dp_size=2 (tp_size=2)."""
-
     parallel_args = [
         "--tp-size",
         "2",

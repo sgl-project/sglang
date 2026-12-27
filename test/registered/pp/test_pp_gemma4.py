@@ -14,7 +14,6 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-# tp=1 pp=2 -- two GPUs.
 register_cuda_ci(est_time=202, stage="nightly", runner_config="2-gpu-large")
 
 
@@ -23,14 +22,6 @@ register_cuda_ci(est_time=202, stage="nightly", runner_config="2-gpu-large")
     "Gemma4 PP not yet validated on AMD",
 )
 class TestGemma4PPAccuracy(unittest.TestCase):
-    """End-to-end PP=2 accuracy gate for Gemma4 multimodal.
-
-    Gemma4 has full-attention layers with head_dim=512 (FA's max is 256), so
-    sglang auto-selects the triton attention backend; no manual flag needed.
-    The 26B BF16 model splits to ~26 GB per stage under PP=2, well within an
-    H100's 80 GB.
-    """
-
     @classmethod
     def setUpClass(cls):
         cls.model = DEFAULT_MODEL_NAME_FOR_TEST_GEMMA4_PP
@@ -54,9 +45,7 @@ class TestGemma4PPAccuracy(unittest.TestCase):
         terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
-        # Gemma4 is instruction-tuned and doesn't follow few-shot completion
-        # prompts well — use the chat API (default in run_eval), which scores
-        # ~0.98 on this model vs ~0.44 with api="completion".
+        # Use run_eval's default chat API; instruction-tuned Gemma4 scores ~0.44 on completion.
         args = SimpleNamespace(
             base_url=self.base_url,
             model=self.model,
@@ -67,9 +56,7 @@ class TestGemma4PPAccuracy(unittest.TestCase):
         metrics = run_eval(args)
         print(f"{metrics=}")
 
-        # Chat-API baseline ~0.98; gate well below to absorb sample-noise
-        # without missing a real PP-routing regression (pre-PP-fix the model
-        # produced garbage outputs scoring ≈ 0).
+        # Chat baseline ~0.98; 0.90 absorbs sample noise while catching broken PP routing.
         self.assertGreaterEqual(metrics["score"], 0.90)
         # Wait a little bit so that the memory check happens.
         time.sleep(4)
@@ -80,14 +67,6 @@ class TestGemma4PPAccuracy(unittest.TestCase):
     "Gemma4 PP not yet validated on AMD",
 )
 class TestGemma4PLEPPAccuracy(unittest.TestCase):
-    """PP=2 coverage for Gemma4 PLE variants (per_layer_inputs proxy path).
-
-    26B-A4B has ``hidden_size_per_layer_input=0`` so the default Gemma4 PP
-    test never crosses the PLE branch.  Cuda graph + PLE corrupts outputs
-    (the runner's hardcoded ``{hidden_states, residual}`` PP-proxy schema
-    drops ``per_layer_inputs``), so this test pins the eager configuration.
-    """
-
     @classmethod
     def setUpClass(cls):
         cls.model = DEFAULT_MODEL_NAME_FOR_TEST_GEMMA4_PLE_PP
@@ -103,7 +82,7 @@ class TestGemma4PLEPPAccuracy(unittest.TestCase):
                 2,
                 "--trust-remote-code",
                 "--enable-multimodal",
-                # Required for PLE under PP — see Gemma4TextModel guard.
+                # CUDA graph PP proxy omits per_layer_inputs; PLE requires eager mode.
                 "--cuda-graph-backend-decode",
                 "disabled",
                 "--cuda-graph-backend-prefill",
@@ -116,8 +95,7 @@ class TestGemma4PLEPPAccuracy(unittest.TestCase):
         terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
-        # Eager-path baseline ~0.92; gate 0.80 catches PLE breakage
-        # (corruption collapses score to ~0).
+        # Eager baseline ~0.92.
         args = SimpleNamespace(
             base_url=self.base_url,
             model=self.model,

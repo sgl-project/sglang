@@ -1,10 +1,3 @@
-"""A step's processing releases what its forward used (in the unified pool, the
-pages pending on it), so the host must have seen that forward end by then: a
-pipeline stage's received or skipped output, whose completion must be ordered
-after the local forward's done event (neither the scheduler's current stream nor
-the received outputs follow it), and a prebuilt step's inner idle forward.
-"""
-
 import contextlib
 import functools
 import time
@@ -53,7 +46,6 @@ class _Event:
 
     def record(self, stream=None):
         self.stream = stream
-        # What the stream had waited when the event was recorded.
         self.after = list(stream.waited)
 
 
@@ -144,9 +136,7 @@ class TestSkippedOutputRetirement(CustomTestCase):
         self.assertIs(result.unified_forward_done, unified_forward_done)
         self.assertIsNot(completion.stream, stage.device_module.current)
         self.assertEqual(completion.after, [forward_done])
-        # The scheduler's own stream takes no dependency on the forward.
         self.assertEqual(stage.device_module.current.waited, [])
-        # One side stream serves every skipped output.
         _, _, again = stage._pp_make_skip_output_result(_batch(), meta)
         self.assertIs(again.stream, completion.stream)
         self.assertEqual(len(stage.device_module.made), 1)
@@ -227,10 +217,8 @@ def _local_stage(is_last_rank):
     stage.copy_stream = copy_stream
     stage.copy_stream_ctx = stage.device_module.stream(copy_stream)
     stage.schedule_stream = _Stream("schedule")
-    # SGLANG_PP_COMM_OVERLAP off: PP comm runs on the current stream.
     stage.pp_comm_stream, stage.pp_comm_stream_ctx = None, contextlib.nullcontext()
     stage._pp_local_outputs = {}
-    # A receive no send matches, or a send no stage receives, hangs the ring.
     stage._pp_recv_dict_from_prev_stage = mock.Mock(side_effect=AssertionError)
     stage._pp_send_dict_to_next_stage = mock.Mock(side_effect=AssertionError)
     return stage
@@ -245,7 +233,6 @@ def _exchange(stage, pp_rank, next_first_rank_mb_id, next_mb_id, mbs, metas, que
             return_value=SimpleNamespace(pp_rank=pp_rank, pp_size=2),
         ),
         mock.patch.object(scheduler_pp_mixin, "_is_npu", False),
-        # Decided once, at launch: the exchange reads the micro-batch's metadata.
         mock.patch.object(stage, "_pp_pd_local_result", side_effect=AssertionError),
     ):
         return stage._pp_send_recv_and_preprocess_output_tensors(
@@ -254,9 +241,6 @@ def _exchange(stage, pp_rank, next_first_rank_mb_id, next_mb_id, mbs, metas, que
 
 
 class _LoopStage(mock.Mock):
-    """A stage in the PD prefill loop: the launch and the output exchange are the
-    real ones, every other step is a no-op."""
-
     gracefully_exit = False
     _pp_may_launch = SchedulerPPMixin._pp_may_launch
     _pp_should_exit = SchedulerPPMixin._pp_should_exit
@@ -276,12 +260,6 @@ class _LoopStage(mock.Mock):
 
 
 def _run_loop(is_last_rank, kv_writes, hf_config=None):
-    """One micro-batch off the output ring through a PP2 stage's loop: launched in
-    slot 0, processed an iteration later. Its forward queues ``kv_writes`` on the
-    stream it runs on. Returns the stage, that stream, and what the host did, in
-    order: the event it synchronized, "result", then "release" once the transfer
-    queue holds a request to release. The model has 8 layers and ``hf_config``
-    (by default no KV sharing)."""
     stage = _LoopStage()
     stage.model_config.num_hidden_layers = 8
     stage.model_config.hf_config = hf_config or SimpleNamespace()
@@ -298,7 +276,6 @@ def _run_loop(is_last_rank, kv_writes, hf_config=None):
     stage.last_rank_comm_queue, stage._pp_local_outputs = deque(), {}
     stage.pp_outputs = stage._pp_skip_output_stream = None
     stage.enable_staging = False
-    # A receive no send matches, or a send no stage receives, hangs the ring.
     stage._pp_recv_dict_from_prev_stage.side_effect = AssertionError
     stage._pp_send_dict_to_next_stage.side_effect = AssertionError
     stage._pp_recv_proxy_tensors.return_value = None
@@ -353,12 +330,8 @@ def _run_loop(is_last_rank, kv_writes, hf_config=None):
 
 
 class TestLocalResult(CustomTestCase):
-    """SGLANG_ENABLE_PP_PD_LOCAL_RESULT: a PD prefill micro-batch's result stays on
-    each stage, so no stage posts an output send or receive for it."""
-
     def test_earlier_stage_processes_a_host_placeholder_after_its_own_forward(self):
         stage = _local_stage(is_last_rank=False)
-        # A placeholder on the device would be read back through the schedule stream.
         stage.device = "cuda"
         forward_done = object()
         meta = PPBatchMetadata(
@@ -368,14 +341,12 @@ class TestLocalResult(CustomTestCase):
         outputs, result, completion, work = _exchange(
             stage, 0, 0, 0, [batch], [meta], deque()
         )
-        # Nothing to relay to the next stage, and no token for decode's aux.
         self.assertIsNone(outputs)
         self.assertEqual(work, [])
         self.assertTrue(result.skipped_output_comm)
         self.assertEqual(result.next_token_ids.device.type, "cpu")
         self.assertEqual(result.next_token_ids.tolist(), [0, 0])
         self.assertIsNone(batch.spec_info)
-        # Its KV is checkpointed and sent only once this stage's forward wrote it.
         self.assertIsNot(completion.stream, stage.device_module.current)
         self.assertEqual(completion.after, [forward_done])
         self.assertEqual(stage.device_module.current.waited, [])
@@ -395,7 +366,6 @@ class TestLocalResult(CustomTestCase):
         )
         batch = _local_batch()
         kept = PPProxyTensors({"next_token_ids": torch.tensor([7])})
-        # PP2: slot 0's send turn comes at its launch, its result one iteration on.
         _exchange(stage, 1, 0, 1, [batch, None], [meta, None], deque([(ready, kept)]))
         self.assertEqual(stage._pp_local_outputs, {0: (ready, kept)})
         outputs, result, completion, _ = _exchange(
@@ -405,14 +375,10 @@ class TestLocalResult(CustomTestCase):
         self.assertEqual(prepared, [kept])
         self.assertEqual(result.next_token_ids.tolist(), [7])
         self.assertEqual(stage._pp_local_outputs, {})
-        # Behind the copy out of the forward's buffers and the forward itself.
         self.assertIs(completion.stream, stage.copy_stream)
         self.assertEqual(completion.after, [ready, forward_done])
 
     def test_next_proxy_receive_waits_for_the_forward_like_the_ring(self):
-        """The output send made the comm stream wait for the micro-batch's forward,
-        so the next proxy receive and its TP all-gather never ran beside that
-        forward's TP all-reduces. A kept result must keep that wait."""
         for local in (True, False):
             with self.subTest(local=local):
                 stage = _local_stage(is_last_rank=True)
@@ -441,8 +407,6 @@ class TestLocalResult(CustomTestCase):
                 self.assertEqual(waited_at_recv, [[ready]])
 
     def test_last_stage_copies_the_outputs_it_keeps(self):
-        """Kept for pp_loop_size - 1 iterations, they must not alias buffers a
-        later forward reuses; a result that travels the ring is sent as is."""
         token_ids = torch.tensor([7])
         for local in (True, False):
             with self.subTest(local=local):
@@ -465,10 +429,6 @@ class TestLocalResult(CustomTestCase):
                 self.assertEqual(outputs["next_token_ids"] is token_ids, not local)
 
     def test_last_stage_host_waits_for_what_the_forward_queued(self):
-        """The last stage sends a micro-batch's last KV chunk from its result.
-        What its host synchronizes before that is recorded on the forward's
-        stream after ``run_batch`` returns. The forward is a stand-in: which
-        stream a real worker queues each KV write on is not pinned here."""
         kv_writes = ["the forward's work"]
         stage, forward_stream, order = _run_loop(True, kv_writes)
         completion = order[0]
@@ -485,10 +445,6 @@ class TestLocalResult(CustomTestCase):
             self.assertEqual(event.after, kv_writes)
 
     def test_earlier_stage_host_waits_for_its_own_forward(self):
-        """An earlier stage completes the micro-batch alone. Its host synchronizes
-        this stage's own forward of it (a stand-in, as above), then processes the
-        result, which queues the requests' transfers; the loop polls finished
-        transfers, whose release frees the rows that forward read, after that."""
         stage, forward_stream, order = _run_loop(False, ["the forward's work"])
         completion = order[0]
         self.assertEqual(order[1:], ["result", "release"])
@@ -502,8 +458,7 @@ class TestLocalResult(CustomTestCase):
         self.assertEqual(forward_done.after, ["the forward's work"])
 
     def test_last_stage_layers_follow_the_kv_sharing_split(self):
-        # Mistral Large 4: layers 39, 43, ..., 71 read layer 35's KV, so layers
-        # 35-71 share the last stage; the even split starts it later.
+        # KV-sharing pattern (layers 39, 43, ..., 71 -> 35) forces layers 35-71 onto the last stage.
         sources = [
             35 if layer >= 39 and layer % 4 == 3 else layer for layer in range(72)
         ]
@@ -517,8 +472,6 @@ class TestLocalResult(CustomTestCase):
                 )
 
     def test_loop_takes_the_last_stage_from_the_models_split(self):
-        """The model splits along KV sharing only as a DSA model (deepseek_v2.py)."""
-        # Layers 5 and 7 read layer 3's KV: the last of two stages holds 3-7.
         kv_sharing = {"kv_sharing_config": {"source_layers_str": "0,1,2,3,4,3,6,3"}}
         dsa = {"architectures": ["MistralLarge4ForCausalLM"], "index_topk": 4}
         for name, hf_config, last_stage in (
@@ -535,8 +488,6 @@ class TestLocalResult(CustomTestCase):
                     )
 
     def test_startup_vote_turns_it_on_only_when_every_stage_votes_for_it(self):
-        """The local-result votes ride the early-send votes' collective. With mixed
-        votes every stage keeps the ring and the KV manager gets no layers."""
         for votes in ((True, True), (False, True), (True, False), (False, False)):
             for pp_rank, local_vote in enumerate(votes):
                 with self.subTest(votes=votes, pp_rank=pp_rank):
@@ -550,8 +501,6 @@ class TestLocalResult(CustomTestCase):
                     )
                     stage._pp_pd_local_result_on = False
                     stage.disagg_prefill_early_send_on = False
-                    # Here each stage's early-send vote is the opposite of its
-                    # local-result vote.
                     stage._pp_pd_early_send_enabled.return_value = not local_vote
                     stage._pp_pd_local_result_enabled.return_value = local_vote
                     stage.pp_loop_size = 1
@@ -593,7 +542,6 @@ class TestLocalResult(CustomTestCase):
             spec_relay=False,
             routed_experts=False,
             observer=None,
-            # Five layers over two stages: the first holds two, the last three.
             pp_rank=0,
             pp_size=2,
             mla=False,
@@ -616,7 +564,6 @@ class TestLocalResult(CustomTestCase):
                     kv_layer_ids=case["layer_ids"],
                 ),
             )
-            # Only the Mooncake manager has the layout check.
             if case["backend"] == "mooncake":
                 kv_manager.kv_layout_shows_pulled_layers = functools.partial(
                     MooncakeKVManager.kv_layout_shows_pulled_layers, kv_manager
@@ -655,26 +602,18 @@ class TestLocalResult(CustomTestCase):
                 return stage._pp_pd_local_result_enabled()
 
         self.assertTrue(vote())
-        # The policy does not disable the gate; unknown registrations keep the ring.
         self.assertTrue(vote(policy="prefill_complete"))
-        # Each stage counts its own layers' entries.
         self.assertTrue(vote(pp_rank=1, kv_entries=2 * 3))
         self.assertTrue(vote(mla=True, kv_entries=2))
-        # Entries paired by layer id show which stages decode pulls, draft or not.
         self.assertTrue(vote(kv_entries=2 * 2 + 2, layer_ids=[0, 1, 0, 1, 5, 5]))
-        # Layer 2 reads layer 1's KV: the model's first stage holds layers 0-2.
         self.assertTrue(vote(kv_sources=[0, 1, 1, 3, 4], kv_entries=2 * 3))
         for override in (
             dict(env=False),
             dict(pp_size=1),
-            # By position, a decode with draft pointers reads like one that runs PP,
             dict(kv_entries=2 * 2 + 2),
-            # and so does one with compressed MLA's buffer groups or a page envelope.
             dict(mla=True, kv_entries=2 * 2),
             dict(kv_entries=1),
-            # The model's first stage holds three layers, not the even split's two.
             dict(kv_sources=[0, 1, 1, 3, 4]),
-            # Only the Mooncake sender can leave the aux to another stage.
             dict(backend="nixl"),
             dict(checksum=object()),
             dict(spec_relay=True),
@@ -742,12 +681,10 @@ class TestLocalResult(CustomTestCase):
 
 
 class _PrefillStage(SchedulerDisaggregationPrefillMixin, _Stage):
-    """A PD prefill stage: the prefill and PP mixins, without a scheduler."""
+    pass
 
 
 class _BroadcastGroup:
-    """PP0's ``broadcast_object``, which the stores built after it receive."""
-
     def broadcast_object(self, obj, src=0):
         if obj is not None:
             self.obj = obj
@@ -756,8 +693,6 @@ class _BroadcastGroup:
 
 class TestLocalResultBootstrap(CustomTestCase):
     def _decisions(self, votes, *, pending=False, tp_cp_vote=True, enabled=True):
-        """Each stage's choice for room 7, whose vote on PP stage i is votes[i]
-        (None: that stage has no decode registration yet)."""
         group = _BroadcastGroup()
         stores = [
             PPConsensusStore(len(votes), rank, group) for rank in range(len(votes))
@@ -846,7 +781,6 @@ class TestLocalResultBootstrap(CustomTestCase):
         peer = mock.Mock()
         peer.layout.kv_layer_ids = list(range(8))
         info = SimpleNamespace(is_dummy=False)
-        # A dummy rank takes neither KV nor aux from this stage.
         dummy = SimpleNamespace(is_dummy=True)
         manager.transfer_infos = {7: {peer: info, mock.Mock(): dummy}}
         self.assertTrue(pulls_last(7, range(4, 8)))
@@ -909,9 +843,6 @@ class TestLocalResultBootstrap(CustomTestCase):
 
 class TestPrebuiltInnerForward(CustomTestCase):
     def test_processed_only_after_the_inner_forward_completes(self):
-        """A prebuilt step whose inner idle batch ran a forward carries that
-        forward's launch: its `copy_done` is synchronized before the step is
-        processed."""
         order = []
         scheduler = mock.Mock(enable_fpm=False)
         scheduler.batch_result_processor.process_batch_result_prebuilt.side_effect = (
