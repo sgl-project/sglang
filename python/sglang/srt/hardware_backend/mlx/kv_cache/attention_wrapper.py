@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_lm.models import gemma2
 
 from sglang.srt.hardware_backend.mlx.aot import (
     MlxAOTKernelContext,
@@ -179,11 +180,51 @@ def clear_context() -> None:
     _thread_local.batched_ctx = None
 
 
+class BatchedDecodeKVCache:
+    """One layer's per-request caches behind the mlx-lm cache protocol.
+
+    ``offset`` is per request; ``mx.fast.rope`` accepts an array offset.
+    """
+
+    def __init__(
+        self,
+        layer_caches: list[ContiguousAttentionKVCache | WindowedAttentionKVCache],
+        offset: mx.array,
+        window: int | None,
+        pad_sizes: list[int],
+    ):
+        self.offset = offset
+        self._layer_caches = layer_caches
+        self._window = window
+        self._pad_sizes = pad_sizes
+
+    def update_and_fetch(
+        self, keys: mx.array, values: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        """Append one token per request; return the right-padded batch KV."""
+        # TODO: replace per-request loop with native batched/ragged
+        # attention once mx.fast.scaled_dot_product_attention supports
+        # variable-length sequences.
+        all_k = []
+        all_v = []
+        for i, cache in enumerate(self._layer_caches):
+            cache.write_token(keys[i : i + 1], values[i : i + 1])
+            k_all, v_all = cache.get_kv(self._window)
+            pad = self._pad_sizes[i]
+            if pad > 0:
+                widths = [(0, 0), (0, 0), (0, pad), (0, 0)]
+                k_all = mx.pad(k_all, widths)
+                v_all = mx.pad(v_all, widths)
+            all_k.append(k_all)
+            all_v.append(v_all)
+        return mx.concatenate(all_k, axis=0), mx.concatenate(all_v, axis=0)
+
+
 class MLXAttentionWrapper(nn.Module):
     """Wraps an mlx-lm Attention for batched decode (BS>1).
 
-    When ``BatchedDecodeContext`` is set, performs per-request RoPE,
-    cache writes, and batched SDPA.  Otherwise delegates to inner module.
+    When ``BatchedDecodeContext`` is set, runs the inner module over a
+    ``BatchedDecodeKVCache``.  Otherwise delegates with the caller's cache.
 
     ``window_size`` marks a sliding-window layer: the wrapper attends to
     the trailing window of the cached keys only, which is numerically
@@ -217,7 +258,7 @@ class MLXAttentionWrapper(nn.Module):
         object.__setattr__(self, "_n_heads", n_heads)
         object.__setattr__(self, "_n_kv_heads", n_kv_heads)
         # None for modules that expose head_dim only through a projection
-        # shape; _batched_decode falls back to the runtime K shape.
+        # shape; _aot_decode falls back to the runtime K shape.
         object.__setattr__(self, "_head_dim", get_head_dim(inner))
         object.__setattr__(self, "_has_q_norm", hasattr(inner, "q_norm"))
         object.__setattr__(self, "_has_k_norm", hasattr(inner, "k_norm"))
@@ -236,8 +277,37 @@ class MLXAttentionWrapper(nn.Module):
         return self._batched_decode(x, ctx)
 
     def _batched_decode(self, x: mx.array, ctx: BatchedDecodeContext) -> mx.array:
+        window = self._window_size
+        # A sliding-window layer reads only the trailing ``window`` keys, so its
+        # padded width differs from the unwindowed one.  Both are memoised on
+        # the context and shared by every layer of their kind.
+        pad_sizes, attn_mask = ctx.decode_padding(window)
+        cache_idx = ctx.attention_pool_index_by_layer[self._layer_idx]
+        cache = BatchedDecodeKVCache(
+            ctx.attention_layer_caches[cache_idx], ctx.offsets, window, pad_sizes
+        )
+        # Windowed KV never enters the pool the fused kernel scatters into.
+        if ctx.aot.rope is not None and window is None:
+            return self._aot_decode(x, ctx, cache, attn_mask)
+        if (
+            attn_mask is not None
+            and isinstance(self._inner, gemma2.Attention)
+            and self._inner.repeats > 1
+        ):
+            # Its scores are (B, n_kv_heads, repeats, L, S).
+            attn_mask = attn_mask[:, None]
+        return self._inner(x, mask=attn_mask, cache=cache)
+
+    def _aot_decode(
+        self,
+        x: mx.array,
+        ctx: BatchedDecodeContext,
+        cache: BatchedDecodeKVCache,
+        attn_mask: Optional[mx.array],
+    ) -> mx.array:
+        """Attention with the fused RoPE + pool-scatter kernel, which rotates
+        Q/K itself and so cannot run inside the module's own forward."""
         inner = self._inner
-        layer_idx = self._layer_idx
         B = ctx.batch_size
         n_heads = self._n_heads
         n_kv_heads = self._n_kv_heads
@@ -277,58 +347,16 @@ class MLXAttentionWrapper(nn.Module):
         keys = keys.transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
 
-        # Vectorized RoPE with per-batch offsets (cached on the context).
-        offsets = ctx.offsets
-        cache_idx = ctx.attention_pool_index_by_layer[layer_idx]
-        window = self._window_size
-
-        if ctx.aot.rope is not None and window is None:
-            # AOT path: real .metallib RoPE + fused scatter into this layer's
-            # pool buffer.
-            queries, keys = self._rope_custom_aot(
-                queries,
-                keys,
-                values,
-                offsets,
-                ctx.full_kv_pool_index_by_layer[layer_idx],
-                ctx.aot.rope,
-            )
-        else:
-            # Fallback: MLX's built-in mx.fast.rope. Used when the AOT kernel
-            # isn't built, the model uses an unsupported RoPE variant, or the
-            # layer is sliding-window (windowed KV never enters the pool).
-            queries = inner.rope(queries, offset=offsets)
-            keys = inner.rope(keys, offset=offsets)
-
-        layer_caches = ctx.attention_layer_caches[cache_idx]
-        # A sliding-window layer reads only the trailing ``window`` keys, so its
-        # padded width differs from the unwindowed one.  Both are memoised on
-        # the context and shared by every layer of their kind.
-        pad_sizes, attn_mask = ctx.decode_padding(window)
-
-        # TODO: replace per-request loop with native batched/ragged
-        # attention once mx.fast.scaled_dot_product_attention supports
-        # variable-length sequences.
-        all_k = []
-        all_v = []
-
-        for i in range(B):
-            layer_caches[i].write_token(keys[i : i + 1], values[i : i + 1])
-
-            k_all, v_all = layer_caches[i].get_kv(window)
-
-            pad = pad_sizes[i]
-            if pad > 0:
-                k_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=k_all.dtype)
-                v_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=v_all.dtype)
-                k_all = mx.concatenate([k_all, k_pad], axis=2)
-                v_all = mx.concatenate([v_all, v_pad], axis=2)
-
-            all_k.append(k_all)
-            all_v.append(v_all)
-
-        keys_b = mx.concatenate(all_k, axis=0)
-        values_b = mx.concatenate(all_v, axis=0)
+        # Real .metallib RoPE + fused scatter into this layer's pool buffer.
+        queries, keys = self._rope_custom_aot(
+            queries,
+            keys,
+            values,
+            ctx.offsets,
+            ctx.full_kv_pool_index_by_layer[self._layer_idx],
+            ctx.aot.rope,
+        )
+        keys_b, values_b = cache.update_and_fetch(keys, values)
 
         output = mx.fast.scaled_dot_product_attention(
             queries,

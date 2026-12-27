@@ -6,6 +6,7 @@ import importlib.util
 import unittest
 from collections import deque
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
@@ -20,14 +21,18 @@ if _HAS_MLX:
     import mlx.core as mx
     import mlx.nn as nn
     import torch
-    from mlx_lm.models.cache import ArraysCache
+    from mlx_lm.models import gemma2, hunyuan_v1_dense, olmoe
+    from mlx_lm.models.cache import ArraysCache, KVCache
 
     import sglang.srt.hardware_backend.mlx.aot as mlx_aot
     from sglang.srt.hardware_backend.mlx.aot import (
+        MlxAOTKernelContext,
         MlxAOTKernelSet,
+        MlxAOTRoPEContext,
         MlxAOTRoPEKernel,
     )
     from sglang.srt.hardware_backend.mlx.kv_cache import (
+        AttentionOffsetCache,
         BatchedDecodeContext,
         ContiguousAttentionKVCache,
         MlxAttentionKVPool,
@@ -36,8 +41,10 @@ if _HAS_MLX:
         MlxAuxiliaryStatePool,
         MlxAuxiliaryStateReqToTokenPool,
         MlxModelCacheLayout,
+        clear_context,
         find_attention_layers,
         patch_model_attention,
+        set_context,
     )
     from sglang.srt.hardware_backend.mlx.model_runner import (
         MlxModelRunner,
@@ -187,13 +194,107 @@ class TestMlxAttentionPatching(unittest.TestCase):
             batch_size=1,
             seq_lens=[0],
             attention_layer_caches=[[cache]],
+            full_kv_pool_index_by_layer={0: 0},
+            aot=MlxAOTKernelContext(
+                rope=MlxAOTRoPEContext(kernel=MlxAOTRoPEKernel(), kv_pool=None)
+            ),
         )
 
-        out = wrapper._batched_decode(mx.zeros((1, 1, 4), dtype=mx.float32), ctx)
+        with patch.object(
+            MLXAttentionWrapper,
+            "_rope_custom_aot",
+            side_effect=lambda queries, keys, *_: (queries, keys),
+        ):
+            out = wrapper._batched_decode(mx.zeros((1, 1, 4), dtype=mx.float32), ctx)
         mx.eval(out)
 
         self.assertEqual(out.shape, (1, 1, 4))
         self.assertEqual(inner.o_proj.last_input_shape, (1, 1, 4))
+
+    def test_batched_decode_runs_each_models_own_attention(self):
+        """Batched decode must equal the unpatched model's own cached decode for
+        attention that is not plain q_norm/k_norm + RoPE + SDPA."""
+        common = dict(
+            hidden_size=32,
+            num_hidden_layers=2,
+            intermediate_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            rms_norm_eps=1e-5,
+            vocab_size=64,
+        )
+        cases = {
+            # QK norm named query_layernorm/key_layernorm, applied after RoPE.
+            "hunyuan_v1_dense": lambda: hunyuan_v1_dense.Model(
+                hunyuan_v1_dense.ModelArgs(
+                    model_type="hunyuan_v1_dense",
+                    rope_theta=10000.0,
+                    max_position_embeddings=512,
+                    use_qk_norm=True,
+                    **common,
+                )
+            ),
+            # Soft-capped attention logits.
+            "gemma2": lambda: gemma2.Model(
+                gemma2.ModelArgs(
+                    model_type="gemma2",
+                    head_dim=8,
+                    query_pre_attn_scalar=8,
+                    attn_logit_softcapping=0.1,
+                    **common,
+                )
+            ),
+            # QK norm over the unsplit projection.
+            "olmoe": lambda: olmoe.Model(
+                olmoe.ModelArgs(
+                    model_type="olmoe",
+                    num_experts=2,
+                    num_experts_per_tok=1,
+                    **common,
+                )
+            ),
+        }
+        prompts = [[5, 9, 17, 33, 2, 8, 12], [7, 3, 11]]
+        next_tokens = [21, 40]
+        for name, build in cases.items():
+            for rows in ([0], [0, 1]):
+                with self.subTest(model=name, rows=rows):
+                    mx.random.seed(0)
+                    model = build()
+                    want = []
+                    for r in rows:
+                        cache = [KVCache() for _ in range(2)]
+                        model(mx.array([prompts[r]]), cache=cache)
+                        want.append(
+                            model(mx.array([[next_tokens[r]]]), cache=cache)[0, -1]
+                        )
+                    mx.eval(want)
+
+                    patch_model_attention(model)
+                    caches = [
+                        [ContiguousAttentionKVCache(max_seq_len=16) for _ in range(2)]
+                        for _ in rows
+                    ]
+                    for r, cache in zip(rows, caches):
+                        model(mx.array([prompts[r]]), cache=cache)
+                    seq_lens = [len(prompts[r]) for r in rows]
+                    set_context(
+                        BatchedDecodeContext(
+                            batch_size=len(rows),
+                            seq_lens=seq_lens,
+                            attention_layer_caches=[list(c) for c in zip(*caches)],
+                        )
+                    )
+                    try:
+                        got = model(
+                            mx.array([[next_tokens[r]] for r in rows]),
+                            cache=[AttentionOffsetCache(max(seq_lens))] * 2,
+                        )[:, -1]
+                    finally:
+                        clear_context()
+                    for i in range(len(rows)):
+                        diff = mx.abs(got[i] - want[i]).max().item()
+                        self.assertLess(diff, 1e-4)
 
     def test_write_token_grows_buffer_past_max_seq_len(self):
         max_seq_len = 4
@@ -1333,6 +1434,12 @@ if _HAS_MLX:
             self.v_proj = FakeProjection(2)
             self.o_proj = FakeProjection(4)
             self.rope = lambda x, offset=None: x
+
+        def __call__(self, x, mask=None, cache=None):
+            B, L, _ = x.shape
+            kv = self.k_proj(x).reshape(B, L, 1, 2).transpose(0, 2, 1, 3)
+            cache.update_and_fetch(kv, kv)
+            return self.o_proj(x)
 
     class ProjectionOnlyMixer(nn.Module):
         def __init__(self):
