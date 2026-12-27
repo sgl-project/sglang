@@ -54,6 +54,14 @@ A4W4_MIN_ROWS = 256
 # Batches gfx942 runs in muse_w4a16_experts_gfx942: on MI325X it measured at least 1.1x faster than Triton
 # at EP4 and EP8 up to this many rows, even with it at 256 and slower from 384.
 GFX942_W4A16_MAX_ROWS = 192
+# With the weights preshuffled, batches above this many rows run AITER's grouped GEMMs instead.
+GFX942_PRESHUFFLED_SMALL_ROWS = 16
+# (rows up to, (tile rows, tile columns, tile K)) of those, measured on MI325X at EP4 and EP8.
+_A16W4_TILES = (
+    (64, (16, 64, 256)),
+    (256, (16, 128, 128)),
+    (float("inf"), (32, 256, 128)),
+)
 _USE_TLX_SORT_QUANT = envs.SGLANG_USE_TLX_MOE_SORT_QUANT.get()
 
 
@@ -94,6 +102,8 @@ __all__ = [
     "A4W4_MIN_ROWS",
     "COMPACT_A4_ENABLED",
     "COMPACT_A4_MAX_ROWS",
+    "build_a16w4_gemms",
+    "gfx942_w4a16_applies",
     "prepare_a4w4_weights",
     "prepare_gfx942_w4a16",
     "quantize_rows",
@@ -194,8 +204,17 @@ def prepare_a4w4_weights(experts, *, keep_native: bool = True) -> None:
         experts.native_dropped = True
 
 
+def _has_a16w4_grouped_gemms() -> bool:
+    return _has_module("aiter.ops.flydsl.kernels.moe_2stage_a16wmix")
+
+
+@torch.no_grad()
 def prepare_gfx942_w4a16(experts) -> str | None:
-    """Turn on the gfx942 small-batch kernel for one layer's experts; returns why not, or None when it is on."""
+    """Turn on the gfx942 W4A16 kernels for one layer's experts; returns why not, or None when they are on.
+
+    Where AITER has its BF16 x MXFP4 grouped GEMMs, the weights move to AITER's preshuffled layout, which the
+    small-batch kernel reads too, and the stored copy is dropped: every batch then runs ``run_gfx942_w4a16``.
+    Without them the stored layout stays, and batches above ``GFX942_W4A16_MAX_ROWS`` rows stay on Triton."""
     from sglang.kernels.ops.moe import muse_w4a16_experts_gfx942 as kernel
     from sglang.srt.layers.quantization.mxfp8_input import (
         batch_invariant_or_deterministic,
@@ -211,28 +230,136 @@ def prepare_gfx942_w4a16(experts) -> str | None:
         experts.w2_weight_scale.data,
     )
     reason = kernel.rejection(*weights)
-    if reason is None and not kernel.supported(weights[0].device):
+    preshuffle = _has_a16w4_grouped_gemms()
+    if reason is None and not kernel.supported(weights[0].device, preshuffle):
         reason = "the kernels cannot be built here"
+    if reason is None and preshuffle:
+        w13, s13, w2, s2 = weights
+        experts.a4w4_weights = (
+            *_preshuffle_a16w4(w13, s13),
+            *_preshuffle_a16w4(w2, s2),
+        )
+        for param in (
+            experts.w13_weight,
+            experts.w13_weight_scale,
+            experts.w2_weight,
+            experts.w2_weight_scale,
+        ):
+            param.data = param.data.new_empty(0)
+        experts.native_dropped = True
     experts.gfx942_w4a16 = reason is None
     return reason
 
 
+def _preshuffle_a16w4(weight, scale):
+    """AITER's 16 x 16 preshuffle of packed MXFP4 ``[E, N, K/2]`` and its E8M0 scales ``[E, N, K/32]``, uint8."""
+    from aiter import dtypes
+    from aiter.ops.shuffle import shuffle_weight
+    from aiter.utility.fp4_utils import e8m0_shuffle
+
+    e, n, k = scale.shape
+    return (
+        shuffle_weight(weight.view(dtypes.fp4x2), (16, 16)).view(torch.uint8),
+        e8m0_shuffle(scale.view(dtypes.fp8_e8m0).view(e * n, k))
+        .view(torch.uint8)
+        .view(e, n, k),
+    )
+
+
+def gfx942_w4a16_applies(experts, rows: int) -> bool:
+    """Whether ``run_gfx942_w4a16`` serves these experts at this many rows (all, once the stored copy is gone)."""
+    return experts.gfx942_w4a16 and (
+        experts.native_dropped or rows <= GFX942_W4A16_MAX_ROWS
+    )
+
+
 def run_gfx942_w4a16(x, scores, ids, experts, local_start, norm_weight, eps, gain, has_norm):  # fmt: skip
-    """gfx942 experts of this rank for up to ``GFX942_W4A16_MAX_ROWS`` rows, finalized."""
+    """gfx942 experts of this rank, finalized (``gfx942_w4a16_applies`` rows)."""
     from sglang.kernels.ops.moe.muse_w4a16_experts_gfx942 import (
         muse_w4a16_experts_gfx942,
     )
     from sglang.srt.rocm_muse_spark.muse_moe_triton import finalize_norm_weighted_sum
 
     ids = ids.to(torch.int32).contiguous()
-    y = muse_w4a16_experts_gfx942(
-        x, ids, local_start, experts.w13_weight, experts.w13_weight_scale,
-        experts.w2_weight, experts.w2_weight_scale,
-    )  # fmt: skip
+    scores = scores.to(torch.float32).contiguous()
+    shuffled = experts.native_dropped
+    if shuffled and x.shape[0] > GFX942_PRESHUFFLED_SMALL_ROWS:
+        y = _a16w4_grouped_experts(x.contiguous(), scores, ids, experts, local_start)
+    else:
+        weights = (
+            experts.a4w4_weights
+            if shuffled
+            else (experts.w13_weight, experts.w13_weight_scale,
+                  experts.w2_weight, experts.w2_weight_scale)
+        )  # fmt: skip
+        y = muse_w4a16_experts_gfx942(
+            x, ids, local_start, *weights, preshuffled=shuffled
+        )
     return finalize_norm_weighted_sum(
-        y, scores.to(torch.float32).contiguous(), ids, local_start,
+        y, scores, ids, local_start,
         experts.num_local_experts, norm_weight, eps, gain, has_norm,
     )  # fmt: skip
+
+
+def _a16w4_tile(rows: int) -> tuple[int, int, int]:
+    """(rows, columns, K) of the grouped GEMM tiles."""
+    return next(tile for bound, tile in _A16W4_TILES if rows <= bound)
+
+
+@torch.no_grad()
+def build_a16w4_gemms(experts) -> None:
+    """Build every grouped GEMM the experts can use, or the first requests wait for the compiler."""
+    device = experts.a4w4_weights[0].device
+    rows = GFX942_PRESHUFFLED_SMALL_ROWS + 1
+    for bound, _ in _A16W4_TILES:
+        x = torch.zeros(
+            (rows, experts.expert_hidden_size), dtype=torch.bfloat16, device=device
+        )
+        ids = torch.arange(8, dtype=torch.int32, device=device).repeat(rows, 1)
+        # The default dtype is the model's while it loads.
+        scores = torch.ones(ids.shape, dtype=torch.float32, device=device)
+        _a16w4_grouped_experts(x, scores, ids, experts, local_start=0)
+        rows = bound + 1
+
+
+def _a16w4_grouped_experts(x, scores, ids, experts, local_start):
+    """The routed experts' outputs before the per-expert norm, BF16 ``[M * topk, H]``, on AITER's BF16 x MXFP4
+    grouped GEMMs. Rows of experts on other ranks are not written."""
+    from aiter.fused_moe import moe_sorting
+    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+        flydsl_a16w4_gemm1,
+        flydsl_a16w4_gemm2,
+    )
+
+    w13, s13, w2, s2 = experts.a4w4_weights
+    (m, topk), e_local = ids.shape, experts.num_local_experts
+    h, i = experts.expert_hidden_size, experts.intermediate_size
+    tile_m, tile_n, tile_k = _a16w4_tile(m)
+    mask = torch.zeros(256, dtype=torch.int32, device=ids.device)
+    mask[local_start : local_start + e_local] = 1
+    sorted_ids, _, sorted_eids, num_valid, _ = moe_sorting(
+        ids, scores, 256, h, torch.bfloat16, tile_m, expert_mask=mask
+    )
+    common = dict(
+        sorted_expert_ids=sorted_eids, cumsum_tensor=num_valid, NE=e_local,
+        D_HIDDEN=h, D_INTER=i, topk=topk, tile_m=tile_m, tile_n=tile_n, tile_k=tile_k,
+    )  # fmt: skip
+    act = x.new_empty((sorted_eids.numel() * tile_m, i))
+    flydsl_a16w4_gemm1(
+        a_bf16=x, w1_u8=w13, w1_scale_u8=s13.view(-1), m_indices=sorted_ids,
+        inter_sorted_bf16=act, n_tokens=m, **common,
+    )  # fmt: skip
+    y = x.new_empty((m * topk, h))
+    flydsl_a16w4_gemm2(
+        inter_sorted_bf16=act, w2_u8=w2, w2_scale_u8=s2.view(-1),
+        sorted_token_ids=sorted_ids,
+        # The "reduce" epilogue writes one row a (token, slot), times its weight: the routing weights
+        # apply after the norm, in the finalize.
+        sorted_weights=torch.ones(sorted_ids.shape, dtype=torch.float32, device=x.device),
+        flat_out=y, M_logical=m, max_sorted=act.shape[0],
+        epilog="reduce", **common,
+    )  # fmt: skip
+    return y
 
 
 def quantize_rows(x):

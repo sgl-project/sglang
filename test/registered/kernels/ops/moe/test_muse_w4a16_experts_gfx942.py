@@ -60,6 +60,11 @@ def _experts(local: int, scale_codes, seed: int = 0) -> SimpleNamespace:
         w13_weight_scale=s13,
         w2_weight=w2,
         w2_weight_scale=s2,
+        expert_hidden_size=HIDDEN,
+        intermediate_size=INTER,
+        a4w4_weights=None,
+        native_dropped=False,
+        gfx942_w4a16=False,
     )
 
 
@@ -72,6 +77,22 @@ def experts(request):
     layer = _experts(local=request.param, scale_codes=range(116, 122))
     assert kernel.rejection(*_weights(layer)) is None
     assert kernel.supported(torch.device("cuda", torch.cuda.current_device()))
+    return layer
+
+
+# The same layer as prepare_gfx942_w4a16 leaves it where AITER has the grouped GEMMs:
+# the preshuffled copy alone.
+@pytest.fixture(scope="module")
+def preshuffled(experts):
+    from sglang.srt.rocm_muse_spark import mxfp4_moe
+
+    if not mxfp4_moe._has_a16w4_grouped_gemms():
+        pytest.skip("this AITER has no BF16 x MXFP4 grouped GEMMs")
+    layer = SimpleNamespace(**vars(experts))
+    for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+        setattr(layer, name, torch.nn.Parameter(getattr(experts, name), False))
+    assert mxfp4_moe.prepare_gfx942_w4a16(layer) is None
+    assert layer.native_dropped and layer.w13_weight.numel() == 0
     return layer
 
 
@@ -135,6 +156,58 @@ def test_pairs_match_a_float64_reference(experts, rows, pattern):
         assert error < 4e-3, (pair, float(error))
 
 
+@pytest.mark.parametrize("rows,pattern", [(1, "local"), (2, "same"), (16, "rand"), (33, "local"), (100, "same")])  # fmt: skip
+def test_the_preshuffled_layout_gives_the_same_values(
+    experts, preshuffled, rows, pattern
+):
+    start = experts.num_local_experts
+    ids = _route(rows, pattern, experts.num_local_experts, start, seed=rows)
+    x = _x(rows, seed=100 + rows)
+    y = kernel.muse_w4a16_experts_gfx942(
+        x, ids, start, *preshuffled.a4w4_weights, preshuffled=True
+    )
+    for pair, row in _reference(experts, x, ids, start).items():
+        assert (y[pair].double() - row).norm() / row.norm() < 4e-3, pair
+
+
+@pytest.mark.parametrize(
+    "rows,pattern",
+    [(17, "rand"), (64, "same"), (65, "local"), (256, "rand"), (300, "rand"), (2049, "rand")],
+)  # fmt: skip
+def test_grouped_gemm_pairs_match_a_float64_reference(
+    experts, preshuffled, rows, pattern
+):
+    from sglang.srt.rocm_muse_spark import mxfp4_moe
+
+    start = experts.num_local_experts
+    ids = _route(rows, pattern, experts.num_local_experts, start, seed=rows)
+    x = _x(rows, seed=100 + rows)
+    scores = torch.rand((rows, TOP_K), device="cuda") + 0.05  # not applied here
+    y = mxfp4_moe._a16w4_grouped_experts(x, scores, ids, preshuffled, start)
+    for pair, row in _reference(experts, x, ids, start).items():
+        assert (y[pair].double() - row).norm() / row.norm() < 4e-3, pair
+
+
+def test_loading_builds_the_gemm_tile_of_every_batch_size(preshuffled, monkeypatch):
+    from sglang.srt.rocm_muse_spark import mxfp4_moe
+
+    built, run = set(), mxfp4_moe._a16w4_grouped_experts
+
+    def record(x, *args, **kwargs):
+        built.add(mxfp4_moe._a16w4_tile(x.shape[0]))
+        return run(x, *args, **kwargs)
+
+    monkeypatch.setattr(mxfp4_moe, "_a16w4_grouped_experts", record)
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)  # as while the model loads
+    try:
+        mxfp4_moe.build_a16w4_gemms(preshuffled)
+    finally:
+        torch.set_default_dtype(default)
+    small = mxfp4_moe.GFX942_PRESHUFFLED_SMALL_ROWS
+    assert built == {mxfp4_moe._a16w4_tile(m) for m in range(small + 1, 8193)}
+
+
 @pytest.mark.parametrize("rows", [1, 8, 64])
 def test_one_hot_activations_read_every_weight_exactly(rows):
     # W13 whose gate rows are 64 at K = row and whose up rows are the identity: with
@@ -162,13 +235,21 @@ def test_one_hot_activations_read_every_weight_exactly(rows):
                 assert torch.equal(y[TOP_K * t + j].double(), 64.0 * w2[:, hot[t]])
 
 
-def test_a_batch_without_local_experts_is_zero(experts):
+@pytest.fixture(params=["stored", "preshuffled"])
+def layer(request, experts):
+    if request.param == "stored":
+        return experts
+    return request.getfixturevalue("preshuffled")
+
+
+@pytest.mark.parametrize("rows", [16, 64])
+def test_a_batch_without_local_experts_is_zero(layer, rows):
     # No pair is local: the finalize must read none of the uninitialized rows.
-    start = experts.num_local_experts
-    x = _x(16, seed=3)
-    ids = _route(16, "remote", experts.num_local_experts, start, seed=3)
-    scores = torch.full((16, TOP_K), 0.125, device="cuda")
-    out = _run_entry(experts, x, scores, ids, start)
+    start = layer.num_local_experts
+    x = _x(rows, seed=3)
+    ids = _route(rows, "remote", layer.num_local_experts, start, seed=3)
+    scores = torch.full((rows, TOP_K), 0.125, device="cuda")
+    out = _run_entry(layer, x, scores, ids, start)
     assert torch.equal(out, torch.zeros_like(out))
 
 
@@ -198,34 +279,34 @@ def _run_triton(layer, x, scores, ids, start):
 
 
 @pytest.mark.parametrize("rows", [1, 4, 16, 64, 129, 512])
-def test_layer_output_matches_the_triton_path(experts, rows):
+def test_layer_output_matches_the_triton_path(experts, layer, rows):
     start = experts.num_local_experts
     ids = _route(rows, "rand", experts.num_local_experts, start, seed=20 + rows)
     ids[:, 0] = start + torch.arange(rows, device="cuda") % experts.num_local_experts
     ids[:, 1:][ids[:, 1:] == ids[:, :1]] = (start - 1) % NUM_EXPERTS
     scores = torch.rand((rows, TOP_K), device="cuda") + 0.05
     x = _x(rows, seed=30 + rows)
-    got = _run_entry(experts, x, scores, ids, start).float()
+    got = _run_entry(layer, x, scores, ids, start).float()
     want = _run_triton(experts, x, scores, ids, start).float()
     assert (got - want).norm() / want.norm() < 6e-3
 
 
 @pytest.mark.parametrize("rows", [1, 8, 64, 200])
-def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
+def test_cuda_graph_replays_are_bit_identical_to_eager(layer, rows):
     # Routing that changes between replays catches a table baked in at capture.
-    local, start = experts.num_local_experts, experts.num_local_experts
+    local, start = layer.num_local_experts, layer.num_local_experts
     scores = torch.rand((rows, TOP_K), device="cuda") + 0.05
     x, ids = _x(rows, seed=0), _route(rows, "rand", local, start, seed=0)
-    _run_entry(experts, x, scores, ids, start)
+    _run_entry(layer, x, scores, ids, start)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = _run_entry(experts, x, scores, ids, start)
+        out = _run_entry(layer, x, scores, ids, start)
     for step, pattern in enumerate(("rand", "same", "local", "remote", "rand")):
         x.copy_(_x(rows, seed=40 + step))
         ids.copy_(_route(rows, pattern, local, start, seed=50 + step))
         graph.replay()
         torch.cuda.synchronize()
-        eager = _run_entry(experts, x.clone(), scores, ids.clone(), start)
+        eager = _run_entry(layer, x.clone(), scores, ids.clone(), start)
         assert torch.equal(out.view(torch.int16), eager.view(torch.int16)), pattern
 
 
@@ -251,7 +332,7 @@ def test_what_the_kernel_does_not_cover_is_rejected(change):
 def test_a_build_that_fails_is_not_retried(monkeypatch):
     builds = []
 
-    def broken_build(device):
+    def broken_build(device, preshuffled):
         builds.append(device)
         raise RuntimeError("no compiler")
 
@@ -269,7 +350,19 @@ def test_deterministic_inference_keeps_triton(monkeypatch):
     monkeypatch.setattr(mxfp8_input, "batch_invariant_or_deterministic", lambda: True)
     layer = _experts(local=2, scale_codes=(120,))
     assert mxfp4_moe.prepare_gfx942_w4a16(layer) == "deterministic inference"
-    assert not getattr(layer, "gfx942_w4a16", False)
+    assert not layer.gfx942_w4a16 and not layer.native_dropped
+
+
+def test_without_the_grouped_gemms_the_stored_layout_stays(monkeypatch):
+    from sglang.srt.rocm_muse_spark import mxfp4_moe
+
+    monkeypatch.setattr(mxfp4_moe, "_has_a16w4_grouped_gemms", lambda: False)
+    layer = _experts(local=2, scale_codes=(120,))
+    assert mxfp4_moe.prepare_gfx942_w4a16(layer) is None
+    assert layer.w13_weight.numel() and not layer.native_dropped
+    limit = mxfp4_moe.GFX942_W4A16_MAX_ROWS
+    assert mxfp4_moe.gfx942_w4a16_applies(layer, limit)
+    assert not mxfp4_moe.gfx942_w4a16_applies(layer, limit + 1)
 
 
 if __name__ == "__main__":

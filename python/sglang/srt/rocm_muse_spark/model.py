@@ -1105,10 +1105,7 @@ class MuseSpark1xMxfp4Experts(nn.Module):
             raise RuntimeError(
                 "Quark MXFP4 experts require MUSE_MOE_BACKEND=triton, flydsl, or tlx"
             )
-        if (
-            self.gfx942_w4a16
-            and hidden_states.shape[0] <= mxfp4_moe.GFX942_W4A16_MAX_ROWS
-        ):
+        if mxfp4_moe.gfx942_w4a16_applies(self, hidden_states.shape[0]):
             norm_weight, gain, has_norm = _post_expert_norm_args(post_expert_norm)
             return mxfp4_moe.run_gfx942_w4a16(
                 hidden_states,
@@ -2676,7 +2673,7 @@ class MuseSparkTextForCausalLM(nn.Module):
 
     @staticmethod
     def _prepare_gfx942_w4a16(moe_layers) -> None:
-        """gfx942's small-batch MXFP4 expert kernel, under the default MUSE_MOE_BACKEND alone."""
+        """gfx942's W4A16 expert kernels, under the default MUSE_MOE_BACKEND alone."""
         experts = [
             moe.experts
             for moe in moe_layers
@@ -2691,9 +2688,17 @@ class MuseSparkTextForCausalLM(nn.Module):
         ):
             return
         reasons = [mxfp4_moe.prepare_gfx942_w4a16(module) for module in experts]
+        # The layers have the same shapes: one builds the kernels of all.
+        preshuffled = [module for module in experts if module.native_dropped]
+        if preshuffled:
+            mxfp4_moe.build_a16w4_gemms(preshuffled[0])
         logger.info(
-            "Muse MXFP4 experts: gfx942 W4A16 kernel up to %d rows on %d of %d layers%s",
-            mxfp4_moe.GFX942_W4A16_MAX_ROWS,
+            "Muse MXFP4 experts: gfx942 W4A16 kernels (%s) on %d of %d layers%s",
+            (
+                "every batch, preshuffled copy only"
+                if preshuffled
+                else f"up to {mxfp4_moe.GFX942_W4A16_MAX_ROWS} rows"
+            ),
             reasons.count(None),
             len(reasons),
             "".join(f"; {reason}" for reason in sorted({r for r in reasons if r})),

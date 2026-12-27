@@ -1,6 +1,8 @@
-"""moe.muse_w4a16_experts_gfx942 against muse_moe_triton, the path it takes batches of
-up to 192 rows from on gfx942: Muse Spark's MXFP4 experts of one rank at EP4, both arms
-through the per-expert norm and the weighted sum.
+"""Muse Spark's gfx942 W4A16 expert kernels (mxfp4_moe.run_gfx942_w4a16) against
+muse_moe_triton: the MXFP4 experts of one rank at EP4, both arms through the per-expert
+norm and the weighted sum. Where AITER has its BF16 x MXFP4 grouped GEMMs, the W4A16
+weights are preshuffled and those GEMMs run the larger batches; elsewhere
+moe.muse_w4a16_experts_gfx942 runs batches of up to 192 rows on the stored layout.
 
 Cold weights: a timed step runs LAYERS layers that each own their weights (1.7 GB a
 layer), and a hit expert is 25 MB, so even one row reads about 600 MB of weights a step,
@@ -26,7 +28,8 @@ START = EXPERTS  # rank 1
 EPS = 1e-6
 
 
-# LAYERS layers' local experts, as MuseSpark1xMxfp4Experts holds them.
+# LAYERS layers' local experts, as MuseSpark1xMxfp4Experts holds them: (as stored, for
+# Triton; as prepare_gfx942_w4a16 leaves them).
 @functools.cache
 def _layers():
     from sglang.srt.rocm_muse_spark import mxfp4_moe
@@ -47,10 +50,22 @@ def _layers():
             w13_weight_scale=u8(EXPERTS, 2 * INTER, HIDDEN // 32, low=116, high=122),
             w2_weight=u8(EXPERTS, HIDDEN, INTER // 2),
             w2_weight_scale=u8(EXPERTS, HIDDEN, INTER // 32, low=116, high=122),
+            expert_hidden_size=HIDDEN,
+            intermediate_size=INTER,
+            a4w4_weights=None,
+            native_dropped=False,
+            gfx942_w4a16=False,
         )
-        reason = mxfp4_moe.prepare_gfx942_w4a16(layer)
+        # Tensors of its own: preparing empties them.
+        w4a16 = SimpleNamespace(
+            **{
+                k: v.detach() if torch.is_tensor(v) else v
+                for k, v in vars(layer).items()
+            }
+        )
+        reason = mxfp4_moe.prepare_gfx942_w4a16(w4a16)
         assert reason is None, reason
-        built.append(layer)
+        built.append((layer, w4a16))
     return built
 
 
@@ -61,8 +76,10 @@ def _batch(rows: int, seed: int):
     return x.cuda(), torch.softmax(top, dim=-1).cuda(), ids.to(torch.int32).cuda()
 
 
-@marker.parametrize("rows", [1, 2, 4, 8, 16, 32, 64, 128, 192], [1, 8, 64])
-@marker.benchmark("provider", ["triton", "flydsl"], gate=["flydsl"])
+@marker.parametrize(
+    "rows", [1, 2, 4, 8, 16, 32, 64, 128, 192, 512, 2048, 8192], [1, 8, 64, 2048]
+)
+@marker.benchmark("provider", ["triton", "w4a16"], gate=["w4a16"])
 def benchmark(rows: int, provider: str):
     hip = current_arch().hip
     if hip is None or hip.gcn_arch != "gfx942":
@@ -71,24 +88,26 @@ def benchmark(rows: int, provider: str):
     from sglang.srt.rocm_muse_spark.muse_moe_triton import muse_moe_triton
 
     layers = _layers()
+    if not mxfp4_moe.gfx942_w4a16_applies(layers[0][1], rows):
+        marker.skip("this AITER has no BF16 x MXFP4 grouped GEMMs")
     batches = [_batch(rows, seed=1000 * rows + i) for i in range(LAYERS)]
     norm = torch.zeros(HIDDEN, dtype=torch.bfloat16, device="cuda")
 
     def triton():
-        for e, (x, scores, ids) in zip(layers, batches):
+        for (e, _), (x, scores, ids) in zip(layers, batches):
             muse_moe_triton(
                 x, scores, ids, e.w13_weight, e.w2_weight, START, norm, eps=EPS,
                 post_norm_gain=1.0, w13_scale=e.w13_weight_scale,
                 w2_scale=e.w2_weight_scale,
             )  # fmt: skip
 
-    def flydsl():
-        for e, (x, scores, ids) in zip(layers, batches):
+    def w4a16():
+        for (_, e), (x, scores, ids) in zip(layers, batches):
             mxfp4_moe.run_gfx942_w4a16(
                 x, scores, ids, e, START, norm, EPS, 1.0, True
             )  # fmt: skip
 
-    step = flydsl if provider == "flydsl" else triton
+    step = w4a16 if provider == "w4a16" else triton
     return marker.do_bench(step, disable_log_bandwidth=True)
 
 

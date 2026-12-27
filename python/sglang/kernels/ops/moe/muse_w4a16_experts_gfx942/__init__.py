@@ -8,8 +8,9 @@ normalizes every expert's output before the routing weights apply. Three launche
 * ``product`` as gate/up: ``act[pair] = silu(gate) * up``;
 * ``product`` as down: ``y[pair] = W2 act[pair]``.
 
-The weights are read in place, row-major as the checkpoint has them. The MXFP4 decode
-is exact. The order of the f32 additions differs from ``muse_moe_triton``'s, and which
+The weights are read in place: row-major as the checkpoint has them, or (``preshuffled``)
+in the 16 x 16 layout of AITER's grouped GEMMs, so that one copy serves both. The MXFP4
+decode is exact. The order of the f32 additions differs from ``muse_moe_triton``'s, and which
 of two orders a pair gets depends on whether other rows of the batch route to its
 expert: a token's output is not batch invariant, so deterministic inference must not
 use this.
@@ -45,7 +46,7 @@ class _Kernels(msgspec.Struct, frozen=True):
 _compiled: dict = {}
 
 
-def _build(device) -> _Kernels:
+def _build(device, preshuffled: bool) -> _Kernels:
     import flydsl.compiler as flyc
 
     from ..w4a16_experts_gfx942._isa import tab_words
@@ -58,8 +59,16 @@ def _build(device) -> _Kernels:
     z = empty.data_ptr()
     kernels = _Kernels(
         prep=flyc.compile(prep.build_prep(), z, z, z, z, 0, 0, 0, stream),
-        gate_up=flyc.compile(product.build_product(down=False), *([z] * 5), stream),
-        down=flyc.compile(product.build_product(down=True), *([z] * 5), stream),
+        gate_up=flyc.compile(
+            product.build_product(down=False, preshuffled=preshuffled),
+            *([z] * 5),
+            stream,
+        ),
+        down=flyc.compile(
+            product.build_product(down=True, preshuffled=preshuffled),
+            *([z] * 5),
+            stream,
+        ),
     )
     torch.cuda.synchronize(device)
     return kernels
@@ -67,17 +76,18 @@ def _build(device) -> _Kernels:
 
 # The kernels on this device, built once a process;
 # None when they cannot be had here, which is reported once and not retried.
-def _compile(device) -> Optional[_Kernels]:
-    if device not in _compiled:
+def _compile(device, preshuffled: bool) -> Optional[_Kernels]:
+    key = device, preshuffled
+    if key not in _compiled:
         try:
-            _compiled[device] = _build(device)
+            _compiled[key] = _build(device, preshuffled)
         except ImportError as e:  # an environment without FlyDSL, or an older AITER
             logger.info("FlyDSL or AITER is missing or too old: %s", e)
-            _compiled[device] = None
+            _compiled[key] = None
         except Exception:  # whatever the compiler raises: the layers keep working
             logger.warning("muse_w4a16_experts_gfx942 did not build", exc_info=True)
-            _compiled[device] = None
-    return _compiled[device]
+            _compiled[key] = None
+    return _compiled[key]
 
 
 def rejection(
@@ -110,9 +120,9 @@ def rejection(
     return None
 
 
-def supported(device) -> bool:
+def supported(device, preshuffled: bool = False) -> bool:
     """Whether the kernels build here (compiled once a process, on the first call)."""
-    return _compile(device) is not None
+    return _compile(device, preshuffled) is not None
 
 
 def muse_w4a16_experts_gfx942(
@@ -123,13 +133,16 @@ def muse_w4a16_experts_gfx942(
     s13: torch.Tensor,
     w2: torch.Tensor,
     s2: torch.Tensor,
+    *,
+    preshuffled: bool = False,
 ) -> torch.Tensor:
     """The routed experts' outputs before the per-expert norm, BF16 ``[8 S, 4096]``.
 
     x: BF16 ``[S, 4096]``, S up to MAX_ROWS. topk_ids: ``[S, 8]`` global expert ids, a
     row naming an expert at most once. Row ``8 t + j`` of the result belongs to
     ``topk_ids[t, j]``; the row of an expert outside ``local_start ..`` is **not
-    written**. The weights must have passed ``rejection``, and ``supported`` be True.
+    written**. The weights must have passed ``rejection`` (before any preshuffle), and
+    ``supported`` be True for their layout.
     Captures into a CUDA graph: no host work depends on the routing."""
     from ..w4a16_experts_gfx942._isa import tab_words
 
@@ -144,7 +157,7 @@ def muse_w4a16_experts_gfx942(
     y = torch.empty((pairs, HIDDEN), dtype=torch.bfloat16, device=device)
     if rows == 0:
         return y
-    kernels = _compile(device)
+    kernels = _compile(device, preshuffled)
     if kernels is None:
         raise RuntimeError("muse_w4a16_experts_gfx942 cannot be built here")
     x = x.contiguous()

@@ -210,11 +210,26 @@ def _row_task(a, slot, j, lane):
         bo.buffer_store(word, rsrc(a["out"]), pair * (INTER // 2) + 4 * j + dword)
 
 
-# The lane's weights of a row for steps 4 quad .. and the row's 16 scale codes,
-# where byte 4 i + q is the code of step 4 quad + i.
+# The lane's weights of a row for steps 4 quad .., and each step's scale code as
+# (dword, bit offset of the code).
 def _quad_loads(a, row, q, quad):
+    if const_expr(a["preshuffled"]):
+        return _preshuffled_quad_loads(a, row, q, quad)
     ws = [weight_load(a["w"], row, HIDDEN // 2, q, 4 * quad + i) for i in range(4)]
-    return ws, ld_vec(a["s"], row * SCALE_DWORDS + 4 * quad, 4, CM_NT)
+    codes = ld_vec(a["s"], row * SCALE_DWORDS + 4 * quad, 4, CM_NT)
+    return ws, [(codes[i], q * 8) for i in range(4)]
+
+
+# The same bytes in AITER's layout. Weights (shuffle_weight 16 x 16): 16 rows x 128 K a
+# KiB, lane by lane. Scales (e8m0_shuffle): 32 rows x 256 K in 256 bytes, a dword a
+# lane: 2 steps x 2 tiles of 16 rows.
+def _preshuffled_quad_loads(a, row, q, quad):
+    tile, r = row // 16, row % 16
+    at = tile * (16 * ROW_DWORDS) + 1024 * quad + 64 * q + 4 * r
+    ws = [ld_vec(a["w"], at + 256 * i, 4, CM_NT) for i in range(4)]
+    at = (tile // 2) * (32 * SCALE_DWORDS) + 128 * quad + 16 * q + r
+    codes = [ld_i32(a["s"], at + 64 * h, CM_NT) for h in range(2)]
+    return ws, [(codes[i // 2], (2 * (i % 2) + tile % 2) * 8) for i in range(4)]
 
 
 def _x_loads(a, tok, q, step):
@@ -246,7 +261,8 @@ def _wide_task(a, slot, cnt, j, lane):
             # Keeps a step's loads where they are issued;
             # LLVM's scheduler otherwise moves them many steps up, out of registers.
             rocdl.sched_barrier(0)
-            code = (fx.Int32(codes[i]) >> (q * 8)) & 0xFF
+            word, shift = codes[i]
+            code = (fx.Int32(word) >> shift) & 0xFF
             accs = step_mfma(accs, ws[i], tables(code), xs)
     # A lane holds rows 4 q .. of its column: gate in lane groups 0 and 1,
     # the up sums of the same K 32 lanes further.
@@ -274,7 +290,9 @@ def _run(a, bid, tid):
         slot = TAB0 + TAB_SLOT * (task // a["tasks"])
         j = task % a["tasks"]
         cnt = sload(a["tab"], slot + 1)
-        if cnt > 1:
+        if const_expr(a["preshuffled"]):
+            _wide_task(a, slot, cnt, j, lane)
+        elif cnt > 1:
             _wide_task(a, slot, cnt, j, lane)
         else:
             _row_task(a, slot, j, lane)
@@ -282,13 +300,16 @@ def _run(a, bid, tid):
 
 # launch(w, s, x, tab, out, stream) takes addresses. Gate/up: x is prep's xp [S, 4096],
 # out is act; down: x is act, out is y.
-def build_product(*, down: bool):
+def build_product(*, down: bool, preshuffled: bool = False):
     name = "muse_w4a16_experts_gfx942_" + ("down" if down else "gate_up")
+    if preshuffled:
+        name += "_preshuffled"
     rows = HIDDEN if down else 2 * INTER  # of an expert's weight
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kernel(w: Int64, s: Int64, x: Int64, tab: Int64, out: Int64):
         a = {"w": w, "s": s, "xp": x, "tab": tab, "out": out, "down": down}
+        a["preshuffled"] = preshuffled
         a["n_rows"], a["tasks"] = rows, rows // 16
         a["gap"], a["row_step"] = (8, 16) if down else (INTER, 8)
         a["per_x"] = 1 if down else TOP_K  # pairs that share a row of x
