@@ -1162,9 +1162,11 @@ class TestModelConsumersAndVisionDP(CustomTestCase):
 
         class _StubDS:
             config = cfg
+            use_data_parallel = False
             image_start = torch.zeros(8, dtype=torch.bfloat16)
             image_newline = torch.zeros(8, dtype=torch.bfloat16)
             image_end = torch.zeros(8, dtype=torch.bfloat16)
+            _encode_spans = DeepseekV4ForCausalLM._encode_spans
 
             def vision(self, patches, vh, vw):
                 seen.append(patches)

@@ -1776,7 +1776,7 @@ class ModelConfig:
             self.hf_config.architectures, self.hf_text_config
         )
         # Drafts keep the listed rules: speculative workers size draft KV pools
-        # themselves, e.g. FROZEN_KV_MTP passes a single-pool dummy config.
+        # themselves.
         self.is_hybrid_swa = (
             is_hybrid_swa_model(self.hf_config.architectures, self.hf_text_config)
             and not (layer_types_only and self.is_draft_model)
