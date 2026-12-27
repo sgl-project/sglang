@@ -83,7 +83,7 @@ class MistralDetector(BaseFormatDetector):
         tool_part = text[marker_idx:]
 
         # Canonical: `[TOOL_CALLS] [{...}, ...]` or `[TOOL_CALLS][{...}, ...]`
-        if self._json_array_prefix_re.search(tool_part):
+        if self._json_array_prefix_re.match(tool_part):
             json_array_str = self._extract_json_array(tool_part)
             if not json_array_str:
                 return StreamingParseResult(normal_text=normal_text, calls=[])
@@ -213,7 +213,7 @@ class MistralDetector(BaseFormatDetector):
             return StreamingParseResult(normal_text="", calls=calls)
 
         # Canonical format delegates to the BaseFormatDetector JSON streaming logic.
-        array_match = self._json_array_prefix_re.search(current_text)
+        array_match = self._json_array_prefix_re.match(current_text)
         if array_match is not None:
             prev_bot_token = self.bot_token
             self.bot_token = array_match.group(0)

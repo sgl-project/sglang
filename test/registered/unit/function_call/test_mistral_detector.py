@@ -282,6 +282,37 @@ class TestMistralDetector(CustomTestCase):
                 self.assertEqual(params, {"city": "Paris"})
                 self.assertEqual(detector.bot_token, "[TOOL_CALLS] [")
 
+    def test_compact_call_with_array_prefix_in_args(self):
+        """Markers inside compact-call arguments must not trigger JSON-array parsing."""
+        for query in ("[TOOL_CALLS][examples]", "[TOOL_CALLS] [examples]"):
+            with self.subTest(query=query):
+                text = f'[TOOL_CALLS]search[ARGS]{{"query":"{query}"}}'
+                result = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(result.normal_text, "")
+                self.assertEqual([c.name for c in result.calls], ["search"])
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters),
+                    {"query": query},
+                )
+
+                detector = MistralDetector()
+                chunks = [
+                    f'[TOOL_CALLS]search[ARGS]{{"query":"{query}',
+                    '"}',
+                ]
+                all_calls = []
+                normal_text = ""
+                for chunk in chunks:
+                    res = detector.parse_streaming_increment(chunk, self.tools)
+                    all_calls.extend(res.calls)
+                    normal_text += res.normal_text
+                self.assertEqual(normal_text, "")
+                self.assertEqual([c.name for c in all_calls if c.name], ["search"])
+                self.assertEqual(
+                    json.loads("".join(c.parameters for c in all_calls)),
+                    {"query": query},
+                )
+
 
 if __name__ == "__main__":
     import unittest
