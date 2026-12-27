@@ -1,6 +1,5 @@
-"""Unit tests for MiniMax-H3 SP modality-split logits layout and gather."""
-
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -12,17 +11,6 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
     _build_local_logits_layout,
 )
-
-
-class _FakeSpGroup:
-    def __init__(self, world_size: int, rank: int, rank_tensors: list[torch.Tensor]):
-        self.world_size = world_size
-        self.rank_in_group = rank
-        self.ranks = list(range(world_size))
-        self.device_group = (world_size, rank, rank_tensors)
-
-    def all_gather(self, t: torch.Tensor, dim: int = 0) -> torch.Tensor:
-        return torch.cat(self.device_group[2], dim=dim)
 
 
 class TestMiniMaxH3SpLogits(unittest.TestCase):
@@ -59,78 +47,60 @@ class TestMiniMaxH3SpLogits(unittest.TestCase):
                 self.assertEqual(layout["video"]["global_slice"], (0, 37296))
                 self.assertEqual(layout["audio"]["total"], 414)
 
-    def test_packed_gather_and_broadcast_match_reference_bit_exact(self):
-        torch.manual_seed(0)
-        ws = 4
-        seq_len = 65536
+    def test_packed_gather_restores_modality_order(self):
+        ws, seq_len = 4, 65536
         local_len = seq_len // ws
-        full_v = torch.randn(seq_len, 96, dtype=torch.float32)
-        full_a = torch.randn(seq_len, 32, dtype=torch.float32)
-        # >30% dead AND >=16K saved rows -> triggers pack_before_gather for video
-        video_pos = torch.cat([torch.arange(0, 10000), torch.arange(32768, 42768)])
-        # Permuted audio spanning two ranks
-        audio_pos = torch.tensor([16386, 16380, 16385, 16381], dtype=torch.long)
-
-        ref_v = full_v.index_select(0, video_pos)
-        ref_a = full_a.index_select(0, audio_pos)
-
-        v_shards = list(full_v.chunk(ws, dim=0))
-        a_shards = list(full_a.chunk(ws, dim=0))
-
-        # Verify pack_before_gather triggered for video and multi-rank pack for audio
+        # The video layout leaves two ranks empty. Audio alternates between ranks.
+        video = torch.cat([torch.arange(10000), torch.arange(32768, 42768)])
+        audio = torch.tensor([16386, 16380, 16385, 16381])
         plans = [
             _build_local_logits_layout(
                 seq_len=seq_len,
-                infer_out_pos=video_pos,
-                audio_pos=audio_pos,
+                infer_out_pos=video,
+                audio_pos=audio,
                 world_size=ws,
-                rank=r,
+                rank=rank,
                 device=torch.device("cpu"),
             )
-            for r in range(ws)
+            for rank in range(ws)
         ]
         self.assertTrue(plans[0]["video"]["pack_before_gather"])
         self.assertIsNone(plans[0]["audio"]["single_owner"])
+        sp_group = SimpleNamespace(device_group=object())
+        for modality, pos, width in (("video", video, 96), ("audio", audio, 32)):
+            full = torch.arange(seq_len * width, dtype=torch.float32).view(
+                seq_len, width
+            )
+            expected = full[pos]
+            owners = pos // local_len
+            packed = [expected[owners == rank] for rank in range(ws)]
+            for rank, shard in enumerate(full.chunk(ws)):
 
-        # Simulate all_gather_into_tensor across all 4 ranks
-        for modality, shards, pos, ref in [
-            ("video", v_shards, video_pos, ref_v),
-            ("audio", a_shards, audio_pos, ref_a),
-        ]:
-            sent = {}
-            for r in range(ws):
-                plan = plans[r][modality]
-                sl = plan["my_local_slice"]
-                cnt = plan["my_count"]
-                mr = plan["max_rows"]
-                buf = torch.zeros((mr, shards[r].shape[-1]), dtype=shards[r].dtype)
-                if cnt:
-                    if sl is not None:
-                        buf[:cnt].copy_(shards[r][sl[0] : sl[1]])
-                    else:
-                        buf[:cnt].copy_(shards[r].index_select(0, plan["my_local_idx"]))
-                sent[r] = buf
-            gathered_all = torch.cat([sent[r] for r in range(ws)], dim=0)
+                def gather(recv, send, group):
+                    self.assertIs(group, sp_group.device_group)
+                    rows = len(packed[rank])
+                    self.assertTrue(torch.equal(send[:rows], packed[rank]))
+                    for peer, buf in enumerate(recv.chunk(ws)):
+                        values = send[:rows] if peer == rank else packed[peer]
+                        buf[: len(values)].copy_(values)
 
-            def _fake_ag_into(recv, send, group=None):
-                recv.copy_(gathered_all)
-
-            for r in range(ws):
-                sp_group = _FakeSpGroup(ws, r, shards)
-                with patch(
-                    "sglang.multimodal_gen.runtime.models.dits.minimax_h3.dist.all_gather_into_tensor",
-                    side_effect=_fake_ag_into,
+                with (
+                    self.subTest(modality=modality, rank=rank),
+                    patch.object(
+                        torch.distributed, "all_gather_into_tensor", side_effect=gather
+                    ) as collective,
                 ):
                     got = _sp_gather_modality_logits(
-                        shards[r],
+                        shard,
                         pos,
-                        plans[r][modality],
+                        plans[rank][modality],
                         sp_group=sp_group,
                         sp_ws=ws,
-                        sp_rank=r,
+                        sp_rank=rank,
                         seq_len=seq_len,
                     )
-                self.assertTrue(torch.equal(got, ref))
+                    collective.assert_called_once()
+                    self.assertTrue(torch.equal(got, expected))
 
 
 if __name__ == "__main__":
