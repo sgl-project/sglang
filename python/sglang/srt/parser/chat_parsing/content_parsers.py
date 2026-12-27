@@ -44,6 +44,19 @@ def _bool(text: str, args: dict) -> bool:
 # that should never appear in real LLM output.
 _LAX_OPEN, _LAX_CLOSE = "\x01", "\x02"
 
+# Quoted strings are matched whole so their contents never look like bare keys;
+# bare keys may follow `{` or `,` with whitespace and precede `:` with whitespace.
+_UNQUOTED_KEY_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|(?P<prefix>[{,]\s*)(?P<key>[\w.-]+)(?P<sep>\s*):'
+)
+
+
+def _quote_unquoted_key(match: Any) -> str:
+    key = match.group("key")
+    if key is None:
+        return match.group(0)
+    return f'{match.group("prefix")}"{key}"{match.group("sep")}:'
+
 
 def _json(text: str, args: dict) -> Any:
     """JSON parser with optional dialect knobs for LLM-emitted quirks.
@@ -72,7 +85,7 @@ def _json(text: str, args: dict) -> Any:
         working = re.sub(pattern, _capture, working, flags=re.DOTALL)
 
     if unquoted_keys:
-        working = re.sub(r"(?<=[{,])(\w+):", r'"\1":', working)
+        working = _UNQUOTED_KEY_RE.sub(_quote_unquoted_key, working)
 
     for i, s in enumerate(captured):
         working = working.replace(f"{_LAX_OPEN}{i}{_LAX_CLOSE}", json.dumps(s))

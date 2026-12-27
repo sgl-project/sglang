@@ -285,6 +285,48 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             parse_response("<x>{}</x>", spec_with({"a": "{missing}"}), prefix="")
 
+    def test_unquoted_keys_accept_whitespace_and_ignore_quoted_strings(self):
+        """Bare keys may be spaced from `{`/`,`/`:` (as Gemma4's native parser
+        accepts), and quoted strings must not be rewritten as keys."""
+        with self.subTest("spaced bare keys"):
+            model_out = (
+                "<|tool_call>call:get_weather{\n"
+                '  location: <|"|>New York<|"|>,\n'
+                "  days : 3\n"
+                "}<tool_call|>"
+            )
+            self.assertEqual(
+                parse_response(model_out, gemma4_template, prefix="")["tool_calls"],
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": {"location": "New York", "days": 3},
+                        },
+                    }
+                ],
+            )
+        with self.subTest("comma inside quoted string"):
+            quoted_template = {
+                "defaults": {"role": "assistant"},
+                "start_anchor": "<|a|>",
+                "fields": {
+                    "tool_calls": {
+                        "open": "<call>",
+                        "close": "</call>",
+                        "content": "json",
+                        "content_args": {"unquoted_keys": True},
+                    },
+                },
+            }
+            self.assertEqual(
+                parse_response(
+                    '<call>{"text": "a,b:c"}</call>', quoted_template, prefix=""
+                )["tool_calls"],
+                {"text": "a,b:c"},
+            )
+
 
     def test_join_concatenates_repeated_matches(self):
         template_spec = {
