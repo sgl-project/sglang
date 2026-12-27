@@ -31,7 +31,13 @@ CM = ENABLED and bool(FLAGS & 1024) and not (FLAGS & 8)
 # H138 SGLANG_OPT_H138_UV=1 (with SGLANG_OPT_H67_MVC=1): instead of h67_mvc (split merge + split-K W_UV + cluster
 # DSMEM reduce), run h67_merge (the same merge, its own kernel) and h67_uv (full-K W_UV per (head, 32-wide v slice),
 # no cluster): bit-identical to h67_mvc (kb-h138 K8/K10), ~1.3-2.5 us shorter per call at TP8 6 rows. Rows <= 16.
-UV = MVC and os.environ.get("SGLANG_OPT_H138_UV", "0").strip() not in ("", "0") and not (FLAGS & 8)
+_UV_ENV = os.environ.get("SGLANG_OPT_H138_UV", "0").strip()
+_UV_MODE = int(_UV_ENV) if _UV_ENV.isdigit() else 0
+# 1: h67_merge + h67_uv; 2: same, the merge kernel at 128 threads x 4 values (merge flag 4096); 3 / 4: h67_muv (merge +
+# W_UV per (v slice 32 / 64, head, row), one kernel, no cluster). All bit-identical to h67_mvc.
+UV = MVC and _UV_MODE in (1, 2) and not (FLAGS & 8)
+UV_MERGE_FLAGS = 4096 if (UV and _UV_MODE == 2) else 0
+MUV_VS = {3: 32, 4: 64}.get(_UV_MODE, 0) if (MVC and not (FLAGS & 8)) else 0
 # Tokens per CTA (KV split): "auto" = 256 (2 tiles, own-tile max) for rows >= the big-rows bound, else 128. Bound:
 # SGLANG_OPT_H67_BIG_ROWS (10) at 16 heads/rank (TP4: T256 faster at 12 rows, T128 at 1-6), _BIG_ROWS8 (4) at 8 heads
 # (TP8: T256 faster at 6 and 12 rows, T128 at 1; bench r5).
@@ -74,6 +80,7 @@ def _module():
             ("mvc", "h67_smla::Binding::mvc"),
             ("run_cm", "h67_smla::Binding::run_cm"),
             ("uv", "h67_smla::Binding::uv"),
+            ("muv", "h67_smla::Binding::muv"),
         ],
         extra_include_paths=[str(Path(sglang.__file__).parent / "kernels/jit/csrc")],
     )
@@ -176,8 +183,10 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
             _LOGGED[1] = True
             logger.info("H67 sparse MLA: merge deferred to W_UV (h67_mvc) in use")
         return out
-    mod.merge(partial, stats, out.view(rows, nh * DIM), rows, splits, float(bmm2_scale), sl, FLAGS)
-    if UV and DEFER[0] and rows <= 16:
+    uv_now = UV and DEFER[0] and rows <= 16
+    mod.merge(partial, stats, out.view(rows, nh * DIM), rows, splits, float(bmm2_scale), sl,
+              FLAGS | (UV_MERGE_FLAGS if uv_now else 0))
+    if uv_now:
         _PENDING[0] = ("cm", out.data_ptr(), rows, out)
         if not _LOGGED[2]:
             _LOGGED[2] = True
@@ -205,6 +214,12 @@ def consume(attn_output, w_vc, out):
     if ptr != attn_output.data_ptr() or attn_output.shape[0] != rows:
         raise RuntimeError("H67: deferred merge does not match the W_UV input")
     _PENDING[0] = None
+    if MUV_VS:
+        if not _LOGGED[2]:
+            _LOGGED[2] = True
+            logger.info(f"H138 MUV in use: h67_muv (v slice {MUV_VS}) in place of h67_mvc (rows {rows}, splits {splits})")
+        _module().muv(partial, stats, w_vc, out, rows, splits, bmm2, sl, FLAGS, MUV_VS)
+        return True
     _module().mvc(partial, stats, w_vc, out, rows, splits, bmm2, sl, FLAGS, 0)
     return True
 

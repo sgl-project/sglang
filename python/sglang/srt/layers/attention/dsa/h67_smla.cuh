@@ -606,7 +606,7 @@ __device__ __forceinline__ float merge_vals(const float* partial, const float2* 
   for (int e = 0; e < NV; ++e) acc[e] = 0.f;
   float den = 0.f;
   if (f_bfp) {
-    uint4 u[KS][NV / 8];
+    uint4 u[KS][NV / 8 > 0 ? NV / 8 : 1];  // NV 4 (H138): FP32 partials only
 #pragma unroll
     for (int c = 0; c < KS; ++c) {
       const __nv_bfloat16* pb =
@@ -671,13 +671,22 @@ struct MergeParams {
 };
 
 // One CTA per (head, row), 128 threads x 4 dims.
-template <int KS>
+template <int KS, int NV = 8>
 __global__ void __launch_bounds__(128) h67_merge_kernel(const __grid_constant__ MergeParams p) {
   const int h = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
   const bool f_fma = p.flags & 1, f_bfp = p.flags & 8;
   pdl_trigger();
   pdl_wait();
   const int64_t base = static_cast<int64_t>(row) * p.splits * p.heads + h;
+  if constexpr (NV == 4) {
+    // H138 (merge flag 4096, FP32 partials): 128 threads x 4 dims, same per-value expressions (bit-identical)
+    float acc4[4];
+    const float den = merge_vals<4, KS>(p.partial, p.stats, base, p.splits, 4 * tid, f_fma, false, p.scale_log2, acc4, p.heads);
+    const float sc = den > 0.f ? p.out_scale / den : 0.f;
+    __nv_bfloat162 o2[2] = {__floats2bfloat162_rn(acc4[0] * sc, acc4[1] * sc), __floats2bfloat162_rn(acc4[2] * sc, acc4[3] * sc)};
+    *reinterpret_cast<uint2*>(p.out + row * p.out_stride + h * kDim + 4 * tid) = *reinterpret_cast<uint2*>(o2);
+    return;
+  }
   float acc[8];
   // 64 threads x 8 dims (bf16 partials need 8-wide loads)
   const float den = tid < 64 ? merge_vals<8, KS>(p.partial, p.stats, base, p.splits, 8 * tid, f_fma, f_bfp, p.scale_log2, acc, p.heads) : 0.f;
@@ -958,6 +967,112 @@ __global__ void __launch_bounds__(128) h67_uv_kernel(const __grid_constant__ UvP
   if (dbg && tid == 0) dbg[3] = gtimer();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// H138 h67_muv: split merge + W_UV in one kernel with no cluster and no split-K: grid (256/VS v-slices, heads, rows),
+// 128 threads. CTA (j, h, r): pre-wait w[h, :, VS*j : VS*j+VS] -> SMEM; then thread t merges latent dims [4t, 4t+4)
+// of (r, h) from the FP32 partials (merge_vals<4>: h67_merge's per-value expressions) -> BF16 A row 0 (rows 1-15 of
+// the m16 tile read a zero row); per 64-dim chunk an m16n8k16 chain from 0, out = bf16(((0+Y0)+Y1)..+Y7) for row 0.
+// Bit-identical to h67_mvc (each mma output element depends only on its own row and column).
+struct MuvParams {
+  const float* partial;
+  const float2* stats;
+  const __nv_bfloat16* w;  // [heads, 512, 256] BF16
+  __nv_bfloat16* out;      // [rows, heads*256] (row stride out_stride)
+  int64_t out_stride;
+  int splits, flags;
+  float out_scale, scale_log2;
+  int heads;
+};
+template <int VS, int WT>
+struct MuvSmem {
+  __nv_bfloat16 w[WT ? VS : kDim][WT ? kUvAPitch : VS + 8];
+  __nv_bfloat16 a[2][kUvAPitch];  // row 0: the merged latent, row 1: zeros
+};
+template <int VS, int WT, int KS>
+__global__ void __launch_bounds__(128) h67_muv_kernel(const __grid_constant__ MuvParams p) {
+  static_assert(VS == 32 || VS == 64, "v slice 32 or 64");
+  constexpr int kNtw = VS / 32;  // 8-wide n-tiles per warp
+  extern __shared__ __align__(128) uint8_t smem_raw[];
+  MuvSmem<VS, WT>& s = *reinterpret_cast<MuvSmem<VS, WT>*>(smem_raw);
+  const int j = blockIdx.x, h = blockIdx.y, r = blockIdx.z, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int g = lane / 4, t = lane % 4;
+  const bool f_fma = p.flags & 1;
+  pdl_trigger();
+  if constexpr (WT == 0) {
+    const __nv_bfloat16* wsrc = p.w + static_cast<int64_t>(h) * kDim * kV + VS * j;
+#pragma unroll
+    for (int i = 0; i < kDim * VS / 8 / 128; ++i) {
+      const int c = tid + 128 * i, rr = c / (VS / 8), col = (c % (VS / 8)) * 8;
+      cp_async16(&s.w[rr][col], wsrc + static_cast<int64_t>(rr) * kV + col);
+    }
+  } else {
+    const __nv_bfloat16* wsrc = p.w + (static_cast<int64_t>(h) * kV + VS * j) * kDim;
+#pragma unroll
+    for (int i = 0; i < kDim * VS / 8 / 128; ++i) {
+      const int c = tid + 128 * i, rr = c / (kDim / 8), col = (c % (kDim / 8)) * 8;
+      cp_async16(&s.w[rr][col], wsrc + static_cast<int64_t>(rr) * kDim + col);
+    }
+  }
+  cp_async_commit();
+  for (int c = tid; c < kUvAPitch / 8; c += 128) *reinterpret_cast<uint4*>(&s.a[1][8 * c]) = make_uint4(0, 0, 0, 0);
+  pdl_wait();
+  {
+    float acc[4];
+    const int64_t base = static_cast<int64_t>(r) * p.splits * p.heads + h;
+    const float den = merge_vals<4, KS>(p.partial, p.stats, base, p.splits, 4 * tid, f_fma, false, p.scale_log2, acc, p.heads);
+    const float sc = den > 0.f ? p.out_scale / den : 0.f;
+    __nv_bfloat162 o2[2] = {__floats2bfloat162_rn(acc[0] * sc, acc[1] * sc), __floats2bfloat162_rn(acc[2] * sc, acc[3] * sc)};
+    *reinterpret_cast<uint2*>(&s.a[0][4 * tid]) = *reinterpret_cast<uint2*>(o2);
+  }
+  cp_async_wait<0>();
+  __syncthreads();
+  const int mi = lane / 8, lr = lane % 8;
+  const int arow = ((mi & 1) * 8 + lr) == 0 ? 0 : 1;
+  float sum[kNtw][4];
+#pragma unroll
+  for (int n = 0; n < kNtw; ++n)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) sum[n][e] = 0.f;
+#pragma unroll
+  for (int k = 0; k < kDim / kChunk; ++k) {
+    float acc[kNtw][4];
+#pragma unroll
+    for (int n = 0; n < kNtw; ++n)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[n][e] = 0.f;
+#pragma unroll
+    for (int kp = 0; kp < kChunk / 32; ++kp) {
+      const int d0 = kChunk * k + 32 * kp;
+      uint32_t a[2][4];
+#pragma unroll
+      for (int q = 0; q < 2; ++q) ldsm_x4_p(a[q], smem_addr(&s.a[arow][d0 + 16 * q + (mi >> 1) * 8]));
+#pragma unroll
+      for (int n = 0; n < kNtw; ++n) {
+        const int v0 = 8 * (kNtw * warp + n);
+        uint32_t r4[4];
+        if constexpr (WT == 0) {
+          ldsm_x4_trans_p(r4, smem_addr(&s.w[d0 + 8 * mi + lr][v0]));
+        } else {
+          ldsm_x4_p(r4, smem_addr(&s.w[v0 + lr][d0 + 8 * mi]));
+        }
+#pragma unroll
+        for (int q = 0; q < 2; ++q) mma_bf16(acc[n], a[q], r4[2 * q], r4[2 * q + 1]);
+      }
+    }
+#pragma unroll
+    for (int n = 0; n < kNtw; ++n)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) sum[n][e] += acc[n][e];
+  }
+  if (g == 0) {
+#pragma unroll
+    for (int n = 0; n < kNtw; ++n) {
+      const int v = h * kV + VS * j + 8 * (kNtw * warp + n) + 2 * t;
+      *reinterpret_cast<__nv_bfloat162*>(p.out + r * p.out_stride + v) = __floats2bfloat162_rn(sum[n][0], sum[n][1]);
+    }
+  }
+}
+
 }  // namespace h67_smla
 
 #ifndef H67_SMLA_DEVICE_ONLY
@@ -1070,6 +1185,12 @@ struct Binding {
                   static_cast<float>(scale_log2),
                   static_cast<int>(heads)};
     RuntimeCheck(splits >= 1 && splits <= kMaxSplits, "merge splits");
+    if ((flags & 4096) && !(flags & 8)) {
+      auto k = splits <= 9 ? h67_merge_kernel<9, 4> : h67_merge_kernel<17, 4>;
+      LaunchKernel(dim3(static_cast<unsigned>(heads), static_cast<unsigned>(rows)), 128, out.device(), 0)
+          .config({.use_pdl = true})(k, p);
+      return;
+    }
     if (splits <= 9) {
       LaunchKernel(dim3(static_cast<unsigned>(heads), static_cast<unsigned>(rows)), 128, out.device(), 0)
           .config({.use_pdl = true})(h67_merge_kernel<9>, p);
@@ -1142,6 +1263,36 @@ struct Binding {
     };
     if (wt) go(h67_uv_kernel<1>, sizeof(UvSmem<1>));
     else go(h67_uv_kernel<0>, sizeof(UvSmem<0>));
+  }
+  // H138: h67_muv (merge + W_UV per (v slice, head, row)); vs = 32 or 64
+  static void muv(const tvm::ffi::TensorView partial, const tvm::ffi::TensorView stats, const tvm::ffi::TensorView w,
+                  const tvm::ffi::TensorView out, const int64_t rows, const int64_t splits, const double out_scale,
+                  const double scale_log2, const int64_t flags, const int64_t vs) {
+    using namespace sglang::host;
+    RuntimeCheck(rows >= 1 && rows <= 65535, "muv rows");
+    RuntimeCheck(!(flags & 8), "muv: FP32 partials only");
+    const int64_t heads = w.size(0);
+    RuntimeCheck(heads == 8 || heads == 16, "w_uv: 8 or 16 heads");
+    RuntimeCheck(out.ndim() == 2 && out.stride(1) == 1 && out.size(1) >= heads * kV, "out [rows, heads*256] bf16");
+    RuntimeCheck(w.ndim() == 3 && w.size(1) == kDim && w.size(2) == kV && w.stride(0) == kDim * kV, "w_uv [h, 512, 256]");
+    const bool wt = w.stride(1) == 1 && w.stride(2) == kDim;
+    RuntimeCheck(wt || (w.stride(2) == 1 && w.stride(1) == kV), "w_uv: v- or d-contiguous");
+    RuntimeCheck(splits >= 1 && splits <= kMaxSplits, "muv splits");
+    RuntimeCheck(vs == 32 || vs == 64, "muv vs 32 or 64");
+    MuvParams p{static_cast<const float*>(partial.data_ptr()), static_cast<const float2*>(stats.data_ptr()),
+                static_cast<const __nv_bfloat16*>(w.data_ptr()), static_cast<__nv_bfloat16*>(out.data_ptr()),
+                out.stride(0), static_cast<int>(splits), static_cast<int>(flags), static_cast<float>(out_scale),
+                static_cast<float>(scale_log2), static_cast<int>(heads)};
+    auto go = [&](auto kernel, size_t bytes, int nv) {
+      CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+      LaunchKernel(dim3(static_cast<unsigned>(kV / nv), static_cast<unsigned>(heads), static_cast<unsigned>(rows)), 128,
+                   out.device(), bytes).config({.use_pdl = true})(kernel, p);
+    };
+    const bool s9 = splits <= 9;
+#define H138_MUV(VS_, WT_) go(s9 ? h67_muv_kernel<VS_, WT_, 9> : h67_muv_kernel<VS_, WT_, 17>, sizeof(MuvSmem<VS_, WT_>), VS_)
+    if (vs == 32) { if (wt) H138_MUV(32, 1); else H138_MUV(32, 0); }
+    else { if (wt) H138_MUV(64, 1); else H138_MUV(64, 0); }
+#undef H138_MUV
   }
   static void mvc(const tvm::ffi::TensorView partial, const tvm::ffi::TensorView stats, const tvm::ffi::TensorView w,
                   const tvm::ffi::TensorView out, const int64_t rows, const int64_t splits, const double out_scale,
