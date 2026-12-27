@@ -53,6 +53,10 @@ class SchedulerConfig:
     backend_version: Optional[str] = None
 
     @property
+    def num_proposed_drafts(self) -> int:
+        return getattr(self.server_info, "_simulator_verify_width", 1) - 1
+
+    @property
     def attn_tp_size(self) -> int:
         divisor = self.attn_dp_size * self.cp_size
         if self.tp_size % divisor != 0:

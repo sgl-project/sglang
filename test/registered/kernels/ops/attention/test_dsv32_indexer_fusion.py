@@ -20,6 +20,7 @@ import torch
 from sglang.kernels.ops.attention.dsa.indexer_k import (
     fused_k_indexer_norm_rope,
     fused_k_indexer_norm_rope_store,
+    fused_k_indexer_norm_store,
 )
 from sglang.kernels.ops.attention.dsa.indexer_q import fused_q_indexer_rope_first_quant
 from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
@@ -387,6 +388,67 @@ def test_neox_hadamard_q_matches_reference():
     )
     deq = q_fp8.float() * scale
     assert ((deq - ref).abs() <= 0.0625 * ref.abs() + scale).all()
+
+
+@pytest.mark.parametrize("hadamard,neox", [(False, False)])
+@pytest.mark.parametrize("tokens", [1, 7, 3001])
+def test_k_nope_store_matches_identity_rope(hadamard, neox, tokens):
+    _skip_if_unavailable()
+    dev = "cuda"
+    g = torch.Generator(device=dev).manual_seed(17 + tokens + int(hadamard))
+    n_heads = 32
+    num_pages = 2 * ((tokens + PAGE_SIZE - 1) // PAGE_SIZE) + 2
+    cache0 = torch.full(
+        (num_pages, BYTES_PER_TOKEN * PAGE_SIZE), 0xA5, dtype=torch.uint8, device=dev
+    )
+    loc = torch.randperm(num_pages * PAGE_SIZE, device=dev, generator=g)[:tokens].to(
+        torch.int64
+    )
+    # Non-contiguous wk slice of the merged [wk | weights_proj] GEMM output.
+    kw = (
+        torch.randn(
+            tokens, HEAD_DIM + n_heads, dtype=torch.bfloat16, device=dev, generator=g
+        )
+        * 3
+    )
+    key = kw[:, :HEAD_DIM]
+    weight = 1.0 + 0.1 * torch.randn(
+        HEAD_DIM, dtype=torch.float32, device=dev, generator=g
+    )
+    bias = 0.1 * torch.randn(HEAD_DIM, dtype=torch.float32, device=dev, generator=g)
+    identity_cache = torch.cat(
+        [
+            torch.ones(MAX_POS, HALF, dtype=torch.float32, device=dev),
+            torch.zeros(MAX_POS, HALF, dtype=torch.float32, device=dev),
+        ],
+        dim=-1,
+    )
+    positions = torch.randint(
+        0, MAX_POS, (tokens,), dtype=torch.int64, device=dev, generator=g
+    )
+    positions[0] = 0
+
+    out_cache = cache0.clone()
+    ref_cache = cache0.clone()
+    fused_k_indexer_norm_store(
+        key, out_cache, loc, weight, bias, EPS, PAGE_SIZE, hadamard=hadamard
+    )
+    # Reference: the RoPE store kernel with an identity cos/sin table (no rotation).
+    fused_k_indexer_norm_rope_store(
+        key,
+        ref_cache,
+        loc,
+        weight,
+        bias,
+        EPS,
+        identity_cache,
+        positions,
+        PAGE_SIZE,
+        hadamard=hadamard,
+        neox_style=neox,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_cache, ref_cache)
 
 
 if __name__ == "__main__":

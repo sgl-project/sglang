@@ -49,6 +49,7 @@ __all__ = [
     "STANDARD_QKV_MAPPING",
     "STANDARD_GATE_UP_MAPPING",
     "STANDARD_STACKED_MAPPING",
+    "VL_STACKED_MAPPING",
     "LLAMA_STACKED_MAPPING",
     "filter_pp_weights",
     "register_weight_remap",
@@ -373,6 +374,17 @@ STANDARD_STACKED_MAPPING = StackedParamsDispatch(
         ("qkv_proj", "v_proj", "v"),
         ("gate_up_proj", "gate_proj", 0),
         ("gate_up_proj", "up_proj", 1),
+    )
+)
+
+# Vision-language loaders match dotted attention names and check up before gate.
+VL_STACKED_MAPPING = StackedParamsDispatch(
+    mappings=(
+        (".qkv_proj", ".q_proj", "q"),
+        (".qkv_proj", ".k_proj", "k"),
+        (".qkv_proj", ".v_proj", "v"),
+        ("gate_up_proj", "up_proj", 1),
+        ("gate_up_proj", "gate_proj", 0),
     )
 )
 

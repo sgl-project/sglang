@@ -13,8 +13,8 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.cuda is None
-    or not (get_platform().is_blackwell or get_platform().device_sm == 80),
-    reason="the kernel is enabled on Blackwell and SM80 only",
+    or not (get_platform().is_blackwell or get_platform().device_sm in (80, 90)),
+    reason="the kernel is enabled on Blackwell, SM90 and SM80 only",
 )
 blackwell_only = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -183,7 +183,7 @@ def test_one_cta_per_row_without_clusters():
         (dict(is_blackwell=True, device_sm=100), True),
         (dict(is_blackwell=False, device_sm=80), True),
         (dict(is_blackwell=False, device_sm=86), False),
-        (dict(is_blackwell=False, device_sm=90), False),
+        (dict(is_blackwell=False, device_sm=90), True),
     ],
 )
 def test_gate_platforms(monkeypatch, facts, expected):

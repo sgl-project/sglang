@@ -1,8 +1,10 @@
 """Early compatibility checks for the SGLang surfaces used by the simulator."""
 
+import importlib
 import inspect
 import os
 from importlib import metadata
+from importlib.util import find_spec
 
 SIMULATOR_SERVER_ARG_OVERRIDES = {
     "disable_decode_cuda_graph": True,
@@ -16,8 +18,8 @@ CPU_ATTENTION_OVERRIDES = {
 }
 
 
-# SGLang rejects the fake transport on prefill, which gets a fake sender from
-# C_PrefillBootstrapQueueHook instead; kept apart so non-PD runs carry neither.
+# SGLang validates the production backend on prefill. Simulator hooks select
+# its sender at runtime. Decode uses the fake backend for synthetic KV metadata.
 SIMULATOR_DECODE_OVERRIDES = {
     "disaggregation_transfer_backend": "fake",
 }
@@ -79,30 +81,20 @@ def _server_option(target, name):
     return getattr(target, name, None)
 
 
-def _validate_disaggregation_clock(target):
-    mode = _server_option(target, "disaggregation_mode")
-    # A standalone fake receiver has no upstream completion timestamp to replay.
-    if (
-        mode == "decode"
-        and _server_option(target, "disaggregation_transfer_backend") == "fake"
-    ):
-        return
-    if mode in ("prefill", "decode"):
-        validate_pd_simulation_mode()
-
-
 def validate_pd_simulation_mode() -> None:
-    """PD replays workload timestamps, which require the OFFLINE clock."""
+    """The two-pass benchmark replays request timestamps on the OFFLINE clock."""
     from sglang_simulator.simulation.manager.env import Envs
 
     if Envs.simulation_mode() != "OFFLINE":
-        raise ValueError("PD simulation requires OFFLINE mode")
+        raise ValueError(
+            "The two-pass PD benchmark requires OFFLINE mode. "
+            "For BLOCKING, launch PD workers behind sgl-router."
+        )
 
 
 def apply_simulator_server_args(target) -> None:
     """Apply simulator-owned values before constructing the final ServerArgs."""
     mode = _server_option(target, "disaggregation_mode")
-    _validate_disaggregation_clock(target)
     overrides = SIMULATOR_SERVER_ARG_OVERRIDES.copy()
     device = (
         target.get("device")
@@ -124,7 +116,6 @@ def apply_simulator_server_args(target) -> None:
 
 def validate_simulator_server_args(server_args) -> None:
     """Fail early if a process bypassed a simulator-owned launch entry point."""
-    _validate_disaggregation_clock(server_args)
     mismatches = [
         f"{name}={getattr(server_args, name, None)!r} (expected {expected!r})"
         for name, expected in SIMULATOR_SERVER_ARG_OVERRIDES.items()
@@ -147,20 +138,48 @@ def validate_launch_runtime() -> None:
     )
 
 
-def validate_benchmark_runtime() -> None:
-    from sglang.benchmark import serving
+def serving_benchmark_module_name() -> str:
+    """The serving benchmark client: `server_traffic`, named `serving` in
+    releases before it was renamed."""
+    if find_spec("sglang.benchmark.server_traffic") is not None:
+        return "sglang.benchmark.server_traffic"
+    return "sglang.benchmark.serving"
 
-    missing = [
-        name
-        for name in (
-            "BenchmarkMetrics",
-            "calculate_metrics",
-            "cli_main",
-            "get_request",
-            "run_benchmark",
-        )
-        if not hasattr(serving, name)
-    ]
+
+def serving_benchmark_takes_hooks(server_traffic) -> bool:
+    """Whether `run_benchmark` takes the `get_request` and `calculate_metrics`
+    hooks; older releases need them swapped on the module instead."""
+    run_benchmark = getattr(server_traffic, "run_benchmark", None)
+    return run_benchmark is not None and {
+        "get_request",
+        "calculate_metrics",
+    } <= set(inspect.signature(run_benchmark).parameters)
+
+
+def validate_benchmark_runtime() -> None:
+    server_traffic = importlib.import_module(serving_benchmark_module_name())
+
+    if serving_benchmark_takes_hooks(server_traffic):
+        traffic_metrics = importlib.import_module("sglang.benchmark.traffic_metrics")
+        surfaces = [
+            (server_traffic, "get_request"),
+            (server_traffic, "parse_cli_args"),
+            (traffic_metrics, "BenchmarkMetrics"),
+            (traffic_metrics, "calculate_metrics"),
+        ]
+    else:
+        surfaces = [
+            (server_traffic, name)
+            for name in (
+                "ArgumentParser",
+                "BenchmarkMetrics",
+                "calculate_metrics",
+                "cli_main",
+                "get_request",
+                "run_benchmark",
+            )
+        ]
+    missing = [name for module, name in surfaces if not hasattr(module, name)]
     if missing:
         raise SGLangCompatibilityError(
             f"SGLang {_sglang_version()} is missing benchmark surfaces: "

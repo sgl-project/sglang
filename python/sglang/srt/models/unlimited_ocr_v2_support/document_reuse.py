@@ -1083,7 +1083,7 @@ class DocReuse:
                 req.rid,
             )
             return True
-        if has_reuse and nothing_running and not adder.can_run_list:
+        if has_reuse and nothing_running and not adder.counted_reqs:
             logger.info(
                 "[Unlimited-OCR v2] %s: pool too small for reuse; recomputing", req.rid
             )

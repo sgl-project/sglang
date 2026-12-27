@@ -70,6 +70,8 @@ pub(super) struct ChatRequest {
     /// Python's `skip_special_tokens` request extension; absent keeps the
     /// sampling default (drop them).
     skip_special_tokens: Option<bool>,
+    /// Python's `ignore_stop_in_reasoning` request extension; default false.
+    ignore_stop_in_reasoning: Option<bool>,
     #[serde(flatten)]
     routing: PDRoutingFields,
 }
@@ -107,6 +109,7 @@ async fn chat_completions(
             ChatRequest {
                 request,
                 skip_special_tokens,
+                ignore_stop_in_reasoning,
                 routing,
                 ..
             },
@@ -262,6 +265,9 @@ async fn chat_completions(
     if let Some(skip_special_tokens) = skip_special_tokens {
         sampling.skip_special_tokens = skip_special_tokens;
     }
+    if let Some(ignore_stop_in_reasoning) = ignore_stop_in_reasoning {
+        sampling.ignore_stop_in_reasoning = ignore_stop_in_reasoning;
+    }
 
     if chat_model.keeps_special_tokens(reasoning_parser.as_deref()) {
         sampling.skip_special_tokens = false;
@@ -309,6 +315,21 @@ async fn chat_completions(
         previous_content,
         ..Default::default()
     };
+    let require_reasoning = reasoning_options.force_reasoning == Some(true);
+    let initial_reasoning_state = match (
+        reasoning_parser.as_deref(),
+        reasoning_options.previous_content.as_deref(),
+    ) {
+        (Some(parser), Some(prev)) => Some(
+            if sglang_processor::continuation_in_reasoning(parser, prev, require_reasoning) {
+                "open"
+            } else {
+                "closed"
+            }
+            .to_owned(),
+        ),
+        _ => None,
+    };
     let mut prompt = Some(Box::new(rendered));
     for index in 0..choices_per_prompt {
         let rid = Rid::from_client(&format!("{response_id}-{index}"));
@@ -336,7 +357,8 @@ async fn chat_completions(
             disagg_prefill_dp_rank: routing.disagg_prefill_dp_rank,
             // Python's thinking mode: the grammar starts after the reasoning,
             // which the scheduler also counts.
-            require_reasoning: reasoning_options.force_reasoning == Some(true),
+            require_reasoning,
+            initial_reasoning_state: initial_reasoning_state.clone(),
             mm: (!images.is_empty() || !videos.is_empty()).then(|| {
                 Box::new(MmData {
                     image_data: images.clone(),
@@ -781,6 +803,7 @@ pub(crate) async fn unary_chat_response(
             reasoning_content: (!reasoning_text.is_empty()).then_some(reasoning_text),
         };
         choices.push(ChatChoice {
+            token_ids: None,
             index: u32::try_from(index).unwrap_or(u32::MAX),
             message,
             finish_reason,
@@ -868,6 +891,7 @@ pub(crate) fn chat_event_stream(
                 data: Some(CreateChatCompletionStreamResponse {
                     id: response_id.clone(),
                     choices: vec![ChatChoiceStream {
+                        token_ids: None,
                         index: u32::try_from(index).unwrap_or(u32::MAX),
                         delta: chat_delta(None, Some(Role::Assistant), None, None),
                         finish_reason: None,
@@ -931,6 +955,7 @@ pub(crate) fn chat_event_stream(
                     want_logprobs.then(|| chat_logprobs(output.extras.as_deref()));
                 if !reasoning_text.is_empty() {
                     emitted.push(ChatChoiceStream {
+                        token_ids: None,
                         index: u32::try_from(index).unwrap_or(u32::MAX),
                         delta: chat_delta(None, None, None, Some(reasoning_text)),
                         finish_reason: None,
@@ -940,6 +965,7 @@ pub(crate) fn chat_event_stream(
                 }
                 if !normal_text.is_empty() {
                     emitted.push(ChatChoiceStream {
+                        token_ids: None,
                         index: u32::try_from(index).unwrap_or(u32::MAX),
                         delta: chat_delta(Some(normal_text), None, None, None),
                         finish_reason: None,
@@ -948,6 +974,7 @@ pub(crate) fn chat_event_stream(
                 }
             } else {
                 emitted.push(ChatChoiceStream {
+                    token_ids: None,
                     index: u32::try_from(index).unwrap_or(u32::MAX),
                     delta: chat_delta(
                         (!output.text.is_empty()).then_some(output.text),
@@ -967,6 +994,7 @@ pub(crate) fn chat_event_stream(
                 let (reasoning_tail, normal_tail) = reasoning_splitters[index].finish();
                 if !reasoning_tail.is_empty() {
                     emitted.push(ChatChoiceStream {
+                        token_ids: None,
                         index: u32::try_from(index).unwrap_or(u32::MAX),
                         delta: chat_delta(None, None, None, Some(reasoning_tail)),
                         finish_reason: None,
@@ -975,6 +1003,7 @@ pub(crate) fn chat_event_stream(
                 }
                 if !normal_tail.is_empty() {
                     emitted.push(ChatChoiceStream {
+                        token_ids: None,
                         index: u32::try_from(index).unwrap_or(u32::MAX),
                         delta: chat_delta(Some(normal_tail), None, None, None),
                         finish_reason: None,
@@ -990,6 +1019,7 @@ pub(crate) fn chat_event_stream(
                 Some(last) => last.finish_reason = finish_reason,
                 None if recipe_parses && finish_reason.is_none() => {}
                 None => emitted.push(ChatChoiceStream {
+                    token_ids: None,
                     index: u32::try_from(index).unwrap_or(u32::MAX),
                     delta: chat_delta(None, None, None, None),
                     finish_reason,
@@ -1105,6 +1135,7 @@ fn deepseek_choices(
     let mut choices = Vec::new();
     let mut choice = |delta, logprobs| {
         choices.push(ChatChoiceStream {
+            token_ids: None,
             index,
             delta,
             finish_reason: None,
@@ -1147,10 +1178,10 @@ fn deepseek_choices(
 /// `stop` and `length` ends the parse without a backend finish.
 fn deepseek_finish(reason: Option<&FinishReason>) -> DeepSeekFinish<'_> {
     match reason {
-        Some(FinishReason::Known(FinishKind::Stop { matched })) => {
-            DeepSeekFinish::Stop(match matched {
+        Some(FinishReason::Known(FinishKind::Stop(stop))) => {
+            DeepSeekFinish::Stop(match &stop.matched {
                 Some(Matched::Token(id)) => Some(DeepSeekStopMatch::Token(*id)),
-                Some(Matched::Str(stop)) => Some(DeepSeekStopMatch::Text(stop)),
+                Some(Matched::Str(s)) => Some(DeepSeekStopMatch::Text(s)),
                 _ => None,
             })
         }
@@ -1164,7 +1195,7 @@ fn deepseek_finish(reason: Option<&FinishReason>) -> DeepSeekFinish<'_> {
 fn stopped(output: &CoreOutput) -> bool {
     matches!(
         output.finish_reason,
-        Some(FinishReason::Known(FinishKind::Stop { .. }))
+        Some(FinishReason::Known(FinishKind::Stop(_)))
     )
 }
 
@@ -1254,6 +1285,10 @@ pub(crate) fn starts_in_reasoning(reasoning_parser: Option<&str>, prompt: &str) 
             reasoning_parser,
             Some("deepseek-v4" | "deepseek_v4" | "deepseekv4" | "glm45" | "qwen3")
         ) && prompt.trim_end_matches('\n').ends_with("<think>"))
+        || (reasoning_parser == Some("kimi_k3")
+            && prompt
+                .trim_end_matches('\n')
+                .ends_with("<|open|>think<|sep|>"))
 }
 
 /// The chat route decides `<think>` from the request, as Python does, but
@@ -2300,6 +2335,7 @@ mod tests {
                 server_args: args,
                 chat_formatter: Some(super::super::ChatFormatter::KimiK3),
                 generate_hook: None,
+                generate_body_hook: None,
                 openai_chat: None,
             });
             let responder = tokio::spawn(async move {
@@ -2369,5 +2405,27 @@ mod tests {
             }
             responder.await.unwrap();
         }
+    }
+
+    #[test]
+    fn starts_in_reasoning_and_continuation_boundaries() {
+        assert!(super::starts_in_reasoning(
+            Some("kimi_k3"),
+            "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+        ));
+        assert!(!super::starts_in_reasoning(
+            Some("kimi_k3"),
+            "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>"
+        ));
+        assert!(!sglang_processor::continuation_in_reasoning(
+            "qwen3",
+            "<think>done</think>Answer:",
+            true
+        ));
+        assert!(sglang_processor::continuation_in_reasoning(
+            "qwen3",
+            "<think>a</think>b<think>c",
+            false
+        ));
     }
 }

@@ -61,15 +61,20 @@ def test_sdpa_causal_attention_stays_within_each_sequence():
     )
 
 
-def test_prefill_only_publishes_a_cache_free_extend_batch():
-    positions = torch.arange(sum(SEQ_LENS))
+@pytest.mark.parametrize("lengths", [[7], SEQ_LENS])
+def test_prefill_only_publishes_a_cache_free_extend_batch(lengths):
+    positions = torch.arange(sum(lengths))
     with published_topology():
         graphs = get_exec().graph.cuda_graph_config
-        with prefill_only(SEQ_LENS, positions) as batch:
+        with prefill_only(lengths, positions) as batch:
             assert get_forward_batch() is batch
             assert isinstance(get_attn_backend(), PrefillOnlyAttnBackend)
             assert batch.forward_mode == ForwardMode.EXTEND
-            assert batch.extend_seq_lens_cpu == SEQ_LENS
+            assert batch.extend_seq_lens_cpu == lengths
+            expected = torch.tensor(lengths)
+            torch.testing.assert_close(batch.seq_lens_cpu, expected)
+            torch.testing.assert_close(batch.seq_lens, expected)
+            torch.testing.assert_close(batch.extend_seq_lens, expected)
             assert batch.positions is positions
             config = get_exec().graph.cuda_graph_config
             assert config.prefill.backend == config.decode.backend == "disabled"

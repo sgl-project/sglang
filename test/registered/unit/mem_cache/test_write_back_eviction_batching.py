@@ -6,22 +6,29 @@ submission and one wait per batch, no device page a copy reads freed before
 that wait, host room made per victim, and the load-back chain check.
 """
 
+import atexit
 import unittest
 from array import array
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
 from sglang.srt.disaggregation.kv_events import BlockRemoved, BlockStored, StorageMedium
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_context
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.runtime_context import get_context, publish, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.hicache_write_back_fixtures import (
     BATCH_TOKENS,
@@ -37,8 +44,10 @@ from sglang.test.hicache_write_back_fixtures import (
     write_back_cache,
 )
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.tree_slots import storage_tree_slots
 from sglang.test.unified_allocator_fixtures import (
     UnifiedGeometry,
+    build_swa_pool,
     build_unified_bundle,
     setup_allocator_context,
 )
@@ -144,6 +153,23 @@ class _FencedController(InstantWriteBackController):
                 for n, read in enumerate(self.submitted):
                     if pages & read.get(pool, set()):
                         test.assertIn(n, synced, f"freed {pool} pages copy {n} reads")
+
+
+class _SharedHostController(InstantWriteBackController):
+    """Stands in for init_hicache's controller, with HybridCacheController's shared host allocation and reclaim."""
+
+    allocate_shared_host_transfers = (
+        HybridCacheController.allocate_shared_host_transfers
+    )
+    _alloc_shared_host_requests_with_reclaim = (
+        HybridCacheController._alloc_shared_host_requests_with_reclaim
+    )
+    storage_backend = None
+    layer_done_counter = None
+
+    def __init__(self, params, host_pool_group, transfer_layer_id_max, **_):
+        super().__init__(host_pool_group, params.token_to_kv_pool_allocator)
+        self.transfer_layer_id_max = transfer_layer_id_max
 
 
 class _WriteBackBatchingSuite:
@@ -468,6 +494,85 @@ class _WriteBackBatchingSuite:
         cache._demote(leaf, {ct: 0 for ct in cache.tree_components})
         cache.tree_core.evict_device_end(ComponentType.FULL)
         cache.sanity_check()
+
+    def _shared_host_window_cache(self):
+        """A FULL+SWA write-back cache with a one-token window whose host pools share one arena, built by init_hicache."""
+        reset_context()
+        self.addCleanup(reset_context)
+        args = ServerArgs(
+            model_path="dummy",
+            device="cpu",
+            page_size=1,
+            hicache_ratio=1,
+            hicache_write_policy="write_back",
+            hicache_host_memory_mode="cache",
+            hicache_mem_layout="layer_first",
+            enable_unified_memory=True,
+        )
+        publish(args, role="tokenizer")
+        allocator = build_swa_pool(page_size=1, total_bytes=4096)
+        params = CacheInitParams(
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=allocator,
+            page_size=1,
+            disable=False,
+            sliding_window_size=1,
+            tree_slots=storage_tree_slots(allocator.storage, window=1),
+            tree_core_backend=self.tree_core_backend,
+            eviction_policy="lru",
+        )
+        cache = UnifiedRadixCache(params)
+        build_pair = partial(
+            UnifiedPageEnvelopeHostPool.build_hybrid_swa_pool_pair, pin_memory=False
+        )
+        with (
+            mock.patch.object(
+                hybrid_pool_assembler, "_build_cache_controller", _SharedHostController
+            ),
+            mock.patch.object(
+                UnifiedPageEnvelopeHostPool, "build_hybrid_swa_pool_pair", build_pair
+            ),
+        ):
+            cache.init_hicache(args, params)
+        atexit.unregister(cache.shutdown)
+        self.addCleanup(cache.host_pool_group.destroy)
+        return cache, allocator
+
+    def test_window_copy_keeps_its_leafs_full_host_kv(self):
+        """Regression: on a shared host pool, room for a leaf's window copy never comes from its own Full host KV."""
+        cache, allocator = self._shared_host_window_cache()
+        self.assertEqual(cache._tree_core_backend, self.tree_core_backend)
+        core = cache.tree_core
+        window = cache.window_slots()[0]
+        full_host = cache.host_pool_group.anchor_entry.host_pool
+        window_host = cache.components[window]._swa_kv_pool_host
+        self.assertIsNotNone(full_host.shared_allocation_domain)
+        self.assertIs(
+            full_host.shared_allocation_domain, window_host.shared_allocation_domain
+        )
+        # Cache two tokens after the request trimmed the first from its one-token window.
+        key = RadixKey(array("q", [41, 42]))
+        value = allocator.alloc(2)
+        allocator.storage.free_units(cache.window_sub_pool_of_slot(window), value[:1])
+        first = InsertParams(key=key, value=value)
+        first.set_evicted_seqlen(window, 1)
+        cache.insert(first)
+        self.assertEqual(cache.evict(EvictParams(num_tokens=2)).num_tokens_evicted, 2)
+        # Window host eviction drops the suffix and keeps the first token's Full host KV.
+        self.assertEqual(cache.evict_host(1, window), 1)
+        # A new request recomputes the first token's window.
+        leaf = cache.insert(
+            InsertParams(key=key[:1], value=allocator.alloc(1))
+        ).last_device_node
+        self.assertTrue(core.is_backuped(leaf))
+        self.assertTrue(core.needs_incremental_component_backup(leaf))
+        # Allocations outside the tree take all free host room; only the leaf's Full host KV is reclaimable.
+        full_host.alloc(full_host.available_size())
+        window_host.alloc(window_host.available_size())
+        self.assertIsNone(window_host.alloc(1))
+        # The window copy finds no room, so its row drops and the leaf keeps its Full host KV.
+        self.assertEqual(cache.evict(EvictParams(num_tokens=1)).num_tokens_evicted, 1)
+        self.assertTrue(core.is_backuped(leaf))
 
     def _evict_until_reclaimed(self, *, batched):
         """evict_until with an allocator's reclaim predicate, met three
