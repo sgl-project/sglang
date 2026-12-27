@@ -218,6 +218,22 @@ fn validated_chat_tokenize_chat_and_compat_boundaries() {
         ));
     }
 
+    // Kimi-K3 enforces request validation during rendering, not only on pretokenized chat.
+    assert!(matches!(
+        ChatFormatter::KimiK3.prepare_chat(
+            &json!({"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "invalid"}}),
+            &empty,
+        ),
+        Err(TemplateError::Renderer { ref message }) if message.contains("invalid thinking")
+    ));
+    assert!(matches!(
+        ChatFormatter::KimiK3.prepare_chat(
+            &json!({"messages": [{"role": "system", "content": "be helpful", "tools": [{"type": "function", "function": {"name": "f"}}]}, {"role": "user", "content": "hi"}]}),
+            &empty,
+        ),
+        Err(TemplateError::Renderer { ref message }) if message.contains("must have no content")
+    ));
+
     let legacy_m3 =
         sglang_processor::load_chat_formatter(None, None, Some("minimax_m3_vl"), Some("chatml"))
             .unwrap();

@@ -442,9 +442,9 @@ impl ChatFormatter {
     /// dispatching; callers that need full chat-field validation first can use
     /// [`Self::prepare_chat`] or [`Self::validate_chat_input`]. Generic
     /// HuggingFace Jinja templates (`HuggingFace { mode: HuggingFaceMode::Strict(_), .. }`),
-    /// Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8
-    /// and StepFun render this way; downgraded/native or unported
-    /// `HuggingFace` and Kimi K2.5 decline with
+    /// Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Kimi K3.1, Legacy,
+    /// MiniMax-M3, Qwen3.8 and StepFun render this way; downgraded/native or
+    /// unported `HuggingFace` and Kimi K2.5 decline with
     /// [`TemplateError::NeedsRenderFallback`] and use [`Self::render_prompt`]
     /// or [`Self::prepare_chat_compat`].
     pub fn render_request(
@@ -750,6 +750,7 @@ impl ChatFormatter {
         let needs_compat = match self {
             Self::Legacy(_)
             | Self::KimiK3
+            | Self::KimiK31
             | Self::DeepSeekV4(_)
             | Self::DeepSeekV41(_)
             | Self::HuggingFace {
@@ -1954,6 +1955,27 @@ mod tests {
     }
 
     #[test]
+    fn prepared_chat_truncate_prompt_ids_handles_positive_negative_and_bounds() {
+        let cases: &[(Option<i64>, &[i32])] = &[
+            (None, &[10, 20, 30, 40, 50]),
+            (Some(3), &[10, 20, 30]),
+            (Some(0), &[]),
+            (Some(10), &[10, 20, 30, 40, 50]),
+            (Some(-2), &[10, 20, 30]),
+            (Some(-5), &[]),
+            (Some(-99), &[]),
+        ];
+        for &(limit, expected) in cases {
+            let mut prepared =
+                PreparedChat::new(RenderedPrompt::text(String::new()), String::new());
+            prepared.truncate_prompt_to = limit;
+            let mut ids = vec![10, 20, 30, 40, 50];
+            prepared.truncate_prompt_ids(&mut ids);
+            assert_eq!(ids, expected, "limit={limit:?}");
+        }
+    }
+
+    #[test]
     fn explicit_models_decline_assistant_thinking_parts() {
         let formatters = [
             (
@@ -1971,6 +1993,7 @@ mod tests {
                 .unwrap(),
             ),
             ("kimi_k3", ChatFormatter::KimiK3),
+            ("kimi_k31", ChatFormatter::KimiK31),
             (
                 "minimax_m3",
                 ChatFormatter::from_tokenizer_config_with_type(

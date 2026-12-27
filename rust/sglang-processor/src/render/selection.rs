@@ -96,6 +96,7 @@ pub fn select_chat_formatter(
         if let Some(selected) = resolve_encoding_override(
             config,
             &identity,
+            model_source,
             &model_type_lower,
             &display_name_lower,
             loaded.is_err(),
@@ -281,6 +282,7 @@ fn load_checkpoint_template(
 fn resolve_encoding_override(
     config: &ChatFormatterOptions,
     identity: &ModelIdentity,
+    model_source: &str,
     model_type_lower: &Option<String>,
     display_name_lower: &str,
     loaded_err: bool,
@@ -291,7 +293,15 @@ fn resolve_encoding_override(
         Some("deepseekv41") => return Some(deepseek_formatter(config, true, true)),
         Some("deepseekv4") => return Some(deepseek_formatter(config, false, true)),
         Some("deepseekv32") => return Some((Some(deepseek_v32_compat(response_template)), None)),
-        Some("kimi_k3") => return Some((Some(ChatFormatter::KimiK3), None)),
+        Some("kimi_k3") => {
+            return Some((
+                Some(ChatFormatter::kimi_k3_for(
+                    identity.model_type.as_deref(),
+                    model_source,
+                )),
+                None,
+            ));
+        }
         _ => {}
     }
     // A router configured with a tokenizer file and a model ID can lack
@@ -323,7 +333,13 @@ fn resolve_encoding_override(
             && identity.architectures.is_empty()
             && kimi_k3_formatter_for(model_type_lower, display_name_lower, true).is_some());
     if is_kimi_k3 {
-        return Some((Some(ChatFormatter::KimiK3), None));
+        return Some((
+            Some(ChatFormatter::kimi_k3_for(
+                identity.model_type.as_deref(),
+                model_source,
+            )),
+            None,
+        ));
     }
     if identity.is_inkling()
         && let Some(formatter) =

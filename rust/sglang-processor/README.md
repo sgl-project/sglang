@@ -115,8 +115,8 @@ TemplateArgs::new(&Value, &default_kwargs) -> TemplateArgs
 ValidatedChat::{new, with_tools, body, prepare}
 ValidatedTokenizeChat::{new, body, prepare, prepare_compat}
 PreparedChat::{new, into_text, encode(&dyn TextTokenizer)}
-ChatFormatter::kimi_k3_for(model_type, display_name) -> ChatFormatter
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
+ChatFormatter::kimi_k3_for(model_type, model_source) -> ChatFormatter  // selects `ChatFormatter::KimiK3` or `ChatFormatter::KimiK31`
 ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::encode_multimodal_request(serde_json::Value, &default_kwargs) -> Option<Result<EncodedPrompt, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::adds_special_tokens_on_encode() -> bool
@@ -164,12 +164,11 @@ Selection precedence mirrors Python's `TemplateManager` and
    required tokens; config-selected DeepSeek-V4 / V4.1 checkpoints with a loaded
    tokenizer validate the same recipe tokens); `"deepseekv32"` selects Dynamo's
    native DeepSeek-V3.2 compat formatter (`ChatFormatter::HuggingFace { jinja: None, .. }`,
-   declining `render_request`); `"kimi_k3"` selects `ChatFormatter::KimiK3` /
-   `ChatFormatter::KimiK31`, or downgrades
+   declining `render_request`); `"kimi_k3"` selects `ChatFormatter::KimiK3`, or downgrades
    to `ChatFormatter::HuggingFace { jinja: None, .. }` (declining `render_request` while
    preserving content-format, tool-flattening, and response-template-parser flags) on a
    non-Kimi checkpoint that ships its own HF Jinja template.
-4. Otherwise `config.json` identity (`DeepseekV41`, `DeepseekV4`, `KimiK3` / `KimiK31`,
+4. Otherwise `config.json` identity (`DeepseekV41`, `DeepseekV4`, `KimiK3`,
    `Inkling` / `INKLING2_ARCHS`), checkpoint Jinja templates, and template-less
    native fallbacks (`DeepseekV3` / Dynamo native formatters) apply in order.
 
@@ -178,7 +177,7 @@ Selection precedence mirrors Python's `TemplateManager` and
 | Beam (Beam-1.0) | `models/beam.rs` on the checkpoint's Jinja template, picked by the template |
 | DeepSeek V4, V4.1 | `models/deepseek_v4.rs` on deepseek-recipe |
 | GLM-5.3, GLM-5.3-Flash | `models/glm53.rs` on the checkpoint's Jinja template, picked by the template |
-| Kimi K3, Kimi K3.1 | `models/kimi_k3.rs` on Dynamo's K3 / K3.1 formatter |
+| Kimi K3 | `models/kimi_k3.rs` on Dynamo's K3 formatter |
 | MiniMax-M3, MiniMax-M3.1-Flash | `models/minimax_m3.rs` on the checkpoint's Jinja template, picked by `model_type` (`minimax_m3_vl`), or by the template without a `config.json` |
 | Qwen3.8 (Max, 27B, Flash-Next) | `models/qwen38.rs` on the checkpoint's Jinja template, picked by the template |
 | Step-3.5-Flash, Step-3.7-Flash, Step-5-Preview | `models/step3p5.rs` on the checkpoint's Jinja template, picked by the template |
@@ -216,14 +215,13 @@ request body, validates effective tool declarations, `tool_choice`, and Draft
 2020-12 tool `parameters` schemas (verifying portable regexes in Rust via
 `schema_regex.rs` and declining Python-only regex syntax), and
 dispatches to DeepSeek-V4/V4.1, generic HuggingFace Jinja (`JinjaTemplate`),
-GLM-5.3, Kimi K3, Kimi K3.1, Legacy, MiniMax-M3, Qwen3.8, Beam, and StepFun.
+GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8, Beam, and StepFun.
 `prepare_chat` / `prepare_chat_with` / `prepare_chat_format` additionally run
 full chat-field validation (including SGLang roles, media content parts,
 `chat_template_kwargs`, metadata flags, effort, `continue_final_message`, and
 configurable `ChatPrepareOptions::allow_unverified_schema_regex`) and return
 a `PreparedChat` carrying the rendered prompt, continuation, pre-encoded IDs,
-chunking mode, `add_special_tokens`, and optional truncation limit for
-`PreparedChat::encode`.
+chunking mode, and `add_special_tokens` for `PreparedChat::encode`.
 `ValidatedChat` and `ValidatedTokenizeChat` let hosts validate messages and tools
 once before extracting sampling options or admitting caller-supplied `input_ids`
 (with `ChatFormatter::validate_pretokenized_chat` checking model-specific rules
@@ -270,7 +268,7 @@ dropped. The SGLang additions hook in as follows:
 | `models/template_context.rs` | `serving_chat.py` (`_apply_jinja_template`) | Shared Jinja kwargs validation (`TokenizationKwargMode`, `validate_jinja_kwargs`, `prepare_model_jinja_args`), tool dumps (`template_tools`), text/number checks (`has_negative_zero`, `has_negative_zero_or_huge_int_float`, `prints_unlike_python`), `render_model_jinja`, and `preserve_messages` / `preserve_jinja_context` so Dynamo's rewrites never reach preserved templates; `models/mod.rs` also hosts narrow `ModelReasoningHooks`. |
 | `models/glm53.rs` | `serving_chat.py` (`_process_messages`, `_apply_jinja_template`), `template_detection.py` | Picked by the template (`_is_glm53`). Builds the template context SGLang builds (message and tool dumps, parsed tool arguments, kwargs over the effort, server defaults), then renders it with Dynamo's Jinja formatter, text parts concatenated as the template does. Media, a `chat_template` kwarg, and `-0` or >64-bit integer literals are left to the engine. |
 | `models/kimi_k25.rs` | the Kimi K2.5 checkpoint's tool encoder | Adds `tools_ts_str` (TypeScript tool declarations) to the kwargs before the Jinja render. |
-| `models/kimi_k3.rs` | `serving_chat.py` (`_prepare_kimi_k3_messages`, `_encode_messages`), the checkpoint's `encoding_k3.py` | Replaces the OAI formatter's request handling. It prepares the messages, tools, thinking effort, `tool_choice` and `response_format` as SGLang does, then calls Dynamo's `KimiK3Formatter`. Shapes Dynamo renders differently are left to the engine. |
+| `models/kimi_k3.rs` | `serving_chat.py` (`_prepare_kimi_k3_messages`, `_encode_messages`), the checkpoint's `encoding_k3.py` | Replaces the OAI formatter's request handling for `ChatFormatter::KimiK3` and `ChatFormatter::KimiK31` (`emit_default_thinking_effort: false` on K3.1). It prepares the messages, tools, thinking effort, `tool_choice`, `response_format`, and `max_length` truncation limit (enforced in `PreparedChat::encode` before continuation) as SGLang does, then calls Dynamo's `KimiK3Formatter`. Shapes Dynamo renders differently are left to the engine. |
 | `models/minimax_m3.rs` | `serving_chat.py` (`_validate_minimax_m3_request`, `_normalize_minimax_m3_request`, `_canonicalize_tool_message_order`, `_apply_jinja_template`), `template_detection.py` | Picked by `model_type == "minimax_m3_vl"` (`is_minimax_m3`), or by the template (`_is_minimax_m3`) without a `config.json`, for M3 and M3.1. Rejects what SGLang's M3 contract rejects (the `thinking` type, a `reasoning_effort` outside low/medium/high/xhigh/max, a `root` message not first, unanswered or unmatched tool calls), maps `thinking` onto `thinking_mode` and settles the effort before and after the server defaults, sorts tool results into tool-call order, preserves `tool_reference` parts in tool results, and renders with Dynamo's Jinja formatter. `render_request_with_media` also renders `image_url` parts, each as the template's `]<]image[>[`, and returns them as `MediaRef` items in placeholder order after the tool-result sort, as Python collects `image_data`; it declines image parts under a string content format, beside a `tool_reference` part or before a continued final message, and a prompt whose placeholder count differs from the image count. Other media, non-tool turns containing only `tool_reference` parts or non-empty parts lists containing only empty text, `-0` or >64-bit integer literals, tool arguments nested beyond serde_json's recursion limit, and a `chat_template` kwarg are left to the engine. |
 | `models/qwen38.rs` | `serving_chat.py` (`_process_messages`, `_apply_jinja_template`), `jinja_template_utils.py` | Picked by the template. Builds the template context SGLang builds (message, tool and tool-call dumps, content as the template's content format takes it, kwargs over the effort, server defaults), then renders it with Dynamo's Jinja formatter. A later system turn fails as the template makes it fail, where Dynamo would demote it. Media, a `chat_template` kwarg, and `-0` or >64-bit integer literals are left to the engine. |
 | `models/step3p5.rs` | `serving_chat.py` (`_validate_request`, `_process_messages`, `_apply_jinja_template`), `protocol.py` (`ReasoningEffortType`), `jinja_template_utils.py` | Picked by the template (its `tool_response` turn, `<im_patch>` and Qwen3-Coder tool-call tags), for Step-3.5-Flash, Step-3.7-Flash and Step-5-Preview. Rejects what SGLang rejects before rendering (empty messages, a `tool_choice` naming no tool, invalid or non-object tool arguments, an effort outside the tiers and [0, 0.99], kwargs `apply_chat_template` takes itself, the request's own `chat_template`), reads a numeric-string effort as the float pydantic makes it, builds the template context SGLang builds (message, tool and tool-call dumps, content as the template's content format takes it, kwargs over the effort, server defaults) and renders it with Dynamo's Jinja formatter, which prints argument scalars and floats as Python does. Media, `-0` or >64-bit integers in tool arguments or schemas, tool arguments nested beyond serde_json's recursion limit, a server-default `chat_template` kwarg, and `bos_token`, `eos_token` or `unk_token` kwargs (Dynamo's own win over them) are left to the engine. |
