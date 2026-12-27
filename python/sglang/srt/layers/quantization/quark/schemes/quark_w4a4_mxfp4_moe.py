@@ -253,66 +253,30 @@ def _w4a16_tuned_matmuls(matmul, table: dict, num_tokens: int):
     return tuned(w13_flags), tuned(w2_flags)
 
 
-# AITER's FlyDSL W4A4 MoE tiles an intermediate width that is not a multiple of
-# 256 columns by 128 (pick_flydsl_stage2_tile_k), so it needs 128 columns (64
-# packed bytes) of alignment where AITER's generic one is 256; vLLM pads its
-# AITER W4A4 MoE the same way (vllm-project/vllm#55104).
+# Packed bytes: AITER's FlyDSL W4A4 MoE needs a multiple of 128 columns (pick_flydsl_stage2_tile_k).
 FLYDSL_MXFP4_PADDING_SIZE = 64
 
 
-@functools.cache
-def _aiter_refuses_unaligned_cktile_mxfp4() -> bool:
-    """Whether aiter refuses its CK-Tile MXFP4 stage 2 at an intermediate width
-    that is not a multiple of 256 (ROCm/aiter#5232); before, that kernel read
-    the wrong scale groups there. No capability flag exists, hence the probe of
-    the stage-2 function's own check. It reads the function, not its module:
-    ROCm/aiter#8912 moved it to aiter.moev2 and re-exports it from
-    aiter.fused_moe. An aiter whose source cannot be read keeps the generic
-    alignment."""
-    import inspect
-
-    try:
-        from aiter.fused_moe import cktile_moe_stage2
-
-        source = inspect.getsource(cktile_moe_stage2)
-    except (ImportError, OSError, TypeError):
-        return False
-    return "requires inter_dim to be a multiple of 256" in source
-
-
 def _pads_for_flydsl_mxfp4(layer: torch.nn.Module) -> bool:
-    """Whether AITER runs this layer's MoE on its FlyDSL W4A4 kernels.
-
-    Covers plain Silu (no SwiGLU clamp), which AITER sends to FlyDSL when
-    AITER_FLYDSL_FORCE is "1", its default and its parse. The AMD monokernels
-    read these weights at the generic alignment.
-    """
     cfg = layer.moe_runner_config
     return (
         _is_gfx95
         and cfg.activation == "silu"
         and not cfg.swiglu_limit
         and cfg.gemm1_clamp_limit is None
+        # "1" is AITER's default; it keeps SiLU off CK-Tile, whose stage 2 needs 256 columns.
         and os.environ.get("AITER_FLYDSL_FORCE", "1") == "1"
+        # The monokernels read these weights at the generic alignment.
         and not get_exec().kernel.enable_amd_monokernel
         and _aiter_has_flydsl()
-        and _aiter_refuses_unaligned_cktile_mxfp4()
     )
 
 
 def _smallm_takes_only_the_generic_width(
     layer: torch.nn.Module, hidden_size: int, intermediate_size: int
 ) -> bool:
-    """Whether SGLang's gfx950 small-M MXFP4 MoE kernel serves this layer's
-    small batches at AITER's generic alignment but not at the FlyDSL one.
-
-    The FlyDSL alignment would move those batches to AITER, which runs them up
-    to 2x slower (Qwen3.5-397B-A17B at TP8, 128 columns, <= 8 rows). Asks the
-    kernel's own support check about a one-row call at each width.
-    """
     cfg = layer.moe_runner_config
-    # Under EP the dispatcher hands AITER an expert mask, which the kernel
-    # refuses; a FusedMoE built without top_k leaves the routing width unknown.
+    # The small-M kernel refuses EP's expert mask; without top_k the routing width is unknown.
     if layer.moe_ep_size > 1 or cfg.top_k is None:
         return False
     from sglang.kernels.ops.moe.smallm_moe_gfx950 import smallm_moe_supported
@@ -339,6 +303,8 @@ def _smallm_takes_only_the_generic_width(
             a1_scale=None,
         )
 
+    # On calls of up to 8 rows the small-M kernel at 256 columns beats AITER at 128
+    # (Qwen3.5-397B-A17B TP8), so keep a width only it takes.
     return takes(None) and not takes(FLYDSL_MXFP4_PADDING_SIZE)
 
 
@@ -522,8 +488,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             is_packed=True,
             aiter_padding_size=(
                 FLYDSL_MXFP4_PADDING_SIZE
-                if pad_for_aiter
-                and self.is_checkpoint_mxfp4_serialized
+                if self.is_checkpoint_mxfp4_serialized
                 and _pads_for_flydsl_mxfp4(layer)
                 and not _smallm_takes_only_the_generic_width(
                     layer, hidden_size, intermediate_size_per_partition
