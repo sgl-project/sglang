@@ -965,6 +965,7 @@ def _fake_denoising_stage(
     record into ``events`` so a test can read the use interval back."""
     stage = WanAnimate2DenoisingStage.__new__(WanAnimate2DenoisingStage)
     stage.transformer = transformer
+    stage.transformer_2 = None
     stage.scheduler = _TwoStepScheduler()
     stage.step_profile = lambda: None
     stage._apply_nvtx_gate = lambda is_warmup: False
