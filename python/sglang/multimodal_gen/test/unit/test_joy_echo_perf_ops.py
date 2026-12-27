@@ -7,9 +7,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
-    DynamicCudnnSDPAImpl,
-)
 from sglang.multimodal_gen.runtime.layers.attention.layer import (
     _maybe_forward_block_diag_varlen,
 )
@@ -123,9 +120,16 @@ def test_block_diag_varlen_dispatch_and_exact_gate() -> None:
     q = torch.randn(1, mv + tv, 8, 64, device=device, dtype=torch.bfloat16)
     k = torch.randn(1, ma + ta, 8, 64, device=device, dtype=torch.bfloat16)
     v = torch.randn(1, ma + ta, 8, 64, device=device, dtype=torch.bfloat16)
-    impl = DynamicCudnnSDPAImpl(
-        num_heads=8, head_size=64, causal=False, softmax_scale=64**-0.5
-    )
+    if torch.version.hip is not None:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.aiter import (
+            AITerImpl as VarlenImpl,
+        )
+    else:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
+            DynamicCudnnSDPAImpl as VarlenImpl,
+        )
+
+    impl = VarlenImpl(num_heads=8, head_size=64, causal=False, softmax_scale=64**-0.5)
 
     batch = Req(height=64, width=64)
     batch.extra["block_diag_varlen_masks"] = {(True, 1, mv + tv, ma + ta): a2v_spec}
