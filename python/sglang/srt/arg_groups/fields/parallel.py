@@ -78,17 +78,13 @@ class Parallel(msgspec.Struct):
     pp_transport_backend: A[
         str,
         Arg(
-            help="Transport for the tensor messages between pipeline stages. "
-            "'nccl': NCCL send/recv. 'copy_engine': copy engines through "
-            "symmetric-memory staging slots, signalled with stream memory "
-            "operations, so a receive posted early holds no SM while the stage's "
-            "forward runs, which makes --pp-async-batch-depth 1 pay off; it costs "
-            "two slots per rank, each the size of the largest prefill chunk's "
-            "stage message, and falls back to 'nccl' with a warning when it "
-            "cannot run. 'auto' selects 'copy_engine' on a PD prefill server on "
-            "NVIDIA CUDA with attention TP size 1 when every pipeline rank "
-            "reaches the others over NVLink, and 'nccl' otherwise.",
-            choices=["auto", "nccl", "copy_engine"],
+            help="'auto' sends the tensors between pipeline stages with copy "
+            "engines on a PD prefill server on NVIDIA CUDA with attention TP size 1 "
+            "when every pipeline rank reaches the others over NVLink, and with NCCL "
+            "otherwise. The copy engine takes two staging slots per rank, each the "
+            "size of the largest prefill chunk's stage message, before the KV cache "
+            "is sized. 'nccl' turns it off.",
+            choices=["auto", "nccl"],
         ),
     ] = "auto"
     dp_size: A[

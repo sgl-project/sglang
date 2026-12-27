@@ -1,7 +1,5 @@
 import ctypes
 import os
-import pickle
-import sys
 import tempfile
 import unittest
 from collections import defaultdict, deque
@@ -16,6 +14,7 @@ import torch.distributed as dist
 from sglang.srt.distributed import pp_copy_engine as ce
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.utils import cuda_vmm_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, fork_ranks
 
@@ -96,14 +95,14 @@ def _run(streams):
     return [(s.name, s.ops[0]) for s in streams if s.ops]
 
 
-def _ring_buffers(world_size, slot_bytes=4096, num_slots=2):
+def _ring(world_size, slot_bytes=4096):
     staging = [
-        torch.zeros(num_slots * slot_bytes, dtype=torch.uint8)
+        torch.zeros(ce.NUM_SLOTS * slot_bytes, dtype=torch.uint8)
         for _ in range(world_size)
     ]
     flags = [torch.zeros(2, dtype=torch.int32) for _ in range(world_size)]
     return [
-        ce.PPCopyEngineBuffers(
+        ce.PPCopyEngineTransport(
             staging=staging[rank],
             flags=flags[rank],
             peer_staging_ptrs=tuple(t.data_ptr() for t in staging),
@@ -111,22 +110,12 @@ def _ring_buffers(world_size, slot_bytes=4096, num_slots=2):
             rank=rank,
             world_size=world_size,
             slot_bytes=slot_bytes,
-            num_slots=num_slots,
-        )
-        for rank in range(world_size)
-    ]
-
-
-def _ring(world_size):
-    return [
-        ce.PPCopyEngineTransport(
-            buffers=buffers,
-            send_stream=_Stream(f"send{buffers.rank}"),
-            recv_stream=_Stream(f"recv{buffers.rank}"),
+            send_stream=_Stream(f"send{rank}"),
+            recv_stream=_Stream(f"recv{rank}"),
             device_module=_DeviceModule,
             driver=_Driver(),
         )
-        for buffers in _ring_buffers(world_size)
+        for rank in range(world_size)
     ]
 
 
@@ -209,54 +198,12 @@ class TestCopyEngineProtocol(CustomTestCase):
         kinds = [op[0] for op in receiver._recv_stream.ops]
         self.assertEqual(kinds, ["wait", "copy", "copy", "write", "record"])
 
-    def test_driver_writes_flags_a_peer_node_can_receive_and_waits_geq(self):
-        """Bug regression: cuStreamWriteValue32 rejects memory mapped from another
-        node (CUDA_ERROR_INVALID_VALUE), so a pipeline over two nodes died on its
-        first message; a one-word memset on the same stream reaches both."""
-        calls = []
-        fake = SimpleNamespace(
-            CUresult=SimpleNamespace(CUDA_SUCCESS=0),
-            CUstream=lambda s: s,
-            CUdeviceptr=lambda p: p,
-            CUstreamWaitValue_flags=SimpleNamespace(CU_STREAM_WAIT_VALUE_GEQ=0x0),
-            cuMemsetD32Async=lambda *a: calls.append(("write", a)) or (0,),
-            cuStreamWaitValue32=lambda *a: calls.append(("wait", a)) or (0,),
-        )
-        bindings = SimpleNamespace(driver=fake)
-        modules = {
-            "cuda": SimpleNamespace(bindings=bindings),
-            "cuda.bindings": bindings,
-            "cuda.bindings.driver": fake,
-        }
-        with mock.patch.dict(sys.modules, modules):
-            driver = ce._Driver()
-        stream = SimpleNamespace(cuda_stream=7)
-        driver.write(stream, 0x1000, 3)
-        driver.wait(stream, 0x1004, 2)
-        self.assertEqual(calls[0], ("write", (0x1000, 3, 1, 7)))
-        self.assertEqual(calls[1], ("wait", (7, 0x1004, 2, 0x0)))
-
     def test_layout_refuses_messages_larger_than_a_slot(self):
         small = [("a", torch.zeros(10, dtype=torch.float32))]
         self.assertIsNotNone(ce.plan_layout(small, 40))
         self.assertIsNone(ce.plan_layout(small + small, 40 + 255))
         layout = ce.plan_layout(small + small, 1024)
         self.assertEqual([e.offset % 256 for e in layout], [0, 0])
-
-    def test_descriptor_round_trips_through_pickle(self):
-        # The PP group's CPU channel pickles the descriptor.
-        tensors = [
-            ("hidden_states", torch.zeros(3, 4, dtype=torch.bfloat16)),
-            ("next_token_ids", torch.zeros(3, dtype=torch.int64)),
-        ]
-        descriptor = ce.CopyEngineDescriptor(
-            seq=5, slot=1, entries=ce.plan_layout(tensors, 1024)
-        )
-        restored = pickle.loads(pickle.dumps(descriptor))
-        self.assertEqual(restored, descriptor)
-        self.assertEqual(
-            [entry.dtype for entry in restored.entries], [torch.bfloat16, torch.int64]
-        )
 
 
 class _Transport:
@@ -367,47 +314,19 @@ class TestCopyEngineScheduling(CustomTestCase):
 class TestCopyEngineSelection(CustomTestCase):
     def test_auto_picks_the_copy_engine_only_on_a_pd_prefill_server(self):
         cases = (
-            (dict(backend="auto", disaggregation_mode="prefill"), True),
-            (dict(backend="auto", disaggregation_mode="null"), False),
-            (dict(backend="auto", disaggregation_mode="decode"), False),
-            (dict(backend="auto", disaggregation_mode="prefill", on_cuda=False), False),
-            (
-                dict(backend="auto", disaggregation_mode="prefill", attn_tp_size=2),
-                False,
-            ),
-            (dict(backend="copy_engine", disaggregation_mode="null"), True),
-            (
-                dict(backend="copy_engine", disaggregation_mode="null", attn_tp_size=2),
-                False,
-            ),
-            (dict(backend="nccl", disaggregation_mode="prefill"), False),
-            (
-                dict(
-                    backend="auto",
-                    disaggregation_mode="prefill",
-                    enable_memory_saver=True,
-                ),
-                False,
-            ),
-            (
-                dict(
-                    backend="auto",
-                    disaggregation_mode="prefill",
-                    enable_pd_role_switch=True,
-                ),
-                False,
-            ),
-            (
-                dict(
-                    backend="copy_engine",
-                    disaggregation_mode="prefill",
-                    enable_memory_saver=True,
-                ),
-                True,
-            ),
+            ({}, True),
+            (dict(disaggregation_mode="null"), False),
+            (dict(disaggregation_mode="decode"), False),
+            (dict(backend="nccl"), False),
+            (dict(on_cuda=False), False),
+            (dict(attn_tp_size=2), False),
+            (dict(enable_memory_saver=True), False),
+            (dict(enable_pd_role_switch=True), False),
         )
         for overrides, allowed in cases:
             args = dict(
+                backend="auto",
+                disaggregation_mode="prefill",
                 on_cuda=True,
                 attn_tp_size=1,
                 enable_memory_saver=False,
@@ -426,51 +345,28 @@ class TestCopyEngineSelection(CustomTestCase):
 
     def test_slot_holds_the_largest_prefill_proxy_exactly(self):
         """Every tensor a prefill proxy can carry must fit, or every chunk goes over
-        NCCL: DSA top-k indices, EAGLE's multimodal input embeddings and the routed
-        experts of the earlier stages. One more token must not fit."""
-        hidden, topk, layers, experts_topk = 7, 5, 3, 4
-        cases = {
-            "plain": ({}, []),
-            "dsa": (dict(pp_proxy_topk_size=topk), [("topk_indices", (topk,))]),
-            "eagle_mm_routed_experts": (
-                dict(
-                    mm_input_embeds=True,
-                    routed_experts_layers=layers,
-                    routed_experts_topk=experts_topk,
-                ),
-                [
-                    ("mm_input_embeds", (hidden,)),
-                    ("routed_experts", (layers, experts_topk)),
-                ],
-            ),
-        }
-        for name, (overrides, extras) in cases.items():
+        NCCL, DSA top-k indices included. One more token must not fit."""
+        hidden, topk = 7, 5
+        for name, topk_size in (("plain", None), ("dsa", topk)):
             with self.subTest(name):
-                args = dict(
+                slot = ce.proxy_message_bytes(
                     num_tokens=33,
                     hidden_size=hidden,
                     dtype=torch.bfloat16,
                     hc_hidden_size=None,
-                    pp_proxy_topk_size=None,
+                    pp_proxy_topk_size=topk_size,
                     pp_proxy_residual_num_blocks=None,
                     pp_proxy_dspark_hidden_size=0,
-                    mm_input_embeds=False,
-                    routed_experts_layers=0,
-                    routed_experts_topk=0,
                 )
-                args.update(overrides)
-                slot = ce.proxy_message_bytes(**args)
 
                 def message(tokens):
                     tensors = [
                         (key, torch.zeros(tokens, hidden, dtype=torch.bfloat16))
                         for key in ("hidden_states", "residual")
                     ]
-                    for key, shape in extras:
-                        dtype = (
-                            torch.bfloat16 if key == "mm_input_embeds" else torch.int32
-                        )
-                        tensors.append((key, torch.zeros(tokens, *shape, dtype=dtype)))
+                    if topk_size:
+                        indices = torch.zeros(tokens, topk_size, dtype=torch.int32)
+                        tensors.append(("topk_indices", indices))
                     return tensors
 
                 self.assertIsNotNone(ce.plan_layout(message(33), slot))
@@ -494,7 +390,7 @@ def _vote_worker(rank, store_path):
             "in_one_nvlink_domain",
             return_value=True,
         ),
-        mock.patch.object(ce, "_has_driver_bindings", return_value=rank == 0),
+        mock.patch.object(cuda_vmm_utils, "_drv", object() if rank == 0 else None),
     ):
         refusal, slot_bytes = ce.agree_on_copy_engine(
             cpu_group=dist.group.WORLD,

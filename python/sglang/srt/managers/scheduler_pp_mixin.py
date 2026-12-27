@@ -1342,10 +1342,9 @@ class SchedulerPPMixin:
         if parallel.pp_size == 1:
             return
         model_runner = self.tp_worker.model_runner
-        backend = parallel.pp_transport_backend
         disaggregation_mode = get_disagg().disaggregation_mode
         refusal = copy_engine_refusal(
-            backend=backend,
+            backend=parallel.pp_transport_backend,
             disaggregation_mode=disaggregation_mode,
             on_cuda=is_cuda() and str(model_runner.device).startswith("cuda"),
             attn_tp_size=parallel.attn_tp_size,
@@ -1374,15 +1373,9 @@ class SchedulerPPMixin:
                 NUM_SLOTS,
                 slot_bytes / (1 << 20),
             )
-        elif backend == "copy_engine":
-            logger.warning(
-                "--pp-transport-backend copy_engine cannot run (%s); using nccl",
-                refusal,
-            )
-        elif backend == "auto" and disaggregation_mode == "prefill":
-            logger.info("PP transport: nccl (%s)", refusal)
         else:
-            logger.info("PP transport: nccl")
+            reason = f" ({refusal})" if disaggregation_mode == "prefill" else ""
+            logger.info("PP transport: nccl%s", reason)
 
     def _pp_copy_engine_slot_bytes(self: Scheduler, model_runner) -> int:
         """Bytes of the largest proxy this stage receives: one prefill forward of
@@ -1395,10 +1388,6 @@ class SchedulerPPMixin:
         if chunked and schedule.enable_dynamic_chunking:
             num_tokens = max(chunk, schedule.max_prefill_tokens)
         model_config = model_runner.model_config
-        routed_experts_layers = routed_experts_topk = 0
-        if get_exec().features.enable_return_routed_experts:
-            routed_experts_layers = model_runner.layer_info.start_layer
-            routed_experts_topk = model_config.hf_text_config.num_experts_per_tok
         return proxy_message_bytes(
             num_tokens=num_tokens,
             hidden_size=model_config.hidden_size,
@@ -1411,11 +1400,6 @@ class SchedulerPPMixin:
             pp_proxy_dspark_hidden_size=(
                 model_runner.get_pp_proxy_dspark_hidden_size()
             ),
-            # pack_mm_input_embeds: EAGLE extends of a multimodal model.
-            mm_input_embeds=self.spec_algorithm.is_eagle()
-            and model_config.is_multimodal,
-            routed_experts_layers=routed_experts_layers,
-            routed_experts_topk=routed_experts_topk,
         )
 
     def _pp_send_dict_by_copy_engine(
