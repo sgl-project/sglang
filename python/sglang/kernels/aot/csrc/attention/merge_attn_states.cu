@@ -3,7 +3,9 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "pytorch_extension_utils.h"
@@ -45,52 +47,62 @@ __global__ void merge_attn_states_kernel(
   const uint pack_size = 16 / sizeof(scalar_t);
   const uint threads_per_head = head_size / pack_size;
 
-  const uint global_idx = blockIdx.x * NUM_THREADS + threadIdx.x;
-  const uint token_head_threads = num_tokens * num_heads * threads_per_head;
+  const uint64_t global_idx = static_cast<uint64_t>(blockIdx.x) * NUM_THREADS + threadIdx.x;
+  const uint64_t token_head_threads = static_cast<uint64_t>(num_tokens) * num_heads * threads_per_head;
 
   if (global_idx >= token_head_threads) return;
 
   // global_idx -> token_idx + head_idx + pack_idx
-  const uint token_head_idx = global_idx / threads_per_head;
-  const uint pack_idx = global_idx % threads_per_head;
+  const uint64_t token_head_idx = global_idx / threads_per_head;
+  const uint pack_idx = static_cast<uint>(global_idx % threads_per_head);
 
-  const uint token_idx = token_head_idx / num_heads;
-  const uint head_idx = token_head_idx % num_heads;
+  const uint64_t token_idx = token_head_idx / num_heads;
+  const uint64_t head_idx = token_head_idx % num_heads;
 
   const uint pack_offset = pack_idx * pack_size;  // (0~15)*8, etc.
-  const uint head_offset = token_idx * num_heads * head_size + head_idx * head_size;
+  const size_t lse_idx = static_cast<size_t>(token_idx) * num_heads + head_idx;
+  const size_t head_offset = lse_idx * head_size;
   const scalar_t* prefix_head_ptr = prefix_output + head_offset;
   const scalar_t* suffix_head_ptr = suffix_output + head_offset;
   scalar_t* output_head_ptr = output + head_offset;
 
-  // float p_lse = prefix_lse[head_idx * num_tokens + token_idx];
-  // float s_lse = suffix_lse[head_idx * num_tokens + token_idx];
-  float p_lse = prefix_lse[token_idx * num_heads + head_idx];
-  float s_lse = suffix_lse[token_idx * num_heads + head_idx];
-  p_lse = std::isinf(p_lse) ? -std::numeric_limits<float>::infinity() : p_lse;
-  s_lse = std::isinf(s_lse) ? -std::numeric_limits<float>::infinity() : s_lse;
+  constexpr float neg_inf = -std::numeric_limits<float>::infinity();
+  float p_lse = prefix_lse[lse_idx];
+  float s_lse = suffix_lse[lse_idx];
+  p_lse = std::isinf(p_lse) ? neg_inf : p_lse;
+  s_lse = std::isinf(s_lse) ? neg_inf : s_lse;
 
-  const float max_lse = fmaxf(p_lse, s_lse);
-  p_lse = p_lse - max_lse;
-  s_lse = s_lse - max_lse;
-  const float p_se = expf(p_lse);
-  const float s_se = expf(s_lse);
-  const float out_se = p_se + s_se;
-  const float p_scale = p_se / out_se;
-  const float s_scale = s_se / out_se;
+  const bool p_valid = (p_lse != neg_inf);
+  const bool s_valid = (s_lse != neg_inf);
+  const bool both_empty = !p_valid && !s_valid;
+
+  float max_lse = 0.0f;
+  float out_se = 0.0f;
+  float p_scale = 0.0f;
+  float s_scale = 0.0f;
+  if (!both_empty) {
+    max_lse = (std::isnan(p_lse) || std::isnan(s_lse)) ? std::numeric_limits<float>::quiet_NaN() : fmaxf(p_lse, s_lse);
+    const float p_se = expf(p_lse - max_lse);
+    const float s_se = expf(s_lse - max_lse);
+    out_se = p_se + s_se;
+    p_scale = p_se / out_se;
+    s_scale = s_se / out_se;
+  }
 
   if (pack_offset < head_size) {
-    // Pack 128b load
-    pack_128b_t p_out_pack = reinterpret_cast<const pack_128b_t*>(prefix_head_ptr)[pack_offset / pack_size];
-    pack_128b_t s_out_pack = reinterpret_cast<const pack_128b_t*>(suffix_head_ptr)[pack_offset / pack_size];
+    // Pack 128b load (skip unused splits so uninitialized NaN buffers are not read)
+    pack_128b_t p_out_pack = p_valid ? reinterpret_cast<const pack_128b_t*>(prefix_head_ptr)[pack_offset / pack_size]
+                                     : make_uint4(0, 0, 0, 0);
+    pack_128b_t s_out_pack = s_valid ? reinterpret_cast<const pack_128b_t*>(suffix_head_ptr)[pack_offset / pack_size]
+                                     : make_uint4(0, 0, 0, 0);
     pack_128b_t o_out_pack;
 
 #pragma unroll
     for (uint i = 0; i < pack_size; ++i) {
       // Always use float for FMA to keep high precision.
       // half(uint16_t), bfloat16, float -> float.
-      const float p_out_f = to_float(reinterpret_cast<const scalar_t*>(&p_out_pack)[i]);
-      const float s_out_f = to_float(reinterpret_cast<const scalar_t*>(&s_out_pack)[i]);
+      const float p_out_f = p_valid ? to_float(reinterpret_cast<const scalar_t*>(&p_out_pack)[i]) : 0.0f;
+      const float s_out_f = s_valid ? to_float(reinterpret_cast<const scalar_t*>(&s_out_pack)[i]) : 0.0f;
       // fma: a * b + c = p_out_f * p_scale + (s_out_f * s_scale)
       const float o_out_f = p_out_f * p_scale + (s_out_f * s_scale);
       // float -> half(uint16_t), bfloat16, float.
@@ -102,8 +114,8 @@ __global__ void merge_attn_states_kernel(
   }
   // We only need to write to output_lse once per head.
   if (output_lse != nullptr && pack_idx == 0) {
-    float out_lse = logf(out_se) + max_lse;
-    output_lse[token_idx * num_heads + head_idx] = out_lse;
+    float out_lse = both_empty ? neg_inf : (logf(out_se) + max_lse);
+    output_lse[lse_idx] = out_lse;
   }
 }
 
@@ -159,22 +171,28 @@ void merge_attn_states_launcher(
     at::Tensor& output_lse            // [NUM_TOKENS, NUM_HEADS]
 ) {
   constexpr uint NUM_THREADS = 128;
-  const uint num_tokens = output.size(0);
-  const uint num_heads = output.size(1);
-  const uint head_size = output.size(2);
+  TORCH_CHECK(
+      output.size(0) <= static_cast<int64_t>(std::numeric_limits<uint>::max()), "num_tokens exceeds uint32_t limit");
+  const uint num_tokens = static_cast<uint>(output.size(0));
+  const uint num_heads = static_cast<uint>(output.size(1));
+  const uint head_size = static_cast<uint>(output.size(2));
   const uint pack_size = 16 / sizeof(scalar_t);
   TORCH_CHECK(
       head_size > 0 && head_size % pack_size == 0, "headsize must be a positive multiple of pack_size:", pack_size);
   // Process one pack elements per thread. for float, the
   // pack_size is 4 for half/bf16, the pack_size is 8.
   const uint threads_per_head = head_size / pack_size;
-  const uint total_threads = num_tokens * num_heads * threads_per_head;
+  const uint64_t total_threads = static_cast<uint64_t>(num_tokens) * num_heads * threads_per_head;
 
   // An empty grid is an invalid launch configuration.
   if (total_threads == 0) return;
 
+  const uint64_t num_blocks = (total_threads + NUM_THREADS - 1) / NUM_THREADS;
+  TORCH_CHECK(
+      num_blocks <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
+      "merge_state_v2 grid size exceeds CUDA gridDim.x limit");
   dim3 block(NUM_THREADS);
-  dim3 grid((total_threads + NUM_THREADS - 1) / NUM_THREADS);
+  dim3 grid(static_cast<uint>(num_blocks));
 
   const c10::cuda::OptionalCUDAGuard device_guard(prefix_output.device());
   auto stream = at::cuda::getCurrentCUDAStream();

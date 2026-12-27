@@ -17,46 +17,51 @@ def merge_state_kernel(
     PADDED_HEAD_SIZE: tl.constexpr,
     OUTPUT_LSE: tl.constexpr,
 ):
-    token_idx = tl.program_id(0)
-    head_idx = tl.program_id(1)
-    num_heads = tl.num_programs(1)
+    token_idx = tl.program_id(0).to(tl.int64)
+    head_idx = tl.program_id(1).to(tl.int64)
+    num_heads = tl.num_programs(1).to(tl.int64)
 
     p_lse = tl.load(prefix_lse + token_idx * num_heads + head_idx)
     s_lse = tl.load(suffix_lse + token_idx * num_heads + head_idx)
     p_lse = float("-inf") if p_lse == float("inf") else p_lse
     s_lse = float("-inf") if s_lse == float("inf") else s_lse
 
+    p_valid = p_lse != float("-inf")
+    s_valid = s_lse != float("-inf")
+    both_empty = (p_lse == float("-inf")) & (s_lse == float("-inf"))
+
     max_lse = tl.maximum(p_lse, s_lse)
-    p_lse = p_lse - max_lse
-    s_lse = s_lse - max_lse
-    out_se = tl.exp(p_lse) + tl.exp(s_lse)
+    safe_max_lse = tl.where(both_empty, 0.0, max_lse)
+    p_se = tl.exp(p_lse - safe_max_lse)
+    s_se = tl.exp(s_lse - safe_max_lse)
+    out_se = p_se + s_se
 
     if OUTPUT_LSE:
-        out_lse = tl.log(out_se) + max_lse
+        out_lse = tl.where(both_empty, float("-inf"), tl.log(out_se) + safe_max_lse)
         tl.store(output_lse + token_idx * num_heads + head_idx, out_lse)
 
     head_arange = tl.arange(0, PADDED_HEAD_SIZE)
     head_mask = head_arange < HEAD_SIZE
+    head_offset = token_idx * num_heads * HEAD_SIZE + head_idx * HEAD_SIZE + head_arange
     p_out = tl.load(
-        prefix_output
-        + token_idx * num_heads * HEAD_SIZE
-        + head_idx * HEAD_SIZE
-        + head_arange,
+        prefix_output + head_offset,
         mask=head_mask,
+        other=0.0,
     )
     s_out = tl.load(
-        suffix_output
-        + token_idx * num_heads * HEAD_SIZE
-        + head_idx * HEAD_SIZE
-        + head_arange,
+        suffix_output + head_offset,
         mask=head_mask,
+        other=0.0,
     )
 
-    p_scale = tl.exp(p_lse) / out_se
-    s_scale = tl.exp(s_lse) / out_se
-    out = p_out * p_scale + s_out * s_scale
+    safe_out_se = tl.where(both_empty, 1.0, out_se)
+    p_scale = p_se / safe_out_se
+    s_scale = s_se / safe_out_se
+    out = tl.where(p_valid, p_out * p_scale, 0.0) + tl.where(
+        s_valid, s_out * s_scale, 0.0
+    )
     tl.store(
-        output + token_idx * num_heads * HEAD_SIZE + head_idx * HEAD_SIZE + head_arange,
+        output + head_offset,
         out,
         mask=head_mask,
     )
