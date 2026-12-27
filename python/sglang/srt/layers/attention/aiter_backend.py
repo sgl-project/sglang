@@ -6495,8 +6495,9 @@ class AiterAttnBackend(AttentionBackend):
                         page_table = self.forward_metadata.swa_page_table
 
                 batch_max_kv_len = page_table.shape[1] * self.page_size
+                # AttentionBackend.forward sends only ForwardMode.DECODE batches here.
                 prefer_override = self._prefer_unified_attention_override(
-                    forward_batch.forward_mode,
+                    ForwardMode.DECODE,
                     self.forward_metadata.max_q_len,
                     window_size[0],
                     layer,
@@ -6592,7 +6593,7 @@ class AiterAttnBackend(AttentionBackend):
                     )
                     return o
                 self._run_unified_attention(
-                    forward_mode=forward_batch.forward_mode,
+                    forward_mode=ForwardMode.DECODE,
                     quantize_q_for_aiter=self.kv_cache_dtype == fp8_dtype,
                     q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                     k=k_cache.view(
