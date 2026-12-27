@@ -211,36 +211,19 @@ mod tests {
                 "expected decline `{expected}`, got {result:?}"
             );
         };
-        // HF `generation` blocks are preprocessed so the AST still resolves
-        // `content_parts: Some(false)`; an unknown format (`None`) declines parts.
-        let parsed_generation = formatter(&format!(
+        // A template using an HF extension MiniJinja cannot parse leaves `content_parts`
+        // unknown (`None`), so parts-list messages decline to the engine.
+        let unknown_format = formatter(&format!(
             "{}{{% generation %}}{{% endgeneration %}}",
             MARKERS.replace("image", "")
         ));
         assert!(matches!(
-            parsed_generation,
+            unknown_format,
             ChatFormatter::Step3p5 {
-                content_parts: Some(false),
+                content_parts: None,
                 ..
             }
         ));
-        let ChatFormatter::Step3p5 {
-            formatter: inner,
-            thinking,
-            message_context,
-            response_template_parser,
-            ..
-        } = parsed_generation
-        else {
-            unreachable!()
-        };
-        let unknown_format = ChatFormatter::Step3p5 {
-            formatter: inner,
-            thinking,
-            content_parts: None,
-            message_context,
-            response_template_parser,
-        };
         let parts =
             json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "A"}]}]});
         assert_declined(

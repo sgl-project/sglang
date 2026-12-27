@@ -392,7 +392,7 @@ impl ChatFormatter {
                 message: message.into(),
             });
         }
-        let (kwargs, effort) = template_reasoning_args(body, defaults, self.effective_hooks())?;
+        let (kwargs, _effort) = template_reasoning_args(body, defaults, self.effective_hooks())?;
         let continuing =
             continues_final_message(body).map_err(|message| TemplateError::Renderer { message })?;
         let last_is_assistant = body["messages"]
@@ -401,7 +401,7 @@ impl ChatFormatter {
             .and_then(|message| message["role"].as_str())
             .is_some_and(|role| role.eq_ignore_ascii_case("assistant"));
         let continuing_assistant = continuing && last_is_assistant;
-        if !continuing_assistant && legacy.may_append_reasoning_prefix(&kwargs, effort.as_ref()) {
+        if !continuing_assistant && legacy.may_append_reasoning_prefix(&kwargs) {
             return Err(TemplateError::NeedsRenderFallback {
                 message: "the Python legacy reasoning prefix".into(),
             });
@@ -470,9 +470,7 @@ impl ChatFormatter {
                     request.messages.last(),
                     Some(ChatCompletionRequestMessage::Assistant(_))
                 );
-            if !continuing_assistant
-                && formatter.may_append_reasoning_prefix(&kwargs, effort.as_ref())
-            {
+            if !continuing_assistant && formatter.may_append_reasoning_prefix(&kwargs) {
                 return Err(TemplateError::NeedsRenderFallback {
                     message: "the Python legacy reasoning prefix".into(),
                 });
@@ -1090,14 +1088,7 @@ mod tests {
         );
         let disabled_body = json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "disabled"}});
         let enabled_default = HashMap::from([("thinking_mode".to_owned(), json!("enabled"))]);
-        assert_eq!(
-            render(&m3_legacy, disabled_body.clone(), &enabled_default).0,
-            m3_legacy
-                .render_request(disabled_body, &enabled_default)
-                .unwrap()
-                .0
-                .into_text()
-        );
+        assert_fallback_both(&m3_legacy, &disabled_body, &enabled_default);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

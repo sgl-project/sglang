@@ -12,7 +12,6 @@ use dynamo_protocols::types::{
 use dynamo_renderer::OAIChatLikeRequest;
 use serde_json::Value;
 
-use super::thinking::{ThinkingPolicy, fixed_checkpoint_policy, legacy_template_toggle};
 use super::{OneOrMany, TemplateError};
 
 mod builtins;
@@ -97,96 +96,14 @@ impl Default for LegacySpec {
 #[derive(Clone)]
 pub struct LegacyFormatter {
     pub(super) spec: LegacySpec,
-    reasoning: PrefixPolicy,
     has_reasoning_parser: bool,
     pub(super) model_hooks: super::models::ModelReasoningHooks,
-}
-
-/// The serving layer can append a reasoning opener after the conversation is
-/// rendered. Checkpoint detection overrides detector defaults in Python.
-#[derive(Clone, Copy, Default)]
-enum PrefixPolicy {
-    #[default]
-    Never,
-    Always,
-    Toggle {
-        key: &'static str,
-        default_enabled: bool,
-    },
-    Effort,
-    MiniMax,
-}
-
-impl PrefixPolicy {
-    fn for_parser(parser: &str, checkpoint: Option<&str>) -> Self {
-        Self::for_parser_result(parser, Ok(checkpoint))
-    }
-
-    fn for_parser_result(parser: &str, checkpoint: Result<Option<&str>, ()>) -> Self {
-        // `reasoning_parser.py`: these detectors think internally and never
-        // require the opener from `_apply_conversation_template`.
-        match parser {
-            "deepseek-v3" | "deepseek-v4" | "deepseek-v41" | "dots" | "ergo" | "ernie55"
-            | "flint" | "gigachat4" | "glm45" | "interns1" | "iquest_q1" | "ling3" | "mimo"
-            | "minimax" | "nanbeige" | "poolside_v1" | "qwen3" | "qwen3-thinking" | "qwen4"
-            | "xing4_0" => {
-                return Self::Never;
-            }
-            "minimax-m3" => return Self::MiniMax,
-            // `serving_chat.py::_get_reasoning_from_request`: Hunyuan ignores
-            // checkpoint toggle defaults and uses effort/no_think rules; fail closed.
-            "hunyuan" => return Self::Always,
-            _ => {}
-        }
-        let Ok(checkpoint) = checkpoint else {
-            return Self::Always;
-        };
-        if let Some(source) = checkpoint {
-            match fixed_checkpoint_policy(source) {
-                Some(ThinkingPolicy::Always) => return Self::Always,
-                Some(ThinkingPolicy::ReasoningEffort) => return Self::Effort,
-                _ => {}
-            }
-            match legacy_template_toggle(source) {
-                ThinkingPolicy::TemplateToggle {
-                    key,
-                    default_enabled,
-                } => {
-                    return Self::Toggle {
-                        key,
-                        default_enabled,
-                    };
-                }
-                ThinkingPolicy::Always => return Self::Always,
-                _ => {}
-            }
-        }
-        // `_get_reasoning_from_request` falls back to the detector's own
-        // reasoning_default.
-        match parser {
-            "kimi_k2" | "kimi_k3" => Self::Toggle {
-                key: "thinking",
-                default_enabled: true,
-            },
-            "nemotron_3" | "granite_thinking_parser" => Self::Toggle {
-                key: "enable_thinking",
-                default_enabled: true,
-            },
-            "gemma4" | "response_template" => Self::Toggle {
-                key: "enable_thinking",
-                default_enabled: false,
-            },
-            "mistral" => Self::Effort,
-            _ => Self::Always,
-        }
-    }
 }
 
 impl LegacyFormatter {
     pub(super) fn with_model_type(spec: LegacySpec, model_type: Option<&str>) -> Self {
         Self {
             spec,
-            reasoning: PrefixPolicy::Never,
             has_reasoning_parser: false,
             model_hooks: super::models::ModelReasoningHooks::from_model_type(model_type),
         }
@@ -197,45 +114,19 @@ impl LegacyFormatter {
         Self::with_model_type(spec, None)
     }
 
-    pub(super) fn configure_reasoning(&mut self, parser: &str, checkpoint: Option<&str>) {
-        self.reasoning = PrefixPolicy::for_parser(parser, checkpoint);
+    pub(super) fn configure_reasoning(&mut self) {
         self.has_reasoning_parser = true;
     }
 
-    pub(super) fn configure_reasoning_on_checkpoint_error(&mut self, parser: &str) {
-        self.reasoning = PrefixPolicy::for_parser_result(parser, Err(()));
-        self.has_reasoning_parser = true;
-    }
-
-    pub(super) fn may_append_reasoning_prefix(
-        &self,
-        kwargs: &HashMap<String, Value>,
-        effort: Option<&Value>,
-    ) -> bool {
-        if self.spec.has_enable_thinking_suffix
-            && (self.has_reasoning_parser
-                || kwargs
+    /// Decline to Python whenever a legacy conversation template may append a
+    /// reasoning opener (any configured `reasoning_parser`, or an explicit
+    /// `enable_thinking` toggle on templates with `enable_thinking_suffix`).
+    pub(super) fn may_append_reasoning_prefix(&self, kwargs: &HashMap<String, Value>) -> bool {
+        self.has_reasoning_parser
+            || (self.spec.has_enable_thinking_suffix
+                && kwargs
                     .get("enable_thinking")
                     .is_some_and(|value| !value.is_null()))
-        {
-            return true;
-        }
-        match self.reasoning {
-            PrefixPolicy::Never => false,
-            PrefixPolicy::Always => true,
-            PrefixPolicy::Toggle {
-                key,
-                default_enabled: true,
-            } => kwargs.get(key) != Some(&Value::Bool(false)),
-            PrefixPolicy::Toggle {
-                key,
-                default_enabled: false,
-            } => kwargs.get(key) == Some(&Value::Bool(true)),
-            PrefixPolicy::Effort => effort.is_some_and(|value| value != "none"),
-            PrefixPolicy::MiniMax => kwargs
-                .get("thinking_mode")
-                .is_some_and(|value| value == "enabled"),
-        }
     }
 
     pub(super) fn render(&self, request: &dyn OAIChatLikeRequest) -> Result<String, TemplateError> {
@@ -1779,119 +1670,23 @@ mod tests {
     }
 
     #[test]
-    fn prefix_policy_matches_python_detectors_for_ergo_response_template_and_hunyuan() {
+    fn legacy_reasoning_prefix_declines_unless_continuing_assistant() {
         use serde_json::Value;
         use std::collections::HashMap;
 
         let empty = HashMap::new();
         let enable_true = HashMap::from([("enable_thinking".to_owned(), Value::Bool(true))]);
-        let enable_false = HashMap::from([("enable_thinking".to_owned(), Value::Bool(false))]);
-        let thinking_false = HashMap::from([("thinking".to_owned(), Value::Bool(false))]);
-        let minimax_enabled =
-            HashMap::from([("thinking_mode".to_owned(), Value::String("enabled".into()))]);
-        let effort_none = Value::String("none".into());
-        let effort_high = Value::String("high".into());
-        let qwen4_ckpt =
-            "Reasoning effort is set to high {{ preserve_thinking }} <function=f><parameter=x>";
 
-        for (parser, ckpt, kwargs, effort, want) in [
-            (
-                "ergo",
-                Some("{{ enable_thinking | default(true) }}"),
-                &enable_true,
-                None,
-                false,
-            ),
-            ("response_template", None, &empty, None, false),
-            ("response_template", None, &enable_true, None, true),
-            (
-                "response_template",
-                Some("{{ enable_thinking | default(true) }}"),
-                &empty,
-                None,
-                true,
-            ),
-            (
-                "response_template",
-                Some("{{ enable_thinking | default(true) }}"),
-                &enable_false,
-                None,
-                false,
-            ),
-            ("gemma4", Some(qwen4_ckpt), &empty, None, true),
-            ("gemma4", Some(qwen4_ckpt), &enable_false, None, false),
-            (
-                "hunyuan",
-                Some("{{ enable_thinking | default(false) }}"),
-                &enable_false,
-                None,
-                true,
-            ),
-            ("hunyuan", None, &empty, None, true),
-            (
-                "qwen3",
-                Some("{{ enable_thinking | default(true) }}"),
-                &enable_true,
-                None,
-                false,
-            ),
-            ("kimi_k2", None, &empty, None, true),
-            ("kimi_k2", None, &thinking_false, None, false),
-            (
-                "kimi_k2",
-                Some("[THINK]{{ reasoning_effort }}"),
-                &empty,
-                Some(&effort_none),
-                false,
-            ),
-            (
-                "kimi_k2",
-                Some("[THINK]{{ reasoning_effort }}"),
-                &empty,
-                Some(&effort_high),
-                true,
-            ),
-            ("nemotron_3", None, &empty, None, true),
-            ("nemotron_3", None, &enable_false, None, false),
-            ("gemma4", None, &empty, None, false),
-            ("gemma4", None, &enable_true, None, true),
-            (
-                "gemma4",
-                Some("{% generation extra %}{{ enable_thinking }}{% endgeneration %}"),
-                &enable_false,
-                None,
-                true,
-            ),
-            ("mistral", None, &empty, Some(&effort_none), false),
-            ("mistral", None, &empty, Some(&effort_high), true),
-            (
-                "minimax-m3",
-                Some("{{ enable_thinking | default(false) }}"),
-                &empty,
-                None,
-                false,
-            ),
-            (
-                "minimax-m3",
-                Some("{{ enable_thinking | default(false) }}"),
-                &minimax_enabled,
-                None,
-                true,
-            ),
-            ("deepseek-r1", None, &empty, None, true),
-        ] {
-            let mut formatter = LegacyFormatter::new(builtin_template("chatml").unwrap());
-            formatter.configure_reasoning(parser, ckpt);
-            assert_eq!(
-                formatter.may_append_reasoning_prefix(kwargs, effort),
-                want,
-                "parser={parser} ckpt={ckpt:?}"
-            );
-        }
+        let plain = LegacyFormatter::new(builtin_template("chatml").unwrap());
+        assert!(!plain.may_append_reasoning_prefix(&empty));
+        assert!(!plain.may_append_reasoning_prefix(&enable_true));
 
-        // `minicpmv-4.5` with `has_enable_thinking_suffix && has_reasoning_parser` always declines.
+        // `minicpmv-4.5` (`has_enable_thinking_suffix`) declines on explicit `enable_thinking`
+        // or any configured reasoning parser.
         let mut minicpm = LegacyFormatter::new(builtin_template("minicpmv-4.5").unwrap());
-        minicpm.configure_reasoning("gemma4", None);
+        assert!(!minicpm.may_append_reasoning_prefix(&empty));
+        assert!(minicpm.may_append_reasoning_prefix(&enable_true));
+        minicpm.configure_reasoning();
         assert!(matches!(
             ChatFormatter::Legacy(Box::new(minicpm))
                 .render_request(serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}), &empty),
@@ -1901,7 +1696,7 @@ mod tests {
 
         // Legacy `!continuing_assistant` bypass: trailing assistant succeeds, trailing user declines.
         let mut r1_legacy = LegacyFormatter::new(builtin_template("chatml").unwrap());
-        r1_legacy.configure_reasoning("deepseek-r1", None);
+        r1_legacy.configure_reasoning();
         let r1_fmt = ChatFormatter::Legacy(Box::new(r1_legacy));
         let trailing_asst = serde_json::json!({
             "model": "m",
