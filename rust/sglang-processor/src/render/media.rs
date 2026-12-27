@@ -121,8 +121,8 @@ fn image_url(part: &Value) -> Option<&str> {
 
 /// The media fields in Python's ChatCompletionMessageContentPart. These
 /// checks apply even when supplied token IDs bypass media preprocessing.
-pub(super) fn valid_content_part(part: &Value) -> bool {
-    use crate::chat_protocol::{optional, pydantic_int, text_part};
+pub(super) fn valid_content_part(part: &Value, is_assistant: bool) -> bool {
+    use crate::chat_protocol::{optional, pydantic_int, text_part, thinking_part};
 
     const PATCH_INT_FIELDS: [&str; 3] = [
         "max_dynamic_patch",
@@ -175,7 +175,7 @@ pub(super) fn valid_content_part(part: &Value) -> bool {
             part["input_audio"]["data"].is_string()
                 && matches!(part["input_audio"]["format"].as_str(), Some("wav" | "mp3"))
         }
-        _ => text_part(part),
+        _ => text_part(part) || (is_assistant && thinking_part(part)),
     }
 }
 
@@ -289,7 +289,23 @@ mod tests {
             json!({"type": "input_audio", "input_audio": {"data": "SUQz", "format": "mp3"}}),
         ];
         for part in valid_parts {
-            assert!(valid_content_part(&part), "expected valid part: {part}");
+            assert!(
+                valid_content_part(&part, false),
+                "expected valid part: {part}"
+            );
+        }
+        for part in [
+            json!({"type": "thinking", "thinking": "plan"}),
+            json!({"type": "reasoning", "text": "step", "thinking": null}),
+        ] {
+            assert!(
+                valid_content_part(&part, true),
+                "expected assistant thinking part: {part}"
+            );
+            assert!(
+                !valid_content_part(&part, false),
+                "non-assistant must reject thinking part: {part}"
+            );
         }
 
         let invalid_parts = [
@@ -313,10 +329,15 @@ mod tests {
             json!({"type": "audio_url", "audio_url": {}}),
             json!({"type": "input_audio", "input_audio": {"data": "AA==", "format": "ogg"}}),
             json!({"type": "input_audio", "input_audio": {"format": "wav"}}),
+            json!({"type": "thinking", "thinking": "t", "text": "both"}),
+            json!({"type": "reasoning"}),
             json!({"type": "unknown"}),
         ];
         for part in invalid_parts {
-            assert!(!valid_content_part(&part), "expected invalid part: {part}");
+            assert!(
+                !valid_content_part(&part, true),
+                "expected invalid part: {part}"
+            );
         }
     }
 }

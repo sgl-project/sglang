@@ -31,13 +31,13 @@ pub fn has_media_parts(messages: &Value) -> bool {
 }
 
 /// `ChatCompletionMessageParam`, allowing the content parts the caller supports.
-pub(crate) fn valid_message(message: &Value, valid_part: fn(&Value) -> bool) -> bool {
+pub(crate) fn valid_message(message: &Value, valid_part: fn(&Value, bool) -> bool) -> bool {
     let Some(message) = message.as_object() else {
         return false;
     };
-    let content = |value: &Value| match value {
+    let content = |value: &Value, is_assistant: bool| match value {
         Value::String(_) => true,
-        Value::Array(parts) => parts.iter().all(valid_part),
+        Value::Array(parts) => parts.iter().all(|part| valid_part(part, is_assistant)),
         _ => false,
     };
     let Some(role) = message.get("role").and_then(Value::as_str) else {
@@ -45,14 +45,14 @@ pub(crate) fn valid_message(message: &Value, valid_part: fn(&Value) -> bool) -> 
     };
     // The user model has a case-sensitive role and ignores extra fields.
     if role == "user" {
-        return message.get("content").is_some_and(content);
+        return message.get("content").is_some_and(|v| content(v, false));
     }
     let role = role.to_lowercase();
     let is_assistant = role == "assistant";
     matches!(
         role.as_str(),
         "system" | "assistant" | "tool" | "function" | "developer" | "latest_reminder" | "root"
-    ) && optional(message, "content", content)
+    ) && optional(message, "content", |v| content(v, is_assistant))
         && ["name", "tool_call_id", "reasoning_content"]
             .iter()
             .all(|key| optional(message, key, Value::is_string))
@@ -75,6 +75,27 @@ pub(crate) fn text_part(part: &Value) -> bool {
         Some("tool_reference") => part["name"].is_string(),
         _ => false,
     }
+}
+
+/// Extract the text of an assistant `thinking` or `reasoning` content part
+/// (`protocol.py::ChatCompletionMessageContentThinkingPart`).
+#[cfg(feature = "render")]
+pub(crate) fn thinking_part_text(part: &Value) -> Option<&str> {
+    if !matches!(part["type"].as_str(), Some("thinking" | "reasoning")) {
+        return None;
+    }
+    match (part.get("thinking"), part.get("text")) {
+        (Some(Value::String(text)), None | Some(Value::Null))
+        | (None | Some(Value::Null), Some(Value::String(text))) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+/// An assistant `thinking` or `reasoning` content part
+/// (`protocol.py::ChatCompletionMessageContentThinkingPart`).
+#[cfg(feature = "render")]
+pub(crate) fn thinking_part(part: &Value) -> bool {
+    thinking_part_text(part).is_some()
 }
 
 /// `ToolCall` and the assistant history validator in `ChatCompletionMessageGenericParam`.
@@ -797,7 +818,7 @@ mod message_tests {
             // Non-assistant messages do not require a non-empty `function.name`.
             json!({"role": "tool", "content": "ok", "tool_calls": [{"function": {"name": "", "arguments": null}}]}),
         ] {
-            assert!(valid_message(&valid, text_part), "{valid}");
+            assert!(valid_message(&valid, |part, _| text_part(part)), "{valid}");
         }
 
         for invalid in [
@@ -808,7 +829,10 @@ mod message_tests {
             json!({"role": "assistant", "content": null, "tool_calls": [{"function": {"name": "f", "arguments": [1, 2]}}]}),
             json!({"role": "assistant", "content": "hi", "phase": "other"}),
         ] {
-            assert!(!valid_message(&invalid, text_part), "{invalid}");
+            assert!(
+                !valid_message(&invalid, |part, _| text_part(part)),
+                "{invalid}"
+            );
         }
     }
 }
