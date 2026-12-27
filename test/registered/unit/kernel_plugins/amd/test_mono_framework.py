@@ -1,6 +1,7 @@
 """CPU contracts of the monokernel registry, checks, routing, coverage and copies."""
 
 import inspect
+import sys
 import unittest
 from functools import partial
 from types import SimpleNamespace
@@ -607,8 +608,7 @@ class TestMonokernelFramework(CustomTestCase):
 
     def test_the_legacy_spec_module_registers_into_the_same_registry(self):
         """The MSA plugin pinned in docker/Dockerfile imports
-        sglang.srt.monokernels.spec; its specs must reach the registry the binding reads.
-        """
+        sglang.srt.monokernels.spec; its specs must reach the registry the binding reads."""
         from sglang.srt.monokernels import spec as legacy
 
         self.assertIs(legacy.register, registry.register)
@@ -619,6 +619,91 @@ class TestMonokernelFramework(CustomTestCase):
         self.assertEqual(deadline_s(None), MAX_DEADLINE_S)
         self.assertEqual(deadline_s(3600), MAX_DEADLINE_S)
         self.assertEqual(deadline_s(30), 15.0)
+
+
+class TestStandaloneOperators(CustomTestCase):
+    def setUp(self):
+        from sglang.kernels.plugin_kernels.amd import operators
+
+        self.ops = operators
+        self.enterContext(patch.dict(operators._REGISTRY, clear=True))
+        self.arch = SimpleNamespace(hip=SimpleNamespace(gcn_arch="test_isa"))
+        self.enterContext(
+            patch.object(operators, "current_arch", return_value=self.arch)
+        )
+        self.register = partial(
+            operators.register, devices=frozenset({"test_isa"}), api_version=(3, 0)
+        )
+
+    def test_only_compatible_factories_can_load(self):
+        """A different major or an older minor can change the packed weight contract."""
+        self.assertIn("registered", self.ops.prepare("absent"))
+        path = "missing_provider:prepare_scale"
+        self.register(name="scale", path=path)
+        self.register(name="scale", path=path)
+        with self.assertRaisesRegex(ValueError, "scale"):
+            self.register(name="scale", path="other:prepare_scale")
+        self.register(name="older", path=path, api_version=(2, 1))
+        self.register(name="newer", path=path, api_version=(4, 1))
+        with patch.object(self.ops, "OPERATOR_API_VERSION", (3, 1)):
+            for name in ("older", "newer", "scale"):
+                self.assertIn("API", self.ops.prepare(name))
+        self.assertIn("missing_provider", self.ops.prepare("scale"))
+        self.arch.hip = None
+        self.assertIn("HIP", self.ops.prepare("scale"))
+
+    def test_prepared_calls_keep_their_own_weights(self):
+        """The registry shares factory paths, never bound weights or device state."""
+
+        class Scale:
+            def __init__(self, weight):
+                self.weight = weight
+
+            def blocker(self, x):
+                return None if x.dtype == self.weight.dtype else "dtype mismatch"
+
+            def warm_up(self):
+                self.factor = self.weight.item()
+
+            def __call__(self, x):
+                return x * self.factor
+
+        self.register(name="a.scale", path="provider:prepare_scale", api_version=(3, 1))
+        self.register(name="b.scale", path="other:prepare_scale")
+        providers = {
+            "provider": SimpleNamespace(prepare_scale=Scale),
+            "other": SimpleNamespace(prepare_scale=lambda weight: Scale(-weight)),
+        }
+        with patch.dict(sys.modules, providers):
+            first = self.ops.prepare("a.scale", torch.tensor(2))
+            second = self.ops.prepare("b.scale", torch.tensor(3))
+            self.arch.hip.gcn_arch = "other_isa"
+            self.assertIn("other_isa", self.ops.prepare("a.scale", torch.tensor(5)))
+        first.warm_up()
+        second.warm_up()
+        self.assertIsNone(first.blocker(torch.tensor(1)))
+        self.assertEqual(second(first(torch.tensor(7))).item(), -42)
+
+    def test_only_refusal_allows_fallback(self):
+        """An OSError from packing is fatal even if the same error at import is safe."""
+
+        def pack(weight, *, supported):
+            if not supported:
+                return "unsupported layout"
+            weight.zero_()
+            raise OSError("packing failed")
+
+        self.register(name="pack", path="provider:prepare_pack")
+        with patch.dict(sys.modules, {"provider": SimpleNamespace(prepare_pack=pack)}):
+            weight = torch.ones(1)
+            with self.assertLogs(self.ops.logger, level="WARNING") as logs:
+                refusal = self.ops.prepare("pack", weight, supported=False)
+            self.assertIn("unsupported layout", refusal)
+            self.assertIn("unsupported layout", logs.output[0])
+            self.assertEqual(weight.item(), 1)
+            with self.assertRaisesRegex(OSError, "packing failed"):
+                self.ops.prepare("pack", weight, supported=True)
+            self.assertEqual(weight.item(), 0)
 
 
 if __name__ == "__main__":
