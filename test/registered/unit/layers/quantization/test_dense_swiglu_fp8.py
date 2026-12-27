@@ -222,16 +222,21 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
             mlp.act_fn.leave_torch_compile()
 
     def test_constructor_gates(self):
-        """Other quantization/backends must retain activation tensors for down_proj."""
+        """Only dynamic per-token FP8 can also fuse outside block-FP8 DeepGEMM."""
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
         from sglang.srt.layers.activation import SiluAndMul
         from sglang.srt.layers.linear import RowParallelLinear
         from sglang.srt.layers.quantization.fp8_activation import DenseSiluAndMulQuant
         from sglang.srt.runtime_context import override_platform
         from sglang.test.parallel_groups import parallel_scope
 
+        per_token = {"activation_scheme": "dynamic"}
         cases = [
             (None, "deep_gemm"),
-            ({}, "deep_gemm"),
+            (per_token, "deep_gemm"),
+            ({"activation_scheme": "static"}, "deep_gemm"),
             ({"weight_block_size": [128, 128]}, "triton"),
             ({"use_mxfp8": True}, "auto"),
             ({"weight_block_size": [32, 32], "scale_fmt": "ue8m0"}, "auto"),
@@ -259,9 +264,17 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
                     quant_config=config,
                 ).cuda()
                 helper = DenseSiluAndMulQuant(layer)
-                torch.testing.assert_close(
-                    helper.forward_decode(x, act, layer), expected, rtol=0, atol=0
-                )
+                out = helper.forward_decode(x, act, layer)
+                if options == per_token:
+                    q, scale, dtype = out
+                    ref_q, ref_scale = sglang_per_token_quant_fp8(expected)
+                    self.assertEqual(dtype, x.dtype)
+                    self.assertTrue(
+                        torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+                    )
+                    torch.testing.assert_close(scale, ref_scale, rtol=0, atol=0)
+                    out = helper.forward(x, act, layer, is_decode=False)
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
         mlp = self._make_mlp("llama")
         with parallel_scope(tp_size=2, attn_tp_size=2, moe_tp_size=2):
             tp2_helper = DenseSiluAndMulQuant(mlp.down_proj)
