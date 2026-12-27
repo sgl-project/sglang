@@ -67,7 +67,7 @@ export GLOO_SOCKET_IFNAME=lo
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path "$MODEL_PATH" \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -118,7 +118,7 @@ export SGLANG_NPU_USE_MULTI_STREAM=0
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -164,7 +164,7 @@ export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -222,7 +222,7 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -342,7 +342,7 @@ ${mambaCacheFlag}    --cuda-graph-bs-decode ${graphBatchSizes} \
         const isArcB = values.hardware === 'arc_b';
         return [
           { id: 'bf16', label: 'BF16', default: !hasFp8 || isXeon || isArcB },
-          { id: 'fp8',  label: 'FP8',  default: hasFp8 && !isXeon && !isArcB, disabled: !hasFp8 || isArcB,
+          { id: 'fp8',  label: 'FP8',  default: hasFp8 && !isXeon && !isArcB, disabled: !hasFp8,
             disabledReason: 'No FP8 variant available for this model' },
           { id: 'fp4',  label: 'FP4',  default: false,   disabled: !hasFp4 || isXeon || isArcB,
             disabledReason: isXeon ? 'FP4 is not supported on Xeon' : 'FP4 is only available for Qwen3.5-397B-A17B' }
@@ -458,7 +458,7 @@ ${mambaCacheFlag}    --cuda-graph-bs-decode ${graphBatchSizes} \
       mi325x: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 } },
       mi355x: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 } },
       xeon:   { bf16: { tp: 3 }, fp8: { tp: 3 } },
-      arc_b:  { bf16: { tp: 4, mem: 0.8 } }
+      arc_b:  { bf16: { tp: 4, mem: 0.8 }, fp8: { tp: 2, mem: 0.8 } }
     },
     '27b': {
       h100:   { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 } },
@@ -631,7 +631,9 @@ ${mambaCacheFlag}    --cuda-graph-bs-decode ${graphBatchSizes} \
     } else if (hardware === 'arc_b') {
       cmd += ` \\\n  --device xpu`;
       cmd += ` \\\n  --attention-backend intel_xpu`;
-      cmd += ` \\\n  --linear-attn-backend intel_xpu`;
+      // Per-phase GDN backends keep the extra_buffer Mamba radix cache (the umbrella flag resolves to no_buffer).
+      cmd += ` \\\n  --linear-attn-decode-backend intel_xpu`;
+      cmd += ` \\\n  --linear-attn-prefill-backend intel_xpu`;
     }
     if (tpValue > 1) {
       cmd += ` \\\n  --tp ${tpValue}`;

@@ -20,13 +20,12 @@ import torch
 import sglang.srt.layers.moe.topk as topk_mod
 from sglang.srt.layers.moe.topk import TopKConfig, select_experts
 from sglang.srt.models.deepseek_v2 import MoEGate
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_amd_ci(est_time=12, stage="base-b", runner_config="1-gpu-small-amd")
 
 GLM_MAIN_ARCH = "GlmMoeDsaForCausalLM"
-GLM_NEXTN_ARCH = "GlmMoeDsaForCausalLMNextN"  # draft head, rewritten in model_config.py
 NON_GLM_ARCH = "DeepseekV3ForCausalLM"
 
 # Biases spanning a ~0.5-wide window around 34: distinct in fp32 (fp32 ULP ~4e-6

@@ -1,6 +1,7 @@
 import sys
 from itertools import accumulate
 from types import MethodType, ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -192,7 +193,7 @@ def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
     monkeypatch.setattr("sglang.srt.utils.is_sm121", lambda: True)
     monkeypatch.setattr("sglang.srt.utils.is_hip", lambda: False)
     monkeypatch.setattr(attn_ops, "can_use_kda_qwen38_qsa_sm121", fake_can_use)
-    monkeypatch.setattr(attn_ops, "qwen38_qsa_sm121_varlen", fake_kda)
+    monkeypatch.setattr(attn_ops, "get_kernel", lambda *args: fake_kda)
     monkeypatch.setitem(sys.modules, "flash_attn", flash_attn)
 
     try:
@@ -210,6 +211,7 @@ def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
             is kda_sentinel
         )
         assert fn(None, None, None, None, None, 1, 2048) is kda_sentinel
+        assert fn(None, None, None, None, None, 2, 2048) is fallback_sentinel
         allow_kda = False
         assert (
             fn(
@@ -228,6 +230,7 @@ def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
             "kda",
             ("can_use", 2048),
             "kda",
+            "fallback",
             ("can_use", 2048),
             "fallback",
         ]
@@ -235,13 +238,142 @@ def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
         resolver.cache_clear()
 
 
-def test_qsa_sm121_compaction_and_attention_match_sparse_reference():
+@pytest.mark.parametrize(
+    "num_q_heads,num_kv_heads,expected",
+    [
+        (24, 2, True),  # TP1
+        (12, 1, True),  # TP2
+        (6, 1, True),  # TP4, KV head replicated
+        (3, 1, True),  # TP8, KV head replicated
+        (32, 2, True),
+        (17, 1, False),  # GQA group larger than the 16-row tile
+        (48, 2, False),
+        (8, 4, False),  # more KV heads than the scratch holds
+        (7, 2, False),  # not a whole GQA group
+        (0, 1, False),
+        (6, 0, False),
+    ],
+)
+def test_qsa_sm121_head_topology_gate(num_q_heads, num_kv_heads, expected):
+    from sglang.kernels.kda_kernels.qwen38_qsa_sm121 import (
+        is_supported_head_topology,
+    )
+
+    assert is_supported_head_topology(num_q_heads, num_kv_heads) is expected
+
+
+@pytest.mark.parametrize(
+    "batch,num_q_heads,expected",
+    [(128, 6, "kda"), (128, 3, "kda"), (129, 6, "fallback"), (160, 3, "fallback")],
+)
+def test_qsa_sm121_packed_decode_dispatch(monkeypatch, batch, num_q_heads, expected):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import sglang.kernels.ops.attention as attn_ops
+
+    monkeypatch.setattr("sglang.srt.utils.is_sm121", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(major=12, minor=1),
+    )
+    kda = Mock(return_value="kda")
+    fallback = Mock(return_value="fallback")
+    monkeypatch.setattr(attn_ops, "get_kernel", lambda *args: kda)
+    monkeypatch.setattr(
+        qsa_backend_module, "_resolve_default_flash_attn_varlen_func", lambda: fallback
+    )
+
+    resolver = qsa_backend_module._resolve_flash_attn_varlen_func
+    resolver.cache_clear()
+    try:
+        with FakeTensorMode():
+            q = torch.empty(
+                batch, num_q_heads, 256, dtype=torch.bfloat16, device="cuda:0"
+            )
+            kv = q.new_empty((batch * FINAL_TOPK, 1, 256))
+            cu = q.new_empty((batch + 1,), dtype=torch.int32)
+            assert resolver()(q, kv, kv, cu, cu, 1, FINAL_TOPK) == expected
+    finally:
+        resolver.cache_clear()
+
+
+def test_qsa_sm121_direct_call_validates_inputs():
+    tensor = torch.empty(0)
+    with pytest.raises(ValueError, match="unsupported SM121 QSA call"):
+        qwen38_qsa_sm121_varlen(tensor, tensor, tensor, tensor, tensor)
+
+
+@pytest.mark.parametrize(
+    ("capability", "shared_mem", "hip", "has_fa2", "expected"),
+    [
+        ((8, 9), 101376, False, False, True),
+        ((8, 9), 101376, False, True, False),
+        ((8, 6), 101376, False, False, True),
+        ((8, 6), 101376, False, True, False),
+        ((8, 0), 167936, False, False, False),
+        ((9, 0), 232448, False, False, False),
+        ((12, 1), 101376, False, False, False),
+        ((9, 4), 65536, True, False, True),
+    ],
+    ids=[
+        "sm89-l20-no-fa2",
+        "sm89-l20-with-fa2",
+        "sm86-no-fa2",
+        "sm86-with-fa2",
+        "sm80-a100",
+        "sm90-hopper",
+        "sm121-gb10",
+        "hip",
+    ],
+)
+def test_qsa_triton_packed_decode_arch_and_smem_gate(
+    monkeypatch, capability, shared_mem, hip, has_fa2, expected
+):
+    smem_gate = qsa_backend_module._has_insufficient_smem_for_fa4_sm80
+    fa2_gate = qsa_backend_module._has_external_flash_attn
+    smem_gate.cache_clear()
+    fa2_gate.cache_clear()
+    if has_fa2:
+        flash_attn = ModuleType("flash_attn")
+        flash_attn.flash_attn_varlen_func = object()
+        monkeypatch.setitem(sys.modules, "flash_attn", flash_attn)
+    else:
+        monkeypatch.setitem(sys.modules, "flash_attn", None)
+    monkeypatch.setattr(qsa_backend_module, "is_hip", lambda: hip)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda _idx=None: capability
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx=None: SimpleNamespace(shared_memory_per_block_optin=shared_mem),
+    )
+
+    try:
+        assert (
+            qsa_backend_module._use_triton_packed_decode(torch.device("cuda", 0))
+            is expected
+        )
+    finally:
+        smem_gate.cache_clear()
+        fa2_gate.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "num_q_heads,num_kv_heads",
+    [(24, 2), (12, 1), (6, 1), (3, 1)],
+    ids=["tp1", "tp2", "tp4", "tp8"],
+)
+def test_qsa_sm121_compaction_and_attention_match_sparse_reference(
+    num_q_heads, num_kv_heads
+):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1):
         pytest.skip("SM121-only kernel")
     torch.manual_seed(2028)
     device = torch.device("cuda")
     batch, topk = 3, FINAL_TOPK
-    num_q_heads, num_kv_heads, head_dim = 24, 2, 256
+    head_dim = 256
     sequence_lengths = torch.tensor([17, 1050, 4096], dtype=torch.int32)
     valid_counts_cpu = [17, 911, topk]
     max_sequence_length = int(sequence_lengths.max())
@@ -311,6 +443,86 @@ def test_qsa_sm121_compaction_and_attention_match_sparse_reference():
     expected = qsa_sparse_attention(q, k_cache, v_cache, slots, scale)
     assert valid_counts.tolist() == valid_counts_cpu
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+def _run_sm121_packed_decode(
+    q, k_cache, v_cache, req_to_token, indices, sequence_lengths
+):
+    backend = QwenSparseAttnBackend()
+    backend.token_to_kv_pool = routed(
+        SimpleNamespace(
+            get_key_buffer=lambda layer_id: k_cache,
+            get_value_buffer=lambda layer_id: v_cache,
+        )
+    )
+    backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
+    backend.forward_metadata = SimpleNamespace(
+        sequence_lengths=sequence_lengths,
+        row_req_pool_indices=None,
+        is_cuda_graph=False,
+    )
+    layer = SimpleNamespace(layer_id=0, scaling=q.shape[-1] ** -0.5)
+    forward_batch = SimpleNamespace(
+        req_pool_indices=torch.arange(q.shape[0], dtype=torch.int32, device=q.device)
+    )
+    return backend._forward_paged_attention(q, layer, forward_batch, indices)
+
+
+@pytest.mark.parametrize(
+    "num_q_heads,num_kv_heads",
+    [(12, 1), (6, 1), (3, 1)],
+    ids=["tp2", "tp4", "tp8"],
+)
+def test_qsa_sm121_large_batch_varlen_matches_sparse_reference(
+    monkeypatch, num_q_heads, num_kv_heads
+):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("SM121-only dispatch")
+    torch.manual_seed(2029)
+    device = torch.device("cuda")
+    batch, topk, head_dim = 160, FINAL_TOPK, 256
+    sequence_lengths = torch.randint(1, 3 * topk, (batch,), dtype=torch.int32)
+    valid_counts_cpu = [min(int(n), topk) for n in sequence_lengths]
+    max_sequence_length = int(sequence_lengths.max())
+
+    req_to_token = torch.arange(
+        batch * max_sequence_length, dtype=torch.int32, device=device
+    ).reshape(batch, max_sequence_length)
+    indices = torch.full((batch, topk), -1, dtype=torch.int32, device=device)
+    slots = torch.full_like(indices, -1)
+    for row, valid_count in enumerate(valid_counts_cpu):
+        picked = torch.randperm(
+            int(sequence_lengths[row]), device=device, dtype=torch.int64
+        )[:valid_count]
+        indices[row, :valid_count] = picked.to(torch.int32)
+        slots[row, :valid_count] = req_to_token[row, picked]
+
+    q = torch.randn(batch, num_q_heads, head_dim, dtype=torch.bfloat16, device=device)
+    k_cache = torch.randn(
+        batch * max_sequence_length,
+        num_kv_heads,
+        head_dim,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    v_cache = torch.randn_like(k_cache)
+    fallback = Mock(wraps=qsa_backend_module._resolve_default_flash_attn_varlen_func())
+    monkeypatch.setattr(
+        qsa_backend_module, "_resolve_default_flash_attn_varlen_func", lambda: fallback
+    )
+    resolver = qsa_backend_module._resolve_flash_attn_varlen_func
+    resolver.cache_clear()
+    try:
+        actual = _run_sm121_packed_decode(
+            q, k_cache, v_cache, req_to_token, indices, sequence_lengths.to(device)
+        )
+        fallback.assert_called_once()
+    finally:
+        resolver.cache_clear()
+    expected = qsa_sparse_attention(q, k_cache, v_cache, slots, head_dim**-0.5)
+    torch.testing.assert_close(
+        actual.reshape(expected.shape), expected, rtol=2e-2, atol=2e-2
+    )
 
 
 def _compressed_config_namespace(**overrides):
@@ -1818,6 +2030,17 @@ def test_qsa_graph_layout_covers_speculative_rows_and_padded_tail(seq_offset):
         assert metadata.row_req_pool_indices.tolist() == exp_reqs, (mode, "req rows")
 
         r2t = backend.req_to_token.cpu()
+        if mode == 1:
+            # Grouped scoring reads the page table and the longest context from
+            # the last row of each group. This must also hold for the dummy tail.
+            pages = indexer.graph_compressed_page_table.reshape(
+                -1, extend_len, max_pages
+            )
+            lengths = indexer.graph_compressed_lengths.reshape(-1, extend_len)
+            assert torch.equal(pages, pages[:, -1:].expand_as(pages))
+            assert torch.all(lengths[:, :-1] <= lengths[:, 1:])
+            assert torch.count_nonzero(lengths[bs - num_padding :]) == 0
+
         for row, (length, req) in enumerate(zip(exp_lens, exp_reqs)):
             assert int(indexer.graph_compressed_lengths[row]) == length // ratio
             if length > 0 and length % ratio == 0:
@@ -2322,8 +2545,6 @@ def test_qsa_extend_reads_cached_prefix_in_place(
     matches the packed fallback bit for bit."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
         pytest.skip("FP8-capable CUDA GPU required")
-    from unittest.mock import Mock
-
     torch.manual_seed(11)
     extend_lens = [40, 27]
     case = _qsa_prefix_case(cache_dtype, list(prefix_lens), extend_lens)

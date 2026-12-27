@@ -1104,32 +1104,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 return window
         raise KeyError(f"no window sub-pool {sub_pool!r}")
 
-    def prealloc_fits(
-        self,
-        demand: KVDemand,
-        *,
-        evictable: Dict[str, int],
-        full_budget_tokens: int,
-        window_budget_tokens: Optional[Dict[str, int]] = None,
-    ) -> bool:
-        """A decode-node preallocation on the admission rule: its tokens, window
-        tails and state slots priced together. The scheduler's budgets count from
-        zero (`capacity.shares_memory`): each is minus what it holds back for pending
-        work, charged as pending demand, never as a per-side cap, since the sides
-        share bytes."""
-        demand = demand.checked(self.window_pool_names())
-        windows = dict(demand.window_tokens)
-        for name, budget in (window_budget_tokens or {}).items():
-            windows[name] += max(0, -budget)
-        return self.admits(
-            KVDemand(
-                demand.full_tokens + max(0, -full_budget_tokens),
-                windows,
-                demand.state_slots,
-                demand.request_rows,
-            ),
-            evictable=evictable,
-        )
+    def prealloc_fits(self, demand: KVDemand, **budgets) -> bool:
+        raise TypeError("Shared memory requires ChainPrefillBudget.admits")
 
     def prealloc_shortfall(self, demand: KVDemand) -> str | None:
         """None when a preallocation of ``demand`` fits now, else the shortfall;
@@ -1200,6 +1176,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
         shares_prefixes: bool = True,
+        prompt_alignment: int | None = None,
     ) -> int | None:
         """The most new tokens, at most ``max_new_tokens``, a lone request of
         ``input_tokens`` can be admitted with in an empty pool; None when even
@@ -1209,7 +1186,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         admission may cut its prompt to (`smallest_admissible_chunk`).
 
         ``token_capacity`` is not read: the bands share one memory, so the
-        sizing's nominal full-band share does not bound one request."""
+        sizing's nominal full-band share does not bound one request.
+        Demand also owns prompt rounding, independent of the fixed pool's
+        `prompt_alignment`."""
         windows = self._ceiling_windows(sliding_window_size)
         state_slots = (
             0 if self.mamba_allocator is None else self.fresh_request_state_slots
@@ -1310,7 +1289,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             "sglang.srt.mem_cache.capacity instead"
         )
 
-    admit_preallocation = _asks_the_cache
     create_prefill_budget = _asks_the_cache
     evict_to_free_tokens = _asks_the_cache
     check_decode_capacity = _asks_the_cache
@@ -1614,7 +1592,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         state_writes_unknown: bool = False,
         state_slots_owned: bool = False,
     ) -> None:
-        """Hand the forward's metadata to every member; token bands translate the
+        """Publish the latest forward and its writes together to every member; token bands translate the
         write set through their own v2p. The state band, written in place by
         state kernels rather than through `out_cache_loc`, takes the virtual
         state slots the forward writes; a request band takes the batch's request
@@ -1634,6 +1612,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             )
             rows, copy_rows = _shared_copy(request_rows, len(requests))
             for member in self.members:
+                member.set_latest_forward_done_event(forward_done)
                 if member in requests:
                     member.set_inflight_forward(
                         forward_done, rows, writes_unknown=False, copy=copy_rows
@@ -2118,9 +2097,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     def _paged_take(
         self,
         prefix_lens: torch.Tensor,
-        prefix_lens_cpu: torch.Tensor,
         seq_lens: torch.Tensor,
-        seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
         extend_num_tokens: int,
         num_new_pages: int,
@@ -2179,9 +2156,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 num_owner_pages=num_new_pages,
                 owner_take=self._paged_take(
                     prefix_lens,
-                    prefix_lens_cpu,
                     seq_lens,
-                    seq_lens_cpu,
                     last_loc,
                     extend_num_tokens,
                     num_new_pages,
@@ -2252,9 +2227,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 num_owner_pages=num_new_pages,
                 owner_take=self._paged_take(
                     prefix_lens,
-                    prefix_lens_cpu,
                     seq_lens,
-                    seq_lens_cpu,
                     last_loc,
                     extend_num_tokens,
                     num_new_pages,

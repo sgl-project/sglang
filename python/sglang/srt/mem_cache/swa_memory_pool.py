@@ -75,11 +75,15 @@ class SWAKVPool(BaseSWAKVPool):
         full_kv_pool_kwargs: Optional[dict] = None,
         swa_kv_pool_kwargs: Optional[dict] = None,
         enable_memory_saver: bool = False,
+        swa_dtype: Optional[torch.dtype] = None,
         **kwargs,
     ):
         self.size = size
         self.size_swa = size_swa
+        # ``dtype`` is the full-attention sub-pool's; ``swa_dtype`` overrides it
+        # for the sliding-window sub-pool (--kv-cache-dtype-skip-layers).
         self.dtype = dtype
+        self.swa_dtype = swa_dtype if swa_dtype is not None else dtype
         self.head_num = head_num
         self.head_dim = head_dim
         self.device = device
@@ -136,7 +140,7 @@ class SWAKVPool(BaseSWAKVPool):
         )
         self.swa_kv_pool = swa_kv_pool_class(
             size=size_swa,
-            dtype=dtype,
+            dtype=swa_dtype if swa_dtype is not None else dtype,
             layer_num=self.swa_layer_nums,
             **swa_kv_pool_kwargs,
         )
