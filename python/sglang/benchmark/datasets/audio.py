@@ -98,7 +98,13 @@ def generate_synthetic_audio_data_uri(
 
 
 def create_mm_data_row(
-    text_prompt, audios: list, audios_base64, sample_rate, output_len, processor, backend
+    text_prompt,
+    audios: list,
+    audios_base64,
+    sample_rate,
+    output_len,
+    processor,
+    backend,
 ):
     content_items = [
         {"type": "audio", "audio": audio_base64} for audio_base64 in audios_base64
