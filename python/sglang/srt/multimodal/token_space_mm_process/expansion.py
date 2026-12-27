@@ -22,7 +22,7 @@ def expand_token_placeholders(
     input_ids = list(input_ids)
     placements = []
     for token_id, expansions in mm_token_expansion_spec.items():
-        positions = _token_positions(input_ids, token_id, start)
+        positions = find_token_positions(input_ids, token_id, start)
         count = len(positions)
         # A full expansion must use every media; a partial one only the last few.
         if count > len(expansions) or (start == 0 and count != len(expansions)):
@@ -43,7 +43,9 @@ def expand_token_placeholders(
     return expanded_input_ids
 
 
-def _token_positions(input_ids: list[int], token_id: int, start: int) -> list[int]:
+def find_token_positions(
+    input_ids: list[int], token_id: int, start: int = 0
+) -> list[int]:
     positions = []
     position = start - 1
     try:

@@ -230,9 +230,9 @@ from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     PACKED_PATCHES_KEY,
-    image_token_types,
     materialize_image_gpu,
     num_image_tokens,
+    pack_image_span,
     unpack_patches,
 )
 from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
@@ -249,6 +249,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     LazyValue,
     ceil_align,
+    ceil_div,
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
@@ -5387,9 +5388,7 @@ class DeepseekV4ForCausalLM(
         parallel = get_parallel()
         r = self.config.vision_downsample_ratio
         grids = [(int(item.n_vit_h), int(item.n_vit_w)) for item in items]
-        lengths = [
-            num_image_tokens((h + r - 1) // r, (w + r - 1) // r) for h, w in grids
-        ]
+        lengths = [num_image_tokens(ceil_div(h, r), ceil_div(w, r)) for h, w in grids]
         order, counts, _ = get_dp_encoder_lb_assignment(
             sizes=[h * w for h, w in grids], num_gpus=parallel.attn_tp_size
         )
@@ -5416,6 +5415,7 @@ class DeepseekV4ForCausalLM(
     def _encode_spans(self, items):
         spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
+        r = self.config.vision_downsample_ratio
         for item in items:
             item.reconstruct(device.index)
             h, w = int(item.n_vit_h), int(item.n_vit_w)
@@ -5428,16 +5428,16 @@ class DeepseekV4ForCausalLM(
             else:
                 patches = pixels.to(dtype)
             features = self.aligner(self.vision(patches, h, w), h, w)
-            r = self.config.vision_downsample_ratio
-            types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
-            span = torch.empty(
-                (len(types), self.config.hidden_size), device=device, dtype=dtype
+            spans.append(
+                pack_image_span(
+                    features,
+                    height=ceil_div(h, r),
+                    width=ceil_div(w, r),
+                    start=self.image_start,
+                    newline=self.image_newline,
+                    end=self.image_end,
+                )
             )
-            span[types == 0] = self.image_start
-            span[types == 1] = features.to(dtype)
-            span[types == 2] = self.image_newline
-            span[types == 3] = self.image_end
-            spans.append(span)
         return spans
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):
