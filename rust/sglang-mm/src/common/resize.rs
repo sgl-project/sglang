@@ -250,6 +250,47 @@ pub fn resize_lanczos_rgb(src: &[u8], h: usize, w: usize, out_h: usize, out_w: u
     resize_rgb(src, h, w, out_h, out_w, Resample::Pil(Filter::Lanczos))
 }
 
+/// `_validate_image_rescale`: reject rescale settings Python's Inkling processor raises on.
+pub fn validate_rescale(frac: Option<f64>, cap: Option<i64>) -> Result<(), String> {
+    if let Some(frac) = frac
+        && (!frac.is_finite() || frac <= 0.0)
+    {
+        return Err(format!(
+            "rescale_image_frac must be positive and finite or None, got {}",
+            python_float(frac)
+        ));
+    }
+    if let Some(cap) = cap {
+        if cap <= 0 {
+            return Err(format!(
+                "rescale_image_max_upscaled_long_edge must be positive or None, got {cap}"
+            ));
+        }
+        if frac.is_none_or(|frac| frac <= 1.0) {
+            let frac = frac.map_or_else(|| "None".to_owned(), python_float);
+            return Err(format!(
+                "rescale_image_max_upscaled_long_edge requires rescale_image_frac > 1, got {frac}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Python's `str(float)` for the values a rescale setting can name.
+fn python_float(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".into();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "inf" } else { "-inf" }.into();
+    }
+    let text = value.to_string();
+    match text.contains('.') {
+        true => text,
+        false => format!("{text}.0"),
+    }
+}
+
 pub fn scaled_dims(w: usize, h: usize, frac: Option<f64>, cap: Option<i64>) -> (usize, usize) {
     let Some(frac) = frac else {
         return (w, h);
