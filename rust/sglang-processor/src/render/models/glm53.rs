@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
-use super::pydantic_dump::{continues_final_message, engine_message, split_continuation};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+};
 use super::template_context::{
     decline_reserved_kwargs, has_negative_zero, join_text_parts, prepare_model_jinja_args,
     render_model_jinja, template_tools,
@@ -83,9 +85,7 @@ fn template_message(message: Value) -> Result<Value, RenderError> {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
     }
-    if message["role"] == "assistant" {
-        parse_tool_arguments(&mut message)?;
-    }
+    parse_tool_arguments(&mut message)?;
     if let Some(parts) = message["content"].as_array() {
         let parts = parts
             .iter()
@@ -117,25 +117,6 @@ pub(crate) fn normalize_tool_content(message: &mut Value) {
             .collect();
         message["content"] = texts.join(" ").into();
     }
-}
-
-/// `normalize_assistant_tool_call_arguments(strict=True)`: string arguments must
-/// parse to a JSON object.
-fn parse_tool_arguments(message: &mut Value) -> Result<(), String> {
-    let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
-    for arguments in calls
-        .into_iter()
-        .flatten()
-        .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
-    {
-        if let Some(text) = arguments.as_str() {
-            *arguments = serde_json::from_str::<Value>(text)
-                .ok()
-                .filter(Value::is_object)
-                .ok_or("assistant tool arguments must be a JSON object")?;
-        }
-    }
-    Ok(())
 }
 
 /// Whether `value` holds a character Python counts as whitespace and Rust does not.

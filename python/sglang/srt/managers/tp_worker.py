@@ -58,8 +58,8 @@ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.graph_memory_usage import (
-    merge_graph_memory_usage,
-    merge_graph_time_usage,
+    summarize_graph_memory_usage,
+    summarize_graph_time_usage,
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
@@ -130,15 +130,11 @@ class BaseTpWorker(ABC):
 
     @property
     def graph_memory_usage(self) -> dict[str, float]:
-        runners = self.model_runner_list or [self.model_runner]
-        return merge_graph_memory_usage(
-            *(runner.graph_memory_usage for runner in runners)
-        )
+        return summarize_graph_memory_usage(self.cuda_graph_runners())
 
     @property
     def graph_time_usage(self) -> dict[str, float]:
-        runners = self.model_runner_list or [self.model_runner]
-        return merge_graph_time_usage(*(runner.graph_time_usage for runner in runners))
+        return summarize_graph_time_usage(self.cuda_graph_runners())
 
     @property
     def weight_load_time(self) -> float:
