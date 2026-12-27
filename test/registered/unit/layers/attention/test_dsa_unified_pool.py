@@ -68,6 +68,8 @@ def _runner_ids(v2p):
         reads_are_translated=True,
         is_translating=True,
         page_size=PAGE,
+        # A K3.1-shaped model's layers all attend fully.
+        window_sub_pools=(),
         space=lambda kind: space if kind == IdSpaceKind.FULL else None,
     )
 
@@ -251,7 +253,12 @@ class TestLatentWrites(CustomTestCase):
             out_cache_loc=loc,
             out_cache_loc_is_physical=physical,
         )
-        layer = SimpleNamespace(layer_id=0, is_cross_attention=False)
+        layer = SimpleNamespace(
+            layer_id=0,
+            is_cross_attention=False,
+            loop_padded_query=False,
+            loop_prefix_layer_id=None,
+        )
         with self.assertRaises(_Written):
             getattr(backend, forward)(
                 q=torch.zeros(3, 8),
@@ -316,18 +323,40 @@ class TestUnifiedPoolRefusals(CustomTestCase):
         speculative_algorithm=None,
         return_indexer_topk=False,
         hisparse_enabled=False,
+        shares_topk_across_iterations=False,
     )
+
+    def test_served_configurations_pass(self):
+        _validate_unified_pool_backend(**self.SERVED)
+        for prefill in ("flashmla_sparse", "flashmla_auto", "triton_sparse_mla"):
+            _validate_unified_pool_backend(**{**self.SERVED, "prefill_impl": prefill})
+        # trtllm-gen addresses the cache by row, so it serves the arena too,
+        # speculative decoding included.
+        _validate_unified_pool_backend(
+            **{
+                **self.SERVED,
+                "prefill_impl": "trtllm",
+                "decode_impl": "trtllm",
+                "speculative_algorithm": "EAGLE",
+            }
+        )
 
     def test_refusals(self):
         cases = (
-            ({"decode_impl": "trtllm", "prefill_impl": "trtllm"}, "trtllm"),
+            ({"decode_impl": "prims_ts", "prefill_impl": "prims_ts"}, "prims_ts"),
             ({"decode_impl": "fa3"}, "--dsa-decode-backend"),
             ({"prefill_impl": "tilelang"}, "--dsa-prefill-backend"),
             ({"index_kpool": 4}, "pooled indexer keys"),
             ({"dcp_size": 2}, "decode context parallelism"),
             ({"hisparse_enabled": True}, "hisparse"),
             ({"return_indexer_topk": True}, "return-indexer-topk"),
-            ({"speculative_algorithm": "EAGLE"}, "speculative decoding"),
+            (
+                {
+                    "speculative_algorithm": "EAGLE",
+                    "shares_topk_across_iterations": True,
+                },
+                "shares the indexer top-k",
+            ),
         )
         for overrides, message in cases:
             with self.subTest(overrides=overrides):

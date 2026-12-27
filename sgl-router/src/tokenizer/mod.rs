@@ -86,8 +86,8 @@ pub struct TokenizerRegistry {
 }
 
 /// Image placeholder tokens the chat renderers emit, by their spelling in
-/// `tokenizer.json`'s added tokens (DeepSeek-V4 family).
-pub(crate) const MEDIA_TOKENS: &[&str] = &["<｜deepseek_image｜>"];
+/// `tokenizer.json`'s added tokens (DeepSeek-V4 and GLM-V families).
+pub(crate) const MEDIA_TOKENS: &[&str] = &["<｜deepseek_image｜>", "<|image|>"];
 
 /// Ids that follow each image placeholder in a chat's routing ids (see
 /// [`tag_images`]): [`MEDIA_TAG_MARK`], then two from the image's identity.
@@ -766,6 +766,80 @@ mod tests {
             {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}
         ]}]});
         assert!(formatter.encode(&tokenizer, &video_chat).is_err());
+    }
+
+    #[test]
+    fn glm_vlm_image_chat_encodes_for_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tokenizer.json");
+        const PLACEHOLDER: u32 = 257;
+        let mut json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap(),
+        )
+        .unwrap();
+        json["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": PLACEHOLDER, "content": "<|image|>", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            }));
+        std::fs::write(&tok, serde_json::to_vec(&json).unwrap()).unwrap();
+        let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>\
+            {% for m in messages %}<|{{ m.role }}|>\
+            {% if m.content is string %}{{ m.content }}{% else %}\
+            {% for item in m.content %}\
+            {% if item.type == 'text' %}{{ item.text }}\
+            {% elif item.type in ['image', 'image_url'] %}<|image|>{% endif %}\
+            {% endfor %}{% endif %}{% endfor %}";
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::to_vec(&serde_json::json!({"chat_template": template})).unwrap(),
+        )
+        .unwrap();
+        let formatter = ChatFormatter::load("m", tok.to_str().unwrap())
+            .unwrap()
+            .expect("GLM VLM formatter");
+        let (tokenizer, _) = adapter::load_with(
+            tok.to_str().unwrap(),
+            crate::config::TokenizerConfig::default(),
+        )
+        .unwrap();
+        let image_chat = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "text", "text": "look"}
+        ]}]});
+        let ids = formatter
+            .encode_for_routing(&tokenizer, &image_chat)
+            .expect("GLM VLM image chat renders for routing");
+        let other_chat = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/b.png"}},
+            {"type": "text", "text": "look"}
+        ]}]});
+        let other = formatter
+            .encode_for_routing(&tokenizer, &other_chat)
+            .unwrap();
+        let at = ids
+            .iter()
+            .position(|&id| id == PLACEHOLDER)
+            .expect("one <|image|> placeholder");
+        assert_eq!(ids.iter().filter(|&&id| id == PLACEHOLDER).count(), 1);
+        assert_eq!(other.len(), ids.len());
+        assert_eq!(other[..=at], ids[..=at]);
+        let tag = at + 1..at + 1 + MEDIA_TAG_LEN;
+        assert_eq!(ids[tag.start], MEDIA_TAG_MARK);
+        assert_ne!(other[tag.clone()], ids[tag.clone()]);
+        assert_eq!(other[tag.end..], ids[tag.end..]);
+        let counted = formatter.encode(&tokenizer, &image_chat).unwrap();
+        assert_eq!(counted.len() + MEDIA_TAG_LEN, ids.len());
+        assert!(!counted.contains(&MEDIA_TAG_MARK));
+        assert_eq!(counted, formatter.encode(&tokenizer, &other_chat).unwrap());
+        let video_chat = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}
+        ]}]});
+        assert!(formatter
+            .encode_for_routing(&tokenizer, &video_chat)
+            .is_err());
     }
 
     #[test]

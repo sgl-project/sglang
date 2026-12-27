@@ -8,6 +8,7 @@ import pytest
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
 from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+    _single_decoder_layer_view,
     has_standard_gqa_for_all_local_layers,
     index_attention_layers_by_global_id,
     release_graph_runners,
@@ -158,6 +159,27 @@ def test_shared_kv_layers_keep_distinct_graph_entries():
     duplicate = RadixAttention(4, 16, 1.0, 2, layer_id=0)
     with pytest.raises(ValueError, match="duplicate attention layer_id: 0"):
         index_attention_layers_by_global_id([owner, duplicate], [None, None])
+
+
+def test_single_decoder_layer_view_wraps_nextn_without_mutating_model():
+    attn = SimpleNamespace(layer_id=0)
+    decoder = SimpleNamespace(self_attn=attn)
+    draft_model = SimpleNamespace(decoder=decoder, extra_attr="kept")
+
+    view = _single_decoder_layer_view(draft_model)
+    assert view is not draft_model
+    assert view.layers == [decoder]
+    assert view.extra_attr == "kept"
+    assert not hasattr(draft_model, "layers")
+
+    attention, companions = index_attention_layers_by_global_id([attn], [None], view)
+    assert attention == [attn]
+    assert companions == [None]
+
+    non_nextn = SimpleNamespace(decoder=SimpleNamespace(layers=[]))
+    assert _single_decoder_layer_view(non_nextn) is non_nextn
+    no_decoder = SimpleNamespace()
+    assert _single_decoder_layer_view(no_decoder) is no_decoder
 
 
 def test_release_graph_runners_frees_only_graph_runners(monkeypatch, caplog):

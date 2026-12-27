@@ -68,9 +68,9 @@ from sglang.srt.disaggregation.utils import (
     get_qsa_pending_state_indices,
     is_abort_failure_reason,
     is_aborted,
-    is_mla_backend,
     is_unadmitted_reject,
     kv_layout_signature,
+    pd_kv_is_mla,
     poll_and_all_reduce_attn_cp_tp_group,
     poll_and_all_reduce_prefill_pp,
     poll_and_all_reduce_prefill_pp_sections,
@@ -82,6 +82,7 @@ from sglang.srt.disaggregation.utils import (
     setup_page_row_kv_args,
     setup_state_kv_args,
     state_indices_per_entry,
+    transfer_draft_kv_pool,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
@@ -400,10 +401,13 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         # (decode_prefix_len, page-aligned), and its rows for a prefix
         # still being restored point at no page yet: send only the
         # suffix, positionally matching decode's _dsa_pages_payload.
+        tokens = scheduler.req_to_token_pool.req_to_token[
+            req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
+        ]
         return state_page_indices(
-            scheduler.req_to_token_pool.req_to_token[
-                req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
-            ]
+            scheduler.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                tokens
+            )
         )
 
     def _dsa_tail_payload():
@@ -656,7 +660,6 @@ class PrefillBootstrapQueue:
         self.draft_kv_ring = draft_kv_ring
         self.corrector_context = corrector_context
         self.corrector_on_wire = corrector_on_wire
-        self.is_mla_backend = is_mla_backend(token_to_kv_pool)
         self.metadata_buffers = metadata_buffers
         self.req_to_metadata_buffer_idx_allocator = req_to_metadata_buffer_idx_allocator
         self.tp_rank = parallel.tp_rank
@@ -668,6 +671,13 @@ class PrefillBootstrapQueue:
         # Requests decode reserved KV for that wait on a metadata buffer.
         self.num_reserved_reqs = 0
         self.scheduler = scheduler
+        self.is_mla_backend = pd_kv_is_mla(
+            token_to_kv_pool,
+            kv_storage_of(
+                self.scheduler.req_to_token_pool,
+                self.scheduler.token_to_kv_pool_allocator,
+            ),
+        )
         self.request_retirer = request_retirer
         self.scheduler_stage_metrics = scheduler_stage_metrics
         # Each rank owns a subset of logical KV pages, so capacity widens by N.
@@ -794,7 +804,7 @@ class PrefillBootstrapQueue:
             )
 
         draft_kv_pool = (
-            self.draft_token_to_kv_pool
+            transfer_draft_kv_pool(storage, self.draft_token_to_kv_pool)
             if transfer_draft_cache
             and (not _is_npu or get_parallel().pp_group.is_last_rank)
             else None

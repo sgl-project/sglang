@@ -51,7 +51,8 @@ class TestScaledCacheLayouts(CustomTestCase):
                 restored = dequantize_k_cache(packed, dv=dim_nope)
                 torch.testing.assert_close(restored, source, atol=0.08, rtol=0.08)
 
-                pages = torch.tensor([7, 1, 1, 4], device="cuda", dtype=torch.int32)
+                # Five rows: the gather's last program holds one row and three pad lanes.
+                pages = torch.tensor([7, 1, 1, 4, 2], device="cuda", dtype=torch.int32)
                 gathered = dequantize_k_cache_paged_dsa(packed, pages)
                 expected = restored.view(8, 1, -1)[pages]
                 torch.testing.assert_close(gathered, expected, atol=0, rtol=0)

@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 
@@ -34,8 +35,8 @@ if TYPE_CHECKING:
 
 def get_kv_shard_pool(token_to_kv_pool) -> Optional[PageInterleaveKVPoolMixin]:
     """Return the page-interleaved pool, if logical-page sharding is active."""
-    if isinstance(token_to_kv_pool, HybridLinearKVPool):
-        # Hybrid pools stripe their inner full-attention pool.
+    if isinstance(token_to_kv_pool, (HybridLinearKVPool, BaseSWAKVPool)):
+        # Hybrid and SWA pools stripe their inner full-attention pool.
         token_to_kv_pool = token_to_kv_pool.full_kv_pool
     return (
         token_to_kv_pool

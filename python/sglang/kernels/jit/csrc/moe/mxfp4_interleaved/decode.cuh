@@ -223,7 +223,7 @@ struct RouteParams {
 // kWords: 32-token words of the bitmask this call needs (ceil(T / 32) rounded up to a power of two); the routing
 // kernel is issue-bound on its one SM, so small T skips the unused words
 template <class S, bool kPacked, uint32_t kWords>
-__global__ void __launch_bounds__(kRouteThreads, 1) route_kernel(const RouteParams p) {
+SGL_DEVICE void route(const RouteParams& p) {
   constexpr uint32_t kNumExperts = S::kNumExperts, kTopK = S::kTopK, kBlockN = S::kBlockN;
   static_assert(kWords <= kMaxWords && (kWords & (kWords - 1)) == 0);
   static_assert(kNumExperts * kWords * 6 + 32 * 4 <= 48 * 1024, "static smem");
@@ -345,6 +345,9 @@ __global__ void __launch_bounds__(kRouteThreads, 1) route_kernel(const RoutePara
     }
   }
   if (e == kNumExperts - 1) p.vinfo[S::kMaxV] = v0 + nv;
+  if constexpr (requires { S::kSplitVInfo; }) {
+    if (e == kNumExperts / 2) p.vinfo[S::kMaxV + 1] = v0;  // first virtual expert of expert kNumExperts / 2
+  }
   AlignedVector<uint32_t, 4> rows;
 #pragma unroll
   for (uint32_t j = 0; j < 4; ++j) {
@@ -361,6 +364,11 @@ __global__ void __launch_bounds__(kRouteThreads, 1) route_kernel(const RoutePara
       if (in[j]) p.expanded_idx[4 * tid + j] = static_cast<int32_t>(rows[j]);
     }
   }
+}
+
+template <class S, bool kPacked, uint32_t kWords>
+__global__ void __launch_bounds__(kRouteThreads, 1) route_kernel(const RouteParams p) {
+  route<S, kPacked, kWords>(p);
 }
 
 // ---- the MoE kernel ----------------------------------------------------------------------------------------------

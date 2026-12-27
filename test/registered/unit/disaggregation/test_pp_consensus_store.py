@@ -62,6 +62,36 @@ class TestPPConsensusStore(CustomTestCase):
         store1.close()
         store2.close()
 
+    def test_wider_stage_ranks_keep_separate_replicas_on_their_pp0_host(self):
+        """On a 2/4/2 pipeline two loop ranks replicate to each PP0 rank. A dummy
+        sender's early Success must not overwrite the real sender's status, or
+        PP0 would release the room while the loop stage is still transferring."""
+        from sglang.srt.distributed.pipeline_layout import (
+            PipelineLayout,
+            UnequalPipelineGroup,
+        )
+
+        layout = PipelineLayout((2, 4, 2))
+        transport = type("T", (), dict(cpu_group=None, device_group=None))()
+        replicas = {
+            rank: UnequalPipelineGroup(transport, layout, rank).consensus_replicas()
+            for rank in range(8)
+        }
+        self.assertEqual(replicas[0], (0, [2, 4, 6]))
+        self.assertEqual(replicas[1], (1, [3, 5, 7]))
+        group = _MockPPGroup()
+        host = PPConsensusStore(3, 0, group, replica_id=0, peer_ids=[2, 4, 6])
+        loop_sender = PPConsensusStore(3, 1, group, replica_id=2)
+        loop_dummy = PPConsensusStore(3, 1, group, replica_id=4)
+        coda = PPConsensusStore(3, 2, group, replica_id=6)
+        host["room"] = 3
+        loop_sender["room"] = 1
+        coda["room"] = 3
+        loop_dummy["room"] = 3
+        self._wait_until(lambda: host.collect("room") == [3, 1, 3, 3])
+        for store in (host, loop_sender, loop_dummy, coda):
+            store.close()
+
     def test_int_room_key_round_trip(self):
         group = _MockPPGroup()
         store0 = PPConsensusStore(2, 0, group)

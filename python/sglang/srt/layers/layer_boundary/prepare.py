@@ -13,6 +13,7 @@
 # ==============================================================================
 """Complete pending output, update the residual, and read the consumer input."""
 
+from contextlib import contextmanager
 from functools import partial
 from typing import Callable, Optional, Tuple, Union
 
@@ -190,6 +191,7 @@ def _reduce_update_read_dp_gather(
     cache=None,
     gathers_residual: bool,
     reduces_attention_tp: bool,
+    gather_operand=dp_gather,
     places_cp_shards: bool = False,
     group: SumGroup = SumGroup.ATTN_TP,
     read: ResidualReadout = NORM_READOUT,
@@ -223,7 +225,7 @@ def _reduce_update_read_dp_gather(
         )
     cp_shard_counts = _cp_shard_token_rows(forward_batch) if places_cp_shards else None
     return (
-        dp_gather(hidden_states, forward_batch, cp_shard_counts),
+        gather_operand(hidden_states, forward_batch, cp_shard_counts),
         residual,
     )
 
@@ -311,6 +313,7 @@ def _run_entry(
     written: bool = False,
     update: ResidualUpdate = PLAIN_ADD,
     read_context=None,
+    dp_operand_gather=None,
     **call,
 ):
     """A boundary's half into a stage: complete what the value carries, a sum
@@ -411,6 +414,12 @@ def _run_entry(
                 hidden_states = complete_owed(owed)
             else:
                 hidden_states = owed.partial
+    if (
+        dp_operand_gather is not None
+        and isinstance(step, partial)
+        and step.func is _reduce_update_read_dp_gather
+    ):
+        call["gather_operand"] = dp_operand_gather
     if bind is not None:
         call["read"] = read
     return step(hidden_states, residual, forward_batch, norm, update=update, **call)
@@ -564,6 +573,19 @@ def _tp_sum_with_residual_read(
     return _tp_all_reduce_with_scattered_residual(hidden_states, residual, norm, read)
 
 
+@contextmanager
+def attn_cp_gather_override(forward_batch: ForwardBatch, fn: Optional[Callable]):
+    from sglang.srt.layers.layer_boundary.residual.batch import stream_of
+
+    stream = stream_of(forward_batch)
+    prev = stream.cp_gather_override
+    stream.cp_gather_override = fn
+    try:
+        yield
+    finally:
+        stream.cp_gather_override = prev
+
+
 def _then_attn_cp_gather(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
@@ -581,6 +603,12 @@ def _then_attn_cp_gather(
     hidden_states, residual = gather(
         hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
     )
+    stream = getattr(forward_batch, "residual_stream", None)
+    override = stream.cp_gather_override if stream is not None else None
+    if override is not None:
+        gathered = override(hidden_states, forward_batch)
+        if gathered is not None:
+            return gathered, residual
     return attn_cp_interleave_gather(hidden_states), residual
 
 

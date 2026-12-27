@@ -106,7 +106,7 @@ class TestHiSparseHiCacheBuffer(CustomTestCase):
         host = self.host_tokens[logical]
         self.cache.preserve_index(device, host)
         for rid in (1, 2):
-            self.cache.host_locs[rid, logical] = host
+            self.cache.host_locs[rid, logical] = host.to(self.cache.host_locs.dtype)
             self.reqs.req_to_token[rid, logical] = -1
         for kv, index in zip(self.pool.kv_buffer, self.cache.index_buffers):
             kv.view(torch.uint8)[device] = 0

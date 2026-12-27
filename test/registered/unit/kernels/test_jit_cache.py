@@ -584,7 +584,7 @@ def test_a_family_target_compiles_and_caches_as_itself(monkeypatch):
 )
 def test_cuda_arch_policy_resolves_the_family_target(monkeypatch, local, cuda, family):
     monkeypatch.setattr(arch, "get_compile_arch", lambda kernel_name="": local)
-    monkeypatch.setattr(arch, "_jit_cuda_version", lambda: cuda)
+    monkeypatch.setattr(arch, "jit_cuda_version", lambda: cuda)
     monkeypatch.setattr(arch, "is_hip_runtime", lambda: False)
     monkeypatch.setattr(arch, "is_musa_runtime", lambda: False)
     monkeypatch.setattr(arch, "is_sail_runtime", lambda: False)

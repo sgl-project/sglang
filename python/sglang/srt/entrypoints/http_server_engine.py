@@ -9,6 +9,7 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.serving_hook import ssl_verify_of
 from sglang.srt.entrypoints.EngineBase import EngineBase
 from sglang.srt.entrypoints.http_server import launch_server
+from sglang.srt.runtime_context import engine_world_size
 from sglang.srt.server_args import ServerArgs, translate_renamed_kwargs
 from sglang.srt.utils import MultiprocessingSerializer, kill_process_tree
 from sglang.srt.utils.auth import admin_auth_headers, bearer_auth_headers
@@ -123,7 +124,7 @@ class HttpServerEngineAdapter(EngineBase):
             {
                 "serialized_named_tensors": [
                     MultiprocessingSerializer.serialize(named_tensors, output_str=True)
-                    for _ in range(cfg.tp_size * cfg.pp_size)
+                    for _ in range(engine_world_size(cfg))
                 ],
                 "load_format": load_format,
                 "flush_cache": flush_cache,

@@ -44,6 +44,7 @@ def make_layers(
     offloader_kwargs: Optional[Dict[str, Any]] = None,
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
+    layer_range: Optional[Tuple[int, int]] = None,
     kv_source_layers: Optional[Sequence[int]] = None,
     loop: BoundLoop | LoopWindowBuilder | None = None,
 ) -> Tuple[torch.nn.Module, int, int]:
@@ -76,7 +77,7 @@ def make_layers(
         raise NotImplementedError("Native loop plans require a single pipeline stage")
 
     assert not pp_size or num_hidden_layers >= pp_size
-    start_layer, end_layer = (
+    start_layer, end_layer = layer_range or (
         get_pp_indices(
             num_hidden_layers,
             pp_rank,
@@ -139,6 +140,7 @@ def make_pp_layers(
     offloader_kwargs: Optional[Dict[str, Any]] = None,
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
+    layer_range: Optional[Tuple[int, int]] = None,
     kv_source_layers: Optional[Sequence[int]] = None,
     loop: BoundLoop | LoopWindowBuilder | None = None,
 ) -> Tuple[torch.nn.Module, int, int]:
@@ -168,6 +170,7 @@ def make_pp_layers(
         offloader_kwargs=offloader_kwargs,
         final_read=final_read,
         stage_facts=stage_facts,
+        layer_range=layer_range,
         kv_source_layers=kv_source_layers,
         loop=loop,
     )

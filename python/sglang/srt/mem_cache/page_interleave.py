@@ -141,10 +141,17 @@ def get_shared_kv_shard_pool(
         return None
 
     allocator = kvc.token_to_kv_pool_allocator
+    full_allocator = getattr(allocator, "full_attn_allocator", None)
+    if isinstance(full_allocator, PageInterleavePoolAllocator):
+        allocator = full_allocator
     if not isinstance(allocator, PageInterleavePoolAllocator):
         return None
 
     pool = allocator.get_kvcache()
+    if hasattr(pool, "full_kv_pool") and not isinstance(
+        pool, page_interleave_pool.PageInterleaveKVPoolMixin
+    ):
+        pool = pool.full_kv_pool
     if not isinstance(pool, page_interleave_pool.PageInterleaveKVPoolMixin):
         raise ValueError("A sharded MTP draft requires the target's sharded KV pool.")
     if (
@@ -176,7 +183,9 @@ def get_kv_shard_group_info(
     return group.rank_in_group, group.world_size
 
 
-def page_shard_row_bytes(kvc: KVCacheConfigurator) -> int:
+def page_shard_row_bytes(
+    kvc: KVCacheConfigurator, *, include_index_k: bool = True
+) -> int:
     model_config = kvc.model_config
     kv_size = torch._utils._element_size(kvc.kv_cache_dtype)
     if kvc.use_mla_backend:
@@ -193,10 +202,13 @@ def page_shard_row_bytes(kvc: KVCacheConfigurator) -> int:
             kv_dim = calculate_mla_kv_cache_dim(
                 model_config=model_config, kv_cache_dtype=kvc.kv_cache_dtype
             )
+            kv_bytes = kv_dim * kv_size
+            if not include_index_k:
+                return kv_bytes
             index_head_dim = get_dsa_index_head_dim(model_config.hf_config)
             # FP8 index K plus one FP32 scale per 128 elements. The scratch
             # indexer exists even when some persistent layers skip top-k.
-            return kv_dim * kv_size + index_head_dim + index_head_dim // 128 * 4
+            return kv_bytes + index_head_dim + index_head_dim // 128 * 4
         return (model_config.kv_lora_rank + model_config.qk_rope_head_dim) * kv_size
     return (
         model_config.get_num_kv_heads(get_parallel().attn_tp_size)
@@ -257,7 +269,8 @@ def compute_page_shard_scratch_bytes(
     spec = make_page_shard_spec(kvc)
     if spec is None:
         return 0
-    scratch_bytes = 2 * spec.scratch_rows * kvc.page_shard_scratch_row_bytes()
+    row_bytes = kvc.page_shard_scratch_row_bytes()
+    scratch_bytes = 2 * spec.scratch_rows * row_bytes
     if include_mtp:
         if (
             kvc.is_draft_worker
@@ -269,4 +282,17 @@ def compute_page_shard_scratch_bytes(
                 "MTP scratch budgeting requires a target with one EAGLE MTP runner."
             )
         scratch_bytes *= 2
+    # Looped target models with chunk re-gather steps (e.g. GLM-5.4) dynamically
+    # allocate a single latent-KV staging buffer up to shard_size * chunk_tokens
+    # rows (skipping index_k, and not used by the MTP draft pool).
+    from sglang.srt.mem_cache.page_interleave_pool import (
+        glm_loop_full_kv_read_schedule,
+    )
+
+    read_schedule = glm_loop_full_kv_read_schedule(kvc.model_config.hf_config)
+    if read_schedule is not None and any(
+        include_chunk for _, _, include_chunk in read_schedule
+    ):
+        kv_only_row_bytes = page_shard_row_bytes(kvc, include_index_k=False)
+        scratch_bytes += spec.shard_size * spec.chunk_tokens * kv_only_row_bytes
     return scratch_bytes

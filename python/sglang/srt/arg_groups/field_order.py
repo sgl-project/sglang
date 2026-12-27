@@ -641,5 +641,9 @@ POSITIONAL_FIELD_ORDER = (
     "shortest_prefill_small_bypass_tokens",
     "shortest_prefill_age_cap_s",
     "shortest_prefill_hard_age_cap_s",
+    "pp_stage_tp_sizes",
+    "pp_stage_cp_sizes",
+    "pp_stage_ep_sizes",
+    "pp_stage_cp_min_tokens",
 )
 # fmt: on

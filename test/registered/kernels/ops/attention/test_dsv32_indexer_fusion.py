@@ -14,6 +14,8 @@ contiguous inputs (the no-copy path).
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -388,6 +390,96 @@ def test_neox_hadamard_q_matches_reference():
     )
     deq = q_fp8.float() * scale
     assert ((deq - ref).abs() <= 0.0625 * ref.abs() + scale).all()
+
+
+# ----------------------------------------------------------------------------
+# Merged wk_weights_proj GEMM on tiny_gemm at decode rows
+# ----------------------------------------------------------------------------
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16, 24, 32, 64, 256, 257])
+def test_wk_weights_tiny_gemm_matches_linear(rows):
+    _skip_if_unavailable()
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("tiny_gemm dispatch needs sm90+")
+    from sglang.srt.layers.attention.dsa import dsa_indexer
+    from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+
+    n_heads, hidden = 32, 6144
+    n = HEAD_DIM + n_heads
+    cap = dsa_indexer._wk_weights_tiny_gemm_max_m(n, hidden)
+    assert dsa_indexer._wk_weights_tiny_gemm_max_m(n + 16, hidden) == -1
+    assert cap == dsa_indexer._WK_WEIGHTS_TINY_GEMM_MAX_M > 0
+
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    w = torch.randn(n, hidden, device="cuda", generator=g).mul_(0.02).bfloat16()
+    hs = torch.randn(rows, hidden + 64, device="cuda", generator=g).bfloat16()
+    x = hs[:, :hidden]  # row-strided, like a sliced hidden_states
+
+    class _Proj:
+        weight = w
+
+        def __call__(self, x):
+            return torch.nn.functional.linear(x, w), None
+
+    indexer = SimpleNamespace(wk_weights_proj=_Proj(), wk_weights_tiny_gemm_max_m=cap)
+    out = Indexer._wk_weights_gemm(indexer, x)
+    torch.cuda.synchronize()
+    lin = torch.nn.functional.linear(x, w)
+    assert out.dtype == lin.dtype == torch.bfloat16 and out.shape == lin.shape
+
+    from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
+
+    # Batch-invariant mode keeps the projection's own GEMM at every row count.
+    with set_batch_invariant_mode(True):
+        out_bi = Indexer._wk_weights_gemm(indexer, x)
+        lin_bi = torch.nn.functional.linear(x, w)
+    assert torch.equal(out_bi, lin_bi)
+
+    if rows > cap:
+        assert torch.equal(out, lin)
+        return
+    ref = x.float() @ w.float().T
+    err = (out.float() - ref).abs().max().item()
+    lin_err = (lin.float() - ref).abs().max().item()
+    # Both round an fp32 accumulation to bf16 once: half a bf16 ulp of the output.
+    assert err <= ref.abs().max().item() * 2**-8 + 1e-6, (err, lin_err)
+    assert err <= 2 * lin_err + 1e-6, (err, lin_err)
+
+
+def test_k_store_pow2_scale():
+    """pow2_scale (MX indexer logits): every stored scale is the smallest power of two
+    >= max(1e-4, amax) / 448, and the fp8 values are the bf16 key quantized by it."""
+    _skip_if_unavailable()
+    dev = "cuda"
+    B = 53
+    _, _, cos_sin_cache, positions = _make_inputs(B, seed=9)
+    weight = torch.randn(HEAD_DIM, dtype=torch.float32, device=dev)
+    bias = torch.randn(HEAD_DIM, dtype=torch.float32, device=dev)
+    key = torch.randn(B, HEAD_DIM, dtype=torch.bfloat16, device=dev) * 4
+    loc = torch.randperm(B * 4, device=dev)[:B].to(torch.int64)
+    num_pages = int(loc.max().item()) // PAGE_SIZE + 2
+    buf = torch.zeros(
+        num_pages, BYTES_PER_TOKEN * PAGE_SIZE, dtype=torch.uint8, device=dev
+    )
+    flags = dict(hadamard=True, neox_style=True)
+    fused_k_indexer_norm_rope_store(
+        key, buf, loc, weight, bias, EPS, cos_sin_cache, positions, PAGE_SIZE,
+        pow2_scale=True, **flags,
+    )  # fmt: skip
+    key_bf16 = fused_k_indexer_norm_rope(
+        key, weight, bias, EPS, cos_sin_cache, positions, **flags
+    ).float()
+    torch.cuda.synchronize()
+
+    page, off = loc // PAGE_SIZE, loc % PAGE_SIZE
+    values = buf[:, : HEAD_DIM * PAGE_SIZE].reshape(num_pages, PAGE_SIZE, HEAD_DIM)
+    scales = buf[:, HEAD_DIM * PAGE_SIZE :].contiguous().view(torch.float32)
+    got_scale = scales[page, off]
+    ref_scale = torch.exp2(
+        torch.ceil(torch.log2(key_bf16.abs().amax(-1).clamp(min=1e-4) / FP8_MAX))
+    )
+    assert torch.equal(got_scale, ref_scale)
+    ref_values = (key_bf16 / ref_scale[:, None]).to(torch.float8_e4m3fn)
+    assert torch.equal(values[page, off], ref_values.view(torch.uint8))
 
 
 @pytest.mark.parametrize("hadamard,neox", [(False, False)])

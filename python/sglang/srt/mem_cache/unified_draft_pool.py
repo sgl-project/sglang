@@ -11,7 +11,14 @@ from typing import Any, List, Mapping, Optional, Tuple
 import msgspec
 
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.decl import MLAGeometry, StateGeometry, WindowLifetime
+from sglang.srt.mem_cache.kv.decl import (
+    INDEX_K_PART,
+    MLAGeometry,
+    StateGeometry,
+    WindowLifetime,
+)
+from sglang.srt.mem_cache.kv.layout.composite import CompositeSubPoolSpec
+from sglang.srt.mem_cache.kv.layout.index_key import DRAFT_INDEX_K_PART, IndexKeyView
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.layout.mla import DraftMLAView
 from sglang.srt.mem_cache.kv.layout.state import DraftStateView, MambaSubPoolSpec
@@ -237,7 +244,7 @@ def routed_draft_pool(
         )
     layer_ids = [layer_id for _, _, indices in layer_maps for layer_id in indices]
     lead = layer_maps[0][1]
-    return RoutedKVCache(
+    pool = RoutedKVCache(
         arena=arena,
         owner=owner,
         roles=roles,
@@ -249,6 +256,54 @@ def routed_draft_pool(
         size=arena.num_entries(owner) - 1,
         head_num=lead.head_num,
         head_dim=lead.head_dim,
+    )
+    _bind_draft_index_keys(
+        pool,
+        arena=arena,
+        plan=plan,
+        owner=owner,
+        page_size=page_size,
+        layer_lanes=lanes_by_host.get(owner, {}),
+    )
+    return pool
+
+
+def _bind_draft_index_keys(
+    pool: RoutedKVCache,
+    *,
+    arena: KVArena,
+    plan: KVStoragePlan,
+    owner: str,
+    page_size: int,
+    layer_lanes: Mapping[int, int],
+) -> None:
+    """Routes a sparse-attention draft's index keys, kept by lane in the
+    owner's composite unit, to the runner's layers there."""
+    if not layer_lanes:
+        return
+    spec = plan.sub_pool(owner).spec
+    part = spec.draft_part
+    if (
+        not isinstance(spec, CompositeSubPoolSpec)
+        or part is None
+        or not isinstance(part.geometry, MLAGeometry)
+        or part.index_geometry is None
+    ):
+        return
+    layer_ids = tuple(sorted(layer_lanes))
+    pool.layer_router.bind_part(
+        sub_pool=owner,
+        part=INDEX_K_PART,
+        view=IndexKeyView.in_unit(
+            arena=arena,
+            spec=spec,
+            geometry=part.index_geometry,
+            page_size=page_size,
+            model_layer_ids=layer_ids,
+            part_name=DRAFT_INDEX_K_PART,
+            layer_index=[layer_lanes[layer_id] for layer_id in layer_ids],
+        ),
+        indices={layer_id: i for i, layer_id in enumerate(layer_ids)},
     )
 
 

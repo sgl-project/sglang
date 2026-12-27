@@ -41,6 +41,7 @@ from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import eagle_megakernel, eagle_worker_v2
 from sglang.srt.speculative.eagle_megakernel import EagleMegakernel
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -285,6 +286,7 @@ def _decode_forward_batch(committed, seq_lens):
     runner = SimpleNamespace(
         device="cpu",
         is_draft_worker=True,
+        spec_algorithm=SpeculativeAlgorithm.EAGLE,
         model_config=SimpleNamespace(
             requires_mm_token_modalities=False, model_is_mrope=False
         ),

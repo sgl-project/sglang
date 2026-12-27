@@ -206,6 +206,9 @@ class QuantizationConfig(ABC):
     # None means the global default applies; a config sets it to decide for
     # itself whether its MXFP8 weights are converted to block-FP8 at load.
     convert_mxfp8_to_block_fp8: Optional[bool] = None
+    # Whether 128x128 block-FP8 MoE experts run as MXFP8 on the TRT-LLM MoE
+    # (SGLANG_OPT_TRTLLM_MOE_BLOCK_FP8_AS_MXFP8 overrides); None means off.
+    block_fp8_moe_as_mxfp8: Optional[bool] = None
 
     def __init__(self):
         super().__init__()

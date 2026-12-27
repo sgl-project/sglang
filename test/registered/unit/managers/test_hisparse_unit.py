@@ -133,7 +133,9 @@ def naive_load_topk(
             num_to_load = int(needs_host_load.sum().item())
             if num_to_load > 0:
                 tokens_to_load = selected_tokens[needs_host_load]
-                host_locs = coordinator.req_to_host_pool[req_idx, tokens_to_load]
+                host_locs = coordinator.req_to_host_pool[req_idx, tokens_to_load].to(
+                    torch.int64
+                )
 
                 invalid_mask = host_locs < 0
                 if torch.any(invalid_mask):

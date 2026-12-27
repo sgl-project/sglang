@@ -492,7 +492,7 @@ def topk_transform_packed_v2(
     pass a view with overlapping rows.
     ``seq_lens`` entries must be NON-NEGATIVE, as for the paged entry point.
     """
-    module = _jit_topk_v2_module(deterministic)
+    module = _jit_topk_v2_module(deterministic, scores.dtype == torch.bfloat16)
     module.topk_transform_packed(
         scores,
         seq_lens,

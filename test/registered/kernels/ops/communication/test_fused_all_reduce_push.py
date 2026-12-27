@@ -20,8 +20,10 @@ import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication import fused_all_reduce
 from sglang.kernels.ops.communication.all_reduce import Communicator, PushPlane
+from sglang.kernels.ops.gemm import fp8_block_gemv as fg
 from sglang.kernels.ops.layernorm.beam_fused import fused_sandwich_residual_rmsnorm
 from sglang.kernels.ops.layernorm.norm import fused_add_rmsnorm, rmsnorm
+from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_group_quant_fp8
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
@@ -192,6 +194,214 @@ def test_moe_finalize_all_reduce_residual_norm(rows, weight_dtype, shared):
     if shared:
         partial = (partial.float() + sh.float()).bfloat16()
     _check(out, _residual_norm_ref(_all_reduce(partial), residual, gamma))
+
+
+@pytest.mark.parametrize("finalize", [False, True])
+@pytest.mark.parametrize("rows", [24, 96])
+def test_residual_norm_fp8_group_quant(rows, finalize):
+    """GLM-5: the fused 1x128 FP8 quant equals per_token_group_quant_fp8 of the fused norm output bit for bit (data
+    and packed UE8M0 scales), and the bf16 outputs equal the op without it. 24 rows run 1-shot, 96 rows 2-shot."""
+    _, comm = _init()
+    residual, gamma = _rand(rows, 6144, same=True), _gamma(6144)
+    launch = dict(cluster_size=CLUSTER[6144], two_shot=rows >= TWO_SHOT_MIN_ROWS)
+    if finalize:
+        top_k = 8
+        gemm2 = _rand(rows * top_k, 6144, scale=0.1)
+        idx, weights = _routing(rows, top_k, torch.float32)
+        shared = _rand(rows, 6144)
+
+        def run(fp8_quant):
+            return fused_all_reduce.push.moe_finalize_all_reduce_residual_norm(
+                *(comm.obj, gemm2, idx, weights, shared, residual, gamma, EPS),
+                **launch,
+                residual_out=torch.empty_like(residual),
+                fp8_quant=fp8_quant,
+            )
+
+    else:
+        x = _rand(rows, 6144)
+
+        def run(fp8_quant):
+            return fused_all_reduce.push.all_reduce_residual_norm(
+                *(comm.obj, x, residual, gamma, EPS),
+                **launch,
+                residual_out=torch.empty_like(residual),
+                fp8_quant=fp8_quant,
+            )
+
+    normed, residual_out = run(False)
+    normed_q, residual_out_q, (q, scales) = run(True)
+    ref_q, ref_scales = sglang_per_token_group_quant_fp8(
+        normed_q,
+        128,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(normed_q, normed) and torch.equal(residual_out_q, residual_out)
+    assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert scales.shape == ref_scales.shape and scales.stride() == ref_scales.stride()
+    assert torch.equal(scales, ref_scales)
+
+
+def _gemv_weights(n: int, k: int):
+    g = torch.Generator(device="cuda").manual_seed(11)
+    mag = torch.randint(0, 0x77, (n, k), dtype=torch.uint8, device="cuda", generator=g)
+    sign = (
+        torch.randint(0, 2, (n, k), dtype=torch.uint8, device="cuda", generator=g) << 7
+    )
+    w = (mag | sign).view(torch.float8_e4m3fn)
+    sfk = (k + 511) // 512
+    sf = torch.randint(
+        118, 122, (sfk, n, 4), dtype=torch.uint8, device="cuda", generator=g
+    )
+    return w, sf.view(torch.int32).view(sfk, n).t()
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4])
+@pytest.mark.parametrize("fp8_quant", [False, True])
+def test_fp8_block_gemv_push_prepushed(rows, fp8_quant):
+    """GLM-5: fp8_block_gemv_push + all_reduce_residual_norm_prepushed against fp8_block_gemv +
+    all_reduce_residual_norm: the GEMV output, the reduced residual, the normalized output and its 1x128 FP8 quant are
+    bit-identical, round after round on the plane."""
+    coord, comm = _init()
+    ws = coord.world_size
+    k = 64 // ws * 256  # GLM LoopLM o_proj input per rank
+    assert fg.can_use_fp8_block_gemv(rows, 6144, k)
+    w, sf = _gemv_weights(6144, k)
+    g = torch.Generator(device="cuda").manual_seed(100 + coord.rank)
+    gamma = _gamma(6144)
+    for _ in range(3):  # both epochs of the plane, and back
+        x = torch.randn(rows, k, device="cuda", generator=g).bfloat16()
+        x[0, :7] = 0  # exact-zero outputs take the -0.0 remap
+        residual = torch.randn(rows, 6144, device="cuda", generator=g).bfloat16()
+        part = fg.fp8_block_gemv(x, w, sf)
+        ref = fused_all_reduce.push.all_reduce_residual_norm(
+            *(comm.obj, part, residual, gamma, EPS),
+            cluster_size=CLUSTER[6144],
+            two_shot=False,
+            residual_out=torch.empty_like(residual),
+            fp8_quant=fp8_quant,
+        )
+        pushed = fg.fp8_block_gemv_push(x, w, sf, comm.obj, ws)
+        got = fused_all_reduce.push.all_reduce_residual_norm_prepushed(
+            *(comm.obj, pushed, residual, gamma, EPS),
+            cluster_size=CLUSTER[6144],
+            residual_out=torch.empty_like(residual),
+            fp8_quant=fp8_quant,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(pushed, part)
+        assert torch.equal(got[0], ref[0]) and torch.equal(got[1], ref[1])
+        if fp8_quant:
+            assert torch.equal(got[2][0].view(torch.uint8), ref[2][0].view(torch.uint8))
+            assert torch.equal(got[2][1], ref[2][1])
+
+
+@pytest.mark.parametrize(
+    "rows,two_shot",
+    [
+        (1, False),
+        (4, False),
+        (8, False),
+        (16, False),
+        (24, False),
+        (25, True),
+        (32, True),
+        (48, True),
+        (63, True),
+        (64, True),
+    ],
+)
+@pytest.mark.parametrize("mxfp8_quant", [False, True])
+def test_mxfp8_small_m_gemm_push_prepushed(rows, two_shot, mxfp8_quant):
+    from flashinfer import mm_mxfp8, mxfp8_quantize
+
+    from sglang.kernels.ops.gemm import mxfp8_small_m_gemm_push_sm100 as mx
+
+    if not mx.is_supported_arch():
+        pytest.skip("mxfp8_small_m_gemm_push_sm100 requires SM100 or SM103")
+    coord, comm = _init()
+    ws = coord.world_size
+    n, k = 6144, 2048
+    cfg = mx.select_mxfp8_small_m_push_config(rows, n, k)
+    assert cfg is not None
+    tok, stages, split_k, min_blocks = cfg
+    g = torch.Generator(device="cuda").manual_seed(200 + coord.rank)
+    w_bf16 = (torch.randn(n, k, device="cuda", generator=g) * 0.05).bfloat16()
+    w_q, w_sf = mxfp8_quantize(w_bf16, True, 32)
+    w_sf_u8 = w_sf.view(torch.uint8).reshape(-1)
+    gamma = _gamma(n)
+    for _ in range(3):
+        x_bf16 = torch.randn(rows, k, device="cuda", generator=g).bfloat16()
+        x_bf16[0] = 0
+        x_q, x_sf = mxfp8_quantize(x_bf16, True, 32)
+        x_sf_u8 = x_sf.view(torch.uint8).reshape(-1)
+        residual = torch.randn(rows, n, device="cuda", generator=g).bfloat16()
+        part = mm_mxfp8(
+            x_q, w_q.t(), x_sf_u8, w_sf_u8, out_dtype=torch.bfloat16, backend="cute-dsl"
+        )
+        ref = fused_all_reduce.push.all_reduce_residual_norm(
+            *(comm.obj, part, residual, gamma, EPS),
+            cluster_size=CLUSTER[n],
+            two_shot=two_shot,
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=mxfp8_quant,
+        )
+        pushed = mx.mxfp8_small_m_gemm_push_sm100(
+            x_q,
+            x_sf_u8,
+            w_q,
+            w_sf_u8,
+            comm.obj,
+            ws,
+            tok=tok,
+            stages=stages,
+            split_k=split_k,
+            min_blocks=min_blocks,
+            two_shot=two_shot,
+        )
+        got = fused_all_reduce.push.all_reduce_residual_norm_prepushed(
+            *(comm.obj, pushed, residual, gamma, EPS),
+            cluster_size=CLUSTER[n],
+            two_shot=two_shot,
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=mxfp8_quant,
+        )
+        pushed_again = mx.mxfp8_small_m_gemm_push_sm100(
+            x_q,
+            x_sf_u8,
+            w_q,
+            w_sf_u8,
+            comm.obj,
+            ws,
+            tok=tok,
+            stages=stages,
+            split_k=split_k,
+            min_blocks=min_blocks,
+            two_shot=two_shot,
+        )
+        got_again = fused_all_reduce.push.all_reduce_residual_norm_prepushed(
+            *(comm.obj, pushed_again, residual, gamma, EPS),
+            cluster_size=CLUSTER[n],
+            two_shot=two_shot,
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=mxfp8_quant,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(got[0], got_again[0]) and torch.equal(got[1], got_again[1])
+        assert torch.equal(got[0][0], ref[0][0]) and torch.equal(got[1][0], ref[1][0])
+        torch.testing.assert_close(got[0].float(), ref[0].float(), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(got[1].float(), ref[1].float(), rtol=2e-2, atol=2e-2)
+        if mxfp8_quant:
+            assert torch.equal(
+                got[2][0].view(torch.uint8), got_again[2][0].view(torch.uint8)
+            )
+            assert torch.equal(got[2][1], got_again[2][1])
+            assert torch.equal(
+                got[2][0][0].view(torch.uint8), ref[2][0][0].view(torch.uint8)
+            )
 
 
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
@@ -502,6 +712,78 @@ def test_sandwich_norm(rows, top_k, next_norm, cluster_size, transport):
     else:
         assert normalized is None
     _check(outs, refs)
+
+
+@pytest.mark.parametrize("rows", [1, 4, 16, 44])
+@pytest.mark.parametrize("shared", [False, True])
+def test_moe_finalize_prefetch_metadata_and_store_bit_exact(rows, shared):
+    _, comm = _init()
+    top_k, hidden = 8, 6144
+    two_shot = rows >= TWO_SHOT_MIN_ROWS
+    gamma = _gamma(hidden)
+    for _ in range(3):
+        gemm2 = _rand(rows * top_k, hidden, scale=0.1)
+        idx, weights = _routing(rows, top_k, torch.float32)
+        sh = _rand(rows, hidden) if shared else None
+        residual = _rand(rows, hidden, same=True)
+        ref_n, ref_r = fused_all_reduce.push.moe_finalize_all_reduce_residual_norm(
+            comm.obj,
+            gemm2,
+            idx,
+            weights,
+            sh,
+            residual,
+            gamma,
+            EPS,
+            cluster_size=CLUSTER[hidden],
+            two_shot=two_shot,
+            residual_out=torch.empty_like(residual),
+            prefetch_metadata=False,
+        )
+        torch.cuda.synchronize()
+        got_n, got_r = fused_all_reduce.push.moe_finalize_all_reduce_residual_norm(
+            comm.obj,
+            gemm2,
+            idx,
+            weights,
+            sh,
+            residual,
+            gamma,
+            EPS,
+            cluster_size=CLUSTER[hidden],
+            two_shot=two_shot,
+            residual_out=torch.empty_like(residual),
+            prefetch_metadata=True,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(got_n, ref_n)
+        assert torch.equal(got_r, ref_r)
+        if not two_shot:
+            ref_s = fused_all_reduce.push.moe_finalize_all_reduce(
+                comm.obj,
+                gemm2,
+                idx,
+                weights,
+                sh,
+                cluster_size=CLUSTER[hidden],
+                prefetch_metadata=False,
+            )
+            torch.cuda.synchronize()
+            got_s = fused_all_reduce.push.moe_finalize_all_reduce(
+                comm.obj,
+                gemm2,
+                idx,
+                weights,
+                sh,
+                cluster_size=CLUSTER[hidden],
+                prefetch_metadata=True,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(got_s, ref_s)
+            partial = _finalize(gemm2, idx, weights, top_k)
+            if shared:
+                partial = (partial.float() + sh.float()).bfloat16()
+            _check((got_s,), (_all_reduce(partial),))
 
 
 if __name__ == "__main__":

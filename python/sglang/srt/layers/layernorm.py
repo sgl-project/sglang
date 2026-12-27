@@ -15,7 +15,7 @@
 
 import logging
 from functools import lru_cache
-from typing import Optional, Tuple, Union
+from typing import Callable, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -33,7 +33,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cuda,
@@ -143,7 +143,19 @@ if _is_hip:
 
 if _is_cuda:
     from sglang.kernels.ops.layernorm.norm import (
+        can_use_rmsnorm_mega_g32 as _can_use_jit_rmsnorm_mega_g32,
+    )
+    from sglang.kernels.ops.layernorm.norm import (
+        can_use_rmsnorm_mxfp8_g32 as _can_use_jit_rmsnorm_mxfp8_g32,
+    )
+    from sglang.kernels.ops.layernorm.norm import (
         fused_add_rmsnorm as _jit_fused_add_rmsnorm,
+    )
+    from sglang.kernels.ops.layernorm.norm import (
+        fused_add_rmsnorm_mega_g32 as _jit_fused_add_rmsnorm_mega_g32,
+    )
+    from sglang.kernels.ops.layernorm.norm import (
+        fused_add_rmsnorm_mxfp8_g32 as _jit_fused_add_rmsnorm_mxfp8_g32,
     )
     from sglang.kernels.ops.layernorm.norm import (
         fused_add_rmsnorm_quant as _jit_fused_add_rmsnorm_quant,
@@ -152,6 +164,9 @@ if _is_cuda:
         is_supported_rmsnorm_hidden_size as _is_supported_jit_rmsnorm_hidden_size,
     )
     from sglang.kernels.ops.layernorm.norm import rmsnorm as _jit_rmsnorm
+    from sglang.kernels.ops.layernorm.norm import (
+        rmsnorm_mxfp8_g32 as _jit_rmsnorm_mxfp8_g32,
+    )
     from sglang.kernels.ops.layernorm.norm import rmsnorm_quant as _jit_rmsnorm_quant
 
     # The JIT rmsnorm family is tuned on SM100 (B200 / B300); other archs keep flashinfer.
@@ -454,6 +469,9 @@ class RMSNorm(BaseFusedOp):
 
     # The projection that consumes this norm's output; see fuse_input_quant().
     _quant_linear: Optional[nn.Module] = None
+    _attach_mxfp8_g32: bool = False
+    _skip_bf16_out: bool = False
+    _mega_prequant_provider: Optional[Callable[[int], Optional[tuple]]] = None
 
     def __init__(
         self,
@@ -659,18 +677,110 @@ class RMSNorm(BaseFusedOp):
                 if post_residual_addition is not None:
                     residual = residual + post_residual_addition
                 if (
-                    self.use_jit_rmsnorm
-                    and x.dtype in _JIT_RMSNORM_DTYPES
-                    and x.dtype == self.weight.dtype
+                    self._attach_mxfp8_g32
+                    and not needs_reshape
+                    and x.shape[0] > 0
+                    and x.dtype == torch.bfloat16
+                    and self.weight.dtype == torch.bfloat16
+                    and x.is_contiguous()
+                    and residual.is_contiguous()
+                    and _can_use_jit_rmsnorm_mxfp8_g32(x.shape[-1], x.dtype)
                 ):
-                    _jit_fused_add_rmsnorm(
-                        x, residual, self.weight.data, self.variance_epsilon
+                    from sglang.srt.layers.quantization.mxfp8_input import (
+                        Mxfp8SwizzledInput,
+                        attach_mxfp8_input,
                     )
+
+                    skip_bf16 = (
+                        self._skip_bf16_out
+                        and not get_forward().sp_active
+                        and not torch.compiler.is_compiling()
+                    )
+                    q, sf = _jit_fused_add_rmsnorm_mxfp8_g32(
+                        x,
+                        residual,
+                        self.weight.data,
+                        self.variance_epsilon,
+                        skip_bf16_out=skip_bf16,
+                    )
+                    attach_mxfp8_input(x, Mxfp8SwizzledInput(q, sf))
                 else:
-                    fused_add_rmsnorm(
-                        x, residual, self.weight.data, self.variance_epsilon
-                    )
+                    mega_target = None
+                    if (
+                        self._mega_prequant_provider is not None
+                        and not needs_reshape
+                        and x.shape[0] >= 128
+                        and x.dtype == torch.bfloat16
+                        and self.weight.dtype == torch.bfloat16
+                        and x.is_contiguous()
+                        and residual.is_contiguous()
+                        and not get_forward().sp_active
+                        and not torch.compiler.is_compiling()
+                        and _can_use_jit_rmsnorm_mega_g32(x.shape[-1], x.dtype)
+                    ):
+                        mega_target = self._mega_prequant_provider(x.shape[0])
+                    if mega_target is not None:
+                        buf, shared_x_sf, shared_block_m = mega_target
+                        _jit_fused_add_rmsnorm_mega_g32(
+                            x,
+                            residual,
+                            self.weight.data,
+                            buf.x,
+                            buf.x_sf,
+                            self.variance_epsilon,
+                            shared_x_sf=shared_x_sf,
+                            shared_block_m=shared_block_m,
+                        )
+                        x._mega_prequant_meta = (buf, x.shape[0], shared_block_m)
+                    elif (
+                        self.use_jit_rmsnorm
+                        and x.dtype in _JIT_RMSNORM_DTYPES
+                        and x.dtype == self.weight.dtype
+                    ):
+                        _jit_fused_add_rmsnorm(
+                            x, residual, self.weight.data, self.variance_epsilon
+                        )
+                    else:
+                        fused_add_rmsnorm(
+                            x, residual, self.weight.data, self.variance_epsilon
+                        )
                 result = x, residual
+        elif (
+            self._attach_mxfp8_g32
+            and not needs_reshape
+            and x.shape[0] > 0
+            and x.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and _can_use_jit_rmsnorm_mxfp8_g32(x.shape[-1], x.dtype)
+        ):
+            from sglang.srt.layers.quantization.mxfp8_input import (
+                Mxfp8SwizzledInput,
+                attach_mxfp8_input,
+            )
+
+            skip_bf16 = (
+                self._skip_bf16_out
+                and not get_forward().sp_active
+                and not torch.compiler.is_compiling()
+            )
+            if skip_bf16:
+                result = torch.empty((1, 1), dtype=x.dtype, device=x.device).expand(
+                    x.shape
+                )
+                q, sf = _jit_rmsnorm_mxfp8_g32(
+                    x,
+                    self.weight.data,
+                    None,
+                    self.variance_epsilon,
+                    skip_bf16_out=True,
+                )
+            else:
+                result = torch.empty_like(x)
+                q, sf = _jit_rmsnorm_mxfp8_g32(
+                    x, self.weight.data, result, self.variance_epsilon
+                )
+            attach_mxfp8_input(result, Mxfp8SwizzledInput(q, sf))
         elif (
             self.use_jit_rmsnorm
             and x.dtype in _JIT_RMSNORM_DTYPES

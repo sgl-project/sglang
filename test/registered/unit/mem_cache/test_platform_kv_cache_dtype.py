@@ -47,6 +47,5 @@ class TestPlatformKVCacheDtype(CustomTestCase):
                 _NAME, storage_dtype=torch.float8_e4m3fn
             )
 
-
 if __name__ == "__main__":
     unittest.main()

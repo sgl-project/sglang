@@ -75,14 +75,22 @@ def suffix_page_indices(
     prefix_len: int,
     seq_len: int,
     page_size: int,
+    *,
+    allocator,
 ) -> np.ndarray:
-    """Pages of a request's tokens [prefix_len, seq_len).
+    """Pages of a request's tokens [prefix_len, seq_len), as the PD transfer
+    engine addresses them.
 
     PD prefill and decode both call this with the same page-aligned prefix
     (decode_prefix_len), so their lists pair up page by page even though their
-    rows point at different physical pages.
+    rows point at different physical pages. A unified pool's ``req_to_token``
+    holds virtual ids while its pages sit at physical ids, so they go through
+    the allocator's transfer translation first (an identity on static pools).
     """
-    return kv_to_page_indices(req_to_token[req_pool_idx, prefix_len:seq_len], page_size)
+    tokens = req_to_token[req_pool_idx, prefix_len:seq_len]
+    return kv_to_page_indices(
+        allocator.translate_kv_indices_for_transfer(tokens), page_size
+    )
 
 
 def kv_to_page_num(num_kv_indices: int, page_size: int):
@@ -134,13 +142,14 @@ def free_kv_row_segments(
     if swa_dead:
         if is_cp_sharded_padded():
             swa_dead = get_cp_sharded_padded_kv_segments(swa_dead)
-        allocator.free_full_segments(swa_dead)
+        if rotation_base is not None and page_interleave_shard_size(allocator) > 1:
+            allocator.free_full_segments(swa_dead, rotation_base=rotation_base)
+        else:
+            allocator.free_full_segments(swa_dead)
     if swa_alive:
         if is_cp_sharded_padded():
             swa_alive = get_cp_sharded_padded_kv_segments(swa_alive)
-        if rotation_base is not None and isinstance(
-            allocator, PageInterleavePoolAllocator
-        ):
+        if rotation_base is not None and page_interleave_shard_size(allocator) > 1:
             allocator.free_segments(swa_alive, rotation_base=rotation_base)
         else:
             allocator.free_segments(swa_alive)

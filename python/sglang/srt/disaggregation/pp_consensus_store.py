@@ -51,10 +51,23 @@ class PPConsensusStore:
     ``collect`` to retrieve values of all ranks for the specified key.
     """
 
-    def __init__(self, pp_size: int, pp_rank: int, pp_group) -> None:
+    def __init__(
+        self,
+        pp_size: int,
+        pp_rank: int,
+        pp_group,
+        *,
+        replica_id: Optional[int] = None,
+        peer_ids: Optional[List[int]] = None,
+    ) -> None:
+        """``replica_id`` names this rank's replicas on PP0 and ``peer_ids`` the
+        replicas PP0 collects; both default to PP ranks. A stage wider than PP0
+        has several ranks per PP0 host, so they pass distinct ids instead."""
         self._pp_size = pp_size
         self._pp_rank = pp_rank
         self._pp_group = pp_group
+        self._replica_id = pp_rank if replica_id is None else replica_id
+        self._peer_ids = list(range(1, pp_size)) if peer_ids is None else list(peer_ids)
         self._local_map: Dict[Any, Any] = {}
         self._peer_map: Dict[int, Dict[Any, Any]] = {}
         self._cache_lock = threading.Lock()
@@ -100,7 +113,7 @@ class PPConsensusStore:
             return
         # Encode on the caller's thread so an unsupported key or value raises
         # here instead of killing the background sender.
-        op = _ReplicationOp(kind=int(kind), rank=self._pp_rank, key=key, value=value)
+        op = _ReplicationOp(kind=int(kind), rank=self._replica_id, key=key, value=value)
         self._replication_queue.put(_encoder.encode(op))
 
     def pop(self, key: Any, default: Any = None) -> Any:
@@ -171,7 +184,7 @@ class PPConsensusStore:
                 e,
             )
             return None
-        if not (0 < op.rank < self._pp_size):
+        if op.rank not in self._peer_ids:
             logger.warning(
                 "PPConsensusStore dropped a message from invalid rank %s", op.rank
             )
@@ -213,6 +226,6 @@ class PPConsensusStore:
         assert self._pp_rank == 0, "collect can only be used on PP rank 0"
         with self._cache_lock:
             values: List[Any] = [self._local_map.get(key)]
-            for rank in range(1, self._pp_size):
+            for rank in self._peer_ids:
                 values.append(self._peer_map.get(rank, {}).get(key))
             return values

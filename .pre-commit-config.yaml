@@ -8,7 +8,9 @@ repos:
       - id: check-symlinks
       - id: destroyed-symlinks
       - id: trailing-whitespace
+        exclude: ^docker/patches/flash_mla/.*\.patch$
       - id: end-of-file-fixer
+        exclude: ^docker/patches/flash_mla/.*\.patch$
       - id: check-yaml
         args: [--allow-multiple-documents]
       - id: check-toml

@@ -142,6 +142,18 @@ class RadixAttention(nn.Module):
         self.idx_k_scale_float = None
         self.idx_v_scale_float = None
         self.quant_method = None
+        # GLM LoopLM: a later-cycle slot attends its own sliding window plus
+        # the cycle-0 slot's Top-K bank (see models/glm_loop).
+        self.loop_prefix_layer_id = None
+        self.loop_window = -1
+        self.loop_force_mla = False
+        # The window slots one forward's later cycles share (dsa_loop).
+        self.loop_current_bank = None
+        # A query without q_rope is assembled in a head-padded buffer
+        # (dsa_loop.PaddedQueryBuffer).
+        self.loop_padded_query = False
+        # Decode-phase rows run the split-K sparse decode (dsa_loop).
+        self.loop_split_decode = False
 
         if quant_config is not None:
             self.quant_method = quant_config.get_quant_method(self, prefix=prefix)

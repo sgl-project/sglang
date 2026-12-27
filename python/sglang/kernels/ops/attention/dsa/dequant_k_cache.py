@@ -160,16 +160,24 @@ def _dequantize_k_cache_fast_kernel(
         tl.store(dst_ptr, data, mask=mask)
 
 
+# Rows one program of the paged dequant handles: 16 latent bytes per thread at
+# num_warps=4. Copied from the gather kernel below; not tuned for this one.
+_DEQUANT_TOKENS_PER_PROG = 4
+
+
 def dequantize_k_cache_paged_dsa(
     quant_k_cache: torch.Tensor,
     page_table_1_flattened: torch.Tensor,
     group_size: int = 128,
+    *,
+    allow_negative_slots: bool = False,
 ) -> torch.Tensor:
     """
     De-quantize the k-cache with paged layout
     Args:
         quant_k_cache: [total_num_tokens, 1, dim_quant] or [num_blocks, block_size, 1, dim_quant], the quantized k-cache in paged layout; the blocks may lie further apart than block_size rows (`paged_layout`)
         page_table_1_flattened: [num_tokens], the flattened page_table_1 with the page indices in each requests concatenated together
+        allow_negative_slots: Read negative entries from the reserved slot zero.
     Returns:
         output: [num_tokens, 1, dim_nope + dim_rope], the de-quantized k-cache
     """
@@ -187,8 +195,8 @@ def dequantize_k_cache_paged_dsa(
         dtype=torch.bfloat16,
         device=quant_k_cache.device,
     )
-
-    num_blocks_per_token = num_tiles + triton.cdiv(dim_rope, group_size)
+    if num_tokens == 0:
+        return output
 
     assert dim_nope % group_size == 0
 
@@ -198,12 +206,14 @@ def dequantize_k_cache_paged_dsa(
     )
     (q_page, q_row), (s_page, s_row), (r_page, r_row) = strides
 
-    _dequantize_k_cache_paged_kernel[(num_tokens, num_blocks_per_token)](
+    grid = (triton.cdiv(num_tokens, _DEQUANT_TOKENS_PER_PROG),)
+    _dequantize_k_cache_paged_kernel[grid](
         output,
         input_nope_q,
         input_nope_s,
         input_rope,
         page_table_1_flattened,
+        num_tokens,
         output.stride(0),
         q_row,
         s_row,
@@ -212,10 +222,14 @@ def dequantize_k_cache_paged_dsa(
         s_page,
         r_page,
         NUM_NOPE_BLOCKS=num_tiles,
+        NUM_NOPE_BLOCKS_POW2=triton.next_power_of_2(num_tiles),
         GROUP_SIZE=group_size,
         DIM_NOPE=dim_nope,
         DIM_ROPE=dim_rope,
+        TOKENS_PER_PROG=_DEQUANT_TOKENS_PER_PROG,
         PAGE_SIZE=page_size,
+        ALLOW_NEGATIVE_SLOTS=allow_negative_slots,
+        num_warps=4,
     )
 
     return output
@@ -228,6 +242,7 @@ def _dequantize_k_cache_paged_kernel(
     input_nope_s_ptr,
     input_rope_ptr,
     page_table_1_ptr,
+    num_tokens: int,
     output_stride_0: int,
     input_nope_q_stride_0: int,
     input_nope_s_stride_0: int,
@@ -236,67 +251,68 @@ def _dequantize_k_cache_paged_kernel(
     input_nope_s_page_stride: int,
     input_rope_page_stride: int,
     NUM_NOPE_BLOCKS: tl.constexpr,
+    NUM_NOPE_BLOCKS_POW2: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     DIM_NOPE: tl.constexpr,
     DIM_ROPE: tl.constexpr,
+    TOKENS_PER_PROG: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    ALLOW_NEGATIVE_SLOTS: tl.constexpr,
 ):
-    token_id = tl.program_id(0).to(tl.int64)
-    token_id_paged = tl.load(page_table_1_ptr + token_id).to(tl.int64)
-    raw_block_id = tl.program_id(1)
+    """TOKENS_PER_PROG whole rows per program. Per element: fp8 -> f32, * f32
+    tile scale, -> bf16 (nope); bf16 copy (rope). The dequant is elementwise,
+    so how rows are grouped into programs changes no output bit."""
+    offs_t = tl.program_id(0).to(tl.int64) * TOKENS_PER_PROG + tl.arange(
+        0, TOKENS_PER_PROG
+    )
+    is_real = offs_t < num_tokens
+    paged = tl.load(page_table_1_ptr + offs_t, mask=is_real, other=0).to(tl.int64)
+    if ALLOW_NEGATIVE_SLOTS:
+        paged = tl.maximum(paged, 0)
+    row_out = offs_t * output_stride_0
 
-    if raw_block_id < NUM_NOPE_BLOCKS:
-        # a. dequant nope
-        effective_block_id = raw_block_id
+    # tl.arange needs a power of two; tiles past NUM_NOPE_BLOCKS are masked off.
+    offs_g = tl.arange(0, NUM_NOPE_BLOCKS_POW2)
+    offs_i = tl.arange(0, GROUP_SIZE)
+    tile_mask = is_real[:, None] & (offs_g < NUM_NOPE_BLOCKS)[None, :]
+    offs_e = offs_g[None, :, None] * GROUP_SIZE + offs_i[None, None, :]
 
-        offs_q = effective_block_id * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
-        mask = offs_q < DIM_NOPE
-        ptr_q = (
-            input_nope_q_ptr
-            + paged_row_offset(
-                token_id_paged,
-                input_nope_q_page_stride,
-                input_nope_q_stride_0,
-                PAGE_SIZE,
-            )
-            + offs_q
+    # a. dequant nope: [T, G, I], the (G, I) plane spanning one row's DIM_NOPE bytes
+    row_q = paged_row_offset(
+        paged, input_nope_q_page_stride, input_nope_q_stride_0, PAGE_SIZE
+    )
+    y_q = tl.load(
+        input_nope_q_ptr + row_q[:, None, None] + offs_e,
+        mask=tile_mask[:, :, None],
+        other=0.0,
+    ).to(tl.float32)
+    row_s = paged_row_offset(
+        paged, input_nope_s_page_stride, input_nope_s_stride_0, PAGE_SIZE
+    )
+    y_s = tl.load(
+        input_nope_s_ptr + row_s[:, None] + offs_g[None, :], mask=tile_mask, other=0.0
+    )
+    y = (y_q * y_s[:, :, None]).to(output_ptr.dtype.element_ty)
+    tl.store(
+        output_ptr + row_out[:, None, None] + offs_e, y, mask=tile_mask[:, :, None]
+    )
+
+    # b. copy rope
+    if DIM_ROPE > 0:
+        offs_r = tl.arange(0, DIM_ROPE)
+        row_r = paged_row_offset(
+            paged, input_rope_page_stride, input_rope_stride_0, PAGE_SIZE
         )
-        ptr_s = (
-            input_nope_s_ptr
-            + paged_row_offset(
-                token_id_paged,
-                input_nope_s_page_stride,
-                input_nope_s_stride_0,
-                PAGE_SIZE,
-            )
-            + effective_block_id
+        data = tl.load(
+            input_rope_ptr + row_r[:, None] + offs_r[None, :],
+            mask=is_real[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+        tl.store(
+            output_ptr + row_out[:, None] + DIM_NOPE + offs_r[None, :],
+            data,
+            mask=is_real[:, None],
         )
-
-        y_q = tl.load(ptr_q, mask=mask, other=0.0).to(tl.float32)
-        y_s = tl.load(ptr_s)
-
-        y = (y_q * y_s).to(output_ptr.dtype.element_ty)
-
-        dst_ptr = output_ptr + token_id * output_stride_0 + offs_q
-        tl.store(dst_ptr, y, mask=mask)
-    else:
-        # b. copy rope
-        effective_block_id = raw_block_id - NUM_NOPE_BLOCKS
-
-        offs = effective_block_id * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
-        mask = offs < DIM_ROPE
-
-        src_ptr = (
-            input_rope_ptr
-            + paged_row_offset(
-                token_id_paged, input_rope_page_stride, input_rope_stride_0, PAGE_SIZE
-            )
-            + offs
-        )
-        dst_ptr = output_ptr + token_id * output_stride_0 + DIM_NOPE + offs
-
-        data = tl.load(src_ptr, mask=mask).to(tl.bfloat16)
-        tl.store(dst_ptr, data, mask=mask)
 
 
 # Tokens handled by one program of the vectorized gather kernel.  4 tokens

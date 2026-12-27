@@ -1,5 +1,5 @@
 import logging
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
@@ -55,9 +55,12 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         kvcache: BaseSWAKVPool,
         need_sort: bool,
         req_to_token_pool=None,
+        full_attn_allocator: Optional[BaseTokenToKVPoolAllocator] = None,
     ):
         assert isinstance(kvcache, BaseSWAKVPool)
-        self._size_full = size
+        self._size_full = (
+            full_attn_allocator.size if full_attn_allocator is not None else size
+        )
         self._size_swa = size_swa
         self.dtype = dtype
         self.device = device
@@ -67,7 +70,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         swa_kv_pool = getattr(kvcache, "swa_kv_pool", None)
 
         if page_size == 1:
-            self.full_attn_allocator = TokenToKVPoolAllocator(
+            self.full_attn_allocator = full_attn_allocator or TokenToKVPoolAllocator(
                 size,
                 dtype,
                 device,
@@ -89,13 +92,16 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 PagedTokenToKVPoolAllocatorClass = NPUPagedTokenToKVPoolAllocator
             else:
                 PagedTokenToKVPoolAllocatorClass = PagedTokenToKVPoolAllocator
-            self.full_attn_allocator = PagedTokenToKVPoolAllocatorClass(
-                size,
-                page_size,
-                dtype,
-                device,
-                full_kv_pool,
-                need_sort,
+            self.full_attn_allocator = (
+                full_attn_allocator
+                or PagedTokenToKVPoolAllocatorClass(
+                    size,
+                    page_size,
+                    dtype,
+                    device,
+                    full_kv_pool,
+                    need_sort,
+                )
             )
             self.swa_attn_allocator = PagedTokenToKVPoolAllocatorClass(
                 size_swa,
@@ -107,10 +113,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             )
         # Trailing -1: a last_loc of -1 (no prefix) indexes it, so alloc_extend and
         # alloc_decode see -1 on the SWA side as well.
+        # Under logical-page KV sharding, full_attn_allocator.size is widened xN,
+        # and logical pages [0, shard_size) are reserved padding so valid logical
+        # token indices run up to _size_full + shard_size * page_size - 1.
+        _shard_size = getattr(self.full_attn_allocator, "shard_size", 1)
         self.full_to_swa_index_mapping = torch.cat(
             [
                 torch.zeros(
-                    size + self.page_size,
+                    self._size_full + _shard_size * self.page_size,
                     dtype=torch.int64,
                     device=device,
                 ),
@@ -259,6 +269,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return super().reclaim_for_prealloc(tree_cache, demand)
 
     def swa_capacity_and_available(self, *, full_capacity, swa_capacity):
+        if getattr(self.full_attn_allocator, "shard_size", 1) > 1:
+            full_capacity = self._size_full
         return (
             (full_capacity, self.full_available_size()),
             (swa_capacity, self.swa_available_size()),
@@ -299,6 +311,21 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     @property
     def size_full(self):
         return self._size_full
+
+    @property
+    def shard_spec(self):
+        return getattr(self.full_attn_allocator, "shard_spec", None)
+
+    def aggregate_free_size(self) -> int:
+        if hasattr(self.full_attn_allocator, "aggregate_free_size"):
+            return self.full_attn_allocator.aggregate_free_size()
+        return self.full_attn_allocator.available_size()
+
+    def class_free_page_counts(self) -> List[int]:
+        return self.full_attn_allocator.class_free_page_counts()
+
+    def least_full_class(self) -> int:
+        return self.full_attn_allocator.least_full_class()
 
     @property
     def sub_allocators(self) -> tuple:
@@ -370,6 +397,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,  # last_loc for full layers
         extend_num_tokens: int,
+        rotation_bases: Optional[List[Optional[int]]] = None,
     ):
         assert self.page_size > 1
 
@@ -379,6 +407,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if not self.new_pages_available(num_new_pages, num_new_pages):
             return None
 
+        full_kwargs = (
+            {"rotation_bases": rotation_bases} if rotation_bases is not None else {}
+        )
         if self._swa_req_ring:
             # Ring mode pages full KV only; full_to_swa_index_mapping stays unwritten.
             return self.full_attn_allocator.alloc_extend(
@@ -389,6 +420,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 last_loc,
                 extend_num_tokens,
                 num_new_pages=num_new_pages,
+                **full_kwargs,
             )
 
         swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
@@ -401,7 +433,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             last_loc,
             extend_num_tokens,
             num_new_pages=num_new_pages,
+            **full_kwargs,
         )
+        if alloc_full_indices is None:
+            return None
         alloc_swa_indices = self.swa_attn_allocator.alloc_extend(
             prefix_lens,
             prefix_lens_cpu,
@@ -411,7 +446,6 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             extend_num_tokens,
             num_new_pages=num_new_pages,
         )
-        assert alloc_full_indices is not None
         assert alloc_swa_indices is not None
 
         self.set_full_to_swa_mapping(alloc_full_indices, alloc_swa_indices)
@@ -427,6 +461,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         last_loc: torch.Tensor,  # last_loc for full layers
         extend_num_tokens: int,
         swa_tail_len: int,
+        rotation_bases: Optional[List[Optional[int]]] = None,
     ):
         """Allocate full KV for the whole extend and SWA KV only for the tail."""
         assert self.page_size > 1
@@ -441,6 +476,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if not self.new_pages_available(num_full_pages, num_swa_pages):
             return None
 
+        full_kwargs = (
+            {"rotation_bases": rotation_bases} if rotation_bases is not None else {}
+        )
         if self._swa_req_ring:
             # See alloc_extend: full KV only.
             return self.full_attn_allocator.alloc_extend(
@@ -451,6 +489,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 last_loc,
                 extend_num_tokens,
                 num_new_pages=num_full_pages,
+                **full_kwargs,
             )
 
         alloc_full_indices = self.full_attn_allocator.alloc_extend(
@@ -461,8 +500,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             last_loc,
             extend_num_tokens,
             num_new_pages=num_full_pages,
+            **full_kwargs,
         )
-        assert alloc_full_indices is not None
+        if alloc_full_indices is None:
+            return None
 
         if swa_tail_len == 0:
             return alloc_full_indices
@@ -696,15 +737,41 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self.full_attn_allocator.available_size() <= self.full_attn_allocator.size
         )
 
-    def free_segment(self, free_index: torch.Tensor, *, start_pos: int):
+    def free_segment(
+        self,
+        free_index: torch.Tensor,
+        *,
+        start_pos: int,
+        rotation_base: Optional[int] = None,
+    ):
         if free_index.numel() == 0:
             return
         # SWA first, as in free(): it reads the mapping that a later cache
         # action in this group may re-point.
         self.free_swa_segment(free_index, start_pos=start_pos)
-        self.full_attn_allocator.free_segment(free_index, start_pos=start_pos)
+        if rotation_base is not None:
+            self.full_attn_allocator.free_segment(
+                free_index, start_pos=start_pos, rotation_base=rotation_base
+            )
+        else:
+            self.full_attn_allocator.free_segment(free_index, start_pos=start_pos)
 
-    def free_full_segment(self, free_index: torch.Tensor, *, start_pos: int):
+    def free_segments(self, segments, *, rotation_base: Optional[int] = None):
+        for free_index, start_pos in segments:
+            if rotation_base is not None:
+                self.free_segment(
+                    free_index, start_pos=start_pos, rotation_base=rotation_base
+                )
+            else:
+                self.free_segment(free_index, start_pos=start_pos)
+
+    def free_full_segment(
+        self,
+        free_index: torch.Tensor,
+        *,
+        start_pos: int,
+        rotation_base: Optional[int] = None,
+    ):
         if free_index.numel() == 0:
             return
         expect(
@@ -712,7 +779,21 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self.full_to_swa_index_mapping[free_index] == 0,
             msg="caller wants free_segment",
         )
-        self.full_attn_allocator.free_segment(free_index, start_pos=start_pos)
+        if rotation_base is not None:
+            self.full_attn_allocator.free_segment(
+                free_index, start_pos=start_pos, rotation_base=rotation_base
+            )
+        else:
+            self.full_attn_allocator.free_segment(free_index, start_pos=start_pos)
+
+    def free_full_segments(self, segments, *, rotation_base: Optional[int] = None):
+        for free_index, start_pos in segments:
+            if rotation_base is not None:
+                self.free_full_segment(
+                    free_index, start_pos=start_pos, rotation_base=rotation_base
+                )
+            else:
+                self.free_full_segment(free_index, start_pos=start_pos)
 
     def free_group_begin(self):
         super().free_group_begin()

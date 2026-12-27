@@ -78,6 +78,11 @@ class MLASubPoolSpec(SubPoolSpec):
             assert isinstance(self.draft_part.geometry, (MHAGeometry, MLAGeometry)), (
                 "dense entries carry dense draft K/V rows, never a state part"
             )
+            if self.draft_part.index_geometry is not None:
+                raise ValueError(
+                    f"sub-pool {self.name!r}: a fused sparse draft with index keys "
+                    "requires a composite sub-pool"
+                )
 
     @property
     def kv_cache_dim(self) -> int:
@@ -374,7 +379,11 @@ class MLAView(MLAKVView):
             cache_k = cache_k.to(self.dtype)
         if self.store_dtype != self.dtype:
             cache_k = cache_k.view(self.store_dtype)
-        self.kv_buffer[layer_id][loc] = cache_k
+        buf = self.kv_buffer[layer_id]
+        if buf.dim() == 4:
+            buf[loc // self.page_size, loc % self.page_size] = cache_k
+        else:
+            buf[loc] = cache_k
 
     def set_mla_kv_buffer(
         self,
@@ -646,6 +655,89 @@ class LayerMajorMLAView(MLAView):
         )
 
 
+class RawLayerMajorMLAView(MLAView):
+    """Per layer, a paged ``(pages, page_size, 1, kv_cache_dim)`` view of a
+    composite sub-pool's raw latent rows, pages a unit apart; written in the
+    cache dtype and read by row id (`SparseRowCache`) or paged kernels. Pages
+    also hold the unit's other parts (such as index keys and optional fused
+    draft parts), so transfers move whole units."""
+
+    def __init__(
+        self,
+        *,
+        arena: "KVArena",
+        spec,
+        geometry,
+        page_size: int,
+        model_layer_ids: Tuple[int, ...],
+    ):
+        from sglang.srt.mem_cache.kv.decl import KV_PART
+
+        assert spec.page_size == page_size
+        if geometry.row_format is not None:
+            raise ValueError(
+                "raw layer-major latent rows cannot carry a row_format; got "
+                f"{geometry.row_format.name!r}"
+            )
+        store_dtype = store_dtype_for(geometry.kv_cache_dtype)
+        self._has_draft_parts = spec.draft_part is not None
+        self.storage_rank_replicated = spec.draft_part is None or isinstance(
+            spec.draft_part.geometry, MLAGeometry
+        )
+        self._arena = arena
+        self._sub_pool_name = spec.name
+        self.kv_buffer = spec.typed_part_views(arena, KV_PART, store_dtype)
+        self.num_pages = arena.extent_entries(spec.name) // page_size
+        self.page_bytes = spec.page_bytes()
+        self.size = self.num_pages * page_size - page_size
+        self.page_size = page_size
+        self.dtype = geometry.kv_cache_dtype
+        self.store_dtype = store_dtype
+        self.device = arena.device
+        self.kv_lora_rank = geometry.kv_lora_rank
+        self.qk_rope_head_dim = geometry.qk_rope_head_dim
+        self.kv_cache_dim = geometry.kv_lora_rank + geometry.qk_rope_head_dim
+        self.layer_num = len(self.kv_buffer)
+        self.start_layer = 0
+        self.end_layer = self.layer_num - 1
+        self.model_layer_ids = tuple(model_layer_ids)
+        self.layer_transfer_counter = None
+        self.data_ptrs = torch.tensor(
+            [x.data_ptr() for x in self.kv_buffer],
+            dtype=torch.uint64,
+            device=self.device,
+        )
+
+    # -- whole units --
+
+    def host_layout(self):
+        from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
+
+        return page_envelope_host_layout(
+            self._arena,
+            self._sub_pool_name,
+            self.size
+            if self.host_capacity_tokens is None
+            else self.host_capacity_tokens,
+            self.page_size,
+        )
+
+    def get_device_pool_infos(self):
+        raise NotImplementedError(
+            "a composite unit is moved whole: use its page envelope"
+        )
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        raise NotImplementedError(
+            "retraction backs a unified pool up by whole units in its arena"
+        )
+
+    def load_cpu_copy(self, *args, **kwargs):
+        raise NotImplementedError(
+            "retraction backs a unified pool up by whole units in its arena"
+        )
+
+
 class DraftMLAView(MLAView):
     """Latent views of a draft's lanes; the host owns their allocation and IO."""
 
@@ -666,8 +758,12 @@ class DraftMLAView(MLAView):
         self.layer_lanes = dict(layer_lanes)
         self.kv_buffer = [views[lane] for lane in lanes]
         self.page_size = page_size
-        self.size = self.kv_buffer[0].shape[0] - page_size
-        self.num_pages = (self.size + page_size) // page_size
+        buf0 = self.kv_buffer[0]
+        total_slots = (
+            buf0.shape[0] * buf0.shape[1] if buf0.dim() == 4 else buf0.shape[0]
+        )
+        self.size = total_slots - page_size
+        self.num_pages = total_slots // page_size
         self.page_bytes = page_size * host_spec.entry_bytes() // part.token_replicas
         self.dtype = geometry.kv_cache_dtype
         self.store_dtype = store_dtype_for(geometry.kv_cache_dtype)

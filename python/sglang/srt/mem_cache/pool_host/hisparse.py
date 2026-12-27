@@ -50,11 +50,11 @@ class HiSparseHostPoolMixin:
                 )
 
             req_to_host_pool[req_pool_idx, allocated_len:page_end] = host_locs.to(
-                device=device, non_blocking=True
+                device=device, dtype=req_to_host_pool.dtype, non_blocking=True
             )
             req_to_host_pool_allocated_len[req_pool_idx] = page_end
 
-        return req_to_host_pool[req_pool_idx, start_pos:end_pos]
+        return req_to_host_pool[req_pool_idx, start_pos:end_pos].to(torch.int64)
 
     def allocated_host_indices(
         self,
@@ -68,4 +68,4 @@ class HiSparseHostPoolMixin:
             req_to_host_pool.shape[1],
         )
         host_indices = req_to_host_pool[req_pool_idx, :host_len]
-        return host_indices[host_indices >= 0]
+        return host_indices[host_indices >= 0].to(torch.int64)

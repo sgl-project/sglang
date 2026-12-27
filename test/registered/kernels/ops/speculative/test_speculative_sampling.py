@@ -34,7 +34,7 @@ else:
         top_p_renorm_probs_triton as top_p_renorm_probs,
     )
 
-register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 # backend-specific: gfx950 serves this kernel with its Triton port
 register_amd_ci(est_time=16, stage="base-a-jit-kernel-unit", runner_config="amd")
 
@@ -238,6 +238,60 @@ def test_target_only_sampling_cdf_boundaries(
 
     assert predicts[0].item() == expected_token
     assert accept_token_num.item() == expected_accept_token_num
+
+
+@pytest.mark.parametrize("vocab_size,last_nonzero", [(8196, 4094), (4099, 1022)])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_target_only_sampling_fallback_keeps_previous_tile(
+    vocab_size, last_nonzero, deterministic
+):
+    """Empty trailing tiles must retain the last positive-probability token."""
+    candidates = torch.zeros((1, 2), dtype=torch.int64, device="cuda")
+    retrive_index = torch.tensor([[0, 1]], dtype=torch.int64, device="cuda")
+    retrive_next_token = torch.tensor([[1, -1]], dtype=torch.int64, device="cuda")
+    retrive_next_sibling = torch.full_like(retrive_index, -1)
+    target_probs = torch.zeros((1, 2, vocab_size), device="cuda")
+    target_probs[0, 0, last_nonzero] = 1.0
+    target_probs[0, 1, 0] = 1.0
+    draft_probs = torch.zeros_like(target_probs)
+    predicts = torch.full((2,), -1, dtype=torch.int32, device="cuda")
+    accept_index = torch.full((1, 2), -1, dtype=torch.int32, device="cuda")
+    accept_token_num = torch.zeros((1,), dtype=torch.int32, device="cuda")
+    coins = torch.zeros((1, 2), device="cuda")
+    final_coins = torch.ones((1,), device="cuda")
+
+    def run():
+        draft_probs.zero_()
+        predicts.fill_(-1)
+        accept_index.fill_(-1)
+        accept_token_num.zero_()
+        tree_speculative_sampling_target_only(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
+            candidates=candidates,
+            retrive_index=retrive_index,
+            retrive_next_token=retrive_next_token,
+            retrive_next_sibling=retrive_next_sibling,
+            uniform_samples=coins,
+            uniform_samples_for_final_sampling=final_coins,
+            target_probs=target_probs,
+            draft_probs=draft_probs,
+            deterministic=deterministic,
+        )
+
+    run()
+    assert predicts[0].item() == last_nonzero
+    assert accept_token_num.item() == 0
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    target_probs[0, 0].zero_()
+    target_probs[0, 0, last_nonzero - 1] = 1.0
+    graph.replay()
+    torch.cuda.synchronize()
+    assert predicts[0].item() == last_nonzero - 1
+    assert accept_token_num.item() == 0
 
 
 @pytest.fixture

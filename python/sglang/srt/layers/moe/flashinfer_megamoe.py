@@ -926,8 +926,6 @@ def warmup_all_flashinfer_megamoe_layers(model: torch.nn.Module) -> None:
     and it raises rather than silently recovering. Call this once, explicitly,
     right before capture begins (see ``ModelRunner.init_cuda_graphs``) so
     every layer is built eagerly outside any graph.
-    Only the nvfp4 path is wired up below; extend the dispatch if fp4/mxfp8
-    MegaMOE hits the same gap.
     """
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
@@ -943,10 +941,12 @@ def warmup_all_flashinfer_megamoe_layers(model: torch.nn.Module) -> None:
         if getattr(module, "_flashinfer_megamoe_layer", None) is not None:
             continue  # already built (e.g. warmup's dummy batch hit it)
 
-        # Dispatch mirrors modelopt_quant.py's apply(): only the nvfp4
-        # method is wired up here today.
-        if type(module.quant_method).__name__ == "ModelOptNvFp4FusedMoEMethod":
+        qm = module.quant_method
+        if type(qm).__name__ == "ModelOptNvFp4FusedMoEMethod":
             ensure_nvfp4_moe_layer_for_flashinfer_megamoe(module)
+            n_built += 1
+        elif type(qm).__name__ == "Fp8MoEMethod" and getattr(qm, "use_mxfp8", False):
+            ensure_mxfp8_moe_layer_for_flashinfer_megamoe(module)
             n_built += 1
         else:
             logger.warning(

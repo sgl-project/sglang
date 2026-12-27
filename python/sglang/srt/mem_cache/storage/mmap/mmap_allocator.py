@@ -297,6 +297,8 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
             "SGLANG_HUGEPAGE_MODE=required requires SGLANG_HUGEPAGE_SIZE=2MB or 1GB."
         )
     n_bytes = math.prod(dims) * torch.empty([], dtype=dtype).element_size()
+    if n_bytes == 0:
+        return torch.empty(dims, dtype=dtype)
 
     alloc_bytes = math.ceil(n_bytes / page_size) * page_size
 

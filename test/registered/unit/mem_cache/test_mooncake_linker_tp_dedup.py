@@ -13,7 +13,9 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
+    _resolve_cp_sharing,
     _storage_sharing,
+    _storage_suffix,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
@@ -253,6 +255,102 @@ class TestStorageSharing(CustomTestCase):
     def test_non_owner_rank_offloads_nothing(self):
         _, offload, _ = _sharing(tp_rank=3, tp_size=8, offload_owner=False)
         self.assertEqual(offload, set())
+
+    def test_full_page_cp_replicated_pools_share_cp0_key_and_single_writer(self):
+        for tp_rank in range(2):
+            for cp_rank in range(4):
+                owner, key_cp = _resolve_cp_sharing(
+                    rank_replicated=True,
+                    tp_rank=tp_rank,
+                    attn_cp_rank=cp_rank,
+                    kv_sharded=False,
+                    dcp_sharded=False,
+                )
+                self.assertEqual(owner, tp_rank == 0 and cp_rank == 0)
+                self.assertEqual(key_cp, 0)
+                self.assertEqual(
+                    _storage_suffix(
+                        rank_replicated=True,
+                        tp_rank=tp_rank,
+                        attn_cp_rank=key_cp,
+                        pp_rank=0,
+                    ),
+                    "cp0_pp0",
+                )
+        # Sharded KV drops the CP rank; DCP and non-replicated pools keep per-CP keys.
+        self.assertEqual(
+            _resolve_cp_sharing(
+                rank_replicated=True,
+                tp_rank=0,
+                attn_cp_rank=2,
+                kv_sharded=True,
+                dcp_sharded=False,
+            ),
+            (True, None),
+        )
+        self.assertEqual(
+            _resolve_cp_sharing(
+                rank_replicated=True,
+                tp_rank=0,
+                attn_cp_rank=2,
+                kv_sharded=False,
+                dcp_sharded=True,
+            ),
+            (True, 2),
+        )
+        self.assertEqual(
+            _resolve_cp_sharing(
+                rank_replicated=False,
+                tp_rank=1,
+                attn_cp_rank=2,
+                kv_sharded=False,
+                dcp_sharded=False,
+            ),
+            (True, 2),
+        )
+
+    def test_pp_lookup_many_skips_stage_without_compact_indexer(self):
+        kv_t = PoolTransfer(PoolName.KV, keys=["p0"])
+        idx_t = PoolTransfer(PoolName.INDEXER, keys=["p0"])
+        probed: list[str] = []
+
+        def fake_keys(page_keys, transfer, suffix):
+            out = [f"{k}_{suffix}_{transfer.name}" for k in page_keys]
+            return out, 1
+
+        def fake_exists(keys):
+            probed.extend(keys)
+            return [1] * len(keys)
+
+        linker = SimpleNamespace(
+            pp_rank=0,
+            pp_stage_suffixes=[
+                {PoolName.KV: "cp0_pp0", PoolName.INDEXER: "cp0_pp0_c5_8734e6b5"},
+                {PoolName.KV: "cp0_pp1"},
+            ],
+            pool_group=SimpleNamespace(resolve_transfers=lambda _: [kv_t, idx_t]),
+            storage=SimpleNamespace(
+                _get_hybrid_page_component_keys=fake_keys,
+                _tag_keys=lambda ks: ks,
+                _batch_exist=fake_exists,
+            ),
+            _record_lookup=lambda rid, res: None,
+        )
+        res = MooncakeDirectLinker.lookup_many(linker, [("r1", [kv_t])])
+        self.assertEqual(res, [[1]])
+        self.assertEqual(
+            probed,
+            [
+                "p0_cp0_pp0_kv",
+                "p0_cp0_pp0_c5_8734e6b5_indexer",
+                "p0_cp0_pp1_kv",
+            ],
+        )
+
+        # Missing required KV pool on a PP stage still fails closed.
+        linker.pp_stage_suffixes = [{PoolName.KV: "cp0_pp0"}, {}]
+        with self.assertRaises(KeyError):
+            MooncakeDirectLinker.lookup_many(linker, [("r1", [kv_t])])
 
 
 if __name__ == "__main__":

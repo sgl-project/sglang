@@ -497,6 +497,29 @@ class TestDSAMetadataKernels(CustomTestCase):
             fill_ctx_lens=False,
         )
 
+    def test_decode_and_draft_extend_programs_stride_over_row_blocks(self):
+        seq_lens = (torch.arange(64, dtype=torch.int64) * 2053 % 131072).tolist()
+        seq_lens[0] = 0
+        seq_lens[1] = 1
+        seq_lens[2] = 512
+        seq_lens[3] = 131072
+        self._check_decode(
+            seq_lens,
+            max_len=131072,
+            dsa_index_topk=2048,
+            physical_page_size=64,
+        )
+        self._check_draft_extend(
+            [max(4, s) for s in seq_lens],
+            [4] * 64,
+            max_seqlen_k=131072,
+            dsa_index_topk=2048,
+            physical_page_size=64,
+            max_extend_len=4,
+            max_total_len=256,
+            static_extend_len=True,
+        )
+
     def test_large_shape_coverage(self):
         max_len = 1_000_003
         self._check_decode(

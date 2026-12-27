@@ -10,6 +10,23 @@ from sglang.kernels.ops.quantization.mxfp8_input import (
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.runtime_context import get_context, get_exec
 
+_MXFP8_INPUT_ATTR = "_sglang_mxfp8_swizzled_input"
+
+
+def attach_mxfp8_input(x: torch.Tensor, quant: Mxfp8SwizzledInput) -> None:
+    setattr(x, _MXFP8_INPUT_ATTR, quant)
+
+
+def take_mxfp8_input(x, layer):
+    quant = getattr(x, _MXFP8_INPUT_ATTR, None)
+    if quant is None:
+        return x
+    if not isinstance(x, torch.Tensor) or quant.data.shape != x.shape:
+        return x
+    if not accepts_mxfp8_swizzled_input(layer):
+        return x
+    return quant
+
 
 def accepts_mxfp8_swizzled_input(linear, qm=None) -> bool:
     """Whether a linear can consume the explicit 128x4 producer contract."""

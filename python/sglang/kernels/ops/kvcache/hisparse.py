@@ -48,6 +48,7 @@ def _jit_spec_module(
     pass_through_device_locs: bool = False,
     late_bound_host_base: bool = False,
     workspace_capacity: int | None = None,
+    host_locs_is_int32: bool = False,
 ) -> Module:
     template_args = make_cpp_args(
         block_size,
@@ -60,6 +61,7 @@ def _jit_spec_module(
         pass_through_device_locs,
         late_bound_host_base,
         workspace_capacity if workspace_capacity is not None else num_steps * num_top_k,
+        host_locs_is_int32,
     )
     return load_jit(
         "hisparse_spec",
@@ -184,6 +186,10 @@ def load_cache_to_device_buffer_spec_mla(
         empty = torch.empty(0)
         miss_src = miss_dst = miss_count = empty
 
+    if host_cache_locs.dtype not in (torch.int32, torch.int64):
+        raise ValueError(
+            f"host_cache_locs must be int32 or int64, got {host_cache_locs.dtype}."
+        )
     module = _jit_spec_module(
         item_size_bytes,
         _GATHER_BLOCK_SIZE,
@@ -195,6 +201,7 @@ def load_cache_to_device_buffer_spec_mla(
         host_binding is not None,
         # Draft and verification reuse metadata without changing its hash layout.
         min(SPEC_SWAP_MAX_OCCURRENCES, state.scratch_state.size(1) // 5),
+        host_cache_locs.dtype == torch.int32,
     )
     empty_device = torch.empty(0, device=device_buffer.device)
 
@@ -236,6 +243,7 @@ def _jit_sparse_module(
     skip_io: bool = False,
     pass_through_device_locs: bool = False,
     late_bound_host_base: bool = False,
+    host_locs_is_int32: bool = False,
 ) -> Module:
     template_args = make_cpp_args(
         block_size,
@@ -249,6 +257,7 @@ def _jit_sparse_module(
         skip_io,
         pass_through_device_locs,
         late_bound_host_base,
+        host_locs_is_int32,
     )
     cache_args = make_cpp_args(
         item_size_bytes,
@@ -263,6 +272,7 @@ def _jit_sparse_module(
         skip_io,
         pass_through_device_locs,
         late_bound_host_base,
+        host_locs_is_int32,
     )
     return load_jit(
         "sparse_cache",
@@ -364,6 +374,10 @@ def _load_cache_to_device_buffer_mla(
         f"hot_buffer_size ({hot_buffer_size}) must be >= num_top_k ({num_top_k})"
     )
 
+    if host_cache_locs.dtype not in (torch.int32, torch.int64):
+        raise ValueError(
+            f"host_cache_locs must be int32 or int64, got {host_cache_locs.dtype}."
+        )
     if (
         top_k_tokens.ndim != 2
         or top_k_tokens.shape[1] != num_top_k
@@ -392,6 +406,7 @@ def _load_cache_to_device_buffer_mla(
         skip_io=skip_io,
         pass_through_device_locs=pass_through_device_locs,
         late_bound_host_base=late_bound_host_base,
+        host_locs_is_int32=host_cache_locs.dtype == torch.int32,
     )
 
     empty = torch.empty(0, device=top_k_tokens.device)
@@ -564,6 +579,10 @@ def load_blocks_to_device_buffer_mha(
         f"item_size_bytes={item_size_bytes}"
     )
 
+    if host_cache_locs.dtype not in (torch.int32, torch.int64):
+        raise ValueError(
+            f"host_cache_locs must be int32 or int64, got {host_cache_locs.dtype}."
+        )
     module = _jit_sparse_module(
         item_size_bytes,
         block_size,
@@ -575,6 +594,7 @@ def load_blocks_to_device_buffer_mha(
         top_k_is_blocks=True,
         record_miss_plan=False,
         skip_io=skip_io,
+        host_locs_is_int32=host_cache_locs.dtype == torch.int32,
     )
     empty = torch.empty(0, device=top_k_blocks.device)
     if num_real_reqs is None:

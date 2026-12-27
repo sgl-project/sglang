@@ -12,6 +12,7 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <stdint.h>
+#include <type_traits>
 
 namespace sglang {
 
@@ -430,11 +431,12 @@ template <
     bool RecordMissPlan,
     bool PassThroughDeviceLocs,
     bool LateBoundHostBase,
-    int WORKSPACE_CAPACITY>
+    int WORKSPACE_CAPACITY,
+    typename HostLocT = int64_t>
 __global__ void load_cache_to_device_buffer_spec_gather_kernel(
     const int32_t* __restrict__ top_k_tokens,
     int32_t* __restrict__ device_buffer_tokens,
-    const int64_t* __restrict__ host_cache_locs,
+    const HostLocT* __restrict__ host_cache_locs,
     int32_t* __restrict__ device_buffer_locs,
     const void* __restrict__ host_cache_k,
     void* __restrict__ device_buffer_k,
@@ -482,7 +484,7 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
 
   int32_t* req_device_buffer_tokens = device_buffer_tokens + buffer_offset;
   int32_t* req_device_buffer_locs = device_buffer_locs + buffer_offset;
-  const int64_t* req_host_cache_locs = host_cache_locs + rid * host_stride;
+  const HostLocT* req_host_cache_locs = host_cache_locs + rid * host_stride;
   const char* host_base = static_cast<const char*>(host_cache_k);
   int64_t host_row_bytes = ITEM_SIZE_BYTES;
   if constexpr (LateBoundHostBase) {
@@ -561,7 +563,7 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
     if (cache_slot >= 0) {
       loc = req_device_buffer_locs[cache_slot];
     } else {
-      src_loc = req_host_cache_locs[token];
+      src_loc = static_cast<int64_t>(req_host_cache_locs[token]);
       if (src_loc >= 0) {
         int32_t hash_pos = hash_slot(token, WORKSPACE_CAPACITY);
         const auto epoch_bits = static_cast<unsigned long long>(static_cast<uint32_t>(scratch_epoch)) << 32;
@@ -651,13 +653,14 @@ template <
     bool RecordMissPlan,
     bool USE_PDL,
     bool LateBoundHostBase,
-    int WORKSPACE_CAPACITY>
+    int WORKSPACE_CAPACITY,
+    typename HostLocT = int64_t>
 __global__ void load_cache_to_device_buffer_spec_commit_kernel(
     const int32_t* __restrict__ top_k_tokens,
     int32_t* __restrict__ top_k_device_locs,
     int32_t* __restrict__ device_buffer_tokens,
     int32_t* __restrict__ device_buffer_locs,
-    const int64_t* __restrict__ host_cache_locs,
+    const HostLocT* __restrict__ host_cache_locs,
     const void* __restrict__ host_cache_k,
     void* __restrict__ device_buffer_k,
     const int64_t* __restrict__ req_pool_indices,
@@ -696,7 +699,7 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
   const auto* req_scratch_table = reinterpret_cast<const unsigned long long*>(req_scratch_tokens);
   auto* req_scratch_indices = reinterpret_cast<unsigned long long*>(req_scratch_tokens) + WORKSPACE_CAPACITY;
   int32_t* req_compact_hash_positions = req_scratch_tokens + 4 * WORKSPACE_CAPACITY;
-  const int64_t* req_host_cache_locs = host_cache_locs + rid * host_stride;
+  const HostLocT* req_host_cache_locs = host_cache_locs + rid * host_stride;
   const char* host_base = static_cast<const char*>(host_cache_k);
   int64_t host_row_bytes = ITEM_SIZE_BYTES;
   if constexpr (LateBoundHostBase) {
@@ -890,7 +893,7 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
           } else {
             const auto epoch_bits = static_cast<unsigned long long>(static_cast<uint32_t>(scratch_epoch)) << 32;
             atomicExch(req_scratch_indices + hash_pos, epoch_bits | static_cast<uint32_t>(old_loc));
-            copy_src_loc = req_host_cache_locs[token];
+            copy_src_loc = static_cast<int64_t>(req_host_cache_locs[token]);
             copy_dst_loc = old_loc;
             copy_owner = copy_src_loc >= 0;
           }
@@ -987,7 +990,8 @@ template <
     bool USE_PDL,
     bool PassThroughDeviceLocs = false,
     bool LateBoundHostBase = false,
-    int WORKSPACE_CAPACITY = NUM_STEPS * NUM_TOP_K>
+    int WORKSPACE_CAPACITY = NUM_STEPS * NUM_TOP_K,
+    bool HostLocsIsInt32 = false>
 void load_cache_to_device_buffer_spec(
     tvm::ffi::TensorView top_k_tokens,
     tvm::ffi::TensorView device_buffer_tokens,
@@ -1109,6 +1113,12 @@ void load_cache_to_device_buffer_spec(
   TensorMatcher({bs * NUM_STEPS}).with_dtype<int32_t>().with_device(cuda_device).verify(seq_lens);
   const auto device = cuda_device.unwrap();
 
+  using HostLocT = std::conditional_t<HostLocsIsInt32, int32_t, int64_t>;
+  const auto host_loc_dtype = host_cache_locs.dtype();
+  RuntimeCheck(
+      host_loc_dtype.code == kDLInt && host_loc_dtype.bits == (HostLocsIsInt32 ? 32 : 64),
+      "load_cache_to_device_buffer_spec: host_cache_locs dtype mismatch.");
+
   const uint32_t tiles = static_cast<uint32_t>((total_occurrences + BLOCK_SIZE - 1) / BLOCK_SIZE);
   LaunchKernel(dim3(static_cast<uint32_t>(bs), tiles), BLOCK_SIZE, device)(
       load_cache_to_device_buffer_spec_gather_kernel<
@@ -1120,10 +1130,11 @@ void load_cache_to_device_buffer_spec(
           RecordMissPlan,
           PassThroughDeviceLocs,
           LateBoundHostBase,
-          WORKSPACE_CAPACITY>,
+          WORKSPACE_CAPACITY,
+          HostLocT>,
       static_cast<const int32_t*>(top_k_tokens.data_ptr()),
       static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
-      static_cast<const int64_t*>(host_cache_locs.data_ptr()),
+      static_cast<const HostLocT*>(host_cache_locs.data_ptr()),
       static_cast<int32_t*>(device_buffer_locs.data_ptr()),
       host_cache_k.data_ptr(),
       device_buffer_k.data_ptr(),
@@ -1156,12 +1167,13 @@ void load_cache_to_device_buffer_spec(
               RecordMissPlan,
               USE_PDL,
               LateBoundHostBase,
-              WORKSPACE_CAPACITY>,
+              WORKSPACE_CAPACITY,
+              HostLocT>,
           static_cast<const int32_t*>(top_k_tokens.data_ptr()),
           static_cast<int32_t*>(top_k_device_locs.data_ptr()),
           static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
           static_cast<int32_t*>(device_buffer_locs.data_ptr()),
-          static_cast<const int64_t*>(host_cache_locs.data_ptr()),
+          static_cast<const HostLocT*>(host_cache_locs.data_ptr()),
           host_cache_k.data_ptr(),
           device_buffer_k.data_ptr(),
           static_cast<const int64_t*>(req_pool_indices.data_ptr()),

@@ -51,6 +51,10 @@ def topk_candidates(
     out: torch.Tensor,
     *,
     out_offsets: Optional[torch.Tensor] = None,
+    overflow: Optional[torch.Tensor] = None,
+    any_overflow: Optional[torch.Tensor] = None,
+    bad_rows: Optional[torch.Tensor] = None,
+    bad_count: Optional[torch.Tensor] = None,
 ) -> None:
     """``scores`` fp32 or bf16 ``[rows, cap]`` and ``indices`` int32
     ``[rows, cap]`` (only the first ``min(count[row], cap)`` entries are read: an overflowing row is clipped), ``thr``
@@ -61,4 +65,18 @@ def topk_candidates(
     ``out_offsets[row]`` is added to every emitted index. bf16 slabs need
     ``cap`` in [4096, 12288], a multiple of 8."""
     module = _jit_topk_candidates_module(out.shape[1], scores.dtype)
-    module.run(scores, indices, count, thr, out_offsets, out)
+    if scores.dtype == torch.float32:
+        module.run(
+            scores,
+            indices,
+            count,
+            thr,
+            out_offsets,
+            out,
+            overflow,
+            any_overflow,
+            bad_rows,
+            bad_count,
+        )
+    else:
+        module.run(scores, indices, count, thr, out_offsets, out)

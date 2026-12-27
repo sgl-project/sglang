@@ -204,6 +204,7 @@ def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
     "PixtralForConditionalGeneration",
     "GlmMoeDsaForCausalLM",
     "Glm5NextForConditionalGeneration",
+    "GlmLoopForConditionalGeneration",
     "HYV4ForCausalLM",
     "HYV4ForCausalLMNextN",
     "HYV4VLForConditionalGeneration",
@@ -301,15 +302,20 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                 # Interleave can shard attention heads within each CP rank.
                 # Keep an explicit CP width; default to attention TP1 as before.
                 # Zigzag still requires attention TP1.
+                cp_strategy = cfg.cp_strategy or (
+                    "interleave"
+                    if model_arch == "GlmLoopForConditionalGeneration"
+                    else None
+                )
                 attn_cp_size = (
                     cfg.attn_cp_size
-                    if cfg.cp_strategy == "interleave" and cfg.attn_cp_size > 1
+                    if cp_strategy == "interleave" and cfg.attn_cp_size > 1
                     else cfg.tp_size // cfg.attn_dp_size
                 )
                 overrides["attn_cp_size"] = attn_cp_size
                 logger.warning(
                     "Enabled DSA context parallel: "
-                    f"strategy={cfg.cp_strategy}, attn_dp_size={cfg.attn_dp_size}, "
+                    f"strategy={cp_strategy}, attn_dp_size={cfg.attn_dp_size}, "
                     f"moe_dense_tp_size={overrides.get('moe_dense_tp_size', cfg.moe_dense_tp_size)}, "
                     f"ep_size={overrides.get('ep_size', cfg.ep_size)}, tp_size={cfg.tp_size}, "
                     f"attn_cp_size={attn_cp_size}, "

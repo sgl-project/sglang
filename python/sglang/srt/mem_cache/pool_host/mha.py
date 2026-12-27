@@ -396,8 +396,10 @@ class MHATokenToKVPoolHost(HostKVCache):
     def get_hybrid_pool_buffer(self):
         # Expose the host tensors required for zero-copy I/O registration.
         if self.layout == "page_unified":
-            return [self.kv_buffer]
-        return [self.k_buffer, self.v_buffer]
+            buffers = [self.kv_buffer]
+        else:
+            buffers = [self.k_buffer, self.v_buffer]
+        return [buf for buf in buffers if buf is not None and buf.numel() > 0]
 
     def get_ksize_per_token(self):
         return self.get_size_per_token() // 2
@@ -466,7 +468,10 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.staging_v_buffer = None
         self.staging_buffer = None
         self.can_use_write_back_jit = False
-        if not current_platform.capabilities.hicache_device_kernels:
+        if (
+            not current_platform.capabilities.hicache_device_kernels
+            or self.layer_num == 0
+        ):
             return
         if self.layout == "page_unified":
             self._require_packed_device_rows("page_unified staged write-back")
@@ -566,6 +571,8 @@ class MHATokenToKVPoolHost(HostKVCache):
         *,
         is_draft: bool = False,
     ):
+        if getattr(self, "layer_num", None) == 0:
+            return
         if not is_draft and not 0 <= layer_id < self.target_layer_num:
             return
         host_layer_id = layer_id
@@ -732,6 +739,8 @@ class MHATokenToKVPoolHost(HostKVCache):
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
+        if getattr(self, "layer_num", None) == 0:
+            return
         if io_backend == "kernel_ascend":
             # NPU pools use contiguous multi-layer tensors and intentionally do
             # not build the CUDA-style k_data_ptrs/v_data_ptrs arrays.
@@ -1675,6 +1684,8 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
         *,
         is_draft: bool = False,
     ):
+        if getattr(self, "layer_num", None) == 0:
+            return
         if not is_draft and not 0 <= layer_id < self.target_layer_num:
             return
         host_layer_id = layer_id
@@ -1739,6 +1750,8 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
+        if getattr(self, "layer_num", None) == 0:
+            return
         device_k_data_ptrs = self.device_k_data_ptrs
         device_v_data_ptrs = self.device_v_data_ptrs
         device_k_buffers = self.device_k_buffers

@@ -28,12 +28,14 @@ import torch.distributed as dist
 import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once, get_ci_test_range
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+    MultimemAllGatherer,
     all_gather_inner,
     create_state,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
+from sglang.test.test_utils import publish_build_topology
 
 register_cuda_ci(est_time=39, stage="extra-b", runner_config="8-gpu-h200")
 # Nightly is not redundant here: it sets SGLANG_JIT_KERNEL_RUN_FULL_TESTS=1 to expand get_ci_test_range sweeps.
@@ -71,6 +73,7 @@ def _init_cpu_group_once() -> dist.ProcessGroup:
         local_rank=local_rank,
         backend="nccl",
     )
+    publish_build_topology(tp_size=world_size, world_rank=int(os.environ["RANK"]))
     get_parallel().override_permanently(world_group=ps._WORLD)
     atexit.register(dist.destroy_process_group)
     logging.disable(logging.INFO)
@@ -161,6 +164,107 @@ def test_symm_mem_all_gather(
         out = gather(x)
         # Pure copy gather: exact bitwise equality.
         torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("skip_entry_sync", [False, True])
+@torch.inference_mode()
+def test_wrapped_gather_preserves_bits_and_reuses_storage(dtype, skip_entry_sync):
+    """The multicast buffer copies every payload bit and remains stable across calls."""
+    nccl_group = _init_nccl_group_once()
+    state = _init_state_once()
+    if state.symm_mem_hdl.multicast_ptr == 0:
+        pytest.skip(f"multimem multicast unavailable for world_size={state.world_size}")
+
+    rows, hidden = 4, 154880
+    width = hidden // state.world_size
+    integer_dtype = torch.int32 if dtype == torch.float32 else torch.int16
+    bit_width = 32 if dtype == torch.float32 else 16
+    special = (
+        [0, -(2**31), 1, 2139095040, -8388608, 2143289345, 2143289351]
+        if dtype == torch.float32
+        else [0, -(2**15), 1, 32640, -128, 32705, 32711]
+    )
+    device = state.device
+
+    def payload(iteration):
+        generator = torch.Generator(device=device).manual_seed(
+            29 + state.rank_in_group + iteration * 97
+        )
+        raw = torch.randint(
+            -(2 ** (bit_width - 1)),
+            2 ** (bit_width - 1),
+            (rows, width),
+            generator=generator,
+            dtype=integer_dtype,
+            device=device,
+        )
+        raw[0, : len(special)] = torch.tensor(
+            special, dtype=integer_dtype, device=device
+        )
+        return raw.view(dtype)
+
+    def check(actual, expected):
+        assert actual.dtype == expected.dtype == dtype
+        assert torch.equal(
+            actual.contiguous().view(integer_dtype),
+            expected.contiguous().view(integer_dtype),
+        )
+
+    with get_parallel().override(tp_group=ps._WORLD):
+        gatherer = MultimemAllGatherer(
+            max_tokens=rows,
+            skip_entry_sync=skip_entry_sync,
+            allow_fp32_views=True,
+        )
+        x = payload(0)
+        expected = _nccl_all_gather(x, nccl_group, state.world_size)
+        first = gatherer(x)
+        check(first, expected)
+        expected = _nccl_all_gather(x, nccl_group, state.world_size)
+        second = gatherer(x)
+        check(second, expected)
+        assert first.data_ptr() == second.data_ptr()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            captured = gatherer(x).clone()
+        for iteration in (1, 2):
+            x.copy_(payload(iteration))
+            expected = _nccl_all_gather(x, nccl_group, state.world_size)
+            graph.replay()
+            check(captured, expected)
+
+
+@torch.inference_mode()
+def test_fp32_gather_keeps_previous_outputs_by_default():
+    """A caller retaining FP32 logits must not see a later gather overwrite them."""
+    _init_nccl_group_once()
+    state = _init_state_once()
+    if state.symm_mem_hdl.multicast_ptr == 0:
+        pytest.skip(f"multimem multicast unavailable for world_size={state.world_size}")
+    rows, hidden = 4, 154880
+    width = hidden // state.world_size
+    x = torch.full(
+        (rows, width),
+        state.rank_in_group + 0.25,
+        dtype=torch.float32,
+        device=state.device,
+    )
+    expected = (
+        torch.arange(state.world_size, dtype=torch.float32, device=state.device)
+        .repeat_interleave(width)
+        .add_(0.25)
+        .expand(rows, -1)
+    )
+    with get_parallel().override(tp_group=ps._WORLD):
+        gatherer = MultimemAllGatherer(max_tokens=rows)
+        first = gatherer(x)
+        assert torch.equal(first, expected)
+        x.add_(16)
+        second = gatherer(x)
+        assert torch.equal(first, expected), "unconsumed FP32 output changed"
+        assert torch.equal(second, expected + 16)
 
 
 if __name__ == "__main__":

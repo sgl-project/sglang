@@ -109,6 +109,21 @@ class TestRegisterToBootstrap(CustomTestCase):
             [(dp, tp) for dp, tp, _, _, _ in schedulers],
         )
 
+    @patch("sglang.srt.disaggregation.common.conn.requests.put")
+    def test_rendezvous_host_used_only_for_multinode_prefill(self, mock_put):
+        mock_put.return_value.status_code = 200
+        for nnodes, rendezvous, expected in (
+            (1, "127.0.0.1", "192.0.2.2"),
+            (2, "192.0.2.1", "192.0.2.1"),
+        ):
+            with self.subTest(nnodes=nnodes), get_parallel().override(nnodes=nnodes):
+                mgr = self._make_manager(dist_init_addr=f"{rendezvous}:30030")
+                mgr.bootstrap_host = "192.0.2.2"
+                mgr.register_to_bootstrap()
+                self.assertEqual(
+                    mock_put.call_args.args[0], f"http://{expected}:8765/route"
+                )
+
     @patch("sglang.srt.disaggregation.common.conn.time")
     @patch("sglang.srt.disaggregation.common.conn.requests.put")
     def test_wildcard_host_0000_uses_ipv4_loopback(self, mock_put, mock_time):

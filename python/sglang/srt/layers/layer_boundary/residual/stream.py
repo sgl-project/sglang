@@ -101,12 +101,13 @@ class ResidualStream:
     selection live on the bound stage, not on tensor values.
     """
 
-    __slots__ = ("residual", "pending", "transport")
+    __slots__ = ("residual", "pending", "transport", "cp_gather_override")
 
     def __init__(self, residual=None):
         self.residual = residual
         self.pending = None
         self.transport = None
+        self.cp_gather_override = None
 
     @classmethod
     def from_handoff(cls, hidden, residual, update):

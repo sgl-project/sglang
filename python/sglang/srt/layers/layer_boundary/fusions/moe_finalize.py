@@ -9,6 +9,16 @@ import torch
 from sglang.srt.layers.layer_boundary.output import DeferredFinalize
 
 
+class SharedExpertAdd(DeferredFinalize, frozen=True):
+    """A MoE output whose shared-expert contribution is not added yet."""
+
+    routed_output: torch.Tensor
+    shared_output: torch.Tensor
+
+    def complete(self) -> torch.Tensor:
+        return self.routed_output.add_(self.shared_output)
+
+
 class MoeDeferredFinalize(DeferredFinalize, frozen=True):
     """Unfinalized routed output plus the separately gated shared contribution.
     The next layer's fused finalize + AR + add + norm takes it; ``finish`` is
@@ -20,6 +30,7 @@ class MoeDeferredFinalize(DeferredFinalize, frozen=True):
     gated_shared_output: torch.Tensor | None
     m: int
     finish: Callable[[], torch.Tensor]
+    prefetch_metadata: bool = False
 
     def complete(self) -> torch.Tensor:
         return self.finish()
@@ -53,5 +64,8 @@ class MoeDeferredFinalize(DeferredFinalize, frozen=True):
                 finalize_flashinfer_trtllm_deferred_output(
                     deferred_output, gated_shared_output
                 )
+            ),
+            prefetch_metadata=bool(
+                getattr(deferred_output, "prefetch_metadata", False)
             ),
         )

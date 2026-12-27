@@ -47,18 +47,26 @@ def is_fp4_indexer_supported() -> bool:
     return torch.cuda.get_device_capability()[0] == 10
 
 
-# Blocks are scheduled dynamically from a [1] int32 counter that each launch leaves zeroed. One per process: launches
-# sharing it must not overlap (indexer calls on two streams at once).
+# Blocks are scheduled dynamically from a [1] int32 counter that each launch leaves zeroed. Cached per device:
+# launches on the same device must not overlap (indexer calls on two streams at once).
 # TODO(DarkSharpness): borrow it from a per-stream zero allocator;
 # a kernel that leaves its scratch zero can share it.
-_SCHED_WORKSPACE: Optional[torch.Tensor] = None
+_SCHED_WORKSPACE: dict[int, torch.Tensor] = {}
+
+
+def _device_index(device: torch.device) -> int:
+    if device.index is not None:
+        return device.index
+    return torch.cuda.current_device() if device.type == "cuda" else -1
 
 
 def _sched_workspace(device: torch.device) -> torch.Tensor:
-    global _SCHED_WORKSPACE
-    if _SCHED_WORKSPACE is None:
-        _SCHED_WORKSPACE = torch.zeros((1,), dtype=torch.int32, device=device)
-    return _SCHED_WORKSPACE
+    dev_idx = _device_index(device)
+    buf = _SCHED_WORKSPACE.get(dev_idx)
+    if buf is None:
+        buf = torch.zeros((1,), dtype=torch.int32, device=device)
+        _SCHED_WORKSPACE[dev_idx] = buf
+    return buf
 
 
 @cache_once

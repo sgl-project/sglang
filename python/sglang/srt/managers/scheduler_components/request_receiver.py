@@ -37,7 +37,6 @@ from sglang.srt.managers.scheduler_components.request_frame import (
     RequestHeader,
     broadcast_req_frame,
     is_shard_leader,
-    pp_peer_rank,
     pp_recv_req_frame,
     pp_send_req_frame,
     req_broadcast_groups,
@@ -51,6 +50,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_parallel,
     is_control_broadcast_local,
+    stage_first_rank,
     uses_multimodal_ipc,
 )
 from sglang.srt.utils import broadcast_pyobj
@@ -118,7 +118,7 @@ class SchedulerRequestReceiver:
         return pp_send_req_frame(
             reqs,
             header,
-            dst=pp_peer_rank(parallel, stage_delta=1),
+            dst=_pp_peer_rank(parallel, stage_delta=1),
             group=parallel.world_group.cpu_group,
             # PP relay re-encodes decoded requests, so it cannot use PreparedRequestBatchWire.
             codec=RequestBatchWire if self.use_multimodal_ipc else pickle,
@@ -192,7 +192,7 @@ class SchedulerRequestReceiver:
             return None, EMPTY_HEADER
         if parallel.pp_rank != 0:
             return pp_recv_req_frame(
-                src=pp_peer_rank(parallel, stage_delta=-1),
+                src=_pp_peer_rank(parallel, stage_delta=-1),
                 group=parallel.world_group.cpu_group,
                 codec=self.batch_wire,
             )
@@ -286,6 +286,14 @@ class SchedulerRequestReceiver:
                 )
         self.last_header = header
         return recv_reqs
+
+
+def _pp_peer_rank(parallel, *, stage_delta: int) -> int:
+    dp_offset = parallel.attn_dp_rank * parallel.attn_cp_size * parallel.attn_tp_size
+    return (
+        stage_first_rank(parallel, (parallel.pp_rank + stage_delta) % parallel.pp_size)
+        + dp_offset
+    )
 
 
 def _split_work_and_control_reqs(recv_reqs: List) -> tuple[List, List]:

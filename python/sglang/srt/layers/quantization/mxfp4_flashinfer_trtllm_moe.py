@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
@@ -608,10 +609,14 @@ def maybe_fuse_routed_scale_and_shared_add(
 # the TP group's symmetric workspace.
 
 _fused_all_reduce_lease = None
-_fused_all_reduce_registered = False
 
 
-def register_fused_all_reduce_comm(*, max_push_size: Optional[int] = None) -> None:
+def register_fused_all_reduce_comm(
+    *,
+    max_push_size: Optional[int] = None,
+    max_push_blocks: Optional[int] = None,
+    multinode_two_shot_min_tokens: Optional[int] = None,
+) -> None:
     """Declare the push slots the fusion kernels stage through on the TP group's
     symmetric workspace, once per process: ``max_push_size`` bytes per slot, or
     the TP custom all-reduce's slot. Must run before the workspace is finalized;
@@ -638,6 +643,24 @@ def register_fused_all_reduce_comm(*, max_push_size: Optional[int] = None) -> No
             "Fused MoE finalize: TP group cannot host a symmetric workspace; "
             "keeping the unfused finalize path",
         )
+        return
+    lease = _fused_all_reduce_lease
+    two_shot_min_tokens = (
+        multinode_two_shot_min_tokens
+        if multinode_two_shot_min_tokens is not None and lease.multinode
+        else None
+    )
+    ar_fusion.register_comm(
+        partial(lease.get_communicator, push_blocks=max_push_blocks),
+        world_size=lease.world_size,
+        two_shot_min_tokens=two_shot_min_tokens,
+    )
+
+
+def is_fused_all_reduce_multinode() -> bool:
+    """Whether the registered TP push plane spans multiple nodes."""
+    lease = _fused_all_reduce_lease
+    return bool(lease is not None and lease.multinode)
 
 
 def can_fuse_all_reduce(num_tokens: int, hidden_dim: int) -> bool:
@@ -647,13 +670,9 @@ def can_fuse_all_reduce(num_tokens: int, hidden_dim: int) -> bool:
 
     The deferred-finalize handle type carries its own numeric contract (every
     producer folds the routed scaling; no consumer rescales)."""
-    global _fused_all_reduce_registered
     lease = _fused_all_reduce_lease
     if lease is None or lease.world_size != get_parallel().tp_size:
         return False
-    if not _fused_all_reduce_registered:
-        ar_fusion.register_comm(lease.get_communicator, world_size=lease.world_size)
-        _fused_all_reduce_registered = True
     return num_tokens <= 384 and ar_fusion.fits_push_slot(
         lease.request.push_slot_bytes, num_tokens, hidden_dim
     )

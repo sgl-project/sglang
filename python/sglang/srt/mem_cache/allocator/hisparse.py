@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import weakref
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     HiSparseC4DevicePool,
@@ -258,6 +259,7 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         kvcache: HiSparseDSATokenToKVPool | MiniMaxSparseKVPool,
         need_sort: bool,
         host_to_device_ratio: int = 2,
+        logical_attn_allocator: Optional[BaseTokenToKVPoolAllocator] = None,
     ):
         self._kvcache = kvcache
         self._size_full = size * host_to_device_ratio
@@ -273,7 +275,9 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         paged_allocator_cls = (
             current_platform.get_paged_allocator_cls() or PagedTokenToKVPoolAllocator
         )
-        self.logical_attn_allocator = paged_allocator_cls(
+        # A caller-built logical allocator spans the same host-backed id space
+        # and may keep window sub-pools beside it.
+        self.logical_attn_allocator = logical_attn_allocator or paged_allocator_cls(
             self._size_full,
             self.page_size,
             self.dtype,
@@ -281,7 +285,9 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
             kvcache,
             need_sort,
         )
-        self._init_hisparse_device_side(kvcache, self._size_full, kvcache)
+        self._init_hisparse_device_side(
+            kvcache, self._size_full, self.get_hisparse_kvcache()
+        )
 
         self.free_pages = None
         self.release_pages = None
@@ -324,11 +330,13 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
             HybridLinearKVPool,
             MiniMaxSparseKVPool,
         )
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
         if isinstance(self._kvcache, MiniMaxSparseKVPool):
             return self._kvcache.main_pool
-        # A hybrid linear model keeps its DSA layers in a dense full pool.
-        if isinstance(self._kvcache, HybridLinearKVPool):
+        # A hybrid linear or sliding-window model keeps its DSA layers in a
+        # dense full pool.
+        if isinstance(self._kvcache, (HybridLinearKVPool, SWAKVPool)):
             return self._kvcache.full_kv_pool
         return self._kvcache
 
@@ -381,6 +389,170 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         assert (
             self.hisparse_attn_allocator.available_size()
             <= self.hisparse_attn_allocator.size
+        )
+
+
+class HiSparseSWATokenToKVPoolAllocator(HiSparseTokenToKVPoolAllocator):
+    """HiSparse over a full / sliding-window pool.
+
+    The full sub-pool's ids span the host-backed logical space, of which each
+    request keeps only a device buffer; the window sub-pool stays wholly on the
+    device behind ``logical_attn_allocator``'s window side.
+    """
+
+    @property
+    def has_window_pool(self) -> bool:
+        return True
+
+    def __init__(
+        self,
+        logical_attn_allocator: SWATokenToKVPoolAllocator,
+        *,
+        size: int,
+        host_to_device_ratio: int,
+    ):
+        assert logical_attn_allocator.size_full == size * host_to_device_ratio, (
+            "the logical full side must span the host-backed id space: "
+            f"{logical_attn_allocator.size_full} != {size} * {host_to_device_ratio}"
+        )
+        assert not logical_attn_allocator.swa_req_ring
+        super().__init__(
+            size,
+            page_size=logical_attn_allocator.page_size,
+            dtype=logical_attn_allocator.dtype,
+            device=logical_attn_allocator.device,
+            kvcache=logical_attn_allocator.get_kvcache(),
+            need_sort=logical_attn_allocator.need_sort,
+            host_to_device_ratio=host_to_device_ratio,
+            logical_attn_allocator=logical_attn_allocator,
+        )
+
+    @property
+    def size(self) -> int:
+        return self.logical_attn_allocator.size
+
+    @property
+    def size_swa(self) -> int:
+        return self.logical_attn_allocator.size_swa
+
+    @property
+    def swa_req_ring(self) -> bool:
+        return False
+
+    @property
+    def full_attn_allocator(self):
+        return self.logical_attn_allocator.full_attn_allocator
+
+    @property
+    def swa_attn_allocator(self):
+        return self.logical_attn_allocator.swa_attn_allocator
+
+    @property
+    def full_to_swa_index_mapping(self) -> torch.Tensor:
+        return self.logical_attn_allocator.full_to_swa_index_mapping
+
+    def debug_print(self) -> str:
+        return (
+            self.logical_attn_allocator.debug_print()
+            + f"#hisparse-available-size: {self.hisparse_attn_allocator.available_size()}, "
+        )
+
+    def full_available_size(self) -> int:
+        return min(
+            self.logical_attn_allocator.full_available_size(),
+            self.hisparse_attn_allocator.available_size(),
+        )
+
+    def owner_available_size(self) -> int:
+        """What the token pool can serve now: its full-attention side."""
+        return self.full_available_size()
+
+    def swa_available_size(self) -> int:
+        return self.logical_attn_allocator.swa_available_size()
+
+    def swa_capacity_and_available(self, *, full_capacity, swa_capacity):
+        return (
+            (full_capacity, self.full_available_size()),
+            (swa_capacity, self.swa_available_size()),
+        )
+
+    def create_prefill_budget(self, tree_cache, *, num_mixed_decode_tokens=0):
+        from sglang.srt.mem_cache.prefill_budget import SWAPrefillBudget
+
+        return SWAPrefillBudget(
+            self, tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens
+        )
+
+    def window_pool_names(self):
+        return self.logical_attn_allocator.window_pool_names()
+
+    def evict_to_free_tokens(self, tree_cache, num_tokens: int) -> None:
+        self.logical_attn_allocator.evict_to_free_tokens(tree_cache, num_tokens)
+
+    def id_spaces(self):
+        return self.logical_attn_allocator.id_spaces()
+
+    def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor):
+        return self.logical_attn_allocator.translate_loc_from_full_to_swa(kv_indices)
+
+    def translate_swa_indices_for_transfer(
+        self, kv_indices: torch.Tensor
+    ) -> torch.Tensor:
+        return self.logical_attn_allocator.translate_swa_indices_for_transfer(
+            kv_indices
+        )
+
+    def set_full_to_swa_mapping(
+        self, full_indices: torch.Tensor, swa_indices: torch.Tensor
+    ) -> None:
+        self.logical_attn_allocator.set_full_to_swa_mapping(full_indices, swa_indices)
+
+    def clear_full_to_swa_mapping(self, full_indices: torch.Tensor) -> None:
+        self.logical_attn_allocator.clear_full_to_swa_mapping(full_indices)
+
+    def alloc_extend_swa_tail(
+        self,
+        prefix_lens: torch.Tensor,
+        prefix_lens_cpu: torch.Tensor,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        last_loc: torch.Tensor,
+        extend_num_tokens: int,
+        swa_tail_len: int,
+    ):
+        """The direct-to-host receive: logical full ids for the whole extend and
+        window rows for its tail, with no device-buffer slots."""
+        return self.logical_attn_allocator.alloc_extend_swa_tail(
+            prefix_lens=prefix_lens,
+            prefix_lens_cpu=prefix_lens_cpu,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens_cpu,
+            last_loc=last_loc,
+            extend_num_tokens=extend_num_tokens,
+            swa_tail_len=swa_tail_len,
+        )
+
+    def free_swa(self, free_index: torch.Tensor):
+        self.logical_attn_allocator.free_swa(free_index)
+
+    def free_swa_segment(self, free_index: torch.Tensor, *, start_pos: int):
+        self.logical_attn_allocator.free_swa_segment(free_index, start_pos=start_pos)
+
+    def free_segment(self, free_index: torch.Tensor, *, start_pos: int):
+        if free_index.numel() == 0:
+            return
+        self.logical_attn_allocator.free_segment(free_index, start_pos=start_pos)
+        self.free_hisparse(free_index)
+
+    def free_full_segment(self, free_index: torch.Tensor, *, start_pos: int):
+        if free_index.numel() == 0:
+            return
+        self.logical_attn_allocator.free_full_segment(free_index, start_pos=start_pos)
+        self.free_hisparse(free_index)
+
+    def resize(self, config) -> None:
+        raise NotImplementedError(
+            "HiSparse sizes its pools at startup; post-capture resize is unsupported."
         )
 
 

@@ -174,5 +174,65 @@ def test_tiny_gemm_api(n, k):
     assert torch.equal(out, out2)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("m", [16, 32, 64, 96, 128])
+def test_tiny_gemm_router_up_to_128(m):
+    _skip_unsupported()
+    torch.manual_seed(123 + m)
+    n, k = 256, 6144
+    w = (torch.randn(n, k, device="cuda") / k**0.5).to(torch.bfloat16)
+    x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    out = tiny_gemm_bf16(x, w, out_dtype=torch.float32)
+    _check(out, x, w)
+
+
+def test_tiny_router_gemm_max_tokens_arch_gating(monkeypatch):
+    from types import SimpleNamespace
+
+    from sglang.kernels.jit.utils import cache_once
+    from sglang.kernels.ops.gemm import tiny_gemm
+
+    def _run_case(sm_version, arch_family, n, k, dtype=torch.bfloat16):
+        fake_cuda = (
+            None
+            if sm_version is None
+            else SimpleNamespace(sm_version=sm_version, major=sm_version // 10)
+        )
+        monkeypatch.setattr(
+            tiny_gemm,
+            "current_arch",
+            lambda: SimpleNamespace(cuda=fake_cuda, hip=None, num_sms=148),
+        )
+        monkeypatch.setattr(tiny_gemm, "_arch_family", lambda: arch_family)
+        monkeypatch.setattr(
+            tiny_gemm, "_mma_min_m", cache_once(tiny_gemm._mma_min_m.__wrapped__)
+        )
+        monkeypatch.setattr(
+            tiny_gemm,
+            "can_use_tiny_gemm",
+            cache_once(tiny_gemm.can_use_tiny_gemm.__wrapped__),
+        )
+        monkeypatch.setattr(
+            tiny_gemm,
+            "_simt_schedule",
+            cache_once(tiny_gemm._simt_schedule.__wrapped__),
+        )
+        return tiny_gemm.tiny_router_gemm_max_tokens(
+            num_experts=n, hidden_size=k, weight_dtype=dtype
+        )
+
+    assert _run_case(None, "hip", 256, 6144) == -1
+    assert _run_case(80, "other", 256, 6144) == -1
+    assert _run_case(90, "sm90", 256, 6144) == 16
+    assert _run_case(100, "sm100", 256, 6144) == 128
+    assert _run_case(103, "sm100", 256, 6144) == 128
+    assert _run_case(107, "sm100", 256, 6144) == 128
+    assert _run_case(120, "sm120", 256, 6144) == 16
+    # SIMT-only tuned shapes stay capped at 16 even on SM100+.
+    assert _run_case(103, "sm100", 144, 7168) == 16
+    assert _run_case(103, "sm100", 255, 6144) == 16
+    assert _run_case(103, "sm100", 256, 6144, dtype=torch.float32) == -1
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

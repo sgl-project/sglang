@@ -688,6 +688,23 @@ def _can_use_sparse_uno_tree_target_sampling(
     )
 
 
+_VERIFY_RENORM_CHUNK_ROWS = 384
+
+
+def _chunked_renorm_inplace(
+    probs: torch.Tensor,
+    params: torch.Tensor,
+    renorm_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    rows = probs.shape[0]
+    if not probs.is_cuda or rows <= _VERIFY_RENORM_CHUNK_ROWS:
+        return renorm_fn(probs, params)
+    for start in range(0, rows, _VERIFY_RENORM_CHUNK_ROWS):
+        end = min(start + _VERIFY_RENORM_CHUNK_ROWS, rows)
+        probs[start:end].copy_(renorm_fn(probs[start:end], params[start:end]))
+    return probs
+
+
 def _can_use_sparse_rejection_target_probs(
     max_top_k: Optional[int],
     sampling_info: SamplingBatchInfo,
@@ -755,21 +772,31 @@ def _apply_joint_top_k_top_p(
     draft_token_num: int,
     top_k_renorm_prob,
     top_p_renorm_prob,
+    *,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Apply top-p to the original distribution before top-k renormalization."""
     if sampling_info.facts.need_top_p:
-        probs = request_top_p_renorm(
-            probs,
-            torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
-            sampling_info,
-            top_p_renorm_prob,
+        top_ps = torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0)
+        has_filtered_rows = (
+            getattr(sampling_info, "request_filtered_rows", None) is not None
         )
+        if inplace and not has_filtered_rows:
+            probs = _chunked_renorm_inplace(probs, top_ps, top_p_renorm_prob)
+        else:
+            probs = request_top_p_renorm(
+                probs,
+                top_ps,
+                sampling_info,
+                top_p_renorm_prob,
+            )
         maybe_detect_nan(probs, "verify: target_probs after top_p_renorm")
     if sampling_info.facts.need_top_k:
-        probs = top_k_renorm_prob(
-            probs,
-            torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0),
-        )
+        top_ks = torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0)
+        if inplace:
+            probs = _chunked_renorm_inplace(probs, top_ks, top_k_renorm_prob)
+        else:
+            probs = top_k_renorm_prob(probs, top_ks)
         maybe_detect_nan(probs, "verify: target_probs after top_k_renorm")
     return probs
 
@@ -790,7 +817,9 @@ def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
     top_ks = [req.sampling_params.top_k for req in batch.reqs]
     if not top_ks or any(k <= 1 or k > _SPARSE_TOP_K_LIMIT for k in top_ks):
         return None
-    return max(top_ks)
+    # Bucket to two fixed supports so post-verify CUDA graphs reuse startup captures across top_k values.
+    max_k = max(top_ks)
+    return 64 if max_k <= 64 else _SPARSE_TOP_K_LIMIT
 
 
 def _sharded_tokens(
@@ -907,14 +936,6 @@ def eagle_sample(
         if logits_layout is not None and logits_layout.kind == "vocab"
         else None
     )
-    if vocab_shard is not None and not _sharded_sampling_applies(
-        verify_input=verify_input,
-        facts=sampling_info.facts,
-        return_logprob=batch.return_logprob,
-        has_local_keys=local_keys is not None,
-    ):
-        logits = logits_output.gather_vocab_shard()
-        vocab_shard = None
 
     return _tree_accept(
         verify_input=verify_input,
@@ -949,7 +970,7 @@ def _tree_accept(
     sparse_bonus_argmax: bool,
     local_keys: Optional[LocalKeysFn],
 ):
-    """A gather it still needs is published to ``logits_output``."""
+    """Publishes gathered full logits to ``logits_output`` when logprobs need them."""
     from sglang.srt.layers.dp_attention import (
         is_dp_attention_enabled,
     )
@@ -963,6 +984,23 @@ def _tree_accept(
 
     device = batch.device
     bs = len(batch.seq_lens)
+    needs_logits_after_sample = (
+        getattr(batch, "return_logprob", False)
+        or SIMULATE_ACC_LEN > 0
+        or simulated_acc_len is not None
+    )
+    owns_full_logits = False
+    if vocab_shard is not None and not _sharded_sampling_applies(
+        verify_input=verify_input,
+        facts=sampling_info.facts,
+        return_logprob=getattr(batch, "return_logprob", False),
+        has_local_keys=local_keys is not None,
+    ):
+        next_token_logits = logits_output.gather_vocab_shard()
+        vocab_shard = None
+        if not needs_logits_after_sample:
+            logits_output.replace_next_token_logits(None)
+            owns_full_logits = True
     predict_shape = list(next_token_logits.shape)[:-1]
     use_rejection_sampling = get_spec().speculative_use_rejection_sampling
     greedy = _verify_uses_greedy(
@@ -998,6 +1036,9 @@ def _tree_accept(
             # in its original order.
             next_token_logits = logits_output.gather_vocab_shard()
             vocab_shard = None
+            if not needs_logits_after_sample:
+                logits_output.replace_next_token_logits(None)
+                owns_full_logits = True
     # The generic fused chain acceptance writes every verify output itself.
     chain = _chain_accept_applies(
         verify_input=verify_input,
@@ -1177,12 +1218,24 @@ def _tree_accept(
                     sampling_info,
                     verify_input.draft_token_num,
                 )  # (bs * num_draft_tokens, vocab_size)
+                if not needs_logits_after_sample:
+                    next_token_logits = None
             else:
+                inplace_softmax_out = (
+                    next_token_logits
+                    if owns_full_logits
+                    and next_token_logits.dtype == torch.float32
+                    and next_token_logits.is_contiguous()
+                    else None
+                )
                 target_probs = sampling_softmax(
                     next_token_logits,
                     temperatures=sampling_info.temperatures,
                     rows_per_request=verify_input.draft_token_num,
+                    out=inplace_softmax_out,
                 )  # (bs * num_draft_tokens, vocab_size)
+                if not needs_logits_after_sample:
+                    next_token_logits = None
                 maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
                 target_probs = _apply_joint_top_k_top_p(
                     target_probs,
@@ -1190,6 +1243,7 @@ def _tree_accept(
                     verify_input.draft_token_num,
                     top_k_renorm_prob,
                     top_p_renorm_prob,
+                    inplace=True,
                 )
                 if sampling_info.facts.need_min_p:
                     target_probs = min_p_renorm_prob(
@@ -1209,7 +1263,7 @@ def _tree_accept(
             draft_probs = (
                 verify_input.draft_probs
                 if use_rejection_sampling
-                else torch.zeros_like(target_probs)
+                else (None if _is_cuda else torch.zeros_like(target_probs))
             )
             # Defense-in-depth behind the spec_hook startup allowlist: validate
             # the actual kernel inputs before the Triton kernel.

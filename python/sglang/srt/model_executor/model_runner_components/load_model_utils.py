@@ -102,18 +102,24 @@ def reserve_rope_cache_for_long_sequences(model, model_config):
     reserve_rope_cache_recursive(model)
 
 
+def _register_derived_weight_cache_guards(model) -> None:
+    for module in model.modules():
+        register = getattr(module, "_register_fused_shared_mxfp8_update_guard", None)
+        if register is not None:
+            register()
+
+
 def maybe_precompile_model_kernels_after_loading(model, device: str) -> None:
     precompile = getattr(model, "precompile_kernels_after_loading", None)
-    if precompile is None:
-        return
-
-    if device == "cuda":
-        current_platform.synchronize()
-        current_platform.empty_cache()
-    precompile()
-    if device == "cuda":
-        current_platform.synchronize()
-        current_platform.empty_cache()
+    if precompile is not None:
+        if device == "cuda":
+            current_platform.synchronize()
+            current_platform.empty_cache()
+        precompile()
+        if device == "cuda":
+            current_platform.synchronize()
+            current_platform.empty_cache()
+    _register_derived_weight_cache_guards(model)
 
 
 class LoadedModel(msgspec.Struct, frozen=True, kw_only=True):
