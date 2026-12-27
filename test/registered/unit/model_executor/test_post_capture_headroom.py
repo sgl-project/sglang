@@ -6,7 +6,6 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.managers.scheduler_components import post_capture_transient
-from sglang.srt.mem_cache.kv.storage import RankKVPools
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -106,15 +105,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
                 return_value=int(indexer_logits_gb * _GIB),
             ),
         ):
-            kv_pool_runtime.compute_post_capture_kv_resize(
-                runner,
-                kv_storage=SimpleNamespace(
-                    rank_pools=RankKVPools(
-                        target_kv_pool=pool,
-                        req_to_token_pools=(runner.req_to_token_pool,),
-                    )
-                ),
-            )
+            kv_pool_runtime.compute_post_capture_kv_resize(runner)
         args, _ = runner.kv_cache_configurator.config_from_budget.call_args
         return args[0]
 
@@ -281,7 +272,6 @@ class TestPostCaptureTransient(CustomTestCase):
         scheduler = SimpleNamespace(
             tp_worker=SimpleNamespace(model_runner=runner),
             draft_worker=object() if draft else None,
-            kv_storage=SimpleNamespace(rank_pools=RankKVPools(target_kv_pool=None)),
         )
         growth = {
             ("prefill", True): 3 * _GIB,
@@ -369,27 +359,15 @@ class TestSpeculativeStepBacking(CustomTestCase):
         draft = Mock(post_capture_active=True)
         eager = Mock(post_capture_active=False)
         scheduler = SimpleNamespace(
-            kv_storage=SimpleNamespace(
-                rank_pools=RankKVPools.from_runners(
-                    SimpleNamespace(token_to_kv_pool=target, req_to_token_pool=None),
-                    (
-                        SimpleNamespace(
-                            token_to_kv_pool=draft,
-                            owns_kv_pool=True,
-                            runner_ids=SimpleNamespace(is_fused_draft=False),
-                            kv_cache_configurator=SimpleNamespace(loc_space_scale=1),
-                            req_to_token_pool=None,
-                        ),
-                        SimpleNamespace(
-                            token_to_kv_pool=eager,
-                            owns_kv_pool=True,
-                            runner_ids=SimpleNamespace(is_fused_draft=False),
-                            kv_cache_configurator=SimpleNamespace(loc_space_scale=1),
-                            req_to_token_pool=None,
-                        ),
-                    ),
-                )
-            )
+            tp_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(token_to_kv_pool=target)
+            ),
+            draft_worker=SimpleNamespace(
+                draft_model_runners=lambda: [
+                    SimpleNamespace(token_to_kv_pool=draft),
+                    SimpleNamespace(token_to_kv_pool=eager),
+                ]
+            ),
         )
         with (
             patch.object(

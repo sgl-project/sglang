@@ -55,6 +55,17 @@ class BaseSpecWorker(ABC):
         return [(f"draft_{i}", runner) for i, runner in enumerate(runners)]
 
     @property
+    def primary_draft_kv_pool(self) -> Optional[object]:
+        for runner in self.draft_model_runners():
+            if not runner.owns_kv_pool:
+                continue
+            # A fused draft's KV lives in the target's unified arena, not a standalone pool.
+            if runner.runner_ids.is_fused_draft:
+                return None
+            return runner.token_to_kv_pool
+        return None
+
+    @property
     def target_worker(self) -> TpModelWorker:
         return self._target_worker
 

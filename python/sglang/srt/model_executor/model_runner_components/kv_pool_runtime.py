@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
-from typing import TYPE_CHECKING, Optional, Sequence
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
@@ -14,6 +14,7 @@ from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_static_budget_bytes
 from sglang.srt.mem_cache.kv_cache_configurator import mm_runtime_reservation_gb
+from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.runner_utils.pool import graph_pool_borrow_enabled
 from sglang.srt.platforms import current_platform
@@ -31,8 +32,6 @@ from sglang.srt.utils.device import get_available_gpu_memory, get_device_memory_
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
-    from sglang.srt.mem_cache.kv.storage import KVStorage
-    from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.server_args import ServerArgs
@@ -94,7 +93,20 @@ def _agreed_min(value: int) -> int:
     return agreed
 
 
-def finalize_post_capture_state(req_pools: Sequence, budget_bytes: int) -> int:
+def _post_capture_state_pools(model_runner: ModelRunner, draft_runners) -> list:
+    """Request pools whose mamba state is backed after capture, each once
+    (a draft head sharing the target's pool owns no separate state)."""
+    pools, seen = [], set()
+    for runner in (model_runner, *draft_runners):
+        req_pool = runner.req_to_token_pool
+        backing = getattr(req_pool, "mamba_backing", None)
+        if isinstance(backing, SlotStateVmmOwner) and id(backing) not in seen:
+            seen.add(id(backing))
+            pools.append(req_pool)
+    return pools
+
+
+def finalize_post_capture_state(req_pools: list, budget_bytes: int) -> int:
     """Split the post-capture budget between mamba state and the KV pool by
     ``mamba_full_memory_ratio`` (state : KV = r : 1), back the state slots and
     return their bytes. The state gets at least the slots the running requests
@@ -177,8 +189,7 @@ def scale_pool_config(config: MemoryPoolConfig, scale: int) -> MemoryPoolConfig:
 def compute_post_capture_kv_resize(
     model_runner: ModelRunner,
     *,
-    kv_storage: KVStorage | StaticKVStorage,
-    extra_canary_managers: Sequence = (),
+    draft_runners: tuple[ModelRunner, ...] = (),
 ) -> PostCaptureKVResize:
     """Resize the KV pool after capture and return the new sizes for the
     orchestrator to assign. Takes the live ModelRunner because it reads
@@ -285,9 +296,9 @@ def compute_post_capture_kv_resize(
     # Sequential target/draft forwards reuse workspace at unchanged capacities.
     canary_workspace_bytes = max(
         (
-            manager.per_forward_workspace_bytes()
-            for manager in (model_runner.canary_manager, *extra_canary_managers)
-            if manager is not None
+            runner.canary_manager.per_forward_workspace_bytes()
+            for runner in (model_runner, *draft_runners)
+            if runner.canary_manager is not None
         ),
         default=0,
     )
@@ -300,9 +311,19 @@ def compute_post_capture_kv_resize(
         )
     # Drafts take the target's token count; the target cell already charges their
     # bytes. A draft that aliases the target pool is finalized once, as the target.
-    rank_pools = kv_storage.rank_pools
-    draft_pools = rank_pools.post_capture_draft_pools
-    state_pools = rank_pools.post_capture_state_req_pools()
+    owners = {id(pool.backing_owner)}
+    draft_pools = []
+    for runner in draft_runners:
+        draft_pool = runner.token_to_kv_pool
+        if draft_pool is None or not draft_pool.post_capture_active:
+            continue
+        owner_id = id(draft_pool.backing_owner)
+        if owner_id not in owners:
+            owners.add(owner_id)
+            draft_pools.append(
+                (draft_pool, runner.kv_cache_configurator.loc_space_scale)
+            )
+    state_pools = _post_capture_state_pools(model_runner, draft_runners)
     budget_bytes = (
         int(max(0.0, free_gb - headroom_gb - mm_reservation_gb) * (1 << 30))
         + pool.post_capture_backed_bytes
@@ -324,6 +345,11 @@ def compute_post_capture_kv_resize(
         draft_pool.finalize_backing(scale_pool_config(config, loc_scale))
     model_runner.token_to_kv_pool_allocator.resize(config)
     model_runner.req_to_token_pool.reset_aux_cache_allocator()
+    # Local import: the binding imports model_runner, which imports this module.
+    from sglang.srt.kernel_plugins.nvidia.binding import refresh_megakernel_pool_view
+
+    for runner in (model_runner, *draft_runners):
+        refresh_megakernel_pool_view(getattr(runner, "model", None))
     if canary_workspace_bytes:
         logger.info(
             "Post-capture KV sizing: KV-canary per-forward workspace %.2f GB",

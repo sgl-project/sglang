@@ -54,10 +54,26 @@ class _ProbeTreeCache(SimpleNamespace):
         pass
 
 
+def _all_runners(scheduler: Scheduler) -> list:
+    runners = [scheduler.tp_worker.model_runner]
+    if scheduler.draft_worker is not None:
+        runners.extend(scheduler.draft_worker.draft_model_runners())
+    return runners
+
+
+def _post_capture_kv_pools(runners) -> list:
+    pools = {}
+    for runner in runners:
+        pool = runner.token_to_kv_pool
+        if pool is not None and pool.post_capture_active:
+            pools.setdefault(id(pool.backing_owner), pool)
+    return list(pools.values())
+
+
 @contextmanager
-def _backed_prefix_ctx(pools, num_tokens: int):
+def _backed_prefix_ctx(runners, num_tokens: int):
     with ExitStack() as stack:
-        for pool in pools:
+        for pool in _post_capture_kv_pools(runners):
             stack.enter_context(pool.backed_prefix_view(num_tokens))
         yield
 
@@ -76,11 +92,16 @@ def _back_used_slots(
         new_pages = len(batch.reqs) * -(-ahead // page_size)
     rows = batch.req_to_token_pool.req_to_token[batch.req_pool_indices]
     num_tokens = int(rows.max()) + 1 + (new_pages + 1) * page_size
-    rank_pools = scheduler.kv_storage.rank_pools
-    for pool in rank_pools.post_capture_kv_pools():
+    runners = _all_runners(scheduler)
+    for pool in _post_capture_kv_pools(runners):
         pool.ensure_backed_tokens(num_tokens)
-    for req_pool in rank_pools.post_capture_state_req_pools():
-        backing = req_pool.mamba_backing
+    seen_backings = set()
+    for runner in runners:
+        req_pool = getattr(runner, "req_to_token_pool", None)
+        backing = getattr(req_pool, "mamba_backing", None)
+        if backing is None or id(backing) in seen_backings:
+            continue
+        seen_backings.add(id(backing))
         max_slot = 0
         mapping = getattr(req_pool, "req_index_to_mamba_index_mapping", None)
         if mapping is not None and len(batch.req_pool_indices) > 0:
@@ -107,9 +128,7 @@ def _backed_slots_ctx(
     scheduler: Scheduler, batch: ScheduleBatch, decode_step: bool = False
 ):
     num_tokens = _back_used_slots(scheduler, batch, decode_step=decode_step)
-    with _backed_prefix_ctx(
-        scheduler.kv_storage.rank_pools.post_capture_kv_pools(), num_tokens
-    ):
+    with _backed_prefix_ctx(_all_runners(scheduler), num_tokens):
         yield
 
 
@@ -245,14 +264,8 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
         if isinstance(decode_runner, DecodeCudaGraphRunner)
         else None
     )
-    target_pool = scheduler.kv_storage.rank_pools.target_kv_pool
-    target_pools = (
-        (target_pool,)
-        if target_pool is not None and target_pool.post_capture_active
-        else ()
-    )
-    page_size = 1 if target_pool is None else target_pool.page_size
-    with _backed_prefix_ctx(target_pools, page_size):
+    page_size = getattr(getattr(model_runner, "token_to_kv_pool", None), "page_size", 1)
+    with _backed_prefix_ctx((model_runner,), page_size):
         prefill = _peak_growth(
             lambda: model_runner.replay_post_capture_shape("prefill")
         )
@@ -266,7 +279,7 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
         # the 1-token-extend view: grammar, logprobs, speculative decoding, a2a
         # MoE, SSM state) makes every rank run that step eagerly, so the eager
         # chunk is a served shape too.
-        with _backed_prefix_ctx(target_pools, page_size):
+        with _backed_prefix_ctx((model_runner,), page_size):
             eager_prefill = _peak_growth(
                 lambda: model_runner.replay_post_capture_shape(
                     "prefill", replay_graph=False

@@ -1407,12 +1407,8 @@ class ModelRunner:
                 size,
             )
 
-    def post_capture_resize_kv_pool(self, *, kv_storage, extra_canary_managers=()):
-        resize = compute_post_capture_kv_resize(
-            self,
-            kv_storage=kv_storage,
-            extra_canary_managers=extra_canary_managers,
-        )
+    def post_capture_resize_kv_pool(self, *, draft_runners=()):
+        resize = compute_post_capture_kv_resize(self, draft_runners=draft_runners)
         self.max_total_num_tokens = resize.max_total_num_tokens
         if self.is_hybrid_swa:
             self.full_max_total_num_tokens = resize.full_max_total_num_tokens

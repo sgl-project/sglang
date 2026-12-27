@@ -139,7 +139,6 @@ class SchedulerWeightUpdaterManager:
     memory_saver_adapter: Any
     flush_cache: Callable[..., bool]
     is_fully_idle: Callable[..., bool]
-    kv_storage: Optional[Any] = None
     scheduler: Optional[Any] = None
     metrics_collector: Optional[Any] = None
     offload_tags: set = field(default_factory=set)
@@ -654,8 +653,8 @@ class SchedulerWeightUpdaterManager:
                 # CUDA graph padding uses row zero, so restore it to zero
                 # after resuming the unbacked KV allocation.
                 with torch.inference_mode():
-                    for req_pool in self.kv_storage.rank_pools.req_to_token_pools:
-                        req_pool.req_to_token[0].zero_()
+                    for _, runner in self._select_runners():
+                        runner.req_to_token_pool.req_to_token[0].zero_()
             scheduler = self.scheduler
             if scheduler is not None:
                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
