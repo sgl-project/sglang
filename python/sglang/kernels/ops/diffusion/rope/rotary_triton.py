@@ -24,18 +24,25 @@ def _rotary_embedding_kernel(
     num_heads,
     head_size,
     num_tokens,
-    stride_out_bt,
-    stride_out_head,
-    stride_x_bt,
-    stride_x_head,
+    stride_xb,
+    stride_xs,
+    stride_xh,
+    stride_xd,
+    stride_ob,
+    stride_os,
+    stride_oh,
+    stride_od,
     stride_cos_row,
+    stride_cos_dim,
     stride_sin_row,
+    stride_sin_dim,
     BLOCK_HEADS: tl.constexpr,
     BLOCK_HS_HALF: tl.constexpr,
 ):
     bt_idx = tl.program_id(0)
     head_block_idx = tl.program_id(1)
-    token_idx = bt_idx % num_tokens
+    batch_idx = (bt_idx // num_tokens).to(tl.int64)
+    token_idx = (bt_idx % num_tokens).to(tl.int64)
 
     cos_row_ptr = cos_ptr + token_idx * stride_cos_row
     sin_row_ptr = sin_ptr + token_idx * stride_sin_row
@@ -43,9 +50,17 @@ def _rotary_embedding_kernel(
     head_mask = head_offsets < num_heads
 
     head_size_half = head_size // 2
-    x_row_ptrs = x_ptr + bt_idx * stride_x_bt + head_offsets[:, None] * stride_x_head
+    x_row_ptrs = (
+        x_ptr
+        + batch_idx * stride_xb
+        + token_idx * stride_xs
+        + head_offsets[:, None].to(tl.int64) * stride_xh
+    )
     output_row_ptrs = (
-        output_ptr + bt_idx * stride_out_bt + head_offsets[:, None] * stride_out_head
+        output_ptr
+        + batch_idx * stride_ob
+        + token_idx * stride_os
+        + head_offsets[:, None].to(tl.int64) * stride_oh
     )
 
     for block_start in range(0, head_size_half, BLOCK_HS_HALF):
@@ -53,11 +68,19 @@ def _rotary_embedding_kernel(
         half_mask = offsets_half < head_size_half
         mask = head_mask[:, None] & half_mask[None, :]
 
-        cos_vals = tl.load(cos_row_ptr + offsets_half, mask=half_mask, other=0.0)
-        sin_vals = tl.load(sin_row_ptr + offsets_half, mask=half_mask, other=0.0)
+        cos_vals = tl.load(
+            cos_row_ptr + offsets_half * stride_cos_dim, mask=half_mask, other=0.0
+        )
+        sin_vals = tl.load(
+            sin_row_ptr + offsets_half * stride_sin_dim, mask=half_mask, other=0.0
+        )
 
-        offsets_x1 = 2 * offsets_half
-        offsets_x2 = 2 * offsets_half + 1
+        # GPT-J / interleaved pair rotation, matching apply_rotary_embedding_native.
+        # ``interleaved`` only selects how the host prepares cos/sin tables.
+        offsets_x1 = (2 * offsets_half).to(tl.int64) * stride_xd
+        offsets_x2 = (2 * offsets_half + 1).to(tl.int64) * stride_xd
+        offsets_o1 = (2 * offsets_half).to(tl.int64) * stride_od
+        offsets_o2 = (2 * offsets_half + 1).to(tl.int64) * stride_od
 
         x1_vals = tl.load(x_row_ptrs + offsets_x1[None, :], mask=mask, other=0.0)
         x2_vals = tl.load(x_row_ptrs + offsets_x2[None, :], mask=mask, other=0.0)
@@ -70,15 +93,49 @@ def _rotary_embedding_kernel(
         o2_vals = tl.fma(x1_fp32, sin_fp32, x2_fp32 * cos_fp32)
 
         tl.store(
-            output_row_ptrs + offsets_x1[None, :],
+            output_row_ptrs + offsets_o1[None, :],
             o1_vals.to(x1_vals.dtype),
             mask=mask,
         )
         tl.store(
-            output_row_ptrs + offsets_x2[None, :],
+            output_row_ptrs + offsets_o2[None, :],
             o2_vals.to(x2_vals.dtype),
             mask=mask,
         )
+
+
+def _token_head_layout(t: torch.Tensor):
+    """Return (bsz, tokens, heads, dim, stride_b, stride_s, stride_h, stride_d)."""
+    if t.dim() == 4:
+        bsz, num_tokens, num_heads, head_size = t.shape
+        stride_b, stride_s, stride_h, stride_d = t.stride()
+        return (
+            bsz,
+            num_tokens,
+            num_heads,
+            head_size,
+            stride_b,
+            stride_s,
+            stride_h,
+            stride_d,
+        )
+    if t.dim() == 3:
+        num_tokens, num_heads, head_size = t.shape
+        stride_s, stride_h, stride_d = t.stride()
+        return 1, num_tokens, num_heads, head_size, 0, stride_s, stride_h, stride_d
+    raise ValueError(
+        "apply_rotary_embedding expects [tokens, heads, dim] or "
+        f"[batch, tokens, heads, dim], got shape {tuple(t.shape)}"
+    )
+
+
+def _freq_row_strides(table: torch.Tensor) -> tuple[int, int]:
+    if table.dim() < 2:
+        raise ValueError(
+            "cos/sin must have a token axis and a frequency axis, "
+            f"got shape {tuple(table.shape)}"
+        )
+    return table.stride(-2), table.stride(-1)
 
 
 def apply_rotary_embedding(
@@ -86,40 +143,61 @@ def apply_rotary_embedding(
 ) -> torch.Tensor:
     output = torch.empty_like(x)
 
-    if x.dim() > 3:
-        bsz, num_tokens, num_heads, head_size = x.shape
-    else:
-        num_tokens, num_heads, head_size = x.shape
-        bsz = 1
+    (
+        bsz,
+        num_tokens,
+        num_heads,
+        head_size,
+        stride_xb,
+        stride_xs,
+        stride_xh,
+        stride_xd,
+    ) = _token_head_layout(x)
+    (
+        _,
+        _,
+        _,
+        _,
+        stride_ob,
+        stride_os,
+        stride_oh,
+        stride_od,
+    ) = _token_head_layout(output)
 
     assert head_size % 2 == 0, "head_size must be divisible by 2"
 
-    x_reshaped = x.view(bsz * num_tokens, num_heads, head_size)
-    output_reshaped = output.view(bsz * num_tokens, num_heads, head_size)
-
     if interleaved and cos.shape[-1] == head_size:
-        cos = cos[..., ::2].contiguous()
-        sin = sin[..., ::2].contiguous()
-    else:
-        cos = cos.contiguous()
-        sin = sin.contiguous()
+        cos = cos[..., ::2]
+        sin = sin[..., ::2]
+
+    stride_cos_row, stride_cos_dim = _freq_row_strides(cos)
+    stride_sin_row, stride_sin_dim = _freq_row_strides(sin)
+
+    if bsz == 0 or num_tokens == 0 or num_heads == 0:
+        return output
 
     _rotary_embedding_kernel[
         lambda META: (bsz * num_tokens, triton.cdiv(num_heads, META["BLOCK_HEADS"]))
     ](
-        output_reshaped,
-        x_reshaped,
+        output,
+        x,
         cos,
         sin,
         num_heads,
         head_size,
         num_tokens,
-        output_reshaped.stride(0),
-        output_reshaped.stride(1),
-        x_reshaped.stride(0),
-        x_reshaped.stride(1),
-        cos.stride(0),
-        sin.stride(0),
+        stride_xb,
+        stride_xs,
+        stride_xh,
+        stride_xd,
+        stride_ob,
+        stride_os,
+        stride_oh,
+        stride_od,
+        stride_cos_row,
+        stride_cos_dim,
+        stride_sin_row,
+        stride_sin_dim,
     )
 
     return output
