@@ -658,7 +658,7 @@ def _launch_conv_out_factored(
 
 def _set_conv3d_weight_layout(decoder: nn.Module, channels_last: bool) -> None:
     """Swap 5D Conv3d weights in-place between channels_last_3d and contiguous NCDHW."""
-    if getattr(decoder, "_sgl_hy15_is_cl3d", False) == channels_last:
+    if decoder._sgl_hy15_is_cl3d == channels_last:
         return
     mem_fmt = torch.channels_last_3d if channels_last else torch.contiguous_format
     for mod in decoder.modules():

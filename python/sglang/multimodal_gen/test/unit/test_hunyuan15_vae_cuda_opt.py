@@ -172,6 +172,9 @@ def test_full_decoder_exact_bit_identical_and_lossless_high_psnr(dtype, shape):
         ref_orig = vae.decoder(z).clone()
 
     maybe_optimize_hunyuan15_vae(vae)
+    gate = vae.decoder._sgl_gate
+    maybe_optimize_hunyuan15_vae(vae)
+    assert vae.decoder._sgl_gate is gate
 
     with torch.inference_mode():
         with use_vae_decode_quality(vae, "exact"):
@@ -245,22 +248,4 @@ def test_full_decoder_under_cuda_autocast_fp16(z_dtype):
     assert torch.equal(out_ex, ref)
     assert torch.equal(out_ex2, ref)
     assert out_lo.dtype == ref.dtype
-    assert _psnr(out_lo, ref) >= 65.0
-
-
-def test_maybe_optimize_is_idempotent():
-    vae = _make_tiny_hy15_vae()
-    z = torch.randn(1, 8, 2, 4, 4, device="cuda", dtype=torch.float16) * 0.25
-    with torch.inference_mode():
-        ref = vae.decoder(z).clone()
-    maybe_optimize_hunyuan15_vae(vae)
-    gate = vae.decoder._sgl_gate
-    maybe_optimize_hunyuan15_vae(vae)
-    assert vae.decoder._sgl_gate is gate
-    with torch.inference_mode():
-        with use_vae_decode_quality(vae, "exact"):
-            out_ex = vae.decoder(z).clone()
-        with use_vae_decode_quality(vae, "lossless"):
-            out_lo = vae.decoder(z).clone()
-    assert torch.equal(out_ex, ref)
     assert _psnr(out_lo, ref) >= 65.0
