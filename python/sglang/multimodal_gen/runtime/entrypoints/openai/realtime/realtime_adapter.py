@@ -11,6 +11,9 @@ from typing import TYPE_CHECKING, Any
 from fastapi import WebSocket
 
 from sglang.multimodal_gen.runtime.entrypoints.local_media import record_server_upload
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
+    save_image_to_path,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     RealtimeEvent,
     RealtimeVideoGenerationsRequest,
@@ -19,10 +22,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.realtime_output_a
     RawRGBRealtimeOutputAdapter,
     RealtimeFrameSendStats,
 )
-from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
-    build_sampling_params,
-    save_image_to_path,
-)
+from sglang.multimodal_gen.runtime.entrypoints.openai.utils import build_sampling_params
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     prepare_request,
 )
