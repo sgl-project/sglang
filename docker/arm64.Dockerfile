@@ -3,6 +3,9 @@ SHELL ["/bin/bash", "-c"]
 
 ARG SGLANG_REPO=https://github.com/sgl-project/sglang.git
 ARG VER_SGLANG=main
+# The image runs on other CPUs than the one that builds it, so target a fixed baseline instead of the host.
+# Pass --build-arg ARM64_MARCH=native to build for this machine only.
+ARG ARM64_MARCH=armv8.2-a+dotprod+fp16+bf16
 
 RUN apt-get update && \
     apt-get full-upgrade -y && \
@@ -43,7 +46,7 @@ RUN source $HOME/.local/bin/env && \
     uv pip install . && \
     cd sglang/kernels/aot && \
     cp pyproject_cpu.toml pyproject.toml && \
-    uv pip install .
+    CMAKE_ARGS="-DSGL_KERNEL_CPU_MARCH=${ARM64_MARCH}" uv pip install .
 
 RUN echo 'source /opt/.venv/bin/activate' >> /root/.bashrc
 

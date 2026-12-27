@@ -146,10 +146,14 @@ if(MY_ARCH_DIR STREQUAL "x86_64")
         add_compile_definitions(CPU_CAPABILITY_AMX_FP8)
     endif()
 else()
+    # native uses every extension of the build machine, such as SVE on Arm.
+    # Set a fixed value when the binary has to run on other CPUs.
+    set(SGL_KERNEL_CPU_MARCH "native" CACHE STRING "-march for non-x86 CPU builds")
+    message(STATUS "CPU kernels: -march=${SGL_KERNEL_CPU_MARCH}")
     add_compile_options(
         -O3
         -Wno-unknown-pragmas
-        -march=native
+        -march=${SGL_KERNEL_CPU_MARCH}
         -fopenmp
     )
 endif()
