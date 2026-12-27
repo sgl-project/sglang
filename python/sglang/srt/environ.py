@@ -2572,9 +2572,16 @@ class Envs:
     # decode kernel, all draft tokens of a sequence in one launch; changes the
     # softmax reduction order.
     SGLANG_OPT_INKLING2_VERIFY_REL_BIAS_KERNEL = EnvBool(False)
+    # Use length-dependent splits for global verify attention on gfx950; the split
+    # buffers are sized by the context length.
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV = EnvBool(False)
     # EP MoE combine sums each rank's own top-k rows per token, then all-reduces
     # the FP32 token sums.
     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)
+    # ROCm gfx95 Inkling2 NVFP4 and MXFP8 experts at EP8 on AITER's fused MoE: NVFP4
+    # experts are requantized to MXFP4 at load and activations MX-quantized per row,
+    # which changes numerics. False keeps SGLang's own ROCm experts path.
+    SGLANG_OPT_USE_INKLING2_AITER_MOE = EnvBool(True)
     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.
     SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS = EnvInt(64)

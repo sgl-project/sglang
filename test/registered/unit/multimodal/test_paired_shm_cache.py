@@ -478,10 +478,10 @@ class TestPairedShmFeatureCache(unittest.IsolatedAsyncioTestCase):
             ref = _feat(req)
             assert isinstance(ref, CachedShmFeatureRef)
             with patch.object(io_struct, "_USE_PICKLE_IPC", False):
-                req.wrap_pickle_fields()
+                req.encode_ipc_fields()
                 wire = io_struct.RequestBatchWire.dumps([req])
                 dec = io_struct.RequestBatchWire.loads(wire)[0]
-                dec.unwrap_pickle_fields()
+                dec.decode_ipc_fields()
             assert isinstance(_feat(dec), CachedShmFeatureRef)
             mm_utils.unwrap_shm_features(dec)
             assert torch.equal(_feat(dec), ct)

@@ -34,12 +34,10 @@ from sglang.srt.disaggregation.nixl.conn import (
     NixlKVManager,
     NixlKVReceiver,
     NixlKVSender,
-    _NixlPostError,
-    _require_posted,
 )
 from sglang.srt.disaggregation.nixl.peer_info import TransferInfo
 from sglang.srt.disaggregation.nixl.transport import (
-    NixlHandle,
+    NixlTransferError,
     Registration,
     _expand_runs,
 )
@@ -105,7 +103,7 @@ def _attach_agent(manager, agent):
     """Run the SCALA transport over a stub NIXL agent."""
     manager.agent = agent
     manager.transport = ScalaNixlTransport(agent=agent)
-    manager.transport.on_post = manager._track_source_read
+    manager.transport.on_uncertain_read = manager._track_source_read
     manager._staging_key_indices = itertools.count()
     manager._staging_keys = {}
     manager._peers = {}
@@ -155,13 +153,6 @@ def _page_peer(manager, rank):
             kv_layer_ids=[1, 3],
             num_slots=8,
         ),
-    )
-
-
-def _post_read(manager, xfer, post_msg):
-    """Post one transfer as the native send paths do."""
-    return _require_posted(
-        [manager.transport._post(xfer)], create_msg="create failed", post_msg=post_msg
     )
 
 
@@ -298,8 +289,10 @@ class TestScalaPD(CustomTestCase):
                 packed = manager._pack_dcp_rank_once(
                     None, dst_info, rows, packed_source_by_dcp_rank
                 )
-            handles = manager.send_kvcache_dcp(dst_info, plan, packed)
-            self.assertEqual([handle.xfer for handle in handles], ["read"])
+            manager.agent.check_xfer_state.reset_mock()
+            manager.send_kvcache_dcp(dst_info, plan, packed)
+            manager.agent.check_xfer_state.assert_called_once_with("read")
+            self.assertEqual(manager._source_reads.uncertain, [])
             descriptors = manager.agent.get_xfer_descs.call_args_list[-2].args[0]
             # Four alternating canonical rows must become ONE bulk descriptor.
             self.assertEqual(len(descriptors), 1)
@@ -338,14 +331,11 @@ class TestScalaPD(CustomTestCase):
             self.assertIsNone(
                 manager._pack_dcp_rank_once(None, empty_peer, none, empty_sources)
             )
-            self.assertEqual(
-                manager.send_kvcache_dcp(
-                    empty_peer,
-                    DCPTokenTransferPlan(none, none, none, none),
-                    None,
-                ),
-                [],
+            manager.agent.transfer.reset_mock()
+            manager.send_kvcache_dcp(
+                empty_peer, DCPTokenTransferPlan(none, none, none, none), None
             )
+            manager.agent.transfer.assert_not_called()
             manager.transfer_queues = [Mock()]
             chunk = TransferKVChunk(1, np.array([0]), slice(0, 1), False, None, None)
             manager._enqueue_transfer_chunk(chunk, 0)
@@ -375,9 +365,11 @@ class TestScalaPD(CustomTestCase):
 
     def test_dcp_packing_fail_stops_after_unknown_read_retirement(self):
         manager = self._manager()
-        manager._source_reads.handles = [NixlHandle(xfer="read")]
         _attach_agent(manager, Mock())
+        manager.agent.transfer.return_value = "PROC"
         manager.agent.check_xfer_state.side_effect = RuntimeError("unknown state")
+        with self.assertRaisesRegex(NixlTransferError, "state unreadable"):
+            manager.transport._transfer_sync("read")
         manager.transfer_queues = [Mock()]
         chunk = TransferKVChunk(1, np.array([0]), slice(0, 1), False, None, None)
         manager._enqueue_transfer_chunk(chunk, 0)
@@ -497,12 +489,13 @@ class TestScalaPD(CustomTestCase):
                 chunk = TransferKVChunk(1, np.array([0]), slice(0, 1), False, 0, None)
                 manager._enqueue_transfer_chunk(chunk, 0)
                 (completion,) = manager._room_completions(1)
-                with self.assertRaises(_NixlPostError):
-                    _post_read(manager, "read", "post failed")
+                with self.assertRaisesRegex(
+                    NixlTransferError, "rejected the post"
+                ) as post:
+                    manager.transport._transfer_sync("read")
+                self.assertTrue(post.exception.rejected)
                 # The read may have started: it stays tracked.
-                self.assertEqual(
-                    [h.xfer for h in manager._source_reads.handles], ["read"]
-                )
+                self.assertEqual(manager._source_reads.uncertain, ["read"])
                 with patch("sglang.srt.scala.nixl.NIXL_ERR_SETTLE_TIMEOUT_S", 0):
                     manager._finish_transfer(chunk)
                 self.assertEqual(polls, ["read"])
@@ -510,7 +503,7 @@ class TestScalaPD(CustomTestCase):
                 with self.assertRaisesRegex(RuntimeError, "could not prove retirement"):
                     completion.result()
                 self.assertTrue(manager._source_reads.retirement_failed)
-                self.assertEqual(manager._source_reads.handles, [])
+                self.assertEqual(manager._source_reads.uncertain, [])
                 # The existing fail-stop: no terminal poll, no further packing.
                 self.assertEqual(len(manager._pending_transfers), 1)
                 with self.assertRaisesRegex(RuntimeError, "could not prove retirement"):
@@ -531,10 +524,12 @@ class TestScalaPD(CustomTestCase):
         chunk = TransferKVChunk(1, np.array([0]), slice(0, 1), False, 0, None)
         manager._enqueue_transfer_chunk(chunk, 0)
         (completion,) = manager._room_completions(1)
-        _post_read(manager, "read", "post failed")
         with patch("sglang.srt.scala.nixl.NIXL_ERR_SETTLE_TIMEOUT_S", 0):
+            manager.transport._transfer_sync("read")
+            self.assertEqual(states, [])
+            self.assertFalse(completion.done())
+            self.assertEqual(manager._source_reads.uncertain, [])
             manager._finish_transfer(chunk)
-        self.assertEqual(states, [])
         self.assertIsNone(completion.result())
         self.assertEqual(manager._pending_transfers, {})
         self.assertFalse(manager._source_reads.retirement_failed)
@@ -713,9 +708,11 @@ class TestScalaPD(CustomTestCase):
 
     def test_unproven_retirement_prevents_terminal_poll_and_abort_cleanup(self):
         manager = self._manager()
-        manager._source_reads.handles = [NixlHandle(xfer="read")]
         _attach_agent(manager, Mock())
+        manager.agent.transfer.return_value = "PROC"
         manager.agent.check_xfer_state.side_effect = RuntimeError("unknown read state")
+        with self.assertRaisesRegex(NixlTransferError, "state unreadable"):
+            manager.transport._transfer_sync("read")
         chunk = TransferKVChunk(1, np.array([1]), slice(0, 1), False, None, None)
         manager.transfer_queues = [SimpleNamespace(put=manager._finish_transfer)]
         manager._enqueue_transfer_chunk(chunk, 0)
@@ -740,8 +737,8 @@ class TestScalaPD(CustomTestCase):
         )
         chunk = TransferKVChunk(1, np.array([0]), slice(0, 1), False, None, None)
         manager._enqueue_transfer_chunk(chunk, 0)
-        with self.assertRaises(_NixlPostError):
-            _post_read(manager, "read", "post failed")
+        with self.assertRaisesRegex(NixlTransferError, "rejected the post"):
+            manager.transport._transfer_sync("read")
         with patch("sglang.srt.scala.nixl.NIXL_ERR_SETTLE_TIMEOUT_S", 0):
             manager._finish_transfer(chunk)
         # The native worker concludes the room once the post is rejected.
@@ -899,10 +896,12 @@ class TestScalaPD(CustomTestCase):
             posted.set()
             return "DONE" if retire.is_set() else "PROC"
 
-        _attach_agent(manager, SimpleNamespace(check_xfer_state=check))
+        _attach_agent(
+            manager, SimpleNamespace(transfer=lambda _: "PROC", check_xfer_state=check)
+        )
 
         def worker():
-            manager._source_reads.handles = [NixlHandle(xfer="read")]
+            manager.transport._transfer_sync("read")
             manager._finish_transfer(chunks[0])
             # The second chunk was queued before abort but posted no reads.
             manager._finish_transfer(chunks[1])
@@ -1044,6 +1043,7 @@ class TestScalaPD(CustomTestCase):
         _attach_agent(manager, Mock())
         manager.agent.initialize_xfer.return_value = "state"
         manager.agent.transfer.return_value = "PROC"
+        manager.agent.check_xfer_state.return_value = "DONE"
         manager.register_buffer_to_engine()
         registration = nixl_registration(
             "peer",
@@ -1136,7 +1136,7 @@ class TestScalaPD(CustomTestCase):
             return states[handle].pop(0)
 
         _attach_agent(manager, SimpleNamespace(check_xfer_state=check))
-        manager._retire_source_reads([NixlHandle(xfer="bad"), NixlHandle(xfer="slow")])
+        manager._retire_source_reads(["bad", "slow"])
         self.assertEqual(calls, ["bad", "slow", "slow"])
 
     def test_failed_window_bounds_retirement_of_a_pending_peer(self):
@@ -1147,22 +1147,30 @@ class TestScalaPD(CustomTestCase):
         agent = Mock()
         _attach_agent(manager, agent)
         agent.transfer.return_value = "PROC"
-        slow = iter(["PROC", "DONE"])
-        agent.check_xfer_state.side_effect = lambda xfer: (
-            "ERR" if xfer == "bad" else next(slow)
-        )
-        handles = _post_read(manager, "bad", "post failed")
-        handles.extend(_post_read(manager, "slow", "post failed"))
-        # The native window barrier exits on the first failure. The other
-        # rank still owns its source past the error deadline.
-        self.assertEqual(
-            manager._await_handles(handles, failure_seen=False), (False, True)
-        )
+        # The first write reports ERR. A second peer loses its poll result
+        # and still owns its source at the retirement deadline.
+        slow = iter(["unreadable", "PROC", "DONE"])
+
+        def check(xfer):
+            if xfer == "bad":
+                return "ERR"
+            state = next(slow)
+            if state == "unreadable":
+                raise RuntimeError("poll failed")
+            return state
+
+        agent.check_xfer_state.side_effect = check
+        with self.assertRaisesRegex(NixlTransferError, "reported ERR"):
+            manager.transport._transfer_sync("bad")
+        with self.assertRaisesRegex(NixlTransferError, "state unreadable"):
+            manager.transport._transfer_sync("slow")
+        self.assertEqual(manager._source_reads.uncertain, ["bad", "slow"])
         with patch("sglang.srt.scala.nixl.NIXL_ERR_SETTLE_TIMEOUT_S", 0):
             manager._finish_transfer(chunk)
         with self.assertRaisesRegex(RuntimeError, "could not prove retirement"):
             manager.check_status(1)
         self._assert_packing_blocked(manager)
+        self.assertEqual(list(slow), ["DONE"])
 
     def test_worker_retires_reads_posted_before_a_later_component_fails(self):
         manager = self._manager()
@@ -1177,14 +1185,17 @@ class TestScalaPD(CustomTestCase):
         completion = Future()
         calls = []
         resolved_at_poll = []
-        # The native worker settles the handle it was given ("kv") before it
-        # reports the failure; "state" was posted but never returned to it.
-        states = {"kv": ["PROC", "DONE"], "state": ["PROC", "ERR"]}
+        # KV completes synchronously. The state poll fails before the NIC
+        # reports a terminal state, so the worker must recover that read.
+        states = {"kv": ["PROC", "DONE"], "state": ["PROC", "unreadable", "ERR"]}
 
         def check(handle):
             calls.append(handle)
             resolved_at_poll.append(completion.done())
-            return states[handle].pop(0)
+            state = states[handle].pop(0)
+            if state == "unreadable":
+                raise RuntimeError("later component failed")
+            return state
 
         _attach_agent(
             manager,
@@ -1221,11 +1232,10 @@ class TestScalaPD(CustomTestCase):
         }
 
         def send_kv(*args, **kwargs):
-            return _post_read(manager, "kv", "post kv")
+            manager.transport._transfer_sync("kv")
 
         def send_state(*args, **kwargs):
-            _post_read(manager, "state", "post state")
-            raise RuntimeError("later component failed")
+            manager.transport._transfer_sync("state")
 
         manager.send_kvcache = send_kv
         manager.maybe_send_extra = send_state
@@ -1243,8 +1253,7 @@ class TestScalaPD(CustomTestCase):
             manager.transfer_worker(queue)
         self.assertTrue(completion.done())
         completion.result()
-        # The native barrier retired "kv". SCALA must still retire "state".
-        self.assertEqual(calls, ["kv", "kv", "state", "state"])
+        self.assertEqual(calls, ["kv", "kv", "state", "state", "state"])
         self.assertEqual(states, {"kv": [], "state": []})
         # Every posted read retired before the completion resolved.
         self.assertEqual(resolved_at_poll, [False] * len(calls))
@@ -1284,7 +1293,8 @@ class TestScalaPD(CustomTestCase):
         )
         self.assertEqual(src, ([[1064, 32, 0]], "DRAM"))
         self.assertEqual(dst, ([[2160, 32, 0]], "DRAM"))
-        self.assertEqual([h.xfer for h in manager._source_reads.handles], ["state"])
+        manager.agent.check_xfer_state.assert_called_once_with("state")
+        self.assertEqual(manager._source_reads.uncertain, [])
 
     def test_decode_preallocation_imports_pages_and_transferred_recurrent_state(self):
         request_table = SimpleNamespace(record_scala_request_slots=Mock())
@@ -1788,6 +1798,7 @@ class TestScalaPD(CustomTestCase):
         manager.agent.prep_xfer_dlist.side_effect = lambda name, *_: name or "source"
         manager.agent.make_prepped_xfer.return_value = "read"
         manager.agent.transfer.return_value = "PROC"
+        manager.agent.check_xfer_state.return_value = "DONE"
         _register_kv(manager)
         peer = manager._prepare_payload_xfer(_page_peer(manager, rank=1))
         self.assertFalse(peer.requires_dcp_relayout)
@@ -1808,7 +1819,8 @@ class TestScalaPD(CustomTestCase):
         np.testing.assert_array_equal(dst_descs[:, 0], [3096, 3032, 4096, 4032])
         np.testing.assert_array_equal(src_descs[:, 1], [32] * 4)
         np.testing.assert_array_equal(dst_descs[:, 1], [32] * 4)
-        self.assertEqual([h.xfer for h in manager._source_reads.handles], ["read"])
+        manager.agent.check_xfer_state.assert_called_once_with("read")
+        self.assertEqual(manager._source_reads.uncertain, [])
 
     def test_dcp_relayout_bulk_descriptors_preserve_canonical_rows(self):
         # Exercise actual native planning and descriptor creation. Resolve the
@@ -1843,6 +1855,7 @@ class TestScalaPD(CustomTestCase):
                         _attach_agent(manager, Mock())
                         manager.agent.initialize_xfer.return_value = "read"
                         manager.agent.transfer.return_value = "PROC"
+                        manager.agent.check_xfer_state.return_value = "DONE"
                         _register_kv(manager)
                         peer = _dcp_peer(manager, size=size, rank=rank, width=8)
                         # The native worker's sequence for one relayout peer.
@@ -1865,7 +1878,7 @@ class TestScalaPD(CustomTestCase):
                             packed = manager._pack_dcp_rank_once(
                                 None, peer, plan.target_src_token_indices, {}
                             )
-                            handles = manager.send_kvcache_dcp(peer, plan, packed)
+                            manager.send_kvcache_dcp(peer, plan, packed)
                         expected = destination.copy()
                         for token in range(count):
                             position = offset * page_size + token
@@ -1884,11 +1897,11 @@ class TestScalaPD(CustomTestCase):
                             # A rank that owns no row of the chunk: nothing is
                             # packed and no transfer is created for it.
                             self.assertIsNone(packed)
-                            self.assertEqual(handles, [])
+                            manager.agent.check_xfer_state.assert_not_called()
                             manager.agent.initialize_xfer.assert_not_called()
                             manager.agent.transfer.assert_not_called()
                             continue
-                        self.assertEqual([h.xfer for h in handles], ["read"])
+                        manager.agent.transfer.assert_called_once_with("read")
                         src_call, dst_call = manager.agent.get_xfer_descs.call_args_list
                         self.assertEqual(src_call.args[1], "DRAM")
                         self.assertEqual(dst_call.args[1], "VRAM")
@@ -1906,17 +1919,20 @@ class TestScalaPD(CustomTestCase):
                                 )
                             )
                         np.testing.assert_array_equal(destination, expected)
-                        self.assertEqual(
-                            [h.xfer for h in manager._source_reads.handles], ["read"]
-                        )
+                        manager.agent.check_xfer_state.assert_called_once_with("read")
+                        self.assertEqual(manager._source_reads.uncertain, [])
 
     def test_native_sender_with_scala_manager_sends_asynchronously(self):
         posted = threading.Event()
         returned = threading.Event()
         queued = []
         manager = self._manager()
-        manager._source_reads.handles = [NixlHandle(xfer="read")]
-        _attach_agent(manager, SimpleNamespace(check_xfer_state=lambda _: "DONE"))
+        _attach_agent(
+            manager,
+            SimpleNamespace(
+                transfer=lambda _: "PROC", check_xfer_state=lambda _: "DONE"
+            ),
+        )
         manager.transfer_infos = {1: {0: SimpleNamespace(dst_port=0)}}
 
         def put(chunk):
@@ -1941,6 +1957,7 @@ class TestScalaPD(CustomTestCase):
             self.assertEqual(len(manager._room_completions(1)), 1)
         finally:
             if queued:
+                manager.transport._transfer_sync("read")
                 manager._finish_transfer(queued[0])
             thread.join(2)
         self.assertTrue(returned.is_set())

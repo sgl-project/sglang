@@ -8,7 +8,7 @@ from __future__ import annotations
 import threading
 import time
 from concurrent.futures import Future
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Callable
 
 import msgspec
 import numpy as np
@@ -20,14 +20,10 @@ from sglang.srt.disaggregation.nixl.buffers import (
     NixlBufferKey,
     buffer_devices,
 )
-from sglang.srt.disaggregation.nixl.conn import (
-    NIXL_ERR_SETTLE_TIMEOUT_S,
-    NixlKVManager,
-)
+from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.nixl.peer import NixlPeer
 from sglang.srt.disaggregation.nixl.peer_info import KVArgsRegisterInfo
-from sglang.srt.disaggregation.nixl.transport import NixlHandle, NixlTransport
-from sglang.srt.disaggregation.transport.base import Status
+from sglang.srt.disaggregation.nixl.transport import NixlTransferError, NixlTransport
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_schedule, max_prefill_buffer_tokens
 from sglang.srt.scala.state import get_runtime
@@ -40,32 +36,35 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 
+# Bound recovery after an uncertain write. Healthy transfers have no deadline.
+NIXL_ERR_SETTLE_TIMEOUT_S = 5.0
+
+
 class _SourceReads(threading.local):
-    """Each transfer worker owns its posted reads and registered rank buffers."""
+    """Each transfer worker owns its unresolved reads and registered rank buffers."""
 
     def __init__(self) -> None:
         self.in_worker = False
-        self.handles: list[NixlHandle] = []
+        self.uncertain: list[Any] = []
         self.retirement_failed = False
         self.packed_buffers: dict[tuple[int, int], list[torch.Tensor]] = {}
 
 
 class ScalaNixlTransport(NixlTransport):
-    """Reports every posted transfer, so its read of canonical memory can be
-    proven retired before the pages are released."""
+    """Keep the raw transfer if NIXL cannot confirm a synchronous write."""
 
-    on_post = None
+    on_uncertain_read: Callable[[Any], None]
 
-    def _post(self, xfer) -> NixlHandle:
-        handle = super()._post(xfer)
-        if self.on_post is not None:
-            self.on_post(handle)
-        return handle
+    def _transfer_sync(self, xfer: Any) -> None:
+        try:
+            super()._transfer_sync(xfer)
+        except NixlTransferError:
+            # Even a rejected post can leave the NIC reading canonical pages.
+            self.on_uncertain_read(xfer)
+            raise
 
-    def read_retired(self, handle: NixlHandle) -> bool:
-        # status() reports a rejected post as final without asking NIXL, which
-        # may have started the read before rejecting it.
-        return self._agent.check_xfer_state(handle.xfer) in ("DONE", "ERR")
+    def read_retired(self, xfer: Any) -> bool:
+        return self._agent.check_xfer_state(xfer) in ("DONE", "ERR")
 
 
 class ScalaNixlKVManager(NixlKVManager):
@@ -131,7 +130,7 @@ class ScalaNixlKVManager(NixlKVManager):
 
     def init_engine(self):
         super().init_engine()
-        self.transport.on_post = self._track_source_read
+        self.transport.on_uncertain_read = self._track_source_read
 
     def _enqueue_transfer_chunk(self, kv_chunk: TransferKVChunk, shard_idx: int):
         self._raise_if_retirement_unproven()
@@ -278,15 +277,15 @@ class ScalaNixlKVManager(NixlKVManager):
     def _dcp_pack_sources(self, pack_buffer, packed_ptrs):
         return [(self._staging_keys[ptr], 0) for ptr in packed_ptrs]
 
-    def _track_source_read(self, handle: NixlHandle) -> None:
-        self._source_reads.handles.append(handle)
+    def _track_source_read(self, xfer: Any) -> None:
+        self._source_reads.uncertain.append(xfer)
 
     def _finish_transfer(self, kv_chunk: TransferKVChunk) -> None:
         key = id(kv_chunk)
         with self._pending_lock:
             _, completion = self._pending_transfers[key]
         try:
-            self._retire_source_reads(self._source_reads.handles)
+            self._retire_source_reads(self._source_reads.uncertain)
         except Exception as e:
             # Unproven retirement must fail-stop the sender, rather than
             # return to native request cleanup while readers may be live.
@@ -299,27 +298,20 @@ class ScalaNixlKVManager(NixlKVManager):
             with self._pending_lock:
                 self._pending_transfers.pop(key)
         finally:
-            self._source_reads.handles.clear()
+            self._source_reads.uncertain.clear()
 
-    def _retire_source_reads(self, handles: list[NixlHandle]) -> None:
-        pending = []
-        deadline = None
-        for handle in handles:
-            # DONE from a window barrier already proves retirement. A rejected
-            # post or failed poll can leave this read and its siblings live.
-            if handle.result is not None:
-                if handle.result.status is Status.DONE:
-                    continue
-                if deadline is None:
-                    deadline = time.monotonic() + NIXL_ERR_SETTLE_TIMEOUT_S
-            pending.append(handle)
+    def _retire_source_reads(self, pending: list[Any]) -> None:
+        if not pending:
+            return
+        deadline = time.monotonic() + NIXL_ERR_SETTLE_TIMEOUT_S
         while pending:
             pending = [
-                handle for handle in pending if not self.transport.read_retired(handle)
+                xfer for xfer in pending if not self.transport.read_retired(xfer)
             ]
-            if pending:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise RuntimeError(
-                        "SCALA PD could not prove retirement of source reads"
-                    )
-                time.sleep(0)
+            if not pending:
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "SCALA PD could not prove retirement of source reads"
+                )
+            time.sleep(0)
