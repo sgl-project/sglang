@@ -122,8 +122,19 @@ _TRUNCATED_CALL = (
     "<parameter=i>\n12"
 )
 
+# The value's </parameter> line is missing and the closing lines follow its text.
+_UNCLOSED_VALUE_CALL = (
+    "<tool_call>\n<function=test_fn>\n<parameter=s>\nok</function>\n</tool_call>"
+)
+
 INCOMPLETE = "incomplete_tool_call"
 MALFORMED = "malformed_tool_call"
+
+# Closing lines a value quotes after other text, back to back and at a line's end.
+_QUOTED_CLOSE = (
+    "Ends </function>\n</tool_call></function>\n</tool_call> here,\n"
+    "\t</function>\n</tool_call>\n\nor there."
+)
 
 # output: (content the client gets, calls the client gets, why a block was dropped)
 OUTPUTS = {
@@ -227,6 +238,30 @@ OUTPUTS = {
         [("write_file", {"path": "a.py", "content": "end = '</tool_call>'"})],
         None,
     ),
+    "closing_lines_after_text_inside_value": (
+        _call("write_file", path="a.md", content=_QUOTED_CLOSE) + _call("ping"),
+        "",
+        [("write_file", {"path": "a.md", "content": _QUOTED_CLOSE}), ("ping", {})],
+        None,
+    ),
+    "closing_lines_after_text_inside_crlf_value": (
+        _call("write_file", content=_QUOTED_CLOSE).replace("\n", "\r\n"),
+        "",
+        [("write_file", {"content": _QUOTED_CLOSE})],
+        None,
+    ),
+    "closing_lines_after_text_end_the_value": (
+        _call("write_file", content="end with </function>\n</tool_call>"),
+        "",
+        [("write_file", {"content": "end with </function>\n</tool_call>"})],
+        None,
+    ),
+    "open_tag_after_quoted_closing_lines": (
+        _call("write_file", content="x</function>\n</tool_call>\n<tool_call> y"),
+        "",
+        [("write_file", {"content": "x</function>\n</tool_call>\n<tool_call> y"})],
+        None,
+    ),
     "crlf_line_endings": (
         _call("test_fn", s="hello", i="3").replace("\n", "\r\n"),
         "",
@@ -292,6 +327,30 @@ OUTPUTS = {
         "",
         [("test_fn", {"s": "ok"})],
         None,
+    ),
+    "closing_lines_after_unclosed_value": (
+        _UNCLOSED_VALUE_CALL + "\n",
+        "",
+        [("test_fn", {"s": "ok"})],
+        None,
+    ),
+    "closing_lines_after_unclosed_value_before_call": (
+        _UNCLOSED_VALUE_CALL + "\n" + _call("ping"),
+        "",
+        [("test_fn", {"s": "ok"}), ("ping", {})],
+        None,
+    ),
+    "closing_lines_after_unclosed_value_before_partial_tag": (
+        _UNCLOSED_VALUE_CALL + "\n<tool",
+        "\n<tool",
+        [("test_fn", {"s": "ok"})],
+        None,
+    ),
+    "truncated_after_quoted_closing_lines": (
+        _UNCLOSED_VALUE_CALL + " is how",
+        "",
+        [],
+        INCOMPLETE,
     ),
     "closing_line_missing_before_declared_parameter": (
         "<tool_call>\n<function=get_forecast>\n<parameter=city>\nBeijing\n"
@@ -557,8 +616,16 @@ def test_whitespace_after_a_call_streams_in_linear_time():
         "<tool_call>x" * 8000,
         "<tool_call>\n<function=f>\n<parameter=s>\n</parameter>\n" * 4000,
         _call("test_fn", s="a" * 100_000),
+        _call("test_fn", s="a</function>\n</tool_call>" * 8000),
     ],
-    ids=["function_lines", "open_tags", "open_tags_in_prose", "parameters", "argument"],
+    ids=[
+        "function_lines",
+        "open_tags",
+        "open_tags_in_prose",
+        "parameters",
+        "argument",
+        "quoted_closing_lines",
+    ],
 )
 def test_parsing_time_is_linear_in_the_output(text):
     """Repeated unclosed markers must not rescan the output: the checkpoint's

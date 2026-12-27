@@ -50,6 +50,7 @@ _MAX_HEADER_LEN = max(len(header) for header in _FUNCTION_HEADERS)
 _CALL_END_RE = re.compile(rf"</function>\r?\n{re.escape(TOOL_CALL_CLOSE)}")
 # Characters of the body kept so closing lines split across chunks are found.
 _CALL_END_OVERLAP = len("</function>\r\n") + len(TOOL_CALL_CLOSE) - 1
+_NON_SPACE_RE = re.compile(r"\S")
 _PARAMETER_OPEN = "<parameter="
 _PARAMETER_CLOSE = "</parameter>"
 _THINK_OPEN = "<think>"
@@ -819,15 +820,23 @@ class _CallScanner:
 
     Each character is read once: content is released as it arrives, and the
     text of a block is collected in pieces until its closing lines arrive.
+
+    Closing lines that start on their own line end the block at once. After
+    other text on the line they are either quoted by a value or follow a value
+    whose ``</parameter>`` line is missing. They end the block only if nothing
+    but whitespace comes before the next call or the end of the output.
     """
 
     def __init__(self):
         # Text not settled yet: a possible start of <tool_call>, of the
         # function line after it, or of a call's closing lines.
         self._held = ""
-        # Pieces of the block being read; None outside a block.
+        # Non-empty pieces of the block being read; None outside a block.
         self._parts: Optional[list[str]] = None
         self._name_line: Optional[str] = None
+        # Closing lines found after other text on their line, and the
+        # whitespace since; None unless what follows has yet to settle them.
+        self._inline_close: Optional[list[str]] = None
 
     @staticmethod
     def _function_name_start(data: str, start: int) -> Optional[int]:
@@ -848,6 +857,54 @@ class _CallScanner:
             if data.endswith(TOOL_CALL_OPEN[:size]):
                 return size
         return 0
+
+    @classmethod
+    def _opens_call(cls, data: str, start: int) -> Optional[bool]:
+        """Whether a call opens at ``start``; None when more text decides."""
+        if data.startswith(TOOL_CALL_OPEN, start):
+            name_start = cls._function_name_start(data, start + len(TOOL_CALL_OPEN))
+            return None if name_start is None else name_start >= 0
+        return None if TOOL_CALL_OPEN.startswith(data[start:]) else False
+
+    def _at_line_start(self, data: str, start: int, pos: int) -> bool:
+        """Whether ``start`` begins a line of the body, which is collected in
+        ``_parts`` up to ``pos``."""
+        if start > pos:
+            return data[start - 1] == "\n"
+        return not self._parts or self._parts[-1].endswith("\n")
+
+    def _collect(self, *pieces: str) -> None:
+        self._parts.extend(piece for piece in pieces if piece)
+
+    def _close_block(self) -> _Block:
+        block = _Block(self._name_line, "".join(self._parts))
+        self._parts = None
+        return block
+
+    def _close_block_inline(self) -> list[Union[str, _Block]]:
+        """The block ``_inline_close`` ends, and the whitespace after it."""
+        space = "".join(self._inline_close[1:])
+        self._inline_close = None
+        return [self._close_block(), *([space] if space else [])]
+
+    def _settle_inline_close(
+        self, data: str, pos: int, events: list[Union[str, _Block]]
+    ) -> Optional[int]:
+        """Read on from ``pos`` until the text after ``_inline_close`` tells a
+        close from a quote. Returns where to resume, None when more text decides."""
+        non_space = _NON_SPACE_RE.search(data, pos)
+        end = non_space.start() if non_space else len(data)
+        self._inline_close.append(data[pos:end])
+        closes = self._opens_call(data, end)
+        if closes is None:
+            self._held = data[end:]
+            return None
+        if closes:
+            events.extend(self._close_block_inline())
+        else:
+            self._collect(*self._inline_close)
+            self._inline_close = None
+        return end
 
     def feed(self, text: str) -> list[Union[str, _Block]]:
         events: list[Union[str, _Block]] = []
@@ -888,22 +945,32 @@ class _CallScanner:
                 self._name_line = "".join(self._parts)
                 self._parts = []
                 pos = newline + 1
+            if self._inline_close is not None:
+                pos = self._settle_inline_close(data, pos, events)
+                if pos is None:
+                    return events
+                continue
             call_end = _CALL_END_RE.search(data, pos)
             if call_end is None:
                 # The end of the body may be the start of the closing lines.
                 settled = max(pos, len(data) - _CALL_END_OVERLAP)
-                self._parts.append(data[pos:settled])
+                self._collect(data[pos:settled])
                 self._held = data[settled:]
                 return events
-            self._parts.append(data[pos : call_end.start()])
-            events.append(_Block(self._name_line, "".join(self._parts)))
-            self._parts = None
+            closes = self._at_line_start(data, call_end.start(), pos)
+            self._collect(data[pos : call_end.start()])
+            if closes:
+                events.append(self._close_block())
+            else:
+                self._inline_close = [call_end.group()]
             pos = call_end.end()
 
     def finish(self) -> list[Union[str, _Block]]:
         """End of the output: what is still held is content, unless a call was
         opened, which is then a block without a body."""
         events: list[Union[str, _Block]] = []
+        if self._inline_close is not None:
+            events.extend(self._close_block_inline())
         if self._parts is not None or self._held.startswith(TOOL_CALL_OPEN):
             events.append(_Block(self._name_line or "", None))
         elif self._held:
@@ -926,9 +993,10 @@ class Qwen4Detector(BaseFormatDetector):
         </function>
         </tool_call>
 
-    A call is emitted whole once its closing lines arrive. A block that does
-    not become a call (the output ends inside it, or its body is not a list of
-    parameters) is never content and never a call: it is dropped,
+    A call is emitted whole once its closing lines arrive; when these do not
+    start on their own line, once what follows shows that they end the call. A
+    block that does not become a call (the output ends inside it, or its body is
+    not a list of parameters) is never content and never a call: it is dropped,
     ``parse_error`` describes it, and ``incomplete_tool_call_indices`` holds
     the index an unfinished call would have had. Serving raises ``parse_error``
     when the model ended the turn itself, and keeps ``length`` otherwise.
@@ -951,10 +1019,17 @@ class Qwen4Detector(BaseFormatDetector):
 
     def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:
         stream = type(self)()
-        results = [*stream.parse_streaming_segments(text, tools), stream.finish(tools)]
+        results = [
+            *stream.parse_streaming_segments(text, tools),
+            *stream.finish_streaming_segments(tools),
+        ]
         self.parse_error = stream.parse_error
         self.incomplete_tool_call_indices = stream.incomplete_tool_call_indices
         self.repaired_tool_call_count = stream.repaired_tool_call_count
+        return self._merged(results)
+
+    @staticmethod
+    def _merged(results: list[StreamingParseResult]) -> StreamingParseResult:
         return StreamingParseResult(
             normal_text="".join(result.normal_text for result in results),
             calls=[call for result in results for call in result.calls],
@@ -1031,16 +1106,17 @@ class Qwen4Detector(BaseFormatDetector):
     def parse_streaming_increment(
         self, new_text: str, tools: list[Tool]
     ) -> StreamingParseResult:
-        results = self.parse_streaming_segments(new_text, tools)
-        return StreamingParseResult(
-            normal_text="".join(result.normal_text for result in results),
-            calls=[call for result in results for call in result.calls],
-        )
+        return self._merged(self.parse_streaming_segments(new_text, tools))
+
+    def finish_streaming_segments(
+        self, tools: list[Tool]
+    ) -> list[StreamingParseResult]:
+        results = self._results(self._scanner.finish(), tools)
+        self._held_space = []
+        return results
 
     def finish(self, tools: list[Tool]) -> StreamingParseResult:
-        result = self._results(self._scanner.finish(), tools)[0]
-        self._held_space = []
-        return result
+        return self._merged(self.finish_streaming_segments(tools))
 
     def supports_structural_tag(self) -> bool:
         # This is the legacy begin/schema/end tag, which cannot express a body
