@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit and FP64-oracle accuracy tests for ABot-World-Iris Triton fusions."""
 
 from __future__ import annotations
 
@@ -40,7 +39,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     toggle_quality_fusions,
 )
 
-requires_cuda = pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required for Iris Triton kernels"
 )
 
@@ -50,7 +49,6 @@ def _rms_err(a: torch.Tensor, ref_f64: torch.Tensor) -> float:
     return float(diff.square().mean().sqrt().item())
 
 
-@requires_cuda
 @pytest.mark.parametrize("channels", [256, 512, 1024])
 @pytest.mark.parametrize("with_conv_bias", [False, True])
 @pytest.mark.parametrize("apply_silu", [True, False])
@@ -98,7 +96,6 @@ def test_iris_vae_rmsnorm_silu_5d_fp64_oracle(channels, with_conv_bias, apply_si
     torch.testing.assert_close(fused, eager, atol=2.5e-2, rtol=2e-2)
 
 
-@requires_cuda
 @torch.no_grad()
 def test_iris_vae_rmsnorm_4d_nhwc():
     torch.manual_seed(1)
@@ -119,7 +116,6 @@ def test_iris_vae_rmsnorm_4d_nhwc():
     assert _rms_err(fused, oracle) <= _rms_err(eager, oracle) + 1e-4
 
 
-@requires_cuda
 @pytest.mark.parametrize("batch", [1, 2])
 @torch.no_grad()
 def test_iris_dit_norm_modulation_kernels_fp64_oracle(batch):
@@ -139,22 +135,18 @@ def test_iris_dit_norm_modulation_kernels_fp64_oracle(batch):
     nw = torch.randn(dim, device="cuda", dtype=torch.float32) * 0.2 + 1.0
     nb = torch.randn(dim, device="cuda", dtype=torch.float32) * 0.1
 
-    # 1. iris_ln_modulate
+    shift, scale, gate, ff_s, ff_sc, ff_g = (t1 + mod).chunk(6, dim=1)
+    s64, sc64, g64, ffs64, ffsc64, ffg64 = (t1.double() + mod.double()).chunk(6, dim=1)
     fused_ln = iris_ln_modulate(x, t1, mod, eps=1e-6)
-    shift, scale = (t1 + mod).chunk(6, dim=1)[:2]
     eager_ln = F.layer_norm(x, (dim,), eps=1e-6) * (1 + scale) + shift
-    s64, sc64 = (t1.double() + mod.double()).chunk(6, dim=1)[:2]
     oracle_ln = F.layer_norm(x.double(), (dim,), eps=1e-6) * (1.0 + sc64) + s64
     assert _rms_err(fused_ln, oracle_ln) <= _rms_err(eager_ln, oracle_ln) + 1e-4
 
-    # 2. iris_sa_res_gate_affine_ln
     fx, fn = iris_sa_res_gate_affine_ln(
         x, upd, t1, mod, nw, nb, eps=1e-6, prefix=prefix
     )
-    gate = (t1 + mod).chunk(6, dim=1)[2]
     ex = x + gate * upd
     en = F.layer_norm(ex[:, prefix:], (dim,), nw.to(x.dtype), nb.to(x.dtype), 1e-6)
-    g64 = (t1.double() + mod.double()).chunk(6, dim=1)[2]
     ox = (x.double() + g64 * upd.double()).to(x.dtype).double()
     on = F.layer_norm(
         ox[:, prefix:], (dim,), nw.to(x.dtype).double(), nb.to(x.dtype).double(), 1e-6
@@ -162,30 +154,24 @@ def test_iris_dit_norm_modulation_kernels_fp64_oracle(batch):
     assert _rms_err(fx, ox) <= _rms_err(ex, ox) + 1e-4
     assert _rms_err(fn, on) <= _rms_err(en, on) + 1e-4
 
-    # 3. iris_ca_res_ln_modulate
     fx2, fn2 = iris_ca_res_ln_modulate(fx, ca, t1, mod, eps=1e-6, prefix=prefix)
-    ff_s, ff_sc = (t1 + mod).chunk(6, dim=1)[3:5]
     evid = fx[:, prefix:] + ca
     ex2 = torch.cat((fx[:, :prefix], evid), dim=1)
     en2 = F.layer_norm(ex2, (dim,), eps=1e-6) * (1 + ff_sc) + ff_s
     torch.testing.assert_close(fx2, ex2, atol=2e-2, rtol=2e-2)
-    ffs64, ffsc64 = (t1.double() + mod.double()).chunk(6, dim=1)[3:5]
     on2 = F.layer_norm(ex2.double(), (dim,), eps=1e-6) * (1.0 + ffsc64) + ffs64
     assert _rms_err(fn2, on2) <= _rms_err(en2, on2) + 1e-4
 
-    # 4. iris_res_gate_ln_modulate (cross-block)
     fx3, fn3 = iris_res_gate_ln_modulate(fx2, upd, t1, mod, t2, eps=1e-6)
-    ff_g = (t1 + mod).chunk(6, dim=1)[5]
     ex3 = fx2 + ff_g * upd
     s2, sc2 = (t2 + mod).chunk(6, dim=1)[:2]
     en3 = F.layer_norm(ex3, (dim,), eps=1e-6) * (1 + sc2) + s2
-    ffg64 = (t1.double() + mod.double()).chunk(6, dim=1)[5]
     ox3 = (fx2.double() + ffg64 * upd.double()).to(x.dtype).double()
     s2_64, sc2_64 = (t2.double() + mod.double()).chunk(6, dim=1)[:2]
     on3 = F.layer_norm(ox3, (dim,), eps=1e-6) * (1.0 + sc2_64) + s2_64
+    assert _rms_err(fx3, ox3) <= _rms_err(ex3, ox3) + 1e-4
     assert _rms_err(fn3, on3) <= _rms_err(en3, on3) + 1e-4
 
-    # 5. iris_res_gate_ln_modulate_final
     fout = iris_res_gate_ln_modulate_final(
         fx2, upd, t1, mod, t_final, temb, eps=1e-6, prefix=prefix
     )
@@ -196,7 +182,6 @@ def test_iris_dit_norm_modulation_kernels_fp64_oracle(batch):
     assert _rms_err(fout, oout) <= _rms_err(eout, oout) + 1e-4
 
 
-@requires_cuda
 @pytest.mark.parametrize("batch", [1, 2])
 @torch.no_grad()
 def test_iris_qkv_rmsnorm_rope_and_gather_kv(batch):
@@ -264,22 +249,16 @@ def test_iris_qkv_rmsnorm_rope_and_gather_kv(batch):
         prefix_len=prefix_len,
     )
 
-    # Eager reference with cast_x_before_out_mul=True and FP64 complex128 _rotate
+    def norm(raw, weight):
+        x = raw.float()
+        normalized = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+        # The eager kernel rounds before applying the weight.
+        return (normalized.to(torch.bfloat16) * weight).unflatten(
+            -1, (num_heads, head_dim)
+        )
+
     q_raw, k_raw, v_raw = qkv.chunk(3, dim=-1)
-    q_norm = (
-        (
-            q_raw.float()
-            * torch.rsqrt(q_raw.float().square().mean(-1, keepdim=True) + 1e-6)
-        ).to(torch.bfloat16)
-        * wq
-    ).unflatten(-1, (num_heads, head_dim))
-    k_norm = (
-        (
-            k_raw.float()
-            * torch.rsqrt(k_raw.float().square().mean(-1, keepdim=True) + 1e-6)
-        ).to(torch.bfloat16)
-        * wk
-    ).unflatten(-1, (num_heads, head_dim))
+    q_norm, k_norm = norm(q_raw, wq), norm(k_raw, wk)
     v_ref_new = v_raw.unflatten(-1, (num_heads, head_dim))
 
     k_all_ref = torch.cat((cache_k[:, :ref_t], cache_k[:, start:], k_norm), dim=1)
@@ -293,7 +272,6 @@ def test_iris_qkv_rmsnorm_rope_and_gather_kv(batch):
     assert torch.equal(v_buf, v_all_ref)
 
 
-@requires_cuda
 @torch.no_grad()
 def test_iris_wan_vae_quality_gate_exact_and_lossless():
     torch.manual_seed(4)
@@ -339,7 +317,6 @@ def test_iris_wan_vae_quality_gate_exact_and_lossless():
     torch.testing.assert_close(out_lossless, out_exact_1, atol=5e-2, rtol=5e-2)
 
 
-@requires_cuda
 @pytest.mark.usefixtures("single_process_model_parallel")
 @torch.no_grad()
 def test_iris_transformer_model_quality_toggle_and_eviction():
@@ -391,13 +368,12 @@ def test_iris_transformer_model_quality_toggle_and_eviction():
         )
 
         with set_forward_context(0, None, Req(sampling_params=IrisSamplingParams())):
-            o1 = model(latent1, t_zero, ctx, action, cache, commit=True)
-            o2 = model(latent2, t_mid, ctx, action, cache, commit=False)
-            o3 = model(latent2, t_zero, ctx, action, cache, commit=True)
-            # Triggers sliding-window eviction (1 + 2 + 2 > local_attn_size=3)
-            o4 = model(latent3, t_mid, ctx, action, cache, commit=False)
-            o5 = model(latent3, t_zero, ctx, action, cache, commit=True)
-        return (o1, o2, o3, o4, o5), cache
+            outputs = [model(latent1, t_zero, ctx, action, cache, commit=True)]
+            # The last commit crosses the three-frame cache window.
+            for latent in (latent2, latent3):
+                outputs.append(model(latent, t_mid, ctx, action, cache, commit=False))
+                outputs.append(model(latent, t_zero, ctx, action, cache, commit=True))
+        return outputs, cache
 
     toggle_quality_fusions([model], "exact")
     assert not IRIS_FUSED_OPS.is_enabled(model)
@@ -417,7 +393,5 @@ def test_iris_transformer_model_quality_toggle_and_eviction():
     for a, b in zip(fused_outs, exact_outs_1, strict=True):
         torch.testing.assert_close(a, b, atol=5e-2, rtol=5e-2)
     for fc, ec in zip(fused_cache, exact_cache, strict=True):
-        assert fc.keys.shape == ec.keys.shape
-        assert fc.values.shape == ec.values.shape
         torch.testing.assert_close(fc.keys, ec.keys, atol=5e-2, rtol=5e-2)
         torch.testing.assert_close(fc.values, ec.values, atol=5e-2, rtol=5e-2)
