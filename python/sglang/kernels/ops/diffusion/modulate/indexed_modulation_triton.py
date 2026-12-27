@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.numerics import mul_rn_f32, round_bf16_to_fp32
+from sglang.kernels.numerics import round_bf16_to_fp32
 from sglang.kernels.ops.diffusion.common.partial_sum import (
     PartialSum,
     PipelinedPartialSum,
@@ -214,9 +214,8 @@ def indexed_gate_bf16(
     return _indexed_gate_bf16(torch.empty_like(x), x, gate, other, indices)
 
 
-# FP32 modulation (serialized INT8 H3 keeps its AdaLN tables in FP32). Eager torch
-# computes these in FP32 and rounds to BF16 once at the end; mul_rn_f32 keeps the
-# product a separate rounding step so the following add cannot contract into an FMA.
+# Disable FMA in both FP32 launches so the product rounds before the add,
+# matching eager modulation of INT8 H3's FP32 AdaLN tables.
 
 
 @triton.jit
@@ -248,7 +247,7 @@ def _indexed_scale_shift_fp32_kernel(
         scale_ptr + index * stride_scale_row + columns, mask=mask, other=0.0
     )
 
-    scaled = mul_rn_f32(x, 1.0 + scale)
+    scaled = x * (1.0 + scale)
     tl.store(output_ptr + row * stride_x_row + columns, scaled + shift, mask=mask)
 
 
@@ -282,7 +281,7 @@ def _indexed_gate_fp32_kernel(
 
     tl.store(
         output_ptr + row * stride_output_row + columns,
-        x + mul_rn_f32(gate, other),
+        x + gate * other,
         mask=mask,
     )
 
@@ -311,6 +310,7 @@ def indexed_scale_shift_fp32_(
         indices.stride(0),
         BLOCK_N=block_n,
         num_warps=4,
+        enable_fp_fusion=False,
     )
     return x
 
@@ -340,6 +340,7 @@ def _indexed_gate_fp32(
         indices.stride(0),
         BLOCK_N=block_n,
         num_warps=4,
+        enable_fp_fusion=False,
     )
     return output
 

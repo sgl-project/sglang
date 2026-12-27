@@ -121,6 +121,8 @@ def test_pipelined_epilogue_kernels_bitexact(rows: int, dim: int, split: int):
     )
     assert events == ["rest"]
     assert torch.equal(actual, ref)
+    expected = x + gate.float().index_select(0, indices) * (mine + theirs)
+    assert torch.equal(actual, expected.bfloat16())
 
 
 @requires_cuda
