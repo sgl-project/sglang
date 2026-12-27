@@ -806,9 +806,15 @@ Match the target hardware profile, text requests, tokenization, arrival
 schedule, seed and output lengths on both sides. Use a tag identifying the
 deployment, workload and seed. The checker groups by tag, dataset, request rate and
 concurrency. It also requires matching backends, ordered input and output
-lengths, token totals and no request errors. These fields cannot prove that
-the prompt contents, hardware or clock were the same. Keep the raw files
-local as they may include generated text.
+lengths, token totals, workload IDs and no request errors.
+
+With `--output-details`, the serving benchmark derives `workload_id` from
+the ordered prompts or token IDs, requested output lengths, trace timestamps
+and routing keys. Same-length prompts can have different prefix reuse, so
+older reports without an ID must be regenerated. Multi-turn, image and
+non-JSON workloads are outside this check. The ID is computed after timing.
+It doesn't verify hardware, tokenizer settings, cache state or clock choice.
+Keep the raw files local as they may include generated text.
 
 For example, if your budget allows 10% relative error on mean TTFT and 5%
 on output throughput, run:

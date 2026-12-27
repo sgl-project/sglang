@@ -63,7 +63,11 @@ from sglang.benchmark.traffic_args import (
     dataset_specific_args,
     validate_parsed_gsp_args,
 )
-from sglang.benchmark.traffic_metrics import BenchmarkMetrics, calculate_metrics
+from sglang.benchmark.traffic_metrics import (
+    BenchmarkMetrics,
+    calculate_metrics,
+    workload_id,
+)
 from sglang.benchmark.traffic_requests import (
     ASYNC_REQUEST_FUNCS,
     BACKEND_API_PATHS,
@@ -595,6 +599,11 @@ async def benchmark(
         "generated_texts": [output.generated_text for output in outputs],
         "errors": [output.error for output in outputs],
     }
+
+    if args.output_details and metric_requests is not None:
+        trace_id = workload_id(metric_requests)
+        if trace_id is not None:
+            result_details["workload_id"] = trace_id
 
     if args.cache_report:
         result_details["cached_tokens"] = [o.cached_tokens for o in outputs]

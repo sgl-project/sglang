@@ -7,6 +7,7 @@ from sglang_simulator.tools.calibration import check_calibration
 def _run(ttft, *, tag="short", lengths=(4, 4, 4)):
     return {
         "tag": tag,
+        "workload_id": "replay-A",
         "backend": "sglang",
         "dataset_name": "autobench",
         "request_rate": "trace",
@@ -109,3 +110,23 @@ def test_closed_budget_and_failure_precedence():
         limits=limits,
     )
     assert mixed["decision"] == "fail"
+
+
+def test_matching_lengths_do_not_establish_workload_identity():
+    limits = {"mean_ttft_ms": 0.1}
+    original = _run(100)
+    changed = {**original, "workload_id": "replay-B"}
+    with pytest.raises(ValueError, match="workload_id"):
+        check_calibration(
+            measured=[original] * 9 + [changed], simulated=[original], limits=limits
+        )
+
+    old = original.copy()
+    del old["workload_id"]
+    with pytest.raises(ValueError, match="workload_id"):
+        check_calibration(measured=[old] * 10, simulated=[old], limits=limits)
+
+    result = check_calibration(
+        measured=[original] * 10, simulated=[original], limits=limits
+    )
+    assert result["buckets"][0]["workload_id"] == original["workload_id"]

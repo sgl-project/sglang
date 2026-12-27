@@ -57,7 +57,12 @@ def _shape(row: dict) -> tuple:
         and sum(outputs) == row["total_output_tokens"]
     ):
         raise ValueError(f"Incomplete or inconsistent run for {row['tag']}")
-    return row["backend"], inputs, outputs
+    identity = row.get("workload_id")
+    if not isinstance(identity, str) or not identity.strip():
+        raise ValueError(
+            "Missing workload_id. Regenerate both detailed reports from text requests"
+        )
+    return row["backend"], inputs, outputs, identity
 
 
 def _value(row: dict, metric: str) -> float:
@@ -132,13 +137,15 @@ def check_calibration(
     for row in measured:
         key = _bucket(row)
         if key not in shapes or _shape(row) != shapes[key]:
-            raise ValueError(f"Unmatched workload or request lengths: {key}")
+            raise ValueError(
+                f"Unmatched workload, workload_id or request lengths: {key}"
+            )
         for name in limits:
             observations[key][name].append(_value(row, name))
 
     # Bonferroni controls joint coverage even when latency and throughput covary.
     tail = (1 - confidence) / (2 * len(predictions) * len(limits))
-    total = sum(len(inputs) for _, inputs, _ in shapes.values())
+    total = sum(len(shape[1]) for shape in shapes.values())
     summary = dict.fromkeys(limits, 0.0)
     decisions = set()
     buckets = []
@@ -163,6 +170,7 @@ def check_calibration(
         buckets.append(
             {
                 "tag": tag,
+                "workload_id": shapes[key][3],
                 "dataset_name": dataset,
                 "request_rate": rate,
                 "max_concurrency": concurrency,
