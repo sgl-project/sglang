@@ -2940,13 +2940,13 @@ class MiniMaxH3DiTBlock(nn.Module):
         else:
             out = self.mlp(h)
         if (
-            next_norm1 is not None
+            isinstance(next_norm1, nn.RMSNorm)
             and next_msa_adaln is not None
             and not current_platform.is_npu()
             and not self.preserve_input_for_cache_dit
             and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
             and next_norm1.weight is not None
-            and getattr(next_norm1, "eps", None) is not None
+            and next_norm1.eps is not None
             and can_use_indexed_gate_rmsnorm_scale_shift(
                 residual,
                 gate,

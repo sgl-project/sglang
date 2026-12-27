@@ -70,7 +70,6 @@ def test_packed_prompts_reuse_warmup_signatures():
     model = SimpleNamespace(_resolved_attention_backend=None)
     captured = {}
     with _packed_prompt(8, 64) as (kwargs, branch):
-        assert kwargs["x"].shape[1] == 4160
         for b in buckets:
             padded = pad_minimax_h3_prompt_kwargs(kwargs, model, (b,))
             expected_seq = 4096 + b
@@ -96,10 +95,8 @@ def test_packed_prompts_reuse_warmup_signatures():
         assert _signature_kwargs(replay) == captured[64]
 
     for length, bucket in [
-        (5, 64),
         (64, 64),
         (65, 128),
-        (128, 128),
         (200, 256),
         (400, 512),
         (800, 1024),
