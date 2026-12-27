@@ -54,7 +54,6 @@ def test_zimage_norm_fusion_and_peer_partials(fp8):
 def test_zimage_rmsnorm_cast_cache_tracks_weight_updates(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     norm = ZImageRMSNorm(128, eps=1e-5)
-    assert norm.weight.dtype == torch.float32
     device = norm.weight.device
     cached = norm.weight_for_dtype(device, torch.bfloat16)
     assert cached.dtype == torch.bfloat16

@@ -778,7 +778,7 @@ class ZImageTransformerBlock(nn.Module):
 
             # Attention block (optionally fuse prior block's FFN residual into attn_norm1)
             norm_fused = self.enable_zimage_native_norm_fusion
-            peer_partials = getattr(self, "enable_zimage_peer_partials", False)
+            peer_partials = self.enable_zimage_peer_partials
             if pending_ffn is not None:
                 prev_ffn_out, prev_gate_mlp, prev_ffn_norm2 = pending_ffn
                 x, attn_in = zimage_rmsnorm_tanh_mul_add(
