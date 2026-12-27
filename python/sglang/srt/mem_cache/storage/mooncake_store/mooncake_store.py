@@ -42,9 +42,10 @@ from sglang.srt.runtime_context import get_schedule
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600  # 10min
 DEFAULT_TENANT_ID = "default"
-# Keys per existence or session call, and how many such calls run at once.
-METADATA_KEYS_PER_CALL = 1024
-METADATA_EXECUTOR = ThreadPoolExecutor(16, thread_name_prefix="mooncake-metadata")
+# Keys per existence or session call, and how many such calls run at once. More
+# or longer calls hold up the lookups of other servers on the same master.
+METADATA_KEYS_PER_CALL = 256
+METADATA_EXECUTOR = ThreadPoolExecutor(4, thread_name_prefix="mooncake-metadata")
 # This thread's request context, for a call that finishes on other threads.
 _REQUEST_CONTEXT: ContextVar[Optional[dict]] = ContextVar(
     "mooncake_request_context", default=None

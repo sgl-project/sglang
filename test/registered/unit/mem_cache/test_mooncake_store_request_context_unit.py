@@ -184,7 +184,7 @@ class TestMooncakeStoreReadPathWrapping(unittest.TestCase):
         binding.batch_is_exist = batch_is_exist
         store = _make_mooncake_store(binding)
         with store.request_context(request_id="r-1"):
-            store._batch_exist([str(i) for i in range(2500)])
+            store._batch_exist([str(i) for i in range(600)])
         self.assertEqual(seen, ["r-1"] * 3)
 
     def test_batch_exists_sets_request_context_from_extra_info(self):

@@ -536,13 +536,13 @@ class TestMooncakeGroupSemantics(CustomTestCase):
             return [0] * len(keys)
 
         fake_store.batch_is_exist, fake_store.batch_get_session_start = exist, start
-        keys = [str(i) for i in range(2500)]
+        keys = [str(i) for i in range(1000)]
         self.assertEqual(
-            store._batch_exist(keys), [int(i % 3 == 0) for i in range(2500)]
+            store._batch_exist(keys), [int(i % 3 == 0) for i in range(1000)]
         )
         with self.assertRaisesRegex(RuntimeError, "Injected session failure"):
             store.start_get_sessions(keys)
-        self.assertCountEqual(opened, keys[1024:])
+        self.assertCountEqual(opened, keys[256:])
 
     def test_default_local_buffer_size_is_preserved(self):
         _, fake_store = _make_store()
