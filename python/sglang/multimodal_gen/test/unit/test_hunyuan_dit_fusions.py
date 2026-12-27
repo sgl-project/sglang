@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for HunyuanVideo DiT fused QKNorm+RoPE+pack, split single-stream
-linear1/linear2, and bit-exact cross-block residual-norm chaining."""
 
 from __future__ import annotations
-
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -14,11 +10,6 @@ from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     HUNYUAN_QKNORM,
     hunyuan_qkv_qknorm_rope_pack,
-)
-from sglang.multimodal_gen.runtime.distributed.parallel_state import (
-    cleanup_dist_env_and_memory,
-    init_distributed_environment,
-    initialize_model_parallel,
 )
 from sglang.multimodal_gen.runtime.models.dits.hunyuanvideo import (
     MMDoubleStreamBlock,
@@ -87,15 +78,14 @@ def test_hunyuan_qkv_qknorm_rope_pack_matches_fp64_oracle(
 ) -> None:
     torch.manual_seed(0)
     device = torch.device("cuda")
-    # Use non-contiguous QKV slices (as produced by MergedColumnParallelLinear)
     img_qkv = torch.randn(
         batch, img_tokens, 3, num_heads, head_dim, device=device, dtype=torch.bfloat16
     )
     txt_qkv = torch.randn(
         batch, txt_tokens, 3, num_heads, head_dim, device=device, dtype=torch.bfloat16
     )
-    img_q, img_k, img_v = img_qkv[:, :, 0], img_qkv[:, :, 1], img_qkv[:, :, 2]
-    txt_q, txt_k, txt_v = txt_qkv[:, :, 0], txt_qkv[:, :, 1], txt_qkv[:, :, 2]
+    img_q, img_k, img_v = img_qkv.unbind(2)
+    txt_q, txt_k, txt_v = txt_qkv.unbind(2)
 
     img_qw = torch.randn(head_dim, device=device, dtype=torch.bfloat16)
     img_kw = torch.randn(head_dim, device=device, dtype=torch.bfloat16)
@@ -109,7 +99,7 @@ def test_hunyuan_qkv_qknorm_rope_pack_matches_fp64_oracle(
         max(1, img_tokens), head_dim // 2, device=device, dtype=torch.float32
     )
 
-    fq, fk, fv = hunyuan_qkv_qknorm_rope_pack(
+    args = (
         img_q,
         img_k,
         img_v,
@@ -122,8 +112,8 @@ def test_hunyuan_qkv_qknorm_rope_pack_matches_fp64_oracle(
         txt_kw,
         cos,
         sin,
-        eps=1e-6,
     )
+    fq, fk, fv = hunyuan_qkv_qknorm_rope_pack(*args, eps=1e-6)
     assert fq.shape == (batch, img_tokens + txt_tokens, num_heads, head_dim)
     assert fk.shape == fq.shape
     assert fv.shape == fq.shape
@@ -135,23 +125,8 @@ def test_hunyuan_qkv_qknorm_rope_pack_matches_fp64_oracle(
     if img_tokens + txt_tokens == 0:
         return
 
-    oq, ok, _ = _fp64_qknorm_rope_oracle(
-        img_q,
-        img_k,
-        img_v,
-        txt_q,
-        txt_k,
-        txt_v,
-        img_qw,
-        img_kw,
-        txt_qw,
-        txt_kw,
-        cos,
-        sin,
-        eps=1e-6,
-    )
+    oq, ok, _ = _fp64_qknorm_rope_oracle(*args, eps=1e-6)
 
-    # Reference separate BF16 QK-RMSNorm -> BF16 RoPE pack
     def _ref_rmsnorm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         xf = x.float()
         rrms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
@@ -167,86 +142,62 @@ def test_hunyuan_qkv_qknorm_rope_pack_matches_fp64_oracle(
         cos[:img_tokens],
         sin[:img_tokens],
     )
-    fused_q_rms = (fq.double() - oq).pow(2).mean().sqrt().item()
-    ref_q_rms = (rq.double() - oq).pow(2).mean().sqrt().item()
-    fused_k_rms = (fk.double() - ok).pow(2).mean().sqrt().item()
-    ref_k_rms = (rk.double() - ok).pow(2).mean().sqrt().item()
-    # Fused avoids intermediate BF16 quantization between RMSNorm and RoPE.
-    assert fused_q_rms <= ref_q_rms * 1.05 + 1e-6
-    assert fused_k_rms <= ref_k_rms * 1.05 + 1e-6
+    for fused, reference, oracle in [(fq, rq, oq), (fk, rk, ok)]:
+        fused_rms = (fused.double() - oracle).square().mean().sqrt()
+        ref_rms = (reference.double() - oracle).square().mean().sqrt()
+        assert fused_rms <= ref_rms * 1.05 + 1e-6
 
 
 @requires_cuda
-def test_hunyuan_qkv_qknorm_rope_pack_int64_row_offsets() -> None:
-    """Verify row offset arithmetic does not overflow int32 on large strides."""
-    device = torch.device("cuda")
-    head_dim = 128
-    num_heads = 2
-    img_tokens = 2
-    txt_tokens = 2
-    # Construct a view with a large synthetic stride along seq using expand
-    base_img = torch.randn(
-        1, 1, 3, num_heads, head_dim, device=device, dtype=torch.bfloat16
-    )
-    base_txt = torch.randn(
-        1, 1, 3, num_heads, head_dim, device=device, dtype=torch.bfloat16
-    )
-    img_q = base_img[:, :, 0].expand(1, img_tokens, num_heads, head_dim)
-    img_k = base_img[:, :, 1].expand(1, img_tokens, num_heads, head_dim)
-    img_v = base_img[:, :, 2].expand(1, img_tokens, num_heads, head_dim)
-    txt_q = base_txt[:, :, 0].expand(1, txt_tokens, num_heads, head_dim)
-    txt_k = base_txt[:, :, 1].expand(1, txt_tokens, num_heads, head_dim)
-    txt_v = base_txt[:, :, 2].expand(1, txt_tokens, num_heads, head_dim)
-    w = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
-    cos = torch.ones(img_tokens, head_dim // 2, device=device, dtype=torch.float32)
-    sin = torch.zeros(img_tokens, head_dim // 2, device=device, dtype=torch.float32)
+def test_qkv_pack_with_zero_sequence_stride():
+    def broadcast_qkv():
+        base = torch.randn(1, 1, 3, 2, 128, device="cuda", dtype=torch.bfloat16)
+        return base.expand(-1, 2, -1, -1, -1).unbind(2)
 
-    q, k, v = hunyuan_qkv_qknorm_rope_pack(
-        img_q, img_k, img_v, txt_q, txt_k, txt_v, w, w, w, w, cos, sin, eps=1e-6
-    )
+    inputs = (*broadcast_qkv(), *broadcast_qkv())
+    weight = torch.ones(128, device="cuda", dtype=torch.bfloat16)
+    cos = torch.ones(2, 64, device="cuda", dtype=torch.float32)
+    sin = torch.zeros_like(cos)
+
+    def pack(tensors):
+        return hunyuan_qkv_qknorm_rope_pack(
+            *tensors, weight, weight, weight, weight, cos, sin, eps=1e-6
+        )
+
+    q, k, v = pack(inputs)
+    q_ref, k_ref, _ = pack([x.contiguous() for x in inputs])
+    assert torch.equal(q, q_ref)
+    assert torch.equal(k, k_ref)
     assert torch.isfinite(q).all() and torch.isfinite(k).all()
-    assert torch.equal(v, torch.cat((img_v, txt_v), dim=1))
+    assert torch.equal(v, torch.cat((inputs[2], inputs[5]), dim=1))
 
 
-@pytest.fixture(scope="module")
-def single_gpu_dist():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
-    cleanup_dist_env_and_memory()
-    init_distributed_environment(
-        world_size=1,
-        rank=0,
-        distributed_init_method="tcp://127.0.0.1:29741",
-        local_rank=0,
-    )
-    initialize_model_parallel(sequence_parallel_degree=1)
-    yield
-    cleanup_dist_env_and_memory()
+def _attention(q, k, v, **kwargs):
+    return (q * 0.25 + k * 0.25 + v * 0.5).contiguous()
+
+
+def _block(cls, monkeypatch):
+    block = cls(
+        hidden_size=512, num_attention_heads=4, mlp_ratio=4.0, dtype=torch.bfloat16
+    ).to(device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        for param in block.parameters():
+            param.normal_(0.0, 0.02)
+    monkeypatch.setattr(block.attn, "forward", _attention)
+    return block
 
 
 @requires_cuda
-def test_mmsinglestreamblock_split_linear_and_exact_gate(single_gpu_dist) -> None:
+@pytest.mark.usefixtures("single_process_model_parallel")
+def test_mmsinglestreamblock_split_linear_and_exact_gate(monkeypatch):
     torch.manual_seed(123)
     device = torch.device("cuda")
-    hidden_size = 512
-    num_heads = 4
-    head_dim = hidden_size // num_heads
+    hidden_size, head_dim = 512, 128
     img_len = 64
     txt_len = 16
     seq_len = img_len + txt_len
 
-    block = MMSingleStreamBlock(
-        hidden_size=hidden_size,
-        num_attention_heads=num_heads,
-        mlp_ratio=4.0,
-        dtype=torch.bfloat16,
-    ).to(device=device, dtype=torch.bfloat16)
-    # Deterministic non-degenerate weights
-    with torch.no_grad():
-        for p in block.parameters():
-            p.normal_(0.0, 0.02)
-
-    # Verify prev_residual_input_norm adds zero extra parameters/buffers to state_dict
+    block = _block(MMSingleStreamBlock, monkeypatch)
     assert not any(
         k.startswith("prev_residual_input_norm.") for k in block.state_dict()
     )
@@ -256,77 +207,46 @@ def test_mmsinglestreamblock_split_linear_and_exact_gate(single_gpu_dist) -> Non
     cos = torch.randn(img_len, head_dim // 2, device=device, dtype=torch.float32)
     sin = torch.randn(img_len, head_dim // 2, device=device, dtype=torch.float32)
 
-    # Mock attention to a deterministic pure function so we isolate block math
-    def _fake_attn(q, k, v, **kwargs):
-        return (q * 0.25 + k * 0.25 + v * 0.5).contiguous()
-
-    with patch.object(block.attn, "forward", side_effect=_fake_attn), torch.no_grad():
-        # 1. Exact mode: both quality gates unmounted -> baseline eager path
+    args = (x, vec, txt_len, (cos, sin))
+    with torch.no_grad():
         FUSED_LINEAR_GELU.unmount(block)
         HUNYUAN_QKNORM.unmount(block)
         assert not block._can_use_split_linear_path(x)
-        out_exact_1 = block(x, vec, txt_len, (cos, sin))
-        out_exact_2 = block(x, vec, txt_len, (cos, sin))
-        assert torch.equal(out_exact_1, out_exact_2)
-
-        # 2. Lossless mode: mount both gates -> split linear + fused qknorm+rope+pack
+        exact = block(*args)
         assert FUSED_LINEAR_GELU.mount(block)
         assert HUNYUAN_QKNORM.mount(block)
         assert block._can_use_split_linear_path(x)
-        out_fused = block(x, vec, txt_len, (cos, sin))
-
-        # 3. Verify close agreement with baseline (BF16 GEMM rounding only)
-        rel_err = (
-            (out_fused.float() - out_exact_1.float()).norm()
-            / out_exact_1.float().norm().clamp_min(1e-6)
-        ).item()
-        assert rel_err < 5e-3, f"Unexpected relative error: {rel_err}"
-
-    # 4. Under grad enabled, split linear path must cleanly disable
-    with torch.enable_grad():
-        assert not block._can_use_split_linear_path(x)
-
-    # 5. Unmounting restores exact bitwise parity
-    with patch.object(block.attn, "forward", side_effect=_fake_attn), torch.no_grad():
+        fused = block(*args)
+        diff = (fused.float() - exact.float()).norm()
+        assert diff / exact.float().norm().clamp_min(1e-6) < 5e-3
+        with torch.enable_grad():
+            assert not block._can_use_split_linear_path(x)
         FUSED_LINEAR_GELU.unmount(block)
         HUNYUAN_QKNORM.unmount(block)
-        out_exact_3 = block(x, vec, txt_len, (cos, sin))
-        assert torch.equal(out_exact_1, out_exact_3)
+        assert torch.equal(block(*args), exact)
 
 
 @requires_cuda
-def test_cross_block_residual_norm_chaining_is_bit_exact(single_gpu_dist) -> None:
+@pytest.mark.usefixtures("single_process_model_parallel")
+@torch.no_grad()
+def test_cross_block_residual_norm_chaining_is_bit_exact(monkeypatch):
     torch.manual_seed(7)
     device = torch.device("cuda")
-    hidden_size = 512
-    num_heads = 4
-    head_dim = hidden_size // num_heads
+    hidden_size, head_dim = 512, 128
     img_len = 64
     txt_len = 16
 
-    def _fake_attn(q, k, v, **kwargs):
-        return (q * 0.25 + k * 0.25 + v * 0.5).contiguous()
+    def make_chain(cls):
+        blocks = nn.ModuleList(_block(cls, monkeypatch) for _ in range(3))
+        for block in blocks:
+            assert block.chains_residual
+            HUNYUAN_QKNORM.mount(block)
+            FUSED_LINEAR_GELU.mount(block)
+        return blocks
 
-    # --- A. MMDoubleStreamBlock chaining (3 blocks) ---
-    dbl_blocks = nn.ModuleList(
-        [
-            MMDoubleStreamBlock(
-                hidden_size=hidden_size,
-                num_attention_heads=num_heads,
-                mlp_ratio=4.0,
-                dtype=torch.bfloat16,
-            ).to(device=device, dtype=torch.bfloat16)
-            for _ in range(3)
-        ]
-    )
-    with torch.no_grad():
-        for p in dbl_blocks.parameters():
-            p.normal_(0.0, 0.02)
-    for b in dbl_blocks:
-        assert b.chains_residual
-        assert not any("prev_residual_attn_norm" in k for k in b.state_dict())
-        HUNYUAN_QKNORM.mount(b)
-        FUSED_LINEAR_GELU.mount(b)
+    dbl_blocks = make_chain(MMDoubleStreamBlock)
+    for block in dbl_blocks:
+        assert not any("prev_residual_attn_norm" in k for k in block.state_dict())
 
     img = torch.randn(1, img_len, hidden_size, device=device, dtype=torch.bfloat16)
     txt = torch.randn(1, txt_len, hidden_size, device=device, dtype=torch.bfloat16)
@@ -334,82 +254,49 @@ def test_cross_block_residual_norm_chaining_is_bit_exact(single_gpu_dist) -> Non
     cos = torch.randn(img_len, head_dim // 2, device=device, dtype=torch.float32)
     sin = torch.randn(img_len, head_dim // 2, device=device, dtype=torch.float32)
 
-    with (
-        patch.object(dbl_blocks[0].attn, "forward", side_effect=_fake_attn),
-        patch.object(dbl_blocks[1].attn, "forward", side_effect=_fake_attn),
-        patch.object(dbl_blocks[2].attn, "forward", side_effect=_fake_attn),
-        torch.no_grad(),
-    ):
-        # Unchained
-        u_img, u_txt = img.clone(), txt.clone()
-        for b in dbl_blocks:
-            u_img, u_txt = b(u_img, u_txt, vec, (cos, sin))
+    u_img, u_txt = img.clone(), txt.clone()
+    for b in dbl_blocks:
+        u_img, u_txt = b(u_img, u_txt, vec, (cos, sin))
 
-        # Chained
-        c_img, c_txt = img.clone(), txt.clone()
-        p_img = p_txt = None
-        for b in dbl_blocks[:-1]:
-            c_img, c_txt, p_img, p_txt = b(
-                c_img,
-                c_txt,
-                vec,
-                (cos, sin),
-                pending_img_residual=p_img,
-                pending_txt_residual=p_txt,
-                defer_residual=True,
-            )
-        c_img, c_txt = dbl_blocks[-1](
+    c_img, c_txt = img.clone(), txt.clone()
+    p_img = p_txt = None
+    for b in dbl_blocks[:-1]:
+        c_img, c_txt, p_img, p_txt = b(
             c_img,
             c_txt,
             vec,
             (cos, sin),
             pending_img_residual=p_img,
             pending_txt_residual=p_txt,
+            defer_residual=True,
         )
-        assert torch.equal(u_img, c_img), "Double-stream chained img must be bit-exact"
-        assert torch.equal(u_txt, c_txt), "Double-stream chained txt must be bit-exact"
-
-    # --- B. MMSingleStreamBlock chaining (3 blocks) ---
-    sng_blocks = nn.ModuleList(
-        [
-            MMSingleStreamBlock(
-                hidden_size=hidden_size,
-                num_attention_heads=num_heads,
-                mlp_ratio=4.0,
-                dtype=torch.bfloat16,
-            ).to(device=device, dtype=torch.bfloat16)
-            for _ in range(3)
-        ]
+    c_img, c_txt = dbl_blocks[-1](
+        c_img,
+        c_txt,
+        vec,
+        (cos, sin),
+        pending_img_residual=p_img,
+        pending_txt_residual=p_txt,
     )
-    with torch.no_grad():
-        for p in sng_blocks.parameters():
-            p.normal_(0.0, 0.02)
-    for b in sng_blocks:
-        assert b.chains_residual
-        HUNYUAN_QKNORM.mount(b)
-        FUSED_LINEAR_GELU.mount(b)
+    assert torch.equal(u_img, c_img)
+    assert torch.equal(u_txt, c_txt)
 
+    sng_blocks = make_chain(MMSingleStreamBlock)
     x = torch.cat((img, txt), dim=1)
-    with (
-        patch.object(sng_blocks[0].attn, "forward", side_effect=_fake_attn),
-        patch.object(sng_blocks[1].attn, "forward", side_effect=_fake_attn),
-        patch.object(sng_blocks[2].attn, "forward", side_effect=_fake_attn),
-        torch.no_grad(),
-    ):
-        u_x = x.clone()
-        for b in sng_blocks:
-            u_x = b(u_x, vec, txt_len, (cos, sin))
+    u_x = x.clone()
+    for b in sng_blocks:
+        u_x = b(u_x, vec, txt_len, (cos, sin))
 
-        c_x = x.clone()
-        pending = None
-        for b in sng_blocks[:-1]:
-            c_x, pending = b(
-                c_x,
-                vec,
-                txt_len,
-                (cos, sin),
-                pending_residual=pending,
-                defer_residual=True,
-            )
-        c_x = sng_blocks[-1](c_x, vec, txt_len, (cos, sin), pending_residual=pending)
-        assert torch.equal(u_x, c_x), "Single-stream chained x must be bit-exact"
+    c_x = x.clone()
+    pending = None
+    for b in sng_blocks[:-1]:
+        c_x, pending = b(
+            c_x,
+            vec,
+            txt_len,
+            (cos, sin),
+            pending_residual=pending,
+            defer_residual=True,
+        )
+    c_x = sng_blocks[-1](c_x, vec, txt_len, (cos, sin), pending_residual=pending)
+    assert torch.equal(u_x, c_x)
