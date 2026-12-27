@@ -56,8 +56,8 @@ from sglang.srt.disaggregation.mori.peer_info import (
     TransferInfo,
 )
 from sglang.srt.disaggregation.mori.transport import (
-    MoriHandle,
-    MoriRemoteBuffers,
+    MoriDrain,
+    MoriFailure,
     MoriTransport,
 )
 from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
@@ -157,20 +157,10 @@ class GroupedIndexPlan:
         )
 
 
-class _MoriTransferSubmissionError(RuntimeError):
-    def __init__(self, message: str, statuses: List[MoriHandle]):
-        super().__init__(message)
-        self.statuses = statuses
-
-
-class _SubmissionLocal(threading.local):
-    """Per-thread sink for statuses issued by a submission still in progress.
-
-    `statuses` is None outside a tracked submission, so a leaf that records
-    into it is a no-op on threads that are not submitting.
-    """
-
-    statuses: Optional[List[MoriHandle]] = None
+class _MoriTransferError(RuntimeError):
+    def __init__(self, failure: MoriFailure):
+        super().__init__(failure.reason)
+        self.failure = failure
 
 
 class MoriKVManager(CommonKVManager):
@@ -207,7 +197,6 @@ class MoriKVManager(CommonKVManager):
         # registered in hv1, whose messages name the rank by that address.
         self._peer_engines: Dict[Tuple[str, int], str] = {}
         self.transfer_lock = threading.Lock()
-        self._submission_local = _SubmissionLocal()
         self._zmq_ctx = zmq.Context()
         # Set by teardown() to make worker threads exit (PoC: P<->D role switch).
         self._stopped = False
@@ -224,7 +213,7 @@ class MoriKVManager(CommonKVManager):
             self._abort_ack_lock = threading.Lock()
             if self.enable_deferred_decode_kv_release:
                 self._drain_queue: Queue[
-                    Optional[Tuple[TransferKVChunk, List[MoriHandle]]]
+                    Optional[Tuple[TransferKVChunk, MoriDrain]]
                 ] = Queue(maxsize=self._num_shards)
             for shard, queue in enumerate(self._transfer_queues):
                 # Track the thread so teardown() can join it: otherwise every
@@ -308,53 +297,29 @@ class MoriKVManager(CommonKVManager):
             if kv_chunk is None:
                 break
             self._mark_transfer_started(kv_chunk)
+            drain = None
             try:
-                is_quiescent = self._process_transfer_chunk(kv_chunk)
-            except _MoriTransferSubmissionError as exc:
-                logger.exception(
-                    "Mori transfer submission failed for room %s",
-                    kv_chunk.room,
-                )
-                self._handle_submission_failure(kv_chunk, exc)
-                continue
+                self._process_transfer_chunk(kv_chunk)
             except Exception as exc:
-                failure_reason = f"transfer worker raised: {exc!r}"
-                try:
-                    logger.exception(
-                        "Mori transfer worker failed for room %s",
-                        kv_chunk.room,
-                    )
-                except Exception:
-                    pass
+                if isinstance(exc, _MoriTransferError):
+                    drain = exc.failure.drain
+                    if not exc.failure.timed_out:
+                        self._poison_abort_ack(kv_chunk.room)
+                logger.exception("Mori transfer failed for room %s", kv_chunk.room)
                 try:
                     self.conclude_failure(
-                        bootstrap_room=kv_chunk.room, failure_reason=failure_reason
+                        bootstrap_room=kv_chunk.room, failure_reason=str(exc)
                     )
                 except Exception:
-                    try:
-                        logger.exception(
-                            "Mori transfer worker failover failed for room %s",
-                            kv_chunk.room,
-                        )
-                    except Exception:
-                        pass
-                self._mark_transfer_quiescent(kv_chunk)
-                continue
-
-            if is_quiescent:
-                self._mark_transfer_quiescent(kv_chunk)
-
-    def _handle_submission_failure(
-        self, kv_chunk: TransferKVChunk, exc: _MoriTransferSubmissionError
-    ) -> None:
-        failure_reason = str(exc)
-        if exc.statuses:
-            self._enqueue_transfer_drain(kv_chunk, exc.statuses, failure_reason)
-            return
-        self._mark_transfer_quiescent(kv_chunk)
-        self.conclude_failure(
-            bootstrap_room=kv_chunk.room, failure_reason=failure_reason
-        )
+                    logger.exception("Failed to notify room %s", kv_chunk.room)
+            finally:
+                if drain is None:
+                    self._mark_transfer_quiescent(kv_chunk)
+                elif self.enable_deferred_decode_kv_release:
+                    # The drainer now owns the outstanding count.
+                    self._drain_queue.put((kv_chunk, drain))
+                else:
+                    self._drain_transfer(kv_chunk, drain)
 
     def _mark_transfer_started(self, kv_chunk: TransferKVChunk) -> None:
         if not self.enable_deferred_decode_kv_release:
@@ -375,144 +340,55 @@ class MoriKVManager(CommonKVManager):
                     targets = self._deferred_ack_targets.pop(room, None)
         self._send_abort_acks(room, targets)
 
-    def _poison_failed_transfer(self, room: int, statuses: List[MoriHandle]) -> None:
-        # FAILED makes no claim on what the write still puts into the decode's
-        # pages, so the room never acks and decode falls back to its timeout.
-        if (
-            self.enable_deferred_decode_kv_release
-            and self.transport.status_all(statuses).status is Status.FAILED
-        ):
+    def _poison_abort_ack(self, room: int) -> None:
+        # A failed status can leave writes on other QPs in flight.
+        if self.enable_deferred_decode_kv_release:
             with self._abort_ack_lock:
                 self.poison_deferred_ack_room(room)
 
-    def _process_transfer_chunk(self, kv_chunk: TransferKVChunk) -> bool:
+    def _process_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
         room = kv_chunk.room
         if self._should_skip_transfer(room):
-            return True
+            return
 
         if kv_chunk.wait_event is not None:
             kv_chunk.wait_event.synchronize()
 
-        if self._should_skip_transfer(room):
-            return True
-
-        statuses = self._submit_transfer_chunk(kv_chunk)
-
-        if self._should_skip_transfer(room):
-            if not self.enable_deferred_decode_kv_release:
-                return True
-            # Aborted after submit: the writes must still quiesce before the ACK,
-            # but that wait belongs to the drainer, not this shard worker.
-            self._enqueue_transfer_drain(kv_chunk, statuses, None)
-            return False
-
-        failure_reason, is_quiescent = self._wait_for_chunk_completion(
-            kv_chunk, statuses
+        deadline = None
+        if self._transfer_timeout_ms > 0:
+            deadline = time.monotonic() + self._transfer_timeout_ms / 1000
+        self._submit_kv_transfer(
+            room,
+            kv_chunk.prefill_kv_indices,
+            kv_chunk.index_slice,
+            kv_chunk.is_last_chunk,
+            aux_index=kv_chunk.prefill_aux_index,
+            state_indices=kv_chunk.state_indices,
+            num_kv_tokens=kv_chunk.num_kv_tokens,
+            deadline=deadline,
         )
-        if not is_quiescent:
-            # The drainer now owns the decrement.
-            return False
-        self._poison_failed_transfer(room, statuses)
-        if self._should_skip_transfer(room):
-            return True
-        if failure_reason is not None:
-            self.conclude_failure(bootstrap_room=room, failure_reason=failure_reason)
-            return True
-
-        if kv_chunk.is_last_chunk:
-            # conclude_transfer downgrades to Failed when a failure was recorded
-            # while this chunk was in flight, and applies the same status locally
-            # and on the wire.
+        if kv_chunk.is_last_chunk and not self._should_skip_transfer(room):
             self.conclude_transfer(bootstrap_room=room, status=KVPoll.Success)
-        return True
-
-    def _wait_for_chunk_completion(
-        self, kv_chunk: TransferKVChunk, statuses: List[MoriHandle]
-    ) -> Tuple[Optional[str], bool]:
-        try:
-            failure_reason = self._wait_transfer_completion(statuses)
-            is_quiescent = not self.enable_deferred_decode_kv_release or not any(
-                self.transport.status(handle).status is Status.PENDING
-                for handle in statuses
-            )
-        except Exception as exc:
-            if not self.enable_deferred_decode_kv_release:
-                raise
-            failure_reason = f"Transfer completion failed: {exc!r}"
-            is_quiescent = False
-
-        if not is_quiescent:
-            self._enqueue_transfer_drain(kv_chunk, statuses, failure_reason)
-        return failure_reason, is_quiescent
-
-    def _submit_transfer_chunk(self, kv_chunk: TransferKVChunk) -> List[MoriHandle]:
-        if not self.enable_deferred_decode_kv_release:
-            return self._submit_kv_transfer(
-                kv_chunk.room,
-                kv_chunk.prefill_kv_indices,
-                kv_chunk.index_slice,
-                kv_chunk.is_last_chunk,
-                aux_index=kv_chunk.prefill_aux_index,
-                state_indices=kv_chunk.state_indices,
-                num_kv_tokens=kv_chunk.num_kv_tokens,
-            )
-
-        self._submission_local.statuses = []
-        try:
-            return self._submit_kv_transfer(
-                kv_chunk.room,
-                kv_chunk.prefill_kv_indices,
-                kv_chunk.index_slice,
-                kv_chunk.is_last_chunk,
-                aux_index=kv_chunk.prefill_aux_index,
-                state_indices=kv_chunk.state_indices,
-                num_kv_tokens=kv_chunk.num_kv_tokens,
-            )
-        except Exception as exc:
-            raise _MoriTransferSubmissionError(
-                f"Transfer submission failed: {exc}",
-                list(self._submission_local.statuses),
-            ) from exc
-        finally:
-            self._submission_local.statuses = None
-
-    def _enqueue_transfer_drain(
-        self,
-        kv_chunk: TransferKVChunk,
-        statuses: List[MoriHandle],
-        failure_reason: Optional[str],
-    ) -> None:
-        # Conclude before the handoff so decode hears now and later chunks skip;
-        # only the ACK waits for the drain.
-        if failure_reason is not None:
-            self.conclude_failure(
-                bootstrap_room=kv_chunk.room, failure_reason=failure_reason
-            )
-        self._drain_queue.put((kv_chunk, statuses))
 
     def _drain_worker(self) -> None:
         while True:
             item = self._drain_queue.get()
-            # teardown() pushes a None sentinel, as for the transfer workers.
             if item is None:
                 break
-            kv_chunk, statuses = item
-            while True:
-                try:
-                    self._drain_transfer_statuses(kv_chunk, statuses)
-                    break
-                except Exception:
-                    logger.exception(
-                        "Mori transfer drainer failed for room %s; retrying",
-                        kv_chunk.room,
-                    )
-                    time.sleep(max(self._wait_poll_ms, 1) / 1000)
+            self._drain_transfer(*item)
 
-    def _drain_transfer_statuses(
-        self, kv_chunk: TransferKVChunk, statuses: List[MoriHandle]
-    ) -> None:
-        self.transport.wait(statuses)
-        self._poison_failed_transfer(kv_chunk.room, statuses)
+    def _drain_transfer(self, kv_chunk: TransferKVChunk, drain: MoriDrain) -> None:
+        while True:
+            try:
+                succeeded = drain.wait()
+                break
+            except Exception:
+                logger.exception(
+                    "Mori transfer drainer failed for room %s; retrying", kv_chunk.room
+                )
+                time.sleep(max(self._wait_poll_ms, 1) / 1000)
+        if not succeeded:
+            self._poison_abort_ack(kv_chunk.room)
         self._mark_transfer_quiescent(kv_chunk)
 
     def _should_skip_transfer(self, room: int) -> bool:
@@ -525,22 +401,6 @@ class MoriKVManager(CommonKVManager):
             )
             return True
         return False
-
-    def _wait_transfer_completion(self, statuses: List[MoriHandle]) -> Optional[str]:
-        if not statuses:
-            return None
-
-        start = time.perf_counter()
-        sla_ms = self._transfer_timeout_ms
-
-        while True:
-            result = self.transport.wait_all(statuses, timeout_ms=self._wait_poll_ms)
-            if result.status is not Status.PENDING:
-                if result.status is Status.DONE:
-                    return None
-                return result.reason
-            if sla_ms > 0 and (time.perf_counter() - start) * 1000 >= sla_ms:
-                return f"KV transfer exceeded SLA {sla_ms}ms"
 
     def prepare_send_state_indices(
         self, state_indices: Optional[List]
@@ -1051,30 +911,21 @@ class MoriKVManager(CommonKVManager):
         dst_slice = dst_keys[start_layer:end_layer]
         return src_keys, dst_slice, num_local_layers
 
-    def _submit_batch_transfer_plan(
-        self,
-        remote: MoriRemoteBuffers,
-        src: MoriBufferKey,
-        dst: MoriBufferKey,
-        plan: npt.NDArray[np.uint64],
-    ) -> List[MoriHandle]:
-        if not len(plan):
-            return []
-
-        statuses = [self.transport.write(remote=remote, src=src, dst=dst, ranges=plan)]
-        self._record_submitted_statuses(statuses)
-        return statuses
-
-    def _record_submitted_statuses(self, statuses: List[MoriHandle]) -> None:
-        active_statuses = self._submission_local.statuses
-        if active_statuses is not None:
-            active_statuses.extend(statuses)
-
-    def _build_contiguous_transfer_plan(
-        self, grouped_plan: GroupedIndexPlan, item_len: int
-    ) -> npt.NDArray[np.uint64]:
-        # Reuse grouped indices across all layers/tensors that share the same item length.
-        return grouped_plan.materialize(item_len)
+    def _transfer_copies(
+        self, peer: MoriPeer, copies: List[Copy], *, deadline: Optional[float]
+    ) -> None:
+        if not copies:
+            return
+        result = self.transport.status_all(
+            self.transport.write_all(peer.remote, copies, deadline=deadline)
+        )
+        if result.status is Status.DONE:
+            return
+        if not isinstance(result, MoriFailure):
+            result = MoriFailure(
+                Status.FAILED, reason=result.reason or "Mori write did not complete"
+            )
+        raise _MoriTransferError(result)
 
     def _build_tp_slice_config(self, peer: MoriPeer) -> TPSliceConfig:
         from sglang.srt.disaggregation.common.staging_buffer import (
@@ -1182,85 +1033,43 @@ class MoriKVManager(CommonKVManager):
         peer: MoriPeer,
         prefill_kv_indices: npt.NDArray[np.int32],
         dst_kv_indices: npt.NDArray[np.int32],
-    ) -> List[MoriHandle]:
-        grouped_plan = GroupedIndexPlan.from_groups(
-            *group_concurrent_contiguous(
-                prefill_kv_indices,
-                dst_kv_indices,
-            )
+        *,
+        deadline: Optional[float] = None,
+    ) -> None:
+        grouped = GroupedIndexPlan.from_groups(
+            *group_concurrent_contiguous(prefill_kv_indices, dst_kv_indices)
         )
-        statuses: List[MoriHandle] = []
-        kv_item_len = self.kv_args.kv_item_lens[0]
-
+        if not grouped.counts:
+            return
         if self.is_mla_backend or self.is_hybrid_mla_backend:
-            src_keys, dst_keys, layers_current_pp_stage = self._get_mla_kv_key_slices(
+            src, dst, layers = self._get_mla_kv_key_slices(
                 peer.keys.kv, peer.layout.kv_layer_ids
             )
-            for layer_id in range(layers_current_pp_stage):
-                layer_plan = self._build_contiguous_transfer_plan(
-                    grouped_plan, self.kv_args.kv_item_lens[layer_id]
-                )
-                statuses.extend(
-                    self._submit_batch_transfer_plan(
-                        remote=peer.remote,
-                        src=src_keys[layer_id],
-                        dst=dst_keys[layer_id],
-                        plan=layer_plan,
-                    )
-                )
-            return statuses
-
-        (
-            src_k_keys,
-            src_v_keys,
-            dst_k_keys,
-            dst_v_keys,
-            layers_current_pp_stage,
-        ) = self._get_mha_kv_key_slices(peer.keys.kv, peer.layout.kv_layer_ids)
-
-        if peer.layout.attn_tp_size != self.attn_tp_size:
-            tp_cfg = self._build_tp_slice_config(peer)
-            slice_plan = self._build_tp_slice_transfer_plan(
-                prefill_kv_indices, dst_kv_indices, tp_cfg
+            plans = {}
+            copies = []
+            for i in range(layers):
+                size = self.kv_args.kv_item_lens[i]
+                if size not in plans:
+                    plans[size] = grouped.materialize(size)
+                copies.append(Copy(src=src[i], dst=dst[i], ranges=plans[size]))
+        else:
+            src_k, src_v, dst_k, dst_v, layers = self._get_mha_kv_key_slices(
+                peer.keys.kv, peer.layout.kv_layer_ids
             )
-            for layer_id in range(layers_current_pp_stage):
-                statuses.extend(
-                    self._submit_batch_transfer_plan(
-                        remote=peer.remote,
-                        src=src_k_keys[layer_id],
-                        dst=dst_k_keys[layer_id],
-                        plan=slice_plan,
-                    )
+            if peer.layout.attn_tp_size != self.attn_tp_size:
+                ranges = self._build_tp_slice_transfer_plan(
+                    prefill_kv_indices,
+                    dst_kv_indices,
+                    self._build_tp_slice_config(peer),
                 )
-                statuses.extend(
-                    self._submit_batch_transfer_plan(
-                        remote=peer.remote,
-                        src=src_v_keys[layer_id],
-                        dst=dst_v_keys[layer_id],
-                        plan=slice_plan,
-                    )
-                )
-            return statuses
-
-        layer_plan = self._build_contiguous_transfer_plan(grouped_plan, kv_item_len)
-        for layer_id in range(layers_current_pp_stage):
-            statuses.extend(
-                self._submit_batch_transfer_plan(
-                    remote=peer.remote,
-                    src=src_k_keys[layer_id],
-                    dst=dst_k_keys[layer_id],
-                    plan=layer_plan,
-                )
-            )
-            statuses.extend(
-                self._submit_batch_transfer_plan(
-                    remote=peer.remote,
-                    src=src_v_keys[layer_id],
-                    dst=dst_v_keys[layer_id],
-                    plan=layer_plan,
-                )
-            )
-        return statuses
+            else:
+                ranges = grouped.materialize(self.kv_args.kv_item_lens[0])
+            copies = [
+                Copy(src=src[i], dst=dst[i], ranges=ranges)
+                for i in range(layers)
+                for src, dst in ((src_k, dst_k), (src_v, dst_v))
+            ]
+        self._transfer_copies(peer, copies, deadline=deadline)
 
     def send_kvcache_dcp(
         self,
@@ -1271,7 +1080,8 @@ class MoriKVManager(CommonKVManager):
         src_page_offset: int,
         decode_prefix_len: int,
         num_kv_tokens: Optional[int],
-    ) -> List[MoriHandle]:
+        deadline: Optional[float] = None,
+    ) -> None:
         if num_kv_tokens is None:
             raise ValueError("PD DCP transfer requires num_kv_tokens")
 
@@ -1307,7 +1117,7 @@ class MoriKVManager(CommonKVManager):
         )
         key_pairs = zip(src_keys[:num_layers], dst_keys[:num_layers])
 
-        statuses: List[MoriHandle] = []
+        copies = []
         plan_cache: Dict[tuple[bool, int], npt.NDArray[np.uint64]] = {}
         for entry_idx, (src_key, dst_key) in enumerate(key_pairs):
             item_len = token_item_lens[entry_idx]
@@ -1316,13 +1126,10 @@ class MoriKVManager(CommonKVManager):
             if cache_key not in plan_cache:
                 grouped_plan = draft_plan if is_draft else target_plan
                 plan_cache[cache_key] = grouped_plan.materialize(item_len)
-            transfer_plan = plan_cache[cache_key]
-            statuses.extend(
-                self._submit_batch_transfer_plan(
-                    remote=peer.remote, src=src_key, dst=dst_key, plan=transfer_plan
-                )
-            )
-        return statuses
+            ranges = plan_cache[cache_key]
+            if len(ranges):
+                copies.append(Copy(src=src_key, dst=dst_key, ranges=ranges))
+        self._transfer_copies(peer, copies, deadline=deadline)
 
     def send_aux(
         self,
@@ -1330,9 +1137,13 @@ class MoriKVManager(CommonKVManager):
         prefill_aux_index: int,
         dst_aux_index: int,
         room: int,
-    ) -> List[MoriHandle]:
+        *,
+        deadline: Optional[float] = None,
+    ) -> None:
         if self._send_aux_rdma:
-            return self.send_aux_rdma(peer, prefill_aux_index, dst_aux_index, room)
+            return self.send_aux_rdma(
+                peer, prefill_aux_index, dst_aux_index, room, deadline=deadline
+            )
         return self.send_aux_tcp(peer, prefill_aux_index, dst_aux_index, room)
 
     def send_aux_rdma(
@@ -1341,7 +1152,9 @@ class MoriKVManager(CommonKVManager):
         prefill_aux_index: int,
         dst_aux_index: int,
         room: int,
-    ) -> List[MoriHandle]:
+        *,
+        deadline: Optional[float] = None,
+    ) -> None:
         if (
             not self._local_keys.aux
             or len(self._local_keys.aux) != len(peer.keys.aux)
@@ -1370,9 +1183,7 @@ class MoriKVManager(CommonKVManager):
                     ),
                 )
             )
-        statuses = self.transport.write_all(remote=peer.remote, copies=copies)
-        self._record_submitted_statuses(statuses)
-        return statuses
+        self._transfer_copies(peer, copies, deadline=deadline)
 
     def send_aux_tcp(
         self,
@@ -1380,7 +1191,7 @@ class MoriKVManager(CommonKVManager):
         prefill_aux_index: int,
         dst_aux_index: int,
         room: int,
-    ) -> List[MoriHandle]:
+    ) -> None:
         # Stop at the shorter list; see check_peer_aux_buffer_count.
         num_bufs = min(len(self.kv_args.aux_data_ptrs), len(peer.keys.aux))
         host, port = peer.addr
@@ -1396,7 +1207,6 @@ class MoriKVManager(CommonKVManager):
                 aux_index=dst_aux_index,
                 data=data,
             )
-        return []  # TCP path has no TransferStatus to poll
 
     def _send_aux_data_to_endpoint(
         self, remote, dst_port, room, buffer_index, aux_index, data
@@ -1419,10 +1229,12 @@ class MoriKVManager(CommonKVManager):
         peer: MoriPeer,
         src_state_indices: List[npt.NDArray[np.int32]],
         dst_state_indices: List[npt.NDArray[np.int32]],
-    ) -> List[MoriHandle]:
+        *,
+        deadline: Optional[float] = None,
+    ) -> None:
         # Guard: no local state tensors -> no-op (e.g. SWA layers=0 on this PP rank)
         if not self._local_keys.state:
-            return []
+            return
 
         state_types = self.kv_args.state_types
         if not state_types:
@@ -1445,7 +1257,7 @@ class MoriKVManager(CommonKVManager):
         src_state_dim_per_tensor = self.kv_args.state_dim_per_tensor
         peer_state_keys = peer.keys.state
 
-        statuses: List[MoriHandle] = []
+        copies: List[Copy] = []
         for i, st in enumerate(state_types):
             src_indices = src_state_indices[i] if i < len(src_state_indices) else None
             dst_indices = dst_state_indices[i] if i < len(dst_state_indices) else None
@@ -1487,8 +1299,8 @@ class MoriKVManager(CommonKVManager):
                         "Replicated Mamba PD state transfer currently requires "
                         "matching prefill/decode attention TP sizes"
                     )
-                statuses.extend(
-                    self._send_mamba_state(
+                copies.extend(
+                    self._mamba_state_copies(
                         peer,
                         src_indices,
                         dst_indices,
@@ -1514,8 +1326,8 @@ class MoriKVManager(CommonKVManager):
                 "minimax_index_k",
                 "minimax_dense_kv",
             ):
-                statuses.extend(
-                    self._send_swa_dsa_state(
+                copies.extend(
+                    self._swa_dsa_state_copies(
                         peer,
                         src_indices,
                         dst_indices,
@@ -1531,9 +1343,9 @@ class MoriKVManager(CommonKVManager):
             else:
                 raise RuntimeError(f"PD state transfer failed: unknown state_type={st}")
 
-        return statuses
+        self._transfer_copies(peer, copies, deadline=deadline)
 
-    def _send_mamba_state(
+    def _mamba_state_copies(
         self,
         peer: MoriPeer,
         src_state_indices: npt.NDArray[np.int32],
@@ -1548,7 +1360,7 @@ class MoriKVManager(CommonKVManager):
         src_state_slice_outer_counts: List[int],
         src_layer_ids: List[int],
         dst_layer_ids: List[int],
-    ) -> List[MoriHandle]:
+    ) -> List[Copy]:
         if src_state_indices.size != 1 or dst_state_indices.size != 1:
             raise RuntimeError(
                 f"PD state transfer failed: mamba requires single state index, "
@@ -1572,8 +1384,7 @@ class MoriKVManager(CommonKVManager):
 
         src_idx = int(src_state_indices[0])
         dst_idx = int(dst_state_indices[0])
-        statuses: List[MoriHandle] = []
-        remote = peer.remote
+        copies: List[Copy] = []
 
         local_tp_rank = self.kv_args.engine_rank % self.state_tp_size
         dst_tp_rank = peer.layout.tp_rank % peer.layout.attn_tp_size
@@ -1627,19 +1438,13 @@ class MoriKVManager(CommonKVManager):
                     )
                 ]
 
-            for src_offset, dst_offset, size in blocks:
-                statuses.extend(
-                    self._submit_batch_transfer_plan(
-                        remote=remote,
-                        src=src_keys[i],
-                        dst=dst_keys[j],
-                        plan=copy_ranges([(src_offset, dst_offset, size)]),
-                    )
+            if blocks:
+                copies.append(
+                    Copy(src=src_keys[i], dst=dst_keys[j], ranges=copy_ranges(blocks))
                 )
+        return copies
 
-        return statuses
-
-    def _send_swa_dsa_state(
+    def _swa_dsa_state_copies(
         self,
         peer: MoriPeer,
         src_state_indices: npt.NDArray[np.int32],
@@ -1651,7 +1456,7 @@ class MoriKVManager(CommonKVManager):
         state_type: str,
         src_layer_ids: List[int],
         dst_layer_ids: List[int],
-    ) -> List[MoriHandle]:
+    ) -> List[Copy]:
         # TP mismatch check for non-MLA SWA
         if (
             state_type == "swa"
@@ -1725,13 +1530,11 @@ class MoriKVManager(CommonKVManager):
             src_state_indices = src_state_indices[:common_len]
             dst_state_indices = dst_state_indices[:common_len]
 
-        # Group contiguous indices and issue per-tensor transfers
         grouped_plan = GroupedIndexPlan.from_groups(
             *group_concurrent_contiguous(src_state_indices, dst_state_indices)
         )
 
-        statuses: List[MoriHandle] = []
-        remote = peer.remote
+        copies: List[Copy] = []
         n_src, n_dst = len(src_keys), len(dst_keys)
         if (
             state_type == StateType.DSA
@@ -1782,6 +1585,7 @@ class MoriKVManager(CommonKVManager):
                     f"{state_type.upper()} layout differs between mapped "
                     f"prefill and decode entries: {mismatches}"
                 )
+        plans = {}
         for i, j in pairs:
             state_item_len = src_state_item_lens[i]
             if is_elided_entry(
@@ -1796,18 +1600,12 @@ class MoriKVManager(CommonKVManager):
                 # index alignment with the state keys that registration relies on.
                 continue
 
-            statuses.extend(
-                self._submit_batch_transfer_plan(
-                    remote=remote,
-                    src=src_keys[i],
-                    dst=dst_keys[j],
-                    plan=self._build_contiguous_transfer_plan(
-                        grouped_plan, state_item_len
-                    ),
-                )
-            )
-
-        return statuses
+            if state_item_len not in plans:
+                plans[state_item_len] = grouped_plan.materialize(state_item_len)
+            ranges = plans[state_item_len]
+            if len(ranges):
+                copies.append(Copy(src=src_keys[i], dst=dst_keys[j], ranges=ranges))
+        return copies
 
     def _on_aux_data(self, aux: AuxData) -> None:
         self._store_aux_row(
@@ -1826,20 +1624,16 @@ class MoriKVManager(CommonKVManager):
         aux_index: Optional[int] = None,
         state_indices: Optional[List[npt.NDArray[np.int32]]] = None,
         num_kv_tokens: Optional[int] = None,
-    ) -> List[MoriHandle]:
+        *,
+        deadline: Optional[float] = None,
+    ) -> None:
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
-
-        if (
-            bootstrap_room not in self.request_status
-            or self.request_status.get(bootstrap_room) == KVPoll.Failed
-        ):
-            return []
 
         targets: List[Tuple[MoriPeer, TransferInfo]] = []
         with self.transfer_lock:
             current = self.request_status.get(bootstrap_room)
             if current is None or current == KVPoll.Failed:
-                return []
+                return
 
             transfer_infos = self.transfer_infos.get(bootstrap_room)
             if not transfer_infos:
@@ -1853,42 +1647,42 @@ class MoriKVManager(CommonKVManager):
                     raise ValueError(peer.layout_rejection)
                 targets.append((peer, info))
 
-        result_statuses: List[MoriHandle] = []
         for peer, info in targets:
+            if self._should_skip_transfer(bootstrap_room):
+                return
             if not info.is_dummy:
                 if peer.requires_dcp_relayout:
-                    result_statuses.extend(
-                        self.send_kvcache_dcp(
-                            peer,
-                            kv_indices,
-                            info.dst_kv_indices,
-                            src_page_offset=index_slice.start or 0,
-                            decode_prefix_len=info.decode_prefix_len or 0,
-                            num_kv_tokens=num_kv_tokens,
-                        )
+                    self.send_kvcache_dcp(
+                        peer,
+                        kv_indices,
+                        info.dst_kv_indices,
+                        src_page_offset=index_slice.start or 0,
+                        decode_prefix_len=info.decode_prefix_len or 0,
+                        num_kv_tokens=num_kv_tokens,
+                        deadline=deadline,
                     )
                 else:
-                    result_statuses.extend(
-                        self.send_kvcache(
-                            peer,
-                            kv_indices,
-                            info.dst_kv_indices[index_slice],
-                        )
+                    self.send_kvcache(
+                        peer,
+                        kv_indices,
+                        info.dst_kv_indices[index_slice],
+                        deadline=deadline,
                     )
 
+            if not is_last_chunk or self._should_skip_transfer(bootstrap_room):
+                continue
             if (
-                is_last_chunk
-                and state_indices is not None
+                state_indices is not None
                 and not info.is_dummy
                 and self._local_keys.state
             ):
-                result_statuses.extend(
-                    self.send_state(peer, state_indices, info.dst_state_indices)
+                self.send_state(
+                    peer, state_indices, info.dst_state_indices, deadline=deadline
                 )
-
+                if self._should_skip_transfer(bootstrap_room):
+                    return
             if (
-                is_last_chunk
-                and aux_index is not None
+                aux_index is not None
                 and info.dst_aux_index >= 0
                 and self.pp_group.is_last_rank
                 # One rank per decode slot writes the aux row.
@@ -1897,11 +1691,13 @@ class MoriKVManager(CommonKVManager):
                     dst_attn_tp_size=peer.layout.attn_tp_size,
                 )
             ):
-                result_statuses.extend(
-                    self.send_aux(peer, aux_index, info.dst_aux_index, bootstrap_room)
+                self.send_aux(
+                    peer,
+                    aux_index,
+                    info.dst_aux_index,
+                    bootstrap_room,
+                    deadline=deadline,
                 )
-
-        return result_statuses
 
     def _registration(self) -> KVArgsRegisterInfo:
         """This decode rank as a prefill rank will see it."""

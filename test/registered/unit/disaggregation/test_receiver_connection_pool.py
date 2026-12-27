@@ -35,6 +35,7 @@ from sglang.srt.disaggregation.nixl.conn import (
     NixlKVManager,
 )
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
+from sglang.srt.disaggregation.transport.base import Result, Status
 from sglang.srt.runtime_context import get_context
 from sglang.test.mooncake_utils import attach_mooncake_transport
 from sglang.test.mori_stub import mori_stub
@@ -323,7 +324,7 @@ class TestReceiverControlMessages(CustomTestCase):
         prefill.transport.import_buffers = Mock()
         prefill.transfer_lock = threading.Lock()
         prefill.request_status[17] = KVPoll.WaitingForInput
-        prefill.send_kvcache = Mock(return_value=[])
+        prefill.send_kvcache = Mock()
         prefill.validate_aux_buffers_by_count = Mock(
             wraps=prefill.validate_aux_buffers_by_count
         )
@@ -381,10 +382,10 @@ class TestReceiverControlMessages(CustomTestCase):
             keys=info.keys,
             layout=info.layout,
         )
-        prefill._submission_local = SimpleNamespace(statuses=None)
+        prefill.transport.status_all = lambda handles: Result(Status.DONE)
         prefill.transport.write_all = Mock(return_value=[])
         prefill.send_aux_rdma(peer, prefill_aux_index=2, dst_aux_index=3, room=17)
-        (copy,) = prefill.transport.write_all.call_args.kwargs["copies"]
+        (copy,) = prefill.transport.write_all.call_args.args[1]
         self.assertEqual(copy.ranges.tolist(), [[128, 384, 64]])
 
         # Legacy decode omitting dst_aux_item_lens falls back to TCP rather than

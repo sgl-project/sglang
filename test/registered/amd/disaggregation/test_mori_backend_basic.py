@@ -2,15 +2,22 @@ import struct
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import numpy as np
+from mori.io import StatusCode
 
 from sglang.srt.disaggregation.common.utils import pack_int_lists
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mori import conn as mori_conn
-from sglang.srt.disaggregation.mori.buffers import BufferKeys, MoriBufferDesc
+from sglang.srt.disaggregation.mori.buffers import (
+    BufferKeys,
+    MoriBufferDesc,
+    copy_ranges,
+)
+from sglang.srt.disaggregation.mori.transport import MoriRemoteBuffers, MoriTransport
 from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
+from sglang.srt.disaggregation.transport.base import Copy, Status
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.mori_utils import mori_peer, mori_peer_layout
 from sglang.test.test_utils import CustomTestCase
@@ -78,7 +85,7 @@ class TestMoriDCP(unittest.TestCase):
             }
         }
         manager.update_status = Mock()
-        manager.send_kvcache_dcp = Mock(return_value=[])
+        manager.send_kvcache_dcp = Mock()
 
         manager._submit_kv_transfer(
             7,
@@ -175,8 +182,86 @@ class TestMoriLocalRegistration(CustomTestCase):
         self.assertEqual(register.call_args.kwargs["length"], 0)
 
 
+class TestMoriSynchronousWrite(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.engine = Mock()
+        self.transport = MoriTransport(engine=self.engine)
+        keys = BufferKeys.for_buffers([1, 2], [], []).kv
+        self.engine.register_memory.side_effect = [
+            bytearray(b"abcd"),
+            bytearray(b"efgh"),
+        ]
+        self.remote = MoriRemoteBuffers("peer", {k: bytearray(b"----") for k in keys})
+        self.copies = []
+        for i, key in enumerate(keys):
+            self.transport.register(key, ptr=i + 1, length=4, device=0)
+            self.copies.append(
+                Copy(src=key, dst=key, ranges=copy_ranges([(i, 2 - i, 2)]))
+            )
+
+    def test_entire_batch_is_visible_on_return(self):
+        """The caller can reuse both sources as soon as write_all succeeds."""
+
+        def post(src, starts, dst, ends, sizes, uids):
+            return list(zip(src, starts, dst, ends, sizes, strict=True))
+
+        def wait(batch, *, timeout_ms):
+            src, (begin,), dst, (end,), (n,) = batch.pop(0)
+            dst[end : end + n] = src[begin : begin + n]
+            return StatusCode.IN_PROGRESS if batch else StatusCode.SUCCESS
+
+        self.engine.batch_write.side_effect = post
+        self.engine.wait_all.side_effect = wait
+        handles = self.transport.write_all(self.remote, self.copies)
+        self.assertEqual(list(self.remote.descs.values()), [b"--ab", b"-fg-"])
+        self.assertIs(self.transport.status_all(handles).status, Status.DONE)
+
+    def test_failure_does_not_discard_pending_sibling(self):
+        """A bounded wait can report a failed copy while another still writes."""
+        failed, pending = Mock(), Mock()
+        failed.Failed.return_value = True
+        failed.Message.return_value = "CQ error"
+        failed.InProgress.return_value = failed.Succeeded.return_value = False
+        pending.InProgress.return_value = True
+        finished = threading.Event()
+        pending.Wait.side_effect = finished.set
+        self.engine.batch_write.return_value = [failed, pending]
+        self.engine.wait_all.return_value = StatusCode.ERR_RDMA_OP
+        handles = self.transport.write_all(self.remote, self.copies)
+        result = self.transport.status_all(handles)
+        self.assertIs(result.status, Status.FAILED)
+        self.assertIn("CQ error", result.reason)
+        self.assertFalse(result.drain.wait())
+        self.assertTrue(finished.is_set())
+
+    def test_timeout_can_drain_without_changing_the_write_result(self):
+        """A late successful drain permits release but cannot revive the chunk."""
+        pending = Mock()
+        pending.InProgress.return_value = True
+        finished = threading.Event()
+        pending.Wait.side_effect = finished.set
+        pending.Succeeded.side_effect = finished.is_set
+        self.engine.batch_write.return_value = [pending]
+        with patch("sglang.srt.disaggregation.mori.transport.time") as clock:
+            clock.monotonic.return_value = 1.0
+
+            def expire(batch, *, timeout_ms):
+                clock.monotonic.return_value = 2.0
+                return StatusCode.IN_PROGRESS
+
+            self.engine.wait_all.side_effect = expire
+            handles = self.transport.write_all(
+                self.remote, self.copies[:1], deadline=1.5
+            )
+        result = self.transport.status_all(handles)
+        self.assertTrue(result.timed_out)
+        self.assertTrue(result.drain.wait())
+        self.assertIs(self.transport.status_all(handles).status, Status.FAILED)
+
+
 class TestMoriDsaStateElision(unittest.TestCase):
-    """_send_swa_dsa_state must read the dst length of the paired dst entry.
+    """State planning must read the dst length of the paired dst entry.
 
     A prefill PP stage holds a slice of the layers while decode holds all of
     them, so src entry i pairs with dst entry j != i.
@@ -187,11 +272,9 @@ class TestMoriDsaStateElision(unittest.TestCase):
         manager.pp_size = 2
         manager.is_mla_backend = True
         manager.attn_tp_size = 1
-        manager._build_contiguous_transfer_plan = Mock(return_value="plan")
-        manager._submit_batch_transfer_plan = Mock(return_value=[])
         indices = np.array([1, 2], dtype=np.int32)
 
-        manager._send_swa_dsa_state(
+        return manager._swa_dsa_state_copies(
             mori_peer("peer", remote="remote"),
             indices,
             indices,
@@ -206,26 +289,16 @@ class TestMoriDsaStateElision(unittest.TestCase):
             src_layers,
             dst_layers,
         )
-        return manager._submit_batch_transfer_plan.call_args_list
 
     def test_dst_elision_is_read_at_the_paired_entry(self):
-        # Decode elided layer 2 only. Both prefill layers must still be sent;
-        # reading dst_lens[i] instead of dst_lens[j] drops layer 3.
-        calls = self._send([3, 4], [2, 3, 4], [132, 132], [0, 132, 132])
-        self.assertEqual(
-            calls,
-            [
-                call(remote="remote", src="s3", dst="d3", plan="plan"),
-                call(remote="remote", src="s4", dst="d4", plan="plan"),
-            ],
-        )
+        copies = self._send([3, 4], [2, 3, 4], [132, 132], [0, 132, 132])
+        self.assertEqual([(c.src, c.dst) for c in copies], [("s3", "d3"), ("s4", "d4")])
+        for copy in copies:
+            self.assertEqual(copy.ranges.tolist(), [[132, 132, 264]])
 
     def test_elided_dst_entry_is_never_written(self):
-        # Decode elided layer 4. Writing to it would use a None descriptor.
-        calls = self._send([4, 5], [3, 4, 5], [132, 132], [132, 0, 132])
-        self.assertEqual(
-            calls, [call(remote="remote", src="s5", dst="d5", plan="plan")]
-        )
+        copies = self._send([4, 5], [3, 4, 5], [132, 132], [132, 0, 132])
+        self.assertEqual([(c.src, c.dst) for c in copies], [("s5", "d5")])
 
 
 # GLM-5.2 under PP4: get_pp_indices splits its 78 layers 19/19/20/20;
@@ -242,14 +315,12 @@ class TestMoriPpDsaStatePairing(CustomTestCase):
         manager.is_hybrid_mla_backend = hybrid
         manager.attn_tp_size = 1
         manager.kv_args = SimpleNamespace(prefill_start_layer=start_layer)
-        manager._build_contiguous_transfer_plan = Mock(return_value="plan")
-        manager._submit_batch_transfer_plan = Mock(return_value=[])
         return manager
 
     def _send_unlabeled_state(
         self, manager, *, state_type, num_src, num_dst=_DECODE_DSA_ENTRIES
     ):
-        manager._send_swa_dsa_state(
+        return manager._swa_dsa_state_copies(
             peer=mori_peer(
                 "peer", remote="remote", layout=mori_peer_layout(attn_tp_size=4)
             ),
@@ -286,8 +357,6 @@ class TestMoriPpDsaStatePairing(CustomTestCase):
                         num_src=num_src,
                         num_dst=num_dst,
                     )
-
-                manager._submit_batch_transfer_plan.assert_not_called()
 
 
 if __name__ == "__main__":

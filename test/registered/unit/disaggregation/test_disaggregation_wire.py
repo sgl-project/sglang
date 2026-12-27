@@ -1700,14 +1700,6 @@ class TestQwen4StateWire(unittest.TestCase):
                 manager = object.__new__(MoriKVManager)
                 manager.pp_size = manager.state_tp_size = 1
 
-                def write(*, remote, src, dst, plan):
-                    for begin, end, count in plan.tolist():
-                        memoryview(destinations[dst])[end : end + count] = sources[src][
-                            begin : begin + count
-                        ]
-                    return []
-
-                manager._submit_batch_transfer_plan = write
                 kwargs = dict(
                     peer=SimpleNamespace(
                         layout=SimpleNamespace(attn_tp_size=1), remote=None
@@ -1726,9 +1718,13 @@ class TestQwen4StateWire(unittest.TestCase):
                     with self.assertRaisesRegex(
                         RuntimeError, "QSA_PENDING layout differs"
                     ):
-                        manager._send_swa_dsa_state(**kwargs)
+                        manager._swa_dsa_state_copies(**kwargs)
                 else:
-                    manager._send_swa_dsa_state(**kwargs)
+                    for copy in manager._swa_dsa_state_copies(**kwargs):
+                        for begin, end, count in copy.ranges.tolist():
+                            memoryview(destinations[copy.dst])[end : end + count] = (
+                                sources[copy.src][begin : begin + count]
+                            )
                     for i, n in enumerate(src_lens):
                         expected[i][3 * n : 4 * n] = sources[i][2 * n : 3 * n]
                 self.assertEqual(destinations, expected)

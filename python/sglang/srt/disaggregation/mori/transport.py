@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
+import time
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
@@ -35,7 +37,6 @@ from sglang.srt.utils.common import run_with_deadline
 logger = logging.getLogger(__name__)
 
 _DONE = Result(Status.DONE)
-_PENDING = Result(Status.PENDING)
 
 
 class MoriRemoteBuffers(RemoteBuffers):
@@ -57,25 +58,33 @@ class _RemoteEngine:
         self.imports = 0
 
 
+class MoriDrain:
+    """Retain the engine's status objects after a bounded wait returns early."""
+
+    def __init__(self, statuses: List[TransferStatus]):
+        self._statuses = statuses
+
+    def wait(self) -> bool:
+        # A failed entry can precede other entries that are still in flight.
+        for status in self._statuses:
+            if status.InProgress():
+                status.Wait()
+        return all(status.Succeeded() for status in self._statuses)
+
+
+class MoriFailure(Result, frozen=True, kw_only=True):
+    drain: Optional[MoriDrain] = None
+    # Only an SLA expiry can still lead to a successful drain and abort ACK.
+    timed_out: bool = False
+
+
 class MoriHandle(Handle):
-    def __init__(self, transfer_status: TransferStatus):
-        self.transfer_status = transfer_status
-
-
-class _ConvertedRanges(threading.local):
-    # The ranges array this thread last converted for batch_write, a copy of its
-    # values to catch an in-place change, and the converted lists.
-    ranges: Optional[np.ndarray] = None
-    snapshot: Optional[np.ndarray] = None
-    lists: Optional[List[List[int]]] = None
+    def __init__(self, result: Result):
+        self.result = result
 
 
 class MoriTransport(Transport):
-    """Transport over a Mori IOEngine made by create().
-
-    write() and write_all() post without waiting and status() does not block;
-    wait_all() and wait() block in the engine.
-    """
+    """Synchronous batch writes over a Mori IOEngine shared by the workers."""
 
     def __init__(self, *, engine):
         # One engine per KVManager, owned here: close() drops it.
@@ -87,9 +96,7 @@ class MoriTransport(Transport):
         # come from the control thread; release_remote() may come from others.
         self._remote_engines: Dict[str, _RemoteEngine] = {}
         self._remote_lock = threading.Lock()
-        # The protocol writes one ranges array to every layer, and Mori offsets
-        # are relative to each buffer, so the lists converted from it are reused.
-        self._converted = _ConvertedRanges()
+        self._wait_poll_ms = envs.SGLANG_MORI_WAIT_POLL_MS.get()
 
     @classmethod
     def create(
@@ -221,69 +228,89 @@ class MoriTransport(Transport):
         )[0]
 
     def write_all(
-        self, remote: MoriRemoteBuffers, copies: Sequence[Copy]
+        self,
+        remote: MoriRemoteBuffers,
+        copies: Sequence[Copy],
+        *,
+        deadline: Optional[float] = None,
     ) -> List[MoriHandle]:
-        """Post the copies in one batch_write, with a transfer uid and a handle
-        per copy."""
-        uids = [self._engine.allocate_transfer_uid() for _ in copies]
-        lists = [self._batch_lists(c.ranges) for c in copies]
-        statuses = self._engine.batch_write(
-            [self._registrations[c.src] for c in copies],
-            [src_offsets for src_offsets, _, _ in lists],
-            [remote.descs[c.dst] for c in copies],
-            [dst_offsets for _, dst_offsets, _ in lists],
-            [lengths for _, _, lengths in lists],
-            uids,
-        )
-        return [MoriHandle(status) for status in statuses]
+        """Complete one batch, optionally bounded by the chunk's monotonic deadline."""
+        if not copies:
+            return []
+        # Many layers share one offsets array. Convert it once per batch.
+        converted = {}
+        lists = []
+        for copy in copies:
+            key = id(copy.ranges)
+            if key not in converted:
+                converted[key] = copy.ranges.T.tolist()
+            lists.append(converted[key])
+        src = [self._registrations[c.src] for c in copies]
+        dst = [remote.descs[c.dst] for c in copies]
+        src_offsets, dst_offsets, lengths = zip(*lists)
+        if deadline is not None and time.monotonic() >= deadline:
+            return [
+                MoriHandle(
+                    MoriFailure(
+                        Status.FAILED,
+                        reason="KV transfer exceeded SLA before submission",
+                        timed_out=True,
+                    )
+                )
+            ]
 
-    def _batch_lists(self, ranges: np.ndarray) -> List[List[int]]:
-        """ranges.T.tolist(), reusing this thread's last conversion when the same
-        array comes back unchanged."""
-        converted = self._converted
-        if converted.ranges is not ranges or not np.array_equal(
-            ranges, converted.snapshot
-        ):
-            converted.ranges = ranges
-            converted.snapshot = ranges.copy()
-            converted.lists = ranges.T.tolist()
-        return converted.lists
+        uids = [self._engine.allocate_transfer_uid() for _ in copies]
+        try:
+            statuses = self._engine.batch_write(
+                src, src_offsets, dst, dst_offsets, lengths, uids
+            )
+        except Exception as exc:
+            # A partial post can raise before the binding returns its statuses.
+            result = MoriFailure(
+                Status.FAILED, reason=f"Mori batch write failed: {exc}"
+            )
+        else:
+            result = self._wait_for_batch(statuses, deadline)
+        return [MoriHandle(result)]
+
+    def _wait_for_batch(
+        self, statuses: List[TransferStatus], deadline: Optional[float]
+    ) -> Result:
+        try:
+            while True:
+                timeout_ms = self._wait_poll_ms
+                if deadline is not None:
+                    remaining = max(0, math.ceil((deadline - time.monotonic()) * 1000))
+                    if timeout_ms < 0 or timeout_ms > remaining:
+                        timeout_ms = remaining
+                rc = self._engine.wait_all(statuses, timeout_ms=timeout_ms)
+                if rc == StatusCode.SUCCESS:
+                    return _DONE
+                if rc != StatusCode.IN_PROGRESS:
+                    reason = next(
+                        (s.Message() for s in statuses if s.Failed()), str(rc)
+                    )
+                    return MoriFailure(
+                        Status.FAILED,
+                        reason=f"KV transfer failed: {reason}",
+                        drain=MoriDrain(statuses),
+                    )
+                if deadline is not None and time.monotonic() >= deadline:
+                    return MoriFailure(
+                        Status.FAILED,
+                        reason="KV transfer exceeded SLA",
+                        drain=MoriDrain(statuses),
+                        timed_out=True,
+                    )
+        except Exception as exc:
+            return MoriFailure(
+                Status.FAILED,
+                reason=f"Transfer completion failed: {exc!r}",
+                drain=MoriDrain(statuses),
+            )
 
     def status(self, handle: MoriHandle) -> Result:
-        status = handle.transfer_status
-        if status.InProgress():
-            return _PENDING
-        if status.Failed():
-            return Result(
-                Status.FAILED, reason=f"KV transfer failed: {status.Message()}"
-            )
-        return _DONE
-
-    def wait_all(self, handles: Sequence[MoriHandle], *, timeout_ms: int) -> Result:
-        """Block up to timeout_ms for every handle to settle. As with
-        status_all(), FAILED can leave other handles PENDING."""
-        statuses = [handle.transfer_status for handle in handles]
-        rc = self._engine.wait_all(statuses, timeout_ms=timeout_ms)
-        if rc == StatusCode.IN_PROGRESS:
-            return _PENDING
-        if rc == StatusCode.SUCCESS:
-            return _DONE
-        return Result(
-            Status.FAILED, reason=self._collect_transfer_failure_reason(statuses)
-        )
-
-    @staticmethod
-    def _collect_transfer_failure_reason(statuses: List[TransferStatus]) -> str:
-        for status in statuses:
-            if status.Failed():
-                return f"KV transfer failed: {status.Message()}"
-        return "KV transfer failed due to unknown reason"
-
-    def wait(self, handles: Sequence[MoriHandle]) -> None:
-        """Block until no handle is PENDING."""
-        for handle in handles:
-            if handle.transfer_status.InProgress():
-                handle.transfer_status.Wait()
+        return handle.result
 
     def close(self) -> None:
         try:
