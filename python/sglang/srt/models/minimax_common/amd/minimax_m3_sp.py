@@ -160,6 +160,50 @@ def pack_before_quant(model):
             mlp._m31_sp_down = _pack(mlp.down_proj)
 
 
+def _warmup_cache_store(attn):
+    """Compile the prefill stores before peers start waiting on SDMA.
+
+    Graph capture can miss long prefixes, where the page scorer reads FP8
+    queries. Use scratch pages so warmup never touches a live request.
+    """
+    from sglang.kernels.ops.attention.minimax_m3_qk_norm_rope import (
+        sparse_qk_index_gemma_rmsnorm_rope_cache,
+    )
+    from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
+
+    device = attn.q_norm.weight.device
+
+    def pages(*shape):
+        return Nvfp4Cache(
+            torch.empty(*shape, 128, 64, dtype=torch.uint8, device=device),
+            torch.empty(*shape, 128, 8, dtype=torch.uint8, device=device),
+        )
+
+    caches = pages(4, 1), pages(4, 1), pages(4)
+    qkv = torch.zeros((512, 2560), dtype=torch.bfloat16, device=device)
+    slots = torch.arange(512, device=device)
+    # The tiled kernel changes its wave count above 256 tokens.
+    for n in (16, 512):
+        for fp8 in (False, True):
+            sparse_qk_index_gemma_rmsnorm_rope_cache(
+                *qkv[:n].split((2048, 128, 128, 128, 128), dim=1),
+                *caches,
+                slots[:n],
+                attn.q_norm.weight,
+                attn.k_norm.weight,
+                attn.index_q_norm.weight,
+                attn.index_k_norm.weight,
+                slots[:n],
+                attn.rotary_emb.cos_sin_cache,
+                attn.q_norm.variance_epsilon,
+                attn.head_dim,
+                attn.rotary_dim,
+                attn.rotary_emb.is_neox_style,
+                idx_q_fp8=fp8,
+                fp32_norm_rope=True,
+            )
+
+
 def _attention(attn, projected, positions, fb, padded, paired):
     n = len(positions)
     prepared = attn.forward_prepare(positions, None, fb, sp_qkv=projected[:n])
@@ -235,6 +279,7 @@ class Prefill:
                     w.warm_up()
         _require(weights is not None, "at least one MoE layer")
         first = model.layers[0].self_attn
+        _warmup_cache_store(first)
         self.exchange = mono.prepare(
             "prefill_exchange",
             tp.cpu_group,
