@@ -21,17 +21,21 @@ namespace iq89 {
 constexpr int K = 1536, KG = 4096, H = 32, D = 128, MAXM = 16;
 constexpr int ROW = K * 2 + 16;                    // 3088 B padded smem row (ldmatrix rows on distinct banks)
 constexpr int RPC = 32;                            // query rows per CTA
-constexpr int SM_W = 0;                            // [32][ROW]
-constexpr int SM_Q = SM_W + RPC * ROW;             // [MAXM][ROW] q_lora rows
-constexpr int SM_ZERO = SM_Q + MAXM * ROW;         // 128 B zeros
-constexpr int SM_WG = SM_ZERO + 128;               // [1024] fp32 head-gate weight slice
-constexpr int SM_RED = SM_WG + 1024 * 4;           // [8 warps][16 x 16] fp32
-constexpr int SM_HEAD = SM_RED + 8 * 256 * 4;      // leader: [MAXM][128] fp32 (bf16-rounded query of the head)
-constexpr int SM_GP = SM_HEAD + MAXM * D * 4;      // leader: [4][MAXM] fp32 gate partials
-constexpr int SM_GR = SM_GP + 4 * MAXM * 4;        // [8 warps][MAXM] fp32 block-reduce scratch
-constexpr int SM_GQ = SM_GR + 8 * MAXM * 4;        // [MAXM][256] fp32 per-thread head-gate partials
-constexpr int SM_BAR = SM_GQ + MAXM * 256 * 4;     // mbarrier (weights), +8: leader's gather mbarrier
-constexpr int SMEM = SM_BAR + 64;
+// H130 (SGLANG_OPT_H130_IQ_MR): the SMEM layout is sized for MR token rows (16, or 8 when M <= 8: 146 KB instead of
+// 182 KB, so the kernel fits beside a 74 KB FlashInfer split-K CTA on one SM). Only offsets move: same math, same bits.
+template <int MR> struct Lay {
+  static constexpr int SM_W = 0;                            // [32][ROW]
+  static constexpr int SM_Q = SM_W + RPC * ROW;             // [MR][ROW] q_lora rows
+  static constexpr int SM_ZERO = SM_Q + MR * ROW;           // 128 B zeros
+  static constexpr int SM_WG = SM_ZERO + 128;               // [1024] fp32 head-gate weight slice
+  static constexpr int SM_RED = SM_WG + 1024 * 4;           // [8 warps][16 x 16] fp32
+  static constexpr int SM_HEAD = SM_RED + 8 * 256 * 4;      // leader: [MR][128] fp32 (bf16-rounded query of the head)
+  static constexpr int SM_GP = SM_HEAD + MR * D * 4;        // leader: [4][MAXM] fp32 gate partials
+  static constexpr int SM_GR = SM_GP + 4 * MAXM * 4;        // [8 warps][MAXM] fp32 block-reduce scratch
+  static constexpr int SM_GQ = SM_GR + 8 * MAXM * 4;        // [MR][256] fp32 per-thread head-gate partials
+  static constexpr int SM_BAR = SM_GQ + MR * 256 * 4;       // mbarrier (weights), +8: leader's gather mbarrier
+  static constexpr int SMEM = SM_BAR + 64;
+};
 
 struct Params {
   const __nv_bfloat16* q; int ldq;      // [M, ldq] normed q_lora
@@ -85,7 +89,11 @@ __device__ __forceinline__ float warp_max(float v) {
   return v;
 }
 
+template <int MR>
 __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) iq_kernel(const Params p) {
+  constexpr int SM_W = Lay<MR>::SM_W, SM_Q = Lay<MR>::SM_Q, SM_ZERO = Lay<MR>::SM_ZERO, SM_WG = Lay<MR>::SM_WG;
+  constexpr int SM_RED = Lay<MR>::SM_RED, SM_HEAD = Lay<MR>::SM_HEAD, SM_GP = Lay<MR>::SM_GP, SM_GQ = Lay<MR>::SM_GQ;
+  constexpr int SM_BAR = Lay<MR>::SM_BAR;
   extern __shared__ __align__(128) uint8_t smem[];
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const uint32_t c = cluster_rank();
@@ -320,7 +328,7 @@ void iq(torch::Tensor q, torch::Tensor x, torch::Tensor wqb, torch::Tensor wg, c
         c10::optional<torch::Tensor> query_out, c10::optional<torch::Tensor> hw_out, torch::Tensor qfp8, torch::Tensor qscale,
         torch::Tensor wout, double had_scale, double softmax_scale, double hg_scale, bool round_scale, bool pdl,
         c10::optional<torch::Tensor> dbg, c10::optional<torch::Tensor> qn_w, double qn_eps,
-        c10::optional<torch::Tensor> qn_out) {
+        c10::optional<torch::Tensor> qn_out, bool mr_small) {
   using namespace iq89;
   const int M = q.size(0);
   TORCH_CHECK(M >= 1 && M <= MAXM && q.size(1) == K && x.size(1) == KG && wqb.size(0) == H * D && wqb.size(1) == K);
@@ -341,14 +349,20 @@ void iq(torch::Tensor q, torch::Tensor x, torch::Tensor wqb, torch::Tensor wg, c
   p.qn_out = qn_out.has_value() ? (__nv_bfloat16*)qn_out->data_ptr() : nullptr;
   if (p.qn_w) TORCH_CHECK(qn_w->numel() == K && qn_w->is_contiguous() && qn_w->scalar_type() == at::kBFloat16);
   static bool attr = false;
-  if (!attr) { cudaFuncSetAttribute(iq_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM); attr = true; }
+  if (!attr) {
+    cudaFuncSetAttribute(iq_kernel<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<16>::SMEM);
+    cudaFuncSetAttribute(iq_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<8>::SMEM);
+    attr = true;
+  }
+  const bool mr8 = mr_small && M <= 8;
   cudaLaunchConfig_t cfg = {};
-  cfg.gridDim = dim3(H * 4); cfg.blockDim = dim3(256); cfg.dynamicSmemBytes = SMEM;
+  cfg.gridDim = dim3(H * 4); cfg.blockDim = dim3(256); cfg.dynamicSmemBytes = mr8 ? Lay<8>::SMEM : Lay<16>::SMEM;
   cfg.stream = at::cuda::getCurrentCUDAStream();
   cudaLaunchAttribute at[1];
   at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   at[0].val.programmaticStreamSerializationAllowed = pdl ? 1 : 0;
   cfg.attrs = at; cfg.numAttrs = 1;
-  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, iq_kernel, p));
+  if (mr8) C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, iq_kernel<8>, p));
+  else C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, iq_kernel<16>, p));
 }
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("iq", &iq, py::arg("q"), py::arg("x"), py::arg("wqb"), py::arg("wg"), py::arg("ext_query"), py::arg("query_out"), py::arg("hw_out"), py::arg("qfp8"), py::arg("qscale"), py::arg("wout"), py::arg("had_scale"), py::arg("softmax_scale"), py::arg("hg_scale"), py::arg("round_scale"), py::arg("pdl"), py::arg("dbg") = py::none(), py::arg("qn_w") = py::none(), py::arg("qn_eps") = 1e-5, py::arg("qn_out") = py::none()); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("iq", &iq, py::arg("q"), py::arg("x"), py::arg("wqb"), py::arg("wg"), py::arg("ext_query"), py::arg("query_out"), py::arg("hw_out"), py::arg("qfp8"), py::arg("qscale"), py::arg("wout"), py::arg("had_scale"), py::arg("softmax_scale"), py::arg("hg_scale"), py::arg("round_scale"), py::arg("pdl"), py::arg("dbg") = py::none(), py::arg("qn_w") = py::none(), py::arg("qn_eps") = 1e-5, py::arg("qn_out") = py::none(), py::arg("mr_small") = false); }

@@ -21,6 +21,8 @@ _NORM = os.environ.get("SGLANG_OPT_H89_IQ_NORM", "0").strip() not in ("", "0")
 # SGLANG_OPT_H89_KG=1: indexer wk and the k-pool compress gate as ONE low-M GEMM ([wk; gate], 256 x 4096) on the
 # prelaunched k stream; key = k_norm(y[:, :128]) (strided view), score = y[:, 128:].
 _KG = os.environ.get("SGLANG_OPT_H89_KG", "0").strip() not in ("", "0")
+# SGLANG_OPT_H130_IQ_MR=1: SMEM sized for 8 token rows when M <= 8 (146 KB instead of 182 KB; offsets only, same bits)
+_MR = os.environ.get("SGLANG_OPT_H130_IQ_MR", "0").strip() not in ("", "0")
 MAX_M = 16
 _EXT = None
 _BROKEN = False
@@ -94,6 +96,6 @@ def iq(indexer, x: torch.Tensor, q_lora: torch.Tensor, qn_w=None, qn_eps: float 
         q_lora, x, indexer.wq_b.weight, indexer.weights_proj.weight, None, None, None,
         q_fp8.view(torch.uint8), q_scale, weights,
         128 ** -0.5, float(indexer.softmax_scale), float(indexer.n_heads ** -0.5),
-        indexer.scale_fmt is not None, _PDL, None, qn_w, float(qn_eps), None,
+        indexer.scale_fmt is not None, _PDL, None, qn_w, float(qn_eps), None, _MR,
     )
     return q_fp8, q_scale, weights

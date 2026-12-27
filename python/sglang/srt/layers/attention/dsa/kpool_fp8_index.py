@@ -2010,6 +2010,33 @@ def kpool_write_tail_and_maybe_compress(
     )
     grid = (bs, 1 + max_closed_pools) if par else (bs,)
     extra = {} if par else dict(MAX_CLOSED_POOLS=max_closed_pools)
+    if par:
+        from sglang.srt.layers.attention.dsa import h130_front as _h130
+
+        if _h130.KPOOL:
+            a = dict(
+                key=key, score=score, tail_k=tail_k, tail_score=tail_score, ape=ape, req=req_pool_indices,
+                write_start=write_start, tail_start=tail_logical_start, write_loc=write_loc,
+                out_cache_loc=out_cache_loc, eff_n=effective_n_per_batch, buf_fp8=buf_fp8, buf_fp32=buf_fp32,
+                N=num_draft_tokens, pool=pool.index_kpool, page=index_page_size, buf_numel=buf.shape[1],
+                s_off=index_page_size * pool.index_head_dim, round_scale=round_scale, max_closed=max_closed_pools,
+                preshuffle=_preshuffle_tile(),
+            )
+
+            def _triton(c):
+                _kpool_write_tail_and_maybe_compress_par_kernel[(c["req"].shape[0], 1 + c["max_closed"])](
+                    c["key"], c["score"], c["tail_k"], c["tail_score"], c["ape"], c["req"], c["write_start"],
+                    c["tail_start"], c["write_loc"], c["out_cache_loc"], c["eff_n"], c["buf_fp8"], c["buf_fp32"],
+                    c["key"].stride(0), c["score"].stride(0), c["tail_k"].stride(0), c["tail_k"].stride(1),
+                    c["ape"].stride(0), c["write_loc"].stride(0),
+                    N=c["N"], POOL_SIZE=c["pool"], TAIL_SIZE=c["tail_k"].shape[1], HEAD_DIM=INDEX_HEAD_DIM,
+                    BLOCK_D=triton.next_power_of_2(INDEX_HEAD_DIM), INDEX_PAGE_SIZE=c["page"],
+                    BUF_NUMEL_PER_PAGE=c["buf_numel"], PRESHUFFLE_TILE=c["preshuffle"], S_OFFSET_NBYTES_IN_PAGE=c["s_off"],
+                    ROUND_SCALE=c["round_scale"], HAS_EFFECTIVE_N=c["eff_n"] is not None,
+                )
+
+            if _h130.kpool_run(_triton, a):
+                return
     kernel[grid](
         key,
         score,

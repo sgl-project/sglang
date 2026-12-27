@@ -840,12 +840,48 @@ def _glm_tp4_splitk(
     return out.view(*x.shape[:-1], key[1])
 
 
+# H130: SGLANG_OPT_H130_FA_STAGES=S runs the MLA fused q_a/kv_a GEMM (N 2048, K 4096, 2 <= M <= 8) on FlashInfer's warp
+# split-K with the autotuner's tactic shape (16, 8, 256, *, 2) but an S-stage ring (default tactic: 16 stages, 194 KB
+# SMEM, the whole K in flight). Same MMAs, same per-warp K order: bit-identical output (the ring depth only bounds the
+# loads in flight). At S=6 (74 KB) the H89 IQ kernel (M-sized SMEM, 146 KB) fits beside it on one SM, so its PDL
+# early launch streams the wq_b weights while fused_a runs.
+_H130_FA_STAGES = int(os.environ.get("SGLANG_OPT_H130_FA_STAGES", "0") or 0)
+_h130_fa_compiled: set = set()
+
+
+def _h130_fused_a(x, weight, bias):
+    if _H130_FA_STAGES <= 0 or bias is not None or weight.dim() != 2:
+        return None
+    m = x.numel() // x.shape[-1]
+    key = (m, int(weight.shape[0]), int(weight.shape[1]))
+    if not (2 <= m <= 8 and key[1] == 2048 and key[2] == 4096):
+        return None
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or not x.is_contiguous() or not weight.is_contiguous():
+        return None
+    if _run_warp_splitk_dense is None or _warp_splitk_tactic is None:
+        return None
+    if key not in _h130_fa_compiled:
+        if torch.cuda.is_current_stream_capturing():
+            logger.warning("H130 fused_a key %s first seen under capture; stock path", key)
+            return None
+        _h130_fa_compiled.add(key)
+        logger.info("H130 fused_a key %s -> warp split-K (16, 8, 256, %d, 2)", key, _H130_FA_STAGES)
+    x_2d = x.view(-1, x.shape[-1])
+    out = torch.empty((m, key[1]), dtype=x.dtype, device=x.device)
+    _run_warp_splitk_dense(x_2d, weight.T, out, True, _warp_splitk_tactic(16, 8, 256, _H130_FA_STAGES, 2), None)
+    return out.view(*x.shape[:-1], key[1])
+
+
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if _H130_FA_STAGES > 0:
+        output = _h130_fused_a(x, weight, bias)
+        if output is not None:
+            return output if addend is None else output.add_(addend)
     if _use_glm_tp4_tactics:
         output = _glm_tp4_splitk(x, weight, bias)
         if output is not None:
