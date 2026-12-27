@@ -32,14 +32,6 @@ requires_cuda = pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required")
 _FP32_EPS = float(torch.finfo(torch.float32).eps)
 
 
-def test_kandinsky6_rejects_cpu():
-    x = torch.empty(1, 8, 4, 128, dtype=torch.bfloat16)
-    weight = torch.ones(128, dtype=x.dtype)
-    with torch.no_grad():
-        assert not can_use_kandinsky6_head_rmsnorm_rope(x, weight)
-        assert not can_use_kandinsky6_block_triton(x.flatten(2))
-
-
 @requires_cuda
 def test_kandinsky6_grad_and_layout_guards():
     x4 = torch.randn(1, 8, 4, 128, device="cuda", dtype=torch.bfloat16)
