@@ -47,6 +47,13 @@ def final_norm_pair(hidden_states, residual, norm, capture=None, **read_kwargs):
     if residual is None:
         if capture is not None:
             capture(hidden_states)
+        if not read_kwargs:
+            from sglang.srt.layers.layer_boundary.residual import h145_term
+
+            if h145_term.ENABLED:
+                fused = h145_term.take(hidden_states, norm)
+                if fused is not None:
+                    return fused
         return norm(hidden_states)
     hidden_states, residual = norm(hidden_states, residual, **read_kwargs)
     if capture is not None:

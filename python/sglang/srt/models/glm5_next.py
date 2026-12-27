@@ -900,8 +900,9 @@ class Glm5NextDecoderLayer(nn.Module):
 
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
         mhc = None
+        self._h145_mhc = None
         if self.config.mhc:
-            mhc = MHCState(
+            mhc = self._h145_mhc = MHCState(
                 hc_mult=config.hc_mult,
                 hc_attn_pre=self.hc_attn_pre,
                 hc_ffn_pre=self.hc_ffn_pre,
@@ -912,7 +913,8 @@ class Glm5NextDecoderLayer(nn.Module):
                     else None
                 ),
                 is_last_layer=terminal,
-            ).residual_ops()
+            )
+            mhc = mhc.residual_ops()
         attn, ffn = self.stage_facts(config, layer_id, is_nextn=is_nextn, mhc=mhc)
         self.attn_boundary, self.ffn_boundary = append_stages(
             (
@@ -1234,6 +1236,14 @@ class Glm5NextModel(nn.Module):
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            # H145 SGLANG_OPT_H145_TERM: the terminal layer's FFN update may fuse post + contract + this norm
+            from sglang.srt.layers.layer_boundary.residual import h145_term
+
+            if h145_term.ENABLED and self.end_layer > self.start_layer:
+                _last = self.layers[self.end_layer - 1]
+                _st = getattr(_last, "_h145_mhc", None)
+                if _st is not None and _st.is_last_layer:
+                    _st.h145_norm = self.norm
         else:
             self.norm = PPMissingLayer(return_tuple=True)
 
