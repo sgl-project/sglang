@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import time
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
@@ -33,6 +34,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils.device import get_available_gpu_memory, get_device_memory_capacity
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.tp_worker import BaseTpWorker
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 
@@ -378,3 +380,24 @@ def compute_post_capture_kv_resize(
         unified_memory_pool_bytes=config.unified_memory_pool_bytes,
         capped_max_running_requests=capped_max_running_requests,
     )
+
+
+def finalize_post_capture_kv(
+    *,
+    tp_worker: BaseTpWorker,
+    draft_worker=None,
+    post_capture_configurator: Optional[KVCacheConfigurator],
+) -> float:
+    model_runner = tp_worker.model_runner
+    if not model_runner.token_to_kv_pool.post_capture_active:
+        return 0.0
+    tic = time.perf_counter()
+    resize = compute_post_capture_kv_resize(
+        model_runner,
+        kv_cache_configurator=post_capture_configurator,
+        draft_runners=(
+            draft_worker.draft_model_runners() if draft_worker is not None else ()
+        ),
+    )
+    model_runner.apply_post_capture_kv_resize(resize)
+    return time.perf_counter() - tic

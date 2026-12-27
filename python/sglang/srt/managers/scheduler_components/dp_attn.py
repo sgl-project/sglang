@@ -29,8 +29,8 @@ from sglang.srt.managers.scheduler_components.recv_skipper import (
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-from sglang.srt.mem_cache.kv_cache_builder import uses_ssm_state
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.tree_cache_builder import uses_ssm_state
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
