@@ -301,40 +301,6 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             hidden_only_proxy["hidden_states"],
         )
 
-    def _check_bcg_eager_tail(self, live_embeds):
-        live_batch = SimpleNamespace(mm_input_embeds=live_embeds)
-        static_batch = SimpleNamespace(
-            input_ids=None,
-            positions=None,
-            mm_input_embeds=None,
-        )
-
-        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
-        runner._is_full_backend = False
-        runner.is_dsv41_model = False
-        runner._qwen_bcg_hc_sidechannel = False
-        runner._qwen_bcg_mtp_draft = True
-        runner._input_embeds_arg_idx = None
-        runner.buffer_registry = SimpleNamespace(has_slot=lambda _name: False)
-        runner.backend = SimpleNamespace(replay=lambda *_args, **_kwargs: None)
-        runner.layer_model = SimpleNamespace(forward=lambda *_args, **_kwargs: None)
-        runner.model_runner = SimpleNamespace(
-            model=SimpleNamespace(
-                forward=lambda _ids, _positions, batch, **_kwargs: batch.mm_input_embeds
-            )
-        )
-        runner._prefill_forward_context = lambda *_args, **_kwargs: nullcontext()
-
-        output = runner._execute_body_capture(
-            live_batch,
-            static_batch,
-            static_num_tokens=1 if live_embeds is not None else 8,
-            raw_num_tokens=1,
-            shape_key=object(),
-        )
-
-        self.assertIs(output, live_embeds)
-
 
 if __name__ == "__main__":
     unittest.main()

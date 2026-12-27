@@ -93,6 +93,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_cpu,
     is_hip,
+    is_mlu,
     is_npu,
     is_sail,
     round_up,
@@ -104,7 +105,11 @@ _is_hip = is_hip()
 _is_sail = is_sail()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+_is_mlu = is_mlu()
 _use_aiter = use_aiter()
+
+if _is_mlu:
+    from sglang.srt.layers.moe.token_dispatcher.mlu import MLUEPDispatcher
 
 # Log the deferred-finalize config at most once per process (rank). Different MoE
 # layers can resolve to different quant methods, so print_info_once (keyed on the
@@ -141,9 +146,15 @@ def _validate_gluon_quant_method(layer, quant_method) -> None:
     if not get_moe_runner_backend().is_gluon():
         return
 
-    from sglang.srt.layers.moe.glm_mxfp4_gluon import (
-        validate_gluon_quant_method,
-    )
+    # Biased experts are GPT-OSS; route non-FP8 ones there too for a message that fits.
+    if isinstance(quant_method, Fp8MoEMethod) or layer.with_bias:
+        from sglang.srt.layers.moe.gpt_oss_fp8_gluon import (
+            validate_gluon_quant_method,
+        )
+    else:
+        from sglang.srt.layers.moe.glm_mxfp4_gluon import (
+            validate_gluon_quant_method,
+        )
 
     validate_gluon_quant_method(layer, quant_method)
 
@@ -332,6 +343,8 @@ def create_moe_dispatcher(
             mode=get_mscclpp_mode(),
             output_layout=get_mscclpp_ep_layout(),
         )
+    elif a2a_backend.is_mlu():
+        return MLUEPDispatcher(moe_runner_config)
     else:
         raise NotImplementedError(f"Unsupported a2a backend: {a2a_backend}")
 

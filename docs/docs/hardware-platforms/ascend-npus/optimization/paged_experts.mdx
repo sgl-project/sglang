@@ -26,7 +26,7 @@ so the host and NPU use the same ND weight layout.
 export MODEL_PATH=/path/to/model
 export SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1
 
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path "$MODEL_PATH" \
   --device npu \
   --tp-size 1 \

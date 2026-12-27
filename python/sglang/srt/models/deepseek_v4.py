@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import functools
+import itertools
 import logging
 import time
 from array import array
@@ -151,6 +152,7 @@ from sglang.srt.managers.mm_utils import (
     require_vision_tower,
 )
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
+from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -230,13 +232,16 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     PACKED_PATCHES_KEY,
     image_token_types,
     materialize_image_gpu,
+    num_image_tokens,
     unpack_patches,
 )
+from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
     get_lora,
+    get_mm,
     get_parallel,
     get_platform,
     should_skip_vision_tower,
@@ -415,6 +420,8 @@ _use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
+# Store the verify kv from the strided qkv_a slice. TODO: try gfx950/gfx942.
+_VERIFY_KV_STRIDED = _is_gfx1250_supported
 
 
 if _use_aiter:
@@ -1220,9 +1227,19 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
+        # The tables (freqs_cis, and the flashmla_mega cos/sin cache built from
+        # the same kwargs) are indexed by token position with no clamp. Decode
+        # runs ahead of the committed length -- speculative verify places draft
+        # tokens at seq_len .. seq_len + num_draft_tokens - 1 -- so a request
+        # that reaches context_len == max_position_embeddings reads rows past a
+        # table of exactly max_position_embeddings rows (illegal memory access
+        # in the fused norm/rope kernel). Size the tables like the req_to_token
+        # row, which already covers the decode-ahead. The frequencies depend on
+        # original_seq_len, not seqlen, so rows below max_position_embeddings
+        # are unchanged.
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=get_req_to_token_row_width(config.max_position_embeddings),
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),
@@ -2462,16 +2479,15 @@ class MQALayer(MqaAttentionBase):
                 # store run unchanged; we fuse just the norm+RoPE. swa_loc is not
                 # computed -- it only addresses the kernel store this path drops.
                 #
-                # kv is a strided slice of qkv_a and the ring store requires a
-                # contiguous buffer, so materialise it before the kernel norms
-                # it in place. The unfused path pays the same copy inside
-                # _compute_kv_bf16.
+                # kv stays the strided slice of qkv_a when the ring store takes
+                # the row stride: the kernel norms it in place.
                 #
                 # Under fp8, verify takes the decode arm below instead: the ring
                 # rows are per token (swa_loc is built for verify too) and are
                 # written before attention either way, so the kernel stores them
                 # itself, off the strided kv.
-                kv = kv.contiguous()
+                if not _VERIFY_KV_STRIDED:
+                    kv = kv.contiguous()
                 swa_cache, swa_loc = None, None
                 swa_page_size, bf16_store = 1, True
             elif unified and fuse_prefill:
@@ -4926,8 +4942,12 @@ class DeepseekV4Model(nn.Module):
             if (
                 local_positions is not None
                 and positions.shape[0] == local_positions.shape[0]
+                and getattr(self.config, "model_type", None) != "deepseek_v41"
             ):
                 forward_batch.positions = positions
+            # V4.1's Engram hashes the full prompt and its compressor restores
+            # global request metadata. Keep the batch positions global; attention
+            # receives the CP-local positions explicitly from the runner.
 
         # Reset Compressor's per-step freqs_cis cache from any previous step.
         for _attr in ("freqs_cis_c4", "freqs_cis_c128"):
@@ -5208,6 +5228,9 @@ class DeepseekV4ForCausalLM(
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+        self.use_data_parallel = (
+            self.vision is not None and get_mm().mm_enable_dp_encoder
+        )
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
@@ -5324,7 +5347,46 @@ class DeepseekV4ForCausalLM(
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
         require_vision_tower(self.vision, type(self).__name__)
+        # Attention TP ranks see the same items, so all of them enter the all-gather.
+        if (
+            self.use_data_parallel
+            and len(items) > 1
+            and get_parallel().attn_tp_size > 1
+        ):
+            return self._get_image_feature_dp(items)
+        return self._encode_spans(items)
 
+    def _get_image_feature_dp(self, items):
+        parallel = get_parallel()
+        r = self.config.vision_downsample_ratio
+        grids = [(int(item.n_vit_h), int(item.n_vit_w)) for item in items]
+        lengths = [
+            num_image_tokens((h + r - 1) // r, (w + r - 1) // r) for h, w in grids
+        ]
+        order, counts, _ = get_dp_encoder_lb_assignment(
+            sizes=[h * w for h, w in grids], num_gpus=parallel.attn_tp_size
+        )
+        bounds = [0, *itertools.accumulate(counts)]
+        shards = [order[a:b] for a, b in itertools.pairwise(bounds)]
+        capacity = max(sum(lengths[i] for i in shard) for shard in shards)
+        local = self.image_start.new_empty((capacity, self.config.hidden_size))
+        row = 0
+        for span in self._encode_spans(
+            [items[i] for i in shards[parallel.attn_tp_rank]]
+        ):
+            local[row : row + len(span)] = span
+            row += len(span)
+        gathered = parallel.attn_tp_group.all_gather(local, dim=0)
+        # The embedding cache clones what it keeps, so views are enough here.
+        spans = [None] * len(items)
+        for owner, shard in enumerate(shards):
+            row = owner * capacity
+            for i in shard:
+                spans[i] = gathered[row : row + lengths[i]]
+                row += lengths[i]
+        return spans
+
+    def _encode_spans(self, items):
         spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
         for item in items:

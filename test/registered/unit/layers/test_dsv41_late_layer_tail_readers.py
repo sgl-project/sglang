@@ -10,7 +10,6 @@ import torch
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_layout,
 )
-from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import Mxfp8Activation
 from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.layers.attention import deepseek_v4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import (
@@ -341,7 +340,7 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
     """Decoder SWA bounded replay under attention DP needs every rank's late-layer
     row count wired into the MoE path, which TP MoE and MegaMoE have."""
 
-    def _validate(self, *, platform, a2a, replay=True, gfx1250=False):
+    def _validate(self, *, platform, a2a, replay=True):
         view = SimpleNamespace(
             dsv4_attn_backend="dsv4",
             cuda_graph_config=SimpleNamespace(
@@ -380,9 +379,7 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
                 deepseek_v4_hook, "model_config_of", return_value=model_config
             ),
             patch.object(deepseek_v4_hook, "declare_resolution") as declare,
-            patch.object(
-                deepseek_v4_hook, "is_gfx1250_supported", return_value=gfx1250
-            ),
+            patch.object(deepseek_v4_hook, "is_gfx1250_supported", return_value=False),
             patch(
                 "sglang.srt.layers.attention.dsv4.unified_kv_gate.is_unified_kv_triton",
                 return_value=False,
@@ -401,78 +398,6 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
                     self.assertTrue(
                         self._validate(platform=platform, a2a=a2a, replay=None)
                     )
-
-    def test_other_rocm_moe_paths_refuse_dp(self):
-        with self.assertRaisesRegex(ValueError, "DP attention other than"):
-            self._validate(platform="rocm", a2a="mori")
-        self.assertFalse(self._validate(platform="rocm", a2a="mori", replay=None))
-
-    def test_gfx1250_megamoe_refuses_dp(self):
-        # MegaMoEGfx1250 does not gather every DP count the way MegaMoEv2 does.
-        with self.assertRaisesRegex(ValueError, "DP attention other than"):
-            self._validate(platform="rocm", a2a="megamoe", gfx1250=True)
-        self.assertFalse(
-            self._validate(platform="rocm", a2a="megamoe", replay=None, gfx1250=True)
-        )
-        self.assertTrue(
-            self._validate(platform="rocm", a2a="none", replay=None, gfx1250=True)
-        )
-        # The arch of the launching host says nothing about a CUDA platform.
-        self.assertTrue(
-            self._validate(platform="cuda", a2a="megamoe", replay=None, gfx1250=True)
-        )
-
-
-class TestDSV4LateLayerTailLowRatioRows(CustomTestCase):
-    """An eager low-ratio break inside the prefill graph's late-layer tail must read
-    the hoisted rows of the tail, not rows rebuilt from the whole extend."""
-
-    def _run(self, hoisted_req, hoisted_pos, positions, q_lora=None):
-        backend = object.__new__(deepseek_v4_backend.DeepseekV4AttnBackend)
-        backend.tail_source_kv_layer_id = None
-        backend.forward_metadata = SimpleNamespace(
-            low_ratio_req_indices=hoisted_req, low_ratio_pos_i64=hoisted_pos
-        )
-        backend._low_ratio_compress = MagicMock()
-        backend._low_ratio_index_topk = MagicMock()
-        # Two requests extend 4 and 6 tokens; the tail keeps their last 2 and 3.
-        forward_batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            encoder_swa_replay=False,
-            req_pool_indices=torch.tensor([7, 9]),
-            extend_seq_lens=torch.tensor([4, 6]),
-        )
-        layer = SimpleNamespace(layer_id=21, compressor=object(), indexer=object())
-        with (
-            patch.object(deepseek_v4_backend, "dsa_use_prefill_cp", return_value=False),
-            patch.object(
-                deepseek_v4_backend.DeepseekV4AttnBackend,
-                "_low_ratio_in_prefill_graph",
-                return_value=False,
-            ),
-        ):
-            backend.forward_low_ratio_sources(
-                layer=layer,
-                x=torch.zeros(positions.shape[0], 4),
-                q_lora=torch.zeros(positions.shape[0], 4) if q_lora is None else q_lora,
-                positions=positions,
-                forward_batch=forward_batch,
-            )
-        compress_args = backend._low_ratio_compress.call_args.args
-        index_args = backend._low_ratio_index_topk.call_args.args
-        self.index_q_lora = index_args[2]
-        return compress_args[2], compress_args[3], index_args[3], index_args[4]
-
-    def test_dp_padding_cuts_a_quantized_q_lora_by_rows(self):
-        """HIP's quantized q_lora raises a TypeError on a plain slice; DP padding past the
-        hoisted rows must cut it field by field."""
-        q_lora = Mxfp8Activation(
-            q=torch.arange(320).view(5, 64), scale=torch.arange(10).view(5, 2)
-        )
-        positions = torch.tensor([2, 3, 3, 0, 0])
-        self._run(torch.tensor([7, 7, 9]), torch.tensor([2, 3, 3]), positions, q_lora)
-        self.assertTrue(torch.equal(self.index_q_lora.q, q_lora.q[:3]))
-        self.assertTrue(torch.equal(self.index_q_lora.scale, q_lora.scale[:3]))
 
 
 if __name__ == "__main__":
