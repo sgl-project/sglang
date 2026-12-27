@@ -150,25 +150,19 @@ def forward_fused(model, input_ids, positions, forward_batch, input_embeds):
     runtime = getattr(model, "_m31_draft_runtime", None)
     if runtime is None or torch.compiler.is_compiling() or is_in_breakable_cuda_graph():
         return None
-    rows = input_ids.numel() if input_embeds is None else input_embeds.shape[0]
-    if not 1 <= rows <= 2048 or get_forward().sp_active:
+    # The fused path starts with a collective embedding gather. For embeddings
+    # supplied by the caller, take the ordinary model path before any writes.
+    vg = getattr(model.embed_tokens, "_m31_vocab_gather", None)
+    if input_embeds is not None or vg is None or get_forward().sp_active:
+        return None
+    rows = input_ids.numel()
+    if not 1 <= rows <= 2048:
         return None
     qkv = model.layers[0].self_attn.qkv_proj.quant_method.linear
-
     norm = model.layers[0].decoder_layer.input_layernorm
-    vg = getattr(model.embed_tokens, "_m31_vocab_gather", None)
-    if input_embeds is None and vg is not None:
-        q, scales, residual = vg.normalized(
-            input_ids.reshape(-1).contiguous(),
-            norm.weight,
-            norm.variance_epsilon,
-            qkv,
-        )
-    else:
-        residual = (
-            model.forward_embed(input_ids) if input_embeds is None else input_embeds
-        )
-        q, scales = runtime.normalize(residual, norm.weight, norm.variance_epsilon, qkv)
+    q, scales, residual = vg.normalized(
+        input_ids.reshape(-1).contiguous(), norm.weight, norm.variance_epsilon, qkv
+    )
 
     for i, wrapper in enumerate(model.layers):
         layer = wrapper.decoder_layer
