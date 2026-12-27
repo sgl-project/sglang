@@ -2293,6 +2293,25 @@ mod tests {
         assert_eq!(ps[0].rid.client_facing(), "xHEALTH_CHECK");
     }
 
+    /// A session or encoder-handoff request reaches the scheduler under the
+    /// client's rid as sent, and that rid may end with the uniquifier's shape.
+    /// `client_facing` (what `meta_info.id` echoes and the abort index keys on)
+    /// must still return it whole.
+    #[test]
+    fn raw_session_and_encoder_rids_keep_a_suffix_shaped_tail() {
+        let raw = "base#0123456789abcdef";
+        for body in [
+            format!(
+                r#"{{"input_ids":[4],"rid":"{raw}","encoder_handoff":{{"encoder_url":"http://e:30000"}}}}"#
+            ),
+            format!(r#"{{"input_ids":[4],"rid":"{raw}","session_params":{{"id":"s1"}}}}"#),
+        ] {
+            let (ps, _) = requests(&body).unwrap();
+            assert_eq!(ps[0].rid.as_str(), raw);
+            assert_eq!(ps[0].rid.client_facing(), raw, "{body}");
+        }
+    }
+
     /// The collision this whole scheme exists to prevent: two CONCURRENT requests
     /// naming the same rid. They must end up with different internal `Rid`s — the
     /// detok table is keyed on it, and `Register` is an insert-overwrite, so equal
