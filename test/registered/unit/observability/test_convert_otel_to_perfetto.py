@@ -2,10 +2,6 @@
 
 The converter is a standalone offline tool that parses argv at import time,
 so these tests drive it as a subprocess and assert on its JSON output.
-
-Both cases guard crash bugs (PR #55365) that aborted the whole conversion
-and produced no output file at all, hiding every complete request in the
-export.
 """
 
 import json
@@ -58,6 +54,26 @@ def _convert(spans):
 
 
 class TestConvertOtelToPerfetto(CustomTestCase):
+    def test_sub_microsecond_spans_keep_duration_and_overlap(self):
+        """Overlapping operations must occupy separate tracks even below 1 us."""
+        first = _span("3", "2", "first")
+        first["endTimeUnixNano"] = "10500"
+        second = _span("4", "2", "second")
+        second["startTimeUnixNano"] = "10400"
+        trace, _ = _convert(
+            [
+                _span("1", "", "request", module="sglang::request", rid="r1"),
+                _span(
+                    "2", "1", "worker", pid="1", host_id="host", thread_label="worker"
+                ),
+                first,
+                second,
+            ]
+        )
+        slices = {e["name"]: e for e in trace if e["ph"] == "X"}
+        self.assertEqual(slices["first"]["dur"], 0.5)
+        self.assertNotEqual(slices["first"]["tid"], slices["second"]["tid"])
+
     def test_partial_request_does_not_hide_complete_requests(self):
         """A request root exported without operation spans (request still in
         flight when the trace was exported) raised IndexError while sorting
