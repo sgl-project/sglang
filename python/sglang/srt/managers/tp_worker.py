@@ -54,6 +54,7 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+from sglang.srt.mem_cache.kv_pool_setup import allocate_runner_memory_pool
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
@@ -85,7 +86,6 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 
 logger = logging.getLogger(__name__)
@@ -447,8 +447,12 @@ class TpModelWorker(BaseTpWorker):
             self.model_runner.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         if token_to_kv_pool is not None:
             self.model_runner.token_to_kv_pool = token_to_kv_pool
-        self.model_runner.alloc_memory_pool(
-            memory_pool_config, draft_parallel_layout=draft_parallel_layout
+        self.model_runner.bind_memory_pool(
+            allocate_runner_memory_pool(
+                self.model_runner,
+                memory_pool_config,
+                draft_parallel_layout=draft_parallel_layout,
+            )
         )
         for mr in self.model_runner_list[1:]:
             mr.req_to_token_pool = self.req_to_token_pool
@@ -456,11 +460,17 @@ class TpModelWorker(BaseTpWorker):
             mr.token_to_kv_pool_allocator = self.token_to_kv_pool_allocator
             if token_to_kv_pool is not None:
                 mr.token_to_kv_pool = token_to_kv_pool
-            mr.alloc_memory_pool(
-                memory_pool_config, draft_parallel_layout=draft_parallel_layout
+            mr.bind_memory_pool(
+                allocate_runner_memory_pool(
+                    mr,
+                    memory_pool_config,
+                    draft_parallel_layout=draft_parallel_layout,
+                )
             )
 
-        # Validation
+        self.assert_memory_pool_capacity()
+
+    def assert_memory_pool_capacity(self):
         assert self.model_runner.max_running_requests > 0, "max_running_request is zero"
         assert (
             min(
