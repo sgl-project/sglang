@@ -144,10 +144,7 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
             recv_from_tokenizer=None,
             recv_skipper=None,
             input_blocker=blocker,
-            mm_receiver=None,
-            model_config=None,
             max_recv_per_poll=-1,
-            request_retirer=Mock(),
             get_last_batch=lambda: None,
             rust_server_mode=False,
         )

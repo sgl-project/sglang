@@ -33,8 +33,8 @@ from sglang.srt.managers.scheduler import (  # noqa: E402
     Scheduler,
     _MultimodalInputProcessingError,
 )
-from sglang.srt.managers.scheduler_components.request_receiver import (  # noqa: E402
-    SchedulerRequestReceiver,
+from sglang.srt.managers.scheduler_components.mm_ingress import (  # noqa: E402
+    MultimodalRequestIngress,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.unlimited_ocr_v2 import (  # noqa: E402
@@ -87,22 +87,14 @@ def _request(feature, rid: str = "vlm-request") -> TokenizedEmbeddingReqInput:
     )
 
 
-def _receiver(mm_input_validator=None) -> SchedulerRequestReceiver:
-    return SchedulerRequestReceiver(
-        recv_from_tokenizer=None,
-        recv_skipper=None,
-        input_blocker=None,
-        mm_receiver=None,
-        model_config=SimpleNamespace(is_multimodal=True),
-        max_recv_per_poll=-1,
-        request_retirer=None,
-        get_last_batch=lambda: None,
-        rust_server_mode=False,
+def _mm_ingress(mm_input_validator=None) -> MultimodalRequestIngress:
+    return MultimodalRequestIngress(
+        is_multimodal=True,
         mm_input_validator=mm_input_validator,
     )
 
 
-def _gemma4_receiver(*, unified=False):
+def _gemma4_ingress(*, unified=False) -> MultimodalRequestIngress:
     from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
     from sglang.srt.models.gemma4_unified import Gemma4UnifiedForConditionalGeneration
 
@@ -117,7 +109,7 @@ def _gemma4_receiver(*, unified=False):
         ),
         text_config=SimpleNamespace(hidden_size=4096),
     )
-    return _receiver(model_cls.build_mm_input_validator(hf_config))
+    return _mm_ingress(model_cls.build_mm_input_validator(hf_config))
 
 
 def _vision_request(width=768, rid="image", *, video=False):
@@ -134,10 +126,10 @@ def _vision_request(width=768, rid="image", *, video=False):
 class TestGemma4InputFailureConsensus(CustomTestCase):
     def _finalize(self, requests):
         with patch(
-            "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+            "sglang.srt.managers.scheduler_components.mm_ingress.get_parallel",
             return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
         ):
-            _gemma4_receiver()._finalize_shm_features(requests)
+            _gemma4_ingress().finalize_shm_features(requests)
 
     def test_mixed_requests_reject_bad_pixels_before_vision(self):
         """#26751: grayscale/RGBA patch width must not kill a healthy encoder."""
@@ -190,10 +182,10 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
                     bad.mm_inputs.mm_items[0].feature = torch.zeros(2, 4, width)
                     bad.mm_inputs.mm_items[0].set("image_position_ids", positions)
                     with patch(
-                        "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+                        "sglang.srt.managers.scheduler_components.mm_ingress.get_parallel",
                         return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
                     ):
-                        _gemma4_receiver(unified=unified)._finalize_shm_features([bad])
+                        _gemma4_ingress(unified=unified).finalize_shm_features([bad])
                     self.assertIsInstance(bad.mm_inputs, MMInputsProcessError)
 
     def test_patch_count_must_fill_the_pooling_kernel(self):
@@ -267,17 +259,17 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
                 with self.subTest(width=width, video=video):
                     req = _vision_request(width, video=video)
                     with patch(
-                        "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+                        "sglang.srt.managers.scheduler_components.mm_ingress.get_parallel",
                         return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
                     ):
-                        _gemma4_receiver(unified=True)._finalize_shm_features([req])
+                        _gemma4_ingress(unified=True).finalize_shm_features([req])
                     self.assertEqual(
                         isinstance(req.mm_inputs, MMInputsProcessError), rejected
                     )
 
     def test_validation_without_shm_skips_rank_collectives(self):
         """Every TP rank validates the same broadcast metadata on its own."""
-        module = "sglang.srt.managers.scheduler_components.request_receiver"
+        module = "sglang.srt.managers.scheduler_components.mm_ingress"
         parallel = SimpleNamespace(
             attn_dp_enabled=False, tp_size=2, tp_group=SimpleNamespace(cpu_group=None)
         )
@@ -287,7 +279,7 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
             patch(f"{module}.barrier") as barrier,
             patch(f"{module}.all_reduce") as all_reduce,
         ):
-            _gemma4_receiver()._finalize_shm_features([bad, good])
+            _gemma4_ingress().finalize_shm_features([bad, good])
         barrier.assert_not_called()
         all_reduce.assert_not_called()
         self.assertIsInstance(bad.mm_inputs, MMInputsProcessError)
@@ -609,11 +601,11 @@ class TestShmRequestFailureConsensus(CustomTestCase):
                 return_value=SimpleNamespace(skip_tokenizer_init=False),
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+                "sglang.srt.managers.scheduler_components.mm_ingress.get_parallel",
                 return_value=parallel,
             ),
         ):
-            _receiver()._finalize_shm_features([req])
+            _mm_ingress().finalize_shm_features([req])
 
         self.assertIsInstance(req.mm_inputs, MMInputsProcessError)
         with self.assertRaises(_MultimodalInputProcessingError):
@@ -632,23 +624,23 @@ class TestShmRequestFailureConsensus(CustomTestCase):
 
         with (
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+                "sglang.srt.managers.scheduler_components.mm_ingress.get_parallel",
                 return_value=parallel,
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.classify_shm_features",
+                "sglang.srt.managers.scheduler_components.mm_ingress.classify_shm_features",
                 return_value=(True, True),
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.unwrap_shm_features"
+                "sglang.srt.managers.scheduler_components.mm_ingress.unwrap_shm_features"
             ),
-            patch("sglang.srt.managers.scheduler_components.request_receiver.barrier"),
+            patch("sglang.srt.managers.scheduler_components.mm_ingress.barrier"),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.all_reduce",
+                "sglang.srt.managers.scheduler_components.mm_ingress.all_reduce",
                 side_effect=inject_peer_failure,
             ) as all_reduce,
         ):
-            _receiver()._finalize_shm_features([req])
+            _mm_ingress().finalize_shm_features([req])
 
         all_reduce.assert_called_once()
         self.assertIsInstance(req.mm_inputs, MMInputsProcessError)
@@ -665,19 +657,19 @@ class TestShmRequestFailureConsensus(CustomTestCase):
 
         with (
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+                "sglang.srt.managers.scheduler_components.mm_ingress.get_parallel",
                 return_value=parallel,
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.classify_shm_features",
+                "sglang.srt.managers.scheduler_components.mm_ingress.classify_shm_features",
                 return_value=(True, True),
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.unwrap_shm_features",
+                "sglang.srt.managers.scheduler_components.mm_ingress.unwrap_shm_features",
                 side_effect=materialize,
             ),
         ):
-            _receiver()._finalize_shm_features([batch])
+            _mm_ingress().finalize_shm_features([batch])
 
         self.assertIsInstance(failed_req.mm_inputs, MMInputsProcessError)
         self.assertIsInstance(healthy_req.mm_inputs, MultimodalProcessorOutput)

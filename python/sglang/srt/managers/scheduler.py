@@ -353,6 +353,9 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
     _prefill_attention_pairs,
 )
+from sglang.srt.managers.scheduler_components.mm_ingress import (
+    MultimodalRequestIngress,
+)
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
@@ -3514,19 +3517,22 @@ class Scheduler(
                 attn_dp_enabled=self.attn_dp_enabled,
                 mm_feature_transport=get_mm().mm_feature_transport,
             )
+        mm_ingress = MultimodalRequestIngress(
+            is_multimodal=self.model_config.is_multimodal,
+            mm_receiver=self.mm_receiver,
+            request_retirer=self.request_retirer,
+            mm_input_validator=resolve_mm_input_validator(self.model_config),
+        )
         self.request_receiver = receiver_factory(
             recv_from_tokenizer=self.recv_from_tokenizer,
             recv_skipper=self.recv_skipper,
             input_blocker=self.input_blocker,
-            mm_receiver=self.mm_receiver,
-            model_config=self.model_config,
+            mm_ingress=mm_ingress,
             max_recv_per_poll=self.max_recv_per_poll,
-            request_retirer=self.request_retirer,
             get_last_batch=lambda: self.last_batch,
             rust_server_mode=envs.SGLANG_RUST_SERVER.get(),
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
-            mm_input_validator=resolve_mm_input_validator(self.model_config),
         )
 
     def init_dp_attn_adapter(self) -> None:
