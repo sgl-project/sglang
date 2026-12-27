@@ -161,9 +161,9 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
         # DFlashDraftModel.forward threads (hidden, residual) through its layers;
         # the target's decoder layers keep that pair on the forward batch's stream.
         if self._m31_tp4:
-            from sglang.srt.models.minimax_common.amd import m31_akr_draft
+            from sglang.srt.models.minimax_common.amd import m31_draft
 
-            fused = m31_akr_draft.forward_fused(
+            fused = m31_draft.forward_fused(
                 self, input_ids, positions, forward_batch, input_embeds
             )
             if fused is not None:
@@ -232,12 +232,12 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
             tensor_model_parallel_all_gather,
         )
         from sglang.srt.models.minimax_common.amd import (
-            m31_akr_draft,
-            m31_akr_post_norm,
+            m31_draft,
+            m31_post_norm,
         )
         from sglang.srt.runtime_context import get_parallel
 
-        m31_akr_draft.install_fused_runtime(self)
+        m31_draft.install_fused_runtime(self)
         weight = getattr(self.fc, "weight", None)
         if (
             weight is None
@@ -257,7 +257,7 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
         self._m31_fc_linear.warm_up()
         self._m31_fc_full_w = full
         parallel = get_parallel()
-        if m31_akr_post_norm._supported(parallel):
+        if m31_post_norm._supported(parallel):
             tp = parallel.tp_group
             self._m31_fc_comm = mono.prepare(
                 "concat_gather", self._m31_fc_linear, tp.rank_in_group, tp.cpu_group
@@ -268,9 +268,9 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
     def attach_shared_modules(self, *, embed_tokens, lm_head) -> None:
         super().attach_shared_modules(embed_tokens=embed_tokens, lm_head=lm_head)
         if self._m31_tp4:
-            from sglang.srt.models.minimax_common.amd import m31_akr_draft
+            from sglang.srt.models.minimax_common.amd import m31_draft
 
-            m31_akr_draft.warmup_vocab_gather_norm(self)
+            m31_draft.warmup_vocab_gather_norm(self)
 
     @wraps(DSparkDraftMixin.write_target_hidden_kv)
     def _write_tp4_kv(self, **kwargs):
@@ -425,9 +425,9 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
         if missing:
             raise ValueError(f"Missing DSpark checkpoint tensors: {sorted(missing)}")
         if self._m31_tp4:
-            from sglang.srt.models.minimax_common.amd import m31_akr_draft
+            from sglang.srt.models.minimax_common.amd import m31_draft
 
-            m31_akr_draft.prepare(self)
+            m31_draft.prepare(self)
             # Simply exposing a precompile hook synchronizes the GPU before
             # and after it. Keep both hooks local to selected draft instances.
             self.precompile_kernels_after_loading = self._precompile_tp4

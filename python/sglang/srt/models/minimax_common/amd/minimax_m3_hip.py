@@ -232,7 +232,7 @@ class Gfx950NormQuant:
 
     def attn_quant_format(self, num_tokens: int) -> str:
         proj = self.layer.self_attn._fused_qkv_index
-        if proj is None or getattr(proj, "_m31_akr_mxfp8", False):
+        if proj is None or getattr(proj, "_m31_linear", None) is not None:
             return ""
         return fp8_input_quant_format(proj.weight, num_tokens)
 

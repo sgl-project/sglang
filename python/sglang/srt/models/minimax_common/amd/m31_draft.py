@@ -14,7 +14,7 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.models.minimax_common.amd import m31_akr_projection as akr
+from sglang.srt.models.minimax_common.amd import m31_projection
 from sglang.srt.runtime_context import get_forward, get_parallel
 
 logger = logging.getLogger(__name__)
@@ -25,7 +25,7 @@ KV = (1280, 6144)
 def _stacked_kv(projections):
     # Copy the K and V rows before the loader shuffles each QKV matrix.
     for proj in projections:
-        akr._check(proj, QKV)
+        m31_projection._check(proj, QKV)
 
     def rows(name):
         return torch.cat([getattr(proj, name).detach()[2048:] for proj in projections])
@@ -36,7 +36,7 @@ def _stacked_kv(projections):
         orig_dtype=torch.bfloat16,
         bias=None,
     )
-    method = akr.AkrProjection(KV)
+    method = m31_projection.MXFP8Projection(KV)
     method.process_weights_after_loading(proj)
     return {"method": method, "projection": proj, "widths": [256] * 5}
 
@@ -55,7 +55,7 @@ def prepare(model):
     projections = [layer.self_attn.qkv_proj for layer in model.layers]
     if not all(
         getattr(p.quant_method, "use_mxfp8", False)
-        or isinstance(p.quant_method, akr.AkrProjection)
+        or isinstance(p.quant_method, m31_projection.MXFP8Projection)
         for p in projections
     ):
         return
@@ -64,9 +64,9 @@ def prepare(model):
     for layer in model.layers:
         attn = layer.self_attn
         mlp = layer.decoder_layer.mlp
-        akr._install(attn.qkv_proj, QKV)
-        akr._install(attn.o_proj, akr.O)
-        akr.install_dense(mlp)
+        m31_projection._install(attn.qkv_proj, QKV)
+        m31_projection._install(attn.o_proj, m31_projection.O)
+        m31_projection.install_dense(mlp)
         attn.qkv_proj._m31_accepts_prequant = True
         mlp.gate_up_proj._m31_accepts_prequant = True
         mlp.down_proj._m31_accepts_prequant = True
@@ -94,7 +94,7 @@ def _can_fuse(model, device):
 
 def install_fused_runtime(model):
     from sglang.srt.models import m31_context_live
-    from sglang.srt.models.minimax_common.amd import m31_akr_post_norm
+    from sglang.srt.models.minimax_common.amd import m31_post_norm
 
     if not getattr(model, "_m31_draft_ready", False):
         return
@@ -104,7 +104,7 @@ def install_fused_runtime(model):
     parallel = get_parallel()
     tp = parallel.tp_group
     device = model.norm.weight.device
-    if not m31_akr_post_norm._supported(parallel):
+    if not m31_post_norm._supported(parallel):
         logger.info("MiniMax draft using separate residual updates for this TP layout")
         return
     first = model.layers[0].decoder_layer

@@ -13,7 +13,7 @@ from sglang.srt.layers.attention.minimax_sparse.rocm_backend import (
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 from sglang.srt.model_executor.forward_context import get_forward_context
 
-from .m31_akr_qkv import AkrQkvInput
+from .m31_qkv import MXFP8QKVInput
 from .minimax_m3_hip import nvfp4_layer_caches
 
 
@@ -31,7 +31,7 @@ def try_prepare(attn, x, pos, batch):
     """Return prepared Q and FP8 index Q, or decline before any cache write."""
     if not batch.forward_mode.is_target_verify() or not tp4_enabled():
         return None
-    if isinstance(x, AkrQkvInput):
+    if isinstance(x, MXFP8QKVInput):
         n = x.rows
     elif isinstance(x, torch.Tensor) and x.ndim == 2 and x.dtype == torch.bfloat16:
         n = x.shape[0]
