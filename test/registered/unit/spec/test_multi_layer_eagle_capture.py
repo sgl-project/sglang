@@ -28,10 +28,12 @@ class TestMultiLayerEagleCaptureMode(CustomTestCase):
             )
 
         captured, staged = backend(captured=True), backend(staged=True)
+        combined = SimpleNamespace(runners=[SimpleNamespace()])
+        per_step = SimpleNamespace(runners=[SimpleNamespace()])
         for backends, npu, expected in (
-            ([captured, staged], False, "combined"),
-            ([captured, backend()], False, "per_step"),
-            ([staged, captured], True, "per_step"),
+            ([captured, staged], False, combined),
+            ([captured, backend()], False, per_step),
+            ([staged, captured], True, per_step),
         ):
             worker = SimpleNamespace(
                 draft_runner_list=[SimpleNamespace(attn_backend=b) for b in backends],
@@ -52,17 +54,15 @@ class TestMultiLayerEagleCaptureMode(CustomTestCase):
                     _is_npu=npu,
                     check_cuda_graph_backend=Mock(return_value=False),
                     OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner=Mock(
-                        return_value="combined"
+                        return_value=combined
                     ),
                     MultiLayerEagleMultiStepDraftExtendCudaGraphRunner=Mock(
-                        return_value="per_step"
+                        return_value=per_step
                     ),
                 ),
             ):
-                eagle.MultiLayerEagleDraftWorker._capture_cuda_graphs(
-                    worker, graph_usage=graph_memory_usage.GraphUsageLedger()
-                )
-                self.assertEqual(worker.cuda_graph_runner_for_draft_extend, expected)
+                eagle.MultiLayerEagleDraftWorker._capture_cuda_graphs(worker)
+                self.assertIs(worker.cuda_graph_runner_for_draft_extend, expected)
 
     def test_boundary_kv_repair_needs_matching_hybrid_chain(self):
         pool = Mock(holds_state_slots=True, req_to_token=torch.empty(4, 16))

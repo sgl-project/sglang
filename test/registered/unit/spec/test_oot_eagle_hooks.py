@@ -102,9 +102,7 @@ class TestOOTSpecGraphRunnerSelection(CustomTestCase):
                 ("get_batch_sizes_to_capture", lambda runner: ([1], None)),
             ):
                 stack.enter_context(patch.object(eagle_worker_v2, name, value))
-            eagle_worker_v2.EagleDraftWorker._capture_cuda_graphs(
-                worker, graph_usage=graph_memory_usage.GraphUsageLedger()
-            )
+            eagle_worker_v2.EagleDraftWorker._capture_cuda_graphs(worker)
         for phase, runner in runners.items():
             runner.assert_called_once_with(worker)
         self.assertIs(worker.cuda_graph_runner, runners["draft_decode"].return_value)

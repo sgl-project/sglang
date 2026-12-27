@@ -36,7 +36,6 @@ class TestModelScopePhases(CustomTestCase):
         self.runner.model_config = SimpleNamespace(is_layer_types_hybrid_swa=False)
         self.runner.decode_cuda_graph_runner = None
         self.runner.eager_runner = None
-        self.runner.init_startup_observability()
         self.seen = []
 
     def _record_then_fail(self, *args, **kwargs):

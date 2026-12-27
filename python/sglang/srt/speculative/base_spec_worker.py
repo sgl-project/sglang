@@ -10,9 +10,8 @@ from sglang.srt.mem_cache.hicache_draft_plan import (
     build_hicache_draft_plan,
 )
 from sglang.srt.model_executor.graph_memory_usage import (
-    GraphUsageLedger,
-    merge_graph_memory_usage,
-    merge_graph_time_usage,
+    summarize_graph_memory_usage,
+    summarize_graph_time_usage,
 )
 from sglang.srt.runtime_context import get_disagg, get_memory
 
@@ -28,9 +27,6 @@ class BaseSpecWorker(ABC):
     _hicache_draft_plan = HiCacheDraftPlan()
     draft_parallel_layout: DraftParallelLayout | None = None
     draft_weight_update_error: Optional[str] = None
-
-    def __init__(self) -> None:
-        self._graph_usage = GraphUsageLedger()
 
     @property
     def hicache_draft_plan(self) -> HiCacheDraftPlan:
@@ -79,17 +75,11 @@ class BaseSpecWorker(ABC):
 
     @property
     def graph_memory_usage(self) -> dict[str, float]:
-        return merge_graph_memory_usage(
-            *(runner.graph_memory_usage for runner in self.draft_model_runners()),
-            self._graph_usage.memory_usage(),
-        )
+        return summarize_graph_memory_usage(self.cuda_graph_runners())
 
     @property
     def graph_time_usage(self) -> dict[str, float]:
-        return merge_graph_time_usage(
-            *(runner.graph_time_usage for runner in self.draft_model_runners()),
-            self._graph_usage.time_usage(),
-        )
+        return summarize_graph_time_usage(self.cuda_graph_runners())
 
     @property
     def weight_load_time(self) -> float:
@@ -190,7 +180,7 @@ class BaseSpecWorker(ABC):
 
     def init_cuda_graphs(self):
         if self.draft_worker is not None:
-            self.draft_worker.init_cuda_graphs(graph_usage=self._graph_usage)
+            self.draft_worker.init_cuda_graphs()
 
     def cuda_graph_runners(self) -> list:
         """The graph runners init_cuda_graphs() captured, for release at shutdown.

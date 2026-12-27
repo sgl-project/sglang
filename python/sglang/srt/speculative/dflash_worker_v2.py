@@ -3078,7 +3078,6 @@ class DFlashWorkerV2(BaseSpecWorker):
     @in_draft_model_scope
     def _init_aux_graph_runner(self) -> None:
         self._aux_graph_runner = None
-        self._graph_usage.clear("draft_aux")
         target_runner = self.target_worker.model_runner
         decode_bs = sorted(target_runner.decode_cuda_graph_capture_bs)
         if not decode_bs:
@@ -3135,8 +3134,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 batched_small_copy=self._batched_small_copy,
             )
             runner.capture()
+        runner.capture_usage = capture.usage
         self._aux_graph_runner = runner
-        self._graph_usage.record("draft_aux", capture.usage)
         logger.info(
             "DFLASH aux CUDA graphs captured: bs %s, block %d, "
             "elapsed=%.2f s, mem usage=%.2f GB, avail mem=%.2f GB",

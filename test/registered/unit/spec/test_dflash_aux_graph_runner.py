@@ -7,7 +7,6 @@ import torch
 
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.model_executor import graph_memory_usage
-from sglang.srt.model_executor.graph_memory_usage import GraphUsageLedger
 from sglang.srt.speculative import dflash_worker_v2 as dw
 from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -108,7 +107,6 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
         worker.block_size = _BLOCK
         worker.device = "cpu"
         worker.gpu_id = 0
-        worker._graph_usage = GraphUsageLedger()
         worker.draft_parallel_layout = None
         worker.draft_model = SimpleNamespace(
             target_hidden_width=_WIDTH,

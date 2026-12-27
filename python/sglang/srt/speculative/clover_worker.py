@@ -92,7 +92,6 @@ class CloverWorker(BaseSpecWorker):
 
     def init_cuda_graphs(self):
         self.draft_graph = None
-        self._graph_usage.clear("draft_decode")
         if self.model_runner.decode_cuda_graph_runner is not None:
             from sglang.srt.model_executor.cuda_graph_config import Backend
 
@@ -103,7 +102,7 @@ class CloverWorker(BaseSpecWorker):
                     self.draft_graph = CloverDraftCudaGraphRunner(
                         self.model_runner, attn_backend=self.draft_backend
                     )
-                self._graph_usage.record("draft_decode", capture.usage)
+                self.draft_graph.capture_usage = capture.usage
                 logger.info(
                     "CLOVER draft CUDA graphs ready: %s", self.draft_graph.capture_bs
                 )

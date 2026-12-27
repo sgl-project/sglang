@@ -37,10 +37,7 @@ from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disable
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.model_executor.graph_memory_usage import (
-    GraphUsageLedger,
-    measure_graph_capture,
-)
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.runtime_context import (
     attention_backends,
     get_device,
@@ -207,14 +204,14 @@ class FrozenKVMTPDraftWorker(TpModelWorker):
             self.draft_attn_backend = self._init_draft_attn_backend()
             self.draft_model_runner.draft_attn_backend = self.draft_attn_backend
 
-    def init_cuda_graphs(self, *, graph_usage: GraphUsageLedger) -> None:
+    def init_cuda_graphs(self) -> None:
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
             super().init_cuda_graphs(capture_decode_cuda_graph=False)
-            self._capture_cuda_graphs(graph_usage=graph_usage)
+            self._capture_cuda_graphs()
 
     def cuda_graph_runners(self) -> list:
         return [
@@ -367,9 +364,8 @@ class FrozenKVMTPDraftWorker(TpModelWorker):
         )
         self.draft_attn_backend.init_forward_metadata_out_graph(fb_view)
 
-    def _capture_cuda_graphs(self, *, graph_usage: GraphUsageLedger) -> None:
+    def _capture_cuda_graphs(self) -> None:
         self.cuda_graph_runner = None
-        graph_usage.clear("draft_decode")
         # Even a one-step frozen draft runs the assistant seed forward.
         if cuda_graph_fully_disabled() or self.speculative_num_steps <= 0:
             return
@@ -388,7 +384,7 @@ class FrozenKVMTPDraftWorker(TpModelWorker):
         logger.info("Capture Frozen-KV MTP draft cuda graph begin.")
         with measure_graph_capture("draft_decode", self.device, self.gpu_id) as capture:
             self.cuda_graph_runner = FrozenKVMTPCudaGraphRunner(self)
-        graph_usage.record("draft_decode", capture.usage)
+        self.cuda_graph_runner.capture_usage = capture.usage
         logger.info("Capture Frozen-KV MTP draft cuda graph end.")
 
     def _select_last_extend_hidden(

@@ -40,10 +40,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
-from sglang.srt.model_executor.graph_memory_usage import (
-    GraphUsageLedger,
-    measure_graph_capture,
-)
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.runtime_context import (
     get_device,
@@ -276,14 +273,14 @@ class MultiLayerEagleDraftWorker:
             self.draft_worker.init_attention_backends()
             self.init_attention_backend()
 
-    def init_cuda_graphs(self, *, graph_usage: GraphUsageLedger) -> None:
+    def init_cuda_graphs(self) -> None:
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
             self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
-            self._capture_cuda_graphs(graph_usage=graph_usage)
+            self._capture_cuda_graphs()
 
     def cuda_graph_runners(self) -> list:
         # The draft-extend runner is a composite: its per-step runners hold the
@@ -469,10 +466,9 @@ class MultiLayerEagleDraftWorker:
                     [self.draft_extend_attn_backend_list[-1]]
                 )
 
-    def _capture_cuda_graphs(self, *, graph_usage: GraphUsageLedger) -> None:
+    def _capture_cuda_graphs(self) -> None:
         self.cuda_graph_runner = None
         self.cuda_graph_runner_for_draft_extend = None
-        graph_usage.clear("draft_extend")
 
         if _is_cpu or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
             return
@@ -501,7 +497,16 @@ class MultiLayerEagleDraftWorker:
                 self.cuda_graph_runner_for_draft_extend = (
                     MultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
                 )
-        graph_usage.record("draft_extend", capture.usage)
+        first_extend_runner = next(
+            (
+                r
+                for r in self.cuda_graph_runner_for_draft_extend.runners
+                if r is not None
+            ),
+            None,
+        )
+        if first_extend_runner is not None:
+            first_extend_runner.capture_usage = capture.usage
 
     def draft(self, batch: ScheduleBatch):
         draft_input: EagleDraftInput = batch.spec_info

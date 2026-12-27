@@ -151,7 +151,6 @@ class UnoWorkerV2(BaseSpecWorker):
         """Capture only the private F-wide tree-draft graph."""
 
         self._uno_draft_cuda_graph_runner = None
-        self._graph_usage.clear("draft_decode")
         if not self.tree_mode or self.model_runner.decode_cuda_graph_runner is None:
             return
         if self._uno_draft_attn_backend is None:
@@ -173,7 +172,7 @@ class UnoWorkerV2(BaseSpecWorker):
                     tree_draft_width=self.forward_width,
                 )
 
-        self._graph_usage.record("draft_decode", capture.usage)
+        self._uno_draft_cuda_graph_runner.capture_usage = capture.usage
         log_info_on_rank0(
             logger,
             "Capture UNO tree draft CUDA graph end. "

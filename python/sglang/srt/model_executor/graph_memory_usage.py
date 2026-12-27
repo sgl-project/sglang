@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Hashable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -80,26 +80,28 @@ def measure_graph_capture(
     )
 
 
-class GraphUsageLedger:
-    __slots__ = ("_entries",)
+def _iter_unique_graph_usages(
+    runners: Iterable[object],
+) -> Iterator[GraphCaptureUsage]:
+    seen: set[int] = set()
+    for runner in runners:
+        if runner is None or id(runner) in seen:
+            continue
+        seen.add(id(runner))
+        usage = getattr(runner, "capture_usage", None)
+        if isinstance(usage, GraphCaptureUsage):
+            yield usage
 
-    def __init__(self) -> None:
-        self._entries: dict[Hashable, GraphCaptureUsage] = {}
 
-    def record(self, slot: Hashable, usage: GraphCaptureUsage) -> None:
-        self._entries[slot] = usage
+def summarize_graph_memory_usage(runners: Iterable[object]) -> dict[str, float]:
+    usage = empty_graph_memory_usage()
+    for entry in _iter_unique_graph_usages(runners):
+        usage[entry.phase] = usage.get(entry.phase, 0.0) + entry.memory_gb
+    return usage
 
-    def clear(self, slot: Hashable) -> None:
-        self._entries.pop(slot, None)
 
-    def memory_usage(self) -> dict[str, float]:
-        usage = empty_graph_memory_usage()
-        for entry in self._entries.values():
-            usage[entry.phase] = usage.get(entry.phase, 0.0) + entry.memory_gb
-        return usage
-
-    def time_usage(self) -> dict[str, float]:
-        usage = empty_graph_time_usage()
-        for entry in self._entries.values():
-            usage[entry.phase] = usage.get(entry.phase, 0.0) + entry.time_s
-        return usage
+def summarize_graph_time_usage(runners: Iterable[object]) -> dict[str, float]:
+    usage = empty_graph_time_usage()
+    for entry in _iter_unique_graph_usages(runners):
+        usage[entry.phase] = usage.get(entry.phase, 0.0) + entry.time_s
+    return usage
