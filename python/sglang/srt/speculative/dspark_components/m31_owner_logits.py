@@ -142,13 +142,9 @@ class Tp4OwnerLogits:
             for cyclic in ((False, True) if bs < CYCLIC_MIN_BATCH else (True,))
         }
         max_rows = MAX_BATCH * STRIDE
-        self.target = mono.prepare("vocab_exchange", group.cpu_group, device, max_rows)
+        self.target = mono.prepare("verify_exchange", group.cpu_group, device, max_rows)
         group.on_destroy(self.target.close)
         self.target.warm_up()
-        self.zeros = torch.zeros(MAX_BATCH + 1, dtype=torch.int32, device=device)
-        self.tokens = torch.empty((MAX_BATCH, STRIDE), dtype=torch.int64, device=device)
-        self.lengths = torch.empty(MAX_BATCH, dtype=torch.int32, device=device)
-        self.rejected = torch.empty_like(self.lengths)
         self.bonus_rows = rows
         self.bonus_sampler = sampler
         self.graphs = None
@@ -337,7 +333,9 @@ class Tp4OwnerLogits:
             seed = executor._simulated_bonus_seed
             self.graphs.seed.fill_((seed * 1_000_003 + self.rank * 97 + 1) & 0x7FFFFFFF)
         lengths, bonus = self.accept(layout, ids, draft, info)
-        lengths, bonus, trim = self.gather(layout, lengths, bonus)
+        lengths, bonus, trim = self.target.decisions(
+            lengths, bonus, layout.decisions, layout.capacity
+        )
         return build_block_accept(
             correct_len=lengths,
             bonus=bonus,
@@ -350,29 +348,6 @@ class Tp4OwnerLogits:
             # Each graph produces both the length and its bonus. The owner
             # exchange has already shared those decisions with every rank.
             sync_site=SpecTpSyncSite.DSPARK_ACCEPT_GRAPH,
-        )
-
-    def gather(self, layout, lengths, bonus):
-        bs, n = layout.decisions.numel(), layout.size
-        self.target.decisions(
-            bonus.view(n, 1),
-            lengths.to(torch.int32).contiguous(),
-            self.zeros[:n],
-            None,
-            self.zeros[: n + 1],
-            layout.decisions,
-            layout.capacity,
-            self.tokens[:bs],
-            self.lengths[:bs],
-            self.rejected[:bs],
-            None,
-        )
-        # Results can outlive the next exchange. A one-token slice is already
-        # contiguous, so contiguous() alone would return an alias at batch 1.
-        return (
-            self.lengths[:bs].clone(),
-            self.tokens[:bs, 0].clone(memory_format=torch.contiguous_format),
-            torch.zeros_like(self.lengths[:bs]),
         )
 
 

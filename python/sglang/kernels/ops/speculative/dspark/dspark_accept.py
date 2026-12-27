@@ -537,7 +537,10 @@ def draw_shared_uniform_samples(
     uniform_samples_final = coins[bs * gamma :]
     uniform_samples.uniform_()
     uniform_samples_final.uniform_()
-    group.broadcast(coins, src=0)
+    # Both cyclic and contiguous owners assign row zero to rank zero.
+    # Still advance all RNGs above when only rank zero uses the samples.
+    if bs > 1:
+        group.broadcast(coins, src=0)
     return uniform_samples, uniform_samples_final
 
 
