@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Hunyuan3D-2 Paint C++ QEM decimation and MeshRender optimizations."""
 
 from __future__ import annotations
 
@@ -19,8 +18,7 @@ def test_qem_decimate_cpp_closed_sphere_watertight_and_accurate():
     assert verts.dtype == np.float64
     assert faces.dtype == np.int64
     assert faces.shape[1] == 3
-    assert len(faces) <= 3000
-    assert len(faces) > 2500
+    assert 2500 < len(faces) <= 3000
 
     decimated = trimesh.Trimesh(vertices=verts, faces=faces)
     assert decimated.is_watertight
@@ -49,8 +47,9 @@ def test_qem_decimate_already_below_target_returns_copy():
     verts, faces = mesh_utils._qem_decimate(
         sphere.vertices, sphere.faces, target_faces=1000
     )
-    assert np.array_equal(verts, sphere.vertices)
-    assert np.array_equal(faces, sphere.faces)
+    for result, original in ((verts, sphere.vertices), (faces, sphere.faces)):
+        np.testing.assert_array_equal(result, original)
+        assert not np.shares_memory(result, original)
 
 
 def test_compute_vertex_normals_matches_trimesh():
@@ -61,38 +60,37 @@ def test_compute_vertex_normals_matches_trimesh():
     )
     renderer.load_mesh(sphere)
 
-    pos = renderer.vtx_pos[:, :3]
-    actual = renderer._compute_vertex_normals(pos).cpu().numpy()
-
-    tris = pos[renderer.pos_idx[:, :3].long()]
-    face_normals = torch.nn.functional.normalize(
-        torch.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0], dim=-1),
-        dim=-1,
+    world_mesh = trimesh.Trimesh(
+        vertices=renderer.vtx_pos[:, :3].cpu().numpy(),
+        faces=renderer.pos_idx.cpu().numpy(),
+        process=False,
     )
     expected = trimesh.geometry.mean_vertex_normals(
-        vertex_count=pos.shape[0],
-        faces=renderer.pos_idx.cpu().numpy(),
-        face_normals=face_normals.cpu().numpy(),
-    ).astype(np.float32)
-
-    np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=1e-5)
-    # Cached world-space normals match direct computation identically.
-    assert torch.equal(
-        renderer._get_abs_vertex_normals(), renderer._get_abs_vertex_normals()
+        vertex_count=len(world_mesh.vertices),
+        faces=world_mesh.faces,
+        face_normals=world_mesh.face_normals,
     )
+    normals = renderer._get_abs_vertex_normals()
+    np.testing.assert_allclose(normals.cpu().numpy(), expected, atol=1e-5, rtol=1e-5)
+    assert renderer._get_abs_vertex_normals() is normals
 
 
-def test_set_texture_and_save_mesh_fast_path_exact():
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    sphere = trimesh.creation.icosphere(subdivisions=2)
-    uv = np.zeros((len(sphere.vertices), 2), dtype=np.float32)
+def _textured_renderer(device, size, subdivisions=3):
+    sphere = trimesh.creation.icosphere(subdivisions=subdivisions)
+    uv = np.clip((sphere.vertices[:, :2] + 1.0) * 0.5, 0.0, 1.0).astype(np.float32)
     sphere.visual = trimesh.visual.TextureVisuals(
         uv=uv, material=trimesh.visual.material.SimpleMaterial()
     )
     renderer = mesh_utils.MeshRender(
-        default_resolution=64, texture_size=64, device=device
+        default_resolution=size, texture_size=size, device=device
     )
     renderer.load_mesh(sphere)
+    return renderer
+
+
+def test_set_texture_and_save_mesh_fast_path_exact():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    renderer = _textured_renderer(device, 64, subdivisions=2)
 
     rng = np.random.default_rng(7)
     tex_u8 = rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
@@ -106,15 +104,7 @@ def test_set_texture_and_save_mesh_fast_path_exact():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_render_normal_and_position_multiview_matches_separate():
-    sphere = trimesh.creation.icosphere(subdivisions=3)
-    uv = np.zeros((len(sphere.vertices), 2), dtype=np.float32)
-    sphere.visual = trimesh.visual.TextureVisuals(
-        uv=uv, material=trimesh.visual.material.SimpleMaterial()
-    )
-    renderer = mesh_utils.MeshRender(
-        default_resolution=128, texture_size=128, device="cuda"
-    )
-    renderer.load_mesh(sphere)
+    renderer = _textured_renderer("cuda", 128)
     elevs, azims = [0, 20], [0, 90]
 
     n_sep = renderer.render_normal_multiview(elevs, azims, use_abs_coor=True)
@@ -123,23 +113,15 @@ def test_render_normal_and_position_multiview_matches_separate():
         elevs, azims, use_abs_coor=True
     )
 
-    for a, b in zip(n_sep, n_fused):
-        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
-    for a, b in zip(p_sep, p_fused):
-        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    for separate, fused in ((n_sep, n_fused), (p_sep, p_fused)):
+        assert len(separate) == len(fused) == len(elevs)
+        for expected, actual in zip(separate, fused, strict=True):
+            np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_back_project_fused_matches_with_and_without_boundary():
-    sphere = trimesh.creation.icosphere(subdivisions=3)
-    uv = np.clip((sphere.vertices[:, :2] + 1.0) * 0.5, 0.0, 1.0).astype(np.float32)
-    sphere.visual = trimesh.visual.TextureVisuals(
-        uv=uv, material=trimesh.visual.material.SimpleMaterial()
-    )
-    renderer = mesh_utils.MeshRender(
-        default_resolution=128, texture_size=128, device="cuda"
-    )
-    renderer.load_mesh(sphere)
+    renderer = _textured_renderer("cuda", 128)
     rng = np.random.default_rng(12)
     view = Image.fromarray(rng.integers(0, 256, size=(128, 128, 3), dtype=np.uint8))
 
