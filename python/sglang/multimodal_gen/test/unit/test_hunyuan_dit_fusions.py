@@ -214,7 +214,7 @@ def test_mmsinglestreamblock_split_linear_and_exact_gate(monkeypatch):
         assert not block._can_use_split_linear_path(x)
         exact = block(*args)
         assert FUSED_LINEAR_GELU.mount(block)
-        assert HUNYUAN_QKNORM.mount(block)
+        assert HUNYUAN_QKNORM.mount(block) == (torch.version.cuda is not None)
         assert block._can_use_split_linear_path(x)
         fused = block(*args)
         diff = (fused.float() - exact.float()).norm()
@@ -235,6 +235,11 @@ def test_cross_block_residual_norm_chaining_is_bit_exact(monkeypatch):
     hidden_size, head_dim = 512, 128
     img_len = 64
     txt_len = 16
+
+    if torch.version.hip is not None:
+        for cls in (MMDoubleStreamBlock, MMSingleStreamBlock):
+            assert not _block(cls, monkeypatch).chains_residual
+        return
 
     def make_chain(cls):
         blocks = nn.ModuleList(_block(cls, monkeypatch) for _ in range(3))
