@@ -180,14 +180,13 @@ def test_nomas_pixelumm_quality_gate_and_end_to_end_parity():
         small_lossless = vae.decode(latent_small, return_dict=False)[0]
     assert (small_exact.float() - small_lossless.float()).abs().mean().item() < 5e-3
 
+    # FA3 is single-sample only. Each batch item gets its own seeded noise.
     latent_b2 = latent.repeat(2, 1, 1, 1, 1)
+    expected_b2 = vae.decode(latent_b2, return_dict=False)[0]
     with use_vae_decode_quality(vae, "lossless"):
         out_b2 = vae.decode(latent_b2, return_dict=False)[0]
     assert out_b2.shape == (2, 3, 8, 352, 640)
-    for sample in out_b2:
-        diff = (sample.float() - out_exact[0].float()).abs()
-        assert diff.max().item() < 5e-2
-        assert diff.mean().item() < 5e-3
+    assert torch.equal(out_b2, expected_b2)
 
 
 @torch.inference_mode()
