@@ -152,6 +152,7 @@ pub(super) fn app_state(core: CoreHandle) -> Arc<super::AppState> {
         server_args,
         chat_formatter: None,
         generate_hook: None,
+        generate_body_hook: None,
         openai_chat: None,
     })
 }
@@ -270,7 +271,7 @@ pub(super) fn answering_app_state_built(
             peer_endpoints: Vec::new(),
             metadata: crate::api_server::handlers::CoreMetadata::from(server_args.as_ref()),
             metrics: None,
-            request_log,
+            request_log: request_log.map(crate::api_server::core::RequestLogControl::fixed),
             generate_validator: None,
             abort_hook: None,
         },
@@ -289,6 +290,7 @@ pub(super) fn answering_app_state_built(
         server_args,
         chat_formatter: Some(formatter),
         generate_hook: None,
+        generate_body_hook: None,
     })
 }
 

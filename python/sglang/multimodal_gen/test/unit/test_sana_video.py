@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from sglang.multimodal_gen.configs.models.dits.sana import SanaConfig
 from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
     SanaVideoPipelineConfig,
+    select_sana_video_prompt_window,
 )
 from sglang.multimodal_gen.configs.sample.sana_video import SanaVideoSamplingParams
 from sglang.multimodal_gen.registry import get_model_info
@@ -19,9 +20,6 @@ from sglang.multimodal_gen.runtime.models.dits.sana_video import (
     apply_interleaved_rotary_emb,
     apply_interleaved_rotary_emb_pair,
 )
-from sglang.multimodal_gen.runtime.pipelines.sana_video import (
-    select_sana_video_prompt_window,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation import (
     LatentPreparationStage,
 )
@@ -34,7 +32,7 @@ _DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 def test_sana_video_registry_resolution(monkeypatch):
     monkeypatch.setattr(
         "sglang.multimodal_gen.registry.maybe_download_model_index",
-        lambda _: {"_class_name": "SanaVideoPipeline"},
+        lambda _, *, revision=None: {"_class_name": "SanaVideoPipeline"},
     )
     get_model_info.cache_clear()
     model_info = get_model_info("Efficient-Large-Model/SANA-Video_2B_480p_diffusers")

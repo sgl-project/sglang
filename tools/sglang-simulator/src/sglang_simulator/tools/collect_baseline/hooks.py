@@ -212,6 +212,26 @@ def _batch_request_lengths(batch: Any) -> list[tuple[int, int]]:
     return lengths
 
 
+def _batch_prefill_count(batch: Any, num_reqs: int) -> int:
+    """Count prefill rows in ``batch`` using the same rule as ``C_ForwardBatchHook``."""
+    if num_reqs <= 0:
+        return 0
+    if hasattr(batch, "num_prefill_rows"):
+        return int(batch.num_prefill_rows())
+    mode = batch.forward_mode
+    if hasattr(mode, "is_mixed") and mode.is_mixed():
+        mix_running = getattr(batch, "mix_running_indices_cpu", None)
+        if mix_running is not None:
+            return max(0, num_reqs - len(mix_running))
+    if (
+        hasattr(mode, "is_extend_without_speculative")
+        and mode.is_extend_without_speculative()
+        and getattr(batch, "decoding_reqs", None) is None
+    ):
+        return num_reqs
+    return 0
+
+
 def _synchronize_device() -> None:
     # Defer SGLang imports until the class hooks are installed.
     from sglang.srt.platforms import current_platform
@@ -318,6 +338,7 @@ class SchedulerCollectionHook(BaseHook):
             lengths = _batch_request_lengths(batch)
             row = {
                 "forward_mode": int(batch.forward_mode),
+                "prefill_count": _batch_prefill_count(batch, len(requests)),
                 "request_infos": [
                     {
                         "rid": str(req.rid),
@@ -341,6 +362,11 @@ class SchedulerCollectionHook(BaseHook):
                     step_id=batch.forward_iter,
                     attn_dp_rank=parallel.attn_dp_rank,
                     attn_dp_size=parallel.attn_dp_size,
+                )
+            if parallel.pp_size > 1:
+                row.update(
+                    pp_rank=parallel.pp_rank,
+                    pp_size=parallel.pp_size,
                 )
 
             row.update(

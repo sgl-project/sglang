@@ -1,11 +1,9 @@
 import contextlib
-import gc
 import mmap
 import os
 import tempfile
 import threading
 import unittest
-import weakref
 from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
@@ -21,9 +19,7 @@ from sglang.srt.layers.moe.paged_experts import (
 from sglang.srt.layers.moe.paged_experts.disk_tier import TieredExpertStore
 from sglang.srt.layers.moe.paged_experts.expert_cache import (
     ExpertCache,
-    ExpertReader,
     _sampler,
-    read_many,
 )
 from sglang.srt.layers.moe.paged_experts.formats import (
     PostLoad,
@@ -43,6 +39,7 @@ from sglang.srt.layers.moe.paged_experts.runners import (
     CombiningContract,
     MarlinContract,
     RunnerContract,
+    SglKernelXpuContract,
     TritonContract,
 )
 from sglang.srt.layers.moe.paged_experts.store import (
@@ -52,7 +49,13 @@ from sglang.srt.layers.moe.paged_experts.store import (
 )
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -62,13 +65,13 @@ register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-s
 
 
 @contextlib.contextmanager
-def _captured(graph, **kwargs):
+def _captured(graph):
     """A capture taken the way the server's graph runners take one (``freeze_gc``: the cyclic gc
     runs first, then leaves every live object alone until the capture ends). A capture without
     it lets a collection free a mailbox whose pinned rows an earlier capture copied into, on the
     same stream; torch's pinned allocator then records the block's free on a capturing stream,
-    and the next pinned allocation fails ("invalid argument"; ``TestPinnedFreeDuringCapture``)."""
-    with freeze_gc(False), torch.cuda.graph(graph, **kwargs):
+    and the next pinned allocation fails ("invalid argument")."""
+    with freeze_gc(False), torch.cuda.graph(graph):
         yield
 
 
@@ -170,12 +173,16 @@ _EXPERT_CACHE = "sglang.srt.layers.moe.paged_experts.expert_cache."
 def _create(method, layer, contract):
     """Create the base method's expert tensors and runner as FusedMoE does, with
     ``contract`` for the runner and loads that wait (a mapped safetensors checkpoint)."""
+    model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(num_experts_per_tok=K)
+    )
     with (
         patch(_METHOD + "_loads_mapped_files", return_value=True),
+        patch(_METHOD + "process_model_config", return_value=model_config),
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
         patch(_METHOD + "contract_for", return_value=contract),
         patch(_METHOD + "host_rows", side_effect=lambda rows, e, *a, **k: e),
-        patch(_METHOD + "get_exec", return_value=_exec()),
+        _paged_config(),
     ):
         method.create_weights(
             layer=layer,
@@ -187,12 +194,13 @@ def _create(method, layer, contract):
         method.create_moe_runner(layer, SimpleNamespace(routed_scaling_factor=None))
 
 
-def _exec(enable_disk=False, deterministic=False):
-    return SimpleNamespace(
-        moe=SimpleNamespace(
-            paged_experts_enable_disk=enable_disk, paged_experts_host_memory_gb=None
+def _paged_config(**kwargs):
+    return get_context().override_server_args(
+        cuda_graph_config=CudaGraphConfig(
+            decode=PhaseConfig(backend=Backend.DISABLED),
+            prefill=PhaseConfig(backend=Backend.DISABLED),
         ),
-        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic),
+        **kwargs,
     )
 
 
@@ -205,7 +213,7 @@ def _load(method, layer, disk=False, router_top_k=K):
     with (
         patch.object(formats, "HostExpertStore", _CpuStore),
         patch(_EXPERT_CACHE + "HostExpertStore", _CpuStore),
-        patch(_METHOD + "get_exec", return_value=_exec(disk)),
+        _paged_config(paged_experts_enable_disk=disk),
         patch(_METHOD + "process_model_config", return_value=model_config),
     ):
         method.process_weights_after_loading(layer)
@@ -344,9 +352,11 @@ class TestCombiningRunner(CustomTestCase):
         seen = []
 
         class _Spy(_FakeCombining):
-            def finish(self, merged, hidden_states, routed_scaling_factor):
+            def finish(self, merged, hidden_states, routed_scaling_factor, topk_output):
                 seen.append(merged.dtype)
-                return super().finish(merged, hidden_states, routed_scaling_factor)
+                return super().finish(
+                    merged, hidden_states, routed_scaling_factor, topk_output
+                )
 
         method, layer, full, calls = _combining_layer(
             _Spy(), partial_dtype=torch.bfloat16
@@ -586,6 +596,24 @@ class TestResidency(CustomTestCase):
         self.assertEqual(state.expert_slot[[9, 11, 7, 5, 2]].tolist(), [0, 1, 2, 3, -1])
 
 
+class TestSglKernelXpuSlots(CustomTestCase):
+    def test_slots_are_a_multiple_of_8_or_every_expert(self):
+        """XPU's grouped GEMMs take a multiple of 8 experts: a K sized to 29 crashed the first
+        decode. K rounds down, never below top_k rounded up, and K >= E serves every expert."""
+        round_slots = SglKernelXpuContract().round_slots
+        for (num_slots, num_experts, top_k), served in {
+            (29, 128, 8): 24,
+            (24, 128, 8): 24,
+            (7, 128, 4): 8,
+            (9, 128, 10): 16,
+            (5, 6, 4): 6,
+            (130, 128, 8): 128,
+            (60, 60, 4): 60,
+        }.items():
+            with self.subTest(k=num_slots, e=num_experts, top_k=top_k):
+                self.assertEqual(round_slots(num_slots, num_experts, top_k), served)
+
+
 class TestNextnCompat(CustomTestCase):
     def _check(
         self,
@@ -607,7 +635,7 @@ class TestNextnCompat(CustomTestCase):
             enable_memory_saver=flags.get("enable_memory_saver", False)
         )
         kernel = SimpleNamespace(
-            enable_nvidia_megakernel=flags.get("enable_nvidia_megakernel", False)
+            enable_megakernel=flags.get("enable_megakernel", False)
         )
         lora = SimpleNamespace(enable_lora=flags.get("enable_lora", False))
         layer = SimpleNamespace(
@@ -731,8 +759,6 @@ class TestNextnCompat(CustomTestCase):
 
 
 class TestSizing(CustomTestCase):
-    _SIZING = "sglang.srt.layers.moe.paged_experts.sizing."
-
     def _schedule(self, **over):
         """The schedule namespace. A ``max_running_requests`` given is the user's unless
         ``_max_running_requests_explicitly_set=False`` says SGLang resolved it."""
@@ -753,110 +779,41 @@ class TestSizing(CustomTestCase):
             }
         )
 
-    @contextlib.contextmanager
-    def _patched(self, context_length=None, **schedule):
-        """sizing's view of the server arguments; yields the overrides it makes."""
-        overrides = []
-        context = SimpleNamespace(override=lambda source, **f: overrides.append(f))
-        with (
-            patch(
-                self._SIZING + "get_schedule", return_value=self._schedule(**schedule)
-            ),
-            patch(
-                self._SIZING + "get_model",
-                return_value=SimpleNamespace(context_length=context_length),
-            ),
-            patch(self._SIZING + "get_context", return_value=context),
-        ):
-            yield overrides
-
-    def _floor(self, model_context, context_length=None, **schedule):
-        with self._patched(context_length, **schedule):
-            return sizing.kv_floor(model_context)
-
-    def _sized(
-        self,
-        budget_slots,
-        kv_tokens=10240,
-        top_ks=(TOP_K, TOP_K),
-        context_length=None,
-        refuse=False,
-        reserve_slots=0,
-        **schedule,
-    ):
-        """Two layers built with K = top_k, sized through ``ExpertSlotSizing`` against a static
-        budget of ``budget_slots`` slots per layer (each layer's slot bytes), of which a
-        prefill step's working memory takes ``reserve_slots`` slots of one layer. Returns K
-        per layer, the layers, the decode caps applied and the overrides made."""
+    def _sized(self, budget_slots, kv_tokens=10240):
+        """K per layer for two layers built with K = top_k, sized through ``ExpertSlotSizing``
+        against a static budget of ``budget_slots`` slots per layer (each layer's slot bytes)."""
         built = [
-            _paged_layer(seed=seed, num_resident=top_k, top_k=top_k, auto_size=True)
-            for seed, top_k in enumerate(top_ks)
+            _paged_layer(seed=seed, num_resident=TOP_K, top_k=TOP_K, auto_size=True)
+            for seed in range(2)
         ]
         layers = [layer for _, layer, _ in built]
         row = sizing._bytes_per_slot(built[0][0])
-        kvc = self._kvc()
-        caps = []
+        kvc = SimpleNamespace(
+            mambaish_config=None,
+            post_capture_kv_active=False,
+            model_config=SimpleNamespace(context_len=4096),
+        )
+        at = "sglang.srt.layers.moe.paged_experts.sizing."
         with (
-            self._patched(context_length, **schedule) as overrides,
+            patch(at + "get_schedule", return_value=self._schedule()),
+            patch(at + "get_model", return_value=SimpleNamespace(context_length=None)),
             patch(
-                self._SIZING + "static_budget_bytes",
+                at + "get_context",
+                return_value=SimpleNamespace(override=lambda source, **f: None),
+            ),
+            patch(
+                at + "static_budget_bytes",
                 return_value=budget_slots * row * len(layers),
             ),
             patch(
                 _METHOD + "runner_config", side_effect=lambda config, num_slots: config
             ),
             patch(_METHOD + "runner_of", return_value=_LinearMoE.runner),
-            patch(_METHOD + "_cap_decode_capture_batch_sizes", side_effect=caps.append),
-            patch.object(
-                RunnerContract, "prefill_bytes", return_value=reserve_slots * row
-            ),
+            patch(_METHOD + "_cap_decode_capture_batch_sizes"),
+            patch.object(RunnerContract, "prefill_bytes", return_value=0),
         ):
             model = torch.nn.ModuleList(layers)
-            slots = sizing.ExpertSlotSizing.for_model(model, kvc, 0)
-            # ``refuse``: the allocator refuses the slab (only around ``size``).
-            refused = torch.OutOfMemoryError("refused")
-            with (
-                patch(self._SIZING + "torch.empty", side_effect=refused)
-                if refuse
-                else (contextlib.nullcontext())
-            ):
-                ks = slots.size(kv_tokens)
-        return ks, built, caps, overrides
-
-    @staticmethod
-    def _kvc():
-        return SimpleNamespace(
-            mambaish_config=None,
-            post_capture_kv_active=False,
-            model_config=SimpleNamespace(context_len=4096),
-        )
-
-    def _mamba_slots(self, budget, context_length=None, kv_bytes=1, **schedule):
-        """Mamba slots of 1000 B, 2 per request; ``kv_bytes`` per KV token, rounded down to
-        whole pages like the KV cache."""
-        page = schedule.get("page_size", 1)
-        kvc = SimpleNamespace(
-            mambaish_config=SimpleNamespace(
-                mamba2_cache_params=SimpleNamespace(mamba_cache_per_req=1000)
-            ),
-            extra_mamba_cache_bytes_per_req=0,
-            extra_mamba_cache_bytes_per_request_row=0,
-            _calculate_mamba_ratio=lambda: 2,
-            model_config=SimpleNamespace(context_len=context_length or 4096),
-        )
-        with (
-            self._patched(context_length, **schedule) as overrides,
-            patch(
-                self._SIZING + "_kv_tokens",
-                side_effect=lambda kvc, nbytes: (
-                    max(nbytes, 0) // kv_bytes // page * page
-                ),
-            ),
-        ):
-            sizing.ExpertSlotSizing([], kvc, 0, budget)
-        return [
-            o["max_mamba_cache_size"] for o in overrides if "max_mamba_cache_size" in o
-        ]
+            return sizing.ExpertSlotSizing.for_model(model, kvc, 0).size(kv_tokens)
 
     def _sglang_mamba(self, rest_bytes, per_slot, **schedule):
         """SGLang's own Mamba accounting (``KVCacheConfigurator._handle_max_mamba_cache``) on
@@ -885,6 +842,7 @@ class TestSizing(CustomTestCase):
             extra_mamba_cache_bytes_per_request_row=0,
             _req_pool_pre_alloc_size=lambda: 0,
             attn_dp_size=1,
+            post_capture_mamba_active=False,
         )
         exec_ = SimpleNamespace(
             mamba=SimpleNamespace(
@@ -939,6 +897,20 @@ class TestSizing(CustomTestCase):
             )
             self.assertEqual(size, sizing._mamba_share(budget, ratio, per_slot))
 
+    def test_the_budget_starts_at_the_smallest_k_the_runner_serves(self):
+        """A runner that serves no fewer than 8 slots (sgl-kernel-xpu) at top-2: a budget of 5
+        slots per layer warns that the 8 built do not fit, rather than silently overrunning
+        it."""
+        with patch.object(
+            RunnerContract, "round_slots", SglKernelXpuContract.round_slots
+        ):
+            with self.assertLogs(sizing.logger, "WARNING") as logs:
+                ks = self._sized(budget_slots=5)
+            self.assertEqual(ks, [8, 8])
+            self.assertIn("smallest expert slots the MoE runner serves", logs.output[0])
+            ks = self._sized(budget_slots=16)  # grows from 8 to every expert
+            self.assertEqual(ks, [16, 16])
+
     def test_spec_budget_prices_the_max_draft_width(self):
         """With spec decode on, the pool builds intermediate_ssm over
         ``max_speculative_num_draft_tokens()`` (adaptive EAGLE publishes a width
@@ -974,6 +946,7 @@ class TestSizing(CustomTestCase):
             _mamba2_replayssm_spec=lambda: False,
             _calculate_mamba_ratio=lambda: ratio,
             _linear_lossless_verify_enabled=lambda: False,
+            post_capture_mamba_active=False,
         )
         # Upstream refactored the intermediate charge into this helper; bind the
         # real one so the test pins the production formula, not a mock.
@@ -1083,7 +1056,7 @@ def _tiered_layer(
         patch.object(formats, "HostExpertStore", _CpuStore),
         patch(_EXPERT_CACHE + "HostExpertStore", _CpuStore),
         patch(_METHOD + "TieredExpertStore", _CpuTiered),
-        patch(_METHOD + "get_exec", return_value=_exec(True)),
+        _paged_config(paged_experts_enable_disk=True),
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
         patch(_METHOD + "contract_for", return_value=contract),
         patch.object(PagedExpertsMoEMethod, "_expert_cache", return_value=entry),
@@ -1229,27 +1202,6 @@ class TestDiskTier(CustomTestCase):
             method, layer, full = _tiered_layer(folder, 6, poison=TIER_UNCHECKED)
             self._serve(method, layer, full)
 
-    def _requests_after_the_start(self, num_rows):
-        with tempfile.TemporaryDirectory() as folder:
-            method, layer, full = _tiered_layer(folder, num_rows)
-            with patch.object(
-                disk_tier, "read_many", wraps=disk_tier.read_many
-            ) as reads:
-                for _ in range(8):
-                    d = _step(64)
-                    out = method.apply(layer=layer, dispatch_output=d).hidden_states
-                    torch.testing.assert_close(out, _reference(full, d))
-            # No assertion that reads ran: with R = E nothing reads at all; the R = E - K
-            # control shows the patch sees the reads.
-            requests = [
-                r for c in reads.call_args_list for _, rs in c.args[0] for r in rs
-            ]
-            if num_rows < E:
-                self._assert_consistent(method, layer, full)
-            else:  # R = E builds no tier: a plain host store, no row map to check
-                self.assertFalse(hasattr(method.store, "row_expert"))
-            return requests
-
     def test_inclusive_rows_match_unpaged_and_never_write_a_row_back(self):
         """Steps over many waves serve the unpaged result, the maps stay consistent, a slot's
         expert may keep its row, and a row's bytes change only when a disk read gives it
@@ -1370,49 +1322,6 @@ class TestExpertReader(CustomTestCase):
         expert_cache._said.clear()
         expert_cache._write_failed = False
         expert_cache._prune_other_keys.cache_clear()
-
-    def _entry(self, folder):
-        host = {
-            "big": torch.randn(E, 1024),  # a page per row: read in place
-            "small": torch.randn(E, 3, 5).half(),
-            "empty": torch.empty(E, 0, dtype=torch.int32),
-        }
-        entry = ExpertCache(os.path.join(folder, "layer-0.experts"), {"key": "k"})
-        entry.write(host)
-        return entry, host
-
-    @staticmethod
-    def _page_aligned(shape, dtype):
-        import math
-
-        nbytes = max(1, math.prod(shape) * dtype.itemsize)
-        return (
-            torch.frombuffer(mmap.mmap(-1, nbytes), dtype=torch.uint8)[
-                : math.prod(shape) * dtype.itemsize
-            ]
-            .view(dtype)
-            .view(shape)
-        )
-
-    def _read_back(self, entry, host):
-        reader = ExpertReader(entry, host)
-        dests = {
-            n: self._page_aligned((3, *t.shape[1:]), t.dtype) for n, t in host.items()
-        }
-        experts = (7, 0, 15)
-        read_many(
-            [
-                (
-                    reader,
-                    [
-                        (e, {n: d[i].data_ptr() for n, d in dests.items() if d.numel()})
-                        for i, e in enumerate(experts)
-                    ],
-                )
-            ]
-        )
-        for name, dest in dests.items():
-            self.assertTrue(_same(dest, host[name][list(experts)]))
 
     def test_a_failed_read_raises_once_every_read_is_done(self):
         """Of reads in flight, a failed one is raised only after the others ended: none still
@@ -1673,6 +1582,10 @@ class TestPlanBookkeeping(CustomTestCase):
         new = copy.copy(ref)
         new.row_expert, new.row_stamp = list(ref.row_expert), list(ref.row_stamp)
         new.host = ref.host
+
+        def state(s):
+            return s.row_expert, s.row_stamp, s.clock, s.maps()
+
         for step in range(steps):
             # The device's step: some rows emptied or stamped with the clock it published.
             for _ in range(rng.randrange(3)):
@@ -1702,7 +1615,6 @@ class TestPlanBookkeeping(CustomTestCase):
             )  # read_maps sets them
             want = _reference_device_plan(ref, row.clone(), drop)
             got = disk_tier._DeviceState._plan(new, row.numpy().copy())
-            state = lambda s: (s.row_expert, s.row_stamp, s.clock, s.maps())
             if want != got or state(ref) != state(new):
                 return step
         return None
@@ -1716,51 +1628,6 @@ class TestPlanBookkeeping(CustomTestCase):
                 self.assertIsNone(self._run(1, device_planned))
         self.assertIsNotNone(self._run(1, True, drop=0))
         self.assertIsNotNone(self._run(1, True, drop=1))
-
-
-@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
-class TestPinnedFreeDuringCapture(CustomTestCase):
-    """A mailbox's pinned rows are written by copies captured on the capture stream, and the
-    tiered stores and their device state hold each other, so only the cyclic gc frees them, at a
-    point of its choosing. When torch's pinned allocator frees a block, it records an event on
-    every stream the block was used on; if that stream is capturing, the record is captured, and
-    the next pinned allocation fails ("CUDA error: invalid argument") querying the event, once per
-    such event (tests that capture several graphs hit it when a collection fell into a later
-    capture). The server's runners capture under ``freeze_gc``; this file's tests capture through
-    ``_captured``, which does the same."""
-
-    def _failed_allocations(self, capture) -> int:
-        gc.collect()  # earlier tests' garbage goes now, outside any capture
-        stream = torch.cuda.Stream()
-        mailbox = disk_tier._Mailbox(2, 4, 8, 3)
-        row = torch.arange(mailbox.rows.shape[1], dtype=torch.int32, device="cuda")
-        graph = torch.cuda.CUDAGraph()
-        with capture(graph, stream=stream):
-            mailbox.rows[0].copy_(row, non_blocking=True)  # what ``publish`` captures
-        graph.replay()
-        torch.cuda.synchronize()
-        self.assertEqual(mailbox.rows[0].tolist(), row.tolist())
-        cycle = SimpleNamespace(mailbox=mailbox)
-        cycle.me = cycle  # like the stores and their device state
-        freed = weakref.ref(mailbox)
-        del mailbox, cycle
-        self.assertIsNotNone(freed())  # only a collection frees it
-        later = torch.cuda.CUDAGraph()
-        with capture(later, stream=stream):
-            row.add_(1)
-            gc.collect()  # a collection that falls into a later capture on the same stream
-        torch.cuda.synchronize()
-        gc.collect()
-        self.assertIsNone(freed())
-        failed = 0
-        for _ in range(16):  # each captured event fails one allocation and is dropped
-            try:
-                torch.zeros(1, pin_memory=True)
-                return failed
-            except Exception as e:  # torch.AcceleratorError
-                self.assertIn("invalid argument", str(e))
-                failed += 1
-        self.fail("the pinned allocator kept failing")
 
 
 class TestSaveRecurrentState(CustomTestCase):

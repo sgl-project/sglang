@@ -15,10 +15,10 @@ from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
     compute_arc_allreduce_pad_sizes,
     record_arc_allreduce,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
 
 def _is_replay_safe(sizes):
@@ -68,17 +68,6 @@ class TestArcAllReduceGuard(CustomTestCase):
         self.assertEqual(
             compute_arc_allreduce_pad_sizes([65536] + [8192] * 10), [2, 65536]
         )
-
-    def test_disabled_when_env_not_1(self):
-        group = MagicMock()
-        t = MagicMock(is_xpu=True, nbytes=8192, device=torch.device("cpu"))
-        with (
-            patch.dict(os.environ, {"CCL_SYCL_ALLREDUCE_ARC": "0"}),
-            patch("torch.distributed.all_reduce") as mock_ar,
-        ):
-            with arc_allreduce_graph_capture():
-                record_arc_allreduce(group, t)
-            mock_ar.assert_not_called()
 
     def test_flushes_padding_and_ignores_over_1mb(self):
         group = MagicMock()

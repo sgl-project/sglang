@@ -19,6 +19,7 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig, ModelImpl
 from sglang.srt.layers.linear import (
+    LinearBase,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
@@ -377,6 +378,7 @@ class TestModelOptFp4LoaderSelection(CustomTestCase):
     def test_unquantized_modelopt_fp4_preserves_modelopt_workflows(self):
         model_config = SimpleNamespace(
             quantization="modelopt_fp4",
+            hf_config=PretrainedConfig(),
             _is_already_quantized=lambda: False,
         )
 
@@ -649,6 +651,37 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
                 )
                 self.assertIsInstance(method, Fp8MoEMethod)
 
+    def test_inline_mixed_config_without_kv_quantization_or_sidecar(self):
+        """Load mixed weights when the export leaves the KV cache unquantized."""
+        layer_map = {
+            "encoder.layers.0.self_attn.q_proj": {"quant_algo": "FP8"},
+            "encoder.layers.0.mlp.gate_proj": {"quant_algo": "NVFP4", "group_size": 16},
+        }
+        packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+        with tempfile.TemporaryDirectory() as model_path:
+            model_config = SimpleNamespace(
+                quantization="modelopt_mixed",
+                hf_config=PretrainedConfig(
+                    quantization_config={
+                        "quant_method": "modelopt",
+                        "quant_algo": "MIXED_PRECISION",
+                        "quantized_layers": layer_map,
+                    },
+                ),
+                model_path=model_path,
+                revision=None,
+                is_draft_model=False,
+                is_draft_quantization_explicit=False,
+            )
+
+            config = get_quant_config(
+                model_config, LoadConfig(), packed_modules_mapping
+            )
+
+        self.assertEqual(config.quantized_layers, layer_map)
+        self.assertIsNone(config.kv_cache_quant_algo)
+        self.assertEqual(config.packed_modules_mapping, packed_modules_mapping)
+
     def test_incomplete_inline_config_falls_back_to_hf_quant_config_file(self):
         packed_modules_mapping = {
             "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -680,33 +713,34 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
             },
         )
 
-        with tempfile.TemporaryDirectory() as model_path:
-            Path(model_path, "hf_quant_config.json").write_text(
-                json.dumps(file_config), encoding="utf-8"
-            )
-            for inline_config in inline_configs:
-                with self.subTest(inline_config=inline_config):
-                    model_config = SimpleNamespace(
-                        quantization="modelopt_mixed",
-                        hf_config=PretrainedConfig(
-                            quantization_config=inline_config,
-                        ),
-                        model_path=model_path,
-                        revision=None,
-                        is_draft_model=False,
-                        is_draft_quantization_explicit=False,
-                    )
+        for prefix in ("model-", "model-[4bit]-"):
+            with tempfile.TemporaryDirectory(prefix=prefix) as model_path:
+                Path(model_path, "hf_quant_config.json").write_text(
+                    json.dumps(file_config), encoding="utf-8"
+                )
+                for inline_config in inline_configs:
+                    with self.subTest(prefix=prefix, inline_config=inline_config):
+                        model_config = SimpleNamespace(
+                            quantization="modelopt_mixed",
+                            hf_config=PretrainedConfig(
+                                quantization_config=inline_config,
+                            ),
+                            model_path=model_path,
+                            revision=None,
+                            is_draft_model=False,
+                            is_draft_quantization_explicit=False,
+                        )
 
-                    config = get_quant_config(
-                        model_config, LoadConfig(), packed_modules_mapping
-                    )
+                        config = get_quant_config(
+                            model_config, LoadConfig(), packed_modules_mapping
+                        )
 
-                    self.assertIsInstance(config, ModelOptMixedPrecisionConfig)
-                    self.assertEqual(config.quantized_layers, file_quantized_layers)
-                    self.assertEqual(config.kv_cache_quant_algo, "FP8")
-                    self.assertEqual(
-                        config.packed_modules_mapping, packed_modules_mapping
-                    )
+                        self.assertIsInstance(config, ModelOptMixedPrecisionConfig)
+                        self.assertEqual(config.quantized_layers, file_quantized_layers)
+                        self.assertEqual(config.kv_cache_quant_algo, "FP8")
+                        self.assertEqual(
+                            config.packed_modules_mapping, packed_modules_mapping
+                        )
 
     @patch("sglang.srt.model_loader.weight_utils.snapshot_download")
     def test_complete_inline_config_does_not_download_metadata(self, mock_download):
@@ -1123,6 +1157,83 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
         )
         self.assertIsNone(
             quant_config.resolve_quant_algo("model.layers.3.mlp.shared_expert")
+        )
+
+
+class TestModelOptQuantConfigPackedModulesMapping(CustomTestCase):
+    """`packed_modules_mapping` must stay a mapping after `__init__`."""
+
+    def test_missing_or_none_packed_modules_mapping_does_not_break_dispatch(self):
+        """Missing or explicit `None` must default to `{}` and allow dispatch.
+
+        `ModelOptQuantConfig.__init__` assigns the argument verbatim, so a
+        missing or `None` `packed_modules_mapping` reaches `is_layer_skipped`
+        as `None` and raises `TypeError: argument of type 'NoneType' is not
+        iterable` on the first layer. SGLang's loader injects the key before
+        `from_config`, so this guards direct callers and unit tests.
+        """
+        base_config = {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "group_size": 16,
+            "exclude_modules": [],
+        }
+        cases = [
+            ("missing_key", base_config),
+            ("explicit_none", {**base_config, "packed_modules_mapping": None}),
+        ]
+        linear = LinearBase(16, 16)
+
+        for label, config in cases:
+            with self.subTest(case=label):
+                quant_config = ModelOptFp4Config.from_config(config)
+                self.assertEqual(quant_config.packed_modules_mapping, {})
+                self.assertIsInstance(
+                    quant_config.get_quant_method(
+                        linear, "model.layers.0.self_attn.q_proj"
+                    ),
+                    ModelOptFp4LinearMethod,
+                )
+
+    def test_provided_packed_modules_mapping_is_preserved(self):
+        mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+        quant_config = ModelOptFp4Config.from_config(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "exclude_modules": [],
+                "packed_modules_mapping": mapping,
+            }
+        )
+
+        self.assertEqual(quant_config.packed_modules_mapping, mapping)
+
+    def test_empty_mapping_keeps_the_callers_reference(self):
+        """A model that passes `{}` and fills it later must keep that dict.
+
+        Dots3 declares `packed_modules_mapping = {}` on the class and adds
+        `fused_qkv_a_g_proj_with_mqa` inside `__init__`. `or {}` would swap the
+        reference for a fresh dict, so the config would never see the addition
+        and a mixed-precision checkpoint would leave the fused linear
+        unquantized.
+        """
+        caller_mapping: dict[str, list[str]] = {}
+        quant_config = ModelOptFp4Config.from_config(
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "exclude_modules": [],
+                "packed_modules_mapping": caller_mapping,
+            }
+        )
+
+        self.assertIs(quant_config.packed_modules_mapping, caller_mapping)
+        caller_mapping["fused_qkv_a_g_proj_with_mqa"] = ["q_a_proj", "g_proj"]
+        self.assertEqual(
+            quant_config.packed_modules_mapping["fused_qkv_a_g_proj_with_mqa"],
+            ["q_a_proj", "g_proj"],
         )
 
 

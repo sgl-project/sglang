@@ -2,12 +2,18 @@
 
 import time
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 import torch.distributed as dist
 from sglang_simulator.simulation.manager import StateManager
 from sglang_simulator.simulation.types import SimulationMode
-from sglang_simulator.time_predictor.base import ScheduleBatch
+from sglang_simulator.time_predictor.base import ScheduleBatch, ScheduleRequest
+
+# Metadata key carried inside native PPProxyTensors / PP output tensor dicts.
+# Non-tensor entries ride inside parallel_state.send_tensor_dict's metadata list
+# with zero activation-tensor allocation.
+SIM_PP_TIMING_KEY = "__sglang_sim_pp_timing__"
 
 
 class ForwardTimingCoordinator:
@@ -16,6 +22,11 @@ class ForwardTimingCoordinator:
 
     def shared_compute_start(self, local_start: float) -> float:
         return local_start
+
+    def shared_step_deadlines(
+        self, base_ready_at: float, ready_at: float
+    ) -> tuple[float, float]:
+        return base_ready_at, ready_at
 
     def gather_batches(self, batch: ScheduleBatch) -> tuple[ScheduleBatch, ...]:
         return (batch,)
@@ -90,6 +101,19 @@ class AttentionDPTimingCoordinator(ForwardTimingCoordinator):
         dist.all_reduce(latest, op=dist.ReduceOp.MAX, group=self.tp_group.cpu_group)
         return latest.item()
 
+    def shared_step_deadlines(
+        self, base_ready_at: float, ready_at: float
+    ) -> tuple[float, float]:
+        # BLOCKING deadlines use Unix time. Hosts are assumed to be NTP-synchronized.
+        # Reduce both no-load and with-load completion times in one collective so
+        # asymmetric L2 load-back across Attention-DP ranks never diverges and
+        # cross-rank launch skew is not misattributed as visible load latency.
+        deadlines = torch.tensor(
+            [base_ready_at, ready_at], dtype=torch.float64, device="cpu"
+        )
+        dist.all_reduce(deadlines, op=dist.ReduceOp.MAX, group=self.tp_group.cpu_group)
+        return deadlines[0].item(), deadlines[1].item()
+
 
 @dataclass
 class ForwardTiming:
@@ -100,10 +124,14 @@ class ForwardTiming:
     mode: SimulationMode
     load_duration: float
     visible_load: float
+    stage_durations: tuple[float, ...] = ()
+    comm_duration: float = 0.0
+    stage_predictor_metrics: tuple[dict, ...] = ()
     native_event: object = None
     blocked_wall: float = 0.0
     blocked_load_wall: float = 0.0
     ignore_cpu_overhead: bool = False
+    synchronized: bool = False
 
     def record(self, *args, **kwargs):
         # An async D2H worker may still be recording the native copy event.
@@ -113,6 +141,9 @@ class ForwardTiming:
     def synchronize(self):
         if self.native_event is not None:
             self.native_event.synchronize()
+        if self.synchronized:
+            return
+        self.synchronized = True
         if self.mode == SimulationMode.OFFLINE:
             now = offline_time(self.ignore_cpu_overhead)
             StateManager.step_global_clock(max(self.ready_at - now, 0.0))
@@ -136,6 +167,52 @@ class ForwardTiming:
             self.native_event is None or self.native_event.query()
         )
 
+    def to_pp_payload(self) -> dict:
+        # BLOCKING deadlines already use Unix wall-clock time (matching
+        # AttentionDPTimingCoordinator), so ready_at transfers directly across nodes.
+        payload = {
+            "reqs": self.batch.request_info(),
+            "prefill": self.batch.prefill,
+            "prefill_count": self.batch.prefill_count,
+            "duration": self.duration,
+            "ready_at": self.ready_at,
+            "prediction_cost": self.prediction_cost,
+            "load_duration": self.load_duration,
+            "visible_load": self.visible_load,
+            "stage_durations": list(self.stage_durations),
+            "comm_duration": self.comm_duration,
+        }
+        if self.stage_predictor_metrics:
+            payload["stage_predictor_metrics"] = [
+                dict(m) for m in self.stage_predictor_metrics
+            ]
+        return payload
+
+    @classmethod
+    def from_pp_payload(cls, payload: dict, *, mode: SimulationMode) -> "ForwardTiming":
+        reqs = [
+            ScheduleRequest(int(ext), int(past))
+            for ext, past in payload.get("reqs", ())
+        ]
+        return cls(
+            batch=ScheduleBatch(
+                reqs,
+                prefill=payload.get("prefill"),
+                prefill_count=payload.get("prefill_count"),
+            ),
+            duration=float(payload["duration"]),
+            ready_at=float(payload["ready_at"]),
+            prediction_cost=float(payload["prediction_cost"]),
+            mode=mode,
+            load_duration=float(payload["load_duration"]),
+            visible_load=float(payload["visible_load"]),
+            stage_durations=tuple(float(d) for d in payload.get("stage_durations", ())),
+            comm_duration=float(payload.get("comm_duration", 0.0)),
+            stage_predictor_metrics=tuple(
+                dict(m) for m in payload.get("stage_predictor_metrics", ())
+            ),
+        )
+
 
 def offline_time(ignore_cpu_overhead=False):
     if ignore_cpu_overhead:
@@ -143,3 +220,57 @@ def offline_time(ignore_cpu_overhead=False):
     last = StateManager.get_last_real_time_ts()
     elapsed = StateManager.elapsed_without_prediction(time.time()) if last else 0.0
     return StateManager.get_global_clock() + elapsed
+
+
+def compute_pipelined_step_timing(
+    now: float,
+    prev_ready_at: float,
+    upstream_ready_at: float,
+    stage_duration: float,
+    load_duration: float,
+    load_layers: int,
+    *,
+    load_start: Optional[float] = None,
+    sync_deadlines_fn=None,
+) -> tuple[float, float]:
+    """Compute (ready_at, visible_load) for a forward with optional L2 load.
+
+    When KV load-back transfers layer-by-layer (load_layers > 1), layer 0
+    compute waits only for layer 0 H2D (plus any prior in-flight forward or
+    upstream PP activations), and the final layer completes after both the
+    compute chain and the final H2D layer plus one compute layer. Single-shot
+    all-layer transfers or whole-transfer restores (load_layers <= 1) stay
+    fully serialized before compute.
+
+    ``load_start`` gives the earliest time H2D can begin (defaults to ``now``).
+    When the H2D stream is fenced behind an in-flight forward (e.g. overlap
+    scheduling with ``load_fence_stream = forward_stream``), passing
+    ``load_start = max(now, prev_ready_at)`` defers H2D past the prior forward
+    while still allowing overlap with this step's forward and any PP upstream
+    activation wait.
+
+    When ``sync_deadlines_fn`` is provided (e.g. Attention-DP in BLOCKING mode
+    with a shared ``stage_duration``), both the no-load baseline and with-load
+    completion time are reduced in a single unconditional collective call.
+    """
+    load = max(float(load_duration), 0.0)
+    h2d_start = now if load_start is None else max(float(load_start), now)
+    base_ready_at = max(now, prev_ready_at, upstream_ready_at) + stage_duration
+    if load > 0 and load_layers > 1:
+        first_layer_load = load / load_layers
+        compute_start = max(
+            prev_ready_at, h2d_start + first_layer_load, upstream_ready_at
+        )
+        ready_at = max(
+            compute_start + stage_duration,
+            h2d_start + load + stage_duration / load_layers,
+        )
+    else:
+        compute_start = max(prev_ready_at, h2d_start + load, upstream_ready_at)
+        ready_at = compute_start + stage_duration
+
+    if sync_deadlines_fn is not None:
+        base_ready_at, ready_at = sync_deadlines_fn(base_ready_at, ready_at)
+
+    visible_load = max(ready_at - base_ready_at, 0.0)
+    return ready_at, visible_load
