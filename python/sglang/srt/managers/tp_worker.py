@@ -54,12 +54,13 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+from sglang.srt.mem_cache.kv_pool_setup import allocate_runner_memory_pool
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.graph_memory_usage import (
-    merge_graph_memory_usage,
-    merge_graph_time_usage,
+    summarize_graph_memory_usage,
+    summarize_graph_time_usage,
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
@@ -85,7 +86,6 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 
 logger = logging.getLogger(__name__)
@@ -130,15 +130,11 @@ class BaseTpWorker(ABC):
 
     @property
     def graph_memory_usage(self) -> dict[str, float]:
-        runners = self.model_runner_list or [self.model_runner]
-        return merge_graph_memory_usage(
-            *(runner.graph_memory_usage for runner in runners)
-        )
+        return summarize_graph_memory_usage(self.cuda_graph_runners())
 
     @property
     def graph_time_usage(self) -> dict[str, float]:
-        runners = self.model_runner_list or [self.model_runner]
-        return merge_graph_time_usage(*(runner.graph_time_usage for runner in runners))
+        return summarize_graph_time_usage(self.cuda_graph_runners())
 
     @property
     def weight_load_time(self) -> float:
@@ -451,8 +447,12 @@ class TpModelWorker(BaseTpWorker):
             self.model_runner.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         if token_to_kv_pool is not None:
             self.model_runner.token_to_kv_pool = token_to_kv_pool
-        self.model_runner.alloc_memory_pool(
-            memory_pool_config, draft_parallel_layout=draft_parallel_layout
+        self.model_runner.bind_memory_pool(
+            allocate_runner_memory_pool(
+                self.model_runner,
+                memory_pool_config,
+                draft_parallel_layout=draft_parallel_layout,
+            )
         )
         for mr in self.model_runner_list[1:]:
             mr.req_to_token_pool = self.req_to_token_pool
@@ -460,11 +460,17 @@ class TpModelWorker(BaseTpWorker):
             mr.token_to_kv_pool_allocator = self.token_to_kv_pool_allocator
             if token_to_kv_pool is not None:
                 mr.token_to_kv_pool = token_to_kv_pool
-            mr.alloc_memory_pool(
-                memory_pool_config, draft_parallel_layout=draft_parallel_layout
+            mr.bind_memory_pool(
+                allocate_runner_memory_pool(
+                    mr,
+                    memory_pool_config,
+                    draft_parallel_layout=draft_parallel_layout,
+                )
             )
 
-        # Validation
+        self.assert_memory_pool_capacity()
+
+    def assert_memory_pool_capacity(self):
         assert self.model_runner.max_running_requests > 0, "max_running_request is zero"
         assert (
             min(
