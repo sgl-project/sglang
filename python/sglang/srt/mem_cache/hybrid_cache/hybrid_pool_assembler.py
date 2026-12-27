@@ -3025,7 +3025,10 @@ def _apply_stack_result(
         cache.register_sidecar_pool(sidecar)
 
     kvcache.register_layer_transfer_counter(result.cache_controller.layer_done_counter)
-    if isinstance(kvcache, PageInterleaveKVPoolMixin):
+    _is_sharded_kv = isinstance(kvcache, PageInterleaveKVPoolMixin) or (
+        isinstance(getattr(kvcache, "full_kv_pool", None), PageInterleaveKVPoolMixin)
+    )
+    if _is_sharded_kv:
         # Packed draft KV and indexer loads finish before target layer zero is
         # ready. Their independent gather streams must consume that same event.
         for draft_pool in params.mtp_draft_device_pools:

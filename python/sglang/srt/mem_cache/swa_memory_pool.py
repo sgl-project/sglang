@@ -229,9 +229,21 @@ class SWAKVPool(BaseSWAKVPool):
         self.full_to_swa_index_mapping = full_to_swa_index_mapping
 
     def register_layer_transfer_counter(self, layer_transfer_counter):
-        # Wait happens at this wrapper. Inner pools must not wait again.
+        # Wait happens at this wrapper. Inner pools must not wait again on the
+        # compute stream, except a page-interleaved full pool whose gather
+        # bypasses SWAKVPool._wait_for_layer and needs the global transfer ID.
         self.layer_transfer_counter = layer_transfer_counter
         self.full_kv_pool.register_layer_transfer_counter(None)
+        if hasattr(self.full_kv_pool, "register_sharded_layer_transfer_counter"):
+            full_local_to_global = {}
+            for lid, (idx, is_swa) in self.layers_mapping.items():
+                if not is_swa:
+                    gid = lid - self.start_layer
+                    if idx not in full_local_to_global or gid < full_local_to_global[idx]:
+                        full_local_to_global[idx] = gid
+            self.full_kv_pool.register_sharded_layer_transfer_counter(
+                layer_transfer_counter, full_local_to_global
+            )
         self.swa_kv_pool.register_layer_transfer_counter(None)
 
     def _wait_for_layer(self, layer_id: int):

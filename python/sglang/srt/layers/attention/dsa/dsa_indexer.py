@@ -356,6 +356,9 @@ def _index_k_write_targets(pool, layer_id: int, loc: torch.Tensor):
     shard_pool = get_kv_shard_pool(pool)
     if shard_pool is None:
         return ((pool.get_index_k_with_scale_buffer(layer_id=layer_id), loc, None),)
+    if shard_pool is not pool and hasattr(pool, "layers_mapping"):
+        layer_id, is_swa = pool.layers_mapping[layer_id]
+        assert not is_swa, f"indexer write on SWA layer {layer_id}"
     return shard_pool.index_key_cache.write_targets(layer_id, loc)
 
 

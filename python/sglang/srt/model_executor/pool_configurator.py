@@ -1270,6 +1270,13 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._draft_swa_cell_size = self._draft_cell_size
             self._draft_cell_size = 0
 
+        # Logical-page KV sharding reserves a fixed double-buffered assembly
+        # scratch next to the full pool; charge it before token sizing.
+        self._fixed_overhead_bytes = compute_page_shard_scratch_bytes(
+            kvc,
+            include_mtp=not kvc.is_draft_worker and kvc.spec_algorithm.is_eagle(),
+        )
+
         self._recompute_cell_size()
 
     def _draft_full_layer_bytes(self) -> int:
@@ -1444,6 +1451,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
+        available_bytes = max(available_bytes - self._fixed_overhead_bytes, 0)
         available_bytes = self._budget_after_request_slots(available_bytes)
         if self._enable_unified_memory and self._full_layers_num > 0:
             max_total_num_tokens = self._max_unified_full_tokens(
@@ -1542,6 +1550,7 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
+        available_bytes = max(available_bytes - self._fixed_overhead_bytes, 0)
         available_bytes -= self._request_slot_state_bytes(
             int(available_bytes // self._cell_size)
         )

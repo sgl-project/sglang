@@ -572,7 +572,9 @@ class StaticKVStorage:
             rotation_base is not None
             and page_interleave_shard_size(self._allocator) > 1
         ):
-            self._allocator.free_segment(ids, start_pos=0, rotation_base=rotation_base)
+            self._band(sub_pool).free_segment(
+                ids, start_pos=0, rotation_base=rotation_base
+            )
         else:
             self._band(sub_pool).free_segment(ids, start_pos=0)
 

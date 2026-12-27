@@ -464,6 +464,175 @@ class TestGlmLoopShardedSwaAllocator(unittest.TestCase):
                         )
                     )
 
+    def test_swa_allocator_exposes_shard_spec_and_invariant_methods(self):
+        pool, allocator, spec = self._build_sharded_swa_pair(shard_rank=0, shard_size=2)
+        self.assertIs(allocator.shard_spec, spec)
+        self.assertEqual(allocator.aggregate_free_size(), allocator.full_available_size())
+        self.assertEqual(len(allocator.class_free_page_counts()), 2)
+        self.assertIn(allocator.least_full_class(), (0, 1))
+        (full_cap, full_avail), (swa_cap, swa_avail) = (
+            allocator.swa_capacity_and_available(
+                full_capacity=512, swa_capacity=512
+            )
+        )
+        self.assertEqual(full_cap, allocator.size_full)
+        self.assertEqual(full_avail, allocator.full_available_size())
+        self.assertGreaterEqual(full_cap, full_avail)
+        self.assertEqual(swa_cap, 512)
+        self.assertEqual(swa_avail, allocator.swa_available_size())
+
+    def test_full_to_swa_mapping_covers_top_logical_pages(self):
+        """Top (shard_size - 1) logical pages must fit in full_to_swa_index_mapping."""
+        pool, allocator, spec = self._build_sharded_swa_pair(shard_rank=0, shard_size=4)
+        # Physical per_rank_tokens=512 (8 pages), shard_size=4 -> 32 logical pages
+        # (ids 0..2047 reserved/usable, logical page 32..35 in top shard_size range).
+        self.assertEqual(
+            pool.full_to_swa_index_mapping.shape[0],
+            allocator.size_full + spec.shard_size * spec.page_size + 1,
+        )
+        self.assertEqual(int(pool.full_to_swa_index_mapping[-1].item()), -1)
+        # Allocate 8 pages (all SWA capacity) and ensure top logical page ids translate cleanly.
+        prefix_lens = torch.tensor([0], dtype=torch.int64)
+        seq_lens = torch.tensor([512], dtype=torch.int64)
+        last_loc = torch.tensor([-1], dtype=torch.int64)
+        out = allocator.alloc_extend(
+            prefix_lens,
+            prefix_lens,
+            seq_lens,
+            seq_lens,
+            last_loc,
+            extend_num_tokens=512,
+            rotation_bases=[0],
+        )
+        self.assertIsNotNone(out)
+        swa_locs = pool.translate_loc_from_full_to_swa(out)
+        self.assertTrue(torch.all(swa_locs > 0))
+
+    def test_dsa_indexer_translates_coda_global_layer_id(self):
+        """_index_k_write_targets must translate SWAKVPool global layer IDs (e.g. Coda)."""
+        from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_write_targets
+
+        pool, _, _ = self._build_sharded_swa_pair(shard_rank=0, shard_size=2)
+        # Global layer 8 maps to internal full_kv_pool layer 5; raw 8 would IndexError (len=7).
+        self.assertEqual(pool.layers_mapping[8], (5, False))
+        loc = torch.arange(128, 192, dtype=torch.int64)  # logical page 2 (owned by rank 0)
+        targets = _index_k_write_targets(pool, layer_id=8, loc=loc)
+        self.assertEqual(len(targets), 1)
+        buf, slots, rows = targets[0]
+        self.assertIs(buf, pool.full_kv_pool.index_k_with_scale_buffer[5])
+        self.assertEqual(slots.numel(), 64)
+        self.assertEqual(rows.numel(), 64)
+
+    def test_swa_transfer_counter_waits_on_global_layer_id(self):
+        """SWAKVPool.register_layer_transfer_counter maps local full layers to global IDs."""
+        from sglang.srt.mem_cache.page_interleave_pool import (
+            _wait_layer_transfer_for_gather,
+        )
+
+        pool, _, _ = self._build_sharded_swa_pair(shard_rank=0, shard_size=2)
+        waited: list[int] = []
+        counter = SimpleNamespace(wait_until=lambda lid: waited.append(lid))
+        pool.register_layer_transfer_counter(counter)
+        # full_kv_pool.layer_transfer_counter stays None so base getters don't wait on local id,
+        # while the sharded gather helper waits on the global layer ID (local 5 -> global 8).
+        self.assertIsNone(pool.full_kv_pool.layer_transfer_counter)
+        _wait_layer_transfer_for_gather(pool.full_kv_pool, local_layer=5)
+        self.assertEqual(waited, [8])
+
+    def test_static_kv_storage_free_units_full_only_with_rotation_base(self):
+        """free_units(full, rotation_base=...) must not free SWA slots."""
+        from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+
+        _, allocator, _ = self._build_sharded_swa_pair(shard_rank=0, shard_size=2)
+        storage = StaticKVStorage(None, allocator)
+        prefix_lens = torch.tensor([0], dtype=torch.int64)
+        seq_lens = torch.tensor([128], dtype=torch.int64)
+        last_loc = torch.tensor([-1], dtype=torch.int64)
+        out = allocator.alloc_extend(
+            prefix_lens,
+            prefix_lens,
+            seq_lens,
+            seq_lens,
+            last_loc,
+            extend_num_tokens=128,
+            rotation_bases=[1],
+        )
+        swa_avail_before = allocator.swa_available_size()
+        full_avail_before = allocator.full_available_size()
+        storage.free_units("full", out, rotation_base=1)
+        self.assertEqual(allocator.full_available_size(), full_avail_before + 128)
+        self.assertEqual(allocator.swa_available_size(), swa_avail_before)
+
+    def test_looplm_scratch_budget_excludes_index_k_and_not_doubled_for_mtp(self):
+        """LoopLM chunk staging uses latent-KV row bytes and is target-only."""
+        from sglang.srt.mem_cache.page_interleave import (
+            compute_page_shard_scratch_bytes,
+            page_shard_row_bytes,
+        )
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        cfg = _make_glm_loop_config(prelude=2, loop_layers=3, cycles=2, coda=2)
+        cfg.index_head_dim = 128
+        model_config = SimpleNamespace(
+            hf_config=cfg,
+            context_len=1024,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+        )
+        spec = PageShardSpec(
+            shard_rank=0,
+            shard_size=4,
+            page_size=64,
+            max_prefix_tokens=8192,
+            chunk_tokens=1024,
+        )
+        kvc = SimpleNamespace(
+            is_draft_worker=False,
+            use_mla_backend=True,
+            kv_cache_dtype=torch.bfloat16,
+            model_config=model_config,
+            page_size=64,
+            spec_algorithm=SpeculativeAlgorithm.EAGLE,
+            spec_aux_config=SimpleNamespace(eagle_draft_num_layers=1),
+        )
+        kvc.page_shard_scratch_row_bytes = lambda: page_shard_row_bytes(kvc)
+
+        with (
+            patch(
+                "sglang.srt.mem_cache.page_interleave.make_page_shard_spec",
+                return_value=spec,
+            ),
+            patch(
+                "sglang.srt.configs.model_config.is_deepseek_dsa",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.configs.model_config.get_dsa_index_head_dim",
+                return_value=128,
+            ),
+            patch(
+                "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",
+                return_value=576,
+            ),
+            patch(
+                "sglang.srt.mem_cache.page_interleave.get_spec",
+                return_value=SimpleNamespace(enable_multi_layer_eagle=False),
+            ),
+        ):
+            full_row = page_shard_row_bytes(kvc, include_index_k=True)
+            kv_only_row = page_shard_row_bytes(kvc, include_index_k=False)
+            self.assertGreater(full_row, kv_only_row)
+            base_scratch = 2 * spec.scratch_rows * full_row
+            staging = spec.shard_size * spec.chunk_tokens * kv_only_row
+            self.assertEqual(
+                compute_page_shard_scratch_bytes(kvc, include_mtp=False),
+                base_scratch + staging,
+            )
+            self.assertEqual(
+                compute_page_shard_scratch_bytes(kvc, include_mtp=True),
+                2 * base_scratch + staging,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

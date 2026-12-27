@@ -113,11 +113,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             )
         # Trailing -1: a last_loc of -1 (no prefix) indexes it, so alloc_extend and
         # alloc_decode see -1 on the SWA side as well.
-        # Under logical-page KV sharding, full_attn_allocator.size is widened xN.
+        # Under logical-page KV sharding, full_attn_allocator.size is widened xN,
+        # and logical pages [0, shard_size) are reserved padding so valid logical
+        # token indices run up to _size_full + shard_size * page_size - 1.
+        _shard_size = getattr(self.full_attn_allocator, "shard_size", 1)
         self.full_to_swa_index_mapping = torch.cat(
             [
                 torch.zeros(
-                    self._size_full + self.page_size,
+                    self._size_full + _shard_size * self.page_size,
                     dtype=torch.int64,
                     device=device,
                 ),
@@ -266,6 +269,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return super().reclaim_for_prealloc(tree_cache, demand)
 
     def swa_capacity_and_available(self, *, full_capacity, swa_capacity):
+        if getattr(self.full_attn_allocator, "shard_size", 1) > 1:
+            full_capacity = self._size_full
         return (
             (full_capacity, self.full_available_size()),
             (swa_capacity, self.swa_available_size()),
@@ -306,6 +311,21 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     @property
     def size_full(self):
         return self._size_full
+
+    @property
+    def shard_spec(self):
+        return getattr(self.full_attn_allocator, "shard_spec", None)
+
+    def aggregate_free_size(self) -> int:
+        if hasattr(self.full_attn_allocator, "aggregate_free_size"):
+            return self.full_attn_allocator.aggregate_free_size()
+        return self.full_attn_allocator.available_size()
+
+    def class_free_page_counts(self) -> List[int]:
+        return self.full_attn_allocator.class_free_page_counts()
+
+    def least_full_class(self) -> int:
+        return self.full_attn_allocator.least_full_class()
 
     @property
     def sub_allocators(self) -> tuple:

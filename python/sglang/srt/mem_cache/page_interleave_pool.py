@@ -235,6 +235,26 @@ def glm_loop_full_kv_read_schedule(
     return tuple(schedule)
 
 
+def _wait_layer_transfer_for_gather(pool, local_layer: int) -> None:
+    """Wait on the HiCache layer transfer counter before gathering a layer.
+
+    When wrapped by ``SWAKVPool``, uses the wrapper's transfer counter and
+    translates the local full-pool layer index to the global transfer layer ID.
+    """
+    counter = (
+        getattr(pool, "_sharded_layer_transfer_counter", None)
+        or pool.layer_transfer_counter
+    )
+    if counter is not None:
+        layer_map = getattr(pool, "_sharded_local_to_global_layer_map", None)
+        wait_layer = (
+            layer_map[local_layer]
+            if layer_map is not None and local_layer in layer_map
+            else local_layer
+        )
+        counter.wait_until(wait_layer)
+
+
 class PageInterleaveKVPoolMixin:
     """Shard-generic state and mechanics; mixed into concrete pools below.
 
@@ -602,7 +622,7 @@ class PageInterleaveKVPoolMixin:
             self._send_pages = None
             self._send_rows = None
 
-        if self._has_reread_steps and n_chunk:
+        if getattr(self, "_has_reread_steps", False) and n_chunk:
             # Re-read steps (e.g. GLM LoopLM cycle 1+ reading cycle 0's full
             # layers) need the current chunk rows that cycle 0 persisted to
             # local shards, restored into [_chunk_base, _chunk_base + n_chunk*ps).
@@ -653,8 +673,9 @@ class PageInterleaveKVPoolMixin:
             self._chunk_gather_order = None
             self._n_chunk_rows = 0
 
-        if self._read_schedule is not None:
-            if self._read_schedule:
+        read_schedule = getattr(self, "_read_schedule", None)
+        if read_schedule is not None:
+            if read_schedule:
                 self._prefetch_step(0)
         elif block_pages:
             self._prefetch_layer(self.start_layer)
@@ -683,8 +704,9 @@ class PageInterleaveKVPoolMixin:
 
     def _slot_for_write(self, layer_id: int) -> _ScratchSlot:
         """Scratch slot staged by ``set_*_buffer`` / indexer writes."""
-        if self._write_step_for_layer is not None:
-            step = self._write_step_for_layer[layer_id - self.start_layer]
+        write_step_for_layer = getattr(self, "_write_step_for_layer", None)
+        if write_step_for_layer is not None:
+            step = write_step_for_layer[layer_id - self.start_layer]
             assert step >= 0, f"layer {layer_id} has no write step in read_schedule"
             return self._slots[step % 2]
         return self._slots[layer_id % 2]
@@ -712,6 +734,16 @@ class PageInterleaveKVPoolMixin:
             )
         return self._chunk_gather_buf[:rows]
 
+    def register_sharded_layer_transfer_counter(
+        self,
+        layer_transfer_counter,
+        local_to_global_layer_map: Optional[Dict[int, int]] = None,
+    ) -> None:
+        """Register the outer wrapper's HiCache layer transfer counter so
+        layer-ahead gathers wait on the global transfer layer ID."""
+        self._sharded_layer_transfer_counter = layer_transfer_counter
+        self._sharded_local_to_global_layer_map = local_to_global_layer_map
+
     def _prefetch_step(self, step: int) -> None:
         """Prefetch ``self._read_schedule[step]`` into ``self._slots[step % 2]``."""
         assert self._read_schedule is not None
@@ -726,10 +758,19 @@ class PageInterleaveKVPoolMixin:
         key = (step, self._epoch)
         if slot.resident_key == key:
             return
-        self.kv_gather_stream.wait_stream(self.device_module.current_stream())
-        with self.device_module.stream(self.kv_gather_stream):
-            if self.layer_transfer_counter is not None:
-                self.layer_transfer_counter.wait_until(local_layer)
+        # Run NCCL kv_gather_comm collectives on the compute stream when
+        # multicast is unavailable so they never overlap with cp/tp NCCL
+        # collectives on other streams (preventing multi-communicator deadlocks).
+        current_stream = self.device_module.current_stream()
+        gather_stream = (
+            self.kv_gather_stream
+            if self._multicast_gather is not None
+            else current_stream
+        )
+        if gather_stream is not current_stream:
+            gather_stream.wait_stream(current_stream)
+        with self.device_module.stream(gather_stream):
+            _wait_layer_transfer_for_gather(self, local_layer)
             pairs = self._gather_pairs_for_step(
                 local_layer, include_index_k=include_index_k
             )
@@ -744,7 +785,7 @@ class PageInterleaveKVPoolMixin:
                     torch.index_select(pool_buf, 0, send_rows, out=send)
                     if self._multicast_gather is not None:
                         slot.ticket = self._multicast_gather.run(
-                            send, output=output, after=self.kv_gather_stream
+                            send, output=output, after=gather_stream
                         )
                     else:
                         with self.kv_gather_comm.change_state(enable=True):
@@ -774,7 +815,7 @@ class PageInterleaveKVPoolMixin:
                         ],
                     )
             if self._multicast_gather is None:
-                slot.ready.record(self.kv_gather_stream)
+                slot.ready.record(gather_stream)
         slot.resident_key = key
 
     def _prefetch_layer(self, layer_id: int) -> None:
@@ -790,12 +831,16 @@ class PageInterleaveKVPoolMixin:
         # Order the gather after all prior compute-stream work: the
         # previous tenant's reads (attention of layer_id - 2) and the pool
         # writes that produced the prefix rows.
-        self.kv_gather_stream.wait_stream(self.device_module.current_stream())
-        with self.device_module.stream(self.kv_gather_stream):
-            if self.layer_transfer_counter is not None:
-                # HiCache loads this layer's rows on its own stream, and the gather
-                # bypasses the waiting base getters.
-                self.layer_transfer_counter.wait_until(local_layer)
+        current_stream = self.device_module.current_stream()
+        gather_stream = (
+            self.kv_gather_stream
+            if self._multicast_gather is not None
+            else current_stream
+        )
+        if gather_stream is not current_stream:
+            gather_stream.wait_stream(current_stream)
+        with self.device_module.stream(gather_stream):
+            _wait_layer_transfer_for_gather(self, local_layer)
             for pool_buf, name in self._gather_pairs(local_layer):
                 send_rows = self._gather_send_rows(name)
                 block = send_rows.numel()
@@ -807,13 +852,13 @@ class PageInterleaveKVPoolMixin:
                 if self._multicast_gather is not None:
                     # Copy-engine chunks on the gather's chain, after the pack.
                     slot.ticket = self._multicast_gather.run(
-                        send, output=output, after=self.kv_gather_stream
+                        send, output=output, after=gather_stream
                     )
                 else:
                     with self.kv_gather_comm.change_state(enable=True):
                         self.kv_gather_comm.all_gather(output, send)
             if self._multicast_gather is None:
-                slot.ready.record(self.kv_gather_stream)
+                slot.ready.record(gather_stream)
         slot.resident_key = key
 
     def _acquire_slot_for_read(self, layer_id: int) -> _ScratchSlot:
