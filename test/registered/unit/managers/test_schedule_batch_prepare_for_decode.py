@@ -77,5 +77,50 @@ class TestPrepareForDecodeSeqLensOwnership(unittest.TestCase):
                 self.assertTrue(torch.equal(prev_orig_seq_lens, prev_values[2]))
 
 
+class TestPrepareForDecodeAdoptsAllocatorSeqLens(unittest.TestCase):
+    def test_published_seq_lens_next_is_adopted_once_per_step(self):
+        """A published seq_lens_next becomes the next seq_lens exactly once, leaving
+        the tensor an in-flight forward still holds unchanged."""
+        batch = _make_decode_batch()
+
+        override = get_context().override_server_args(
+            mamba_radix_cache_strategy="no_buffer"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+        def alloc_and_publish(batch, token_per_req):
+            # What the paged branch of alloc_for_decode hands over: the tensor it
+            # had to build to size its own allocation.
+            batch.seq_lens_next = batch.seq_lens + token_per_req
+            return torch.tensor([6, 7], dtype=torch.int64)
+
+        with patch(
+            "sglang.srt.managers.schedule_batch.alloc_for_decode",
+            side_effect=alloc_and_publish,
+        ):
+            held = []
+            for step in range(1, 3):
+                prev_seq_lens = batch.seq_lens
+                prev_values = prev_seq_lens.clone()
+
+                batch.prepare_for_decode()
+
+                # Cleared on consumption, so the next step cannot re-adopt a
+                # length that has already been applied.
+                self.assertIsNone(batch.seq_lens_next)
+                self.assertIsNot(batch.seq_lens, prev_seq_lens)
+                self.assertTrue(torch.equal(prev_seq_lens, prev_values))
+
+                expected = torch.tensor([3 + step, 5 + step], dtype=torch.int64)
+                self.assertTrue(torch.equal(batch.seq_lens, expected))
+                self.assertTrue(torch.equal(batch.seq_lens_cpu, expected))
+                held.append((batch.seq_lens, expected))
+
+            # Every adopted tensor is still what it was when the step published it.
+            for tensor, expected in held:
+                self.assertTrue(torch.equal(tensor, expected))
+
+
 if __name__ == "__main__":
     unittest.main()
