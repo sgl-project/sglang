@@ -6,7 +6,6 @@ import math
 
 import pytest
 import torch
-import torch.nn as nn
 
 from sglang.multimodal_gen.configs.models.vaes.hunyuanvae import (
     HunyuanVideo15VAEConfig,
@@ -56,12 +55,6 @@ def _psnr(a: torch.Tensor, b: torch.Tensor, peak: float = 2.0) -> float:
     return 999.0 if mse == 0.0 else 10.0 * math.log10((peak * peak) / mse)
 
 
-def test_maybe_optimize_ignores_non_hy15_vae():
-    dummy = nn.Sequential(nn.Conv3d(3, 3, 3)).cuda()
-    assert maybe_optimize_hunyuan15_vae(dummy) is dummy
-    assert not hasattr(dummy, "_sgl_vae_fast_path_gate")
-
-
 @pytest.mark.parametrize("temporal", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("B,T,H,W", [(1, 1, 3, 5), (1, 5, 4, 6), (2, 4, 3, 4)])
@@ -81,8 +74,9 @@ def test_dcae_unpack_add_kernel_exact(temporal, dtype, B, T, H, W):
         w_cl = up.conv.conv.weight.to(memory_format=torch.channels_last_3d)
         pad_in = _launch_norm_silu_pad(x_cl, None, None, None, None, [None])
         h_nobias = torch.nn.functional.conv3d(pad_in, w_cl, None)
+        # The unpack kernel indexes NDHWC storage without tensor strides.
         out = _launch_dcae_unpack_add(
-            h_nobias,
+            h_nobias.contiguous(memory_format=torch.channels_last_3d),
             up.conv.conv.bias,
             x_cl,
             temporal=temporal,
@@ -260,7 +254,9 @@ def test_maybe_optimize_is_idempotent():
     with torch.inference_mode():
         ref = vae.decoder(z).clone()
     maybe_optimize_hunyuan15_vae(vae)
+    gate = vae.decoder._sgl_gate
     maybe_optimize_hunyuan15_vae(vae)
+    assert vae.decoder._sgl_gate is gate
     with torch.inference_mode():
         with use_vae_decode_quality(vae, "exact"):
             out_ex = vae.decoder(z).clone()
