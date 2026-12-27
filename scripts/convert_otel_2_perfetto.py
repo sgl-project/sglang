@@ -201,7 +201,7 @@ def __convert_to_perfetto_span(span, rid, bootstrap_room, pid, host_id):
     span["pid"] = pid
 
     span["startTimeUnixNano"] = int(span["startTimeUnixNano"])
-    span["endTimeUnixNano"] = int(span["endTimeUnixNano"]) - 1000
+    span["endTimeUnixNano"] = int(span["endTimeUnixNano"])
     ts = span["startTimeUnixNano"]
     dur = span["endTimeUnixNano"] - ts
 
