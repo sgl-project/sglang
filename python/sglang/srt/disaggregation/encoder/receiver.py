@@ -703,7 +703,10 @@ class MultiModalEmbeddingData(EmbeddingData):
             for i, e in enumerate(self.embedding_list):
                 if e is not None:
                     groups[self.modality_list[i]].append(e)
-            return {mod: torch.cat(tensors, dim=0) for mod, tensors in groups.items()}
+            return {
+                mod: tensors[0] if len(tensors) == 1 else torch.cat(tensors, dim=0)
+                for mod, tensors in groups.items()
+            }
         return self.embedding_list
 
     @property
@@ -1082,6 +1085,9 @@ class WaitingMMRequestBase(ABC):
             else:
                 recv_embedding = self.recv_embedding_data.get_embedding(is_concat=True)
             self._finish_assemble(recv_embedding)
+            # Raw received parts are no longer needed once mm_inputs is built;
+            # drop them immediately instead of retaining them until GC.
+            self.recv_embedding_data = None
             # Releases whatever is still attached: no-op once the slot was
             # detached; RDMA's override also deregisters non-pool buffers.
             self._cleanup_gpu_buffer()
@@ -1166,6 +1172,7 @@ class WaitingMMRequestBase(ABC):
         finalizer, self._mm_finalizer = self._mm_finalizer, None
         if finalizer is not None:
             finalizer()  # at-most-once; a later GC call becomes a no-op
+        self.recv_embedding_data = None
 
 
 # For zmq_to_scheduler: embedding parts arrive as ZMQ payload frames and
@@ -1180,10 +1187,22 @@ class WaitingZmqRequest(WaitingMMRequestBase):
             )
             return
 
+        # concurrent.futures.Future retains _done_callbacks after completion;
+        # bind via weakref so the callback never creates a reference cycle with
+        # self when the request succeeds and drops out of waiting_list.
+        req_ref = weakref.ref(self)
+
+        def _on_done(future) -> None:
+            req = req_ref()
+            if req is not None:
+                req._on_registration_done(future)
+
         self.registration_future = self.registration_runner.submit(coroutine)
-        self.registration_future.add_done_callback(self._on_registration_done)
+        self.registration_future.add_done_callback(_on_done)
 
     def _on_registration_done(self, future) -> None:
+        if self.registration_future is future:
+            self.registration_future = None
         if future.cancelled():
             return
         error = future.exception()
