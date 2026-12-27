@@ -543,7 +543,7 @@ def test_nvfp4_direct_index_query_bytes(count, fp32_norm_rope):
     factors = [rand(128).float() for _ in range(4)]
     trig = rand(512, 64).float()
 
-    def run(direct):
+    def run(direct, *, compile_only=False):
         caches = (page(), page(), page(index=True))
         out = sparse_qk_index_gemma_rmsnorm_rope_cache(
             *packed.split([2048, 128, 128, 128, 128], dim=1),
@@ -557,12 +557,20 @@ def test_nvfp4_direct_index_query_bytes(count, fp32_norm_rope):
             64,
             True,
             idx_q_fp8=direct,
+            compile_only=compile_only,
             fp32_norm_rope=fp32_norm_rope,
         )
         return out, caches
 
     ref, ref_caches = run(False)
+    _, untouched = run(True, compile_only=True)
+    for cache in untouched:
+        assert not cache.payload.any() and not cache.scales.any()
+    kernel = _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel
+    variants = kernel.device_caches[torch.cuda.current_device()][0]
+    warmed = len(variants)
     got, got_caches = run(True)
+    assert len(variants) == warmed
     assert got[2].dtype == torch.float8_e4m3fn
     assert torch.equal(
         got[2].view(torch.uint8), ref[2].to(torch.float8_e4m3fn).view(torch.uint8)
