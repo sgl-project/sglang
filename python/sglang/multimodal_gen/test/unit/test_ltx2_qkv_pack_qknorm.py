@@ -262,7 +262,8 @@ def test_ltx2_post_load_weights_packs_all_block_attentions():
 
 @requires_sm90
 @torch.no_grad()
-def test_sm90_dense_fa3_can_capture_and_cudagraph_replay_exact():
+@pytest.mark.parametrize("kv_tokens", [128, 80], ids=["self", "cross"])
+def test_sm90_dense_fa3_capture_replays_new_inputs(kv_tokens):
     from sglang.multimodal_gen.runtime.layers.attention.backends import (
         flash_attn as _fa_mod,
     )
@@ -292,35 +293,29 @@ def test_sm90_dense_fa3_can_capture_and_cudagraph_replay_exact():
     assert _fa_mod.fa_ver == 3
 
     q = torch.randn(2, 128, 32, 128, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(2, 128, 32, 128, device="cuda", dtype=torch.bfloat16)
-    v = torch.randn(2, 128, 32, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(2, kv_tokens, 32, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    inputs = (q, k, v)
 
     with set_forward_context(current_timestep=0, attn_metadata=None):
-        # Dense unmasked opt-in captures on SM90 FA3
-        assert _can_capture_dense_attention(attn, (q, k, v), {}) is True
-        # Masked / varlen / opt-out must still break cleanly
-        mask = torch.ones(2, 128, device="cuda", dtype=torch.bool)
-        assert (
-            _can_capture_dense_attention(attn, (q, k, v), {"attn_mask": mask}) is False
-        )
-        assert (
-            _can_capture_dense_attention(attn, (q, k, v), {"seq_lens": [64, 128]})
-            is False
-        )
+        assert _can_capture_dense_attention(attn, inputs, {})
+        mask = torch.ones(2, kv_tokens, device="cuda", dtype=torch.bool)
+        for kwargs in ({"attn_mask": mask}, {"seq_lens": [64, 128]}):
+            assert not _can_capture_dense_attention(attn, inputs, kwargs)
         attn.capture_dense_attention = False
-        assert _can_capture_dense_attention(attn, (q, k, v), {}) is False
+        assert not _can_capture_dense_attention(attn, inputs, {})
         attn.capture_dense_attention = True
 
-        # Bit-exact CUDAGraph capture & replay for both self-attn and cross-attn shapes
-        ref = attn.attn_impl.forward(q, k, v)
-        q_buf, k_buf, v_buf = q.clone(), k.clone(), v.clone()
-        g = torch.cuda.CUDAGraph()
+        forward = attn.attn_impl.forward
+        before = forward(*inputs)
+        graph = torch.cuda.CUDAGraph()
         torch.cuda.synchronize()
-        with torch.cuda.graph(g):
-            g_out = attn.attn_impl.forward(q_buf, k_buf, v_buf)
-        q_buf.copy_(q)
-        k_buf.copy_(k)
-        v_buf.copy_(v)
-        g.replay()
+        with torch.cuda.graph(graph):
+            output = forward(*inputs)
+        for buf in inputs:
+            buf.normal_()
+        expected = forward(*inputs)
+        assert not torch.equal(before, expected)
+        graph.replay()
         torch.cuda.synchronize()
-        assert torch.equal(g_out, ref)
+        assert torch.equal(output, expected)
