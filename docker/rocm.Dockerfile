@@ -21,10 +21,11 @@
 #   GPU_ARCH=gfx1250-rocm1000 carries the gfx1250 bring-up onto that same GA
 #   wheel channel. The gfx1250 workarounds key off GPU_ARCH_LIST=gfx1250 rather
 #   than the flavor name.
-#   GPU_ARCH=*-rocm1010 is ROCm 10.1 + torch 2.12 off the same channel, and
-#   keeps the SDK's Triton instead of building one.
+#   GPU_ARCH=*-rocm1010 is ROCm 10.1 + torch 2.12 off the same channel.
+#   gfx950-rocm1000 and both gfx1250 flavors build Triton from source.
 #   GPU_ARCH=gfx1250-rocm1010 also replaces the SDK's RCCL with a newer build
-#   from rocm-systems; see BUILD_RCCL.
+#   from rocm-systems (see BUILD_RCCL), and its ROCr and rocprofiler-sdk with
+#   patched builds (see BUILD_ROCPROFILER).
 
 # Usage (to build SGLang ROCm + Mori docker image):
 # remove --build-arg NIC_BACKEND=ainic since new MoRI JIT will do NIC auto detection on target
@@ -41,6 +42,11 @@
 # Set ENABLE_NIXL=0 to skip NIXL.
 # At runtime use --disaggregation-transfer-backend nixl (env is wired via /etc/bash.bashrc).
 #   docker build --build-arg SGL_BRANCH=v0.5.17 --build-arg GPU_ARCH=gfx950-rocm720 -t v0.5.17-rocm720-mi35x -f rocm.Dockerfile .
+
+# Usage (to build SGLang ROCm + uTLX docker image, for sglang's TLX kernels):
+# Off by default. BUILD_UTLX=1 builds it on gfx950-rocm1000 and gfx1250-rocm1010,
+# and fails on every other flavor.
+#   docker build --build-arg SGL_BRANCH=v0.5.17 --build-arg GPU_ARCH=gfx950-rocm1000 --build-arg BUILD_UTLX=1 -t v0.5.17-rocm10-mi35x -f rocm.Dockerfile .
 
 # Default base images
 ARG BASE_IMAGE_942="rocm/sgl-dev:rocm7-vllm-20250904"
@@ -59,6 +65,7 @@ ARG BASE_IMAGE_ROCM1000="ubuntu:24.04"
 
 # This is necessary for scope purpose
 ARG GPU_ARCH=gfx950
+ARG BUILD_UTLX=0
 
 # ===============================
 # Base image 942 with rocm700 and args
@@ -68,7 +75,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="285579b6211b0da30f35b91a890c29c823597cd1"
+ENV AITER_COMMIT_DEFAULT="a889e06685e7ecb13cb1d57d416f6f2dd1d34652"
 
 # The 20250904 dev image retains an expired CI-only apt repository.
 # Keep its installed SDK; drop only the retired source that now returns 404.
@@ -83,6 +90,9 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
+# Held at the pre-581579ab5 pin: the FlyDSL MoE/MegaMoE AOT replay added
+# between these commits reaches the HIP runtime on this torch 2.9 base and
+# fails in `docker build`, which has no GPU. Bump once that is fixed upstream.
 ENV AITER_COMMIT_DEFAULT="285579b6211b0da30f35b91a890c29c823597cd1"
 ENV TRITON_COMMIT_DEFAULT="42270451990532c67e69d753fbd026f28fcc4840"
 
@@ -94,7 +104,7 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="285579b6211b0da30f35b91a890c29c823597cd1"
+ENV AITER_COMMIT_DEFAULT="a889e06685e7ecb13cb1d57d416f6f2dd1d34652"
 # Pin the ROCm torch stack for every pip invocation in this flavor. The file is
 # filled in after the torch 2.11 upgrade below; it must already exist (empty is
 # valid) because pip reads PIP_CONSTRAINT from the first pip call onwards.
@@ -118,7 +128,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="285579b6211b0da30f35b91a890c29c823597cd1"
+ENV AITER_COMMIT_DEFAULT="a889e06685e7ecb13cb1d57d416f6f2dd1d34652"
 
 # The 20250904 dev image retains an expired CI-only apt repository.
 # Keep its installed SDK; drop only the retired source that now returns 404.
@@ -133,6 +143,9 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
+# Held at the pre-581579ab5 pin: the FlyDSL MoE/MegaMoE AOT replay added
+# between these commits reaches the HIP runtime on this torch 2.9 base and
+# fails in `docker build`, which has no GPU. Bump once that is fixed upstream.
 ENV AITER_COMMIT_DEFAULT="285579b6211b0da30f35b91a890c29c823597cd1"
 ENV TRITON_COMMIT_DEFAULT="42270451990532c67e69d753fbd026f28fcc4840"
 
@@ -144,7 +157,7 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="285579b6211b0da30f35b91a890c29c823597cd1"
+ENV AITER_COMMIT_DEFAULT="a889e06685e7ecb13cb1d57d416f6f2dd1d34652"
 # Pin the ROCm torch stack for every pip invocation in this flavor. The file is
 # filled in after the torch 2.11 upgrade below; it must already exist (empty is
 # valid) because pip reads PIP_CONSTRAINT from the first pip call onwards.
@@ -187,6 +200,13 @@ ARG ROCM1000_TORCH_VERSION="2.11.0"
 ARG ROCM1000_TORCHVISION_VERSION="0.26.0"
 ARG ROCM1000_TORCHAUDIO_VERSION="2.11.0"
 ARG ROCM1000_TRITON_VERSION="3.8.0+git4cff872c"
+# torch 2.11.0+rocm10.0.0 pins triton==3.8.0+git4cff872c, which lacks
+# triton-lang/triton#11256 (ROCm/triton#963): a masked async buffer load to
+# LDS never writes its `other` value, so masked lanes read stale LDS. On gfx950
+# this turns AITER's Triton gemm_afp4wfp4 output into NaNs (ROCm/aiter#7595).
+# Replace it with AMD's 3.8.0 build for the same SDK that contains the fix, and
+# point torch's pin at it. Leave empty to keep the SDK's Triton.
+ARG ROCM1000_TRITON_OVERRIDE_VERSION="3.8.0+git669b31ac"
 
 ARG ROCM1010_SDK_VERSION="10.1.0"
 ARG ROCM1010_TORCH_VERSION="2.12.0"
@@ -233,11 +253,12 @@ RUN set -eux; \
       rocm1000) \
         sdk="${ROCM1000_SDK_VERSION}"; torch="${ROCM1000_TORCH_VERSION}"; \
         vision="${ROCM1000_TORCHVISION_VERSION}"; audio="${ROCM1000_TORCHAUDIO_VERSION}"; \
-        triton="${ROCM1000_TRITON_VERSION}" ;; \
+        triton="${ROCM1000_TRITON_VERSION}"; \
+        triton_override="${ROCM1000_TRITON_OVERRIDE_VERSION}" ;; \
       rocm1010) \
         sdk="${ROCM1010_SDK_VERSION}"; torch="${ROCM1010_TORCH_VERSION}"; \
         vision="${ROCM1010_TORCHVISION_VERSION}"; audio="${ROCM1010_TORCHAUDIO_VERSION}"; \
-        triton="${ROCM1010_TRITON_VERSION}" ;; \
+        triton="${ROCM1010_TRITON_VERSION}"; triton_override="" ;; \
       *) echo "No pinned ROCm stack for GPU_ARCH=${GPU_ARCH}"; exit 1 ;; \
     esac; \
     python3 -m pip install --no-cache-dir \
@@ -272,7 +293,12 @@ RUN set -eux; \
           exit 1; \
         fi; \
       done; \
-    done
+    done; \
+    if [ -n "${triton_override}" ]; then \
+      python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
+          --index-url ${ROCM_INDEX_URL} "triton==${triton_override}.rocm${sdk}"; \
+      python3 -c "import pathlib,re,importlib.metadata as m; p=pathlib.Path(m.distribution('torch')._path)/'METADATA'; v=m.version('triton'); assert v=='${triton_override}.rocm${sdk}', v; t,n=re.subn(r'^Requires-Dist: triton==[^\s;]+', 'Requires-Dist: triton=='+v, p.read_text(), count=1, flags=re.M); assert n==1, n; p.write_text(t); print('[Triton] torch now requires triton', v)"; \
+    fi
 
 RUN rocm-sdk init && rocm-sdk targets
 
@@ -321,7 +347,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="285579b6211b0da30f35b91a890c29c823597cd1"
+ENV AITER_COMMIT_DEFAULT="a889e06685e7ecb13cb1d57d416f6f2dd1d34652"
 # Same reasoning as the rocm724 stages: keep pip from resolving the image's
 # ROCm torch away to a PyPI CUDA build. Populated after the stack is in place.
 ENV PIP_CONSTRAINT="/etc/sglang/constraints/torch-rocm.txt"
@@ -331,11 +357,16 @@ RUN mkdir -p /etc/sglang/constraints && : > /etc/sglang/constraints/torch-rocm.t
 # Base image 950 with ROCm 10.0.0 and args (Python 3.12 + torch 2.11)
 FROM $BASE_IMAGE_950_ROCM1000 AS gfx950-rocm1000
 ENV BUILD_VLLM="0"
-ENV BUILD_TRITON="0"
+# Unlike the gfx942 image, this one replaces the Triton wheel from rocm1000-base.
+ENV BUILD_TRITON="1"
+# Triton v3.9.0, built from source below. It already contains
+# triton-lang/triton#11256, the masked LDS load fix that
+# ROCM1000_TRITON_OVERRIDE_VERSION gets from ROCm/triton#963.
+ENV TRITON_COMMIT_DEFAULT="b7ddcf86c095de79527ba3098503e73158bb94bd"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="285579b6211b0da30f35b91a890c29c823597cd1"
+ENV AITER_COMMIT_DEFAULT="a889e06685e7ecb13cb1d57d416f6f2dd1d34652"
 ENV PIP_CONSTRAINT="/etc/sglang/constraints/torch-rocm.txt"
 RUN mkdir -p /etc/sglang/constraints && : > /etc/sglang/constraints/torch-rocm.txt
 
@@ -352,10 +383,14 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-# gfx1250 is promoted to its own AITER pin here, ahead of the gfx942/gfx950
-# shared pin. Validated by the manual gfx1250 AITER Scout #173 A/B (no automated
-# gfx1250 Scout): gpt-oss, Flux.2, Wan2.2 and Kimi-K2 all NO_NEW_REGRESSION.
-ENV AITER_COMMIT_DEFAULT="26f4f1fb2de14d122c71f5fed7afb97a5c97cade"
+# gfx1250 keeps its own AITER pin here, separate from the gfx942/gfx950
+# shared pin. Validated by a manual gfx1250 AITER Scout A/B (no automated gfx1250
+# Scout) against the previous pin 58b435276: gpt-oss-120B TP1, Kimi-K2 TP8,
+# Flux.2 and Wan2.2 all NO_NEW_REGRESSION. This pin closes the remaining
+# sglang#47562 requests: ROCm/aiter#6337 (unified attention restructure) and
+# ROCm/aiter#9200 (FlyDSL gfx1250 SwiGLU epilogue fused into the BF16/FP16 TDM
+# GEMM, which Flux.2 exercises).
+ENV AITER_COMMIT_DEFAULT="e279372e3fbc85aec5c56224e53faf5168d0bb5e"
 # The upstream Triton the gfx1250 bring-up was validated against, carried over
 # from the ROCm 7.14 flavor this image replaced. Built from source below.
 ENV TRITON_COMMIT_DEFAULT="76940ad348795521b3dc9f6c79acd7309ff924e3"
@@ -366,23 +401,24 @@ RUN mkdir -p /etc/sglang/constraints && : > /etc/sglang/constraints/torch-rocm.t
 # Base image 1250 with ROCm 10.1.0 and args (Python 3.12 + torch 2.12)
 FROM $BASE_IMAGE_1250_ROCM1010 AS gfx1250-rocm1010
 ENV BUILD_VLLM="0"
-# Keep the Triton that comes with the SDK. The rocm1000 flavor builds a newer
-# Triton from source, and that one no longer has block pointers or
-# triton_kernels (triton-lang/triton#10833), which sglang still uses.
 ENV BUILD_TRITON="1"
-ENV TRITON_COMMIT_DEFAULT="76940ad348795521b3dc9f6c79acd7309ff924e3"
-# triton-lang/triton#10833 removed block pointers, which sglang's FLA kernels
-# (fla/, used by Qwen3-Next, MiniMax and Kimi Linear) still call. The revert is
-# pure Python: #9668 had already moved block pointers out of C++/MLIR.
-ENV TRITON_REVERT_COMMITS_DEFAULT="9debefe44117a44c274b05033cfe9e4858883b86"
+# Triton v3.9.0. No revert of triton-lang/triton#10833 needed: sglang#45470
+# restores block pointers for the FLA kernels.
+ENV TRITON_COMMIT_DEFAULT="b7ddcf86c095de79527ba3098503e73158bb94bd"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="26f4f1fb2de14d122c71f5fed7afb97a5c97cade"
+ENV AITER_COMMIT_DEFAULT="e279372e3fbc85aec5c56224e53faf5168d0bb5e"
 ENV BUILD_RCCL="1"
-# Head of ROCm/rocm-systems#14254: develop plus a fix for a hang in the first
-# all-reduce on gfx1250. Not merged yet; move to develop once it is.
-ENV RCCL_COMMIT_DEFAULT="1c0ab425abda9d1fd80fa977c253556b14eb140b"
+# rocm-systems develop. The fix for the hang in the first all-reduce on gfx1250
+# (ROCm/rocm-systems#14254) has landed on the mainline, so pin develop instead
+# of the PR branch.
+ENV RCCL_COMMIT_DEFAULT="d2e0de357464cd34cabaea859b71c10da88e7ae9"
+# torch.profiler hangs on TP workloads in the queue interposition of the 10.1
+# rocprofiler-sdk ("Async signal handler still waiting on signal"). The fix
+# (ROCm/rocm-systems#9984) needs ROCr's hsa_amd_signal_wait_any fix (#8564), and
+# 10.1 has neither.
+ENV BUILD_ROCPROFILER="1"
 # hipBLASLt 10.1 looks for TensileLibrary_lazy_gfx1250.dat directly under
 # library/, not library/<arch>/, and every GEMM fails without this.
 ENV HIPBLASLT_TENSILE_LIBPATH="/opt/venv/lib/python3.12/site-packages/_rocm_sdk_libraries/lib/hipblaslt/library/gfx1250"
@@ -414,6 +450,17 @@ ENV PYTORCH_ROCM_ARCH="gfx942;gfx950;gfx1250"
 ENV PIP_CONSTRAINT="/etc/sglang/constraints/torch-rocm.txt"
 RUN mkdir -p /etc/sglang/constraints && touch "$PIP_CONSTRAINT"
 
+# uTLX (see the uTLX step), off by default and only on gfx950-rocm1000 and
+# gfx1250-rocm1010; checked here, not at the end of the build.
+ARG BUILD_UTLX
+ENV BUILD_UTLX="${BUILD_UTLX}"
+RUN if [ "${BUILD_UTLX}" = "1" ]; then \
+        case "${GPU_ARCH}" in \
+          gfx950-rocm1000|gfx1250-rocm1010) ;; \
+          *) echo "[uTLX] BUILD_UTLX=1 is not supported for GPU_ARCH=${GPU_ARCH}"; exit 1 ;; \
+        esac; \
+    fi
+
 # ROCm 7 Triton: the legacy dev base also needs this upgrade. Both wheels are the same
 # upstream revision, triton-lang/triton@89002410. AITER only requires
 # triton>=3.6.0 and treats the base image as the owner of the version, so the
@@ -429,7 +476,6 @@ ARG TORCH_ROCM_INDEX_URL="https://download.pytorch.org/whl/rocm7.2"
 ARG TORCH_ROCM_VERSION="2.11.0+rocm7.2"
 ARG TORCHVISION_ROCM_VERSION="0.26.0+rocm7.2"
 ARG TORCHAUDIO_ROCM_VERSION="2.11.0+rocm7.2"
-
 
 ARG LLVM_REPO="https://github.com/jrbyrnes/llvm-project.git"
 ARG LLVM_BRANCH="MainOpSelV2"
@@ -583,12 +629,11 @@ RUN if [ "$BUILD_LLVM" = "1" ]; then \
 
 # -----------------------
 ARG MOONCAKE_REPO="https://github.com/kvcache-ai/Mooncake.git"
-ARG MOONCAKE_COMMIT="78566d459c140956fd15606e102132b1acc83eec"
+ARG MOONCAKE_COMMIT="748af1a53dba2d57c110de0e7feb5613ddb8835b"
 
 # Build Mooncake
-ENV PATH=$PATH:/usr/local/go/bin
-
 RUN if [ "$BUILD_MOONCAKE" = "1" ]; then \
+     export PATH=$PATH:/usr/local/go/bin && \
      apt update && apt install -y zip unzip wget && \
      apt install -y gcc make libtool autoconf  librdmacm-dev rdmacm-utils infiniband-diags ibverbs-utils perftest ethtool  libibverbs-dev rdma-core && \
      apt install -y openssh-server openmpi-bin openmpi-common libopenmpi-dev && \
@@ -609,14 +654,15 @@ RUN if [ "$BUILD_MOONCAKE" = "1" ]; then \
     fi
 
 FROM dependencies-base AS builder-tilelang
+# v0.1.14, the first release with tile-ai/tilelang#2919: v0.1.12's HIP stub gave extensions loaded
+# after `import tilelang` device properties in the pre-ROCm-6 layout (wrong warp size in AITER launches).
 ARG TILELANG_REPO="https://github.com/tile-ai/tilelang.git"
-ARG TILELANG_COMMIT="a55a82302bf7f3c5af635b5c9146f728185cc900"
+ARG TILELANG_COMMIT="7e3bbf3703e769479757eb7ecec2f2626f3cd0a8"
 
 # -----------------------
 # TileLang
 ENV DEBIAN_FRONTEND=noninteractive
 ENV LIBGL_ALWAYS_INDIRECT=1
-RUN echo "LC_ALL=en_US.UTF-8" >> /etc/environment
 
 RUN /bin/bash -lc 'set -euo pipefail; \
   echo "[TileLang] Building TileLang for ${GPU_ARCH}"; \
@@ -631,9 +677,7 @@ RUN /bin/bash -lc 'set -euo pipefail; \
   && rm -rf /var/lib/apt/lists/*; \
   \
   # Prefer the container venv
-  VENV_PY="/opt/venv/bin/python"; \
   VENV_PIP="/opt/venv/bin/pip"; \
-  if [ ! -x "$VENV_PY" ]; then VENV_PY="python3"; fi; \
   if [ ! -x "$VENV_PIP" ]; then VENV_PIP="pip3"; fi; \
   \
   # Build GoogleTest static libs (Ubuntu package ships sources only)
@@ -646,37 +690,37 @@ RUN /bin/bash -lc 'set -euo pipefail; \
   # 4.3.4: cmake 4.4's gtest_discover_tests breaks the (pinned) MoRI build with a
   # JSON parse error. This image is rebuilt daily, so pin the exact version for
   # reproducible builds rather than letting cmake drift.
-  "$VENV_PIP" install --upgrade "setuptools>=77.0.3,<80" wheel "cmake==4.3.4" ninja scikit-build-core && \
-  "$VENV_PIP" cache purge || true; \
+  "$VENV_PIP" install --no-cache-dir --upgrade "setuptools>=77.0.3,<80" wheel "cmake==4.3.4" ninja scikit-build-core; \
   \
-  # TVM Python bits need Cython + z3 before configure.
+  # TVM/TileLang build needs Cython>=3.1, patchelf, and z3 before configure.
+  # Pin apache-tvm-ffi==0.1.11: within TileLang v0.1.14's range (>=0.1.11,<0.1.13),
+  # preserves the ROCm DLPack fix, and provides extra_lib_paths for xgrammar>=0.2.8.
   # Pin z3-solver==4.15.4.0: 4.15.4.0 has a manylinux wheel; 4.15.5.0 has no wheel and builds from source (fails: C++20 <format> needs GCC 14+, image has GCC 11).
-  "$VENV_PIP" install --no-cache-dir "cython>=0.29.36,<3.0" "apache-tvm-ffi @ git+https://github.com/apache/tvm-ffi.git@37d0485b2058885bf4e7a486f7d7b2174a8ac1ce" "z3-solver==4.15.4.0"; \
+  "$VENV_PIP" install --no-cache-dir "cython>=3.1.0" "patchelf>=0.17.2" "apache-tvm-ffi==0.1.11" "z3-solver==4.15.4.0"; \
   \
   # Clone + pin TileLang (bundled TVM), then build
-  git clone --recursive "${TILELANG_REPO}" /opt/tilelang && \
-  cd /opt/tilelang && \
-  git fetch --depth=1 origin "${TILELANG_COMMIT}" || true && \
-  git checkout -f "${TILELANG_COMMIT}" && \
-  git submodule update --init --recursive && \
+  git clone --recursive "${TILELANG_REPO}" /opt/tilelang; \
+  cd /opt/tilelang; \
+  if ! git cat-file -e "${TILELANG_COMMIT}^{commit}" 2>/dev/null; then \
+    git fetch origin "${TILELANG_COMMIT}"; \
+  fi; \
+  git checkout -f "${TILELANG_COMMIT}"; \
+  git submodule update --init --recursive; \
   if [ "${GPU_ARCH_LIST}" = "gfx1250" ]; then \
     export ROCM_PATH=${ROCM_HOME}; \
   else \
     export ROCM_PATH=/opt/rocm; \
   fi; \
-  export CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=ON -DROCM_PATH=${ROCM_PATH} -DSKBUILD_SABI_VERSION= ${CMAKE_ARGS:-}" && \
-  "$VENV_PIP" wheel . -v --no-build-isolation --no-deps -w /wheels; \
-  if [ -f pyproject.toml ]; then sed -i "/^[[:space:]]*\"torch/d" pyproject.toml || true; fi; \
-  "$VENV_PIP" cache purge || true; \
-  "$VENV_PIP" wheel --no-deps -w /wheels "apache-tvm-ffi @ git+https://github.com/apache/tvm-ffi.git@37d0485b2058885bf4e7a486f7d7b2174a8ac1ce"'
-
+  export CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=ON -DROCM_PATH=${ROCM_PATH} -DSKBUILD_SABI_VERSION= ${CMAKE_ARGS:-}"; \
+  "$VENV_PIP" wheel . -v --no-build-isolation --no-deps -w /wheels'
 
 FROM dependencies-base AS builder-fht
 ARG FHT_REPO="https://github.com/jeffdaily/fast-hadamard-transform.git"
 ARG FHT_BRANCH="rocm"
 ARG FHT_COMMIT="46efb7d776d38638fc39f3c803eaee3dd7016bd1"
 
-RUN git clone --branch "${FHT_BRANCH}" "${FHT_REPO}" fast-hadamard-transform \
+RUN pip install --no-cache-dir "setuptools>=77.0.3,<80" wheel ninja packaging \
+    && git clone --branch "${FHT_BRANCH}" "${FHT_REPO}" fast-hadamard-transform \
     && cd fast-hadamard-transform && git checkout -f "${FHT_COMMIT}" \
     && FAST_HADAMARD_TRANSFORM_FORCE_BUILD=TRUE PYTORCH_ROCM_ARCH=${GPU_ARCH_LIST} pip wheel --no-deps --no-build-isolation . -w /wheels
 
@@ -684,6 +728,7 @@ RUN git clone --branch "${FHT_BRANCH}" "${FHT_REPO}" fast-hadamard-transform \
 FROM dependencies-base AS dependencies
 ENV DEBIAN_FRONTEND=noninteractive
 ENV LIBGL_ALWAYS_INDIRECT=1
+RUN echo "LC_ALL=en_US.UTF-8" >> /etc/environment
 RUN apt-get update \
     && protobuf_runtime=$(apt-cache depends libprotobuf-dev | sed -n 's/.*Depends: \(libprotobuf[0-9][^ ]*\).*/\1/p' | head -n1) \
     && test -n "$protobuf_runtime" \
@@ -692,7 +737,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=bind,from=builder-tilelang,source=/wheels,target=/wheels \
     pip install --no-cache-dir --no-deps /wheels/*.whl \
-    && pip install --no-cache-dir "z3-solver==4.15.4.0" "setuptools>=77.0.3,<80" "cmake==4.3.4" ninja scikit-build-core
+    && pip install --no-cache-dir "apache-tvm-ffi==0.1.11" "z3-solver==4.15.4.0" ml-dtypes \
+        "setuptools>=77.0.3,<80" "cmake==4.3.4" ninja scikit-build-core
 RUN --mount=type=bind,from=builder-fht,source=/wheels,target=/wheels \
     pip install --no-cache-dir --no-deps /wheels/*.whl
 
@@ -704,14 +750,19 @@ RUN python3 -m pip install --no-cache-dir \
     tabulate
 
 # -----------------------
+# NIXL (upstream ai-dynamo/nixl) — KV transfer backend for prefill/decode disaggregation.
+# Built from source for ROCm; needs UCX built --with-rocm (built here from openucx).
+# Enabled by default; disable with --build-arg ENABLE_NIXL=0.
 ARG ENABLE_NIXL=1
 ARG UCX_REPO="https://github.com/openucx/ucx.git"
-ARG UCX_BRANCH="v1.19.x"
+# UCX master: ROCm PD needs openucx/ucx#12150, #12178 and #12228, none in a UCX release yet.
+ARG UCX_COMMIT="929abbbae5f925189282c9147949e6bb77c02914"
+# Optional: build this UCX branch or tag instead of UCX_COMMIT.
+ARG UCX_BRANCH=""
 ARG NIXL_REPO="https://github.com/ai-dynamo/nixl.git"
-ARG NIXL_COMMIT="c28061f9782e099f975bcc79198b7b5a1a36cc40"
+# NIXL main: needs ai-dynamo/nixl#2371 (ROCM_IPC_MIN_ZCOPY=0, XGMI for GPU RMA); not in v1.5.2.
+ARG NIXL_COMMIT="c656976fcd6d3b10e34ecae01bfbc399b275f574"
 
-# NIXL — upstream ai-dynamo/nixl KV transfer backend for PD disaggregation on ROCm.
-# Builds UCX (--with-rocm) + nixl from source by default; skip with ENABLE_NIXL=0.
 # --no-build-isolation reuses the image's ROCm torch (nixl pins torch==2.11.* as a build dep,
 # which would otherwise pull a multi-GB CUDA torch); --no-deps keeps CUDA runtime deps out.
 # wheel_variant=rocm names the pkg nixl_rocm, so symlink `nixl` since SGLang imports plain nixl.
@@ -738,7 +789,12 @@ RUN /bin/bash -lc 'set -euo pipefail; \
     case "${GPU_ARCH}" in *-rocm724|*-rocm1000) apt-get remove -y libabsl-dev ;; esac; \
   fi; \
   pip install --no-cache-dir meson ninja pybind11 meson-python patchelf pyyaml; \
-  git clone --depth=1 -b "${UCX_BRANCH}" "${UCX_REPO}" /sgl-workspace/ucx; \
+  if [ -n "${UCX_BRANCH}" ]; then \
+    git clone --depth=1 -b "${UCX_BRANCH}" "${UCX_REPO}" /sgl-workspace/ucx; \
+  else \
+    git clone "${UCX_REPO}" /sgl-workspace/ucx; \
+    git -C /sgl-workspace/ucx checkout -f "${UCX_COMMIT}"; \
+  fi; \
   cd /sgl-workspace/ucx && ./autogen.sh && mkdir build && cd build && \
   ../configure --prefix=/opt/ucx --enable-shared --disable-static --disable-doxygen-doc \
       --enable-optimizations --enable-devel-headers \
@@ -761,7 +817,6 @@ RUN /bin/bash -lc 'set -euo pipefail; \
 # -----------------------
 ARG RCCL_REPO="https://github.com/ROCm/rocm-systems.git"
 ARG RCCL_COMMIT=""
-ARG RCCL_COMMIT_DEFAULT=""
 ENV RCCL_COMMIT="${RCCL_COMMIT:-${RCCL_COMMIT_DEFAULT}}"
 
 # RCCL (BUILD_RCCL=1 stages only): build RCCL from rocm-systems and overwrite
@@ -798,23 +853,80 @@ RUN if [ "${BUILD_RCCL:-0}" = "1" ]; then \
         python3 -c "import ctypes, torch; v = ctypes.c_int(); ctypes.CDLL('librccl.so.1').ncclGetVersion(ctypes.byref(v)); maps = sorted({l.split()[-1] for l in open('/proc/self/maps') if 'librccl' in l}); print('[RCCL] ncclGetVersion', v.value, maps); assert len(maps) == 1, maps"; \
     fi
 
-# Pinned ROCm 7 wheels and custom gfx1250 Triton enter the dependency image.
+ARG ROCPROFILER_REPO="https://github.com/ROCm/rocm-systems.git"
+# Cherry-picked in order onto the rocm-systems commit the SDK was built from:
+# ROCr #8564, then rocprofiler-sdk #9984 and #12957.
+ARG ROCPROFILER_CHERRY_PICKS="80696bf14d3ce2acf4fa5480488be4b6dba8d73c 6cdcc6a08813ca7940f0ba5b5fb48ae70116b712 93bd837e4d641b8243491331e25df2ff6f61c371"
+
+# -----------------------
+# ROCr + rocprofiler-sdk (BUILD_ROCPROFILER=1 stages only): rebuild both from
+# the rocm-systems commit the SDK was built from (TheRock manifest) with
+# ROCPROFILER_CHERRY_PICKS applied, and overwrite the SDK's libhsa-runtime64.so.1
+# and librocprofiler-sdk.so.1. ROCr links against the SDK's own sysdeps (elf,
+# drm, numa), and both files keep the stock RPATH, as in the RCCL block.
+RUN if [ "${BUILD_ROCPROFILER:-0}" = "1" ]; then \
+        set -eux; \
+        apt-get update; \
+        apt-get install -y --no-install-recommends xxd libdw-dev libelf-dev; \
+        rm -rf /var/lib/apt/lists/*; \
+        pip install --no-cache-dir patchelf; \
+        SP="$VIRTUAL_ENV/lib/python3.12/site-packages"; \
+        SYSDEPS="${ROCM_HOME}/lib/rocm_sysdeps"; \
+        PIN="$(python3 -c "import json; m = json.load(open('$SP/_rocm_sdk_core/share/therock/therock_manifest.json')); print(next(s['pin_sha'] for s in m['submodules'] if s['submodule_name'] == 'rocm-systems'))")"; \
+        echo "[ROCPROFILER] rocm-systems ${PIN} + ${ROCPROFILER_CHERRY_PICKS}"; \
+        mkdir -p /sgl-workspace/rocm-systems && cd /sgl-workspace/rocm-systems; \
+        git init -q; \
+        git remote add origin "${ROCPROFILER_REPO}"; \
+        git sparse-checkout init --cone; \
+        git sparse-checkout set projects/rocr-runtime projects/rocprofiler-sdk; \
+        git fetch --depth 1 --filter=blob:none origin "${PIN}"; \
+        git checkout -q FETCH_HEAD; \
+        # depth 2 also fetches the parent of each commit, which cherry-pick diffs against
+        for c in ${ROCPROFILER_CHERRY_PICKS}; do git fetch --depth 2 --filter=blob:none origin "$c"; done; \
+        git -c user.name=sglang -c user.email=sglang@localhost cherry-pick ${ROCPROFILER_CHERRY_PICKS}; \
+        git submodule update --init --depth 1 --jobs 8 -- $(git config --file .gitmodules --get-regexp path \
+            | awk '{print $2}' | grep '^projects/rocprofiler-sdk/external/' | grep -vE 'googletest|doxygen'); \
+        PKG_CONFIG_PATH="${SYSDEPS}/lib/pkgconfig" cmake -S projects/rocr-runtime -B /tmp/rocr-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${ROCM_HOME};${SYSDEPS}" \
+            -DLIBELF_INCLUDE_DIRS="${SYSDEPS}/include" -DLIBELF_LIBRARIES="${SYSDEPS}/lib/libelf.so"; \
+        cmake --build /tmp/rocr-build --parallel "$(nproc)"; \
+        cmake -S projects/rocprofiler-sdk -B /tmp/rocprofiler-sdk-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${ROCM_HOME}" -DROCPROFILER_BUILD_TESTS=OFF \
+            -DROCPROFILER_BUILD_SAMPLES=OFF -DROCPROFILER_BUILD_DOCS=OFF; \
+        cmake --build /tmp/rocprofiler-sdk-build --parallel "$(nproc)"; \
+        for spec in libhsa-runtime64:/tmp/rocr-build librocprofiler-sdk:/tmp/rocprofiler-sdk-build; do \
+            lib="${spec%%:*}"; build="${spec#*:}"; \
+            cp -L "$(find "$build" -name "$lib.so.1" -path '*/lib/*' | head -1)" "/tmp/$lib.so.1"; \
+            patchelf --force-rpath --set-rpath "$(patchelf --print-rpath "$SP/_rocm_sdk_core/lib/$lib.so.1")" "/tmp/$lib.so.1"; \
+            for d in "$SP/_rocm_sdk_core/lib" "$SP/_rocm_sdk_devel/lib"; do \
+                # _rocm_sdk_devel also ships $lib.so and $lib.so.1.<version> as hard links to the stock file
+                names="$(cd "$d" && ls "$lib".so*)"; \
+                rm -f "$d/$lib".so*; \
+                cp "/tmp/$lib.so.1" "$d/$lib.so.1"; \
+                for n in $names; do [ "$n" = "$lib.so.1" ] || ln -sf "$lib.so.1" "$d/$n"; done; \
+            done; \
+        done; \
+        cd / && rm -rf /sgl-workspace/rocm-systems /tmp/rocr-build /tmp/rocprofiler-sdk-build \
+            /tmp/libhsa-runtime64.so.1 /tmp/librocprofiler-sdk.so.1; \
+        python3 -c "import ctypes, torch; [ctypes.CDLL(n) for n in ('libhsa-runtime64.so.1', 'librocprofiler-sdk.so.1')]; maps = sorted({l.split()[-1] for l in open('/proc/self/maps') if 'libhsa-runtime64' in l or 'librocprofiler-sdk.so' in l}); print('[ROCPROFILER]', maps); assert len(maps) == 2, maps"; \
+    fi
+
+ARG TRITON_REPO=""
+ENV TRITON_REPO="${TRITON_REPO:-${TRITON_REPO_DEFAULT:-https://github.com/triton-lang/triton.git}}"
+ARG TRITON_COMMIT=""
+ENV TRITON_COMMIT="${TRITON_COMMIT:-${TRITON_COMMIT_DEFAULT}}"
+ARG TRITON_REVERT_COMMITS=""
+ENV TRITON_REVERT_COMMITS="${TRITON_REVERT_COMMITS:-${TRITON_REVERT_COMMITS_DEFAULT}}"
+
+# Pinned ROCm 7 wheels and custom ROCm 10 Triton enter the dependency image.
 # The legacy base's Triton 3.4 lacks required Gluon APIs; 3.7 also preserves
 # the bitwise mHC reduction contract tested by test_hc_boundary_hip.py.
 FROM dependencies AS builder-triton
-ARG TRITON_REPO="https://github.com/triton-lang/triton.git"
-ARG TRITON_COMMIT=""
-ARG TRITON_COMMIT_DEFAULT=""
-ENV TRITON_COMMIT="${TRITON_COMMIT:-${TRITON_COMMIT_DEFAULT}}"
-ARG TRITON_REVERT_COMMITS=""
-ARG TRITON_REVERT_COMMITS_DEFAULT=""
-ENV TRITON_REVERT_COMMITS="${TRITON_REVERT_COMMITS:-${TRITON_REVERT_COMMITS_DEFAULT}}"
-
 RUN mkdir -p /wheels
 RUN if [ "$BUILD_TRITON" = "1" ] || [ "$GPU_ARCH" = "gfx942" ] || [ "$GPU_ARCH" = "gfx950" ]; then \
         case "${GPU_ARCH}" in \
-          gfx1250-rocm1000|gfx1250-rocm1010) \
-            echo "[Triton] gfx1250: building ${TRITON_COMMIT} from source"; \
+          gfx950-rocm1000|gfx1250-rocm1000|gfx1250-rocm1010) \
+            echo "[Triton] building ${TRITON_COMMIT} from ${TRITON_REPO}"; \
             pip uninstall -y triton triton-rocm || true \
             && apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/* \
             && git clone ${TRITON_REPO} triton-custom \
@@ -828,9 +940,20 @@ RUN if [ "$BUILD_TRITON" = "1" ] || [ "$GPU_ARCH" = "gfx942" ] || [ "$GPU_ARCH" 
                  git -c user.email=build@sglang -c user.name=sglang-build \
                      commit -q -am "Revert $rev" || exit 1; \
                done \
+            && if [ "${BUILD_UTLX}" = "1" ]; then \
+                 # ROCm/triton#983, fetched because these flavors clone upstream
+                 # Triton; uncommitted so the version keeps TRITON_COMMIT's hash.
+                 git fetch -q https://github.com/ROCm/triton.git 89c3a46ba4908396313782443229eee3541a08f2 \
+                 && git cherry-pick --no-commit 89c3a46ba4908396313782443229eee3541a08f2 \
+                 && export TRITON_EXT_ENABLED=ON; \
+               fi \
             && pip install -r python/requirements.txt \
-            && pip wheel . --no-deps --no-build-isolation -w /wheels \
-            && if [ -d python/triton_kernels ]; then pip wheel ./python/triton_kernels --no-deps --no-build-isolation -w /wheels; fi; \
+            && if [ "${BUILD_UTLX}" = "1" ]; then \
+                 pip install -e . \
+                 && pip install -e python/triton_kernels --no-deps; \
+               else \
+                 pip wheel . ./python/triton_kernels --no-deps --no-build-isolation -w /wheels; \
+               fi; \
             ;; \
           gfx942|gfx950|*-rocm720|*-rocm724) \
             pip download --no-deps --dest /wheels --extra-index-url "${TRITON_INDEX_URL}" \
@@ -839,40 +962,50 @@ RUN if [ "$BUILD_TRITON" = "1" ] || [ "$GPU_ARCH" = "gfx942" ] || [ "$GPU_ARCH" 
         esac; \
     fi
 
-FROM dependencies AS dependencies-triton
-# Patch installed metadata directly; do not unpack a multi-GB torch wheel.
-# Both ROCm 7.2 flavors need the pinned Triton rather than torch's original pin.
-RUN python3 <<'PYTORCH'
-import importlib.metadata as metadata
-import os
-from pathlib import Path
-import re
-
-if os.environ["GPU_ARCH"].endswith(("-rocm720", "-rocm724")):
-    path = Path(metadata.distribution("torch")._path) / "METADATA"
-    text, count = re.subn(
-        r"^Requires-Dist: (?:triton|triton-rocm)==[^\s;]+",
-        "Requires-Dist: triton==" + os.environ["TRITON_VERSION"],
-        path.read_text(), count=1, flags=re.MULTILINE,
-    )
-    assert count == 1, "torch Triton dependency not found"
-    path.write_text(text)
-PYTORCH
+# Only the uTLX images need the editable Triton tree, headers and LLVM.
+FROM builder-triton AS triton-1
+FROM dependencies AS triton-0
 RUN --mount=type=bind,from=builder-triton,source=/wheels,target=/wheels \
     if [ "$BUILD_TRITON" = "1" ] || [ "$GPU_ARCH" = "gfx942" ] || [ "$GPU_ARCH" = "gfx950" ]; then \
         pip uninstall -y triton triton-rocm \
         && pip install --no-cache-dir --no-deps /wheels/*.whl; \
     fi
 
-# torch 2.11 still Requires-Dist: triton-rocm after the swap above.
-RUN case "${GPU_ARCH}" in *-rocm724|gfx1250-rocm1010) python3 -c "import pathlib,re,importlib.metadata as m; p=pathlib.Path(m.distribution('torch')._path)/'METADATA'; v=m.version('triton'); t,n=re.subn(r'^Requires-Dist: (?:triton|triton-rocm)==[^\s;]+', 'Requires-Dist: triton=='+v, p.read_text(), count=1, flags=re.M); assert n==1, n; p.write_text(t)" ;; esac
+FROM triton-${BUILD_UTLX} AS dependencies-triton
+# Match torch's dependency to the installed wheel or editable Triton before
+# resolving AITER and SGLang. Avoid repacking the multi-GB torch wheel.
+RUN python3 <<'PYTORCH'
+import importlib.metadata as metadata
+import os
+from pathlib import Path
+import re
 
+if os.environ["BUILD_TRITON"] == "1" or os.environ["GPU_ARCH"] in ("gfx942", "gfx950"):
+    import torch
+    version = metadata.version("triton")
+    kernels = metadata.version("triton-kernels")
+    assert torch.version.hip, torch.__version__
+    print("[Triton] ROCm Torch", torch.__version__, "Triton", version, "triton-kernels", kernels)
+    path = Path(metadata.distribution("torch")._path) / "METADATA"
+    text, count = re.subn(
+        r"^Requires-Dist: (?:triton|triton-rocm)==[^\s;]+",
+        "Requires-Dist: triton==" + version,
+        path.read_text(), count=1, flags=re.MULTILINE,
+    )
+    if count:
+        path.write_text(text)
+    elif os.environ["BUILD_TRITON"] == "1":
+        raise RuntimeError("torch Triton dependency not found")
+PYTORCH
 
 FROM dependencies-triton AS mori
 ARG ENABLE_MORI=0
 ARG NIC_BACKEND=none
+
 ARG MORI_REPO="https://github.com/ROCm/mori.git"
 ARG MORI_COMMIT="f39fa765e897c95995957d0518908cc982a88fc2"
+
+# AMD AINIC apt repo settings
 ARG AINIC_VERSION=1.117.5-a-38
 ARG UBUNTU_CODENAME=jammy
 
@@ -884,27 +1017,28 @@ RUN /bin/bash -lc 'set -euo pipefail; \
     exit 0; \
   fi; \
   echo "[MORI] Enabling MORI (NIC_BACKEND=${NIC_BACKEND})"; \
+  # Without Cython the build silently skips mori.cco.cco.
+  pip install --no-cache-dir "cython>=3.1.0" pybind11; \
   \
-  # Base deps for MORI build
+  # NIXL removes Abseil development files and can take gRPC headers with
+  # them. Restore the UMBP prerequisites before MoRI detects its features.
   apt-get update && apt-get install -y --no-install-recommends \
       build-essential \
       g++ \
       jq \
+      libgrpc++-dev libprotobuf-dev protobuf-compiler-grpc \
       libopenmpi-dev \
       libpci-dev \
       initramfs-tools \
   && rm -rf /var/lib/apt/lists/*; \
   \
-  # gfx1250 brought its own MORI build up against a wider set of RDMA, MPI and
-  # gRPC packages. Scoped to that arch so the CDNA images keep the package set
-  # they were released with.
+  # Keep the wider RDMA and MPI package set for gfx1250.
   if [ "${GPU_ARCH_LIST}" = "gfx1250" ]; then \
     apt-get update && apt-get install -y --no-install-recommends \
         libdrm-dev \
         librdmacm-dev rdmacm-utils infiniband-diags ibverbs-utils perftest ethtool \
         libibverbs-dev rdma-core \
         openssh-server openmpi-bin openmpi-common libopenmpi-dev \
-        libgrpc++-dev protobuf-compiler-grpc \
     && rm -rf /var/lib/apt/lists/*; \
   fi; \
   \
@@ -1004,14 +1138,10 @@ RUN /bin/bash -lc 'set -euo pipefail; \
   echo "export PYTHONPATH=/sgl-workspace/mori:\${PYTHONPATH}" >> /etc/bash.bashrc; \
   echo "[MORI] Done."'
 
-
 FROM mori AS aiter
 
 # -----------------------
 # AITER
-# Clear any inherited setuptools_scm override so AITER gets its own version
-# from AITER_COMMIT rather than SGLang's nightly version.
-
 ARG AITER_REPO="https://github.com/ROCm/aiter.git"
 ARG AITER_COMMIT=""
 ENV AITER_COMMIT="${AITER_COMMIT:-${AITER_COMMIT_DEFAULT}}"
@@ -1079,12 +1209,10 @@ if old in s:
     p.write_text(s.replace(old, new))
 PY
 
-
 # PyPI DLPack wheels link CUDA libraries on older Torch. Build for the actual
 # ROCm Torch, explicitly requesting HIP even when the builder has no GPUs.
 FROM dependencies AS builder-torch-dlpack
 ARG TORCH_C_DLPACK_VERSION="0.1.5"
-RUN pip install --no-cache-dir --no-deps "apache-tvm-ffi==0.1.10"
 RUN python3 <<'PYDLPACK'
 import os
 from pathlib import Path
@@ -1123,24 +1251,20 @@ with tempfile.TemporaryDirectory() as directory:
         env=env, check=True)
 PYDLPACK
 
-# Mount build toolchains; runtime gets a separate minimal toolchain below.
+# Editable SGLang sources JIT-build Rust extensions (including radix-tree).
+# Keep the source workspace's minimal toolchain, not sgl-router's build caches.
 FROM dependencies-base AS builder-rust
 ENV PATH="/root/.cargo/bin:${PATH}"
-RUN curl --proto '=https' --tlsv1.2 --retry 5 --retry-delay 3 --retry-all-errors -sSf https://sh.rustup.rs | sh -s -- -y
+RUN curl --proto '=https' --tlsv1.2 --retry 5 --retry-delay 3 --retry-all-errors -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain 1.92 \
+    && rustup component add clippy rustfmt
 
 FROM aiter AS sglang-build
 # -----------------------
 # Build SGLang
 ARG BUILD_TYPE=all
 
-# Set version for setuptools_scm if provided (for nightly builds). Only pass in the SGLang
-# pip install RUN so it does not affect AITER, sgl-model-gateway, TileLang, FHT, MORI, etc.
-ARG SETUPTOOLS_SCM_PRETEND_VERSION
-
-RUN pip install IPython \
-    && pip install orjson \
-    && pip install python-multipart \
-    && pip install pybind11
+RUN pip install --no-cache-dir IPython "meteorjson>=3.13.0,<4" python-multipart pybind11
 
 ENV PATH="/root/.cargo/bin:${PATH}"
 ENV CARGO_BUILD_JOBS=4
@@ -1173,35 +1297,36 @@ RUN --mount=type=bind,from=local_src,source=/src,target=/tmp/local_src if [ "$BR
     && rm -f pyproject.toml \
     && mv pyproject_rocm.toml pyproject.toml \
     && AMDGPU_TARGET=$GPU_ARCH_LIST python setup_rocm.py install
-# XGrammar needs FFI >= 0.1.10; newer FFI breaks this pinned TileLang's TVM.
+# Keep XGrammar on the FFI used to build TileLang and the DLPack addon.
 RUN pip list --format=freeze | grep -E '^(torch|triton)' > /tmp/constraints.txt \
-    && echo 'apache-tvm-ffi==0.1.10' >> /tmp/constraints.txt
+    && echo 'apache-tvm-ffi==0.1.11' >> /tmp/constraints.txt
 
-# srt_hip pins compressed-tensors==0.15.0, which requires torch<2.11 and so
-# cannot be satisfied on the ROCm 7.2.4/1000 torch 2.11 stack. The *_rocm724
-# extras carry a 0.16.0 pin instead; all other flavors keep the extras they used before.
+# Scope the nightly version override to SGLang, after AITER and Triton.
+ARG SETUPTOOLS_SCM_PRETEND_VERSION=""
 RUN --mount=type=bind,from=builder-rust,source=/root/.rustup,target=/root/.rustup,rw \
     --mount=type=bind,from=builder-rust,source=/root/.cargo,target=/root/.cargo,rw \
-    --mount=type=cache,id=sglang-cargo-${GPU_ARCH},sharing=locked,target=/tmp/sglang-cargo-target CARGO_TARGET_DIR=/tmp/sglang-cargo-target; export CARGO_TARGET_DIR; cd sglang \
+    --mount=type=cache,id=sglang-cargo-${GPU_ARCH},sharing=locked,target=/tmp/sglang-cargo-target \
+    export CARGO_TARGET_DIR=/tmp/sglang-cargo-target \
+    && cd sglang \
     && cp python/pyproject_other.toml python/pyproject.toml \
     && case "${GPU_ARCH}" in \
-         *-rocm1000) srt_extras="srt_hip_rocm724,diffusion_hip"; \
+         *-rocm1000) srt_extras="srt_hip_rocm724,diffusion_hip,fastokens"; \
                      all_extras="all_hip_rocm724" ; \
                      CONS="-c /tmp/constraints.txt" ; \
                      ;; \
-         *-rocm1010) srt_extras="srt_hip_rocm101,diffusion_hip"; \
+         *-rocm1010) srt_extras="srt_hip_rocm101,diffusion_hip,fastokens"; \
                      all_extras="all_hip_rocm101" ; \
                      CONS="-c /tmp/constraints.txt" ; \
                      ;; \
-         *-rocm724) srt_extras="srt_hip_rocm724,diffusion_hip"; \
+         *-rocm724) srt_extras="srt_hip_rocm724,diffusion_hip,fastokens"; \
                     all_extras="all_hip_rocm724" ; \
                     CONS="-c /tmp/constraints.txt" ; \
                     ;; \
-         *-rocm720) srt_extras="srt_hip,diffusion_hip"; \
+         *-rocm720) srt_extras="srt_hip,diffusion_hip,fastokens"; \
                     all_extras="all_hip" ; \
                     CONS="-c /tmp/constraints.txt" ; \
                     ;; \
-         *) srt_extras="srt_hip,diffusion_hip"; \
+         *) srt_extras="srt_hip,diffusion_hip,fastokens"; \
             all_extras="all_hip" ; \
             CONS="-c /tmp/constraints.txt" ; \
             echo 'diffusers==0.37.0' >> /tmp/constraints.txt ; \
@@ -1230,6 +1355,7 @@ RUN case "${GPU_ARCH}" in gfx942|gfx950) \
 RUN python -m pip cache purge
 
 RUN python3 -m pip check \
+    && python3 -c "import tilelang, xgrammar, fast_hadamard_transform; print(tilelang.__version__)" \
     && case "${GPU_ARCH##*-}" in \
       rocm724) expected_torch="2.11."; expected_audio="2.11."; expected_vision="0.26." ;; \
       rocm1000) expected_torch="2.11."; expected_audio="2.11."; expected_vision="0.26." ;; \
@@ -1247,32 +1373,27 @@ RUN find /sgl-workspace/sglang/python/sglang/srt/layers/quantization/configs/ \
          /sgl-workspace/sglang/python/sglang/srt/layers/moe/fused_moe_triton/configs/ \
          -type f -name '*MI300X*' | xargs -I {} sh -c 'vf_config=$(echo "$1" | sed "s/MI300X/MI300X_VF/"); cp "$1" "$vf_config"' -- {}
 
-FROM sglang-build AS builder-gateway
+FROM sglang-build AS builder-router
 RUN --mount=type=bind,from=builder-rust,source=/root/.rustup,target=/root/.rustup,rw \
     --mount=type=bind,from=builder-rust,source=/root/.cargo,target=/root/.cargo,rw \
-    --mount=type=cache,id=sglang-cargo-${GPU_ARCH},sharing=locked,target=/tmp/sglang-cargo-target unset SETUPTOOLS_SCM_PRETEND_VERSION; python3 -m pip install --no-cache-dir "maturin<1.14" \
-    && sed -i -E 's|^(smg-[a-zA-Z-]+)\s*=\s*"~1\.0\.0"|\1 = "=1.0.0"|' \
-           /sgl-workspace/sglang/sgl-model-gateway/Cargo.toml \
-    && grep -E '^smg-' /sgl-workspace/sglang/sgl-model-gateway/Cargo.toml \
-    && cd /sgl-workspace/sglang/sgl-model-gateway/bindings/python \
-    && ulimit -n 65536 && CARGO_TARGET_DIR=/tmp/sglang-cargo-target maturin build --release --features vendored-openssl --out /gateway-wheels
-
-# Editable SGLang sources JIT-build Rust extensions (including radix-tree).
-# Keep the source workspace's minimal toolchain, not gateway's build caches.
-FROM dependencies-base AS runtime-rust
-ENV PATH="/root/.cargo/bin:${PATH}"
-RUN curl --proto '=https' --tlsv1.2 --retry 5 --retry-delay 3 --retry-all-errors -sSf https://sh.rustup.rs \
-    | sh -s -- -y --profile minimal --default-toolchain 1.92 \
-    && rustup component add clippy rustfmt
+    --mount=type=cache,id=sgl-router-cargo-${GPU_ARCH},sharing=locked,target=/tmp/sgl-router-target \
+    cd /sgl-workspace/sglang/sgl-router \
+    && rustup toolchain install \
+    && CARGO_TARGET_DIR=/tmp/sgl-router-target cargo build --locked --release --bin sgl-router \
+    && install -m 0755 /tmp/sgl-router-target/release/sgl-router /usr/local/bin/sgl-router
 
 FROM sglang-build AS runtime
-COPY --from=runtime-rust /root/.rustup /root/.rustup
-COPY --from=runtime-rust /root/.cargo/bin /root/.cargo/bin
-RUN --mount=type=bind,from=builder-gateway,source=/gateway-wheels,target=/wheels \
-    pip install --no-cache-dir /wheels/*.whl
+COPY --from=builder-rust /root/.rustup /root/.rustup
+COPY --from=builder-rust /root/.cargo/bin /root/.cargo/bin
+COPY --from=builder-router /usr/local/bin/sgl-router /usr/local/bin/sgl-router
 
+# sgl-amd-mono: the AMD monokernel plugin (--enable-amd-monokernel). Pure Python
+# on top of AITER / FlyDSL; it registers its specs lazily, so it is inert unless a
+# server selects the backend. Installed on gfx950 images only (its kernels are
+# gfx950); disable with --build-arg ENABLE_SGL_AMD_MONO=0.
 ARG ENABLE_SGL_AMD_MONO=1
 ARG SGL_AMD_MONO_REPO="https://github.com/sgl-project/sgl-amd-mono.git"
+# empty: the commit pip installed through the monokernels_hip extra
 ARG SGL_AMD_MONO_COMMIT=""
 
 # -----------------------
@@ -1291,10 +1412,50 @@ RUN /bin/bash -lc 'set -euo pipefail; \
 assert any(e.name == \"sgl_amd_mono\" for e in entry_points(group=\"sglang.srt.plugins\")), \"sgl-amd-mono plugin not registered\""'
 
 # -----------------------
+# uTLX (standalone TLX) for sglang's TLX kernels, built with BUILD_UTLX=1 on
+# gfx950-rocm1000 and gfx1250-rocm1010. The Triton step above builds its Triton
+# from source in /sgl-workspace/triton-custom with plugin support
+# (TRITON_EXT_ENABLED=ON) and ROCm/triton#983; this step builds the uTLX plugin
+# against it, from /sgl-workspace/triton-ext. Both stay in the image, with
+# Triton's build tree and LLVM, to rebuild in place.
+#
+# Triton release/3.8 does not install the C++ headers uTLX compiles against,
+# so then they come from the build tree, staged outside the source tree
+# because the component also copies python/ into include/. uTLX's examples and
+# tests are also copied to /sgl-workspace/utlx: triton-ext lists uTLX as
+# disabled, so its conftest.py skips them in the checkout.
+ARG UTLX_REPO="https://github.com/triton-lang/triton-ext.git"
+# triton-ext main at #185. With uTLX loaded, #177 keeps Gluon kernels (e.g.
+# aiter's) compiling, #183 tl.cat and tensor-returning noinline functions
+# (e.g. MiniMax's sparse-attention indexer), and #185 builds against Triton 3.9.
+ARG UTLX_COMMIT="e02b02f56c2ae2d31fe59f73a133a131800e616b"
+RUN if [ "${BUILD_UTLX}" = "1" ]; then \
+        echo "[uTLX] building ${UTLX_COMMIT} against /sgl-workspace/triton-custom"; \
+        unset SETUPTOOLS_SCM_PRETEND_VERSION; \
+        cd /sgl-workspace/triton-custom \
+        && if [ ! -d python/triton/include ]; then \
+             cmake --install build/cmake.* --component headers --prefix /tmp/triton-headers \
+             && mv /tmp/triton-headers/include python/triton/include \
+             && rm -rf /tmp/triton-headers; \
+           fi \
+        && git clone ${UTLX_REPO} /sgl-workspace/triton-ext \
+        && cd /sgl-workspace/triton-ext \
+        && git checkout ${UTLX_COMMIT} \
+        && unset CPATH LIBRARY_PATH \
+        && export TRITON_WHEEL_DIR=/sgl-workspace/triton-custom/python/triton \
+        && export LLVM_INSTALL_DIR="$(readlink -f /root/.triton/llvm/llvm-ubuntu-x64)" \
+        # UTLX_TRITON_ROCM selects uTLX's code for ROCm's Triton release/3.8.
+        && pip install --no-build-isolation --no-deps \
+               --config-settings=cmake.define.UTLX_TRITON_ROCM=ON \
+               ./extensions/utlx \
+        && mkdir -p /sgl-workspace/utlx \
+        && cp -r extensions/utlx/examples extensions/utlx/test /sgl-workspace/utlx/ \
+        && rm -rf /root/.cache/pip; \
+    fi
+
+# -----------------------
 # Performance environment variable.
 
-# Skip CuDNN compatibility check - not applicable for ROCm (uses MIOpen instead)
-ENV SGLANG_DISABLE_CUDNN_CHECK=1
 ENV HIP_FORCE_DEV_KERNARG=1
 ENV HSA_NO_SCRATCH_RECLAIM=1
 ENV SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1

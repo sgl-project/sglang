@@ -1,7 +1,7 @@
 """Ascend Ops MoE communication dispatcher.
 
 Expert regrouping is handled by the Ascend runner hooks. This module owns the
-AllGather, AllToAllV, and MC2 communication paths.
+AllGather, AllToAllV and MC2 communication paths and selects the fused MegaMoE path.
 """
 
 from __future__ import annotations
@@ -21,7 +21,13 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
     npu_moe_finalize_routing,
     npu_moe_init_routing,
 )
-from sglang.srt.layers.dp_attention import get_is_extend_in_batch
+from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.dp_attention import (
+    ascend_allgather_row_sizes_for_batch,
+    get_dp_global_num_tokens,
+    get_is_extend_in_batch,
+    is_dp_attention_enabled,
+)
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.base import (
     BaseDispatcher,
@@ -32,11 +38,20 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 )
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import AscendOpsConfig, DispatcherOutputDtype
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
+from sglang.srt.runtime_context import (
+    get_forward,
+    get_parallel,
+    get_schedule,
+    max_prefill_buffer_tokens,
+)
 from sglang.srt.utils import is_npu
 
 if is_npu():
     import torch_npu
+    from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 # Routing and MC2 use different quant-mode enums.
 _MC2_QUANT_MODE = {
@@ -64,7 +79,7 @@ _TORCH_DTYPE_TO_ATEN = {
 
 
 class AscendOpsDispatchOutput(NamedTuple):
-    """Dispatcher output shared by the three Ascend execution paths."""
+    """Dispatcher output shared by the Ascend execution paths."""
 
     hidden_states: torch.Tensor
     hidden_states_scale: Optional[torch.Tensor]
@@ -104,6 +119,7 @@ class _MC2State:
     expand_scales: Optional[torch.Tensor]
     topk_ids: torch.Tensor
     topk_weights: torch.Tensor
+    copy_expert_input: torch.Tensor | None = None
 
 
 @dataclass
@@ -112,10 +128,7 @@ class _AllGatherState:
     row_sizes: list[int]
     input_dtype: torch.dtype
     topk_weights: Optional[torch.Tensor] = None
-    topk_ids: Optional[torch.Tensor] = None
     expanded_row_idx: Optional[torch.Tensor] = None
-    expert_tokens: Optional[torch.Tensor] = None
-    num_routes: Optional[int] = None
 
 
 @dataclass
@@ -130,7 +143,20 @@ class _AllToAllVState:
     local_expanded_row_idx: Optional[torch.Tensor] = None
 
 
-AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState
+@dataclass
+class _MegaMoEState:
+    group: Any
+    topk_ids: torch.Tensor
+    topk_weights: torch.Tensor
+    # Size of the single shared EP buffer. Both phases reuse it: the provider
+    # registers peermem per process group, so a second buffer on the same group
+    # makes the MegaMoE tiling fail with "Failed to get peermem base".
+    buffer_capacity: int
+    valid_topk_ids: bool = False
+    ep_size: int = 0
+
+
+AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
 
 
 class AscendOpsDispatcher(BaseDispatcher):
@@ -151,21 +177,95 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.ep_rank = self.ep_coordinator.rank_in_group
         self.num_experts = moe_runner_config.num_experts
         self.num_local_experts = moe_runner_config.num_local_experts
+        self.copy_expert_num = 0
         self.top_k = moe_runner_config.top_k
         self.hidden_size = moe_runner_config.hidden_size
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
         self._pad_buffers: dict[tuple, tuple] = {}
+        self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        self._mc2_mask = None
+        if (
+            self.moe_ascend_ops_config.decode == "low_latency"
+            and self._mc2_capacity > 0
+        ):
+            # All decode graph sizes take a slice of the same true/false table.
+            self._mc2_mask = (
+                torch.arange(2 * self._mc2_capacity, device="npu") < self._mc2_capacity
+            )
+        if self.moe_ascend_ops_config.uses_fused_op:
+            self._init_fused_op(moe_runner_config)
         if self.moe_ascend_ops_config.prefill == "allgather":
             if not (
                 parallel.tp_size == parallel.moe_ep_size
                 and self.num_local_experts * self.ep_size == self.num_experts
-                and not moe_runner_config.num_fused_shared_experts
             ):
                 raise ValueError(
-                    "NPU AllGather requires TP=EP, contiguous expert placement "
-                    "and no fused shared experts"
+                    "NPU AllGather requires TP=EP and contiguous expert "
+                    "placement (per-rank fused shared slots included)"
                 )
+
+    def _init_fused_op(self, config: MoeRunnerConfig) -> None:
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if (
+            self.ep_size < 2
+            or self.num_local_experts * self.ep_size != self.num_experts
+            or config.num_fused_shared_experts
+        ):
+            raise ValueError(
+                "ascend_ops fused_op requires EP >= 2, evenly partitioned "
+                "experts and no fused shared experts"
+            )
+        if config.apply_router_weight_on_input or config.no_combine:
+            raise ValueError(
+                "ascend_ops fused_op applies routing weights to expert outputs "
+                "and returns a combined result"
+            )
+        if not config.is_gated:
+            raise ValueError("ascend_ops fused_op requires a gated expert FFN")
+
+        is_arch35 = is_npu_arch35()
+        if self.moe_ascend_ops_config.prefill == "fused_op":
+            prefill_capacity = (
+                max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+            )
+            self._fused_prefill_capacity = (
+                prefill_capacity if is_arch35 else min(prefill_capacity, 4096)
+            )
+            self._fused_full_prefill_capacity = self._fused_prefill_capacity
+        if self.moe_ascend_ops_config.decode == "fused_op":
+            decode_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+            if decode_capacity <= 0 or (not is_arch35 and decode_capacity > 4096):
+                raise ValueError(
+                    "ascend_ops fused_op decode requires a positive "
+                    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK "
+                    "(at most 4096 on arch22)"
+                )
+            self._fused_decode_capacity = decode_capacity
+
+        # One shared EP buffer for both phases. The provider registers peermem
+        # per process group, so creating a second buffer on the same group makes
+        # the MegaMoE tiling fail with "Failed to get peermem base".
+        self._update_fused_buffer_capacity()
+
+    def _update_fused_buffer_capacity(self) -> None:
+        self._fused_buffer_capacity = max(
+            capacity
+            for capacity in (
+                getattr(self, "_fused_prefill_capacity", None),
+                getattr(self, "_fused_decode_capacity", None),
+            )
+            if capacity
+        )
+
+    def use_rank_local_prefill_capacity(self, width: int) -> None:
+        # The boundary pads to attention TP before splitting; compact rows may
+        # be uneven or empty, but cannot exceed the padded slice.
+        self._fused_prefill_capacity = (
+            self._fused_full_prefill_capacity + width - 1
+        ) // width
+        self._update_fused_buffer_capacity()
 
     def set_quant_config(self, quant_config: dict) -> None:
         """Store quantization settings used by the routing kernels."""
@@ -176,7 +276,19 @@ class AscendOpsDispatcher(BaseDispatcher):
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
     ) -> DispatchOutput:
         topk_weights, topk_ids, _ = topk_output
-        if get_is_extend_in_batch():
+        # Capture forces is_extend_in_batch False; the scope term keeps a
+        # prefill graph on the prefill path instead of the decode MC2 path.
+        is_prefill = get_is_extend_in_batch() or is_in_prefill_graph_scope()
+        mode = (
+            self.moe_ascend_ops_config.prefill
+            if is_prefill
+            else self.moe_ascend_ops_config.decode
+        )
+        if mode == "fused_op":
+            return self._dispatch_fused_op(
+                hidden_states, topk_weights, topk_ids, is_prefill
+            )
+        if is_prefill:
             if self.moe_ascend_ops_config.prefill == "allgather":
                 return self._dispatch_allgather(
                     hidden_states, topk_weights, topk_ids, self.tp_group
@@ -200,13 +312,56 @@ class AscendOpsDispatcher(BaseDispatcher):
             return self._combine_alltoallv(combine_input.hidden_states, state)
         if isinstance(state, _MC2State):
             return self._combine_mc2(combine_input.hidden_states, state)
+        if isinstance(state, _MegaMoEState):
+            return self._combine_fused_op(combine_input.hidden_states, state)
         raise TypeError(f"unknown Ascend Ops forward state: {type(state)!r}")
+
+    def _dispatch_fused_op(self, hidden_states, topk_weights, topk_ids, is_prefill):
+        capacity = (
+            self._fused_prefill_capacity if is_prefill else self._fused_decode_capacity
+        )
+        num_tokens = hidden_states.shape[0]
+        dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
+        max_rows = max(num_tokens, max(dp_rows or (), default=0))
+        if max_rows > capacity:
+            phase = "prefill" if is_prefill else "decode"
+            raise ValueError(
+                f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
+                f"per rank, exceeding the MegaMoE capacity of {capacity}"
+            )
+        forward = get_forward()
+        valid_topk_ids = bool(forward.npu_moe_valid_topk_ids)
+        if valid_topk_ids:
+            forward.set("npu_moe_valid_topk_ids", False)
+        return AscendOpsDispatchOutput(
+            hidden_states=hidden_states,
+            hidden_states_scale=None,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_tokens=None,
+            group_list_type=1,
+            exec_mode="fused_op",
+            forward_state=_MegaMoEState(
+                self.ep_group,
+                topk_ids,
+                topk_weights,
+                buffer_capacity=self._fused_buffer_capacity,
+                valid_topk_ids=valid_topk_ids,
+                ep_size=self.ep_size,
+            ),
+        )
+
+    def _combine_fused_op(
+        self, hidden_states: torch.Tensor, _state: _MegaMoEState
+    ) -> torch.Tensor:
+        """Return the output already combined by MegaMoE."""
+        return hidden_states
 
     # Decode (MC2 low latency)
 
     def _dispatch_low_latency(self, hidden_states, topk_weights, topk_ids):
         num_tokens = hidden_states.shape[0]
-        pad_bs = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        pad_bs = self._mc2_capacity
         if pad_bs and num_tokens > pad_bs:
             raise ValueError(
                 f"ascend_ops decode got {num_tokens} tokens on this rank but "
@@ -242,11 +397,11 @@ class AscendOpsDispatcher(BaseDispatcher):
                 hidden_states, topk_ids, topk_weights, num_tokens, padded_bs
             )
 
-        mxfp8_args = (
-            {"y_dtype": _TORCH_DTYPE_TO_ATEN[torch.float8_e4m3fn]}
-            if quant_mode == _MC2_QUANT_MODE[DispatcherOutputDtype.MXFP8]
-            else {}
-        )
+        dispatch_args = {}
+        if quant_mode == _MC2_QUANT_MODE[DispatcherOutputDtype.MXFP8]:
+            dispatch_args["y_dtype"] = _TORCH_DTYPE_TO_ATEN[torch.float8_e4m3fn]
+        if self.copy_expert_num:
+            dispatch_args["copy_expert_num"] = self.copy_expert_num
 
         (
             expand_x,
@@ -268,7 +423,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             global_bs=0,
             expert_token_nums_type=1,
             comm_alg=self.moe_ascend_ops_config.ll_dispatch_alg,
-            **mxfp8_args,
+            **dispatch_args,
         )
 
         if quant_mode == _MC2_QUANT_MODE[DispatcherOutputDtype.MXFP8]:
@@ -292,6 +447,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             expand_scales=expand_scales,
             topk_ids=topk_ids,
             topk_weights=topk_weights,
+            copy_expert_input=hidden_states if self.copy_expert_num else None,
         )
         return AscendOpsDispatchOutput(
             hidden_states=expand_x,
@@ -324,35 +480,27 @@ class AscendOpsDispatcher(BaseDispatcher):
                 hidden_states.new_zeros((padded_bs, hidden_states.shape[1])),
                 topk_ids.new_zeros((padded_bs, topk_ids.shape[1])),
                 topk_weights.new_zeros((padded_bs, topk_weights.shape[1])),
-                torch.zeros(padded_bs, dtype=torch.bool, device=hidden_states.device),
-                0,
             )
-        padded_x, padded_ids, padded_weights, mask, filled = bufs
+            self._pad_buffers[key] = bufs
+        padded_x, padded_ids, padded_weights = bufs
 
+        # MC2 dispatch and combine use the mask to skip the unused rows.
         padded_x[:num_tokens] = hidden_states
         padded_ids[:num_tokens] = topk_ids
         padded_weights[:num_tokens] = topk_weights
 
-        mask[:num_tokens] = True
-        if filled > num_tokens:
-            padded_x[num_tokens:filled] = 0
-            padded_ids[num_tokens:filled] = 0
-            padded_weights[num_tokens:filled] = 0
-            mask[num_tokens:filled] = False
-
-        self._pad_buffers[key] = (
-            padded_x,
-            padded_ids,
-            padded_weights,
-            mask,
-            num_tokens,
-        )
+        mask = self._mc2_mask.narrow(0, padded_bs - num_tokens, padded_bs)
         return padded_x, padded_ids, padded_weights, mask
 
     def _combine_mc2(
         self, hidden_states: torch.Tensor, state: _MC2State
     ) -> torch.Tensor:
         """Run ``npu_moe_distribute_combine_v2`` for the batch dispatched last."""
+        copy_args = (
+            {"copy_expert_num": self.copy_expert_num, "ori_x": state.copy_expert_input}
+            if state.copy_expert_input is not None
+            else {}
+        )
         combined = torch_npu.npu_moe_distribute_combine_v2(
             hidden_states,
             state.topk_ids,
@@ -368,6 +516,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             global_bs=0,
             comm_quant_mode=0,
             comm_alg=self.moe_ascend_ops_config.ll_combine_alg,
+            **copy_args,
         )
 
         return combined[: state.num_tokens]
@@ -426,20 +575,43 @@ class AscendOpsDispatcher(BaseDispatcher):
         dist.all_gather(gathered_rows, local_rows_tensor, group=group)
         return [int(rows.item()) for rows in gathered_rows]
 
+    def _resolve_allgather_row_sizes(self, local_rows: int, group, device) -> list[int]:
+        forward = get_forward()
+        row_sizes = forward.ascend_allgather_row_sizes
+        if row_sizes is None:
+            batch = forward.forward_batch
+            if batch is not None:
+                row_sizes = ascend_allgather_row_sizes_for_batch(
+                    batch,
+                    use_cp=is_cp_active(batch),
+                    use_tp_attn_a2a_scatter=forward.moe_input_attn_tp_sliced,
+                )
+        if row_sizes is None and is_in_prefill_graph_scope():
+            # A captured segment cannot read the group's counts back from the
+            # device. Capture gives every rank the same per-rank row count, so
+            # the local count stands for the whole group.
+            row_sizes = [local_rows] * dist.get_world_size(group)
+        # Use the same branch on every rank. A local mismatch is an invariant
+        # violation, so it cannot switch this rank to a different collective.
+        if row_sizes is None or len(row_sizes) != dist.get_world_size(group):
+            return self._allgather_row_sizes(local_rows, group, device)
+        rank = dist.get_rank(group)
+        if row_sizes[rank] != local_rows:
+            raise ValueError(
+                f"Ascend AllGather rank {rank} has {local_rows} rows, "
+                f"expected {row_sizes[rank]}"
+            )
+        return row_sizes
+
     def _dispatch_allgather(self, hidden_states, topk_weights, topk_ids, group):
         """Gather the full batch on every TP rank."""
         input_dtype = hidden_states.dtype
-        quant_mode = self._quant_mode("routing")
+        quant_mode = self._quant_mode("routing", "low_latency")
         if quant_mode not in (-1, INT8_QUANT_MODE, MXFP8_QUANT_MODE):
             raise NotImplementedError(
                 "NPU AllGather supports BF16, INT8 and MXFP8 routing"
             )
-        # CP and DP can split a batch unevenly (for example with interleaved or
-        # zigzag schedules).  Deriving row counts from DP metadata assumes an
-        # equal split and becomes incorrect as soon as CP is enabled.  Exchange
-        # the actual local row count so the subsequent padded all-gather and
-        # reduce-scatter use the exact layout produced by the attention path.
-        row_sizes = self._allgather_row_sizes(
+        row_sizes = self._resolve_allgather_row_sizes(
             hidden_states.shape[0], group, hidden_states.device
         )
         world_size = len(row_sizes)
@@ -470,7 +642,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         scales = None
         if quant_mode == MXFP8_QUANT_MODE:
             if hidden_states.shape[0] > 0:
-                hidden_states, scales = torch_npu.npu_dynamic_mx_quant(
+                hidden_states, scales = npu_quant_ops.dynamic_mx_quant(
                     hidden_states, dst_type=torch.float8_e4m3fn
                 )
                 scales = normalize_mxfp_scale(scales).view(torch.uint8)
@@ -592,7 +764,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             topk_ids, group
         )
 
-        quant_mode = self._quant_mode("routing")
+        quant_mode = self._quant_mode("routing", "low_latency")
         routed = npu_moe_init_routing(
             hidden_states, topk_ids, self.num_experts, quant_mode=quant_mode
         )
