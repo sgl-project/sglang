@@ -683,8 +683,14 @@ mod tests {
         };
         let app = echo_app(Limits::new(4, WINDOW / 1024));
         tokio::spawn(async move {
-            super::super::connections::serve(listener, app, Some(&http2), std::future::pending())
-                .await;
+            super::super::connections::serve(
+                listener,
+                app,
+                Some(&http2),
+                None,
+                std::future::pending(),
+            )
+            .await;
         });
 
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();

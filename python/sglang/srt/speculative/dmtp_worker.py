@@ -341,13 +341,6 @@ class DMTPWorkerV2(DFlashWorkerV2):
             yield
 
     @property
-    def preloaded_weights_bytes(self) -> int:
-        return (
-            super().preloaded_weights_bytes
-            + self._mtp.draft_runner.preloaded_weights_bytes
-        )
-
-    @property
     def last_shared_read_runner(self):
         return self._mtp.draft_runner
 
@@ -355,8 +348,14 @@ class DMTPWorkerV2(DFlashWorkerV2):
     def spec_v2_attn_backends(self) -> tuple:
         return (*super().spec_v2_attn_backends, self._mtp.draft_runner.attn_backend)
 
+    def draft_model_runners(self) -> tuple:
+        return (self.draft_model_runner, self._mtp.draft_runner)
+
     def weight_update_runners(self):
-        return [*super().weight_update_runners(), ("mtp", self._mtp.draft_runner)]
+        return [("draft", self.draft_model_runner), ("mtp", self._mtp.draft_runner)]
+
+    def cuda_graph_runners(self) -> list:
+        return [*super().cuda_graph_runners(), *self._mtp.cuda_graph_runners()]
 
     def alloc_memory_pool(
         self,
@@ -411,7 +410,8 @@ class DMTPWorkerV2(DFlashWorkerV2):
             (rows,), dtype=torch.int64, device=self.device
         )
         self._mask_offsets = None
-        if self.draft_model.config.dflash_config.get("mask_mode") == "consecutive":
+        dflash_config = self.draft_model.config.dflash_config
+        if dflash_config.get("mask_mode") == "consecutive":
             # Offsets are anchored at slot 1 BEFORE replacing that slot by T1.
             # Thus slots 2..7 contain mask_token_id + [1, 2, 3, 4, 5, 6].
             self._mask_offsets = torch.arange(
@@ -434,7 +434,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
         if self._t1_proposer.capture_hook not in hooks:
             hooks.append(self._t1_proposer.capture_hook)
         with self._mtp_build_scope():
-            self._mtp.init_cuda_graphs()
+            self._record_additional_graph_usage(self._mtp.init_cuda_graphs())
 
     def _split_target_hidden(self, hidden):
         if hidden is None:

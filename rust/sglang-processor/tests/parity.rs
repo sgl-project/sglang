@@ -4,6 +4,8 @@
 
 #![cfg(all(feature = "render", feature = "tokenizer"))]
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -14,7 +16,6 @@ use sglang_processor::{
     ChatFormatter, ChatFormatterOptions, TemplateArgs, extract_images, extract_videos,
     load_tokenizer, resolve_tokenizer_file, select_chat_formatter,
 };
-use sha2::{Digest, Sha256};
 
 #[test]
 fn fixtures_match_sglang() {
@@ -46,6 +47,14 @@ fn check(fixture: &Value) {
         })
         .0
     });
+    let fast_encoder = match encoder.as_ref() {
+        Some(encoder @ (ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_))) => {
+            let mut fast_encoder = encoder.clone();
+            assert!(fast_encoder.enable_deepseek_fastokens().unwrap(), "{model}");
+            Some(fast_encoder)
+        }
+        _ => None,
+    };
     for case in fixture["cases"].as_array().unwrap() {
         let name = format!("{model} {}", case["name"]);
         let override_formatter = case.get("chat_template").map(|template| {
@@ -57,6 +66,7 @@ fn check(fixture: &Value) {
             override_formatter.as_ref().unwrap_or(&default_formatter),
             tokenizers.as_ref(),
             encoder.as_ref(),
+            fast_encoder.as_ref(),
             &fixture["bos_token_id"],
             case,
         );
@@ -75,6 +85,7 @@ fn check_case(
     formatter: &ChatFormatter,
     tokenizers: Option<&Tokenizers>,
     encoder: Option<&ChatFormatter>,
+    fast_encoder: Option<&ChatFormatter>,
     bos: &Value,
     case: &Value,
 ) -> Result<(), String> {
@@ -145,13 +156,21 @@ fn check_case(
         Some(ids) => ids.map_err(|error| error.to_string())?,
         None => encode(tokenizers, &prompt, &prefix, bos),
     };
-    let digest = ids.iter().fold(Sha256::new(), |hash, id| {
-        hash.chain_update(id.to_le_bytes())
-    });
-    if ids.len() as u64 != case["token_count"]
-        || format!("{:x}", digest.finalize()) != case["token_sha256"]
+    if ids.len() as u64 != case["token_count"] || common::token_digest(&ids) != case["token_sha256"]
     {
         return Err(format!("token ids differ ({} tokens)", ids.len()));
+    }
+    if let Some(fast_encoder) = fast_encoder {
+        let fast_ids = fast_encoder
+            .encode_request(request.clone(), &defaults)
+            .ok_or("fastokens did not provide a DeepSeek encoder")?
+            .map_err(|error| error.to_string())?;
+        if fast_ids != ids {
+            return Err(format!(
+                "fastokens token ids differ ({} tokens)",
+                fast_ids.len()
+            ));
+        }
     }
     Ok(())
 }

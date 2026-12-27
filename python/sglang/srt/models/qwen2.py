@@ -47,7 +47,10 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8_activation import DenseSiluAndMulQuant
+from sglang.srt.layers.quantization.fp8_activation import (
+    DenseSiluAndMulQuant,
+    resolve_deepgemm_norm_quant_formats,
+)
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     can_run_silu_fp4_quant_fusion,
     silu_and_mul_fp4_quant,
@@ -69,7 +72,8 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.utils import configure_eagle3_capture
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
+from sglang.srt.utils import is_cuda
 
 Qwen2Config = None
 
@@ -129,9 +133,15 @@ class Qwen2MLP(nn.Module):
             gate_up, _ = self.gate_up_proj(x)
             if can_run_silu_fp4_quant_fusion(self, gate_up):
                 x = silu_and_mul_fp4_quant(self, gate_up)
-            elif forward_batch is not None and forward_batch.forward_mode.is_decode():
-                x = self.activation_quant.forward_decode(
-                    gate_up, self.act_fn, self.down_proj
+            elif forward_batch is not None and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_extend()
+            ):
+                x = self.activation_quant.forward(
+                    gate_up,
+                    self.act_fn,
+                    self.down_proj,
+                    is_decode=forward_batch.forward_mode.is_decode(),
                 )
             else:
                 x = self.act_fn(gate_up)
@@ -317,6 +327,9 @@ class Qwen2DecoderLayer(nn.Module):
             (attn, self.input_layernorm),
             (ffn, self.post_attention_layernorm),
         )
+        self._quant_formats_cache = (
+            None if (is_cuda() and get_platform().is_sm100) else ("", "")
+        )
 
     @classmethod
     def stage_facts(cls, config: Qwen2Config, layer_id: int):
@@ -325,7 +338,7 @@ class Qwen2DecoderLayer(nn.Module):
         with too (see make_layers). A subclass's attention read takes part."""
         return (
             declare_attn(read=cls._attn_readout(layer_id)),
-            declare_ffn(sparse=False, next_layer_sparse=False),
+            declare_ffn(sparse=False, next_layer_sparse=False, read=NORM_QUANT_READOUT),
         )
 
     @classmethod
@@ -339,9 +352,15 @@ class Qwen2DecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         capture_output=None,
     ) -> torch.Tensor:
+        attn_quant, ffn_quant = resolve_deepgemm_norm_quant_formats(
+            self, forward_batch, positions
+        )
         # Self Attention
         hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
+            hidden_states,
+            forward_batch,
+            capture=capture_output,
+            **({"quant_format": attn_quant} if attn_quant else {}),
         )
         hidden_states = self.self_attn(
             positions=positions,
@@ -351,7 +370,11 @@ class Qwen2DecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(
+            hidden_states,
+            forward_batch,
+            **({"quant_format": ffn_quant} if ffn_quant else {}),
+        )
         hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
 
@@ -439,7 +462,6 @@ class Qwen2Model(nn.Module):
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
-
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 hidden_states = self.embed_tokens(input_ids)

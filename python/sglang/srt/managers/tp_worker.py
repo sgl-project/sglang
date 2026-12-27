@@ -83,6 +83,7 @@ from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
     from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
@@ -437,6 +438,7 @@ class TpModelWorker(BaseTpWorker):
         sampling_params_pool: Optional[SamplingParamsPool] = None,
         *,
         draft_parallel_layout: DraftParallelLayout | None = None,
+        token_to_kv_pool: Optional[KVCache] = None,
     ):
         """Allocate KV cache pools only (no backends or cuda graphs)."""
         if req_to_token_pool is not None:
@@ -447,6 +449,8 @@ class TpModelWorker(BaseTpWorker):
         if token_to_kv_pool_allocator is not None:
             self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
             self.model_runner.token_to_kv_pool_allocator = token_to_kv_pool_allocator
+        if token_to_kv_pool is not None:
+            self.model_runner.token_to_kv_pool = token_to_kv_pool
         self.model_runner.alloc_memory_pool(
             memory_pool_config, draft_parallel_layout=draft_parallel_layout
         )
@@ -454,6 +458,8 @@ class TpModelWorker(BaseTpWorker):
             mr.req_to_token_pool = self.req_to_token_pool
             mr.sampling_params_pool = self.model_runner.sampling_params_pool
             mr.token_to_kv_pool_allocator = self.token_to_kv_pool_allocator
+            if token_to_kv_pool is not None:
+                mr.token_to_kv_pool = token_to_kv_pool
             mr.alloc_memory_pool(
                 memory_pool_config, draft_parallel_layout=draft_parallel_layout
             )
