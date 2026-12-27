@@ -461,6 +461,7 @@ logger = logging.getLogger(__name__)
 
 
 _H137_TRACE = int(os.environ.get("SGLANG_OPT_H137_TRACE", "0") or 0) > 0
+_H137_FOLD = os.environ.get("SGLANG_OPT_H137_PRELUDE_FOLD", "").strip().lower() in ("1", "true", "yes", "on")
 
 def _h79_seq_ordered() -> bool:
     # H79 (SGLANG_OPT_H79_SEQ_ORDERED): the stream-ordered spec-v2 seq-lens gather on CUDA too.
@@ -5792,6 +5793,10 @@ class Scheduler(
                         batch_result = self.model_worker.forward_batch_generation(
                             batch, **fwd_kwargs
                         )
+                        if _H137_FOLD:
+                            from sglang.srt.speculative import h137_glue
+
+                            h137_glue.check_none_pending()
                         # Deferred decode graph I/O owns this step's relay.
                         if batch.spec_algorithm.is_none() and not input_ids_from_graph:
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
