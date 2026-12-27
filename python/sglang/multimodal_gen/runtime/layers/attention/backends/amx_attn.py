@@ -89,8 +89,8 @@ class AMXATTNImpl(AttentionImpl):
             value,
             cu_seqlens,
             cu_seqlens,
-            max_seqlen,
-            max_seqlen,
-            self.causal,
-            self.softmax_scale,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_k=max_seqlen,
+            softmax_scale=self.softmax_scale,
+            causal=self.causal,
         )
