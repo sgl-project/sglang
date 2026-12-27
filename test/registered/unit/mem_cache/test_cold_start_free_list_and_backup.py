@@ -3,6 +3,7 @@
 import threading
 import unittest
 from queue import Queue
+from unittest import mock
 
 import torch
 
@@ -273,6 +274,27 @@ class TestL3BackupCoalescing(unittest.TestCase):
         self.assertEqual(op_ok1.completed_tokens, 2)
         self.assertEqual(op_bad.completed_tokens, 0)
         self.assertEqual(op_ok2.completed_tokens, 2)
+
+    def test_coalesced_merge_allocation_failure_falls_back_per_op(self):
+        calls = []
+
+        def fake_set(hashes, host_indices, extra_info):
+            calls.append((list(hashes), host_indices.tolist()))
+            return True
+
+        cc = self._make_controller(fake_set, page_size=2)
+        op1 = StorageOperation(torch.tensor([0, 1]), [1, 2], hash_value=["k1"])
+        op2 = StorageOperation(torch.tensor([2, 3]), [3, 4], hash_value=["k2"])
+        for op in (op1, op2):
+            cc.backup_queue.put(op)
+
+        with mock.patch("torch.cat", side_effect=RuntimeError("cat allocation failed")):
+            acks = self._run_until_acked(cc, 2)
+
+        self.assertEqual([op.id for op in acks], [op1.id, op2.id])
+        self.assertEqual(calls, [(["k1"], [0, 1]), (["k2"], [2, 3])])
+        self.assertEqual(op1.completed_tokens, 2)
+        self.assertEqual(op2.completed_tokens, 2)
 
     def test_coalescing_respects_storage_batch_size(self):
         calls = []

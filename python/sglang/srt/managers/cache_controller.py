@@ -1849,18 +1849,18 @@ class HiCacheController:
     def _page_backup_coalesced(self, ops: List[StorageOperation]) -> None:
         if self.storage_stop_event.is_set():
             return
-        merged_hashes = [h for op in ops for h in op.hash_value]
-        merged_indices = torch.cat(
-            [op.host_indices[: len(op.hash_value) * self.page_size] for op in ops]
-        )
-        extra_info = HiCacheStorageExtraInfo(prefix_keys=None)
         try:
+            merged_hashes = [h for op in ops for h in op.hash_value]
+            merged_indices = torch.cat(
+                [op.host_indices[: len(op.hash_value) * self.page_size] for op in ops]
+            )
+            extra_info = HiCacheStorageExtraInfo(prefix_keys=None)
             success = self.page_set_func(merged_hashes, merged_indices, extra_info)
         except Exception:
             logger.exception(
                 "Coalesced HiCache backup failed for %d ops (%d pages); falling back per op",
                 len(ops),
-                len(merged_hashes),
+                sum(len(op.hash_value) for op in ops),
             )
             success = False
 
