@@ -56,6 +56,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 from sglang.srt.mem_cache.dsv41_request_window import RequestWindowSpec, WindowLayout
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
 
 
@@ -157,6 +158,83 @@ def _low_ratio_backend(*, ratios=(1, 2), window=128):
     # the stub bare so a regression to ``pool.head_dim`` fails here.
     backend.token_to_kv_pool = SimpleNamespace()
     return backend
+
+
+class TestDecoderReplay(CustomTestCase):
+    @patch.object(dsv4_backend, "is_npu_arch35", return_value=False)
+    def test_prefill_stores_full_source_and_scores_only_tail(self, _arch):
+        backend = _low_ratio_backend()
+        backend._decoder_replay = True
+        backend._replay_alignment = 2
+        backend.token_to_kv_pool.translate_loc_from_full_to_swa = lambda loc: loc
+        full = backend.forward_metadata
+        full.swa_page_table = torch.arange(1, 34, dtype=torch.int32)[None, :]
+        full.actual_seq_lengths_q_pa_cpu = torch.tensor([0, 4097])
+        rows = torch.arange(4097)
+        batch = SimpleNamespace(
+            positions=rows,
+            out_cache_loc=rows + 128,
+            seq_lens=torch.tensor([4097]),
+            seq_lens_cpu=torch.tensor([4097]),
+            extend_seq_lens_cpu=[4097],
+            return_logprob=False,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            batch_size=1,
+            forward_mode=ForwardMode.EXTEND,
+            encoder_swa_replay=False,
+            global_num_token_non_padded_cpu=4097,
+            global_num_token_non_padded=torch.tensor(4097),
+            num_token_non_padded=torch.tensor(4097),
+            dp_real_rows_gpu=None,
+        )
+        layer = SimpleNamespace(
+            layer_id=20,
+            compress_ratio=1,
+            compressor=object(),
+            indexer=SimpleNamespace(owns_k=True, is_candidate_source=True),
+        )
+        stored = []
+        backend._low_ratio_compress = lambda layer, x, pos, batch: x
+        backend._dsv41_index_k_store = lambda layer, latent: stored.append(latent)
+        backend._dsv41_index_full_topk = lambda layer, x, q, pos, batch, candidate: (
+            pos,
+            x,
+        )
+        ops = SimpleNamespace(metadata=lambda *args, **kw: kw)
+        with patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=ops):
+            backend.tail_forward_metadata = backend._build_late_layer_tail_metadata(
+                batch
+            )
+        backend.write_tail_source_kv(
+            layer=layer, x=rows, positions=rows, forward_batch=batch
+        )
+        saved = backend.enter_late_layer_tail(batch)
+        fm = backend.forward_metadata
+        tail = fm.late_layer_tail
+        backend.forward_low_ratio_sources(
+            layer=layer,
+            x=tail.rows(rows),
+            q_lora=tail.rows(rows),
+            positions=tail.positions,
+            forward_batch=batch,
+        )
+        self.assertEqual(len(stored), 1)
+        torch.testing.assert_close(stored[0], rows)
+        torch.testing.assert_close(fm.c1_topk_indices, rows[-128:])
+        torch.testing.assert_close(fm.dsv41_candidate_blocks, rows[-128:])
+        self.assertEqual(
+            fm.kernel_metadata["c1a_metadata"]["seqused_ori_kv"].item(), 128
+        )
+        self.assertEqual(
+            fm.kernel_metadata["c1a_metadata"]["seqused_cmp_kv"].item(), 4097
+        )
+        self.assertEqual(batch.out_cache_loc[0].item(), 4097)
+        self.assertEqual(batch.num_token_non_padded.item(), 128)
+        backend.exit_late_layer_tail(saved, batch)
+        self.assertEqual(batch.num_token_non_padded.item(), 4097)
+        self.assertIs(backend.forward_metadata, full)
+        self.assertIsNone(backend.tail_source_kv_layer_id)
+        torch.testing.assert_close(batch.out_cache_loc, rows + 128)
 
 
 def _seed_graph_index_page_tables(backend, *, bs, cols):
@@ -2819,11 +2897,11 @@ class TestQliKvLens(CustomTestCase):
         ):
             self.assertEqual(backend._dsv41_qli_kv_lens(batch).tolist(), [7])
 
-    def test_verify_prefers_the_final_cpu_mirror(self):
+    def test_verify_ignores_stale_cpu_mirror(self):
         backend = _low_ratio_backend()
         backend.forward_metadata = SimpleNamespace(
-            seq_lens_cpu_int=torch.tensor([9], dtype=torch.int32),
-            actual_seq_lengths_kv=torch.tensor([3], dtype=torch.int32),
+            seq_lens_cpu_int=torch.tensor([3], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([9], dtype=torch.int32),
         )
         batch = SimpleNamespace(
             seq_lens=torch.tensor([6], dtype=torch.int32),
@@ -2832,7 +2910,7 @@ class TestQliKvLens(CustomTestCase):
         )
         self.assertEqual(backend._dsv41_qli_kv_lens(batch).tolist(), [9])
 
-    def test_verify_falls_back_to_the_device_final_lengths(self):
+    def test_verify_reads_device_final_lengths_without_mirror(self):
         backend = _low_ratio_backend()
         backend.forward_metadata = SimpleNamespace(
             seq_lens_cpu_int=None,
@@ -2856,7 +2934,7 @@ class TestQliKvLens(CustomTestCase):
 
         backend.forward_metadata = SimpleNamespace(
             actual_seq_lengths_q_pa=torch.arange(0, 3, dtype=torch.int32),
-            seq_lens_cpu_int=torch.tensor([9, 8], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([9, 8], dtype=torch.int32),
             kernel_metadata={},
         )
         batch = _verify_batch(
@@ -2952,10 +3030,10 @@ class TestVerifyPaddingRows(CustomTestCase):
     def test_idle_dp_dummy_window_reads_nothing(self):
         # Graph-mode idle participation builds a TARGET_VERIFY dummy with
         # seq_lens == 1 (< W); the plain ``seq_lens > 0`` rule misreads it as
-        # live and faults. With the final mirror every row must zero.
+        # live and faults. With the final KV lengths every row must zero.
         backend = _low_ratio_backend(window=4)
         backend.forward_metadata = SimpleNamespace(
-            seq_lens_cpu_int=torch.tensor([1], dtype=torch.int32)
+            actual_seq_lengths_kv=torch.tensor([1], dtype=torch.int32)
         )
         batch = _verify_batch(
             positions=[0, 0],
@@ -2971,7 +3049,9 @@ class TestVerifyPaddingRows(CustomTestCase):
             backend._dsv41_cmp_topk_length(batch, 2)[:, 0].tolist(), [0, 0]
         )
         # A busy window on the same shape keeps its live rows (final = W + L > W).
-        backend.forward_metadata.seq_lens_cpu_int = torch.tensor([3], dtype=torch.int32)
+        backend.forward_metadata.actual_seq_lengths_kv = torch.tensor(
+            [3], dtype=torch.int32
+        )
         _, lengths = backend._dsv41_window_indices(batch)
         self.assertEqual(lengths[:, 0].tolist(), [1, 1])
 
