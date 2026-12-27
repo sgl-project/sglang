@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
@@ -26,7 +26,7 @@ from sglang.srt.hardware_backend.sail.deep_gemm.kernel_types import (
 )
 from sglang.srt.layers.deep_gemm_wrapper import compile_utils
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_ppu_ci(est_time=5, suite="extra-test-1-gpu-ppu")
 
 
 def _patch_sail_runner(stack, runner_module, ep_module):
@@ -280,7 +280,6 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
     def test_masked_runner_forwards_alpha_and_keeps_legacy_launch_defaults(self):
         """BF16, channel FP8/INT8 and W4A16 must propagate the activation protocol
         down to the actual launch."""
-        from sglang.srt.environ import envs
         from sglang.srt.hardware_backend.sail.moe import activations as sail_activations
         from sglang.srt.hardware_backend.sail.moe import deepgemm_ep as ep_module
         from sglang.srt.layers.moe.moe_runner import deep_gemm as runner_module
@@ -340,11 +339,9 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
                         )
                     )
                     stack.enter_context(patch.object(kernels, "_is_sail", True))
-                    stack.enter_context(
-                        envs.SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA.override(
-                            False
-                        )
-                    )
+                    if variant == "channel":
+                        # Exercise the Triton launch when the SAIL JIT path is unavailable.
+                        stack.enter_context(patch.object(ep_module, "_is_sail", False))
                     kernel_module, kernel = (
                         (kernels, "_silu_and_mul_post_quant_kernel_sail")
                         if variant in ("channel", "int8")

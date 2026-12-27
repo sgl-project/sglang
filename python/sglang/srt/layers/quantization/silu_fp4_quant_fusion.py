@@ -17,16 +17,13 @@ from typing import Tuple
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_forward
 from sglang.srt.utils import print_info_once
 
 
 def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
-    """Fuse SiLU+mul with down_proj's NVFP4 input quant. Kill switch: SGLANG_DISABLE_SILU_FP4_QUANT_FUSION=1."""
+    """Fuse SiLU+mul with down_proj's NVFP4 input quant."""
     if mlp.gate_up_proj is None:
-        return
-    if envs.SGLANG_DISABLE_SILU_FP4_QUANT_FUSION.get():
         return
     from sglang.srt.layers.quantization.compressed_tensors.schemes import (
         CompressedTensorsW4A4Fp4,
@@ -116,8 +113,6 @@ def maybe_enable_geglu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
     mlp._enable_geglu_fp4_quant_fusion = False
     mlp._down_input_scale_inv_1d = None
     if mlp.gate_up_proj is None:
-        return
-    if envs.SGLANG_DISABLE_SILU_FP4_QUANT_FUSION.get():
         return
     import os
 
