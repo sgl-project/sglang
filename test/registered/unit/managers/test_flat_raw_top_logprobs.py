@@ -631,6 +631,43 @@ class TestSchedulerFlatAssembly(CustomTestCase):
         self.assertIs(output.input_top_logprobs_idx[1][0], rows[1])
 
 
+    def test_retracted_request_stays_out_of_input_logprob_path(self):
+        """A retracted request with already-computed input logprobs must not
+        allocate req.input_token_logprobs on re-prefill, so a later decode row
+        in a mixed prefill batch does not enter the input logprob path."""
+        processor = _make_logprob_processor()
+        req = Req(
+            "retracted",
+            "",
+            array("q", range(1, 7)),
+            SamplingParams(),
+            return_logprob=True,
+        )
+        expected_val = [None, -0.1, -0.2, -0.3, -0.4, -0.5]
+        expected_idx = list(req.origin_input_ids)
+        req.logprob.input_token_logprobs_val = list(expected_val)
+        req.logprob.input_token_logprobs_idx = list(expected_idx)
+        req.reset_for_retract()
+
+        prefill_out = LogitsProcessorOutput(
+            next_token_logits=None,
+            input_token_logprobs=tuple(-0.9 for _ in range(6)),
+        )
+        processor.add_logprob_return_values(
+            0, req, pt=0, next_token_ids=[99], num_input_logprobs=6, output=prefill_out
+        )
+        self.assertIsNone(req.input_token_logprobs)
+        self.assertEqual(req.logprob.input_token_logprobs_val, expected_val)
+
+        decode_out = LogitsProcessorOutput(next_token_logits=None)
+        processor.add_logprob_return_values(
+            0, req, pt=0, next_token_ids=[100], num_input_logprobs=0, output=decode_out
+        )
+        self.assertIsNone(req.input_token_logprobs)
+        self.assertEqual(req.logprob.input_token_logprobs_val, expected_val)
+        self.assertEqual(req.logprob.input_token_logprobs_idx, expected_idx)
+
+
 class TestFromArraysMatchesFromRows(CustomTestCase):
     """The tokenizer-manager from-arrays builder must produce the same
     response fields as the rows-based builder."""
