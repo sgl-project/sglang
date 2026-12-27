@@ -464,12 +464,21 @@ async fn dispatch_once<T: Transport>(
             (Err(ApiError::StaleRequestExpired { model }), None, None)
         }
     };
-    if matches!(dispatch_outcome::<T>(&result), RequestOutcome::Success) {
+    let upstream_outcome = dispatch_outcome::<T>(&result);
+    if matches!(upstream_outcome, RequestOutcome::Success) {
         unanswered.0 = None;
     }
-    // A 2xx stream is already the client's; any other success or client error is final too.
+    let result = match result {
+        Ok(response) => Ok(T::respond(request, response, metrics.streaming, prefill_body).await),
+        result => result,
+    };
+    // Lowered `/generate` errors ride HTTP 200; non-2xx attempts keep their upstream outcome.
+    let retry_outcome = match upstream_outcome {
+        RequestOutcome::Success => dispatch_outcome::<T>(&result),
+        outcome => outcome,
+    };
     let retryable = matches!(
-        dispatch_outcome::<T>(&result),
+        retry_outcome,
         RequestOutcome::Error | RequestOutcome::Backpressure
     );
     let retry_excluding = match (&blamed_prefill, pd_prefill) {
@@ -478,10 +487,6 @@ async fn dispatch_once<T: Transport>(
         (_, Some(prefill)) if request.caller_set_rid => vec![prefill, response_worker.id.clone()],
         (Some(blame), _) => vec![blame.prefill.id.clone()],
         (None, _) => vec![response_worker.id.clone()],
-    };
-    let result = match result {
-        Ok(response) => Ok(T::respond(request, response, metrics.streaming, prefill_body).await),
-        result => result,
     };
     let log_context =
         metrics.record_dispatch_result::<T>(&result, engine_rid, blamed_prefill.as_ref());
