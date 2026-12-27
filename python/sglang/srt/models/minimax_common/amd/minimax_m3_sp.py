@@ -24,7 +24,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.runtime_context import get_disagg, get_parallel
+from sglang.srt.runtime_context import get_parallel
 
 from .minimax_m3_sp_pair import MAX_BATCH, Pair, can_split, partitions, split_batches
 
@@ -129,8 +129,7 @@ def pack_before_quant(model):
         model.start_layer == 0 and model.end_layer == 60, "the full 60-layer model"
     )
     _require(model.use_gemma_norm and model.finalize_norm is None, "Gemma norms")
-    local_shared = get_disagg().disaggregation_mode != "decode"
-    for layer in model.layers:
+    for index, layer in enumerate(model.layers, start=1):
         attn = layer.self_attn
         _require(
             attn.is_sparse_attention_layer
@@ -149,11 +148,11 @@ def pack_before_quant(model):
         attn._m31_sp_o = _pack(attn.o_proj, tp)
         mlp = layer.mlp
         if layer.is_layer_sparse:
-            mlp._m31_sp_shared_full = (
-                _gather_shared(mlp.shared_experts, tp)
-                if local_shared and mlp.shared_experts is not None
-                else None
-            )
+            _require(mlp.shared_experts is not None, "separate shared experts")
+            # Intermediate layers add the full shared expert on the receiving
+            # rank. The final layer reduces the original TP shards instead.
+            if index != model.end_layer:
+                mlp._m31_sp_shared_full = _gather_shared(mlp.shared_experts, tp)
         else:
             _require(mlp.fuse_swiglu_oai_mxfp8, "the dense SwiGLU-OAI MLP")
             mlp._m31_sp_up = _pack(mlp.gate_up_proj)
@@ -211,7 +210,7 @@ class Prefill:
             return
         tp = _tp()
         weights = None
-        for layer in model.layers:
+        for index, layer in enumerate(model.layers, start=1):
             attn = layer.self_attn
             proj = attn._fused_qkv_index
             _require(
@@ -225,11 +224,17 @@ class Prefill:
                 _gather(proj.weight_scale_inv, tp),
             )
             if layer.is_layer_sparse:
-                weights = layer.mlp._mxfp4_moe.weights
+                moe = layer.mlp._mxfp4_moe
+                weights = moe.weights
                 _require(
                     weights is not None and weights.shared_weights is not None,
                     "MXFP4 MoE with separate shared experts",
                 )
+                if index != model.end_layer and moe.full is None:
+                    # A layout without full shared weights uses the regular TP
+                    # forward, before opening any sequence-parallel handoffs.
+                    self.enabled = False
+                    return
             else:
                 for w in (layer.mlp._m31_sp_up, layer.mlp._m31_sp_down):
                     w.warm_up()
@@ -279,14 +284,13 @@ class Prefill:
         )
         if layer.is_layer_sparse:
             weights = mlp._mxfp4_moe.weights
-            shared = None if last else mlp._mxfp4_moe.full
-            if shared is not None:
-                features, residual, local = lane.attention_moe(
-                    *args, weights, shared_full=shared, **kwargs
-                )
-            else:
+            if last:
                 features, residual = lane.attention_moe(*args, weights, **kwargs)
                 local = None
+            else:
+                features, residual, local = lane.attention_moe(
+                    *args, weights, shared_full=mlp._mxfp4_moe.full, **kwargs
+                )
             partial = mlp._mxfp4_moe(features, return_partials=True)
             return partial, residual, local
 
