@@ -21,24 +21,17 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
-from sglang.srt.utils.common import is_sm80_supported, is_sm90_supported
+from sglang.srt.utils.device import is_sm80_supported, is_sm90_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_marlin_utils import (
+    _run_single_gemm,
     awq_marlin_quantize,
     make_nvfp4_weight_and_ref,
     marlin_quantize,
 )
 
-register_cuda_ci(est_time=720, stage="extra-a", runner_config="1-gpu-large")
-
-
-def _has_aot_moe_wna16_marlin_gemm() -> bool:
-    return hasattr(torch.ops.sgl_kernel, "moe_wna16_marlin_gemm") and hasattr(
-        torch.ops.sgl_kernel.moe_wna16_marlin_gemm, "default"
-    )
-
-
-AOT_AVAILABLE = _has_aot_moe_wna16_marlin_gemm()
+# A cold SM90 run takes about 25 minutes to build and exercise these variants.
+register_cuda_ci(est_time=1500, stage="extra-a", runner_config="1-gpu-large")
 
 
 def stack_and_dev(tensors: list[torch.Tensor]):
@@ -97,113 +90,6 @@ def _setup_moe_weights(e, n, k, quant_type, group_size, act_order, dtype):
     return w_ref, qweight, scales, zeros, g_idx, sort_indices
 
 
-def _run_single_gemm(
-    fn,
-    a,
-    c,
-    qweight,
-    scales,
-    zeros,
-    g_idx,
-    sort_indices,
-    workspace,
-    sorted_token_ids,
-    expert_ids,
-    num_tokens_post_padded,
-    topk_weights,
-    quant_type,
-    block_size_m,
-    topk,
-    size_m,
-    size_n,
-    size_k,
-    mul_topk_weights,
-    is_k_full,
-    use_atomic_add,
-):
-    return fn(
-        a,
-        c,
-        qweight,
-        None,  # b_bias
-        scales,
-        None,  # global_scale
-        zeros,
-        g_idx,
-        sort_indices,
-        workspace,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        topk_weights,
-        moe_block_size=block_size_m,
-        top_k=topk,
-        mul_topk_weights=mul_topk_weights,
-        is_ep=False,
-        b_q_type=quant_type,
-        size_m=size_m,
-        size_n=size_n,
-        size_k=size_k,
-        is_k_full=is_k_full,
-        use_atomic_add=use_atomic_add,
-        use_fp32_reduce=True,
-        is_zp_float=False,
-    )
-
-
-def _run_single_gemm_aot(
-    a,
-    c,
-    qweight,
-    scales,
-    zeros,
-    g_idx,
-    sort_indices,
-    workspace,
-    sorted_token_ids,
-    expert_ids,
-    num_tokens_post_padded,
-    topk_weights,
-    quant_type,
-    block_size_m,
-    topk,
-    size_m,
-    size_n,
-    size_k,
-    mul_topk_weights,
-    is_k_full,
-    use_atomic_add,
-):
-    return torch.ops.sgl_kernel.moe_wna16_marlin_gemm.default(
-        a,
-        c,
-        qweight,
-        None,  # b_bias
-        scales,
-        None,  # global_scale
-        zeros,
-        g_idx,
-        sort_indices,
-        workspace,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        topk_weights,
-        moe_block_size=block_size_m,
-        top_k=topk,
-        mul_topk_weights=mul_topk_weights,
-        is_ep=False,
-        b_q_type_id=quant_type.id,
-        size_m=size_m,
-        size_n=size_n,
-        size_k=size_k,
-        is_k_full=is_k_full,
-        use_atomic_add=use_atomic_add,
-        use_fp32_reduce=True,
-        is_zp_float=False,
-    )
-
-
 def generate_test_cases():
     m_list = [1, 123]
     n_list = [128, 1024]
@@ -255,9 +141,6 @@ TEST_CASES = generate_test_cases()
 def test_moe_wna16_marlin_gemm(
     m, n, k, e, topk, dtype, group_size, act_order, quant_type
 ):
-    if not AOT_AVAILABLE:
-        pytest.skip("sgl_kernel moe_wna16_marlin_gemm AOT op not available")
-
     torch.manual_seed(0)
 
     has_zp = quant_type in [scalar_types.uint4, scalar_types.uint8]
@@ -328,33 +211,11 @@ def test_moe_wna16_marlin_gemm(
 
     torch.cuda.synchronize()
 
-    # --- Check bitwise equality with AOT kernel ---
-    c_aot = torch.empty((m * topk, 2 * n), dtype=dtype, device="cuda")
-    c_aot = _run_single_gemm_aot(
-        a,
-        c_aot,
-        qweight1,
-        scales1,
-        zeros1,
-        g_idx1,
-        sort_indices1,
-        workspace,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        topk_weights,
-        scalar_type,
-        block_size_m,
-        topk,
-        m,
-        2 * n,
-        k,
-        False,
-        True,
-        use_atomic_add,
-    )
-    torch.cuda.synchronize()
-    torch.testing.assert_close(c_jit, c_aot, rtol=0, atol=0)
+    # Row i * topk + j of the output is token i through its j-th routed expert.
+    per_expert = torch.matmul(a.float(), w_ref1.float().transpose(1, 2))
+    tokens = torch.arange(m, device="cuda").repeat_interleave(topk)
+    expected = per_expert[topk_ids.flatten(), tokens].to(dtype)
+    torch.testing.assert_close(c_jit, expected, atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.skipif(
@@ -819,7 +680,6 @@ def test_mxfp4_tp8_load_before_padding(tp_rank):
         moe_tp_rank=tp_rank,
         use_padded_loading=False,
         use_presharded_weights=False,
-        use_triton_kernels=False,
         moe_runner_config=SimpleNamespace(is_gated=True),
         quant_method=method,
         quant_config=None,
@@ -969,7 +829,6 @@ def _check_marlin_inactive_routes(
     ):
         flags = get_flags().moe
         flag_values = {name: getattr(flags, name) for name in flags.__struct_fields__}
-        flag_values["in_speculative_scope"] = False
         with (
             flags.override(**flag_values),
             get_parallel().override(
@@ -1339,9 +1198,12 @@ def test_muse_marlin_inactive_routes(
     layer.quant_config = SimpleNamespace(group_size=16)
     layer.moe_runner_config = SimpleNamespace(is_gated=True)
     layer.params_dtype = dtype
+    layer.expert_tp_size = 1
     layer.intermediate_size_per_partition = intermediate
     layer.num_local_experts = local_experts
     layer.global_num_experts = 4 if use_expert_map else local_experts
+    # The test shapes are not the tuned SM90 W4A16 shape; exercise the Marlin path.
+    layer.use_fused_w4a16 = False
     layer._expert_map = (
         torch.tensor([-1, -1, 0, 1], device="cuda", dtype=torch.int32)
         if use_expert_map

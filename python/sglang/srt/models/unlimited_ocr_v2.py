@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from sglang.kernels.ops.attention.unlimited_ocr_dash.page2d_rope import (
+from sglang.kernels.ops.attention.unlimited_ocr_dash.dispatch import (
     apply_page2d_rope_pair,
 )
 from sglang.srt.configs.unlimited_ocr import UnlimitedVLConfig
@@ -22,6 +22,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -30,7 +31,6 @@ from sglang.srt.managers.mm_utils import general_mm_embed_routine
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
-from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek import DeepseekMLP, DeepseekMoE
 from sglang.srt.models.deepseek_ocr import clear_sam_rel_pos_cache
 from sglang.srt.models.unlimited_ocr import UnlimitedOCRForCausalLM
@@ -40,7 +40,6 @@ from sglang.srt.models.unlimited_ocr_v2_support.crop_transfer import (
 from sglang.srt.models.unlimited_ocr_v2_support.document_prefetch import EarlyEmbeddings
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import add_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -398,17 +397,6 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         ):
             return super()._encode_ocr1_features(images)
 
-    def _process_image_input(self, mm_items: List[MultimodalDataItem]) -> torch.Tensor:
-        """Batch matching crop geometries; encode mixed geometries separately."""
-        if (
-            len(mm_items) == 1
-            or len({tuple(item.images_crop.shape) for item in mm_items}) == 1
-        ):
-            return super()._process_image_input(mm_items)
-        encode_one = super()._process_image_input
-        features = [encode_one([item]) for item in mm_items]
-        return torch.cat(features, dim=0)
-
     # SAM's relative-position bias is about 0.4 GiB per 1024px image; cap
     # vision batches at eight to bound memory.
     _VIT_MAX_BATCH = 8
@@ -515,14 +503,15 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
             positions=positions,
         )
 
+    # DASH attention keeps separate Q/K/V; only the MLP is fused.
+    _stacked_params_mapping = (
+        (".gate_up_proj", ".gate_proj", 0),
+        (".gate_up_proj", ".up_proj", 1),
+    )
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         """Remap checkpoint keys (see ``_rewrite_v2_names``) and load all params."""
         clear_sam_rel_pos_cache()
-        # Only the MLP is fused; attention keeps separate q/k/v (see __init__).
-        stacked_params_mapping = [
-            (".gate_up_proj", ".gate_proj", 0),
-            (".gate_up_proj", ".up_proj", 1),
-        ]
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
         shadowed = 0
@@ -532,30 +521,9 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
             if name == "__shadowed__":
                 shadowed += 1
                 continue
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name:
-                    continue
-                name = name.replace(weight_name, param_name)
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-                if (
-                    "mlp.experts." in name or "mlp.shared_experts." in name
-                ) and name not in params_dict:
-                    continue
-                param = params_dict[name]
-                param.weight_loader(param, loaded_weight, shard_id)
-                break
-            else:
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-                if (
-                    "mlp.experts." in name or "mlp.shared_experts." in name
-                ) and name not in params_dict:
-                    continue
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight)
-            loaded_params.add(name)
+            loaded_name = self._load_weight(params_dict, name, loaded_weight)
+            if loaded_name is not None:
+                loaded_params.add(loaded_name)
 
         unloaded = params_dict.keys() - loaded_params
         if unloaded:
@@ -630,20 +598,11 @@ def _rewrite_v2_names(
         yield _lm_prefix(name), weight
 
 
-_VISION_KEYS = (
-    "image_newline",
-    ".projector",
-    "vision_model",
-    "sam_model",
-    "view_seperator",
-)
-
-
 def _lm_prefix(name: str) -> str:
     """Add the extra `model.` level the LM tower needs; vision keys lose theirs."""
     if not name.startswith("model."):
         return name
-    if any(key in name for key in _VISION_KEYS):
+    if any(key in name for key in UnlimitedOCRV2ForCausalLM._vision_keys):
         return name[len("model.") :]
     return name.replace("model.", "model.model.", 1)
 

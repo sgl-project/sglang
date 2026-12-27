@@ -3,13 +3,14 @@ title: __MODEL_DISPLAY__
 description: "Deploy __MODEL_DISPLAY__ with SGLang Diffusion."
 metatags:
     description: "Serve __MODEL_DISPLAY__ for __PRIMARY_CAPABILITY__ with SGLang Diffusion."
+modalities: [__OUTPUT_MODALITIES__]
+use_cases: [__USE_CASES__]
+capabilities: [__CAPABILITIES__]
+highlights: ["__HIGHLIGHT__"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/__HF_ORG__/__MODEL_SLUG__.jsx';
-
-<DiffusionModelTags tags={["__MODALITY__", "__PRIMARY_TASK__", "__DIFFERENTIATOR__", "__IMPORTANT_BOUNDARY__"]} />
 
 ## 1. Quick start
 

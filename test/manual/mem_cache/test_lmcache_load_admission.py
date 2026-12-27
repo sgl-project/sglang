@@ -148,7 +148,8 @@ class TestLMCacheLoadAdmission(unittest.TestCase):
             "8192",
             "--context-length",
             "4096",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph",
+            "--disable-prefill-cuda-graph",
         ]
         if enable_lmcache:
             args += [

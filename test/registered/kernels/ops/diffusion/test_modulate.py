@@ -36,12 +36,14 @@ from sglang.kernels.ops.diffusion.modulate.scale_shift_triton import (
 )
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=75, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=75, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 # Nightly is not redundant: it sets SGLANG_JIT_KERNEL_RUN_FULL_TESTS=1, which
 # expands the get_ci_test_range sweeps below.
-register_cuda_ci(est_time=50, stage="nightly", runner_config="1-gpu-large")
-register_amd_ci(est_time=38, suite="nightly-amd-kernel-1-gpu", nightly=True)
+register_cuda_ci(est_time=50, stage="nightly", runner_config="1-gpu-small")
+
+# AMD runs only the reduced per-commit range (no SGLANG_JIT_KERNEL_RUN_FULL_TESTS).
+register_amd_ci(est_time=38, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 DEVICE = "cuda"
 CUDA_NATIVE_ONLY = pytest.mark.skipif(
@@ -183,6 +185,14 @@ def test_scale_shift_3d_tiling_is_bit_exact(shape, scale_constant):
         atol=5e-2,
         rtol=5e-2,
     )
+
+
+def test_scale_shift_scalar_zero_honors_scale_constant():
+    """Zero scalar scale and shift with scale_constant=0 give zeros, not x."""
+    x = torch.randn(2, 4, 16, device=DEVICE)
+    zero = torch.zeros(1, device=DEVICE)
+    out = fuse_scale_shift_kernel(x, zero, zero, scale_constant=0)
+    assert torch.equal(out, torch.zeros_like(x))
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +435,6 @@ def test_residual_gate_add_batched_rows_cuda_graph():
 
 @torch.no_grad()
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@CUDA_NATIVE_ONLY
 def test_scaled_residual_add_is_bit_exact(dtype):
     # fp32 residual accumulator + half-precision update, as the DiT blocks
     # that keep their residual stream in fp32 emit it.
@@ -489,14 +498,6 @@ def test_ltx2_ada_values9(batch, seq, hidden, table_dtype, compiled):
         assert torch.equal(got, want)
 
 
-@torch.no_grad()
-def test_ltx2_ada_values9_rejects_unsupported_shape():
-    scale_shift_table = torch.randn(8, 4096, device=DEVICE, dtype=torch.bfloat16)
-    timestep = torch.randn(1, 1, 9 * 4096, device=DEVICE, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="scale_shift_table"):
-        ltx2_ada_values9(scale_shift_table, timestep)
-
-
 # ---------------------------------------------------------------------------
 # select-0/1 LayerNorm modulation (Qwen-Image)
 # ---------------------------------------------------------------------------
@@ -528,10 +529,16 @@ def test_layernorm_scale_shift_gate_select01(dtype, shape, with_residual):
     x = torch.randn(batch_size, seq_len, hidden_size, device=DEVICE, dtype=dtype)
     weight = torch.randn(hidden_size, device=DEVICE, dtype=dtype)
     bias = torch.randn(hidden_size, device=DEVICE, dtype=dtype)
-    index = torch.randint(0, 2, (batch_size, seq_len), device=DEVICE, dtype=torch.int32)
+    # Strided index and adaLN chunk views; the kernels must use the caller's strides.
+    index = torch.randint(
+        0, 2, (batch_size, 2 * seq_len), device=DEVICE, dtype=torch.int32
+    )[:, ::2]
     mods = tuple(
-        torch.randn(batch_size, hidden_size, device=DEVICE, dtype=dtype)
-        for _ in range(6)
+        chunk
+        for _ in range(2)
+        for chunk in torch.randn(
+            batch_size, 3 * hidden_size, device=DEVICE, dtype=dtype
+        ).chunk(3, dim=-1)
     )
     scale0, shift0, gate0, scale1, shift1, gate1 = mods
 

@@ -10,19 +10,19 @@ python3 -m unittest test_pp_single_node_extra.TestGLM41VPPAccuracy.test_mmmu
 
 import time
 import unittest
-from types import SimpleNamespace
 
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST_VL_PP,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+    DEFAULT_URL_FOR_TEST,
     is_in_amd_ci,
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=334, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=293, stage="extra-b", runner_config="4-gpu-h100")
 register_amd_ci(est_time=350, suite="extra-b-test-4-gpu-amd")
 
 
@@ -34,7 +34,7 @@ class TestQwenVLPPAccuracy(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.model = DEFAULT_MODEL_NAME_FOR_TEST_VL_PP
-        cls.base_url = "http://127.0.0.1:23333"
+        cls.base_url = DEFAULT_URL_FOR_TEST
         cls.process = popen_launch_server(
             DEFAULT_MODEL_NAME_FOR_TEST_VL_PP,
             cls.base_url,
@@ -51,15 +51,7 @@ class TestQwenVLPPAccuracy(unittest.TestCase):
         )
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(f"{metrics=}")
 
@@ -76,7 +68,7 @@ class TestQwenVLPPAccuracy(unittest.TestCase):
 class TestQwenPPTieWeightsAccuracy(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.base_url = "http://127.0.0.1:23335"  # different ports to avoid conflicts
+        cls.base_url = DEFAULT_URL_FOR_TEST
         cls.model_name = (
             "Qwen/Qwen3-0.6B"  # qwen3 < 8B all have tie_word_embeddings = True
         )
@@ -95,14 +87,8 @@ class TestQwenPPTieWeightsAccuracy(unittest.TestCase):
         )
 
         try:
-            args = SimpleNamespace(
-                base_url=self.base_url,
-                model=self.model_name,
-                eval_name="gsm8k",
-                api="completion",
-                max_tokens=512,
-                num_examples=512,
-                num_threads=128,
+            args = gsm8k_completion_args(
+                self.base_url, self.model_name, num_examples=512
             )
             metrics = run_eval(args)
             time.sleep(5)
@@ -130,7 +116,7 @@ class TestQwenPPTieWeightsAccuracy(unittest.TestCase):
 class TestQwenMoePPAccuracy(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.base_url = "http://127.0.0.1:23336"  # different ports to avoid conflicts
+        cls.base_url = DEFAULT_URL_FOR_TEST
         cls.model_name = "Qwen/Qwen3-30B-A3B"  # replace with your Qwen Model if needed
 
     def run_gsm8k_test(self, pp_size):
@@ -147,14 +133,8 @@ class TestQwenMoePPAccuracy(unittest.TestCase):
         )
 
         try:
-            args = SimpleNamespace(
-                base_url=self.base_url,
-                model=self.model_name,
-                eval_name="gsm8k",
-                api="completion",
-                max_tokens=512,
-                num_examples=512,
-                num_threads=128,
+            args = gsm8k_completion_args(
+                self.base_url, self.model_name, num_examples=512
             )
             metrics = run_eval(args)
             time.sleep(5)

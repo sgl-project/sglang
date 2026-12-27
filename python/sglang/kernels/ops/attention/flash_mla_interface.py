@@ -17,6 +17,13 @@ import torch
 from flash_mla import fused_norm_rope_attn_rope_cast as _mega
 from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
+try:
+    from flash_mla import flash_mla_sparse_mqa_fp8_fwd as _sparse_mqa_fp8_fwd
+    from flash_mla import flash_mla_sparse_mqa_fwd as _sparse_mqa_fwd
+except ImportError:
+    # Wheels before the SM100 sparse-MQA kernels; the Triton kernels serve instead.
+    _sparse_mqa_fwd = _sparse_mqa_fp8_fwd = None
+
 # 512 fp8 values + 4 fp32 scales; the V4.1 formats have the same size, which is
 # why the tensor-metadata API (it predates V4.1) reads such a cache as V3.2.
 _V32_NO_ROPE_BYTES_PER_TOKEN = 528
@@ -36,6 +43,17 @@ _MEGA_FIXED_PARAMS = dict(
 # many main + extra indices; below it it schedules nothing and leaves the
 # metadata empty. Mirrors `enable_split_kv` in FlashMLA's csrc/api/sparse_decode.cpp.
 SPLIT_KV_MIN_TOPK = 641
+
+
+def supports_native_heads() -> bool:
+    """Whether the installed wheel's legacy sparse decode takes any head count
+    in [1, 128] on SM100, plus token packing (``heads_per_group``)."""
+    return hasattr(flash_mla, "sparse_decode_num_sm_parts")
+
+
+def sparse_decode_num_sm_parts(b: int, s_q: int, h_q: int) -> int:
+    """Rows of the split-KV schedule the legacy sparse decode kernel expects."""
+    return flash_mla.sparse_decode_num_sm_parts(b, s_q, h_q)
 
 
 def get_mla_metadata(
@@ -85,11 +103,15 @@ def flash_mla_with_kvcache(
     kv_format: Optional[str] = None,
     *,
     use_legacy: bool = True,
+    heads_per_group: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Paged MLA decode. ``tile_scheduler_metadata`` is a ``FlashMLASchedMeta``,
     or the schedule tensors from ``get_mla_metadata(cache_seqlens, ...)`` with
     ``num_splits``, which ride on a fresh ``FlashMLASchedMeta`` (legacy only:
-    V3.2 sparse, dense bf16, or dense fp8 when ``q`` is fp8)."""
+    V3.2 sparse, dense bf16, or dense fp8 when ``q`` is fp8). ``heads_per_group``
+    > 0 decodes token-packed ``q`` / ``indices`` (see ``dsa.flashmla_token_pack``)."""
+    # Only wheels with native heads accept the keyword.
+    extra = {"heads_per_group": heads_per_group} if heads_per_group else {}
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
     if isinstance(tile_scheduler_metadata, FlashMLASchedMeta):
@@ -138,6 +160,7 @@ def flash_mla_with_kvcache(
         kv_format=kv_format,
         descale_q=descale_q,
         descale_k=descale_k,
+        **extra,
     )
 
 
@@ -236,3 +259,31 @@ def flash_mla_mega_decode(
         use_legacy=use_legacy,
         **_MEGA_FIXED_PARAMS,
     )
+
+
+def flash_mla_sparse_fwd_small_heads(
+    q, kv, indices, sm_scale, active_heads, attn_sink=None, topk_length=None
+):
+    """Compact, output-only prefill; Q/sink are padded to 64 heads."""
+    return flash_mla.flash_mla_sparse_fwd_small_heads(
+        q, kv, indices, sm_scale, active_heads, attn_sink, topk_length
+    )
+
+
+def has_sparse_mqa() -> bool:
+    """Return True when the installed FlashMLA wheel exposes SM100 sparse-MQA ops."""
+    return _sparse_mqa_fwd is not None and _sparse_mqa_fp8_fwd is not None
+
+
+def flash_mla_sparse_mqa_fwd(
+    q, kv, indices, sm_scale, attn_sink=None, topk_length=None, out=None
+):
+    """SM100 sparse MQA over BF16 ``[s_kv, 1, 512]`` ``[K | V]`` rows."""
+    return _sparse_mqa_fwd(q, kv, indices, sm_scale, attn_sink, topk_length, out)
+
+
+def flash_mla_sparse_mqa_fp8_fwd(
+    q, kv, indices, sm_scale, attn_sink=None, topk_length=None, out=None
+):
+    """SM100 sparse MQA over uint8 ``[s_kv, 1, 528]`` ``fp8_ds_mla`` rows."""
+    return _sparse_mqa_fp8_fwd(q, kv, indices, sm_scale, attn_sink, topk_length, out)

@@ -98,10 +98,20 @@ class DFlashVerifyInput(SpecInput):
         )
         if not batch.forward_mode.is_idle():
             # Rebuild mamba track indices (lazy: gather the positions planned
-            # by mamba_lazy_spec_prepare) and clear the stale extend-time mask
+            # by plan_verify_tracking) and clear the stale extend-time mask
             # before init_new snapshots them into the verify ForwardBatch.
             # Same hook eagle/ngram/dspark run before TARGET_VERIFY.
             prepare_mamba_track_for_verify(batch)
+            # Host upper bound of this batch's final KV lengths: bounds the
+            # backend's replay page-table copies in mirrorless mode without a
+            # D2H sync (mirrors eagle_utils.eagle_prepare_for_verify). Test
+            # batches may be bare namespaces without reqs; consumers fall back
+            # to full-width when the hint is absent.
+            reqs = getattr(batch, "reqs", None)
+            if reqs:
+                batch.max_seq_len_host = (
+                    max((req.seqlen for req in reqs), default=0) + self.draft_token_num
+                )
         verify_forward_batch = ForwardBatch.init_new(
             batch,
             target_worker.model_runner,

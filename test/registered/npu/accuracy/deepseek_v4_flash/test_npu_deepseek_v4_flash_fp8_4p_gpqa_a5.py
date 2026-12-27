@@ -13,7 +13,7 @@ from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(
     est_time=7200,
-    suite="nightly-acc-4-npu-a5",
+    suite="nightly-acc-test-4-npu-a5",
     nightly=True,
 )
 
@@ -34,31 +34,19 @@ DEEPSEEK_V4_FLASH_FP8_4P_ENVS = {
     "DEEPEP_NORMAL_LONG_SEQ_ROUND": "16",
     "DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS": "2048",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "256",
-    # dsv4
-    "IS_DEEPSEEK_V4": "1",
-    "USE_FUSED_HC_PRE_ASCENDC": "1",
-    "SGLANG_DSV4_NPU_FUSED_COMPRESSOR": "1",
-    "SGLANG_DSV4_NPU_FUSED_COMPRESSOR_PREFILL": "1",
     # skip gpu branch
-    "SGLANG_OPT_USE_OVERLAP_STORE_CACHE": "False",
-    "FORCE_DRAFT_MODEL_NON_QUANT": "1",
     "SGLANG_DSV4_FP4_EXPERTS": "True",
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
     "SGLANG_OPT_BF16_FP32_GEMM_ALGO": "torch",
     "SGLANG_OPT_USE_FUSED_HASH_TOPK": "False",
-    "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
-    "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "False",
     "SGLANG_OPT_USE_TILELANG_MHC_POST": "False",
     "SGLANG_OPT_FP8_WO_A_GEMM": "False",
     # performance
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_NPU_USE_MULTI_STREAM": "1",
-    "USE_NPU_MOE_GATING_TOP_K": "1",
     "ASCEND_LAUNCH_BLOCKING": "1",
     # Dspark
     "SGLANG_RAGGED_VERIFY_MODE": "static",
-    "SGLANG_DSPARK_FAST_KERNEL": "0",
-    "SGLANG_DSPARK_FAST_SAMPLING": "0",
 }
 
 DEEPSEEK_V4_FLASH_FP8_4P_OTHER_ARGS = [
@@ -89,9 +77,12 @@ DEEPSEEK_V4_FLASH_FP8_4P_OTHER_ARGS = [
     "auto",
     "--enable-dp-lm-head",
     "--disable-radix-cache",
-    "--enable-dp-attention",
-    "--dp-size",
+    "--attn-dp-size",
     4,
+    "--cuda-graph-backend-prefill",
+    "breakable",
+    "--cuda-graph-bs-prefill",
+    128,
     "--reasoning-parser",
     "deepseek-v4",
     "--speculative-algorithm",
@@ -107,9 +98,9 @@ DEEPSEEK_V4_FLASH_FP8_4P_OTHER_ARGS = [
     "--speculative-dspark-block-size",
     5,
     "--moe-a2a-backend",
-    "deepep",
-    "--deepep-mode",
-    "auto",
+    "ascend_ops",
+    "--moe-ascend-ops-config",
+    '{"prefill":"allgather","decode":"low_latency"}',
     "--quantization",
     "fp8",
 ]
