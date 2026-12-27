@@ -74,6 +74,7 @@ def serving_chat(model, path, config, tokenizer, server_args, is_multimodal):
     tokenizer_manager = SimpleNamespace(
         tokenizer=tokenizer,
         processor=None,
+        mm_processor=None,
         server_args=server_args,
         served_model_name=server_args.served_model_name,
         model_path=path,

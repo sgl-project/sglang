@@ -12,7 +12,7 @@ use super::pydantic_dump::{
 };
 use super::template_context::{
     CONTEXT_TOKENS, DEFAULT_FALSE_KWARGS, RESERVED_KWARGS, decline_unrepresentable_numbers,
-    has_unrepresentable_raw_numbers, prepare_model_jinja_args, render_model_jinja, template_tools,
+    prepare_model_jinja_args, render_model_jinja, template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::py::py_truthy;
@@ -61,7 +61,6 @@ pub(crate) fn render(
     }
     let tools = template_tools(&request, true)?;
     let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
-    let has_unrepresentable_number = has_unrepresentable_raw_numbers(&messages, tools.as_deref());
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -74,7 +73,7 @@ pub(crate) fn render(
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
-    decline_unrepresentable_numbers(has_unrepresentable_number, &messages)?;
+    decline_unrepresentable_numbers(&messages, tools.as_deref())?;
     let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
     Ok((prompt, prefix))
 }
