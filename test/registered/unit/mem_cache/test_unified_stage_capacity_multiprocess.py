@@ -55,7 +55,6 @@ def _limits_worker(rank, path):
     from sglang.srt.managers.req_types import FINISH_ABORT
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache import kv_cache_builder
-    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
@@ -71,10 +70,7 @@ def _limits_worker(rank, path):
     allocator = build_unified_bundle(
         _FULL_WINDOW_STAGES[rank]
     ).token_to_kv_pool_allocator
-    configurator = KVCacheConfigurator.__new__(KVCacheConfigurator)
-    configurator.is_hybrid_swa = True
     runner = ModelRunner.__new__(ModelRunner)
-    runner.kv_cache_configurator = configurator
     runner.is_hybrid_swa = True
     runner.max_total_num_tokens = runner.full_max_total_num_tokens = 64
     runner.swa_max_total_num_tokens = 64

@@ -171,7 +171,6 @@ pub(super) fn detect_model_effort(template: &str) -> super::models::ModelEffort 
     }
     ModelEffort::Default
 }
-
 /// Evaluate `parser/template_detection.py::REASONING_MODE_RULES` in exact rule order.
 fn detect_reasoning_mode(template: &str) -> ThinkingPolicy {
     if let Some(policy) = fixed_checkpoint_policy(template) {
