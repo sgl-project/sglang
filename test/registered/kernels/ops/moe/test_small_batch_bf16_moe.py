@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Numerical parity, routing edge-case, CUDA graph, and dispatch tests for small-batch BF16 MoE."""
-
 import sys
+from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -22,16 +22,19 @@ from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_expert
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import published_topology
 
 register_cuda_ci(est_time=45, stage="base-b", runner_config="1-gpu-small")
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
 
-set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
-get_parallel().override_permanently(tp_group=None)
+
+@pytest.fixture(autouse=True)
+def runtime():
+    with published_topology(role="scheduler"), get_parallel().override(tp_group=None):
+        yield
 
 
 def _reference_routed_bf16(
@@ -75,30 +78,14 @@ def _make_inputs(
     seed: int = 0,
 ):
     gen = torch.Generator(device="cuda").manual_seed(seed)
-    x = (
-        torch.randn(
-            (tokens, hidden_size), dtype=torch.bfloat16, device="cuda", generator=gen
-        )
-        * 0.25
-    )
-    w1 = (
-        torch.randn(
-            (num_experts, 2 * inter_size, hidden_size),
-            dtype=torch.bfloat16,
-            device="cuda",
-            generator=gen,
-        )
-        * 0.05
-    )
-    w2 = (
-        torch.randn(
-            (num_experts, hidden_size, inter_size),
-            dtype=torch.bfloat16,
-            device="cuda",
-            generator=gen,
-        )
-        * 0.05
-    )
+
+    def rand(*shape):
+        return torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=gen)
+
+    x = rand(tokens, hidden_size) * 0.25
+    w1 = rand(num_experts, 2 * inter_size, hidden_size) * 0.05
+    w2 = rand(num_experts, hidden_size, inter_size) * 0.05
+
     if routing == "uniform":
         scores = torch.randn(
             (tokens, num_experts), dtype=torch.float32, device="cuda", generator=gen
@@ -141,10 +128,6 @@ def _make_inputs(
 def test_small_batch_bf16_moe_parity(tokens: int, routing: str):
     x, w1, w2, weights, ids = _make_inputs(
         tokens,
-        hidden_size=512,
-        inter_size=128,
-        num_experts=32,
-        top_k=10,
         routing=routing,
         seed=100 + tokens,
     )
@@ -153,7 +136,6 @@ def test_small_batch_bf16_moe_parity(tokens: int, routing: str):
     expected = _reference_routed_bf16(x, w1, w2, weights, ids)
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
-    # Determinism across repeated launches and inplace equivalence.
     actual2 = small_batch_bf16_moe(x, w1, w2, weights, ids)
     assert torch.equal(actual, actual2)
     x_inplace = x.clone()
@@ -170,8 +152,6 @@ def test_small_batch_bf16_moe_qwen35_mtp_shape_matches_triton(tokens: int):
         hidden_size=4096,
         inter_size=1024,
         num_experts=64,
-        top_k=10,
-        routing="uniform",
         seed=200 + tokens,
     )
     runner_cfg = MoeRunnerConfig(
@@ -189,9 +169,7 @@ def test_small_batch_bf16_moe_qwen35_mtp_shape_matches_triton(tokens: int):
 def test_small_batch_bf16_moe_topk_and_scaling(tokens: int, top_k: int):
     x, w1, w2, weights, ids = _make_inputs(
         tokens,
-        hidden_size=512,
         inter_size=256,
-        num_experts=32,
         top_k=top_k,
         ids_dtype=torch.int64,
         weights_dtype=torch.bfloat16,
@@ -210,10 +188,6 @@ def test_small_batch_bf16_moe_topk_and_scaling(tokens: int, top_k: int):
 def test_small_batch_bf16_moe_dropped_and_nonlocal_routes(tokens: int):
     x, w1, w2, weights, ids = _make_inputs(
         tokens,
-        hidden_size=512,
-        inter_size=128,
-        num_experts=32,
-        top_k=10,
         seed=400 + tokens,
     )
     ids[0, 3] = -1
@@ -224,7 +198,6 @@ def test_small_batch_bf16_moe_dropped_and_nonlocal_routes(tokens: int):
     expected = _reference_routed_bf16(x, w1, w2, weights, ids)
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
-    # All routes dropped -> exact zeros.
     ids.fill_(-1)
     all_dropped = small_batch_bf16_moe(x, w1, w2, weights, ids)
     assert torch.equal(all_dropped, torch.zeros_like(x))
@@ -235,10 +208,6 @@ def test_small_batch_bf16_moe_dropped_and_nonlocal_routes(tokens: int):
 def test_small_batch_bf16_moe_cuda_graph(tokens: int):
     x, w1, w2, weights, ids = _make_inputs(
         tokens,
-        hidden_size=512,
-        inter_size=128,
-        num_experts=32,
-        top_k=10,
         seed=500 + tokens,
     )
     expected = small_batch_bf16_moe(x, w1, w2, weights, ids)
@@ -248,13 +217,8 @@ def test_small_batch_bf16_moe_cuda_graph(tokens: int):
     g.replay()
     assert torch.equal(captured, expected)
 
-    # Mutate inputs in-place and replay to verify zero captured-data staleness.
     x2, _, _, weights2, ids2 = _make_inputs(
         tokens,
-        hidden_size=512,
-        inter_size=128,
-        num_experts=32,
-        top_k=10,
         routing="skewed",
         seed=600 + tokens,
     )
@@ -268,182 +232,77 @@ def test_small_batch_bf16_moe_cuda_graph(tokens: int):
 
 @pytest.mark.parametrize("tokens", [1, 4, 8, 16])
 @torch.inference_mode()
-def test_triton_runner_dispatches_small_batch_bf16_moe(tokens: int, monkeypatch):
-    from sglang.kernels.ops.moe import small_batch_bf16_moe as mod
-
-    x, w1, w2, weights, ids = _make_inputs(
-        tokens,
-        hidden_size=512,
-        inter_size=128,
-        num_experts=32,
-        top_k=10,
-        seed=700 + tokens,
+def test_triton_runner_dispatches_small_batch_bf16_moe(tokens: int):
+    x, w1, w2, weights, ids = _make_inputs(tokens, seed=700 + tokens)
+    topk = StandardTopKOutput(weights, ids, None)
+    config = MoeRunnerConfig(
+        num_experts=32, num_local_experts=32, top_k=10, inplace=False
     )
-    called = []
-    orig = mod.small_batch_bf16_moe
-
-    def spy(*args, **kwargs):
-        called.append(args[0].shape[0])
-        return orig(*args, **kwargs)
-
-    monkeypatch.setattr(mod, "small_batch_bf16_moe", spy)
-    out = fused_experts_none_to_triton(
-        StandardDispatchOutput(
-            hidden_states=x,
-            hidden_states_scale=None,
-            topk_output=StandardTopKOutput(weights, ids, None),
-        ),
-        TritonMoeQuantInfo(w13_weight=w1, w2_weight=w2),
-        MoeRunnerConfig(num_experts=32, num_local_experts=32, top_k=10, inplace=False),
-    )
-    assert called == [tokens]
+    dispatch = StandardDispatchOutput(x, None, topk)
+    quant = TritonMoeQuantInfo(w13_weight=w1, w2_weight=w2)
+    with patch(
+        "sglang.kernels.ops.moe.small_batch_bf16_moe.small_batch_bf16_moe",
+        wraps=small_batch_bf16_moe,
+    ) as kernel:
+        out = fused_experts_none_to_triton(dispatch, quant, config).hidden_states
+    kernel.assert_called_once()
     expected = _reference_routed_bf16(x, w1, w2, weights, ids)
-    torch.testing.assert_close(out.hidden_states, expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+    triton_out = fused_experts(x, w1, w2, topk, config)
+    torch.testing.assert_close(out, triton_out, atol=1e-2, rtol=1e-2)
 
 
 @torch.inference_mode()
-def test_triton_runner_fallback_outside_supported_envelope():
-    # Tokens > MAX_TOKENS falls back to standard Triton MoE.
-    over_m = SMALL_BATCH_BF16_MOE_MAX_TOKENS + 1
+def test_triton_runner_above_token_limit():
     x, w1, w2, weights, ids = _make_inputs(
-        over_m, hidden_size=512, inter_size=128, num_experts=32, top_k=10, seed=800
+        SMALL_BATCH_BF16_MOE_MAX_TOKENS + 1, seed=800
     )
-    dispatch = StandardDispatchOutput(
-        hidden_states=x,
-        hidden_states_scale=None,
-        topk_output=StandardTopKOutput(weights, ids, None),
-    )
+    dispatch = StandardDispatchOutput(x, None, StandardTopKOutput(weights, ids, None))
     qinfo = TritonMoeQuantInfo(w13_weight=w1, w2_weight=w2)
     rcfg = MoeRunnerConfig(
         num_experts=32, num_local_experts=32, top_k=10, inplace=False
     )
     assert _try_small_batch_bf16_moe(dispatch, qinfo, rcfg) is None
-    # Verify fallback still executes cleanly end-to-end.
-    fallback_out = fused_experts_none_to_triton(dispatch, qinfo, rcfg).hidden_states
+    fallback = fused_experts_none_to_triton(dispatch, qinfo, rcfg).hidden_states
     expected = _reference_routed_bf16(x, w1, w2, weights, ids)
-    torch.testing.assert_close(fallback_out, expected, atol=2e-2, rtol=2e-2)
-
-    # Unsupported runner / quant / activation / top_k options must return None.
-    x1, w1, w2, weights1, ids1 = _make_inputs(
-        4, hidden_size=512, inter_size=128, num_experts=32, top_k=10, seed=801
-    )
-    d1 = StandardDispatchOutput(x1, None, StandardTopKOutput(weights1, ids1, None))
-    assert (
-        _try_small_batch_bf16_moe(
-            d1,
-            qinfo,
-            MoeRunnerConfig(num_experts=32, num_local_experts=32, activation="gelu"),
-        )
-        is None
-    )
-    assert (
-        _try_small_batch_bf16_moe(
-            d1,
-            qinfo,
-            MoeRunnerConfig(num_experts=32, num_local_experts=32, no_combine=True),
-        )
-        is None
-    )
-    assert (
-        _try_small_batch_bf16_moe(
-            d1,
-            qinfo,
-            MoeRunnerConfig(
-                num_experts=32, num_local_experts=32, apply_router_weight_on_input=True
-            ),
-        )
-        is None
-    )
-    b13 = torch.zeros((32, 256), dtype=torch.bfloat16, device="cuda")
-    assert (
-        _try_small_batch_bf16_moe(
-            d1, TritonMoeQuantInfo(w13_weight=w1, w2_weight=w2, b13=b13), rcfg
-        )
-        is None
-    )
-    # fp16 falls back cleanly.
-    d_fp16 = StandardDispatchOutput(
-        x1.half(), None, StandardTopKOutput(weights1, ids1, None)
-    )
-    assert (
-        _try_small_batch_bf16_moe(
-            d_fp16, TritonMoeQuantInfo(w13_weight=w1.half(), w2_weight=w2.half()), rcfg
-        )
-        is None
-    )
-    # top_k == 1 falls back cleanly.
-    d_k1 = StandardDispatchOutput(
-        x1,
-        None,
-        StandardTopKOutput(
-            weights1[:, :1].contiguous(), ids1[:, :1].contiguous(), None
-        ),
-    )
-    assert _try_small_batch_bf16_moe(d_k1, qinfo, rcfg) is None
+    torch.testing.assert_close(fallback, expected, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.parametrize("tokens", [1, 4, 8])
 @torch.inference_mode()
-def test_qwen35_mtp_moe_with_shared_expert_and_gate(tokens: int):
-    """Preserve separate shared expert + sigmoid gate + routed weighted sum."""
-    hidden_size, inter_size, num_experts, top_k = 512, 128, 32, 10
-    x, w1, w2, weights, ids = _make_inputs(
-        tokens,
-        hidden_size=hidden_size,
-        inter_size=inter_size,
-        num_experts=num_experts,
-        top_k=top_k,
-        seed=900 + tokens,
-    )
-    gen = torch.Generator(device="cuda").manual_seed(950 + tokens)
-    shared_w13 = (
-        torch.randn(
-            (2 * inter_size, hidden_size),
-            dtype=torch.bfloat16,
-            device="cuda",
-            generator=gen,
-        )
-        * 0.05
-    )
-    shared_w2 = (
-        torch.randn(
-            (hidden_size, inter_size),
-            dtype=torch.bfloat16,
-            device="cuda",
-            generator=gen,
-        )
-        * 0.05
-    )
-    shared_gate_w = (
-        torch.randn(
-            (1, hidden_size), dtype=torch.bfloat16, device="cuda", generator=gen
-        )
-        * 0.05
-    )
-
-    def _shared_branch(inp: torch.Tensor) -> torch.Tensor:
-        gu = F.linear(inp, shared_w13)
-        gate, up = gu.chunk(2, dim=-1)
-        se_out = F.linear(F.silu(gate) * up, shared_w2)
-        return F.sigmoid(F.linear(inp, shared_gate_w)) * se_out
-
-    topk_out = StandardTopKOutput(weights, ids, None)
-    rcfg = MoeRunnerConfig(
-        num_experts=num_experts,
-        num_local_experts=num_experts,
-        top_k=top_k,
-        inplace=False,
-    )
+def test_triton_runner_unsupported_options():
+    x, w1, w2, weights, ids = _make_inputs(4, seed=801)
+    topk = StandardTopKOutput(weights, ids, None)
+    dispatch = StandardDispatchOutput(x, None, topk)
     qinfo = TritonMoeQuantInfo(w13_weight=w1, w2_weight=w2)
-    shared = _shared_branch(x)
-    ref_total = fused_experts(x, w1, w2, topk_out, rcfg) + shared
-    opt_total = (
-        fused_experts_none_to_triton(
-            StandardDispatchOutput(x, None, topk_out), qinfo, rcfg
-        ).hidden_states
-        + shared
+    config = MoeRunnerConfig(
+        num_experts=32, num_local_experts=32, top_k=10, inplace=False
     )
-    torch.testing.assert_close(opt_total, ref_total, atol=1e-2, rtol=1e-2)
+    assert _try_small_batch_bf16_moe(dispatch, qinfo, config) is not None
+
+    for option in (
+        dict(activation="gelu"),
+        dict(no_combine=True),
+        dict(apply_router_weight_on_input=True),
+    ):
+        assert (
+            _try_small_batch_bf16_moe(dispatch, qinfo, replace(config, **option))
+            is None
+        ), option
+
+    biased = TritonMoeQuantInfo(
+        w13_weight=w1, w2_weight=w2, b13=w1.new_zeros(w1.shape[:2])
+    )
+    assert _try_small_batch_bf16_moe(dispatch, biased, config) is None
+
+    half = StandardDispatchOutput(x.half(), None, topk)
+    half_weights = TritonMoeQuantInfo(w13_weight=w1.half(), w2_weight=w2.half())
+    assert _try_small_batch_bf16_moe(half, half_weights, config) is None
+
+    top1 = StandardTopKOutput(
+        weights[:, :1].contiguous(), ids[:, :1].contiguous(), None
+    )
+    single = StandardDispatchOutput(x, None, top1)
+    assert _try_small_batch_bf16_moe(single, qinfo, replace(config, top_k=1)) is None
 
 
 if __name__ == "__main__":
