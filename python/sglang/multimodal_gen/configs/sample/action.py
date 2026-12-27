@@ -162,7 +162,12 @@ class ActionSamplingParams:
             self._set_output_file_name()
 
     def _set_output_file_ext(self):
-        if self.output_file_name and not self.output_file_name.endswith(".json"):
+        if not self.output_file_name:
+            return
+        stem, ext = os.path.splitext(self.output_file_name)
+        if ext.lower() == ".json":
+            self.output_file_name = f"{stem}.json"
+        else:
             self.output_file_name = f"{self.output_file_name}.json"
 
     def _set_output_file_name(self):

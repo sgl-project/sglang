@@ -638,9 +638,23 @@ class SamplingParams:
     realtime_chunk_size: int | None = None
 
     def _set_output_file_ext(self):
-        # add extension if needed
-        output_extensions = (".mp4", ".jpg", ".png", ".webp", ".obj", ".glb", ".json")
-        if not any(self.output_file_name.endswith(ext) for ext in output_extensions):
+        # add extension if needed; recognized extensions are matched
+        # case-insensitively and normalized to lowercase so downstream writers
+        # that dispatch on suffixes see the format the caller selected.
+        output_extensions = (
+            ".mp4",
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".webp",
+            ".obj",
+            ".glb",
+            ".json",
+        )
+        stem, ext = os.path.splitext(self.output_file_name)
+        if ext.lower() in output_extensions:
+            self.output_file_name = f"{stem}{ext.lower()}"
+        else:
             self.output_file_name = (
                 f"{self.output_file_name}.{self.data_type.get_default_extension()}"
             )
