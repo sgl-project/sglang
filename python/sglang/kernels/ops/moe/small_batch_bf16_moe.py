@@ -415,27 +415,22 @@ def can_use_small_batch_bf16_moe(
         hidden_states.is_cuda
         and not torch.compiler.is_compiling()
         and hidden_states.ndim == 2
-        and w1.ndim == 3
-        and w2.ndim == 3
+        and w1.ndim == w2.ndim == 3
         and topk_ids.ndim == 2
-        and topk_weights.ndim == 2
     ):
         return False
 
     tokens, hidden_size = hidden_states.shape
-    num_experts, w1_n, w1_k = w1.shape
-    w2_e, w2_n, inter_size = w2.shape
-    top_k = topk_ids.shape[1]
+    num_experts, output_size, inter_size = w2.shape
+    routed_tokens, top_k = topk_ids.shape
 
     return (
         0 < tokens <= SMALL_BATCH_BF16_MOE_MAX_TOKENS
         and top_k >= 2
         and tokens * top_k <= SMALL_BATCH_BF16_MOE_MAX_ROUTES
         and 0 < num_experts <= _MAX_EXPERTS
-        and w2_e == num_experts
-        and w1_k == hidden_size
-        and w2_n == hidden_size
-        and w1_n == 2 * inter_size
+        and w1.shape == (num_experts, 2 * inter_size, hidden_size)
+        and output_size == hidden_size
         and hidden_size >= _MIN_HIDDEN_SIZE
         and inter_size >= _MIN_INTERMEDIATE_SIZE
         and hidden_size % 16 == 0
@@ -448,8 +443,8 @@ def can_use_small_batch_bf16_moe(
         and hidden_states.dtype == w1.dtype == w2.dtype == torch.bfloat16
         and topk_ids.dtype in (torch.int32, torch.int64)
         and topk_weights.dtype in (torch.float32, torch.bfloat16, torch.float16)
-        and topk_ids.shape == (tokens, top_k)
-        and topk_weights.shape == (tokens, top_k)
+        and routed_tokens == tokens
+        and topk_weights.shape == topk_ids.shape
         and hidden_states.is_contiguous()
         and w1.is_contiguous()
         and w2.is_contiguous()
