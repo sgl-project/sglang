@@ -1773,6 +1773,8 @@ class Scheduler(
                 if self.metrics is not None:
                     for _, req in items:
                         self.metrics.finish(id(req), error=True)
+            # loop variables would keep the inputs of this request mapped while idle
+            item = req = None
 
         self._drain_deferred_replies()
         self._log_batch_metrics_summary()

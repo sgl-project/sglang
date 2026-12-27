@@ -17,6 +17,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.cosmos_dreams_transfer impor
 from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
     DiffusersGenericPipelineConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
+    DM1FlashPipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2KleinPipelineConfig,
     Flux2PipelineConfig,
@@ -93,6 +96,7 @@ __all__ = [
     "CosmosDreamsRealtimeConfig",
     "CosmosDreamsTransferConfig",
     "DiffusersGenericPipelineConfig",
+    "DM1FlashPipelineConfig",
     "HeliosDistilledConfig",
     "HeliosMidConfig",
     "HeliosT2VConfig",

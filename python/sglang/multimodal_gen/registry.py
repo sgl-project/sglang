@@ -28,6 +28,10 @@ if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.server_args import Backend
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.dm1_flash import (
+    DM1_FLASH_HF_PATHS,
+    is_dm1_flash_package,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     FluxPipelineConfig,
     effective_transformer_is_flux1_schnell,
@@ -560,6 +564,8 @@ def _get_config_info(
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[PRAXIS_HF_PATHS[0]])
     if is_flux3_image_package(model_path):
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[FLUX3_IMAGE_HF_PATHS[0]])
+    if is_dm1_flash_package(model_path):
+        return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[DM1_FLASH_HF_PATHS[0]])
 
     # A local HunyuanVideo-1.5 copy names its variant in its files; its directory
     # name usually contains HunyuanVideo v1's short name.
@@ -889,6 +895,8 @@ def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
         return "Flux3ImagePipeline"
     if is_lingbot_vla2_package(model_path):
         return "LingBotVLA2Pipeline"
+    if is_dm1_flash_package(model_path):
+        return "DM1FlashPipeline"
 
     normalized_model_path = _normalize_hf_cache_path(model_path)
     model_short_name = get_model_short_name(normalized_model_path)

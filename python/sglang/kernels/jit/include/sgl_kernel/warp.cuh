@@ -150,6 +150,30 @@ SGL_DEVICE T reduce_min(T value, mask_t active_mask = kFullMask) {
 }
 
 /**
+ * \brief Sum `kN` values over the warp with `kN - 1 + log2(32 / kN)` shuffles.
+ *
+ * Lane `j` of each group of `kN` lanes returns the total of `values[j]`.
+ *
+ * \param values Per-lane addends, overwritten with partial sums.
+ */
+template <uint32_t kN, typename T>
+SGL_DEVICE T reduce_sum_scatter(T (&values)[kN]) {
+  static_assert(host::is_pow2(kN) && kN <= kWarpThreads);
+  const uint32_t lane = threadIdx.x % kWarpThreads;
+#pragma unroll
+  for (uint32_t half = kN / 2; half > 0; half >>= 1) {
+    const bool upper = (lane & half) != 0;
+#pragma unroll
+    for (uint32_t i = 0; i < half; ++i) {
+      const T keep = upper ? values[i + half] : values[i];
+      const T send = upper ? values[i] : values[i + half];
+      values[i] = keep + __shfl_xor_sync(kFullMask, send, half);
+    }
+  }
+  return reduce_sum<kWarpThreads, kN>(values[0]);
+}
+
+/**
  * \brief Inclusive scan within each segment of `kWidth` lanes.
  *
  * Distinct from `reduce` above: every lane keeps its own running total rather

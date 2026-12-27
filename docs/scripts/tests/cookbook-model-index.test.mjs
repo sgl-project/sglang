@@ -36,7 +36,7 @@ test("every provider on a section overview has a mark that ships with the docs",
   const { models } = load("cookbook/model-index.jsx", "cookbookModelIndex");
   const marks = load("cookbook/provider-marks.jsx", "providerMarks");
   // These publish no brand mark, so the shelf shows their initial.
-  const unbranded = ["CircleStone", "Kev"];
+  const unbranded = ["CircleStone", "Dexmal", "Kev"];
   const vendors = [...new Set(models.map((m) => m.vendor))].sort();
   assert.deepEqual([...Object.keys(marks), ...unbranded].sort(), vendors,
     "add the vendor to src/snippets/cookbook/provider-marks.jsx, or to `unbranded` if it publishes no mark");

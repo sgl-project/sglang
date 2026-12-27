@@ -4,6 +4,7 @@ from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.sample.diffusers_generic import (
     DiffusersGenericSamplingParams,
 )
+from sglang.multimodal_gen.configs.sample.dm1_flash import DM1FlashSamplingParams
 from sglang.multimodal_gen.configs.sample.ideogram import Ideogram4SamplingParams
 from sglang.multimodal_gen.configs.sample.lingbot_video_moe import (
     LingBotVideoMoESamplingParams,
@@ -21,6 +22,7 @@ __all__ = [
     "SamplingParams",
     "ActionSamplingParams",
     "DiffusersGenericSamplingParams",
+    "DM1FlashSamplingParams",
     "Ideogram4SamplingParams",
     "Pi05SamplingParams",
     "LingBotVideoMoESamplingParams",

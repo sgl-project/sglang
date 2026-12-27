@@ -174,7 +174,12 @@ def _materialize_one(value: Any) -> Any:
     return value
 
 
+_SCALAR_TYPES = frozenset((float, int, str, bool, bytes, type(None)))
+
+
 def _map_tree(value: Any, fn, copy_dataclasses: bool) -> Any:
+    if type(value) in _SCALAR_TYPES:
+        return value
     replaced = fn(value)
     if replaced is not value:
         return replaced
