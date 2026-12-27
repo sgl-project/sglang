@@ -67,9 +67,8 @@ pub enum OneOrMany<T> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChatPrepareOptions {
     /// Standalone hosts without a Python engine fallback can allow tool
-    /// schemas whose `pattern` or `patternProperties` use Python-only regex
-    /// constructs after structural Draft 2020-12 and definite syntax validation
-    /// pass across all tools.
+    /// schemas that use `pattern` or `patternProperties` after structural
+    /// Draft 2020-12 validation passes across all tools.
     pub allow_unverified_schema_regex: bool,
 }
 
@@ -436,7 +435,7 @@ impl ChatFormatter {
     /// `chat_template_kwargs`, returning the prompt and the
     /// `continue_final_message` prefix SGLang tokenizes separately.
     /// Validates effective tool declarations, Draft 2020-12 tool `parameters`
-    /// schemas (declining Python-only schema regexes), and `tool_choice` before
+    /// schemas (declining schema regexes unless allowed), and `tool_choice` before
     /// dispatching; callers that need full chat-field validation first can use
     /// [`Self::prepare_chat`] or [`Self::validate_chat_input`]. Generic
     /// HuggingFace Jinja templates (`HuggingFace { mode: HuggingFaceMode::Strict(_), .. }`),
@@ -1667,7 +1666,7 @@ mod tests {
                         "type": "OBJECT",
                         "properties": {
                             "id": {"type": "Int32"},
-                            "tag": {"type": "string", "pattern": "^[a-z]+$"},
+                            "tag": {"type": "string"},
                         },
                     },
                 },

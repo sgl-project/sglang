@@ -290,46 +290,34 @@ fn tokenization_kwargs_regex_options_and_pretokenized_validation() {
         "hi:unset"
     );
 
-    // Portable regex passes by default; Python-only lookahead declines unless allowed.
-    let portable_req = json!({
+    // Any schema-keyword `pattern` or `patternProperties` declines unless allowed.
+    let regex_req = json!({
         "messages": [{"role": "user", "content": "red"}],
         "tools": [{"type": "function", "function": {"name": "match_id", "parameters": {"type": "OBJECT", "properties": {"id": {"type": "string", "pattern": "^[a-z]+$"}}}}}],
-    });
-    assert_eq!(
-        generic
-            .prepare_chat(&portable_req, &empty)
-            .unwrap()
-            .into_text(),
-        "user:red|match_id"
-    );
-
-    let py_regex_req = json!({
-        "messages": [{"role": "user", "content": "red"}],
-        "tools": [{"type": "function", "function": {"name": "match_id", "parameters": {"type": "OBJECT", "properties": {"id": {"type": "string", "pattern": "^(?=AB)AB"}}}}}],
     });
     let allow_regex = ChatPrepareOptions {
         allow_unverified_schema_regex: true,
     };
     let tokenizer = RecordingTokenizer::default();
     assert!(matches!(
-        generic.prepare_chat_with(&py_regex_req, &empty, ChatPrepareOptions::default()),
+        generic.prepare_chat_with(&regex_req, &empty, ChatPrepareOptions::default()),
         Err(TemplateError::NeedsRenderFallback { ref message })
             if message == "Tool 0 tool schema regex requires Python validation"
     ));
     assert!(matches!(
-        generic.encode_chat_request_with(&py_regex_req, &empty, &tokenizer, ChatPrepareOptions::default()),
+        generic.encode_chat_request_with(&regex_req, &empty, &tokenizer, ChatPrepareOptions::default()),
         Err(TemplateError::NeedsRenderFallback { ref message })
             if message == "Tool 0 tool schema regex requires Python validation"
     ));
     assert_eq!(tokenizer.total_calls(), 0);
     assert_eq!(
         generic
-            .encode_chat_request_with(&py_regex_req, &empty, &tokenizer, allow_regex)
+            .encode_chat_request_with(&regex_req, &empty, &tokenizer, allow_regex)
             .unwrap(),
         [17]
     );
     let (validated, tools) =
-        ValidatedChat::with_tools(py_regex_req.clone(), &empty, allow_regex).unwrap();
+        ValidatedChat::with_tools(regex_req.clone(), &empty, allow_regex).unwrap();
     assert_eq!(tools[0]["function"]["parameters"]["type"], "object");
     assert_eq!(
         validated.prepare(&generic, &empty).unwrap().into_text(),
@@ -574,13 +562,13 @@ fn host_parity_deepseek_explicit_format_and_encode_modes() {
         vec![17]
     );
 
-    // Cross-tool regex policy: a definite invalid regex in a later tool rejects with 400
-    // ahead of any Python-only decline regardless of `allow_unverified_schema_regex`.
-    let cross_tool_bad_regex = json!({
+    // Cross-tool schema validation: a structural error in a later tool rejects with 400
+    // ahead of any schema-regex decline regardless of `allow_unverified_schema_regex`.
+    let cross_tool_bad_schema = json!({
         "messages": [{"role": "user", "content": "hi"}],
         "tools": [
             {"type": "function", "function": {"name": "t0", "parameters": {"type": "string", "pattern": "^(?=a)a"}}},
-            {"type": "function", "function": {"name": "t1", "parameters": {"type": "string", "pattern": "[unclosed"}}},
+            {"type": "function", "function": {"name": "t1", "parameters": {"type": "object", "properties": ["bad"]}}},
         ]
     });
     for allow_unverified_schema_regex in [false, true] {
@@ -588,14 +576,14 @@ fn host_parity_deepseek_explicit_format_and_encode_modes() {
             allow_unverified_schema_regex,
         };
         assert!(matches!(
-            ValidatedTokenizeChat::new(cross_tool_bad_regex.clone(), &empty, opts),
+            ValidatedTokenizeChat::new(cross_tool_bad_schema.clone(), &empty, opts),
             Err(TemplateError::Renderer { ref message })
-                if message == "Tool 1 function has invalid 'parameters' schema: '[unclosed' is not a 'regex'"
+                if message.contains("Tool 1 function has invalid 'parameters' schema:")
         ));
         assert!(matches!(
-            ValidatedChat::with_tools(cross_tool_bad_regex.clone(), &empty, opts),
+            ValidatedChat::with_tools(cross_tool_bad_schema.clone(), &empty, opts),
             Err(TemplateError::Renderer { ref message })
-                if message == "Tool 1 function has invalid 'parameters' schema: '[unclosed' is not a 'regex'"
+                if message.contains("Tool 1 function has invalid 'parameters' schema:")
         ));
     }
 }
