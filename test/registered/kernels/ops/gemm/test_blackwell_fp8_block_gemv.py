@@ -252,37 +252,11 @@ def test_deepgemm_linear_dispatches_blackwell_gemv_and_respects_guards(monkeypat
     monkeypatch.setattr(fp8_utils, "_deterministic_inference_enabled", lambda: False)
     monkeypatch.setattr(fp8_utils, "is_batch_invariant_mode_enabled", lambda: False)
 
-    # Custom fused_op backend must bypass the GEMV, and kernel registry lookup must resolve.
+    # Kernel registry lookup must resolve to the JIT op.
     from sglang.kernels import KernelBackend, select_kernel
-    from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
 
     spec = select_kernel("gemm.blackwell_fp8_block_gemv", backend=KernelBackend.JIT)
     assert spec.load() is real_gemv
-    old_backend = get_fused_op_backend()
-    try:
-        set_fused_op_backend(KernelBackend.TORCH)
-        assert not fp8_utils._use_blackwell_fp8_block_gemv(
-            xq, xs, wq, ws, [128, 128], torch.bfloat16
-        )
-    finally:
-        set_fused_op_backend(old_backend)
-
-    # Caller-provided `output` overlapping an input buffer must stage safely instead of raising.
-    shared_raw = torch.empty(
-        max(xq.numel(), m * n * 2) + 64, device="cuda", dtype=torch.uint8
-    )
-    xq_alias = shared_raw[: xq.numel()].view(torch.float8_e4m3fn).view_as(xq)
-    xq_alias.copy_(xq)
-    out_alias = shared_raw[: m * n * 2].view(torch.bfloat16).view(m, n)
-    res_alias = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
-        xq_alias, wq, [128, 128], ws, input_scale=xs, bias=bias, output=out_alias
-    )
-    assert res_alias is out_alias
-    assert called["count"] == 1
-    torch.testing.assert_close(
-        res_alias, (ref.float() + bias.float()).bfloat16(), rtol=1e-2, atol=2e-2
-    )
-    called["count"] = 0
 
     out_buf = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
     res = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
@@ -300,9 +274,7 @@ def test_deepgemm_linear_dispatches_blackwell_gemv_and_respects_guards(monkeypat
         "get_fp8_gemm_runner_backend",
         lambda: fp8_utils.Fp8GemmRunnerBackend.DEEP_GEMM,
     )
-    assert not fp8_utils._use_blackwell_fp8_block_gemv(
-        xq, xs, wq, ws, [128, 128], torch.bfloat16
-    )
+    assert not fp8_utils._use_blackwell_fp8_block_gemv(m, wq, ws, [128, 128])
 
     # Deterministic and batch-invariant modes must bypass the GEMV.
     monkeypatch.setattr(
@@ -311,14 +283,10 @@ def test_deepgemm_linear_dispatches_blackwell_gemv_and_respects_guards(monkeypat
         lambda: fp8_utils.Fp8GemmRunnerBackend.AUTO,
     )
     monkeypatch.setattr(fp8_utils, "_deterministic_inference_enabled", lambda: True)
-    assert not fp8_utils._use_blackwell_fp8_block_gemv(
-        xq, xs, wq, ws, [128, 128], torch.bfloat16
-    )
+    assert not fp8_utils._use_blackwell_fp8_block_gemv(m, wq, ws, [128, 128])
     monkeypatch.setattr(fp8_utils, "_deterministic_inference_enabled", lambda: False)
     monkeypatch.setattr(fp8_utils, "is_batch_invariant_mode_enabled", lambda: True)
-    assert not fp8_utils._use_blackwell_fp8_block_gemv(
-        xq, xs, wq, ws, [128, 128], torch.bfloat16
-    )
+    assert not fp8_utils._use_blackwell_fp8_block_gemv(m, wq, ws, [128, 128])
 
     # Weight size envelope: 12800x5120 (65.5 MiB) excluded; 5120x6400 (32.8 MiB) included for M<=8 only.
     assert not use_blackwell_fp8_block_gemv(4, 12800, 5120, [128, 128])

@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
-from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.gemm.blackwell_fp8_block_gemv import (
     blackwell_fp8_block_gemv,
     use_blackwell_fp8_block_gemv,
@@ -1940,62 +1939,22 @@ def _fp8_block_gemv_enabled() -> bool:
     return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90
 
 
-def _positive_stride_tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Whether ``a`` and ``b`` (both with non-negative strides) overlap in byte span."""
-    if a.device != b.device or a.numel() == 0 or b.numel() == 0:
-        return False
-    a0 = a.data_ptr()
-    a1 = (
-        a0
-        + (sum((s - 1) * st for s, st in zip(a.shape, a.stride()) if s > 1) + 1)
-        * a.element_size()
-    )
-    b0 = b.data_ptr()
-    b1 = (
-        b0
-        + (sum((s - 1) * st for s, st in zip(b.shape, b.stride()) if s > 1) + 1)
-        * b.element_size()
-    )
-    return a0 < b1 and b0 < a1
-
-
 def _use_blackwell_fp8_block_gemv(
-    input_2d: torch.Tensor,
-    input_scale: torch.Tensor,
+    m: int,
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
     block_size: List[int],
-    output_dtype: torch.dtype,
 ) -> bool:
-    if (
-        output_dtype != torch.bfloat16
-        or not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
-        or not get_fp8_gemm_runner_backend().is_auto()
-        or get_fused_op_backend() is not None
-        or _deterministic_inference_enabled()
-        or is_batch_invariant_mode_enabled()
-    ):
-        return False
-    if (
-        weight.ndim != 2
-        or input_2d.dtype != torch.float8_e4m3fn
-        or weight.dtype != torch.float8_e4m3fn
-        or input_scale.dtype != torch.int32
-        or weight_scale.dtype != torch.int32
-        or not weight.is_contiguous()
-        or weight.data_ptr() % 16 != 0
-        or weight_scale.ndim != 2
-        or weight_scale.stride(0) <= 0
-        or weight_scale.stride(1) <= 0
-    ):
-        return False
-    m, k = input_2d.shape
-    n = weight.shape[0]
-    if not use_blackwell_fp8_block_gemv(m, n, k, block_size):
-        return False
-    packed_groups = ceil_div(k // 128, 4)
-    return weight_scale.shape == (n, packed_groups) and _deepgemm_packed_input_valid(
-        input_2d, weight, input_scale, weight_scale
+    n, k = weight.shape
+    return (
+        use_blackwell_fp8_block_gemv(m, n, k, block_size)
+        and get_fp8_gemm_runner_backend().is_auto()
+        and not _deterministic_inference_enabled()
+        and not is_batch_invariant_mode_enabled()
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.is_contiguous()
+        and weight_scale.dtype == torch.int32
+        and weight_scale.shape == (n, ceil_div(k // 128, 4))
     )
 
 
@@ -2171,30 +2130,6 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
         if bias is not None:
             result += bias
         return _finish(result.view(*input.shape[:-1], weight.shape[0]))
-    if (
-        input_scale is not None
-        and input_scale.dtype == torch.int32
-        and _use_blackwell_fp8_block_gemv(
-            input_2d, input_scale, weight, weight_scale, block_size, output_dtype
-        )
-    ):
-        gemv_out = (
-            gemm_out
-            if gemm_out is not None
-            and not any(
-                _positive_stride_tensors_overlap(gemm_out, t)
-                for t in (input_2d, input_scale, weight, weight_scale)
-            )
-            else None
-        )
-        result = blackwell_fp8_block_gemv(
-            input_2d, input_scale, weight, weight_scale, out=gemv_out
-        )
-        if bias is not None:
-            result += bias
-        if gemv_out is not None:
-            return output
-        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
     if input_scale is None and _use_fp8_block_gemv(
         input_2d, weight, weight_scale, block_size
     ):
@@ -2281,15 +2216,22 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
                 device=input.device,
             )
             return _finish(result)
-        result = w8a8_block_fp8_matmul_deepgemm(
-            input_2d,
-            weight,
-            input_scale,
-            weight_scale,
-            block_size,
-            output_dtype=output_dtype,
-            output=gemm_out,
-        )
+        if input_scale.dtype == torch.int32 and _use_blackwell_fp8_block_gemv(
+            input_2d.shape[0], weight, weight_scale, block_size
+        ):
+            result = blackwell_fp8_block_gemv(
+                input_2d, input_scale, weight, weight_scale, out=gemm_out
+            )
+        else:
+            result = w8a8_block_fp8_matmul_deepgemm(
+                input_2d,
+                weight,
+                input_scale,
+                weight_scale,
+                block_size,
+                output_dtype=output_dtype,
+                output=gemm_out,
+            )
         if bias is not None:
             result += bias
         if direct:
