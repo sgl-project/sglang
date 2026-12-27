@@ -526,14 +526,20 @@ def test_stored_png_reuses_only_block_layout(monkeypatch):
         png_encoder.envs, "SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG", False
     )
     rng = np.random.default_rng(43)
+    layout = None
     for _ in range(2):
         frame = rng.integers(0, 256, size=(2048, 3072, 3), dtype=np.uint8)[:, ::-1]
         data = png_encoder.encode_png(frame, None)
         rows = np.zeros((2048, 1 + 3072 * 3), np.uint8)
         rows[:, 1:] = frame.reshape(2048, -1)
-        assert data[41:-16] == zlib.compress(rows, 0)
+        payload = b"".join(body for tag, body in _png_chunks(data) if tag == b"IDAT")
+        assert payload == zlib.compress(rows, 0)
         np.testing.assert_array_equal(np.asarray(Image.open(io.BytesIO(data))), frame)
-        assert png_encoder._stored_layout[0] == rows.nbytes
+        if layout is None:
+            layout = png_encoder._stored_layout
+            assert layout[0] == rows.nbytes and layout[1]
+        else:
+            assert png_encoder._stored_layout is layout
 
 
 def test_stored_png_rejects_incompatible_layout():
