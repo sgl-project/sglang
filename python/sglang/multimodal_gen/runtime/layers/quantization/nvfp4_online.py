@@ -92,6 +92,8 @@ def default_exclusion_reason(prefix: str) -> str | None:
 class NVFP4OnlineConfig(QuantizationConfig):
     """Quantize BF16/FP16 linears to NVFP4 W4A4 after loading."""
 
+    quantize_weights_on_load = True
+
     def __init__(
         self,
         ignored_layers: list[str] | None = None,
