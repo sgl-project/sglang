@@ -189,18 +189,15 @@ Result Ngram::batchMatch(
 
     if (auto pit = prompt_indices_.find(state_ids[i]); pit != prompt_indices_.end() && local_budget > 0) {
       prompt_index_lru_.splice(prompt_index_lru_.begin(), prompt_index_lru_, pit->second.lru_it);
-      auto pmatch = pit->second.index.matchAndBuild(
-          suffix.data(), suffix.size(), suffix.back(), local_budget, param_);
+      auto pmatch = pit->second.index.matchAndBuild(suffix.data(), suffix.size(), suffix.back(), local_budget, param_);
       if (pmatch.best_len > trie_depth) {
         if (pmatch.filled >= local_budget || trie_filled == 0) {
           combined = std::move(pmatch.result);
         } else {
-          combined = combineRootResults_(
-              suffix.back(), static_cast<int>(local_budget + 1), pmatch.result, combined);
+          combined = combineRootResults_(suffix.back(), static_cast<int>(local_budget + 1), pmatch.result, combined);
         }
       } else if (pmatch.best_len > 0 && trie_filled < local_budget) {
-        combined = combineRootResults_(
-            suffix.back(), static_cast<int>(local_budget + 1), combined, pmatch.result);
+        combined = combineRootResults_(suffix.back(), static_cast<int>(local_budget + 1), combined, pmatch.result);
       }
     }
 

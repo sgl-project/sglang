@@ -68,11 +68,7 @@ class PromptIndex {
   };
 
   PromptMatchResult matchAndBuild(
-      const int32_t* context,
-      size_t len,
-      int32_t last_token,
-      size_t draft_token_num,
-      const Param& param) const {
+      const int32_t* context, size_t len, int32_t last_token, size_t draft_token_num, const Param& param) const {
     const size_t n = tokens_.size();
     if (n < 2 || len < 2 || draft_token_num == 0) {
       return {{}, 0, 0};
@@ -149,8 +145,7 @@ class PromptIndex {
         static_cast<double>(param.max_bfs_breadth - param.min_bfs_breadth) / max_match_depth;
     const int32_t capped_depth = std::min(best_len, max_match_depth);
     const int32_t root_breadth = std::max<int32_t>(
-        1,
-        static_cast<int32_t>((max_match_depth - capped_depth) * bfs_breadth_scale + param.min_bfs_breadth));
+        1, static_cast<int32_t>((max_match_depth - capped_depth) * bfs_breadth_scale + param.min_bfs_breadth));
 
     std::vector<Node> tree(draft_token_num + 1);
     const int root = 0;
@@ -233,8 +228,7 @@ class PromptIndex {
           break;
         }
         int parent = root;
-        for (size_t idx = static_cast<size_t>(c.pos) + 1;
-             idx < n && cursor <= static_cast<int>(draft_token_num);
+        for (size_t idx = static_cast<size_t>(c.pos) + 1; idx < n && cursor <= static_cast<int>(draft_token_num);
              ++idx) {
           const int32_t tok = tokens_[idx];
           if (tok == SuffixAutomaton::kSeparatorToken) {
@@ -249,7 +243,10 @@ class PromptIndex {
       }
     }
 
-    return {fillResult(last_token, static_cast<int>(draft_token_num + 1), tree, root), best_len, static_cast<size_t>(cursor - 1)};
+    return {
+        fillResult(last_token, static_cast<int>(draft_token_num + 1), tree, root),
+        best_len,
+        static_cast<size_t>(cursor - 1)};
   }
 
  private:
