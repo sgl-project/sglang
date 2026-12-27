@@ -6,10 +6,12 @@ use std::collections::HashMap;
 use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
-use super::pydantic_dump::{continues_final_message, engine_message, split_continuation};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+};
 use super::template_context::{
-    decline_reserved_kwargs, join_text_parts, prepare_model_jinja_args, prints_unlike_python,
-    render_model_jinja, template_tools,
+    decline_reserved_kwargs, has_unrepresentable_raw_numbers, join_text_parts,
+    prepare_model_jinja_args, render_model_jinja, template_tools,
 };
 use crate::render::RenderError;
 
@@ -69,19 +71,8 @@ pub(crate) fn render(
         return Err(DEVELOPER_ERROR.into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    if messages.iter().any(trims_unlike_python) {
-        return Err(RenderError::Declined(
-            "text Python's trim strips unlike minijinja's".into(),
-        ));
-    }
-    if messages
-        .iter()
-        .chain(tools.iter().flatten())
-        .any(prints_unlike_python)
-    {
-        return Err(RenderError::Declined(
-            "numbers serde_json prints unlike Python".into(),
-        ));
+    if has_unrepresentable_raw_numbers(&messages, tools.as_deref()) {
+        return Err(RenderError::Declined("-0 or >64-bit integer".into()));
     }
     let prompt = render_model_jinja(formatter, None, messages, tools, args)?;
     Ok((prompt, prefix))
@@ -96,9 +87,7 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
     }
-    if message["role"] == "assistant" {
-        dump_tool_calls(&mut message)?;
-    }
+    parse_tool_arguments(&mut message)?;
     let Some(parts) = message["content"].as_array() else {
         return Ok(message);
     };
@@ -131,39 +120,6 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
         kept.into()
     };
     Ok(message)
-}
-
-/// `FunctionResponse.model_dump()`, after `normalize_assistant_tool_call_arguments(strict=True)`:
-/// each function as its name and arguments, null when unset, and string arguments
-/// parsed to a JSON object.
-fn dump_tool_calls(message: &mut Value) -> Result<(), String> {
-    let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
-    for function in calls
-        .into_iter()
-        .flatten()
-        .filter_map(|call| call.get_mut("function"))
-    {
-        let arguments = match &function["arguments"] {
-            Value::String(text) => serde_json::from_str::<Value>(text)
-                .ok()
-                .filter(Value::is_object)
-                .ok_or("assistant tool arguments must be a JSON object")?,
-            arguments => arguments.clone(),
-        };
-        *function = json!({"name": function["name"], "arguments": arguments});
-    }
-    Ok(())
-}
-
-/// Whether the template's `trim` of the message's text differs: Python's also strips
-/// the ASCII separators U+001C..U+001F, which minijinja's keeps.
-fn trims_unlike_python(message: &Value) -> bool {
-    let separator = |c: char| ('\u{1c}'..='\u{1f}').contains(&c);
-    ["content", "reasoning_content"]
-        .iter()
-        .filter_map(|key| message[*key].as_str())
-        .map(str::trim)
-        .any(|text| text.starts_with(separator) || text.ends_with(separator))
 }
 
 #[cfg(test)]

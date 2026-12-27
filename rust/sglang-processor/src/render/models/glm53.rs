@@ -6,10 +6,12 @@ use std::collections::HashMap;
 use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
-use super::pydantic_dump::{continues_final_message, engine_message, split_continuation};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+};
 use super::template_context::{
-    decline_reserved_kwargs, has_negative_zero, join_text_parts, prepare_model_jinja_args,
-    render_model_jinja, template_tools,
+    decline_reserved_kwargs, decline_unrepresentable_numbers, has_unrepresentable_raw_numbers,
+    join_text_parts, prepare_model_jinja_args, render_model_jinja, template_tools,
 };
 use crate::render::RenderError;
 use crate::render::media::MediaRef;
@@ -47,6 +49,7 @@ pub(crate) fn render(
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
+    let has_unrepresentable_number = has_unrepresentable_raw_numbers(&messages, tools.as_deref());
     let mut messages = messages
         .into_iter()
         .map(|message| template_message(message, media.as_deref_mut()))
@@ -63,23 +66,7 @@ pub(crate) fn render(
         return Err("no messages to render".into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    if messages
-        .iter()
-        .chain(tools.iter().flatten())
-        .any(has_negative_zero)
-    {
-        return Err(RenderError::Declined("-0".into()));
-    }
-    // The template strips assistant content, and Python also strips U+001C..U+001F;
-    // drop once dynamo-renderer includes ai-dynamo/frontend-crates#395.
-    if messages
-        .iter()
-        .any(|m| m["role"] == "assistant" && has_python_only_space(&m["content"]))
-    {
-        return Err(RenderError::Declined(
-            "U+001C..U+001F in assistant content".into(),
-        ));
-    }
+    decline_unrepresentable_numbers(has_unrepresentable_number, &messages)?;
     if media.is_some()
         && (messages.iter().any(spells_image_placeholder)
             || tools.iter().flatten().any(spells_image_placeholder)
@@ -123,9 +110,7 @@ fn template_message(
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
     }
-    if message["role"] == "assistant" {
-        parse_tool_arguments(&mut message)?;
-    }
+    parse_tool_arguments(&mut message)?;
     if let Some(parts) = message["content"].as_array() {
         let mut kept = Vec::with_capacity(parts.len());
         for part in parts {
@@ -167,35 +152,6 @@ pub(crate) fn normalize_tool_content(message: &mut Value) {
             .filter_map(|part| part["text"].as_str())
             .collect();
         message["content"] = texts.join(" ").into();
-    }
-}
-
-/// `normalize_assistant_tool_call_arguments(strict=True)`: string arguments must
-/// parse to a JSON object.
-fn parse_tool_arguments(message: &mut Value) -> Result<(), String> {
-    let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
-    for arguments in calls
-        .into_iter()
-        .flatten()
-        .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
-    {
-        if let Some(text) = arguments.as_str() {
-            *arguments = serde_json::from_str::<Value>(text)
-                .ok()
-                .filter(Value::is_object)
-                .ok_or("assistant tool arguments must be a JSON object")?;
-        }
-    }
-    Ok(())
-}
-
-/// Whether `value` holds a character Python counts as whitespace and Rust does not.
-fn has_python_only_space(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)),
-        Value::Array(items) => items.iter().any(has_python_only_space),
-        Value::Object(fields) => fields.values().any(has_python_only_space),
-        _ => false,
     }
 }
 
