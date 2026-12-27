@@ -83,6 +83,11 @@ class TestResolveDraftKVRing(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1"):
             self._resolve(args, draft_cfg=draft_cfg)
 
+    def test_flashinfer_mla_draft_is_rejected(self):
+        args = _args(speculative_draft_attention_backend="flashinfer", dcp_size=1)
+        with _switch(), patch.object(current_platform, "is_cuda", return_value=True):
+            self._assert_rejected(args)
+
     def test_on_for_a_sliding_mla_draft(self):
         for backend in ("cutedsl_mla", "trtllm_mla"):
             with self.subTest(backend=backend), _switch():
@@ -157,9 +162,15 @@ class TestResolveMHADraftKVRing(CustomTestCase):
             "trtllm_mha 128-token pages": _mha_args(page_size=128),
             "fa3": _mha_args(speculative_draft_attention_backend="fa3", page_size=256),
             "fa4": _mha_args(speculative_draft_attention_backend="fa4", page_size=256),
-            "flashinfer": _mha_args(speculative_draft_attention_backend="flashinfer", page_size=64),
-            "flashinfer 1-token pages": _mha_args(speculative_draft_attention_backend="flashinfer", page_size=1),
-            "flashinfer 256-token pages": _mha_args(speculative_draft_attention_backend="flashinfer", page_size=256),
+            "flashinfer": _mha_args(
+                speculative_draft_attention_backend="flashinfer", page_size=64
+            ),
+            "flashinfer 1-token pages": _mha_args(
+                speculative_draft_attention_backend="flashinfer", page_size=1
+            ),
+            "flashinfer 256-token pages": _mha_args(
+                speculative_draft_attention_backend="flashinfer", page_size=256
+            ),
             "flashinfer prefill over nixl": _mha_args(
                 speculative_draft_attention_backend="flashinfer",
                 disaggregation_mode="prefill",
@@ -413,10 +424,10 @@ PAGE = 64
 MHA_WINDOW_LEFT = 2047
 
 
-def _paged_ring(req_to_token_rows=4, block=BLOCK):
+def _paged_ring(req_to_token_rows=4, block=BLOCK, page_size=PAGE):
     return DFlashDraftKVRing(
         rows_per_req=draft_kv_ring_paged_rows_per_req(
-            window_left=MHA_WINDOW_LEFT, block_size=block, page_size=PAGE
+            window_left=MHA_WINDOW_LEFT, block_size=block, page_size=page_size
         ),
         dcp_size=1,
         req_to_token_rows=req_to_token_rows,
@@ -424,11 +435,38 @@ def _paged_ring(req_to_token_rows=4, block=BLOCK):
         window_left=MHA_WINDOW_LEFT,
         dcp_rank=0,
         pool=_NO_MEM_POOL,
-        page_size=PAGE,
+        page_size=page_size,
     )
 
 
 class TestPagedDraftKVRing(CustomTestCase):
+    def test_pack_kv_indices_matches_locs(self):
+        reqs = torch.tensor([0, 1, 2, 3, 5])
+        floors = torch.tensor([0, 0, 500, 1200, 300], dtype=torch.int32)
+        lengths = torch.tensor([10, 64, 500, 8195, 2900], dtype=torch.int32)
+        for page in (1, 16, 64, 256):
+            with self.subTest(page=page):
+                ring = _paged_ring(req_to_token_rows=8, block=16, page_size=page)
+                ring.min_pos[reqs] = floors
+                relative = ring.relative_seq_lens(reqs, lengths)
+                self.assertEqual(relative[2].item(), 0)
+                window = relative.clamp(max=MHA_WINDOW_LEFT)
+                starts = relative - window
+                indptr = torch.zeros(len(reqs) + 1, dtype=torch.int32)
+                indptr[1:] = (window + 16).cumsum(0)
+                out = torch.full((int(indptr[-1]),), -1, dtype=torch.int32)
+                ring.pack_kv_indices(
+                    req_pool_indices=reqs, indptr=indptr, out=out, kv_start_idx=starts
+                )
+                for i, req in enumerate(reqs):
+                    got = out[indptr[i] : indptr[i + 1]].long()
+                    positions = torch.arange(got.numel()) + floors[i] + starts[i]
+                    torch.testing.assert_close(
+                        got, ring.locs(req.expand_as(positions), positions)
+                    )
+                    self.assertEqual(got.unique().numel(), got.numel())
+                    self.assertTrue((got >= ring.sink_rows).all())
+
     def test_geometry_is_whole_pages(self):
         for block in (1, 8, 16):
             rows = draft_kv_ring_paged_rows_per_req(
@@ -618,105 +656,6 @@ class TestPagedDraftKVRingPDTransfer(CustomTestCase):
                 read = table[0, rel // page].to(torch.int64) * page + rel % page
                 self.assertTrue(torch.equal(dst_pool[read], keys))
 
-
-
-
-class TestFlashInferDraftKVRingPack(CustomTestCase):
-    def _paged_ring(self, device="cpu", page_size=64, window_left=2047, block_size=16, req_rows=8):
-        rows_per_req = draft_kv_ring_paged_rows_per_req(
-            window_left=window_left, block_size=block_size, page_size=page_size
-        )
-        return DFlashDraftKVRing(
-            rows_per_req=rows_per_req,
-            dcp_size=1,
-            req_to_token_rows=req_rows,
-            device=device,
-            window_left=window_left,
-            dcp_rank=0,
-            pool=_NO_MEM_POOL,
-            page_size=page_size,
-        )
-
-    def _check_pack_matches_locs(self, device):
-        for page_size in (1, 16, 64, 256):
-            with self.subTest(device=device, page_size=page_size):
-                ring = self._paged_ring(device=device, page_size=page_size)
-                # Cover: short seq, exact page boundary, cross-page, multiple wraps,
-                # prefix-cache floor (min_pos > 0), rel_seq_len == 0, and rejection rollback.
-                req_pool_indices = torch.tensor([0, 1, 2, 3, 5], dtype=torch.int64, device=device)
-                floors = torch.tensor([0, 0, 500, 1200, 300], dtype=torch.int32, device=device)
-                ring.min_pos[req_pool_indices] = floors
-                abs_seq_lens = torch.tensor([10, 64, 500, 8195, 2900], dtype=torch.int32, device=device)
-                rel_seq_lens = ring.relative_seq_lens(req_pool_indices, abs_seq_lens)
-                self.assertEqual(int(rel_seq_lens[2]), 0)
-
-                window = 2047
-                block = 16
-                win_lens = torch.clamp(rel_seq_lens, max=window)
-                win_starts = rel_seq_lens - win_lens
-                total_lens = win_lens + block
-                indptr = torch.zeros(len(req_pool_indices) + 1, dtype=torch.int32, device=device)
-                indptr[1:] = torch.cumsum(total_lens, dim=0)
-                out = torch.full((int(indptr[-1]),), -1, dtype=torch.int32, device=device)
-                ring.pack_kv_indices(
-                    req_pool_indices=req_pool_indices,
-                    indptr=indptr,
-                    out=out,
-                    kv_start_idx=win_starts,
-                )
-
-                for i in range(len(req_pool_indices)):
-                    s, e = int(indptr[i]), int(indptr[i + 1])
-                    got = out[s:e].to(torch.int64)
-                    abs_start = int(floors[i]) + int(win_starts[i])
-                    abs_pos = torch.arange(abs_start, abs_start + (e - s), dtype=torch.int64, device=device)
-                    expected = ring.locs(
-                        torch.full_like(abs_pos, int(req_pool_indices[i])), abs_pos
-                    )
-                    torch.testing.assert_close(got, expected)
-                    # Every position in window + verify block must map to a unique ring slot.
-                    self.assertEqual(got.unique().numel(), got.numel())
-                    self.assertTrue(bool((got >= ring.sink_rows).all()))
-
-    def test_pack_kv_indices_cpu(self):
-        self._check_pack_matches_locs("cpu")
-
-    def test_pack_kv_indices_cuda(self):
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA unavailable")
-        self._check_pack_matches_locs("cuda")
-
-    def test_flashinfer_mla_draft_is_rejected(self):
-        args = _args(speculative_draft_attention_backend="flashinfer", dcp_size=1)
-        with _switch(), patch.object(current_platform, "is_cuda", return_value=True):
-            with self.assertRaisesRegex(ValueError, "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1"):
-                TestResolveDraftKVRing._resolve(TestResolveDraftKVRing(), args, draft_cfg=SWA_MLA_DRAFT)
-
-    def test_pack_kv_indices_cuda_graph_replay(self):
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA unavailable")
-        ring = self._paged_ring(device="cuda", page_size=64)
-        ring.warm_pack_kv_indices()
-        reqs = torch.tensor([0, 2, 4], dtype=torch.int64, device="cuda")
-        indptr = torch.tensor([0, 32, 2095, 4158], dtype=torch.int32, device="cuda")
-        starts = torch.tensor([0, 0, 512], dtype=torch.int32, device="cuda")
-        out = torch.empty(4158, dtype=torch.int32, device="cuda")
-
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            ring.pack_kv_indices(
-                req_pool_indices=reqs, indptr=indptr, out=out, kv_start_idx=starts
-            )
-        # Update inputs in place (including wrap-around and rejection rollback) and replay.
-        starts.copy_(torch.tensor([3000, 128, 6000], dtype=torch.int32, device="cuda"))
-        out.fill_(-1)
-        g.replay()
-        torch.cuda.synchronize()
-        for i in range(3):
-            s_i, e_i = int(indptr[i]), int(indptr[i + 1])
-            pos = torch.arange(int(starts[i]), int(starts[i]) + (e_i - s_i), dtype=torch.int64, device="cuda")
-            expected = ring.locs(torch.full_like(pos, int(reqs[i])), pos)
-            torch.testing.assert_close(out[s_i:e_i].to(torch.int64), expected)
 
 if __name__ == "__main__":
     unittest.main()

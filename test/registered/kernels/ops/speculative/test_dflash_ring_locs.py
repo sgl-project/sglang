@@ -49,11 +49,10 @@ def test_paged_block_locs_match_ring_locs():
     assert torch.equal(ring.block_locs(req_pool_indices, positions, BLOCK), expected)
 
 
-def _paged_ring():
-    page = 64
+def _paged_ring(page=64, block=BLOCK):
     return DFlashDraftKVRing(
         rows_per_req=draft_kv_ring_paged_rows_per_req(
-            window_left=2047, block_size=BLOCK, page_size=page
+            window_left=2047, block_size=block, page_size=page
         ),
         dcp_size=1,
         req_to_token_rows=9,
@@ -139,6 +138,57 @@ def test_prepare_block_writes_the_ring_block_locs(ring_kind):
     for a, b in zip(stock, fused):
         assert torch.equal(a, b)
     assert torch.equal(ring_locs, stock_ring)
+
+
+@pytest.mark.parametrize("page", [1, 16, 64, 256])
+def test_paged_ring_pack_kv_indices(page):
+    ring = _paged_ring(page=page, block=16)
+    reqs = torch.tensor([0, 1, 2, 3, 5], device=DEVICE)
+    floors = torch.tensor([0, 0, 500, 1200, 300], dtype=torch.int32, device=DEVICE)
+    ring.min_pos[reqs] = floors
+    lengths = torch.tensor([10, 64, 500, 8195, 2900], dtype=torch.int32, device=DEVICE)
+    relative = ring.relative_seq_lens(reqs, lengths)
+    assert relative[2] == 0
+    window = relative.clamp(max=2047)
+    starts = relative - window
+    indptr = torch.zeros(len(reqs) + 1, device=DEVICE, dtype=torch.int32)
+    indptr[1:] = (window + 16).cumsum(0)
+    out = torch.full((int(indptr[-1]),), -1, device=DEVICE, dtype=torch.int32)
+    ring.pack_kv_indices(
+        req_pool_indices=reqs, indptr=indptr, out=out, kv_start_idx=starts
+    )
+    _check_packed_locs(ring, reqs, indptr, starts, out)
+
+
+def _check_packed_locs(ring, reqs, indptr, starts, out):
+    for i, req in enumerate(reqs):
+        got = out[indptr[i] : indptr[i + 1]].long()
+        positions = (
+            torch.arange(got.numel(), device=DEVICE) + ring.min_pos[req] + starts[i]
+        )
+        torch.testing.assert_close(got, ring.locs(req.expand_as(positions), positions))
+        assert got.unique().numel() == got.numel()
+        assert (got >= ring.sink_rows).all()
+
+
+@pytest.mark.skipif(DEVICE != "cuda", reason="Requires CUDA graphs")
+def test_paged_ring_pack_replay_after_rollback():
+    ring = _paged_ring(block=16)
+    ring.warm_pack_kv_indices()
+    reqs = torch.tensor([0, 2, 4], device=DEVICE)
+    indptr = torch.tensor([0, 32, 2095, 4158], dtype=torch.int32, device=DEVICE)
+    starts = torch.tensor([0, 0, 512], dtype=torch.int32, device=DEVICE)
+    out = torch.empty(4158, dtype=torch.int32, device=DEVICE)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ring.pack_kv_indices(
+            req_pool_indices=reqs, indptr=indptr, out=out, kv_start_idx=starts
+        )
+    for values in ([3000, 128, 6000], [2997, 125, 5999]):
+        starts.copy_(starts.new_tensor(values))
+        out.fill_(-1)
+        graph.replay()
+        _check_packed_locs(ring, reqs, indptr, starts, out)
 
 
 if __name__ == "__main__":
