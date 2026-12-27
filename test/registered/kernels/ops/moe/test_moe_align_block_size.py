@@ -1,3 +1,4 @@
+import inspect
 import itertools
 import sys
 from unittest.mock import patch
@@ -424,6 +425,105 @@ def test_single_cta_dispatch(experts, numel, block_size, threads):
         _, _, count = align(ids, block_size, experts)
     assert (run.call_args.kwargs["cta_threads"] if run.called else None) == threads
     assert count.item() == ceil_div(numel, block_size) * block_size
+
+
+@pytest.mark.parametrize("inactive_prefix", [True, False])
+def test_allow_single_cta_false_bypasses_both_layers_and_is_deterministic(
+    inactive_prefix,
+):
+    from sglang.kernels.ops.moe import moe_align as jit
+    from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
+        moe_align_block_size as align,
+    )
+
+    # Guarantee expert 0 spans 3 M-blocks (17 routes, block_size=8) with distinct top-k.
+    ids = torch.zeros((17, 4), dtype=torch.int32, device="cuda")
+    ids[:, 1:] = 1 + torch.arange(51, dtype=torch.int32, device="cuda").view(17, 3) % 31
+    kw = dict(return_inactive_prefix_count=inactive_prefix, allow_single_cta=False)
+    with (
+        patch(f"{align.__module__}.moe_align_single_cta", side_effect=AssertionError),
+        patch.object(jit, "moe_align_single_cta", side_effect=AssertionError),
+        patch.object(
+            jit, "moe_align_block_size", wraps=jit.moe_align_block_size
+        ) as jit_run,
+    ):
+        ref_s, ref_e, ref_n = align(ids, 8, 32, **kw)
+        used, flat, offset = int(ref_n[0].item()), ids.flatten(), 0
+        if inactive_prefix:
+            bound = inspect.signature(moe_align_block_size).bind(
+                *jit_run.call_args.args, **jit_run.call_args.kwargs
+            )
+            assert bound.arguments["cumsum_buffer"] is None
+            assert bound.arguments["try_single_cta"] is False
+            assert ref_n.tolist() == [used, 0]
+        for expert in torch.unique(flat).tolist():
+            expected = torch.where(flat == expert)[0]
+            padded = ceil_div(expected.numel(), 8) * 8
+            assert torch.all(ref_e[offset // 8 : (offset + padded) // 8] == expert)
+            group = ref_s[offset : offset + padded]
+            assert torch.equal(group[group < flat.numel()].sort().values, expected)
+            assert torch.all(group[group >= flat.numel()] == flat.numel())
+            offset += padded
+        assert offset == used
+        for _ in range(20):
+            s, e, n = align(ids, 8, 32, **kw)
+            assert torch.equal(n, ref_n)
+            assert torch.equal(e[: used // 8], ref_e[: used // 8])
+            assert torch.equal(s[:used], ref_s[:used])
+
+
+@pytest.mark.parametrize("rows,num_experts", [(17, 65), (256, 33)])
+def test_jit_moe_align_rejects_none_cumsum_outside_small_batch(rows, num_experts):
+    ids = torch.zeros((rows, 4), dtype=torch.int32, device="cuda")
+    s, e, c = ids.new_empty(2048), ids.new_empty(256), ids.new_empty(1)
+    with pytest.raises(RuntimeError, match="cumsum_buffer"):
+        moe_align_block_size(
+            ids, num_experts, 8, s, e, c, None, True, try_single_cta=False
+        )
+
+
+@pytest.mark.parametrize(
+    "m,e,scale_dtype,with_ep,expected",
+    [
+        (17, 32, torch.float8_e8m0fnu, False, False),
+        (17, 32, torch.float8_e8m0fnu, True, True),
+        (17, 64, torch.float8_e8m0fnu, False, True),
+        (256, 32, torch.float8_e8m0fnu, False, True),
+        (17, 32, torch.bfloat16, False, True),
+    ],
+)
+def test_mxfp4_marlin_small_batch_disables_single_cta(
+    m, e, scale_dtype, with_ep, expected
+):
+    from sglang.srt.layers.moe.fused_moe_triton import fused_marlin_moe
+    from sglang.srt.runtime_context import override_platform
+
+    scale = torch.zeros((e, 1, 1), dtype=scale_dtype, device="cuda")
+    expert_map = torch.arange(e, dtype=torch.int32, device="cuda") if with_ep else None
+    with (
+        override_platform(is_sm90=False),
+        patch(
+            "sglang.srt.layers.moe.fused_moe_triton.moe_align_block_size",
+            side_effect=RuntimeError("stop"),
+        ) as align_mock,
+        pytest.raises(RuntimeError, match="stop"),
+    ):
+        fused_marlin_moe.fused_marlin_moe(
+            torch.zeros((m, 64), dtype=torch.bfloat16, device="cuda"),
+            torch.zeros((e, 4, 256), dtype=torch.int32, device="cuda"),
+            torch.zeros((e, 4, 128), dtype=torch.int32, device="cuda"),
+            scale,
+            scale,
+            torch.zeros((m, e), device="cuda"),
+            torch.ones((m, 4), device="cuda"),
+            torch.zeros((m, 4), dtype=torch.int32, device="cuda"),
+            global_num_experts=e,
+            expert_map=expert_map,
+            num_bits=4,
+        )
+    kw = align_mock.call_args.kwargs
+    assert kw["allow_single_cta"] is expected
+    assert kw["return_inactive_prefix_count"] is (not with_ep)
 
 
 @pytest.mark.parametrize("threads", [17, 257])

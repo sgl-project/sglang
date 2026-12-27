@@ -2,6 +2,7 @@ import itertools
 import sys
 
 import pytest
+import sgl_kernel
 import torch
 from sgl_kernel.test_utils import (
     assert_all_close_or_tiny_diff,
@@ -187,6 +188,53 @@ def test_int8_oracle_rejects_magnitude_error():
     magnitude_error = torch.tensor([10, -20, 35, 127], dtype=torch.int8)
     with pytest.raises(AssertionError):
         assert_all_close_or_tiny_diff(a, magnitude_error)
+
+
+def test_empty_batch_and_unaligned_offset_view():
+    """Verify empty batch and unaligned offset-view guards (#56568)."""
+    dev = "cuda"
+    bf16 = torch.bfloat16
+
+    # sgl_per_token_group_quant_8bit (legacy v1 kernel): empty batch
+    sgl_kernel.sgl_per_token_group_quant_8bit(
+        torch.empty((0, 512), device=dev, dtype=bf16),
+        torch.empty((0, 512), device=dev, dtype=torch.float8_e4m3fn),
+        torch.empty((0, 4), device=dev, dtype=torch.float32),
+        128,
+        1e-10,
+        -448.0,
+        448.0,
+        enable_v2=False,
+    )
+
+    # sgl_per_token_group_quant_8bit (legacy v1 kernel): unaligned offset view
+    storage = torch.randn(4 * 512 + 1, device=dev, dtype=bf16)
+    unaligned_x = storage[1:].view(4, 512)
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        sgl_kernel.sgl_per_token_group_quant_8bit(
+            unaligned_x,
+            torch.empty((4, 512), device=dev, dtype=torch.float8_e4m3fn),
+            torch.empty((4, 4), device=dev, dtype=torch.float32),
+            128,
+            1e-10,
+            -448.0,
+            448.0,
+            enable_v2=False,
+        )
+
+    # moe_sum & sgl_per_token_quant_fp8: empty batch
+    sgl_kernel.moe_sum(
+        torch.empty((0, 2, 256), device=dev, dtype=bf16),
+        torch.empty((0, 256), device=dev, dtype=bf16),
+    )
+    sgl_kernel.sgl_per_token_quant_fp8(
+        torch.empty((0, 128), device=dev, dtype=bf16),
+        torch.empty((0, 128), device=dev, dtype=torch.float8_e4m3fn),
+        torch.empty((0, 1), device=dev, dtype=torch.float32),
+    )
+
+    assert (torch.ones(16, device=dev) * 2).sum().item() == 32.0
+    torch.cuda.synchronize()
 
 
 if __name__ == "__main__":
