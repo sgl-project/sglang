@@ -861,6 +861,7 @@ def test_zero_step_rollout_full_loop_stage_short_circuits_before_dit(
     stage = MiniMaxH3DenoisingStage.__new__(MiniMaxH3DenoisingStage)
     stage.transformer = _BareUntouchedDiT()
     stage.transformer_2 = None
+    stage.pipeline = None
     stage.server_args = server_args
     stage.stochastic_sampling = False
     stage._offloaded_dit_modules_for_compile = []
@@ -900,4 +901,54 @@ def test_zero_step_rollout_full_loop_stage_short_circuits_before_dit(
         assert traj.uncut_sigmas.tolist() == pytest.approx(expected_sigmas)
         assert traj.uncut_timesteps.tolist() == pytest.approx(
             [s * 1000.0 for s in expected_sigmas[:-1]]
+        )
+
+
+def test_zero_step_rollout_rejected_when_pdd_heads_active(single_sp_rank, monkeypatch):
+    """MiniMax-H3 zero-step rollout must be rejected when PDD heads are active
+    (via either env var or pipeline release metadata), because PDD scales
+    initial noise by sigma_0 inside the denoising loop."""
+    from sglang.multimodal_gen import envs
+
+    sigmas_video = [0.9, 0.6, 0.3, 0.0]
+    sigmas_audio = [0.9, 0.6, 0.3, 0.0]
+    initial_video_rows = torch.randn(4, 96)
+    initial_audio_rows = torch.randn(3, 32)
+    batch = _rollout_request(
+        rollout_extra_streams=(AUDIO_STREAM,),
+        rollout_sde_type="sde",
+        rollout_noise_level=0.7,
+        rollout_return_denoising_env=True,
+        rollout_return_generated_output=False,
+        rollout_stop_step_index=-1,
+    )
+    pipeline_config = MiniMaxH3PipelineConfig()
+
+    monkeypatch.setattr(
+        envs,
+        "SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS",
+        "/tmp/pdd_fused_heads.safetensors",
+    )
+    with pytest.raises(ValueError, match="PDD heads"):
+        prepare_minimax_h3_rollout(
+            batch,
+            sigmas_video=sigmas_video,
+            sigmas_audio=sigmas_audio,
+            initial_video_rows=initial_video_rows,
+            initial_audio_rows=initial_audio_rows,
+            device=torch.device("cpu"),
+            pipeline_config=pipeline_config,
+        )
+
+    monkeypatch.setattr(envs, "SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS", "")
+    with pytest.raises(ValueError, match="PDD heads"):
+        prepare_minimax_h3_rollout(
+            batch,
+            sigmas_video=sigmas_video,
+            sigmas_audio=sigmas_audio,
+            initial_video_rows=initial_video_rows,
+            initial_audio_rows=initial_audio_rows,
+            device=torch.device("cpu"),
+            pipeline_config=pipeline_config,
+            pdd_enabled=True,
         )

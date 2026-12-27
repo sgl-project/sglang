@@ -115,7 +115,8 @@ class RolloutRequest(BaseModel):
     rollout_sde_step_indices: Optional[list[int]] = None
     rollout_return_step_indices: Optional[list[int]] = None
     # last denoising step to run; it steps straight to the terminal sigma.
-    # -1 stops before step 0 (zero DiT forwards; requires rollout_return_generated_output=False).
+    # -1 stops before step 0 (zero DiT forwards; requires rollout_return_generated_output=False
+    # and rollout_return_dit_trajectory=True).
     rollout_stop_step_index: Optional[int] = None
 
     image_path: Optional[list[str]] = None

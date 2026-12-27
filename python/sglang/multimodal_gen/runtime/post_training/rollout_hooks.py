@@ -50,6 +50,16 @@ class ZeroStepRolloutComplete(Exception):
     Caught by ``PipelineStage.__call__`` so denoise stages exit before touching the DiT."""
 
 
+def zero_step_rollout_published(req: Any) -> bool:
+    """Whether ``req`` has already published its zero-step rollout trajectory."""
+    return (
+        isinstance(req, Req)
+        and req.rollout
+        and req.rollout_stop_step_index == -1
+        and req.rollout_trajectory_data is not None
+    )
+
+
 def _drop_rollout_working_state(batch: Req) -> None:
     batch.rollout_controllers = {}
     batch._rollout_denoising_env_state = None
@@ -190,11 +200,6 @@ def prepare_rollout_if_enabled(
                 "streams step together"
             )
     stop_step_index = batch.rollout_stop_step_index
-    if stop_step_index == -1 and batch.rollout_return_generated_output:
-        raise ValueError(
-            "rollout_stop_step_index=-1 skips all denoising steps and requires "
-            "rollout_return_generated_output=False"
-        )
     if stream not in _requested_rollout_streams(batch):
         # Without a controller the stream keeps its scheduler's own Euler step.
         if stop_step_index is not None and scheduler is not None:

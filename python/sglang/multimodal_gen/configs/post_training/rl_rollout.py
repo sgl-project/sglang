@@ -50,7 +50,10 @@ class RLRolloutArgs:
     rollout_noise_level: float = 0.7
     rollout_log_prob_no_const: bool = False
     rollout_debug_mode: bool = False
+    rollout_return_dit_trajectory: bool = False
     rollout_return_generated_output: bool = True
+    rollout_sde_step_indices: list[int] | None = None
+    rollout_return_step_indices: list[int] | None = None
     rollout_stop_step_index: int | None = None
 
     def validate(self) -> None:
@@ -77,14 +80,27 @@ class RLRolloutArgs:
                     "rollout_stop_step_index must be >= -1, "
                     f"got {self.rollout_stop_step_index}"
                 )
-            if (
-                self.rollout_stop_step_index == -1
-                and self.rollout_return_generated_output
-            ):
-                raise ValueError(
-                    "rollout_stop_step_index=-1 skips all denoising steps and "
-                    "requires rollout_return_generated_output=False"
-                )
+            if self.rollout_stop_step_index == -1:
+                if self.rollout_return_generated_output:
+                    raise ValueError(
+                        "rollout_stop_step_index=-1 skips all denoising steps and "
+                        "requires rollout_return_generated_output=False"
+                    )
+                # uncut_* and the initial noise are returned only inside dit_trajectory
+                if (
+                    not self.rollout_return_dit_trajectory
+                    or self.rollout_return_step_indices not in (None, [0])
+                ):
+                    raise ValueError(
+                        "rollout_stop_step_index=-1 returns the initial noise and "
+                        "uncut_* in dit_trajectory; set rollout_return_dit_trajectory=True "
+                        "and rollout_return_step_indices to None or [0]"
+                    )
+                if self.rollout_sde_step_indices:
+                    raise ValueError(
+                        "rollout_stop_step_index=-1 skips all denoising steps and "
+                        "cannot be combined with rollout_sde_step_indices"
+                    )
 
     def _validate_extra_streams(self) -> None:
         extra_streams = self.rollout_extra_streams
@@ -149,7 +165,10 @@ class RLRolloutArgs:
             rollout_noise_level=params.rollout_noise_level,
             rollout_log_prob_no_const=params.rollout_log_prob_no_const,
             rollout_debug_mode=params.rollout_debug_mode,
+            rollout_return_dit_trajectory=params.rollout_return_dit_trajectory,
             rollout_return_generated_output=params.rollout_return_generated_output,
+            rollout_sde_step_indices=params.rollout_sde_step_indices,
+            rollout_return_step_indices=params.rollout_return_step_indices,
             rollout_stop_step_index=params.rollout_stop_step_index,
         ).validate()
 

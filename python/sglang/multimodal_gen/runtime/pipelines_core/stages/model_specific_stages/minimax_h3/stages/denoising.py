@@ -833,6 +833,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             )
 
         device = current_platform.get_local_torch_device()
+        pipeline = self.pipeline() if self.pipeline else None
         sigmas_video, sigmas_audio = prepare_minimax_h3_rollout(
             batch,
             sigmas_video=[float(v) for v in ctx.sigmas["video"]],
@@ -841,6 +842,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             initial_audio_rows=ctx.state["initial_audio_rows"],
             device=device,
             pipeline_config=server_args.pipeline_config,
+            pdd_enabled=bool(getattr(pipeline, "pdd_heads", None)),
         )
         self._maybe_enable_cache_dit_and_torch_compile(
             len(sigmas_video) - 1,

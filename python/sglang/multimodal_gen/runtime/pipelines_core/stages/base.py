@@ -42,6 +42,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
     ZeroStepRolloutComplete,
+    zero_step_rollout_published,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -412,12 +413,7 @@ class PipelineStage(StageDedupMixin, ABC):
         Returns:
             The updated batch information after this stage's processing.
         """
-        if (
-            batch.rollout
-            and batch.rollout_stop_step_index == -1
-            and batch.rollout_trajectory_data is not None
-            and not self.skip_decode_supported
-        ):
+        if zero_step_rollout_published(batch) and not self.skip_decode_supported:
             return batch
 
         stage_name = self._active_profile_stage_name()

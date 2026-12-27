@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 import torch
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.post_training.rl_rollout import (
     AUDIO_STREAM,
     PRIMARY_STREAM,
@@ -119,6 +120,7 @@ def prepare_minimax_h3_rollout(
     initial_audio_rows: torch.Tensor,
     device: torch.device,
     pipeline_config: Any,
+    pdd_enabled: bool = False,
 ) -> tuple[list[float], list[float]]:
     """Prepare both streams and return the (video, audio) sigma grids the loop
     runs, cut at the rollout stop step; call it before anything reads the step count.
@@ -127,6 +129,14 @@ def prepare_minimax_h3_rollout(
     """
     if not batch.rollout:
         return sigmas_video, sigmas_audio
+    if batch.rollout_stop_step_index == -1 and (
+        pdd_enabled or envs.SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS
+    ):
+        raise ValueError(
+            "MiniMax-H3 zero-step rollout (rollout_stop_step_index=-1) is not "
+            "supported when PDD heads are active because PDD scales initial "
+            "noise by sigma_0 inside the denoising loop"
+        )
     shard_for_sp, gather_for_sp = pipeline_config_sp_fns(pipeline_config)
     cut_sigmas = {}
     for stream, sigmas, rows in (
