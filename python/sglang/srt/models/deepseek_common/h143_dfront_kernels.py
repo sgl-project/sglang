@@ -578,6 +578,194 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h143_qprep_c(const PB p) {
   TS(p, 4);
 }
 
+// ---- FB, clustered, KV in a 9th warp of cluster 0 (for 16 heads: no extra cluster)
+static __device__ __forceinline__ void nb_sync() { asm volatile("bar.sync 1, 256;" ::: "memory"); }  // the 8 q warps
+// served rstd over NT q-thread CTA part with the named barrier (same order as served_rstd)
+template <int D, int TPR, int VPT>
+static __device__ __forceinline__ float served_rstd_nb(const u32 (&xv)[VPT * 8], float eps, float* red) {
+  const int t = threadIdx.x;
+  float acc0 = 0.f, acc1 = 0.f;
+  if (t < TPR) {
+#pragma unroll
+    for (int i = 0; i < VPT * 8; ++i) {
+      const float e0 = bf2f(xv[i]), e1 = bf2f(xv[i] >> 16);
+      acc0 = fmaf(e0, e0, acc0); acc1 = fmaf(e1, e1, acc1);
+    }
+  }
+  float sm_ = warp_sum(acc0 + acc1);
+  nb_sync();
+  if ((t & 31) == 0 && t < TPR) red[t >> 5] = sm_;
+  nb_sync();
+  float sum = 0.f;
+#pragma unroll
+  for (int w = 0; w < TPR / 32; ++w) sum += red[w];
+  return rsqrtf(sum * (1.0f / (float)D) + eps);
+}
+// 288 threads: warps 0..7 the head's q work; warp 8 of cluster 0 rank 0 does kv norm + the E4M3 KV write (the other
+// ranks' warp 8 only joins the cluster barriers). Grid 8 * nh, cluster 8 (no extra cluster: TP4's 16 heads fit 2
+// clusters per GPC next to FA).
+extern "C" __global__ void __launch_bounds__(NT + 32, 2) h143_qprep_k(const PB p) {  // <= 112 regs: 3 warps per SMSP next to FA
+  extern __shared__ __align__(128) unsigned char sm[];
+  const int t = threadIdx.x, w = t >> 5, l = t & 31;
+  float* red = (float*)(sm + SC_RED);
+  const int h = blockIdx.x >> 3;
+  const u32 r8 = cl_rank();
+  if (w == 8) {
+    cl_arrive_rlx();
+    if (h == 0 && r8 == 0) {
+      u32 wk[8];
+      {
+        const uint4 v = ldg_nc(p.wkvn + l * 16), u = ldg_nc(p.wkvn + l * 16 + 8);
+        wk[0] = v.x; wk[1] = v.y; wk[2] = v.z; wk[3] = v.w; wk[4] = u.x; wk[5] = u.y; wk[6] = u.z; wk[7] = u.w;
+      }
+#if TRIG_B_EARLY
+      pdl_trigger();
+#endif
+      pdl_wait();
+      u32 xv[8];
+      {
+        const uint4 v = ldg_v4(p.lat + QA + l * 16), u = ldg_v4(p.lat + QA + l * 16 + 8);
+        xv[0] = v.x; xv[1] = v.y; xv[2] = v.z; xv[3] = v.w; xv[4] = u.x; xv[5] = u.y; xv[6] = u.z; xv[7] = u.w;
+      }
+      // served schedule for 512: 32 threads x 1 vector, one warp: sum = warp_sum(acc0 + acc1) (warps 0..0)
+      float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float e0 = bf2f(xv[i]), e1 = bf2f(xv[i] >> 16);
+        acc0 = fmaf(e0, e0, acc0); acc1 = fmaf(e1, e1, acc1);
+      }
+      float sum = 0.f;
+      sum += warp_sum(acc0 + acc1);
+      const float r = rsqrtf(sum * (1.0f / (float)KVA) + p.eps_kv);
+      u32 o[8], e[4];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) o[j] = norm2(xv[j], wk[j], r);
+      if (p.kvn_out) {
+        uint4* d = (uint4*)(p.kvn_out + l * 16);
+        d[0] = make_uint4(o[0], o[1], o[2], o[3]); d[1] = make_uint4(o[4], o[5], o[6], o[7]);
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        e[j] = f2e4m3(bf2f(o[2 * j])) | (f2e4m3(bf2f(o[2 * j] >> 16)) << 8) | (f2e4m3(bf2f(o[2 * j + 1])) << 16) |
+               (f2e4m3(bf2f(o[2 * j + 1] >> 16)) << 24);
+      }
+      const long long slot = p.loc_i32 ? (long long)((const int*)p.loc)[0] : p.loc[0];
+      if (slot != 0) *(uint4*)(p.kv + slot * p.kv_stride + l * 16) = make_uint4(e[0], e[1], e[2], e[3]);
+      if (p.ts && l == 0) { u64 t_; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_)); p.ts[blockIdx.x * 8 + 7] = t_; }
+    }
+    cl_wait();
+    cl_arrive_rel();
+    cl_wait();
+#if !TRIG_B_EARLY
+    pdl_trigger();
+#endif
+    return;
+  }
+  cl_arrive_rlx();  // start barrier (every rank's SMEM is live before any DSMEM store); waited on before the stores
+  u64* bar = (u64*)(sm + SC_BAR);
+  const u32 b = sa(bar);
+  if (t == 0) {
+    mbar_init(b, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    mbar_expect(b, 64 * DN * 2 + 16 * QA * 2);
+    const unsigned char* s2 = (const unsigned char*)(p.wkc + ((size_t)h * 512 + r8 * 64) * DN);
+    bulk(sa(sm) + SC_W2, s2, 16384, b);
+    bulk(sa(sm) + SC_W2 + 16384, s2 + 16384, 16384, b);
+    // q_b local rows 16 .. 31 -> SMEM (48 KB)
+    const unsigned char* s1 = (const unsigned char*)(p.wqb + ((size_t)h * DN + r8 * 32 + 16) * QA);
+    for (int c = 0; c < 16 * QA * 2; c += 12288) bulk(sa(sm) + SC_W1 + c, s1 + c, 12288, b);
+  }
+  // q_b local rows 0 .. 15 -> registers: warp w rows 2w, 2w + 1; it also owns SMEM rows 16 + 2w, 17 + 2w
+  uint4 wr[2][6];
+  {
+    const u16* base = p.wqb + ((size_t)h * DN + r8 * 32 + 2 * w) * QA;
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+      for (int i = 0; i < 6; ++i) wr[j][i] = ldg_nc(base + j * QA + (l + 32 * i) * 8);
+  }
+  u32 wq[8];
+  if (t < 96) {
+    const uint4 v = ldg_nc(p.wqn + t * 16), u = ldg_nc(p.wqn + t * 16 + 8);
+    wq[0] = v.x; wq[1] = v.y; wq[2] = v.z; wq[3] = v.w; wq[4] = u.x; wq[5] = u.y; wq[6] = u.z; wq[7] = u.w;
+  }
+#if TRIG_B_EARLY
+  pdl_trigger();
+#endif
+  TS(p, 0);
+  pdl_wait();
+  TS(p, 1);
+  u32 qv[8];
+  if (t < 96) {
+    const uint4 v = ldg_v4(p.lat + t * 16), u = ldg_v4(p.lat + t * 16 + 8);
+    qv[0] = v.x; qv[1] = v.y; qv[2] = v.z; qv[3] = v.w; qv[4] = u.x; qv[5] = u.y; qv[6] = u.z; qv[7] = u.w;
+  }
+  const float r = served_rstd_nb<QA, 96, 1>(qv, p.eps_q, red);
+  if (t < 96) {
+    u32 o[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = norm2(qv[j], wq[j], r);
+    uint4* d = (uint4*)(sm + SC_QN + t * 32);
+    d[0] = make_uint4(o[0], o[1], o[2], o[3]); d[1] = make_uint4(o[4], o[5], o[6], o[7]);
+  }
+  nb_sync();
+  TS(p, 2);
+  // q_b dot: 2 register rows + 2 SMEM rows per warp, 2 chains per row
+  mbar_wait(b, 0);
+  TS(p, 5);
+  float acc[4][2];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) { acc[j][0] = acc[j][1] = 0.f; }
+  const u32 xr = sa(sm + SC_QN);
+  const u32 wsr = sa(sm + SC_W1) + (2 * w) * QA * 2;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const uint4 xq = lds128(xr + (l + 32 * i) * 16);
+    acc[0][i & 1] = dot8(wr[0][i], xq, acc[0][i & 1]);
+    acc[1][i & 1] = dot8(wr[1][i], xq, acc[1][i & 1]);
+    acc[2][i & 1] = dot8(lds128(wsr + (l + 32 * i) * 16), xq, acc[2][i & 1]);
+    acc[3][i & 1] = dot8(lds128(wsr + QA * 2 + (l + 32 * i) * 16), xq, acc[3][i & 1]);
+  }
+  u32 hb[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) hb[j] = f2bf(warp_sum(acc[j][0] + acc[j][1]));
+  const u32 lo = hb[0] | (hb[1] << 16), hi = hb[2] | (hb[3] << 16);
+  const int ra = r8 * 32 + 2 * w, rb_ = r8 * 32 + 16 + 2 * w;  // rows (in the head) of lo and hi
+  if (p.qnope_out && l == 0) {
+    *(u32*)(p.qnope_out + h * DN + ra) = lo; *(u32*)(p.qnope_out + h * DN + rb_) = hi;
+  }
+  TS(p, 6);
+  cl_wait();  // start barrier
+  if (l < 8) {
+    st_cl32(mapa(sa(sm + SC_QP + ra * 2), (u32)l), lo);
+    st_cl32(mapa(sa(sm + SC_QP + rb_ * 2), (u32)l), hi);
+  }
+  cl_arrive_rel();
+  cl_wait();
+  TS(p, 3);
+  // absorbed q: 64 cols; thread t: col t / 4, k quarter t % 4 (8 vectors, bank-staggered order), 2-step reduce
+  {
+    const int c = t >> 2, q = t & 3;
+    const u32 wb = sa(sm) + SC_W2 + c * DN * 2 + q * 128, xb = sa(sm + SC_QP) + q * 128;
+    float a0 = 0.f, a1 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int v = (i + c + 2 * q) & 7;
+      const float d = dot8(lds128(wb + v * 16), lds128(xb + v * 16), 0.f);
+      if (i & 1) a1 += d; else a0 += d;
+    }
+    float a_ = a0 + a1;
+    a_ += __shfl_xor_sync(0xffffffffu, a_, 1);
+    a_ += __shfl_xor_sync(0xffffffffu, a_, 2);
+    if (q == 0) p.qout[h * 512 + r8 * 64 + c] = (u8)f2e4m3(bf2f(f2bf(a_)));
+  }
+#if !TRIG_B_EARLY
+  pdl_trigger();
+#endif
+  TS(p, 4);
+}
+
 // ------------------------------------------------------------------ bench predecessor (hop-shaped)
 extern "C" __global__ void h143_pred(u64* ts, unsigned ns, int trig_early, const uint4* src, uint4* dst, int n16) {
   extern __shared__ __align__(128) unsigned char sm[];
@@ -602,14 +790,18 @@ def _kernels(nh: int, ncta_a: int, g: int, trig_a_early: int, trig_b_early: int,
     major, minor = torch.cuda.get_device_capability()
     opts = ("-std=c++17", f"-DRA={ra}", f"-DG={g}", f"-DRB={rb}", f"-DCB={cb}", f"-DPOLL_NS={poll_ns}",
             f"-DTRIG_A_EARLY={trig_a_early}", f"-DTRIG_B_EARLY={trig_b_early}")
-    name = f"h143_dfront_v4_a{ncta_a}_g{g}_t{trig_a_early}{trig_b_early}_p{poll_ns}"
+    name = f"h143_dfront_v6_a{ncta_a}_g{g}_t{trig_a_early}{trig_b_early}_p{poll_ns}"
     cubin = jit.compile_source(SOURCE, name, f"sm_{major}{minor}a", opts)
     smem_a = ra * HID * 2 + HID * 2 + 128 + 16
     smem_b = rb * QA * 2 + cb * DN * 2 + QA * 2 + DN * 2 + 128 + 16
     ka = jit.load(cubin, "h143_front_a", (256, 1, 1), smem_a)
     if clu:
+        # clu 1: auto (KV cluster while 8 * (nh + 1) CTAs fit two clusters per GPC next to FA, i.e. nh <= 8; else
+        # KV in a 9th warp); 2: KV cluster; 3: KV warp
         assert g == 8
-        kb = jit.load(cubin, "h143_qprep_c", (256, 1, 1), 64 * DN * 2 + 16 * QA * 2 + QA * 2 + DN * 2 + 128 + 16)
+        kvw = clu == 3 or (clu == 1 and nh > 8)
+        sm_c = 64 * DN * 2 + 16 * QA * 2 + QA * 2 + DN * 2 + 128 + 16
+        kb = jit.load(cubin, "h143_qprep_k", (288, 1, 1), sm_c) if kvw else jit.load(cubin, "h143_qprep_c", (256, 1, 1), sm_c)
     else:
         kb = jit.load(cubin, "h143_qprep", (256, 1, 1), smem_b)
     kp = jit.load(cubin, "h143_pred", (256, 1, 1), 78 * 1024)
@@ -654,7 +846,8 @@ class DFront:
         self.eps, self.eps_q, self.eps_kv = float(eps), float(eps_q), float(eps_kv)
         self.cfg = (self.nh, ncta_a, g, int(trig_a_early), int(trig_b_early), int(poll_ns), int(clu))
         self.clu = int(clu)
-        self.grid_b = 8 * (self.nh + 1) if clu else self.nh * g + 1
+        kvw = int(clu) == 3 or (int(clu) == 1 and self.nh > 8)
+        self.grid_b = (8 * self.nh if kvw else 8 * (self.nh + 1)) if clu else self.nh * g + 1
         self.ncta_a, self.g = ncta_a, g
         self.tagw = torch.zeros(self.nh * g + 8, dtype=torch.int32, device=dev)
         self.hx = torch.zeros(self.nh * DN, dtype=torch.int32, device=dev)
