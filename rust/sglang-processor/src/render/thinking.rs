@@ -151,7 +151,6 @@ pub(super) fn needs_unported_jinja_normalizer(template: &str) -> bool {
             && template.contains("no_think"))
         || (template.contains("low_effort") && template.contains("truncate_history_thinking"))
 }
-
 /// Evaluate `parser/template_detection.py::REASONING_MODE_RULES` in exact rule order.
 fn detect_reasoning_mode(template: &str) -> ThinkingPolicy {
     if let Some(policy) = fixed_checkpoint_policy(template) {
