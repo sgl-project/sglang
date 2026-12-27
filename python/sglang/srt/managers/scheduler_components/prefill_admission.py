@@ -265,6 +265,7 @@ class PrefillAdder:
         # The requests holding this pass's budget: those it runs and a skipped
         # chunked request.
         self.counted_reqs: List[Req] = []
+        self._reset_counted_sums()
         self.preempt_list = []
         # `_decode_bound`'s share of the running batch, read once a pass.
         self._running_decode_tokens: Optional[float] = None
@@ -778,6 +779,7 @@ class PrefillAdder:
                 if at_front:
                     self.can_run_list.insert(0, req)
                     self.counted_reqs.insert(0, req)
+                    self._reset_counted_sums()
                 else:
                     self.can_run_list.append(req)
                     self.counted_reqs.append(req)
@@ -787,6 +789,7 @@ class PrefillAdder:
             if hold.new_len:
                 self.can_run_list.remove(req)
             self.counted_reqs.remove(req)
+            self._reset_counted_sums()
 
     @capacity_decision
     def expand_chunked_req(
@@ -1012,11 +1015,14 @@ class PrefillAdder:
             self._running_decode_tokens = self._exact_tokens(
                 running
             ) + self._estimated_tokens(running, running=True)
-        admitted = [*self.counted_reqs, req]
+        self._sum_counted()
         return DecodeProjection.at_once(
             self._running_decode_tokens
-            + self._exact_tokens(admitted)
-            + self._estimated_tokens(admitted, running=False),
+            + (self._counted_exact_tokens + self._exact_tokens([req]))
+            + (
+                self._counted_estimated_tokens
+                + self._estimated_tokens([req], running=False)
+            ),
             paged_input=self._paged_input(req),
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
             headroom=self._decode_headroom,
@@ -1026,18 +1032,33 @@ class PrefillAdder:
         """Rows the admitted prompts still allocate: ``req``'s whole prompt,
         its overhead and slot reserve, and each admitted or skipped chunk's
         rest."""
-        rests = sum(
-            self._storage_tokens(rest, prefix_tokens=r.extend_end)
-            for r in self.counted_reqs
-            if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
-        )
+        self._sum_counted()
         prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
         return (
             self._storage_tokens(prompt_tokens, prefix_tokens=0)
             + self.per_req_token_overhead
             + self.memory_budget.request_slot_reserve(req)
-            + rests
+            + self._counted_chunk_rests
         )
+
+    def _reset_counted_sums(self) -> None:
+        # `counted_reqs`' shares of `_decode_bound` and `_paged_input`, over
+        # its first `_summed_counted` entries; reset on any change but an append.
+        self._summed_counted = 0
+        self._counted_exact_tokens = 0
+        self._counted_estimated_tokens = 0
+        self._counted_chunk_rests = 0
+
+    def _sum_counted(self) -> None:
+        added = self.counted_reqs[self._summed_counted :]
+        self._counted_exact_tokens += self._exact_tokens(added)
+        self._counted_estimated_tokens += self._estimated_tokens(added, running=False)
+        self._counted_chunk_rests += sum(
+            self._storage_tokens(rest, prefix_tokens=r.extend_end)
+            for r in added
+            if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
+        )
+        self._summed_counted = len(self.counted_reqs)
 
     def _storage_tokens(self, tokens: int, *, prefix_tokens: int) -> int:
         if is_cp_sharded_padded():

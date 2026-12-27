@@ -527,6 +527,61 @@ class TestPrefillAdder(CustomTestCase):
                     long_req.extend_end - long_req.prefix_len, expected_chunk
                 )
 
+    def test_decode_bound_counts_every_request_the_pass_holds(self):
+        """An ignore-EOS candidate's decode bound charges each request the pass
+        holds as a recount of them does: admitted whole, a held chunk's rest
+        after it expands, and a skipped chunk's rest."""
+        self.create_shortest_prefill_adder()
+
+        def req(rid, length, max_new_tokens, ignore_eos, prefix_len=0):
+            r = self.create_mock_req(rid, priority=0, max_new_tokens=max_new_tokens)
+            r.sampling_params.ignore_eos = ignore_eos
+            r.origin_input_ids = r.full_untruncated_fill_ids = list(range(length))
+            r.prefix_len = prefix_len
+            return r
+
+        def assert_recount(adder):
+            probe = req("probe", 100, 8, True)
+            counted = [*adder.counted_reqs, probe]
+            bound = adder._decode_bound(probe)
+            self.assertEqual(
+                bound.upfront_tokens,
+                adder._running_decode_tokens
+                + adder._exact_tokens(counted)
+                + adder._estimated_tokens(counted, running=False),
+            )
+            rests = sum(
+                adder.ceil_paged_tokens(len(r.full_untruncated_fill_ids) - r.extend_end)
+                for r in adder.counted_reqs
+            )
+            self.assertEqual(
+                bound.paged_input,
+                adder.ceil_paged_tokens(100) + adder.per_req_token_overhead + rests,
+            )
+
+        running = req("running", 100, 300, False)
+        running.output_ids = [0] * 20
+        adder = self.create_adder(
+            self.create_running_batch([running]), page_size=64, rem_chunk_tokens=1024
+        )
+        long_req = req("long", 6100, 64, True, prefix_len=1024)
+        self.assertIs(adder.add_chunked_req(long_req, 512, expandable=True), long_req)
+        assert_recount(adder)
+        for waiter in (req("exact", 128, 32, True), req("estimated", 128, 100, False)):
+            _add_req(adder, waiter, has_chunked_req=True)
+            assert_recount(adder)
+        self.assertFalse(adder.expand_chunked_req())
+        # The rest of the chunk budget, 1024 - 512 - 128 - 128, joins the chunk.
+        self.assertEqual(long_req.extend_end - long_req.prefix_len, 768)
+        self.assertEqual(len(adder.counted_reqs), 3)
+        assert_recount(adder)
+
+        skipped = self.create_adder(page_size=64, rem_chunk_tokens=1024)
+        long_req = req("skipped", 6100, 64, True, prefix_len=1024)
+        long_req.extend_end = 1024
+        self.assertIs(skipped.add_chunked_req(long_req, 0), long_req)
+        assert_recount(skipped)
+
     def test_hold_and_expand_on_swa_pool_uses_real_window_budget(self):
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
