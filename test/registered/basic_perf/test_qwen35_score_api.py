@@ -11,6 +11,7 @@ import unittest
 import requests
 from transformers import AutoTokenizer
 
+from sglang.srt.utils import find_local_repo_dir
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.perf_bench_kit import check_perf, reported
 from sglang.test.test_utils import (
@@ -86,12 +87,17 @@ def _valid_scores(body, *, setwise):
     )
 
 
+def _load_tokenizer(model_id, revision):
+    local_dir = find_local_repo_dir(model_id, revision=revision)
+    if local_dir:
+        return AutoTokenizer.from_pretrained(local_dir, local_files_only=True)
+    return AutoTokenizer.from_pretrained(model_id, revision=revision)
+
+
 class TestQwen35ScorePerformance(CustomTestCase):
     def test_score_latency_and_throughput(self):
         for model_id, revision in MODELS:
-            payloads = _payloads(
-                AutoTokenizer.from_pretrained(model_id, revision=revision)
-            )
+            payloads = _payloads(_load_tokenizer(model_id, revision))
             for enable_mis in (False, True):
                 with self.subTest(model=model_id, enable_mis=enable_mis):
                     self._measure(model_id, revision, payloads, enable_mis)

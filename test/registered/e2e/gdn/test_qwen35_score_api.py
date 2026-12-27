@@ -12,6 +12,7 @@ from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
 
 from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
 from sglang.srt.entrypoints.engine import Engine
+from sglang.srt.environ import envs
 from sglang.srt.model_loader.ci_weight_validation import _get_lock_file_path
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
@@ -61,16 +62,25 @@ class Qwen35ScoreAPIMixin:
     def setUpClass(cls):
         super().setUpClass()
         cache_dir = constants.HF_HUB_CACHE
-        Path(cache_dir).mkdir(parents=True, exist_ok=True)
-        # CI loaders can remove incomplete blobs unless the writer shares their lock.
-        with FileLock(_get_lock_file_path(cls.model, cache_dir), mode=0o666):
+        offline_only = constants.HF_HUB_OFFLINE or envs.SGLANG_HF_CACHE_READ_ONLY.get()
+        if offline_only:
             snapshot = snapshot_download(
                 cls.model,
                 revision=cls.revision,
                 cache_dir=cache_dir,
-                local_files_only=constants.HF_HUB_OFFLINE,
-                max_workers=1,
+                local_files_only=True,
             )
+        else:
+            Path(cache_dir).mkdir(parents=True, exist_ok=True)
+            # Share the CI loader lock so concurrent runs don't delete incomplete blobs.
+            with FileLock(_get_lock_file_path(cls.model, cache_dir), mode=0o666):
+                snapshot = snapshot_download(
+                    cls.model,
+                    revision=cls.revision,
+                    cache_dir=cache_dir,
+                    local_files_only=False,
+                    max_workers=1,
+                )
         cls.tokenizer = AutoTokenizer.from_pretrained(
             snapshot, local_files_only=True, trust_remote_code=False
         )
@@ -223,13 +233,26 @@ class Qwen35ScoreAPIMixin:
             else:
                 self.assertTrue((actual > 0).all())
                 self.assertTrue((actual <= 1).all())
-            if not setwise and payload["apply_softmax"]:
+                expected = torch.softmax(expected_logprobs, dim=-1)
+                torch.testing.assert_close(
+                    actual / actual.sum(-1, keepdim=True),
+                    expected,
+                    atol=0.06,
+                    rtol=0,
+                )
+            if not setwise:
                 returned = torch.tensor(body["token_logprobs"][i]).double()
                 self.assertEqual(returned.shape, expected_logprobs[0].shape)
+                self.assertTrue(torch.isfinite(returned).all())
+                expected_from_logprobs = (
+                    torch.softmax(returned / payload["temperature"], dim=-1)
+                    if payload["apply_softmax"]
+                    else torch.exp(returned)
+                )
                 torch.testing.assert_close(
                     actual[0],
-                    torch.softmax(returned / payload["temperature"], dim=-1),
-                    atol=1e-6,
+                    expected_from_logprobs,
+                    atol=1e-6 if payload["apply_softmax"] else 1e-12,
                     rtol=1e-6,
                 )
 
