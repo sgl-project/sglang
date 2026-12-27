@@ -6,15 +6,16 @@
 Benchmark online serving with dynamic requests.
 
 Usage:
-python3 -m sglang.benchmark.server_traffic --backend sglang --num-prompt 10
+python3 -m sglang.benchmark.server_traffic --backend sglang --num-prompts 10
 
-python3 -m sglang.benchmark.server_traffic --backend sglang --dataset-name random --num-prompts 3000 --random-input 1024 --random-output 1024 --random-range-ratio 0.5
+python3 -m sglang.benchmark.server_traffic --backend sglang --dataset-name random --num-prompts 3000 --random-input-len 1024 --random-output-len 1024 --random-range-ratio 0.5
 """
 
 import asyncio
 import copy
 import importlib
 import json
+import math
 import random
 import sys
 import time
@@ -892,6 +893,11 @@ def parse_cli_args(parser_class: Type[ArgumentParser] = ArgumentParser) -> Traff
     parser = parser_class(description="Benchmark the online serving throughput.")
     TrafficArgs.add_cli_args(parser)
     args = TrafficArgs.from_cli_args(parser.parse_args())
+    if args.dataset_name == "mooncake" and args.mooncake_num_rounds < 1:
+        parser.error("--mooncake-num-rounds must be positive")
+    if args.dataset_name == "mooncake" or args.use_trace_timestamps:
+        if not 0 <= args.mooncake_slowdown_factor < math.inf:
+            parser.error("--mooncake-slowdown-factor must be finite and non-negative")
     if args.rust_worker_threads is not None and not args.rust_client:
         parser.error("--rust-worker-threads requires --rust-client")
     if args.rust_client:
@@ -907,6 +913,8 @@ def parse_cli_args(parser_class: Type[ArgumentParser] = ArgumentParser) -> Traff
             check_supported(args)
         except UnsupportedByRustClient as error:
             parser.error(str(error))
+    if args.warmup_requests < 0:
+        parser.error("--warmup-requests must be non-negative")
     validate_parsed_gsp_args(parser, args)
     return args
 
