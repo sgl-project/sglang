@@ -20,6 +20,7 @@ from sglang.multimodal_gen.runtime.models.vaes.wan_vae_cuda_opt import (
     FusedWanUpsample2xConv,
     maybe_optimize_qwen_image_vae,
 )
+from sglang.multimodal_gen.runtime.models.vaes.weight_fold import register_weight_fold
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required for Qwen-Image VAE fast path"
@@ -132,6 +133,7 @@ def test_qwen_causal_conv3d_t1_conv2d_matches_fp64_oracle() -> None:
     conv.weight.data = conv.weight.data.to(memory_format=torch.channels_last_3d)
     gate = VaeFastPathGate()
     conv._sgl_gate = gate
+    register_weight_fold(conv)
     x = (
         torch.randn(1, 32, 1, 32, 32, device="cuda", dtype=torch.bfloat16) * 0.5
     ).contiguous(memory_format=torch.channels_last_3d)

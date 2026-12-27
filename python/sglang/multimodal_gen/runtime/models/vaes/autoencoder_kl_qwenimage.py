@@ -206,13 +206,10 @@ class QwenImageCausalConv3d(nn.Conv3d):
     def _t1_conv2d_weight(self) -> torch.Tensor:
         w = self.weight
         key = _weight_key(w)
-        cached = getattr(self, "_sgl_folded", None)
-        if cached is not None and getattr(self, "_sgl_folded_key", None) == key:
-            return cached
+        if self._sgl_folded is not None and self._sgl_folded_key == key:
+            return self._sgl_folded
         w2d = w[:, :, -1, :, :].contiguous(memory_format=torch.channels_last)
-        if not torch.cuda.is_current_stream_capturing() and hasattr(
-            self, "_sgl_folded"
-        ):
+        if not torch.cuda.is_current_stream_capturing():
             self._sgl_folded = w2d
             self._sgl_folded_key = key
         return w2d
@@ -1246,7 +1243,7 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         if self.use_tiling and (width > tile_latent_min_width or height > tile_latent_min_height):
             return self.tiled_decode(z).sample
 
-        gate = getattr(getattr(self.decoder, "norm_out", None), "_sgl_gate", None)
+        gate = getattr(self.decoder.norm_out, "_sgl_gate", None)
         if num_frame == 1 and gate is not None and gate.enabled:
             x = self.post_quant_conv(z)
             return self.decoder(x, feat_cache=None)
