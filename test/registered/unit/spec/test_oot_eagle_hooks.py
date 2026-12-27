@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
+from sglang.srt.model_executor import graph_memory_usage
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import eagle_worker_v2
@@ -86,13 +87,19 @@ class TestOOTSpecGraphRunnerSelection(CustomTestCase):
         with contextlib.ExitStack() as stack:
             for flag in DEVICE_FLAGS:
                 stack.enter_context(patch.object(eagle_worker_v2, flag, False))
+            stack.enter_context(
+                patch.object(
+                    graph_memory_usage,
+                    "get_available_gpu_memory",
+                    lambda *args, **kwargs: 0.0,
+                )
+            )
             for name, value in (
                 ("current_platform", platform),
                 ("check_cuda_graph_backend", lambda *args: False),
                 ("get_model", lambda: SimpleNamespace(model_impl="auto")),
                 ("get_exec", lambda: exec_cfg),
                 ("get_batch_sizes_to_capture", lambda runner: ([1], None)),
-                ("get_available_gpu_memory", lambda *args: 0.0),
             ):
                 stack.enter_context(patch.object(eagle_worker_v2, name, value))
             eagle_worker_v2.EagleDraftWorker._capture_cuda_graphs(worker)

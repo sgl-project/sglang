@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use dynamo_renderer::PromptFormatter;
 use serde_json::Value;
 
-use super::pydantic_dump::{continues_final_message, engine_message, parse_tool_arguments};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+};
 use super::template_context::{
     CONTEXT_TOKENS, decline_reserved_kwargs, has_negative_zero, prepare_model_jinja_args,
     render_model_jinja, template_tools,
@@ -43,7 +45,7 @@ pub(crate) fn render(
     }
     let tools = template_tools(&request, true)?;
     let mut messages = prepare_messages(messages)?;
-    let prefix = split_beam_continuation(&mut messages, continuing);
+    let prefix = split_continuation(&mut messages, continuing);
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
@@ -64,23 +66,6 @@ fn prepare_messages(messages: Vec<Value>) -> Result<Vec<Value>, RenderError> {
         parse_tool_arguments(message)?;
     }
     messages.into_iter().map(template_message).collect()
-}
-
-fn split_beam_continuation(messages: &mut Vec<Value>, continuing: bool) -> String {
-    let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant") else {
-        return String::new();
-    };
-    let Some(content) = last["content"].as_str().map(str::to_owned) else {
-        return String::new();
-    };
-    if continuing {
-        messages.pop();
-        return content;
-    }
-    if last["reasoning_content"].is_null() {
-        *last = serde_json::json!({"role": "user", "content": content});
-    }
-    String::new()
 }
 
 fn template_message(mut message: Value) -> Result<Value, RenderError> {
