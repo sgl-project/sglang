@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for LTX-2 Gemma3 bit-exact CUDA kernels, compact packing, and quality-high gating."""
 
 from __future__ import annotations
 
@@ -33,6 +32,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding import (
 )
 
 _CUDA_NVIDIA = torch.cuda.is_available() and torch.version.hip is None
+requires_cuda = pytest.mark.skipif(not _CUDA_NVIDIA, reason="Requires NVIDIA CUDA GPU")
 
 
 def _ref_gemma3_rmsnorm(
@@ -49,7 +49,7 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
-@pytest.mark.skipif(not _CUDA_NVIDIA, reason="Requires NVIDIA CUDA GPU")
+@requires_cuda
 @pytest.mark.parametrize(
     "shape",
     [(1024, 3840), (1, 1024, 3840), (2, 50, 3840), (16, 256), (16384, 256)],
@@ -65,26 +65,29 @@ def test_gemma3_rmsnorm_bitexact(shape: tuple[int, ...]) -> None:
         assert torch.equal(ref, got)
 
 
-@pytest.mark.skipif(not _CUDA_NVIDIA, reason="Requires NVIDIA CUDA GPU")
-def test_gemma3_rmsnorm_guards() -> None:
-    x = torch.randn((15, 3840), device="cuda", dtype=torch.bfloat16)
-    w = torch.randn((3840,), device="cuda", dtype=torch.bfloat16)
+@requires_cuda
+@pytest.mark.parametrize(
+    "rows,dim,dtype",
+    [(15, 3840, torch.bfloat16), (32, 300, torch.bfloat16), (32, 256, torch.float16)],
+)
+@torch.no_grad()
+def test_gemma3_rmsnorm_rejects_unsupported_inputs(rows, dim, dtype):
+    x = torch.empty(rows, dim, device="cuda", dtype=dtype)
+    weight = torch.empty(dim, device="cuda", dtype=dtype)
+    assert not can_use_gemma3_rmsnorm_bitexact(x, weight)
+
+
+@requires_cuda
+def test_gemma3_rmsnorm_requires_no_grad():
+    x = torch.empty(32, 256, device="cuda", dtype=torch.bfloat16)
+    weight = torch.ones(256, device="cuda", dtype=x.dtype)
     with torch.no_grad():
-        assert not can_use_gemma3_rmsnorm_bitexact(x, w)  # rows < 16
-        x_bad_dim = torch.randn((32, 300), device="cuda", dtype=torch.bfloat16)
-        w_bad_dim = torch.randn((300,), device="cuda", dtype=torch.bfloat16)
-        assert not can_use_gemma3_rmsnorm_bitexact(x_bad_dim, w_bad_dim)
-        x_fp16 = torch.randn((32, 256), device="cuda", dtype=torch.float16)
-        w_fp16 = torch.randn((256,), device="cuda", dtype=torch.float16)
-        assert not can_use_gemma3_rmsnorm_bitexact(x_fp16, w_fp16)
-    # Grad enabled must fall back cleanly
-    x_ok = torch.randn((32, 256), device="cuda", dtype=torch.bfloat16)
-    w_ok = torch.randn((256,), device="cuda", dtype=torch.bfloat16)
+        assert can_use_gemma3_rmsnorm_bitexact(x, weight)
     with torch.enable_grad():
-        assert not can_use_gemma3_rmsnorm_bitexact(x_ok, w_ok)
+        assert not can_use_gemma3_rmsnorm_bitexact(x, weight)
 
 
-@pytest.mark.skipif(not _CUDA_NVIDIA, reason="Requires NVIDIA CUDA GPU")
+@requires_cuda
 @pytest.mark.parametrize("shape", [(1, 1024, 3840), (2, 50, 3840), (1, 17, 3840)])
 def test_gemma3_post_norm_add_pre_norm_bitexact(shape: tuple[int, ...]) -> None:
     torch.manual_seed(456)
@@ -103,7 +106,7 @@ def test_gemma3_post_norm_add_pre_norm_bitexact(shape: tuple[int, ...]) -> None:
         assert torch.equal(ref_norm, got_norm)
 
 
-@pytest.mark.skipif(not _CUDA_NVIDIA, reason="Requires NVIDIA CUDA GPU")
+@requires_cuda
 @pytest.mark.parametrize(
     "bsz,seq_len,cos_b",
     [(1, 1024, 1), (2, 1024, 1), (2, 64, 2), (1, 19, 1)],
@@ -169,33 +172,24 @@ def test_gemma_postprocess_compact_packing_bitexact(
             arch_config=SimpleNamespace(caption_proj_before_connector=use_v2)
         )
     )
-    if pre_compacted:
-        outputs = BaseEncoderOutput(
-            last_hidden_state=hs_full[-1][:, pad_len:, :],
-            hidden_states=tuple(h[:, pad_len:, :] for h in hs_full),
-            left_pad_len=pad_len,
-        )
-    else:
-        outputs = BaseEncoderOutput(
-            last_hidden_state=hs_full[-1],
-            hidden_states=hs_full,
-        )
+    states = tuple(h[:, pad_len:] for h in hs_full) if pre_compacted else hs_full
+    outputs = BaseEncoderOutput(
+        last_hidden_state=states[-1],
+        hidden_states=states,
+        left_pad_len=pad_len if pre_compacted else 0,
+    )
     got = _gemma_postprocess_func(outputs, {"attention_mask": mask}, cfg)
     assert torch.equal(ref, got)
 
 
-def test_gemma3_rmsnorm_module_bitexact_on_cuda_and_cpu() -> None:
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
+@torch.no_grad()
+def test_gemma3_rmsnorm_module_bitexact(device):
     torch.manual_seed(99)
-    for device in ["cpu", "cuda"] if _CUDA_NVIDIA else ["cpu"]:
-        mod = Gemma3RMSNorm(256, eps=1e-6).to(device=device, dtype=torch.bfloat16)
-        with torch.no_grad():
-            mod.weight.copy_(
-                torch.randn(256, device=device, dtype=torch.bfloat16) * 0.3
-            )
-            x = torch.randn((2, 32, 256), device=device, dtype=torch.bfloat16) * 2.0
-            ref = _ref_gemma3_rmsnorm(x, mod.weight, 1e-6)
-            got = mod(x)
-            assert torch.equal(ref, got)
+    mod = Gemma3RMSNorm(256, eps=1e-6).to(device=device, dtype=torch.bfloat16)
+    mod.weight.normal_(0.0, 0.3)
+    x = torch.randn(2, 32, 256, device=device, dtype=torch.bfloat16) * 2.0
+    assert torch.equal(mod(x), _ref_gemma3_rmsnorm(x, mod.weight, 1e-6))
 
 
 def test_text_encoding_stage_ltx2_quality_gating() -> None:
@@ -220,8 +214,5 @@ def test_text_encoding_stage_ltx2_quality_gating() -> None:
     assert stage._can_batch_cfg_prompts(_make_batch("lossless"), sa)
     assert stage._can_batch_cfg_prompts(_make_batch("high"), sa)
 
-    sa_cached = SimpleNamespace(
-        disable_conditioning_cache=False,
-        pipeline_config=ltx2_cfg,
-    )
-    assert not stage._can_batch_cfg_prompts(_make_batch("high"), sa_cached)
+    sa.disable_conditioning_cache = False
+    assert not stage._can_batch_cfg_prompts(_make_batch("high"), sa)
