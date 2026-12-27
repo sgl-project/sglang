@@ -1246,6 +1246,7 @@ class TestFusedDraftDecision(CustomTestCase):
         publish(args, role="tokenizer")
         cfg = KVCacheConfigurator.__new__(KVCacheConfigurator)
         cfg.is_draft_worker = True
+        cfg.token_to_kv_pool = None
         cfg.use_mla_backend = True
         cfg.model_config = SimpleNamespace(
             hf_config=SimpleNamespace(architectures=["BailingMoeForCausalLMNextN"])

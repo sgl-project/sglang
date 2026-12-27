@@ -244,9 +244,8 @@ jobs:
           SGLANG_USE_MODELSCOPE: true
           HF_ENDPOINT: https://hf-mirror.com
           # Some runners mount /root/.cache read-only; keep the transformers
-          # dynamic modules and the dataset caches writable.
+          # dynamic modules and the HF dataset cache writable.
           HF_MODULES_CACHE: /tmp/hf_modules
-          NPU_EVALSCOPE_DATASET_DIR: /tmp/evalscope_datasets
           HF_DATASETS_CACHE: /tmp/hf_datasets
           SGLANG_IS_IN_CI: true
           TRANSFORMERS_VERBOSITY: "error"
