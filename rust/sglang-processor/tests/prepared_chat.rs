@@ -324,7 +324,7 @@ fn tokenization_kwargs_regex_options_and_pretokenized_validation() {
         "user:red|match_id"
     );
 
-    // `ValidatedTokenizeChat::new` checks Python-only regexes inside `messages[0]["tools"]`.
+    // `ValidatedTokenizeChat::new` checks unverified schema regexes inside `messages[0]["tools"]`.
     let msg_regex = json!({
         "messages": [
             {"role": "system", "content": "sys", "tools": [{"type": "function", "function": {"name": "t", "parameters": {"type": "string", "pattern": "^(?=12)12"}}}]},

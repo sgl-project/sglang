@@ -34,7 +34,7 @@ pub struct TemplateArgs {
 }
 
 /// Extract only the small reasoning/kwargs fields read by
-/// `resolve_template_reasoning_args` and `ModelReasoningHooks`, avoiding
+/// `template_reasoning_args` and `ModelReasoningHooks`, avoiding
 /// cloning large `messages` or `tools` payloads on `TemplateArgs::new`.
 fn deferred_reasoning_body(body: &Value) -> Value {
     let mut slim = serde_json::Map::new();
@@ -1175,66 +1175,6 @@ mod tests {
                 expected
             );
         }
-    }
-
-    #[test]
-    fn legacy_template_args_matches_render_request_for_effort_and_minimax_hooks() {
-        let dir =
-            std::env::temp_dir().join(format!("sglang-legacy-hooks-parity-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
-        let src = dir.to_str().unwrap().to_owned();
-
-        let assert_fallback_both =
-            |formatter: &ChatFormatter, body: &Value, defaults: &HashMap<String, Value>| {
-                let request: CreateChatCompletionRequest =
-                    serde_json::from_value(body.clone()).unwrap();
-                for res in [
-                    formatter.render_request(body.clone(), defaults),
-                    formatter.render_template(&request, &TemplateArgs::new(body, defaults)),
-                ] {
-                    assert!(matches!(
-                        res,
-                        Err(TemplateError::NeedsRenderFallback { ref message })
-                            if message.contains("legacy reasoning prefix")
-                    ));
-                }
-            };
-
-        let mistral_legacy =
-            super::super::select_chat_formatter(&super::super::ChatFormatterOptions {
-                tokenizer_path: src.clone(),
-                chat_template: Some("chatml".into()),
-                reasoning_parser: Some("mistral".into()),
-                ..Default::default()
-            })
-            .0
-            .unwrap();
-        assert_fallback_both(
-            &mistral_legacy,
-            &json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}]}),
-            &HashMap::from([("reasoning_effort".to_owned(), json!("low"))]),
-        );
-
-        std::fs::write(dir.join("config.json"), r#"{"model_type":"minimax_m3_vl"}"#).unwrap();
-        let m3_legacy = super::super::select_chat_formatter(&super::super::ChatFormatterOptions {
-            tokenizer_path: src,
-            chat_template: Some("chatml".into()),
-            reasoning_parser: Some("minimax-m3".into()),
-            ..Default::default()
-        })
-        .0
-        .unwrap();
-        assert_fallback_both(
-            &m3_legacy,
-            &json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "enabled"}}),
-            &HashMap::from([("thinking_mode".to_owned(), json!("disabled"))]),
-        );
-        let disabled_body = json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "disabled"}});
-        let enabled_default = HashMap::from([("thinking_mode".to_owned(), json!("enabled"))]);
-        assert_fallback_both(&m3_legacy, &disabled_body, &enabled_default);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -137,8 +137,8 @@ a formatter from `config.json`, checkpoint template files (`chat_template.jinja`
 `ChatFormatterOptions::reasoning_parser`, and
 `ChatFormatterOptions::hf_chat_template_name`. `reasoning_parser` configures
 response-template continuation checks (`beam` / `response_template`) on Jinja
-and compat formatters and checkpoint-assisted reasoning prefix policies on
-legacy conversation formatters. In contrast, `load_chat_formatter`
+and compat formatters and fail-closed `NeedsRenderFallback` declines on legacy
+conversation formatters. In contrast, `load_chat_formatter`
 (`loader.rs`) is the lower-level single-file loader over a `tokenizer_config.json`
 path without checkpoint directory discovery, `hf_chat_template_name`,
 `tool_call_parser`, `reasoning_parser`, or native encoder dispatch (though it
@@ -159,9 +159,9 @@ Selection precedence mirrors Python's `TemplateManager` and
    added vocabulary (failing startup when the fast tokenizer is missing or lacks
    required tokens; config-selected DeepSeek-V4 / V4.1 checkpoints with a loaded
    tokenizer validate the same recipe tokens); `"deepseekv32"` selects Dynamo's
-   native DeepSeek-V3.2 compat formatter (`ChatFormatter::HuggingFace { jinja: None, .. }`,
+   native DeepSeek-V3.2 compat formatter (`ChatFormatter::HuggingFace { mode: HuggingFaceMode::EncodingSpec, .. }`,
    declining `render_request`); `"kimi_k3"` selects `ChatFormatter::KimiK3`, or downgrades
-   to `ChatFormatter::HuggingFace { jinja: None, .. }` (declining `render_request` while
+   to `ChatFormatter::HuggingFace { mode: HuggingFaceMode::CompatJinja, .. }` (declining `render_request` while
    preserving content-format, tool-flattening, and response-template-parser flags) on a
    non-Kimi checkpoint that ships its own HF Jinja template.
 4. Otherwise `config.json` identity (`DeepseekV41`, `DeepseekV4`, `KimiK3`,
@@ -177,8 +177,8 @@ Selection precedence mirrors Python's `TemplateManager` and
 | MiniMax-M3, MiniMax-M3.1-Flash | `models/minimax_m3.rs` on the checkpoint's Jinja template, picked by `model_type` (`minimax_m3_vl`), or by the template without a `config.json` |
 | Qwen3.8 (Max, 27B, Flash-Next) | `models/qwen38.rs` on the checkpoint's Jinja template, picked by the template |
 | Step-3.5-Flash, Step-3.7-Flash, Step-5-Preview | `models/step3p5.rs` on the checkpoint's Jinja template, picked by the template |
-| DeepSeek V3.2, Inkling, other Dynamo native models | Dynamo native formatter (`ChatFormatter::HuggingFace { jinja: None, .. }`), with SGLang's thinking defaults |
-| Other HuggingFace Jinja templates | `JinjaTemplate` inside `ChatFormatter::HuggingFace { jinja: Some(_), .. }` |
+| DeepSeek V3.2, Inkling, other Dynamo native models | Dynamo native formatter (`ChatFormatter::HuggingFace { mode: HuggingFaceMode::EncodingSpec, .. }`), with SGLang's thinking defaults |
+| Other HuggingFace Jinja templates | `JinjaTemplate` inside `ChatFormatter::HuggingFace { mode: HuggingFaceMode::Strict(_), .. }` |
 | Legacy / built-in conversation templates | `LegacyFormatter` via `load_chat_formatter` / `select_chat_formatter` |
 
 `load_chat_formatter` (`loader.rs`) follows Python's `template_manager.py`

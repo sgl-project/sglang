@@ -245,83 +245,59 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[test]
-    fn discovers_an_additional_template_without_a_root_template() {
-        let directory = temp_model_dir("additional-templates");
-        let named = directory.join("additional_chat_templates");
-        std::fs::create_dir(&named).unwrap();
-        let template = named.join("tool_use.jinja");
-        std::fs::write(&template, "{{ messages }}").unwrap();
-        std::fs::write(named.join("ignored.txt"), "").unwrap();
-
-        assert_eq!(
-            discover_checkpoint_chat_templates(directory.to_str().unwrap(), None),
-            (
-                CheckpointChatTemplates::Named(vec![("tool_use".into(), template)]),
-                None,
-            )
-        );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[cfg(feature = "render")]
-    #[test]
-    fn discovers_default_before_sorted_additional_templates() {
-        let directory = temp_model_dir("default-and-additional");
-        let default = directory.join("chat_template.jinja");
-        std::fs::write(&default, "default {{ messages }}").unwrap();
+    fn discovers_checkpoint_chat_templates_precedence_and_sorting() {
+        let directory = temp_model_dir("template-discovery");
         let named = directory.join("additional_chat_templates");
         std::fs::create_dir(&named).unwrap();
         let zebra = named.join("zebra.jinja");
         let alpha = named.join("alpha.jinja");
         std::fs::write(&zebra, "z").unwrap();
         std::fs::write(&alpha, "a").unwrap();
-
+        std::fs::write(named.join("ignored.txt"), "").unwrap();
         assert_eq!(
             discover_checkpoint_chat_templates(directory.to_str().unwrap(), None),
             (
                 CheckpointChatTemplates::Named(vec![
-                    ("default".into(), default),
+                    ("alpha".into(), alpha.clone()),
+                    ("zebra".into(), zebra.clone()),
+                ]),
+                None,
+            )
+        );
+
+        let root_default = directory.join("chat_template.jinja");
+        std::fs::write(&root_default, "root").unwrap();
+        assert_eq!(
+            discover_checkpoint_chat_templates(directory.to_str().unwrap(), None),
+            (
+                CheckpointChatTemplates::Named(vec![
+                    ("default".into(), root_default.clone()),
+                    ("alpha".into(), alpha.clone()),
+                    ("zebra".into(), zebra.clone()),
+                ]),
+                None,
+            )
+        );
+
+        let override_default = named.join("default.jinja");
+        std::fs::write(&override_default, "additional default").unwrap();
+        assert_eq!(
+            discover_checkpoint_chat_templates(directory.to_str().unwrap(), None),
+            (
+                CheckpointChatTemplates::Named(vec![
+                    ("default".into(), override_default.clone()),
                     ("alpha".into(), alpha),
                     ("zebra".into(), zebra),
                 ]),
                 None,
             )
         );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
 
-    #[cfg(feature = "render")]
-    #[test]
-    fn root_only_is_single_and_additional_default_overwrites_root() {
-        let directory = temp_model_dir("root-overwrite");
-        let root_default = directory.join("chat_template.jinja");
-        std::fs::write(&root_default, "root").unwrap();
+        std::fs::remove_file(named.join("alpha.jinja")).unwrap();
+        std::fs::remove_file(named.join("zebra.jinja")).unwrap();
         assert_eq!(
             discover_checkpoint_chat_templates(directory.to_str().unwrap(), None),
-            (CheckpointChatTemplates::Single(root_default), None)
-        );
-        let named = directory.join("additional_chat_templates");
-        std::fs::create_dir(&named).unwrap();
-        let override_default = named.join("default.jinja");
-        std::fs::write(&override_default, "additional default").unwrap();
-        assert_eq!(
-            discover_checkpoint_chat_templates(directory.to_str().unwrap(), None),
-            (
-                CheckpointChatTemplates::Single(override_default.clone()),
-                None
-            )
-        );
-        let tool_use = named.join("tool_use.jinja");
-        std::fs::write(&tool_use, "tool").unwrap();
-        assert_eq!(
-            discover_checkpoint_chat_templates(directory.to_str().unwrap(), None),
-            (
-                CheckpointChatTemplates::Named(vec![
-                    ("default".into(), override_default),
-                    ("tool_use".into(), tool_use),
-                ]),
-                None,
-            )
+            (CheckpointChatTemplates::Single(override_default), None)
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
