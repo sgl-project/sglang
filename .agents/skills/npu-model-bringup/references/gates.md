@@ -8,7 +8,7 @@ Link the full `E0_RESULT.json` and its SHA256 in `CONTEXT.md` instead of copying
 
 - MindIE-Agent version/shim path and `mindie doctor --json` outcome (plus remediation if any, e.g. privacy `local-only` reset)
 - current client integration status (healthy or CLI fallback declared)
-- coordinator `evidence.accuracy`: EvalScope version and executable, GPQA-Diamond revision, directory, data digest and offline sample count (198)
+- `evidence.accuracy`: selected runtime and container ID if applicable, EvalScope version and executable, GPQA-Diamond revision, directory, data digest and offline sample count (198)
 - target alias/IP, verified host key fingerprint, SSH/auth method (no secrets), native `npu-smi` health and occupancy, physical card count and matching logical device nodes
 - container name + image ID/labels + mounts (only user-authorized user-data mounts, weights dir read-only default; tool-managed compiler cache mounts allowed; no host home/work/evidence bind mounts), host/container NPU device count (`npu_devices` must show all host devices by default; subset only on explicit user request), weights path/file stats, repo remotes/refs/commits/dirty state for SGLang, kernel, CANN knowledge-base, SGLang knowledge-base, and `ops-transformer` (CANN-matched branch) repositories, `python3`/`torch_npu`/CANN versions, host Python version, execution scope, busy device IDs and port check before compute
 - any user-approved exception (e.g. missing container creation pending) in `STATE.md` `waivers`
@@ -54,7 +54,7 @@ Evidence: `trials/<id>/results/g1_*.log` (or json), key mapping report, `gates.m
 
 **Only EvalScope on the full served model decides accuracy.** Use the [GPQA script](../assets/eval/eval_gpqa.sh) and the exact tool and data prepared by E0. The named benchmark is `gpqa_diamond` (its evaluation split is named `train`), 198 questions, zero-shot, one prediction each, seed 42, built-in rule grading, primary metric `accuracy` (the `acc` alias). No subset, reused predictions, external judge, manual scoring or best-of retries. AISBench GSM8K is performance only.
 
-1. Before inference lock the served model, quantization, topology, template, sampling, thinking mode, maximum generation length and concurrency. Use documented model settings with enough room for reasoning **and a final answer**. Check the actual endpoint and `/server_info`. Use a normal prompt to confirm final answers reach the client, not just reasoning. Do not use a short token cap or a fixed-length performance request for accuracy.
+1. Lock the served model, quantization, topology, template and sampling. Use `eval_batch_size=16`, `max_tokens=65536` (output cap including thinking, not a forced length), and [model-specific thinking enabled](../assets/README.md#accuracy). Check `/server_info`, the served ID and room for the longest rendered prompt **plus** 65,536 output tokens. With the same settings, confirm a real request activates thinking and reaches a final answer. Record the effective switch and evidence such as reasoning token count, not private reasoning text. Unknown, ignored or unsupported controls, insufficient context or silent clamping require resolution before evaluation; never silently switch to non-thinking or lower the budget.
 2. Run once on the full, uninstrumented service, separately from load tests. Require the correct model and dataset, 198 requested, successful and scored, no execution errors or truncation, and a finite native accuracy. Keep incorrect and unparseable completed answers in the native score. Never remove difficult questions. Check `execution_summary`, the primary metric, predictions and reviews, not shell success alone.
 3. **Pass** if valid accuracy is ≥70% (at least 139/198). **Fail** if valid and below 70% (including 50–60%). This default screens for obvious degradation, not parity with a published result. Only an explicit user decision before testing may replace the floor. For a low score inspect failed answers, template, quantization and actual dispatch; repair the cause and rerun all 198 under the locked criteria.
 4. **Invalid/blocked** if data, configuration, service, scorer, output budget or report is incomplete or wrong. Fix the test and repeat it in a fresh trial, preserving both attempts. Do not infer a low score or grant a pass. No independent logits or second inference engine are required. Token, logprob and tensor comparisons are diagnostic only.
@@ -151,7 +151,7 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - host_inventory: <SSH verification, health, busy IDs, evidence>
 - npu_access_mode: <direct | static-only>
 - scripts: <path> sha256=<...>
-- accuracy: <coordinator EvalScope CLI/version, GPQA-Diamond directory/revision/SHA256, 198 samples>
+- accuracy: <E0 runtime, EvalScope CLI/version, GPQA-Diamond directory/revision/SHA256, 198 samples>
 - kb_refs: [id@rev, ...] (conditions matched: apply|reference)
 - run_dir: <container-local work_root>/<run_id>
 - host_mounts: <only user-authorized mounts, e.g. weights ro>
@@ -166,7 +166,7 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - topology_candidate: tp=<...> dp=<...> ep=<...> pp=<...> quant=<...>
 - concurrency: <initial, fixed or sweep, requests per comparison group>
 - g2: EvalScope <version>, gpqa_diamond <revision/SHA256>, 198 questions, 0-shot, repeats=1, seed=42, rule, accuracy >= 0.70
-- generation: <served ID, template, thinking, sampling, output budget, client concurrency and source>
+- generation: eval_batch_size=16, max_tokens=65536, thinking=enabled, <served ID, template, exact thinking field/value, sampling, source and smoke evidence>
 - diagnostics: <optional, not an accuracy score>
 ```
 

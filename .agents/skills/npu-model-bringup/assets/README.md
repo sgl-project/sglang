@@ -4,7 +4,7 @@
 | --- | --- |
 | [config/e0.example.json](config/e0.example.json) | Copy to a private `e0.json` for environment setup only. |
 | [serve/serve.sh](serve/serve.sh) | A3 MoE tuning example with fused dispatch and decode graphs. Adapt the copy to the actual model. |
-| [Accuracy](eval/eval_gpqa.sh) | Coordinator: EvalScope GPQA-Diamond, 198 questions. Not a performance run. |
+| [Accuracy](eval/eval_gpqa.sh) | E0-selected client: EvalScope GPQA-Diamond, 198 questions. Not a performance run. |
 | [Pure P](bench/bench_16k_0k_r0_p0_cc32_rr0_n64.sh) | 16,384 in, 1 out, no radix reuse. |
 | [Pure D](bench/bench_16k_1k_r100_p1_cc32_rr0_n64.sh) | 16,384 in, 1,024 out, native single-prefix prewarm. |
 
@@ -27,7 +27,7 @@ The E0 worker runs the setup. The PM uses the returned receipt digest for a loca
 
 ## Where fixed steps run
 
-`scripts/e0/e0_bootstrap.py` is the only setup command. It handles `accuracy` locally in Python; the other six phases use `install_mindie.sh`, `setup_host.sh`, `create_container.sh`, `prepare_repos.sh`, `prepare_aisbench.sh`, `prepare_kb.sh`. Invoke only the Python entry point so that host identity, `--apply`, run binding and pre-start validation stay in effect. No model calls, NPU compute, broad data mounts or automatic container replacement. Diagnostics go to stderr; stdout is the receipt.
+`scripts/e0/e0_bootstrap.py` is the only setup command. It checks `accuracy` with Python in the verified container first; the other six phases use `install_mindie.sh`, `setup_host.sh`, `create_container.sh`, `prepare_repos.sh`, `prepare_aisbench.sh`, `prepare_kb.sh`. Invoke only the Python entry point so that host identity, `--apply`, run binding and pre-start validation stay in effect. No model calls, NPU compute, broad data mounts or automatic container replacement. Diagnostics go to stderr; stdout is the receipt.
 
 Select `target.machine_type` from `A3` or `A5`. Use the actual target image and model path. The coordinator compares the platform with the probed product and any explicit image tag marker. New A5 containers set `ASCEND_USE_FIA=1`; keep it enabled in A5 service copies. Device IDs control topology, physical card counts control AISBench normalization. Run `python3 -I "$SKILL/tests/test_workflow.py" -v` for CPU-only regressions.
 
@@ -37,11 +37,21 @@ Keep the original full or repository-phase receipt with the binding. The default
 
 ## Accuracy
 
-E0 installs `evalscope==1.16.0` in the private POSIX coordinator directory alongside `e0.json`, not in the serving environment. Provide Python 3.11+ with `venv`, pip, curl and space for dependencies and results. `accuracy/venv` holds the client. `accuracy/gpqa_diamond/` contains only `train.jsonl` from [AI-ModelScope/gpqa_diamond](https://www.modelscope.cn/datasets/AI-ModelScope/gpqa_diamond). For offline setup, stage the same file and use a trusted wheelhouse via pip's `PIP_NO_INDEX=1` and `PIP_FIND_LINKS`. The bootstrap pins revision and SHA256 and checks all 198 samples via the offline EvalScope adapter, without model requests. `--phase accuracy` is a coordinator-only repair/check, not a full handoff. Reconcile older receipts with a new full check in a private setup; never rewrite a historical result.
+E0 checks the bound image's Python and EvalScope entry point, rule judge, report API and offline adapter before installing anything for accuracy. Use the recorded `evidence.accuracy.runtime` and version for every comparison. `--phase accuracy` rechecks host and container identity but does not provision a container. Under `--apply`, reuse verified data or stage only the pinned `train.jsonl` from [AI-ModelScope/gpqa_diamond](https://www.modelscope.cn/datasets/AI-ModelScope/gpqa_diamond) via the coordinator. Require its SHA256 and all 198 samples; never replace conflicting files. A check does not install or stage data.
 
-At S3 copy [eval_gpqa.sh](eval/eval_gpqa.sh) to the coordinator trial's `scripts/<model>/eval/`. Set `ROOT` to the absolute `accuracy` directory next to the verified **full** `E0_RESULT.json`. Set `MODEL` to the served ID. For a remote service use a verified loopback-only SSH forward through the approved route (`-N -o ExitOnForwardFailure=yes -L 127.0.0.1:<local-port>:127.0.0.1:<service-port>`); check local port ownership and stop only that tunnel afterward. Do not expose the service or send prompts to an external API.
+- `container`: use the installed CLI with the image Python inside the same verified container. No pip install, extra host mount or tunnel. Copy the verified full E0 receipt unchanged into the private trial, verify its digest and point `RECEIPT` there. Never use another run's binding.
+- `coordinator`: only when the image client is absent or incompatible. Reuse the private `accuracy/venv` beside `e0.json` or install `evalscope==1.16.0` there. Use the original full receipt and a verified loopback-only SSH tunnel (`-N -o ExitOnForwardFailure=yes -L 127.0.0.1:<local-port>:127.0.0.1:<service-port>`) for a remote service. Stop only this tunnel afterward. Never send prompts to an external service. For offline setup pre-stage the pinned file under `accuracy/gpqa_diamond/` and supply a trusted wheelhouse via `PIP_NO_INDEX=1` and `PIP_FIND_LINKS` if needed.
 
-Set `API_URL`, `BATCH` and `GENERATION` for the actual deployment. The sample uses a non-thinking model. For reasoning models set the supported thinking controls and output budget explicitly; do not reuse throughput settings. Check a normal answer first. Keep [G2](../references/gates.md#g2-gpqa-diamond-accuracy) fixed. Run `bash eval_gpqa.sh` without arguments; record its exit and the printed fresh output directory. `G2=pass` with exit 0 is eligible; `G2=fail` with exit 10 means low accuracy. Missing verdicts are invalid even if a subprocess exits 0. Keep the full native report, predictions, reviews and effective configuration private.
+Copy [eval_gpqa.sh](eval/eval_gpqa.sh) to the selected trial's `scripts/<model>/eval/`. Set `RUNTIME`, `ROOT` (parent of `dataset_dir`), `RECEIPT`, `MODEL` (the actual served ID) and `API_URL`. Use **16 concurrent requests, max_tokens 65536, thinking on**. Check that the served context and KV capacity can accommodate the longest prompt plus that output budget. This is an output cap, not a forced length.
+
+**Adapt `GENERATION` before use.** Read the exact model's cookbook and the deployed tokenizer template or chat handler. Pick only the documented request shape, not both. Examples of EvalScope `extra_body` values:
+
+| Model example | `extra_body` |
+| --- | --- |
+| Qwen template with the thinking toggle | `{"chat_template_kwargs":{"enable_thinking":true}}` |
+| MiniMax M3.1 Flash | `{"thinking":{"type":"enabled"}}` (omitting it can select adaptive mode) |
+
+Use the model's recommended sampling settings and matching reasoning parser. For always-on models verify that behavior instead of inventing a flag. Verify one normal request with the same parameters produces evidence of thinking and a final answer. An accepted but ignored key is not confirmation; report unsupported or unresolved controls before formal scoring. Keep [G2](../references/gates.md#g2-gpqa-diamond-accuracy) fixed. Run `bash eval_gpqa.sh` without arguments; record its exit and the printed fresh output directory. `G2=pass` with exit 0 is eligible; `G2=fail` with exit 10 means low accuracy. Missing verdicts are invalid even if a subprocess exits 0. Keep the full native report, predictions, reviews and effective configuration private.
 
 ## Adapt the scripts
 

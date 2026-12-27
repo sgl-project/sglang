@@ -101,12 +101,45 @@ class HandoffTest(unittest.TestCase):
         del self.evidence["accuracy"]
         self.verify(self.save(), 1)
 
+    def test_image_accuracy_is_bound_to_the_verified_container(self):
+        """A working preinstall need not match the fallback version or its directory."""
+        image = E0["accuracy_contract"](
+            self.root, self.actual, cli="/usr/local/bin/evalscope", version="1.14.0"
+        )
+        self.evidence["accuracy"] = image
+        self.verify(self.save())
+        for delta in (
+            {"container_id": "9" * 64},
+            {"runtime": "coordinator"},
+            {"dataset_dir": "/wrong/gpqa_diamond"},
+            {"version": None},
+            {"cli": "evalscope"},
+        ):
+            with self.subTest(delta=delta), patch.dict(image, delta):
+                self.verify(self.save(), 1)
+
+    def test_image_probe_distinguishes_missing_evalscope_from_connection_failure(self):
+        """Only a confirmed missing client allows fallback; transport errors must surface."""
+        probe = E0["image_accuracy"]
+        image = self.root / "target"
+        self.actual["work_root"] = str(image)
+        docker = self.root / "docker"
+        docker.write_text('#!/bin/bash\nshift 3\nexec "$@"\n')
+        docker.chmod(0o700)
+        (self.root / "python3").symlink_to(sys.executable)
+        with patch.dict("os.environ", PATH=str(self.root)):
+            self.assertIsNone(probe(self.actual, ["/bin/bash", "-c"], "check", self.root))
+            self.assertFalse(image.exists())
+        with self.assertRaisesRegex(RuntimeError, "exit 255"):
+            probe(self.actual, ["bash", "-c", "exit 255"], "apply", self.root)
+        self.assertFalse((self.root / "accuracy").exists())
+
     def test_accuracy_check_rejects_missing_or_changed_data_without_installing(self):
         """Offline verification must not fetch, install or overwrite a bad dataset."""
         root = self.root / "accuracy"
         check = E0["accuracy"]
         with self.assertRaisesRegex(ValueError, "Missing private EvalScope"):
-            check("check", self.root, self.root)
+            check("check", self.root)
         self.assertFalse(root.exists())
         cli = root / "venv/bin/evalscope"
         cli.parent.mkdir(parents=True)
@@ -115,11 +148,11 @@ class HandoffTest(unittest.TestCase):
         data = root / "gpqa_diamond/train.jsonl"
         data.parent.mkdir()
         with self.assertRaisesRegex(ValueError, "train.jsonl"):
-            check("check", self.root, self.root)
+            check("check", self.root)
         data.write_bytes(b"{}\n")
         for mode in ("check", "apply"):
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
-                check(mode, self.root, self.root)
+                check(mode, self.root)
             self.assertEqual(data.read_bytes(), b"{}\n")
 
     def test_handoff_requires_actual_aisbench_pins(self):

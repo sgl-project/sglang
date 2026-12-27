@@ -1,27 +1,39 @@
 #!/usr/bin/env bash
-# Run on the coordinator against the verified service or its loopback SSH tunnel.
+# Use the runtime recorded by E0. Bind only to the verified service or loopback tunnel.
 set -euo pipefail
 umask 077
 
 ROOT=/workspace/bringup/accuracy
-MODEL=Qwen3-235B-A22B-Instruct-2507
+RECEIPT="$ROOT/../E0_RESULT.json"
+RUNTIME=container
+MODEL=Qwen3.5-397B-A17B
 API_URL=http://127.0.0.1:30000/v1
-BATCH=8
-GENERATION='{"temperature":0.7,"top_p":0.8,"top_k":20,"max_tokens":32768,"timeout":3600}'
+BATCH=16
+# Verify the deployed thinking switch before use. Do not send both examples.
+# MiniMax M3.1: replace the extra_body value with {"thinking":{"type":"enabled"}}.
+GENERATION='{"temperature":0.6,"top_p":0.95,"top_k":20,"max_tokens":65536,"timeout":3600,"extra_body":{"chat_template_kwargs":{"enable_thinking":true}}}'
 
 export NO_PROXY=127.0.0.1,localhost
 export no_proxy="$NO_PROXY"
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
-export HF_HOME="$ROOT/cache"
-BIN="$ROOT/venv/bin"
-DATASET_ARGS=$("$BIN/python" -I -B - "$ROOT" <<'PY'
+export HF_HOME="$ROOT/cache" TORCH_DEVICE_BACKEND_AUTOLOAD=0
+case "$RUNTIME" in
+    container) PYTHON=python3; CLI=$(command -v evalscope) ;;
+    coordinator) PYTHON="$ROOT/venv/bin/python"; CLI="$ROOT/venv/bin/evalscope" ;;
+    *) printf 'Unknown E0 accuracy runtime\n' >&2; exit 2 ;;
+esac
+DATASET_ARGS=$("$PYTHON" -I -B - "$ROOT" "$RECEIPT" "$RUNTIME" "$CLI" <<'PY'
 import hashlib, json, sys
 from importlib.metadata import version
 from pathlib import Path
 
 root = Path(sys.argv[1]).resolve()
-receipt = json.loads((root.parent / 'E0_RESULT.json').read_bytes())
+receipt = json.loads(Path(sys.argv[2]).read_bytes())
 a = receipt['evidence']['accuracy']
+if a['runtime'] != sys.argv[3] or a['cli'] != sys.argv[4]:
+    sys.exit('Wrong EvalScope runtime or entry point')
+if a['runtime'] == 'container' and a['container_id'] != receipt['evidence']['container']['id']:
+    sys.exit('Wrong EvalScope container binding')
 data = root / 'gpqa_diamond'
 source = data / 'train.jsonl'
 if (receipt['status'] != 'ok' or receipt['phase'] != 'all' or a['dataset'] != 'gpqa_diamond'
@@ -34,7 +46,7 @@ PY
 )
 OUT=$(mktemp -d "$ROOT/gpqa-XXXXXXXX")
 printf 'EvalScope output: %s\n' "$OUT"
-"$BIN/evalscope" eval \
+"$PYTHON" -I -B "$CLI" eval \
     --model "$MODEL" \
     --api-url "$API_URL" \
     --api-key EMPTY \
@@ -50,7 +62,7 @@ printf 'EvalScope output: %s\n' "$OUT"
     --no-timestamp
 
 # Read the primary metric from EvalScope; never score model text here.
-"$BIN/python" -I -B - "$OUT" <<'PY'
+"$PYTHON" -I -B - "$OUT" <<'PY'
 import json, sys
 from pathlib import Path
 from evalscope.report.report import Report
