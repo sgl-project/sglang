@@ -605,6 +605,12 @@ register_op(
 for _op in ("attention.indexer_q_quant_head_gate", "attention.indexer_head_gate"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_SM89_PLUS, module="dsa.head_gate")
 del _op
+register_op(
+    "attention.indexer_fp4_front_prenorm",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="dsa.fp4_index_hip",
+)
 for _mod, _fn in (
     ("dsa.flashindexer_select_heads", "flashindexer_select_heads_fused"),
     ("dsv4.fp4_indexer", "finish_prefill_indexer_topk"),

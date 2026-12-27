@@ -4,6 +4,7 @@ kernel; its draws must be a function of (key, counter) only, so TP ranks and CUD
 replays agree; and the accept must route to it only when the noise is given."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -74,8 +75,18 @@ def _tile(target, draft, candidates, rows):
     )
 
 
+def _forced_law(target, draft, c, t_temp, d_temp):
+    """The stop row after c forced drafts: max(p - c/(c+1) q, 0); p after all of them."""
+    p = torch.softmax(target[c].double() / t_temp, -1)
+    if c == draft.shape[0]:
+        return p
+    q = torch.softmax(draft[c].double() / d_temp, -1)
+    residual = (p - c / (c + 1) * q).clamp_min(0)
+    return residual / residual.sum()
+
+
 def _blockwise_counts(
-    target, draft, candidates, *, rows, calls, t_temp, d_temp, one_hot
+    target, draft, candidates, *, rows, calls, t_temp, d_temp, one_hot, forced=None
 ):
     stride, vocab = target.shape
     device = target.device
@@ -92,6 +103,9 @@ def _blockwise_counts(
             target_temperatures=temps_t,
             draft_temperatures=temps_d,
             noise=noise,
+            forced_len=(
+                None if forced is None else torch.full((rows,), forced, device=device)
+            ),
         )
         counts += torch.bincount(k.long() * vocab + x, minlength=stride * vocab)
     return counts.view(stride, vocab)
@@ -110,6 +124,83 @@ def test_law_matches_exact(t_temp, d_temp, one_hot, seed):
     kw = dict(rows=rows, calls=calls, t_temp=t_temp, d_temp=d_temp, one_hot=one_hot)
     new = _blockwise_counts(target, draft, cand, **kw)
     ok, detail = _chi_square_ok(new, law, n)
+    assert ok, detail
+
+
+@pytest.mark.parametrize("device", [pytest.param("cuda", marks=needs_cuda), "cpu"])
+@pytest.mark.parametrize("c", [0, 2, 3])
+def test_forced_len_draws_the_stop_row_law(device, c):
+    stride, vocab, rows, calls = 4, 40, 8192, 32
+    target, draft, cand = _case(stride=stride, vocab=vocab, device=device, seed=3)
+    kw = dict(rows=rows, calls=calls, t_temp=0.7, d_temp=1.3, one_hot=False)
+    counts = _blockwise_counts(target, draft, cand, forced=c, **kw)
+    assert counts[c].sum().item() == rows * calls
+    ok, detail = _chi_square_ok(
+        counts[c], _forced_law(target, draft, c, 0.7, 1.3), rows * calls
+    )
+    assert ok, detail
+
+
+@needs_cuda
+def test_simulated_accept_draws_the_stop_row_from_the_draft_logits():
+    # Imported here so the CPU suite does not load the DSpark worker for this file.
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+    from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
+    from sglang.srt.speculative.dspark_components.dspark_verify import (
+        TargetVerifyExecutor,
+    )
+
+    stride, vocab, rows, calls, c = 4, 40, 8192, 32, 2
+    target, draft, cand = _case(stride=stride, vocab=vocab, device="cuda", seed=6)
+    cand, tgt, drf = _tile(target, draft, cand, rows)
+    temps = torch.ones(rows, 1, device="cuda")
+    info = SimpleNamespace(temperatures=temps, facts=SamplingFacts())
+    executor = TargetVerifyExecutor(
+        target_worker=SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(model_type="test")
+                )
+            ),
+            random_seed=0,
+        ),
+        gamma=stride - 1,
+        verify_num_draft_tokens=stride,
+        model_runner=None,
+        tp_sync=SimpleNamespace(sync=lambda site, values: values),
+        simulate_acc_len=c + 1,
+        simulated_num_correct_drafts=torch.zeros(1, dtype=torch.int64, device="cuda"),
+        rejection_noise=bwr.make_rejection_noise(0, "cuda"),
+    )
+    block = DraftBlockResult(
+        draft_tokens=cand[:, 1:],
+        corrected_logits=drf,
+        greedy_mask=torch.zeros(rows, dtype=torch.bool, device="cuda"),
+        temperatures=temps,
+        greedy_draft=False,
+    )
+    counts = torch.zeros(vocab, dtype=torch.int64, device="cuda")
+    for _ in range(calls):
+        executor.begin_simulated_step()
+        accept = executor.accept_and_finalize(
+            folded_accept=False,
+            bs=rows,
+            verify_ids_2d=cand,
+            target_logits=tgt,
+            draft_block=block,
+            sampling_info=info,
+            draft_input=None,
+            layout=None,
+            prefix_lens=torch.zeros(rows, dtype=torch.int64, device="cuda"),
+            draft_tokens=cand[:, 1:],
+            simulate_bonus_sampling_info=info,
+        )
+        assert torch.all(accept.num_correct_drafts == c)
+        counts += torch.bincount(accept.bonus_tokens.view(-1), minlength=vocab)
+    # A plain target draw (draft logits not passed on) is p, far from this law.
+    ok, detail = _chi_square_ok(
+        counts, _forced_law(target, draft, c, 1.0, 1.0), rows * calls
+    )
     assert ok, detail
 
 

@@ -1,4 +1,4 @@
-"""Shared metadata for MLU attention."""
+"""Shared functionality for MLU attention backends."""
 
 from collections import defaultdict
 from functools import cached_property, partial
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 class MLUAttentionBackend(AttentionBackend):
     metadata_cls: type[ForwardMetadata] = ForwardMetadata
+    int8_pool_cls: type
     graph_tokens_per_req: int = 1
     needs_cpu_seq_lens: bool = False
 
@@ -39,6 +40,19 @@ class MLUAttentionBackend(AttentionBackend):
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.kv_cache_dtype = model_runner.kv_cache_dtype
+
+        self.dequant_workspace_size = None
+
+        if self.kv_cache_dtype == torch.int8:
+            pool = self.token_to_kv_pool
+            kv_view = pool.layer_router.wrapped_view() or pool
+            if not isinstance(kv_view, self.int8_pool_cls):
+                raise ValueError(
+                    f"MLU int8 kv cache requires {self.int8_pool_cls.__name__}, "
+                    f"got {type(kv_view).__name__}."
+                )
+            self.dequant_workspace_size = kv_view.size
+            self.prefill_cuda_graph_max_tokens = self.dequant_workspace_size
 
         # On MLU, torch_mlu_ops.single_query_cached_kv_attn requires
         # query_width * (local_q_heads // local_kv_heads) <= 256 for BF16 KV
@@ -71,6 +85,7 @@ class MLUAttentionBackend(AttentionBackend):
             self.page_size,
             grouped_verify=self._use_grouped_verify(forward_batch),
             metadata_cls=self.metadata_cls,
+            dequant_workspace_size=self.dequant_workspace_size,
         )
 
     def forward(
@@ -111,6 +126,84 @@ class MLUAttentionBackend(AttentionBackend):
                     layer, num_tokens, q, k, v, forward_batch, save_kv_cache, **kwargs
                 )
         return super().forward(q, k, v, layer, forward_batch, save_kv_cache, **kwargs)
+
+    def _forward_prefill(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        layer: RadixAttention,
+        *,
+        out: torch.Tensor | None = None,
+        return_lse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Run prefill in request groups that fit the dequantization workspace."""
+        forward_metadata = self.forward_metadata
+        if not forward_metadata.prefill_groups:
+            return self._forward_prefill_group(
+                q, k, v, layer, forward_metadata, out=out, return_lse=return_lse
+            )
+
+        # Each group reads the cache and writes directly into its query rows.
+        if out is None:
+            out = q.new_empty((q.shape[0], layer.tp_q_head_num, layer.v_head_dim))
+        lse_parts = []
+        for query_slice, group in forward_metadata.prefill_groups:
+            result = self._forward_prefill_group(
+                q[query_slice],
+                None,
+                None,
+                layer,
+                group,
+                out=out[query_slice],
+                return_lse=return_lse,
+            )
+            if return_lse:
+                lse_parts.append(result[1])
+        output = out.flatten(1)
+        return (output, torch.cat(lse_parts)) if return_lse else output
+
+    def _dequantize_prefill_kv(
+        self,
+        layer: RadixAttention,
+        forward_metadata: ForwardMetadata,
+        dst_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Dequantize one prefill group into the pool's shared workspace."""
+        import torch_mlu_ops
+
+        kv_layer = self.kv_layers.read(layer.layer_id)
+        k_out, v_out = kv_layer.dequant_workspace()
+        if v_out is None:
+            # MLA stores a single latent KV row and scale per token.
+            k_cache = kv_layer.key().view(-1, 1, self.page_size, layer.qk_head_dim)
+            k_scale = kv_layer.kv_scales()
+            v_cache = v_scale = None
+        else:
+            k_cache, v_cache = kv_layer.kv()
+            k_scale, v_scale = kv_layer.kv_scales()
+
+        # FP16 and BF16 use the same storage. The operator overwrites every row.
+        num_tokens = forward_metadata.num_prefill_kv_tokens
+        k_out = k_out[:num_tokens].view(dst_dtype)
+        if v_out is not None:
+            v_out = v_out[:num_tokens].view(dst_dtype)
+        block_tables = forward_metadata.prefill_block_tables
+        torch_mlu_ops.dequant_from_paged_cache(
+            key=k_out,
+            value=v_out,
+            key_cache=k_cache,
+            value_cache=v_cache,
+            key_cache_quant_scale=k_scale,
+            value_cache_quant_scale=v_scale,
+            context_lengths=forward_metadata.seq_lens[: block_tables.shape[0]],
+            max_context_len=forward_metadata.max_seq_len_kv,
+            context_seq_offset=forward_metadata.cu_seqlens_kv[:-1],
+            block_tables=block_tables,
+            quant_mode=1,
+            quant_bit=8,
+        )
+        return k_out, v_out
 
     def _forward_padded_verify(
         self,
