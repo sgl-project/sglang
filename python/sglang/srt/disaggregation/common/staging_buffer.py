@@ -386,12 +386,11 @@ def _cached_scatter_i64(key: tuple, values: list[int], device) -> torch.Tensor:
 
 
 def gather_stream_priority(device_type: str, high_priority: bool) -> Optional[int]:
-    """The priority a staging buffer's gather stream takes, or None for the
-    device default. A PD DCP pack buffer's gathers are short copies that a send
-    waits on, so at the default priority they queue behind the prefill
-    forward's kernels. Every other buffer keeps the default, where a gather
-    must not jump the next forward. Only CUDA takes a priority; the driver
-    clamps one the device does not offer, so -1 is safe everywhere."""
+    """The gather stream's priority, or None for the device default. A PD DCP
+    pack buffer's gathers are short copies a send waits on, which at the
+    default priority queue behind the forward's kernels; every other buffer
+    keeps it, where a gather must not jump the next forward. The driver clamps
+    a priority the device does not offer, so -1 is safe everywhere."""
     return -1 if high_priority and device_type == "cuda" else None
 
 
@@ -403,8 +402,8 @@ class StagingBuffer:
     NVLink/MNNVL transport (requires cuMemCreate-backed memory).
     """
 
-    # Set in __init__; the class default covers a subclass with its own
-    # constructor, such as NPU's pack buffer, which keeps create_stream().
+    # See gather_stream_priority. Set in __init__; the class default covers a
+    # subclass with its own constructor, such as NPU's pack buffer.
     high_priority_gather: bool = False
 
     def __init__(
@@ -413,9 +412,6 @@ class StagingBuffer:
         device: str,
         gpu_id: int,
         custom_mem_pool=None,
-        # A PD DCP pack buffer: its gathers are short copies that a send waits
-        # on, so they run ahead of the forward. Every other buffer keeps the
-        # default priority, where a gather must not jump the next forward.
         high_priority_gather: bool = False,
     ):
         self.size_bytes = size_bytes

@@ -3702,15 +3702,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             if len(chunked_dst_kv_indice) < len(
                                 kv_chunk.prefill_kv_indices
                             ):
-                                logger.error(
-                                    "dst/src index mismatch for room %s: "
-                                    "len(chunked_dst_kv_indice) = %s, "
-                                    "len(kv_chunk.prefill_kv_indices) = %s. "
-                                    "Truncating the source writes the wrong rows "
-                                    "into decode's slots.",
-                                    req.room,
-                                    len(chunked_dst_kv_indice),
-                                    len(kv_chunk.prefill_kv_indices),
+                                logger.warning(
+                                    f"len(chunked_dst_kv_indice) = {len(chunked_dst_kv_indice)}, len(kv_chunk.prefill_kv_indices) = {len(kv_chunk.prefill_kv_indices)}"
                                 )
                                 kv_chunk.prefill_kv_indices = (
                                     kv_chunk.prefill_kv_indices[
@@ -4490,9 +4483,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "a DCP decode that replicates its DSA index-K needs Mooncake "
                 f"Transport Ver {mooncake_v1.TRANSPORT_VER_2}, but this peer "
                 f"negotiated {version}. An older prefill sends each rank only "
-                "the tokens that rank owns, which the indexer then scores "
-                "against slots nothing wrote: the answers are wrong past the "
-                "DSA top-k and nothing reports it. Upgrade the prefill."
+                "the tokens it owns, so the indexer scores slots nothing wrote "
+                "and nothing reports it. Upgrade the prefill."
             )
         return None
 
