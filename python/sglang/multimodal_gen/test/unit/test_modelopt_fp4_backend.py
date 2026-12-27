@@ -29,8 +29,6 @@ def _backend(env_value, *, sm120: bool, sm100: bool = False):
 
 
 class TestModeloptFp4BackendDefault(unittest.TestCase):
-    """Verify default FlashInfer FP4 GEMM backend selection per SM generation."""
-
     def test_sm120_does_not_default_to_a_backend_it_lacks(self):
         self.assertEqual(_backend(None, sm120=True), "auto")
 
@@ -65,24 +63,23 @@ class TestModeloptFp4BackendDefault(unittest.TestCase):
             0,
         ):
             self.skipTest("Requires SM100 (B200) GPU")
-        x_small = torch.empty((6889, 1536), dtype=torch.uint8, device="cuda")
-        w_small = torch.empty((12288, 1536), dtype=torch.uint8, device="cuda")
-        x_large = torch.empty((18900, 2560), dtype=torch.uint8, device="cuda")
-        w_large = torch.empty((5120, 2560), dtype=torch.uint8, device="cuda")
+        # Keep N and K fixed so only M crosses the cuDNN threshold.
+        x = torch.empty((16384, 2560), dtype=torch.uint8, device="cuda")
+        weight = torch.empty((5120, 2560), dtype=torch.uint8, device="cuda")
         env = {k: v for k, v in os.environ.items() if k != ENV_VAR}
         with patch.dict(os.environ, env, clear=True):
             self.assertEqual(
-                _select_sm100_fp4_gemm_backend("cutlass", x_small, w_small), "cutlass"
+                _select_sm100_fp4_gemm_backend("cutlass", x[:-1], weight), "cutlass"
             )
             self.assertEqual(
-                _select_sm100_fp4_gemm_backend("cutlass", x_large, w_large), "cudnn"
+                _select_sm100_fp4_gemm_backend("cutlass", x, weight), "cudnn"
             )
             self.assertEqual(
-                _select_sm100_fp4_gemm_backend("trtllm", x_large, w_large), "trtllm"
+                _select_sm100_fp4_gemm_backend("trtllm", x, weight), "trtllm"
             )
         with patch.dict(os.environ, {ENV_VAR: "cutlass"}):
             self.assertEqual(
-                _select_sm100_fp4_gemm_backend("cutlass", x_large, w_large), "cutlass"
+                _select_sm100_fp4_gemm_backend("cutlass", x, weight), "cutlass"
             )
 
 
