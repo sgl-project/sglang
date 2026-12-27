@@ -52,38 +52,34 @@ def _psnr(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 @torch.no_grad()
-def test_qwen_vae_t1_fast_path_matches_reference_and_preserves_exact_and_video() -> (
-    None
-):
+def test_qwen_vae_single_frame_fast_path_and_video_fallback():
     torch.manual_seed(0)
     ref = _make_tiny_qwen_vae()
     opt = _make_tiny_qwen_vae()
     opt.load_state_dict(ref.state_dict())
-    # Parameter keys stay identical after optimization install.
-    ref_keys = list(ref.state_dict().keys())
     opt = maybe_optimize_qwen_image_vae(opt)
-    assert list(opt.state_dict().keys()) == ref_keys
+    assert list(opt.state_dict()) == list(ref.state_dict())
     assert any(isinstance(m, FusedWanUpsample2xConv) for m in opt.decoder.modules())
 
     z_img = torch.randn(1, 4, 1, 16, 16, device="cuda", dtype=torch.bfloat16) * 0.5
     ref_out = ref.decode(z_img)
 
-    # Exact mode must stay bit-identical to unoptimized reference.
     with use_vae_decode_quality(opt, "exact"):
         exact_out = opt.decode(z_img)
     assert torch.equal(exact_out, ref_out)
 
-    # Lossless mode activates T=1 Conv2d NHWC + fused upsample + bias fusions.
     with use_vae_decode_quality(opt, "lossless"):
         fast_out = opt.decode(z_img)
     assert _psnr(ref_out, fast_out) > 48.0
 
-    # Multi-frame video (T > 1) must keep causal Conv3d + feature cache intact.
     z_vid = torch.randn(1, 4, 2, 16, 16, device="cuda", dtype=torch.bfloat16) * 0.5
     ref_vid = ref.decode(z_vid)
     with use_vae_decode_quality(opt, "exact"):
-        exact_vid = opt.decode(z_vid)
-    assert torch.equal(exact_vid, ref_vid)
+        assert torch.equal(opt.decode(z_vid), ref_vid)
+    with use_vae_decode_quality(opt, "lossless"):
+        video = opt.decode(z_vid)
+    assert video.shape == ref_vid.shape
+    assert _psnr(ref_vid, video) > 48.0
 
     # Reloading weights must invalidate cached 2D Conv weights and folded upsamples.
     new_sd = {k: v * 0.5 for k, v in ref.state_dict().items()}
@@ -145,7 +141,6 @@ def test_qwen_causal_conv3d_t1_conv2d_matches_fp64_oracle() -> None:
     gate.enabled = True
     y2d = conv(x)
 
-    # FP64 exact reference
     w64 = conv.weight.double()[:, :, -1, :, :]
     b64 = conv.bias.double()
     ref64 = torch.nn.functional.conv2d(
