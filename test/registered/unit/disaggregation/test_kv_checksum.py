@@ -129,8 +129,9 @@ class TestKvLayoutSignature(unittest.TestCase):
                 kv_item_lens=[64, 64],
                 state_item_lens=[[32]],
             )
+            dcp_size = kw.pop("dcp_size", 1)
             base.update(kw)
-            return kv_layout_signature(SimpleNamespace(**base))
+            return kv_layout_signature(SimpleNamespace(**base), dcp_size)
 
         same = make()
         self.assertNotEqual(same, 0)
@@ -151,6 +152,9 @@ class TestKvLayoutSignature(unittest.TestCase):
         tails = make(state_window_tails=[128])
         self.assertEqual(tails, make(state_window_tails=[128]))
         self.assertNotEqual(tails, make(state_window_tails=[192]))
+        # A DCP1 prefill digests every page of a token whole; each rank of a
+        # DCP decode holds one share of it, so the two must not compare.
+        self.assertNotEqual(same, make(dcp_size=4))
 
 
 class TestKvChecksumComputerConfig(unittest.TestCase):

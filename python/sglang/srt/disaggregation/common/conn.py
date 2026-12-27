@@ -4036,11 +4036,15 @@ class CommonKVReceiver(BaseKVReceiver):
             # The prefill is already waiting on this room and never hears from
             # it otherwise, so it would sit in bootstrap until its timeout.
             self.ensure_abort_notified()
-            # The version came from the cached /route answer. Drop it, or a
-            # prefill that upgrades at the same address without missing enough
-            # heartbeats is refused with the stale version for as long as the
-            # entry lives.
-            self.kv_mgr.prefill_info_table.pop(self.bootstrap_addr, None)
+            # The version came from the cached /route answer. The last room
+            # bound to the address drops it, or a prefill that upgrades there
+            # without missing enough heartbeats is refused with the stale
+            # version for as long as the entry lives. Dropping it earlier
+            # would fail the sibling rooms of this batch in init(), before
+            # they hold the endpoints they need to notify the prefill.
+            rooms = self.kv_mgr.addr_to_rooms_tracker.get(self.bootstrap_addr) or set()
+            if not rooms - {self.bootstrap_room}:
+                self.kv_mgr.prefill_info_table.pop(self.bootstrap_addr, None)
             self.conclude_state = KVPoll.Failed
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
             return False

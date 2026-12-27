@@ -765,85 +765,131 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                 start = page_size * value_bytes + off * scale_bytes
                 pages[page, start : start + scale_bytes] = scale
 
-        for dst_rank in range(dcp):
-            with self.subTest(dst_rank=dst_rank):
-                layers = {500000: None, 600000: None}
-                src_buffers = {10000: np.zeros(1024 * 8, dtype=np.uint8)}
-                for base in layers:
-                    src = np.zeros(16 * page_bytes, dtype=np.uint8)
-                    write(src, src_rows, keys, scales)
-                    src_buffers[base] = src
-                dst_buffers = {
-                    base: np.zeros(8 * page_bytes, dtype=np.uint8)
-                    for base in (1000000, 5000000, 6000000)
-                }
+        for replicated in (False, True):
+            for dst_rank in range(dcp):
+                with self.subTest(replicated=replicated, dst_rank=dst_rank):
+                    layers = {500000: None, 600000: None}
+                    src_buffers = {10000: np.zeros(1024 * 8, dtype=np.uint8)}
+                    for base in layers:
+                        src = np.zeros(16 * page_bytes, dtype=np.uint8)
+                        write(src, src_rows, keys, scales)
+                        src_buffers[base] = src
+                    dst_buffers = {
+                        # A replicated decode holds dcp times the pages of one rank.
+                        base: np.zeros(24 * page_bytes, dtype=np.uint8)
+                        for base in (1000000, 5000000, 6000000)
+                    }
 
-                def transfer(session, blocks):
-                    for src, dst, size in blocks:
-                        src_base = max(b for b in src_buffers if b <= src)
-                        dst_base = max(b for b in dst_buffers if b <= dst)
-                        dst_buffers[dst_base][
-                            dst - dst_base : dst - dst_base + size
-                        ] = src_buffers[src_base][
-                            src - src_base : src - src_base + size
-                        ]
-                    return 0
+                    def transfer(session, blocks):
+                        for src, dst, size in blocks:
+                            src_base = max(b for b in src_buffers if b <= src)
+                            dst_base = max(b for b in dst_buffers if b <= dst)
+                            dst_buffers[dst_base][
+                                dst - dst_base : dst - dst_base + size
+                            ] = src_buffers[src_base][
+                                src - src_base : src - src_base + size
+                            ]
+                        return 0
 
-                manager = MooncakeKVManager.__new__(MooncakeKVManager)
-                manager.__dict__.update(
-                    is_mla_backend=False,
-                    kv_args=SimpleNamespace(
-                        page_size=page_size,
-                        kv_layer_ids=[],
-                        kv_data_ptrs=[10000],
-                        num_draft_entries=0,
-                        engine_rank=0,
-                        dsa_index_k_replicated_on_decode=False,
-                        dsa_index_k_token_bytes=(value_bytes, scale_bytes),
-                        state_types=[StateType.DSA],
-                        state_data_ptrs=[[500000, 600000]],
-                        state_item_lens=[[page_bytes, page_bytes]],
-                    ),
-                    attn_tp_size=8,
-                    max_transfer_batch_indices=0,
-                    enable_custom_mem_pool=False,
-                    get_mla_kv_ptrs_with_pp=lambda src, dst, *_: (src, dst, len(src)),
-                )
-                peer = attach_mooncake_transport(
-                    manager,
-                    engine_writes(transfer),
-                    kv=[10000],
-                    state=[[500000, 600000]],
-                    peer_kv=[1000000],
-                    peer_state=[[5000000, 6000000]],
-                    layout=peer_layout(
-                        state_item_lens=[[page_bytes, page_bytes]],
-                        dcp_size=dcp,
-                        dcp_rank=dst_rank,
-                    ),
-                    dcp_token_item_lens=[8],
-                )["session"]
-                index_k = manager.dsa_index_k_dcp_entries(peer)
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    result = MooncakeKVManager.send_kvcache_dcp(
-                        manager,
-                        peer,
-                        src_pages,
-                        np.array([2], dtype=np.int32),
-                        src_page_offset=0,
-                        decode_prefix_len=0,
-                        num_kv_tokens=tokens,
-                        executor=executor,
-                        dsa_index_k=index_k,
+                    manager = MooncakeKVManager.__new__(MooncakeKVManager)
+                    manager.__dict__.update(
+                        is_mla_backend=False,
+                        kv_args=SimpleNamespace(
+                            page_size=page_size,
+                            kv_layer_ids=[],
+                            kv_data_ptrs=[10000],
+                            num_draft_entries=0,
+                            engine_rank=0,
+                            dsa_index_k_replicated_on_decode=False,
+                            dsa_index_k_token_bytes=(value_bytes, scale_bytes),
+                            state_types=[StateType.DSA],
+                            state_data_ptrs=[[500000, 600000]],
+                            state_item_lens=[[page_bytes, page_bytes]],
+                        ),
+                        attn_tp_size=8,
+                        max_transfer_batch_indices=0,
+                        enable_custom_mem_pool=False,
+                        get_mla_kv_ptrs_with_pp=lambda src, dst, *_: (
+                            src,
+                            dst,
+                            len(src),
+                        ),
                     )
-                self.assertEqual(result, 0)
-                owned = np.arange(dst_rank, tokens, dcp)
-                expected = np.zeros(8 * page_bytes, dtype=np.uint8)
-                write(
-                    expected, 2 * page_size + owned // dcp, keys[owned], scales[owned]
-                )
-                for base in (5000000, 6000000):
-                    np.testing.assert_array_equal(dst_buffers[base], expected)
+                    peer = attach_mooncake_transport(
+                        manager,
+                        engine_writes(transfer),
+                        kv=[10000],
+                        state=[[500000, 600000]],
+                        peer_kv=[1000000],
+                        peer_state=[[5000000, 6000000]],
+                        layout=peer_layout(
+                            state_item_lens=[[page_bytes, page_bytes]],
+                            dcp_size=dcp,
+                            dcp_rank=dst_rank,
+                            dsa_index_k_replicated=replicated,
+                        ),
+                        dcp_token_item_lens=[8],
+                    )["session"]
+                    index_k = manager.dsa_index_k_dcp_entries(peer)
+                    with concurrent.futures.ThreadPoolExecutor() as executor:
+                        result = MooncakeKVManager.send_kvcache_dcp(
+                            manager,
+                            peer,
+                            src_pages,
+                            np.array([2], dtype=np.int32),
+                            src_page_offset=0,
+                            decode_prefix_len=0,
+                            num_kv_tokens=tokens,
+                            executor=executor,
+                            dsa_index_k=index_k,
+                        )
+                    self.assertEqual(result, 0)
+                    expected = np.zeros(24 * page_bytes, dtype=np.uint8)
+                    if replicated:
+                        # Every rank scores all of index-K, so it gets every page
+                        # whole: prefill page j lands on decode page dst * dcp + j.
+                        pages = expected.reshape(-1, page_bytes)
+                        source = src_buffers[500000].reshape(-1, page_bytes)
+                        for j, src_page in enumerate(src_pages):
+                            pages[2 * dcp + j] = source[src_page]
+                    else:
+                        owned = np.arange(dst_rank, tokens, dcp)
+                        write(
+                            expected,
+                            2 * page_size + owned // dcp,
+                            keys[owned],
+                            scales[owned],
+                        )
+                    for base in (5000000, 6000000):
+                        np.testing.assert_array_equal(dst_buffers[base], expected)
+
+                    if not replicated:
+                        continue
+                    # A short final window: ranks past it own no target row, so
+                    # the send carries index-K alone, and still carries all of it.
+                    for base in dst_buffers:
+                        dst_buffers[base][:] = 0
+                    with concurrent.futures.ThreadPoolExecutor() as executor:
+                        self.assertEqual(
+                            MooncakeKVManager.send_kvcache_dcp(
+                                manager,
+                                peer,
+                                src_pages[:1],
+                                np.array([2], dtype=np.int32),
+                                src_page_offset=0,
+                                decode_prefix_len=0,
+                                num_kv_tokens=3,
+                                executor=executor,
+                                dsa_index_k=index_k,
+                            ),
+                            0,
+                        )
+                    short = np.zeros(24 * page_bytes, dtype=np.uint8)
+                    short.reshape(-1, page_bytes)[2 * dcp] = src_buffers[
+                        500000
+                    ].reshape(-1, page_bytes)[src_pages[0]]
+                    for base in (5000000, 6000000):
+                        np.testing.assert_array_equal(dst_buffers[base], short)
 
 
 class TestDcpVectorizedDescriptors(CustomTestCase):

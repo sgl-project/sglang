@@ -1611,6 +1611,27 @@ class TestAllocationIntegration(CustomTestCase):
             self.assertNotIn(1, self.decode.request_status)
         self.assertEqual(self.decode.failure_records[1], "HTTP error")
 
+    def test_the_head_of_line_pass_stops_at_its_limit(self):
+        """A head that does not fit lets the requests behind it through for a
+        bounded number of passes, counted per request, then blocks again so
+        freed KV accumulates for it. The caller only continues or breaks on
+        this answer, so the refused request stays in the queue either way."""
+        queue = SimpleNamespace(prealloc_hol_passes=2)
+        head = SimpleNamespace(prealloc_refusals=0)
+        passes = [
+            DecodePreallocQueue._may_pass_refused_request(queue, head) for _ in range(4)
+        ]
+
+        self.assertEqual(passes, [True, True, False, False])
+        self.assertEqual(head.prealloc_refusals, 4)
+        # The count is per request, so a second head starts over.
+        other = SimpleNamespace(prealloc_refusals=0)
+        self.assertTrue(DecodePreallocQueue._may_pass_refused_request(queue, other))
+        # The default keeps admission behind the head and counts nothing.
+        off = SimpleNamespace(prealloc_hol_passes=0)
+        self.assertFalse(DecodePreallocQueue._may_pass_refused_request(off, other))
+        self.assertEqual(other.prealloc_refusals, 1)
+
     def test_rebootstrap_dispatch_precedes_ready_without_allocating(self):
         receiver = self.receiver()
         receiver.init = Mock()

@@ -314,6 +314,7 @@ class TestReceiverControlMessages(CustomTestCase):
         abort while it still holds the endpoints."""
         receiver, sent = self._make_receiver("mooncake")
         receiver.kv_mgr.prefill_info_table["prefill:8998"] = object()
+        receiver.kv_mgr.addr_to_rooms_tracker["prefill:8998"].add(17)
         receiver.kv_mgr.registration_unsupported_reason = lambda version: "nope"
         receiver.kv_mgr.record_failure = Mock()
         receiver.kv_mgr.update_status = Mock()
@@ -329,6 +330,31 @@ class TestReceiverControlMessages(CustomTestCase):
         # The refused version came from the cached /route answer, so the next
         # request re-fetches it instead of refusing a peer that upgraded.
         self.assertNotIn("prefill:8998", receiver.kv_mgr.prefill_info_table)
+
+    def test_a_sibling_room_on_the_same_address_is_refused_too(self):
+        """A batch binds several rooms to one address before any registers.
+        Dropping the route on the first refusal would fail the others in
+        init(), before they hold the endpoints they need to notify prefill."""
+        receiver, sent = self._make_receiver("mooncake")
+        receiver.kv_mgr.prefill_info_table["prefill:8998"] = object()
+        receiver.kv_mgr.addr_to_rooms_tracker["prefill:8998"].update({17, 18})
+        receiver.kv_mgr.registration_unsupported_reason = lambda version: "nope"
+        receiver.kv_mgr.record_failure = Mock()
+        receiver.kv_mgr.update_status = Mock()
+
+        self.assertFalse(receiver._register_kv_args())
+
+        # Room 18 still resolves its endpoints and is refused the same way.
+        self.assertIn("prefill:8998", receiver.kv_mgr.prefill_info_table)
+        self.assertEqual([port for port, _ in sent], [6000, 6001, 6002])
+
+        receiver.bootstrap_room = 18
+        receiver.abort_notified = False
+        receiver.kv_mgr.addr_to_rooms_tracker["prefill:8998"].discard(17)
+        self.assertFalse(receiver._register_kv_args())
+
+        self.assertNotIn("prefill:8998", receiver.kv_mgr.prefill_info_table)
+        self.assertEqual(len(sent), 6)
 
     def test_mori_validates_aux_layout_once_per_peer(self):
         sender, _ = self._make_receiver("mori")
