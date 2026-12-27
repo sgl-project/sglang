@@ -57,7 +57,7 @@ renders the model:
   give the model a dedicated `ChatFormatter` variant and `render_request` arm, like
   DeepSeek-V4. If `selection.rs` already wires the model to a Dynamo
   `PromptFormatter`, replace that branch.
-- **Python calls `apply_chat_template` with standard SGLang Jinja rules** (Jinja, spec `None`, no model-specific context overrides): `ChatFormatter::HuggingFace` with its generic strict `JinjaTemplate` (`src/render/template.rs`, exposed via `prepare_chat` / `PreparedChat::encode`) already handles Draft 2020-12 tool schema validation, `apply_chat_template` kwargs checks (`TokenizationKwargMode::Decline`), folded assistant `thinking`/`reasoning` content parts (via `Option<String>` so empty thinking emits `reasoning_content: ""`), content-format detection, and `continue_final_message` parity (see `tests/fixtures/parity/shared-jinja.json` and `qwen3.5-9b.json`). Plug narrow model-specific effort/tool-order rules (such as Hunyuan or Nemotron effort normalization) into `ModelReasoningHooks` and `ModelEffort` (`src/render/models/mod.rs`) rather than branching on model names in generic code. Add parity cases without creating a new `ChatFormatter` variant.
+- **Python calls `apply_chat_template` with standard SGLang Jinja rules** (Jinja, spec `None`, no model-specific context overrides): `ChatFormatter::HuggingFace` with its generic strict `JinjaTemplate` (`src/render/template.rs`, exposed via `prepare_chat` / `PreparedChat::encode`) already handles Draft 2020-12 tool schema validation, `apply_chat_template` kwargs checks (`TokenizationKwargMode::Decline`), folded assistant `thinking`/`reasoning` content parts (via `Option<String>` so empty thinking emits `reasoning_content: ""`), content-format detection, and `continue_final_message` parity (see `tests/fixtures/parity/shared-jinja.json` and `qwen3.5-9b.json`). Plug narrow model-specific effort/tool-order rules into `ModelReasoningHooks` (`src/render/models/mod.rs`) rather than branching on model names in generic code. Add parity cases without creating a new `ChatFormatter` variant.
 - **Python calls `apply_chat_template` with model-specific context/validation** (Jinja, spec `None`): give the model a
   variant holding Dynamo's Jinja `PromptFormatter`, picked in
   `ChatFormatter::from_tokenizer_config` from the template text (as
@@ -89,7 +89,10 @@ renders the model:
      explicit non-null `chat_template_kwargs.reasoning_effort` is preserved over
      server `--default-chat-template-kwargs`, while server defaults override
      top-level `reasoning_effort` and backfill unset effort. Callers use
-     `TemplateArgs::new` (or `render_request`).
+     `TemplateArgs::new` (or `render_request`). Model-specific effort hooks
+     (`ModelEffort` / `ModelReasoningHooks`) also handle Hunyuan
+     (`models/hunyuan.rs`, including `_hunyuan_supports_low_effort`) and Nemotron
+     3 (`models/nemotron.rs`, `low_effort = true` injection).
    - `chat_encoding.resolve_chat_encoding_spec`: which branch renders the model
      (a spec such as `dsv41`, `dsv4`, `dsv32`, `kimi_k3` — shared by `KimiK3`
      and `KimiK31`, `inkling`, `inkling2`, or `None` for Jinja). It reads `hf_config`, whether `tokenizer.chat_template`

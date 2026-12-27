@@ -741,7 +741,8 @@ impl ChatFormatter {
         }
         .unzip();
         if let ChatFormatter::HuggingFace {
-            jinja: Some(jinja), ..
+            mode: super::HuggingFaceMode::Strict(jinja),
+            ..
         } = self
         {
             jinja.effort.apply(effort.as_ref(), &mut kwargs);
@@ -1680,8 +1681,6 @@ mod tests {
         for template in [
             "Reasoning effort is set to high {{ preserve_thinking }} <function=f><parameter=x>{{ messages[0].content }}",
             "[THINK]{{ reasoning_effort | default('') }}{{ messages[0].content }}",
-            "{{ reasoning_effort }}{{ reasoning_mode_token }}no_think{{ messages[0].content }}",
-            "{{ low_effort }}{{ truncate_history_thinking }}{{ messages[0].content }}",
         ] {
             assert!(matches!(
                 jinja(template).render_request(hi.clone(), &none),

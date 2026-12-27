@@ -12,7 +12,8 @@ use dynamo_protocols::types::{
 use dynamo_renderer::OAIChatLikeRequest;
 use serde_json::Value;
 
-use super::thinking::{ThinkingPolicy, fixed_checkpoint_policy, legacy_template_toggle};
+use super::models::ModelEffort;
+use super::thinking::{DetectedReasoningMode, ThinkingPolicy, detect_legacy_reasoning_mode};
 use super::{OneOrMany, TemplateError};
 
 mod builtins;
@@ -145,7 +146,7 @@ impl PrefixPolicy {
                 };
                 return Self::Hunyuan {
                     default_enabled: detected
-                        .is_some_and(|mode| mode.effort == ModelEffort::Hunyuan),
+                        .is_some_and(|mode| matches!(mode.effort, ModelEffort::Hunyuan { .. })),
                 };
             }
             _ => {}
@@ -166,7 +167,7 @@ impl PrefixPolicy {
                         default_enabled,
                     };
                 }
-                ThinkingPolicy::Unknown if mode.effort == ModelEffort::Hunyuan => {
+                ThinkingPolicy::Unknown if matches!(mode.effort, ModelEffort::Hunyuan { .. }) => {
                     return Self::Never;
                 }
                 _ => {}
@@ -1828,9 +1829,11 @@ mod tests {
         let minimax_enabled =
             HashMap::from([("thinking_mode".to_owned(), Value::String("enabled".into()))]);
         let effort_none = Value::String("none".into());
+        let effort_no_think = Value::String("no_think".into());
         let effort_high = Value::String("high".into());
         let qwen4_ckpt =
             "Reasoning effort is set to high {{ preserve_thinking }} <function=f><parameter=x>";
+        let hunyuan_ckpt = "{% set reasoning_mode_token = 'no_think' %}{{ reasoning_effort }}";
 
         for (parser, ckpt, kwargs, effort, want) in [
             (
@@ -1863,9 +1866,38 @@ mod tests {
                 Some("{{ enable_thinking | default(false) }}"),
                 &enable_false,
                 None,
+                false,
+            ),
+            (
+                "hunyuan",
+                Some("{{ enable_thinking | default(false) }}"),
+                &empty,
+                Some(&effort_high),
                 true,
             ),
-            ("hunyuan", None, &empty, None, true),
+            (
+                "hunyuan",
+                Some("{{ enable_thinking | default(false) }}"),
+                &empty,
+                Some(&effort_no_think),
+                false,
+            ),
+            ("hunyuan", None, &empty, None, false),
+            ("hunyuan", Some(hunyuan_ckpt), &empty, None, true),
+            (
+                "hunyuan",
+                Some(hunyuan_ckpt),
+                &empty,
+                Some(&effort_none),
+                false,
+            ),
+            (
+                "hunyuan",
+                Some(hunyuan_ckpt),
+                &empty,
+                Some(&effort_no_think),
+                false,
+            ),
             (
                 "qwen3",
                 Some("{{ enable_thinking | default(true) }}"),

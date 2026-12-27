@@ -404,3 +404,98 @@ fn count_target_writes(target: &ast::Expr<'_>, counts: &mut [usize; 2]) {
         _ => {}
     }
 }
+
+/// Mirrors `template_detection.py::_hunyuan_supports_low_effort`:
+/// returns `false` when the template AST contains a `reasoning_effort not in [...]`
+/// check over a literal list containing `"high"` and `"no_think"` without `"low"`,
+/// and `true` otherwise (including malformed or unparseable templates).
+pub(super) fn hunyuan_supports_low_effort(source: &str) -> bool {
+    let Some(PreprocessedJinja::Source(source)) = preprocess_hf_jinja(source, true) else {
+        return true;
+    };
+    let Ok(tree) = parse(
+        &source,
+        "chat_template",
+        Default::default(),
+        Default::default(),
+    ) else {
+        return true;
+    };
+    let mut result = None;
+    walk_stmt(&tree, &mut |stmt| {
+        if result.is_some() {
+            return;
+        }
+        for_each_stmt_expr(stmt, &mut |expr| {
+            walk_expr(expr, &mut |node| {
+                if result.is_some() {
+                    return;
+                }
+                // MiniJinja desugars single-op `x not in [...]` into
+                // `UnaryOp(Not, BinOp(In, x, [...]))`; check that `not in`
+                // sits directly between `var` and `list` so `not x in [...]`
+                // (`Not(Compare(In))` in Python Jinja2) does not match.
+                let ast::Expr::UnaryOp(unary) = node else {
+                    return;
+                };
+                if !matches!(unary.op, ast::UnaryOpKind::Not) {
+                    return;
+                }
+                let ast::Expr::BinOp(bin) = &unary.expr else {
+                    return;
+                };
+                if !matches!(bin.op, ast::BinOpKind::In) {
+                    return;
+                }
+                let ast::Expr::Var(var) = &bin.left else {
+                    return;
+                };
+                let ast::Expr::List(list) = &bin.right else {
+                    return;
+                };
+                if var.id != "reasoning_effort"
+                    // MiniJinja parses both `[...]` lists and `(...)` tuples as `Expr::List`;
+                    // Python's `_hunyuan_supports_low_effort` matches `jinja2.nodes.List` only.
+                    || source.as_bytes().get(list.span().start_offset as usize) != Some(&b'[')
+                    || !list
+                        .items
+                        .iter()
+                        .all(|item| matches!(item, ast::Expr::Const(_)))
+                {
+                    return;
+                }
+                let Some(between) =
+                    source.get(var.span().end_offset as usize..list.span().start_offset as usize)
+                else {
+                    return;
+                };
+                // Allow grouping parentheses around either operand (e.g.
+                // `(reasoning_effort) not in (['no_think', 'high'])`), while still
+                // rejecting `not reasoning_effort in [...]` and `not (reasoning_effort in [...])`.
+                let mut op_tokens =
+                    tokenize(between, true, Default::default(), Default::default()).peekable();
+                while matches!(op_tokens.peek(), Some(Ok((Token::ParenClose, _)))) {
+                    op_tokens.next();
+                }
+                let mut is_not_in = matches!(op_tokens.next(), Some(Ok((Token::Ident("not"), _))))
+                    && matches!(op_tokens.next(), Some(Ok((Token::Ident("in"), _))));
+                while is_not_in && matches!(op_tokens.peek(), Some(Ok((Token::ParenOpen, _)))) {
+                    op_tokens.next();
+                }
+                is_not_in = is_not_in && op_tokens.next().is_none();
+                if !is_not_in {
+                    return;
+                }
+                let has = |needle: &str| {
+                    list.items.iter().any(|item| {
+                        matches!(item, ast::Expr::Const(c) if c.value.as_str() == Some(needle))
+                    })
+                };
+                if has("high") && has("no_think") {
+                    result = Some(has("low"));
+                }
+            });
+        });
+    });
+    result.unwrap_or(true)
+}
