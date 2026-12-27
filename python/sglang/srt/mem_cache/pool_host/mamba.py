@@ -519,7 +519,7 @@ class MambaPoolHost(HostKVCache):
         staging: Optional[torch.Tensor] = None,
         can_use_jit: bool = False,
     ) -> None:
-        if src_indices.numel() == 0:
+        if src_indices.numel() == 0 or num_layers == 0:
             return
         if (
             _use_xpu_mamba_ops
