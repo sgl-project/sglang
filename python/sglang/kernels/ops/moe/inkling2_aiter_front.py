@@ -127,6 +127,8 @@ def _front_kernel(
     weights = tl.load(Weights + token * TOPK + slots)
     local = tl.where((ids >= start) & (ids < start + NUM_LOCAL), ids - start, -1)
     tl.atomic_or(Masks + local, 1 << token, mask=local >= 0, sem="relaxed")
+    # The ORs complete before the count: Triton's AMD barrier is s_waitcnt vmcnt(0) lgkmcnt(0) then s_barrier, so a
+    # program that acquires the count T reads every token's bits.
     tl.debug_barrier()
     tl.atomic_add(Counters + 0, 1, sem="release")
     # this token's e8m0 scales, while the other tokens are marked

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 from enum import Enum
@@ -607,6 +608,29 @@ def flashinfer_per_tensor_fp8_supported() -> bool:
 if flashinfer_per_tensor_fp8_supported():
     from flashinfer import bmm_fp8 as _raw_flashinfer_bmm_fp8
 
+    @lru_cache(maxsize=1)
+    def _get_flashinfer_bmm_fp8_direct():
+        # Bypass FlashInfer's per-call autotuner/validator (~180us) when untuned.
+        # "bias" marks FlashInfer >= 0.7.8's 8-arg bmm_fp8_run_with_descriptor ABI.
+        try:
+            if "bias" not in inspect.signature(_raw_flashinfer_bmm_fp8).parameters:
+                return None
+            from flashinfer.autotuner import AutoTuner
+            from flashinfer.gemm.gemm_base import (
+                DEFAULT_WORKSPACE_SIZE,
+                gen_gemm_module,
+            )
+            from flashinfer.utils import _get_stream_cache_buf
+
+            return (
+                AutoTuner.get()._has_tune_data,
+                gen_gemm_module().build_and_load().bmm_fp8_run_with_descriptor,
+                _get_stream_cache_buf,
+                DEFAULT_WORKSPACE_SIZE,
+            )
+        except (ImportError, AttributeError):
+            return None
+
     @register_custom_op(
         op_name="flashinfer_bmm_fp8",
         mutates_args=[],
@@ -622,6 +646,52 @@ if flashinfer_per_tensor_fp8_supported():
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
         m, n = q_input.shape[0], weight.shape[1]
+        if get_platform().is_sm120:
+            k = q_input.shape[1]
+            # Both FlashInfer cublasLt entries hardcode ld=K and assume tight
+            # row-major [M, K] input, tight column-major [K, N] weight, and
+            # scalar CUDA fp32 scales.
+            if (
+                not q_input.is_cuda
+                or not weight.is_cuda
+                or not q_input.is_contiguous()
+                or (k > 1 and weight.stride(0) != 1)
+                or (n > 1 and weight.stride(1) != k)
+            ):
+                raise ValueError(
+                    "flashinfer_bmm_fp8 requires contiguous CUDA [M, K] input and "
+                    f"tight column-major [K, N] weight, got strides "
+                    f"{tuple(q_input.stride())} and {tuple(weight.stride())}."
+                )
+            if (
+                x_scale.numel() != 1
+                or weight_scale.numel() != 1
+                or not x_scale.is_cuda
+                or not weight_scale.is_cuda
+                or x_scale.dtype != torch.float32
+                or weight_scale.dtype != torch.float32
+            ):
+                raise ValueError(
+                    "flashinfer_bmm_fp8 requires single-element CUDA float32 scales."
+                )
+            if m == 0:
+                return q_input.new_empty((0, n), dtype=out_dtype)
+            direct = _get_flashinfer_bmm_fp8_direct()
+            if direct is not None and not direct[0]("fp8_gemm"):
+                _, run_desc, get_ws, ws_bytes = direct
+                out = q_input.new_empty((1, m, n), dtype=out_dtype)
+                ws = get_ws("bmm_fp8_workspace", ws_bytes, q_input.device)
+                run_desc(
+                    q_input.unsqueeze(0),
+                    weight.unsqueeze(0),
+                    out,
+                    x_scale,
+                    weight_scale,
+                    ws,
+                    None,
+                    None,
+                )
+                return out.view(m, n)
         return _raw_flashinfer_bmm_fp8(
             q_input.unsqueeze(0),
             weight.unsqueeze(0),
@@ -884,7 +954,11 @@ def dispatch_w8a8_block_fp8_linear(
         # Auto mode: Select based purely on hardware/backend availability
         linear = _dispatch_auto_backend(act_scale_ue8m0=act_scale_ue8m0)
     # Preserve the unwrapped callable when no activation policy needs binding.
-    if act_scale_ue8m0 and linear is deepgemm_w8a8_block_fp8_linear_with_fallback:
+    # Triton's group-128 UE8M0 path uses the CUDA JIT quantizer.
+    if act_scale_ue8m0 and (
+        linear is deepgemm_w8a8_block_fp8_linear_with_fallback
+        or (_is_cuda and linear is triton_w8a8_block_fp8_linear)
+    ):
         return partial(linear, act_scale_ue8m0=True)
     return linear
 
@@ -2349,6 +2423,22 @@ def aiter_w8a8_block_fp8_linear(
         use_triton = not envs.SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK.get()
     else:
         use_triton = True
+
+    # decode-sized M on gfx942: the same fusion as the gfx950 block above,
+    # with the bits of the quant + CK bpreshuffle GEMM below,
+    # so it stands in only where that pair would run
+    if (
+        _use_aiter_gfx942
+        and bpreshuffled
+        and not use_triton
+        and input_scale is None
+        and bias is None
+    ):
+        from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx942 as smallm
+
+        out = smallm.try_smallm_fp8_bs_linear(input_2d, weight, weight_scale)
+        if out is not None:
+            return out.view(*output_shape)
 
     # if input_scale not None, input is quanted
     if input_scale is not None:
