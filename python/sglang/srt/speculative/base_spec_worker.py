@@ -10,10 +10,9 @@ from sglang.srt.mem_cache.hicache_draft_plan import (
     build_hicache_draft_plan,
 )
 from sglang.srt.model_executor.graph_memory_usage import (
-    merge_graph_memory_usage,
-    merge_graph_time_usage,
+    summarize_graph_memory_usage,
+    summarize_graph_time_usage,
 )
-from sglang.srt.runtime_context import get_disagg, get_memory
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tp_worker import TpModelWorker
@@ -27,10 +26,7 @@ class BaseSpecWorker(ABC):
     _hicache_draft_plan = HiCacheDraftPlan()
     draft_parallel_layout: DraftParallelLayout | None = None
     draft_weight_update_error: Optional[str] = None
-
-    def __init__(self) -> None:
-        self._additional_graph_memory_usage: dict[str, float] = {}
-        self._additional_graph_time_usage: dict[str, float] = {}
+    draft_kv_ring: Optional[Any] = None
 
     @property
     def hicache_draft_plan(self) -> HiCacheDraftPlan:
@@ -79,17 +75,11 @@ class BaseSpecWorker(ABC):
 
     @property
     def graph_memory_usage(self) -> dict[str, float]:
-        return merge_graph_memory_usage(
-            *(runner.graph_memory_usage for runner in self.draft_model_runners()),
-            self._additional_graph_memory_usage,
-        )
+        return summarize_graph_memory_usage(self.cuda_graph_runners())
 
     @property
     def graph_time_usage(self) -> dict[str, float]:
-        return merge_graph_time_usage(
-            *(runner.graph_time_usage for runner in self.draft_model_runners()),
-            self._additional_graph_time_usage,
-        )
+        return summarize_graph_time_usage(self.cuda_graph_runners())
 
     @property
     def weight_load_time(self) -> float:
@@ -162,51 +152,14 @@ class BaseSpecWorker(ABC):
             )
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        from sglang.srt.mem_cache.common import retraction_needs_rebootstrap
-
-        disagg = get_disagg()
-        # Only PD decode with cpu_tensor backup copies KV to CPU; a rebootstrap
-        # pool recomputes it instead.
-        if (
-            disagg.disaggregation_mode == "decode"
-            and disagg.disaggregation_decode_retraction_backup == "cpu_tensor"
-            and not get_memory().enable_unified_memory
-            and not retraction_needs_rebootstrap(token_to_kv_pool_allocator)
-        ):
-            # Multi-layer EAGLE needs every runner.
-            draft_pools = tuple(
-                runner.token_to_kv_pool
-                for runner in self.draft_model_runners()
-                if runner.owns_kv_pool
-            )
-            if draft_pools:
-                token_to_kv_pool_allocator.register_cpu_retraction_draft_pools(
-                    draft_pools
-                )
 
     def init_attention_backends(self):
         if self.draft_worker is not None:
             self.draft_worker.init_attention_backends()
 
-    def _record_additional_graph_usage(
-        self,
-        usage: Optional[tuple[dict[str, float], dict[str, float]]],
-    ) -> None:
-        if usage is None:
-            return
-        memory_usage, time_usage = usage
-        self._additional_graph_memory_usage = merge_graph_memory_usage(
-            self._additional_graph_memory_usage,
-            memory_usage,
-        )
-        self._additional_graph_time_usage = merge_graph_time_usage(
-            self._additional_graph_time_usage,
-            time_usage,
-        )
-
     def init_cuda_graphs(self):
         if self.draft_worker is not None:
-            self._record_additional_graph_usage(self.draft_worker.init_cuda_graphs())
+            self.draft_worker.init_cuda_graphs()
 
     def cuda_graph_runners(self) -> list:
         """The graph runners init_cuda_graphs() captured, for release at shutdown.

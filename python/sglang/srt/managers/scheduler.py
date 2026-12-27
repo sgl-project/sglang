@@ -353,6 +353,9 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
     _prefill_attention_pairs,
 )
+from sglang.srt.managers.scheduler_components.mm_request_processor import (
+    MultimodalRequestProcessor,
+)
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
@@ -441,7 +444,6 @@ from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
 from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
-from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
@@ -576,19 +578,6 @@ def _order_stream_after(dst_stream, src_stream, ev) -> None:
         return
     ev.record(src_stream)
     dst_stream.wait_event(ev)
-
-
-def _consensus_monotonic_time(
-    groups: Sequence[Optional[torch.distributed.ProcessGroup]],
-) -> float:
-    now = torch.tensor([time.monotonic()], dtype=torch.float64)
-    for group in groups:
-        if group is not None and torch.distributed.get_world_size(group) > 1:
-            # Collective: every rank in the attention group must enter in the same pass.
-            torch.distributed.all_reduce(
-                now, op=torch.distributed.ReduceOp.MAX, group=group
-            )
-    return float(now.item())
 
 
 def _accumulate_decode_moment(
@@ -1411,7 +1400,7 @@ class Scheduler(
         """Allocate KV cache pools for target and draft workers."""
         self.init_target_memory_pool()
         # Lands the retraction backend on the disagg bag before the draft
-        # worker's HiCache plan reads it.
+        # worker's HiCache plan and CPU-retraction registration read it.
         kv_cache_builder.resolve_decode_retraction_backup(tp_worker=self.tp_worker)
         if self.draft_worker is not None:
             pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
@@ -1422,6 +1411,14 @@ class Scheduler(
                 sampling_params_pool=sampling_params_pool,
             )
             self.draft_worker.init_hicache_draft_plan()
+            draft_kv_ring = self.draft_worker.draft_kv_ring
+            kv_cache_builder.register_cpu_retraction_draft_pools(
+                allocator=allocator,
+                draft_runners=self.draft_worker.draft_model_runners(),
+                exclude_pools=(
+                    (draft_kv_ring.pool,) if draft_kv_ring is not None else ()
+                ),
+            )
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
@@ -1651,6 +1648,23 @@ class Scheduler(
             ),
         )
 
+    def _combined_graph_memory_usage(self) -> dict[str, float]:
+        return combine_graph_memory_usage(
+            self.tp_worker.graph_memory_usage,
+            (
+                None
+                if self.draft_worker is None
+                else self.draft_worker.graph_memory_usage
+            ),
+        )
+
+    def emit_graph_memory_usage(self) -> None:
+        if not get_observability().enable_metrics:
+            return
+        self.metrics_collector.emit_graph_memory_usage(
+            self._combined_graph_memory_usage()
+        )
+
     def emit_metrics_constants(self) -> None:
         if not get_observability().enable_metrics:
             return
@@ -1663,14 +1677,7 @@ class Scheduler(
             kv_cache_memory_usage_gb=(
                 self.token_to_kv_pool_allocator.get_kvcache().mem_usage
             ),
-            graph_memory_usage_gb=combine_graph_memory_usage(
-                self.tp_worker.graph_memory_usage,
-                (
-                    None
-                    if self.draft_worker is None
-                    else self.draft_worker.graph_memory_usage
-                ),
-            ),
+            graph_memory_usage_gb=self._combined_graph_memory_usage(),
             page_size=self.page_size,
             num_pages=self.max_total_num_tokens
             // self.token_to_kv_pool_allocator.page_size,
@@ -1972,6 +1979,7 @@ class Scheduler(
             model_runner = getattr(self.tp_worker, "model_runner", None)
             if model_runner is not None:
                 model_runner.elastic_park_hook = self.park_retired_rank
+                model_runner.elastic_graph_recapture_hook = self.emit_graph_memory_usage
 
         # Init memory saver, profiler and metric stats
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -3531,15 +3539,15 @@ class Scheduler(
             recv_from_tokenizer=self.recv_from_tokenizer,
             recv_skipper=self.recv_skipper,
             input_blocker=self.input_blocker,
-            mm_receiver=self.mm_receiver,
-            model_config=self.model_config,
+            mm_request_processor=MultimodalRequestProcessor.from_config(
+                model_config=self.model_config,
+                mm_receiver=self.mm_receiver,
+            ),
             max_recv_per_poll=self.max_recv_per_poll,
-            request_retirer=self.request_retirer,
             get_last_batch=lambda: self.last_batch,
             rust_server_mode=envs.SGLANG_RUST_SERVER.get(),
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
-            mm_input_validator=resolve_mm_input_validator(self.model_config),
         )
 
     def init_dp_attn_adapter(self) -> None:
@@ -3717,6 +3725,7 @@ class Scheduler(
             get_max_running_requests=self.get_max_running_requests,
             pool_stats_observer=self.pool_stats_observer,
             tp_worker=self.tp_worker,
+            draft_worker=self.draft_worker,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             spec_algorithm=self.spec_algorithm,
             get_running_batch=lambda: self.running_batch,
@@ -5920,8 +5929,10 @@ class Scheduler(
         # Get priority queue
         self.schedule_planner.poll_storage_prefetches(self.waiting_queue)
         consensus_now = (
-            _consensus_monotonic_time((self.attn_tp_cpu_group, self.attn_cp_cpu_group))
-            if self.schedule_planner.needs_consensus_clock and self.waiting_queue
+            header.clock_s
+            if self.schedule_planner.needs_consensus_clock
+            and self.waiting_queue
+            and (header := self.request_receiver.last_header) is not None
             else None
         )
         self.waiting_queue.reorder(
