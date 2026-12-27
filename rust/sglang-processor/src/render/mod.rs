@@ -199,7 +199,6 @@ pub struct PreparedChat {
     pub(crate) chunking: PromptChunking,
     #[cfg_attr(not(feature = "tokenizer"), allow(dead_code))]
     pub(crate) add_special_tokens: bool,
-    pub(crate) truncate_prompt_to: Option<i64>,
 }
 
 impl PreparedChat {
@@ -210,25 +209,11 @@ impl PreparedChat {
             ids: None,
             chunking: PromptChunking::None,
             add_special_tokens: false,
-            truncate_prompt_to: None,
         }
     }
 
     pub fn into_text(self) -> String {
         self.prompt.into_text() + &self.continuation
-    }
-
-    /// Apply the prepared prompt's token limit before appending the continuation.
-    #[cfg(any(feature = "tokenizer", test))]
-    pub(crate) fn truncate_prompt_ids(&self, ids: &mut Vec<i32>) {
-        if let Some(length) = self.truncate_prompt_to {
-            let limit = usize::try_from(length.unsigned_abs()).unwrap_or(usize::MAX);
-            ids.truncate(if length < 0 {
-                ids.len().saturating_sub(limit)
-            } else {
-                limit
-            });
-        }
     }
 }
 
@@ -476,11 +461,6 @@ impl ChatFormatter {
         }
         let prepared =
             self.render_chat_request(&request, default_kwargs, ChatInput::Chat, false)?;
-        if prepared.truncate_prompt_to.is_some() {
-            return Err(TemplateError::NeedsRenderFallback {
-                message: "token-level truncation requires encoding the prompt".into(),
-            });
-        }
         Ok((prepared.prompt, prepared.continuation))
     }
 
@@ -1542,10 +1522,9 @@ pub enum TemplateError {
 mod tests {
     use std::collections::HashMap;
 
-    use dynamo_renderer::RenderedPrompt;
     use serde_json::json;
 
-    use super::{ChatFormatter, ChatPrepareOptions, PreparedChat, TemplateError};
+    use super::{ChatFormatter, ChatPrepareOptions, TemplateError};
 
     #[test]
     fn validate_metadata_flags_checks_return_meta_info_unconditionally_and_requires_it_for_masks() {
@@ -1968,27 +1947,6 @@ mod tests {
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("input_ids") => {}
             other => panic!("minimax render_request_with_media with input_ids: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn prepared_chat_truncate_prompt_ids_handles_positive_negative_and_bounds() {
-        let cases: &[(Option<i64>, &[i32])] = &[
-            (None, &[10, 20, 30, 40, 50]),
-            (Some(3), &[10, 20, 30]),
-            (Some(0), &[]),
-            (Some(10), &[10, 20, 30, 40, 50]),
-            (Some(-2), &[10, 20, 30]),
-            (Some(-5), &[]),
-            (Some(-99), &[]),
-        ];
-        for &(limit, expected) in cases {
-            let mut prepared =
-                PreparedChat::new(RenderedPrompt::text(String::new()), String::new());
-            prepared.truncate_prompt_to = limit;
-            let mut ids = vec![10, 20, 30, 40, 50];
-            prepared.truncate_prompt_ids(&mut ids);
-            assert_eq!(ids, expected, "limit={limit:?}");
         }
     }
 

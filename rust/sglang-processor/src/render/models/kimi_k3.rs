@@ -19,7 +19,8 @@ const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
 const THINKING_EFFORTS_K31: [&str; 4] = ["low", "medium", "high", "max"];
 const DUPLICATE_TEMPLATE_ARGS: [&str; 3] = ["conversation", "messages", "tools"];
-const UNSUPPORTED_TOKENIZER_ARGS: [&str; 2] = ["padding", "return_tensors"];
+const UNSUPPORTED_TOKENIZER_ARGS: [&str; 4] =
+    ["truncation", "max_length", "padding", "return_tensors"];
 
 /// Prepare a segmented K3 prompt and its separately encoded assistant prefix.
 pub(crate) fn render(
@@ -48,7 +49,6 @@ pub(crate) fn render(
     }
 
     let (mut kwargs, effort) = template_reasoning_args(request, defaults, Default::default())?;
-    let truncate_prompt_to = truncation(&kwargs)?;
     if let Some(arg) = DUPLICATE_TEMPLATE_ARGS
         .iter()
         .find(|arg| kwargs.contains_key(**arg))
@@ -189,7 +189,6 @@ pub(crate) fn render(
         .map_err(|error| RenderError::Declined(format!("Kimi K3 formatter: {error}")))?;
     let mut prepared = PreparedChat::new(prompt, prefix);
     prepared.chunking = crate::render::PromptChunking::KimiK3;
-    prepared.truncate_prompt_to = truncate_prompt_to;
     Ok(prepared)
 }
 
@@ -269,21 +268,6 @@ pub fn kimi_k3_chunks<'a>(
         ));
     }
     chunks
-}
-
-/// K3's `_truncate` slices IDs with `ids[:max_length]` when truncation is truthy.
-fn truncation(kwargs: &HashMap<String, Value>) -> Result<Option<i64>, RenderError> {
-    if !kwargs.get("truncation").is_some_and(py_truthy) {
-        return Ok(None);
-    }
-    match kwargs.get("max_length") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(length)) => Ok(Some(i64::from(*length))),
-        Some(Value::Number(length)) if length.is_i64() => Ok(length.as_i64()),
-        // A positive integer larger than i64 cannot truncate an in-memory prompt.
-        Some(Value::Number(length)) if length.is_u64() => Ok(Some(i64::MAX)),
-        Some(_) => Err("Kimi K3 max_length must be an integer when truncation is enabled".into()),
-    }
 }
 
 /// `KimiK3ChatEncodingAdapter.encode_messages`: explicit tokenizer levels
@@ -1028,48 +1012,9 @@ mod tests {
             assert!(matches!(
                 formatter.render_request(trunc_req.clone(), &defaults),
                 Err(TemplateError::NeedsRenderFallback { ref message })
-                    if message.contains("token-level truncation")
+                    if message == "Kimi K3 tokenizer arguments in chat_template_kwargs"
             ));
         }
-
-        let kw = |entries: &[(&str, Value)]| -> HashMap<String, Value> {
-            entries
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), v.clone()))
-                .collect()
-        };
-        for (entries, want) in [
-            (
-                &[("truncation", json!(false)), ("max_length", json!("bad"))][..],
-                None,
-            ),
-            (
-                &[("truncation", json!(true)), ("max_length", Value::Null)],
-                None,
-            ),
-            (
-                &[("truncation", json!(true)), ("max_length", json!(true))],
-                Some(1),
-            ),
-            (
-                &[("truncation", json!(true)), ("max_length", json!(false))],
-                Some(0),
-            ),
-            (
-                &[("truncation", json!(true)), ("max_length", json!(-3))],
-                Some(-3),
-            ),
-            (
-                &[("truncation", json!(true)), ("max_length", json!(u64::MAX))],
-                Some(i64::MAX),
-            ),
-        ] {
-            assert_eq!(truncation(&kw(entries)).unwrap(), want);
-        }
-        assert!(matches!(
-            truncation(&kw(&[("truncation", json!(true)), ("max_length", json!(1.5))])),
-            Err(RenderError::Failed(ref msg)) if msg.contains("max_length must be an integer")
-        ));
 
         let name_256 = format!("_{}", "a".repeat(255));
         let name_257 = format!("_{}", "a".repeat(256));

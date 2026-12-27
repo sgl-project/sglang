@@ -636,11 +636,9 @@ fn kimi_k3_offline_truncation_and_continuation_with_local_tokenizer() {
 
     let mut trunc_req = base_req;
     trunc_req["chat_template_kwargs"] = json!({"truncation": true, "max_length": 3});
-    let trunc_prepared = ChatFormatter::KimiK3
-        .prepare_chat(&trunc_req, &defaults)
-        .unwrap();
-    let trunc_ids = trunc_prepared.encode(&tokenizer).unwrap();
-    let mut expected = prompt_ids[..3].to_vec();
-    expected.extend_from_slice(cont_ids);
-    assert_eq!(trunc_ids, expected);
+    assert!(matches!(
+        ChatFormatter::KimiK3.prepare_chat(&trunc_req, &defaults),
+        Err(TemplateError::NeedsRenderFallback { ref message })
+            if message == "Kimi K3 tokenizer arguments in chat_template_kwargs"
+    ));
 }
