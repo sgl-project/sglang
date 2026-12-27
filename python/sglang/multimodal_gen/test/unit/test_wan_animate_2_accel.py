@@ -133,25 +133,21 @@ def test_forward_ref_caches_fused_keys_and_values():
         num_heads=2,
         cross_attn_norm=True,
         supported_attention_backends=WanAnimate2Transformer3DModel._supported_attention_backends,
-    )
+    ).to("cuda" if torch.cuda.is_available() else "cpu")
     k_cache, v_cache = {}, {}
-    cos, sin = torch.ones(6, 2), torch.zeros(6, 2)
+    hidden = block.scale_shift_table.new_zeros((1, 6, 8))
+    cos, sin = hidden.new_zeros((6, 2)), hidden.new_ones((6, 2))
     cache = torch.cat((cos, sin), dim=-1)
-    q, k, v = [torch.full((1, 6, 2, 4), value) for value in (1.0, 2.0, 3.0)]
-    hidden = torch.zeros(1, 6, 8)
+    q, k, v = [hidden.new_full((1, 6, 2, 4), value) for value in (1.0, 2.0, 3.0)]
     with (
-        patch(
-            "sglang.multimodal_gen.runtime.models.dits.wan_animate_2_block.get_sp_world_size",
-            return_value=1,
-        ),
         patch.object(block, "_qkv_rope", return_value=(q, k, v, True)),
         patch.object(block.attn1, "forward", return_value=q),
         patch.object(block, "_cross_and_ffn", return_value=hidden) as finish,
     ):
         block.forward_ref(
             hidden_states=hidden,
-            encoder_hidden_states=torch.zeros(1, 4, 8),
-            timestep_modulation=torch.zeros(1, 6, 8),
+            encoder_hidden_states=hidden.new_zeros((1, 4, 8)),
+            timestep_modulation=torch.zeros_like(hidden),
             reference_video_rope_cos=cos,
             reference_video_rope_sin=sin,
             reference_video_num_tokens=6,
@@ -161,5 +157,5 @@ def test_forward_ref_caches_fused_keys_and_values():
             reference_video_rope_cos_sin=cache,
         )
     assert not finish.call_args.kwargs.get("defer_ffn_residual", False)
-    assert torch.equal(k_cache[0], k)
-    assert torch.equal(v_cache[0], v)
+    assert torch.equal(k_cache[0], torch.full_like(k, 2.0))
+    assert v_cache[0] is v
