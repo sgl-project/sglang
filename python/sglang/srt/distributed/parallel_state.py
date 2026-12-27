@@ -47,7 +47,7 @@ from torch.distributed import Backend, ProcessGroup
 
 from sglang.srt import platforms
 from sglang.srt.compilation.compilation_config import register_split_op
-from sglang.srt.distributed.device_communicators.tuned_allreduce import TunedAllReduce
+from sglang.auto_tune.tuned_allreduce import TunedAllReduce
 from sglang.srt.distributed.device_communicators.xpu_communicator import (
     xpu_all_reduce_in_place,
 )

@@ -9,15 +9,9 @@ from unittest import mock
 
 import torch
 
+from sglang.auto_tune import tuned_allreduce
 from sglang.auto_tune.all_reduce_backends import AllReduceBackend
-from sglang.srt.distributed.device_communicators import (
-    allreduce_tune_table,
-    tuned_allreduce,
-)
-from sglang.srt.distributed.device_communicators.allreduce_tune_table import (
-    load_tune_table,
-)
-from sglang.srt.distributed.device_communicators.tuned_allreduce import TunedAllReduce
+from sglang.auto_tune.tuned_allreduce import TunedAllReduce, load_tune_table
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -97,7 +91,7 @@ class TableTestCase(CustomTestCase):
             ("_architecture", lambda: "gfx950"),
             ("_running_commit", lambda package: self.running[package]),
         ):
-            patcher = mock.patch.object(allreduce_tune_table, name, value)
+            patcher = mock.patch.object(tuned_allreduce, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -110,7 +104,7 @@ class TableTestCase(CustomTestCase):
 
 class LoadTest(TableTestCase):
     def refused(self, payload, *reasons):
-        with self.assertLogs(allreduce_tune_table.logger, "WARNING") as logs:
+        with self.assertLogs(tuned_allreduce.logger, "WARNING") as logs:
             self.assertIsNone(load_tune_table(self.write(payload), 8, "eager"))
         for reason in reasons:
             self.assertIn(reason, logs.output[0])
@@ -144,14 +138,14 @@ class LoadTest(TableTestCase):
         self.refused({"champions": []}, "not a summary_<mode>.json")
         self.refused([], "not a summary_<mode>.json")
         self.refused(summary(champions=()), "no champions")
-        with self.assertLogs(allreduce_tune_table.logger, "WARNING"):
+        with self.assertLogs(tuned_allreduce.logger, "WARNING"):
             self.assertIsNone(load_tune_table(self.dir + "/missing", 8, "eager"))
 
 
 class PinTest(TableTestCase):
     def warnings(self, *payloads):
         """The pin warnings of loading ``payloads`` one after another. Every table must stay in use."""
-        logger = allreduce_tune_table.logger
+        logger = tuned_allreduce.logger
         with self.assertLogs(logger, "WARNING") as logs:
             logger.warning("sentinel")  # assertLogs fails when nothing is logged
             for payload in payloads:
