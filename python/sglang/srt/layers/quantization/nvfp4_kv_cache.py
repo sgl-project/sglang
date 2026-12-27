@@ -167,25 +167,21 @@ def store_nvfp4_kv_cache(
     num_tokens, num_heads, packed_dim = k_src.shape
     scale_dim = k_scale_src.shape[-1]
     num_slots = k_dst.shape[0]
-    if k_dst.shape != (num_slots, num_heads, packed_dim) or k_dst.shape != v_dst.shape:
+    if not k_dst.shape == v_dst.shape == (num_slots, num_heads, packed_dim):
         raise ValueError("Expected matching slot-major NVFP4 data buffers.")
     if store_linear:
         linear_shape = (num_slots, num_heads, scale_dim)
-        if (
-            k_scale_linear_dst.shape != linear_shape
-            or v_scale_linear_dst.shape != linear_shape
-        ):
+        if not k_scale_linear_dst.shape == v_scale_linear_dst.shape == linear_shape:
             raise ValueError("Unexpected linear NVFP4 scale shape.")
     if store_native:
         _validate_native_layout(
             k_scale_native_dst, v_scale_native_dst, page_size, scale_dim
         )
         shape = (triton.cdiv(num_slots, page_size), num_heads, page_size, scale_dim)
-        if k_scale_native_dst.shape != shape or v_scale_native_dst.shape != shape:
+        if not k_scale_native_dst.shape == v_scale_native_dst.shape == shape:
             raise ValueError("Unexpected native NVFP4 scale shape.")
-    expected_data_shape = (num_tokens, num_heads, packed_dim)
     expected_scale_shape = (num_tokens, num_heads, scale_dim)
-    if v_src.shape != expected_data_shape:
+    if v_src.shape != k_src.shape:
         raise ValueError(f"K/V packed shapes differ: {k_src.shape} vs {v_src.shape}.")
     if (
         k_scale_src.shape != expected_scale_shape
