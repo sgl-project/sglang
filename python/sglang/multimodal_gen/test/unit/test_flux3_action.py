@@ -846,7 +846,7 @@ def test_sp_joint_segments_follow_the_rank_shard():
     the global segments end, slice per-token modulation, and give the pad
     rows a zero gate.
     """
-    from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import SpShard
+    from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import SpShard
     from sglang.multimodal_gen.runtime.models.dits.flux3 import _local_segments
 
     def mod(tokens: int, value: float):
