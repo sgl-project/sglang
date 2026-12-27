@@ -14,7 +14,7 @@ import torch
 
 from .fp4_indexer import fp4_indexer_candidates
 from .fp8_indexer import fp8_indexer_candidates
-from .topk_candidates import topk_candidates
+from .topk_candidates import topk_candidates_bf16, topk_candidates_fp32
 
 
 def fp8_indexer_topk(
@@ -41,7 +41,7 @@ def fp8_indexer_topk(
     if q_fp8.shape[0] == 0:  # e.g. a dummy run: nothing to launch
         return out
     cands = fp8_indexer_candidates(q_fp8, weights, kv_fp8, kv_scale, ks, ke, topk)
-    topk_candidates(
+    topk_candidates_fp32(
         cands.scores,
         cands.indices,
         cands.counts,
@@ -79,7 +79,7 @@ def fp4_indexer_topk(
     cands = fp4_indexer_candidates(
         q_fp4, q_sf, weights, kv_fp4, kv_sf, ks, ke, topk, max_len=max_len
     )
-    topk_candidates(
+    topk_candidates_bf16(
         cands.scores,
         cands.indices,
         cands.counts,

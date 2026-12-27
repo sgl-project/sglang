@@ -44,11 +44,10 @@
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <type_traits>
-#include <utility>
 
 namespace sglang {
 
-namespace device::fp4_indexer {
+namespace device::ptx {
 
 template <uint32_t kNumRegs>
 SGL_DEVICE void setmaxnreg_inc() {
@@ -64,12 +63,11 @@ SGL_DEVICE bf16x2_t cvt_relu_bf16x2_f32(float2 v) {
   return packed;
 }
 // 2-row packed bf16 >= compare: returns 0xFFFF / 0x0000 in low/high 16 bits iff row 0 / row 1 >= threshold
-SGL_DEVICE uint32_t bf16x2_ge_mask(uint32_t a, uint32_t b) {
+SGL_DEVICE uint32_t set_ge_bf16x2(uint32_t a, uint32_t b) {
   uint32_t res;
   asm("set.ge.u32.bf16x2 %0, %1, %2;" : "=r"(res) : "r"(a), "r"(b));
   return res;
 }
-
 SGL_DEVICE void st_global_if(bool pred, void* addr, uint32_t value) {
   asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.u32 p, %0, 0;\n\t@p st.global.u32 [%1], %2;\n\t}" ::"r"(
                    static_cast<uint32_t>(pred)),
@@ -84,9 +82,24 @@ SGL_DEVICE void st_global_u16_if(bool pred, void* addr, uint32_t value) {
                "h"(static_cast<uint16_t>(value))
                : "memory");
 }
+SGL_DEVICE uint32_t lanemask_lt() {
+  uint32_t m;
+  asm("mov.u32 %0, %%lanemask_lt;" : "=r"(m));
+  return m;
+}
+SGL_DEVICE uint32_t and_b32(uint32_t a, uint32_t b) {
+  uint32_t res;
+  asm("and.b32 %0, %1, %2;" : "=r"(res) : "r"(a), "r"(b));
+  return res;
+}
+
+}  // namespace device::ptx
+
+namespace device::fp4_indexer {
+
 // a value ptxas cannot rematerialize (a shuffle from my own lane): keeps per-block constants in registers
 SGL_DEVICE uint32_t opaque(uint32_t x, uint32_t lane) {
-  return __shfl_sync(0xffffffffu, x, lane);
+  return warp::broadcast(x, lane);
 }
 template <typename T>
 SGL_DEVICE T* opaque_ptr(T* p, uint32_t lane) {
@@ -94,11 +107,6 @@ SGL_DEVICE T* opaque_ptr(T* p, uint32_t lane) {
   return reinterpret_cast<T*>(
       static_cast<uint64_t>(opaque(static_cast<uint32_t>(v), lane)) |
       static_cast<uint64_t>(opaque(static_cast<uint32_t>(v >> 32), lane)) << 32);
-}
-SGL_DEVICE uint32_t lanemask_lt() {
-  uint32_t m;
-  asm("mov.u32 %0, %%lanemask_lt;" : "=r"(m));
-  return m;
 }
 
 }  // namespace device::fp4_indexer
@@ -266,7 +274,7 @@ struct Fp4IndexerImpl {
   }
 
   SGL_DEVICE static uint32_t sched_peek(GroupSmem& gs, uint32_t k) {
-    ptx::mbar_wait_parity_suspend(&gs.sched_full[k % kSchedDepth], (k / kSchedDepth) & 1u);
+    ptx::mbar_wait_parity(&gs.sched_full[k % kSchedDepth], (k / kSchedDepth) & 1u);
     return gs.sched_ids[k % kSchedDepth];
   }
   SGL_DEVICE static uint32_t take_block(GroupSmem& gs, uint32_t k, uint32_t lane_id, BlockPlan& plan) {
@@ -295,9 +303,11 @@ struct Fp4IndexerImpl {
     publish_to(const Fp4IndexerParams& params, GroupSmem& gs, uint32_t j, uint32_t lane_id, uint32_t num_blocks) {
       for (; !ended && published <= j; ++published) {
         const uint32_t s = published % kSchedDepth;
-        ptx::mbar_wait_parity_suspend(&gs.sched_empty[s], ((published / kSchedDepth) & 1u) ^ 1u);
-        if (kSplit && peer != nullptr) {
-          ptx::mbar_wait_parity_suspend(&peer->sched_empty[s], ((published / kSchedDepth) & 1u) ^ 1u);
+        ptx::mbar_wait_parity(&gs.sched_empty[s], ((published / kSchedDepth) & 1u) ^ 1u);
+        if constexpr (kSplit) {
+          if (peer != nullptr) {
+            ptx::mbar_wait_parity(&peer->sched_empty[s], ((published / kSchedDepth) & 1u) ^ 1u);
+          }
         }
         uint32_t b = kSchedEnd;
         if (lane_id == 0) {
@@ -326,7 +336,7 @@ struct Fp4IndexerImpl {
           gs.sched_ids[s] = b;
           ptx::mbar_arrive(&gs.sched_full[s]);
         }
-        ended = __shfl_sync(warp::kFullMask, b, 0) == kSchedEnd;
+        ended = warp::broadcast(b, 0) == kSchedEnd;
       }
     }
   };
@@ -347,13 +357,8 @@ struct Fp4IndexerImpl {
     for (uint32_t i = 0; i < 8; ++i) {
       local += count[i];
     }
-    uint32_t above = local;
-#pragma unroll
-    for (uint32_t offset = 1; offset < kWarpThreads; offset <<= 1) {
-      const auto t = __shfl_down_sync(warp::kFullMask, above, offset);
-      if (lane_id + offset < kWarpThreads) above += t;
-    }
-    const uint32_t total = __shfl_sync(warp::kFullMask, above, 0);
+    uint32_t above = warp::inclusive_sum<32, 32, 1>(local, lane_id);
+    const uint32_t total = warp::broadcast(above, 0);
     above -= local;
     if (rank > total || rank == 0) return false;
     const bool found = above < rank && rank <= above + local;
@@ -369,8 +374,8 @@ struct Fp4IndexerImpl {
       c = next;
     }
     const uint32_t src = __ffs(__ballot_sync(warp::kFullMask, found)) - 1;
-    bin = __shfl_sync(warp::kFullMask, found_bin, src);
-    rank_in_bin = __shfl_sync(warp::kFullMask, found_rank, src);
+    bin = warp::broadcast(found_bin, src);
+    rank_in_bin = warp::broadcast(found_rank, src);
     return true;
   }
 
@@ -389,7 +394,7 @@ struct Fp4IndexerImpl {
   }
 
   SGL_DEVICE static void run(const Fp4IndexerParams& params, Smem& smem) {
-    const uint32_t warp_id = __shfl_sync(warp::kFullMask, threadIdx.x / kWarpThreads, 0);
+    const uint32_t warp_id = warp::broadcast(threadIdx.x / kWarpThreads, 0);
     const uint32_t lane_id = warp::get_lane_id();
     const uint32_t num_blocks = div_ceil(params.num_rows, BLOCK_Q);
     constexpr uint32_t kNumMathWarpsAll = kMathWarps * kNumGroups;
@@ -436,7 +441,7 @@ struct Fp4IndexerImpl {
     const uint32_t tmem_base = smem.tmem_base;
 
     if (warp_id >= kNumMathWarpsAll) {
-      setmaxnreg_dec<kLowRegs>();
+      ptx::setmaxnreg_dec<kLowRegs>();
       const uint32_t w = warp_id - kNumMathWarpsAll;  // TMA 0, UMMA 0, TMA 1, UMMA 1
       const uint32_t g = w / 2;
       GroupSmem& gs = smem.g[g];
@@ -453,7 +458,7 @@ struct Fp4IndexerImpl {
         ptx::bar_arrive(kNumGroups + 1, (kNumMathWarpsAll + kNumGroups) * 32);
       }
     } else {
-      setmaxnreg_inc<kMathRegs>();
+      ptx::setmaxnreg_inc<kMathRegs>();
       const uint32_t g = warp_id / kMathWarps;
       math_warps(params, smem.g[g], smem.g[0], tmem_base + g * kGroupCols, warp_id % kMathWarps, lane_id, g);
       ptx::bar_sync(kNumGroups + 1, (kNumMathWarpsAll + kNumGroups) * 32);
@@ -480,7 +485,7 @@ struct Fp4IndexerImpl {
     producer.peer = peer;
     if (produce) producer.publish_to(params, gs, 0, lane_id, num_blocks);
     const auto load_q = [&](uint32_t block_idx) {
-      ptx::mbar_wait_parity_suspend(&gs.empty_q[q_ring.stage], q_ring.phase ^ 1);
+      ptx::mbar_wait_parity(&gs.empty_q[q_ring.stage], q_ring.phase ^ 1);
       const auto q_stage = q_ring.stage;
       const auto bar = &gs.full_q[q_stage];
       // Q scales into the UTCCP layout: column n = row * heads + head sits at word (n % 32) * 4 + n / 32
@@ -517,7 +522,7 @@ struct Fp4IndexerImpl {
         if (lane_id == 0) ptx::mbar_arrive(&gs.sched_empty[k % kSchedDepth]);
       }
       for (uint32_t t = 0; t < plan.num_samples; ++t) {
-        ptx::mbar_wait_parity_suspend(&gs.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
+        ptx::mbar_wait_parity(&gs.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
         const auto stage = kv_ring.stage;
         const auto bar = &gs.full_kv[stage];
         // tile row r = 32 j + lane: its scale at word (r % 32) * 4 + r / 32
@@ -544,7 +549,7 @@ struct Fp4IndexerImpl {
         kv_ring.advance();
       }
       for (uint32_t t = 0; t < plan.num_tiles; ++t) {
-        ptx::mbar_wait_parity_suspend(&gs.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
+        ptx::mbar_wait_parity(&gs.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
         const auto stage = kv_ring.stage;
         const auto bar = &gs.full_kv[stage];
         const uint32_t key0 = plan.kv_base + t * kTileKeys;
@@ -585,7 +590,7 @@ struct Fp4IndexerImpl {
     for (uint32_t k = 0, block_idx = take_block(gs, 0, lane_id, plan); block_idx != kSchedEnd;
          block_idx = take_block(gs, ++k, lane_id, plan)) {
       const uint32_t q_stage = q_ring.stage;
-      ptx::mbar_wait_parity_suspend(&gs.full_q[q_stage], q_ring.phase);
+      ptx::mbar_wait_parity(&gs.full_q[q_stage], q_ring.phase);
       const uint32_t num_tiles = plan.num_samples + plan.num_tiles;
       if (num_tiles == 0) {
         __syncwarp();
@@ -604,7 +609,7 @@ struct Fp4IndexerImpl {
       const auto b_1 = b_0.advance_bytes(32);
       for (uint32_t t = 0; t < num_tiles; ++t) {
         const uint32_t stage = kv_ring.stage;
-        ptx::mbar_wait_parity_suspend(&gs.full_kv[stage], kv_ring.phase);
+        ptx::mbar_wait_parity(&gs.full_kv[stage], kv_ring.phase);
         tcgen05::fence_after_thread_sync();
         ptx::fence_proxy_async_shared();
         const uint32_t taddr_sfa = tmem + kSfKvCol + stage * 4;
@@ -612,7 +617,7 @@ struct Fp4IndexerImpl {
           tcgen05::cp_32x128b_warpx4(taddr_sfa, tcgen05::make_desc_sf_chunk(gs.sf_kv[stage]).bits);
         }
         __syncwarp();
-        ptx::mbar_wait_parity_suspend(&gs.empty_tmem, tmem_phase ^ 1);
+        ptx::mbar_wait_parity(&gs.empty_tmem, tmem_phase ^ 1);
         tcgen05::fence_after_thread_sync();
         if (warp::elect_one_lane()) {
           const auto a_0 = a_desc_0.advance_bytes(stage * kTileBytes);
@@ -662,7 +667,7 @@ struct Fp4IndexerImpl {
     for (uint32_t k = 0, block_idx = take_block(gs, 0, lane_id, plan); block_idx != kSchedEnd;
          block_idx = take_block(gs, ++k, lane_id, plan)) {
       const uint32_t q_stage = k % kNumQStages, q_phase = (k / kNumQStages) & 1u;
-      ptx::mbar_wait_parity_suspend(&gs.full_q[q_stage], q_phase);
+      ptx::mbar_wait_parity(&gs.full_q[q_stage], q_phase);
       bf16x2_t w[kRowsPerWG][kNumHeads / 2];
 #pragma unroll
       for (uint32_t i = 0; i < kRowsPerWG; ++i) {
@@ -687,7 +692,7 @@ struct Fp4IndexerImpl {
       const uint32_t bank = (kSplit ? 4 * g : 0u) + mw % 4;
       GroupSmem& gc = kSplit ? gs0 : gs;  // the block's row counters
       const uint32_t bank_off = row_a * kCap + bank * kBankCap;
-      const uint32_t lt = opaque(lanemask_lt(), lane_id);
+      const uint32_t lt = opaque(ptx::lanemask_lt(), lane_id);
       // per row the base of my bank, fixed for the block
       int32_t* ibase[kRowsPerWG];
       uint16_t* sbase[kRowsPerWG];
@@ -727,9 +732,9 @@ struct Fp4IndexerImpl {
         constexpr Emit kEm = decltype(emit_t)::value;
         constexpr int kPh = decltype(ph_t)::value;
         if constexpr (kPh < 0) {
-          ptx::mbar_wait_parity_suspend(&gs.full_tmem, tmem_phase);
+          ptx::mbar_wait_parity(&gs.full_tmem, tmem_phase);
         } else {
-          ptx::mbar_wait_parity_suspend<kPh>(&gs.full_tmem);
+          ptx::mbar_wait_parity(&gs.full_tmem, static_cast<uint32_t>(kPh));
         }
         tmem_phase ^= 1;
         tcgen05::fence_after_thread_sync();
@@ -751,12 +756,11 @@ struct Fp4IndexerImpl {
           for (uint32_t i = 0; i < kRowsPerWG; ++i) {
 #pragma unroll
             for (uint32_t p = 0; p < kNumHeads / 2; ++p) {
-              a2[i][p] = cvt_relu_bf16x2_f32(make_float2(acc[i * kNumHeads + 2 * p], acc[i * kNumHeads + 2 * p + 1]));
+              a2[i][p] =
+                  ptx::cvt_relu_bf16x2_f32(make_float2(acc[i * kNumHeads + 2 * p], acc[i * kNumHeads + 2 * p + 1]));
             }
           }
-          asm("and.b32 %0, %1, %2;"
-              : "=r"(z)
-              : "r"(*reinterpret_cast<const uint32_t*>(&a2[kRowsPerWG - 1][kNumHeads / 2 - 1])), "r"(params.zero));
+          z = ptx::and_b32(*reinterpret_cast<const uint32_t*>(&a2[kRowsPerWG - 1][kNumHeads / 2 - 1]), params.zero);
         }
 #pragma unroll
         for (uint32_t i = 0; i < kRowsPerWG; ++i) {
@@ -775,8 +779,8 @@ struct Fp4IndexerImpl {
           } else {
 #pragma unroll
             for (uint32_t p = 0; p < kNumHeads / 2; p += 2) {
-              const auto a_0 = cvt_relu_bf16x2_f32(make_float2(score[2 * p + 0], score[2 * p + 1]));
-              const auto a_1 = cvt_relu_bf16x2_f32(make_float2(score[2 * p + 2], score[2 * p + 3]));
+              const auto a_0 = ptx::cvt_relu_bf16x2_f32(make_float2(score[2 * p + 0], score[2 * p + 1]));
+              const auto a_1 = ptx::cvt_relu_bf16x2_f32(make_float2(score[2 * p + 2], score[2 * p + 3]));
               sum_0 = __hfma2(a_0, w[i][p + 0], sum_0);
               sum_1 = __hfma2(a_1, w[i][p + 1], sum_1);
             }
@@ -801,7 +805,7 @@ struct Fp4IndexerImpl {
 #pragma unroll
             for (uint32_t i = 0; i < kRowsPerWG; ++i) {
               const uint32_t slot = key - start[i];
-              st_global_u16_if(slot < len[i], params.cand_scores + (row_a * kCap + slot) + i * kCap, bits[i]);
+              ptx::st_global_u16_if(slot < len[i], params.cand_scores + (row_a * kCap + slot) + i * kCap, bits[i]);
             }
           } else {
             bool pass[kRowsPerWG];
@@ -835,10 +839,10 @@ struct Fp4IndexerImpl {
                   const bool st = pass[i] && slot < kBankCap;
                   const uint64_t ia = reinterpret_cast<uint64_t>(ibase[i]) + static_cast<uint64_t>(slot << 2);
                   if constexpr (kEm == Emit::PACKED) {
-                    st_global_if(st, reinterpret_cast<void*>(ia), __byte_perm(rel[i], bits[i], 0x7610));
+                    ptx::st_global_if(st, reinterpret_cast<void*>(ia), __byte_perm(rel[i], bits[i], 0x7610));
                   } else {
-                    st_global_if(st, reinterpret_cast<void*>(ia), rel[i]);
-                    st_global_u16_if(st, sbase[i] + slot, bits[i]);
+                    ptx::st_global_if(st, reinterpret_cast<void*>(ia), rel[i]);
+                    ptx::st_global_u16_if(st, sbase[i] + slot, bits[i]);
                   }
                   cnt[i] += __popc(m[i]);
                 }
@@ -1121,7 +1125,7 @@ struct Fp4IndexerH32Impl {
   using Ring = typename Base::template Ring<kNumStages>;
 
   SGL_DEVICE static uint32_t sched_peek(Smem& smem, uint32_t k) {
-    ptx::mbar_wait_parity_suspend(&smem.sched_full[k % kSchedDepth], (k / kSchedDepth) & 1u);
+    ptx::mbar_wait_parity(&smem.sched_full[k % kSchedDepth], (k / kSchedDepth) & 1u);
     return smem.sched_ids[k % kSchedDepth];
   }
   SGL_DEVICE static uint32_t take_block(Smem& smem, uint32_t k, uint32_t lane_id, BlockPlan& plan) {
@@ -1143,7 +1147,7 @@ struct Fp4IndexerH32Impl {
   }
 
   SGL_DEVICE static void run(const Fp4IndexerParams& params, Smem& smem) {
-    const uint32_t warp_id = __shfl_sync(warp::kFullMask, threadIdx.x / kWarpThreads, 0);
+    const uint32_t warp_id = warp::broadcast(threadIdx.x / kWarpThreads, 0);
     const uint32_t lane_id = warp::get_lane_id();
     const uint32_t num_blocks = div_ceil(params.num_rows, BLOCK_Q);
 
@@ -1186,15 +1190,21 @@ struct Fp4IndexerH32Impl {
     tcgen05::fence_after_thread_sync();
     const uint32_t tmem_base = smem.tmem_base;
 
+    enum Role {
+      WARP_TMA = kMathWarps,
+      WARP_UTCCP = kMathWarps + 1,
+      WARP_MMA = kMathWarps + 2,
+      WARP_SF_TMA = kMathWarps + 3,
+    };
     if (warp_id >= kMathWarps) {
-      setmaxnreg_dec<kLowRegs>();
-      if (warp_id == kMathWarps) {
+      ptx::setmaxnreg_dec<kLowRegs>();
+      if (warp_id == WARP_TMA) {
         tma_warp(params, smem, lane_id, num_blocks);
-      } else if (warp_id == kMathWarps + 1) {
+      } else if (warp_id == WARP_UTCCP) {
         utccp_warp(smem, tmem_base, lane_id);
         tcgen05::fence_before_thread_sync();
         ptx::bar_arrive(2, (kMathWarps + 2) * 32);
-      } else if (warp_id == kMathWarps + 2) {
+      } else if (warp_id == WARP_MMA) {
         mma_warp(smem, tmem_base, lane_id);
         tcgen05::fence_before_thread_sync();
         ptx::bar_arrive(2, (kMathWarps + 2) * 32);
@@ -1202,7 +1212,7 @@ struct Fp4IndexerH32Impl {
         sf_tma_warp(params, smem, lane_id);
       }
     } else {
-      setmaxnreg_inc<kMathRegs>();
+      ptx::setmaxnreg_inc<kMathRegs>();
       math_warps(params, smem, tmem_base, warp_id, lane_id);
       ptx::bar_sync(2, (kMathWarps + 2) * 32);
       if (warp_id == 0) {
@@ -1223,7 +1233,7 @@ struct Fp4IndexerH32Impl {
     const auto publish_to = [&](uint32_t j) {
       for (; !ended && published <= j; ++published) {
         const uint32_t s = published % kSchedDepth;
-        ptx::mbar_wait_parity_suspend(&smem.sched_empty[s], ((published / kSchedDepth) & 1u) ^ 1u);
+        ptx::mbar_wait_parity(&smem.sched_empty[s], ((published / kSchedDepth) & 1u) ^ 1u);
         uint32_t b = kSchedEnd;
         if (lane_id == 0) {
           const uint32_t i = published == 0 && unit < num_blocks ? unit : num_units + atomicAdd(params.sched, 1u);
@@ -1234,11 +1244,11 @@ struct Fp4IndexerH32Impl {
           smem.sched_ids[s] = b;
           ptx::mbar_arrive(&smem.sched_full[s]);
         }
-        ended = __shfl_sync(warp::kFullMask, b, 0) == kSchedEnd;
+        ended = warp::broadcast(b, 0) == kSchedEnd;
       }
     };
     const auto load_q = [&](uint32_t block_idx) {
-      ptx::mbar_wait_parity_suspend(&smem.empty_q[q_ring.stage], q_ring.phase ^ 1);
+      ptx::mbar_wait_parity(&smem.empty_q[q_ring.stage], q_ring.phase ^ 1);
       const uint32_t q_stage = q_ring.stage;
       __syncwarp();
       if (warp::elect_one_lane()) {
@@ -1266,7 +1276,7 @@ struct Fp4IndexerH32Impl {
       const BlockPlan plan = smem.sched_plans[k % kSchedDepth];
       for (uint32_t t0 = 0; t0 < plan.num_samples; t0 += kNumTmemStages) {
         const uint32_t cnt = min(kNumTmemStages, plan.num_samples - t0);
-        ptx::mbar_wait_parity_suspend(&smem.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
+        ptx::mbar_wait_parity(&smem.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
         const uint32_t stage = kv_ring.stage;
         __syncwarp();
         if (warp::elect_one_lane()) {
@@ -1289,7 +1299,7 @@ struct Fp4IndexerH32Impl {
       const uint32_t full_splits = plan.num_tiles / kNumTmemStages;
       const uint32_t rem = plan.num_tiles % kNumTmemStages;
       for (uint32_t sp = 0; sp < full_splits; ++sp) {
-        ptx::mbar_wait_parity_suspend(&smem.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
+        ptx::mbar_wait_parity(&smem.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
         const uint32_t stage = kv_ring.stage;
         __syncwarp();
         if (warp::elect_one_lane()) {
@@ -1307,7 +1317,7 @@ struct Fp4IndexerH32Impl {
         if (sp == 0) prepare_next(k);
       }
       if (rem > 0) {
-        ptx::mbar_wait_parity_suspend(&smem.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
+        ptx::mbar_wait_parity(&smem.empty_kv[kv_ring.stage], kv_ring.phase ^ 1);
         const uint32_t stage = kv_ring.stage;
         __syncwarp();
         if (warp::elect_one_lane()) {
@@ -1338,7 +1348,7 @@ struct Fp4IndexerH32Impl {
     for (uint32_t k = 0, block_idx = take_block(smem, 0, lane_id, plan); block_idx != kSchedEnd;
          block_idx = take_block(smem, ++k, lane_id, plan)) {
       const uint32_t q_stage = q_ring.stage;
-      ptx::mbar_wait_parity_suspend(&smem.empty_q[q_stage], q_ring.phase ^ 1);
+      ptx::mbar_wait_parity(&smem.empty_q[q_stage], q_ring.phase ^ 1);
       const auto q_bar = &smem.full_sf_q[q_stage];
 #pragma unroll
       for (uint32_t j = 0; j < 4; ++j) {
@@ -1354,7 +1364,7 @@ struct Fp4IndexerH32Impl {
       for (uint32_t t0 = 0; t0 < plan.num_samples; t0 += kNumTmemStages) {
         const uint32_t cnt = min(kNumTmemStages, plan.num_samples - t0);
         const uint32_t stage = kv_ring.stage;
-        ptx::mbar_wait_parity_suspend(&smem.empty_kv[stage], kv_ring.phase ^ 1);
+        ptx::mbar_wait_parity(&smem.empty_kv[stage], kv_ring.phase ^ 1);
         const auto bar = &smem.full_sf_kv[stage];
         for (uint32_t s = 0; s < cnt; ++s) {
 #pragma unroll
@@ -1374,7 +1384,7 @@ struct Fp4IndexerH32Impl {
       const uint32_t rem = plan.num_tiles % kNumTmemStages;
       for (uint32_t sp = 0; sp < full_splits; ++sp) {
         const uint32_t stage = kv_ring.stage;
-        ptx::mbar_wait_parity_suspend(&smem.empty_kv[stage], kv_ring.phase ^ 1);
+        ptx::mbar_wait_parity(&smem.empty_kv[stage], kv_ring.phase ^ 1);
         __syncwarp();
         if (warp::elect_one_lane()) {
           const auto bar = &smem.full_sf_kv[stage];
@@ -1395,7 +1405,7 @@ struct Fp4IndexerH32Impl {
       }
       if (rem > 0) {
         const uint32_t stage = kv_ring.stage;
-        ptx::mbar_wait_parity_suspend(&smem.empty_kv[stage], kv_ring.phase ^ 1);
+        ptx::mbar_wait_parity(&smem.empty_kv[stage], kv_ring.phase ^ 1);
         __syncwarp();
         if (warp::elect_one_lane()) {
           const auto bar = &smem.full_sf_kv[stage];
@@ -1420,19 +1430,19 @@ struct Fp4IndexerH32Impl {
     Ring<kNumQStages> q_ring;
     Ring<kNumKVStages> kv_ring;
     const auto transpose_128 = [&](uint32_t* ptr) {
-      uint32_t v[4];
+      AlignedVector<uint32_t, 4> v;
 #pragma unroll
       for (uint32_t i = 0; i < 4; ++i) {
         v[i] = ptr[i * 32 + lane_id];
       }
       __syncwarp();
-      reinterpret_cast<uint4*>(ptr)[lane_id] = make_uint4(v[0], v[1], v[2], v[3]);
+      v.store(ptr, lane_id);
     };
     BlockPlan plan;
     for (uint32_t k = 0, block_idx = take_block(smem, 0, lane_id, plan); block_idx != kSchedEnd;
          block_idx = take_block(smem, ++k, lane_id, plan)) {
       const uint32_t q_stage = q_ring.stage;
-      ptx::mbar_wait_parity_suspend(&smem.full_sf_q[q_stage], q_ring.phase);
+      ptx::mbar_wait_parity(&smem.full_sf_q[q_stage], q_ring.phase);
       tcgen05::fence_after_thread_sync();
       ptx::fence_proxy_async_shared();
       __syncwarp();
@@ -1450,7 +1460,7 @@ struct Fp4IndexerH32Impl {
       for (uint32_t t0 = 0; t0 < plan.num_samples; t0 += kNumTmemStages) {
         const uint32_t cnt = min(kNumTmemStages, plan.num_samples - t0);
         const uint32_t stage = kv_ring.stage;
-        ptx::mbar_wait_parity_suspend(&smem.full_sf_kv[stage], kv_ring.phase);
+        ptx::mbar_wait_parity(&smem.full_sf_kv[stage], kv_ring.phase);
         tcgen05::fence_after_thread_sync();
         ptx::fence_proxy_async_shared();
         __syncwarp();
@@ -1469,7 +1479,7 @@ struct Fp4IndexerH32Impl {
       const uint32_t rem = plan.num_tiles % kNumTmemStages;
       for (uint32_t sp = 0; sp < full_splits; ++sp) {
         const uint32_t stage = kv_ring.stage;
-        ptx::mbar_wait_parity_suspend(&smem.full_sf_kv[stage], kv_ring.phase);
+        ptx::mbar_wait_parity(&smem.full_sf_kv[stage], kv_ring.phase);
         tcgen05::fence_after_thread_sync();
 #pragma unroll
         for (uint32_t s = 0; s < kNumTmemStages; ++s) {
@@ -1491,7 +1501,7 @@ struct Fp4IndexerH32Impl {
       }
       if (rem > 0) {
         const uint32_t stage = kv_ring.stage;
-        ptx::mbar_wait_parity_suspend(&smem.full_sf_kv[stage], kv_ring.phase);
+        ptx::mbar_wait_parity(&smem.full_sf_kv[stage], kv_ring.phase);
         tcgen05::fence_after_thread_sync();
         for (uint32_t s = 0; s < rem; ++s) {
           transpose_128(smem.sf_kv[stage][s]);
@@ -1524,7 +1534,7 @@ struct Fp4IndexerH32Impl {
     for (uint32_t k = 0, block_idx = take_block(smem, 0, lane_id, plan); block_idx != kSchedEnd;
          block_idx = take_block(smem, ++k, lane_id, plan)) {
       const uint32_t q_stage = q_ring.stage;
-      ptx::mbar_wait_parity_suspend(&smem.full_q[q_stage], q_ring.phase);
+      ptx::mbar_wait_parity(&smem.full_q[q_stage], q_ring.phase);
       const uint32_t num_total = plan.num_samples + plan.num_tiles;
       if (num_total == 0) {
         __syncwarp();
@@ -1539,11 +1549,11 @@ struct Fp4IndexerH32Impl {
 
       const auto run_split_cnt = [&](uint32_t cnt) {
         const uint32_t stage = kv_ring.stage;
-        ptx::mbar_wait_parity_suspend(&smem.full_kv[stage], kv_ring.phase);
+        ptx::mbar_wait_parity(&smem.full_kv[stage], kv_ring.phase);
         const uint32_t taddr_sfa0 = tmem_base + kSfKvCol + stage * (4 * kNumTmemStages);
         const auto a_stage = a_desc_0.advance_bytes(stage * kNumTmemStages * kTileBytes);
         for (uint32_t s = 0; s < cnt; ++s) {
-          ptx::mbar_wait_parity_suspend(&smem.empty_tmem[s], tmem_phase[s] ^ 1);
+          ptx::mbar_wait_parity(&smem.empty_tmem[s], tmem_phase[s] ^ 1);
           tcgen05::fence_after_thread_sync();
           if (warp::elect_one_lane()) {
             const auto a_0 = a_stage.advance_bytes(s * kTileBytes);
@@ -1568,12 +1578,12 @@ struct Fp4IndexerH32Impl {
 #pragma unroll 1
       for (uint32_t sp = 0; sp < full_splits; ++sp) {
         const uint32_t stage = kv_ring.stage;
-        ptx::mbar_wait_parity_suspend(&smem.full_kv[stage], kv_ring.phase);
+        ptx::mbar_wait_parity(&smem.full_kv[stage], kv_ring.phase);
         const uint32_t taddr_sfa0 = tmem_base + kSfKvCol + stage * (4 * kNumTmemStages);
         const auto a_stage = a_desc_0.advance_bytes(stage * kNumTmemStages * kTileBytes);
 #pragma unroll
         for (uint32_t s = 0; s < kNumTmemStages; ++s) {
-          ptx::mbar_wait_parity_suspend(&smem.empty_tmem[s], tmem_phase[s] ^ 1);
+          ptx::mbar_wait_parity(&smem.empty_tmem[s], tmem_phase[s] ^ 1);
           tcgen05::fence_after_thread_sync();
           if (warp::elect_one_lane()) {
             const auto a_0 = a_stage.advance_bytes(s * kTileBytes);
@@ -1689,7 +1699,7 @@ struct Fp4IndexerH32Impl {
     for (uint32_t k = 0, block_idx = take_block(smem, 0, lane_id, plan); block_idx != kSchedEnd;
          block_idx = take_block(smem, ++k, lane_id, plan)) {
       const uint32_t q_stage = k % kNumQStages, q_phase = (k / kNumQStages) & 1u;
-      ptx::mbar_wait_parity_suspend(&smem.full_q[q_stage], q_phase);
+      ptx::mbar_wait_parity(&smem.full_q[q_stage], q_phase);
       bf16x2_t w[BLOCK_Q][kNumHeads / 2];
 #pragma unroll
       for (uint32_t i = 0; i < BLOCK_Q; ++i) {
@@ -1711,7 +1721,7 @@ struct Fp4IndexerH32Impl {
       const uint32_t par = k & 1u;
       const uint32_t row0 = block_idx * BLOCK_Q;
       const uint32_t bank_off = row0 * kCap + bank * kBankCap;
-      const uint32_t lt = opaque(lanemask_lt(), lane_id);
+      const uint32_t lt = opaque(ptx::lanemask_lt(), lane_id);
       uint32_t taddr_b = taddr;
       asm("" : "+r"(taddr_b));
       const bool leader = opaque(lane_id, lane_id) == 0;
@@ -1740,10 +1750,10 @@ struct Fp4IndexerH32Impl {
             const uint32_t sc = ((i < 2 ? buf_sc01 : buf_sc23) >> (16 * (i & 1u))) & 0xFFFFu;
             const uint64_t off = static_cast<uint64_t>(bank_off + i * kCap) + slot;
             if constexpr (kEm == Emit::PACKED) {
-              st_global_if(st, params.cand_indices + off, (sc << 16) | (rel & 0xFFFFu));
+              ptx::st_global_if(st, params.cand_indices + off, (sc << 16) | (rel & 0xFFFFu));
             } else {
-              st_global_if(st, params.cand_indices + off, rel);
-              st_global_u16_if(st, params.cand_scores + off, sc);
+              ptx::st_global_if(st, params.cand_indices + off, rel);
+              ptx::st_global_u16_if(st, params.cand_scores + off, sc);
             }
           }
         }
@@ -1756,9 +1766,9 @@ struct Fp4IndexerH32Impl {
         constexpr Emit kEm = decltype(emit_t)::value;
         constexpr int kPh = decltype(ph_t)::value;
         if constexpr (kPh < 0) {
-          ptx::mbar_wait_parity_suspend(full_tmem_bar, tmem_phase);
+          ptx::mbar_wait_parity(full_tmem_bar, tmem_phase);
         } else {
-          ptx::mbar_wait_parity_suspend<kPh>(full_tmem_bar);
+          ptx::mbar_wait_parity(full_tmem_bar, static_cast<uint32_t>(kPh));
         }
         tmem_phase ^= 1;
         tcgen05::fence_after_thread_sync();
@@ -1779,8 +1789,8 @@ struct Fp4IndexerH32Impl {
           for (uint32_t h = 0; h < 16; h += 4) {
 #pragma unroll
             for (uint32_t i = 0; i < BLOCK_Q; ++i) {
-              const auto a0 = cvt_relu_bf16x2_f32(make_float2(x[i][h + 0], x[i][h + 1]));
-              const auto a1 = cvt_relu_bf16x2_f32(make_float2(x[i][h + 2], x[i][h + 3]));
+              const auto a0 = ptx::cvt_relu_bf16x2_f32(make_float2(x[i][h + 0], x[i][h + 1]));
+              const auto a1 = ptx::cvt_relu_bf16x2_f32(make_float2(x[i][h + 2], x[i][h + 3]));
               s0[i] = __hfma2(a0, w[i][h / 2 + 0], s0[i]);
               s1[i] = __hfma2(a1, w[i][h / 2 + 1], s1[i]);
             }
@@ -1796,8 +1806,8 @@ struct Fp4IndexerH32Impl {
           }
 #pragma unroll
           for (uint32_t h = 0; h < 16; h += 4) {
-            const auto a0 = cvt_relu_bf16x2_f32(make_float2(x[0][h + 0], x[0][h + 1]));
-            const auto a1 = cvt_relu_bf16x2_f32(make_float2(x[0][h + 2], x[0][h + 3]));
+            const auto a0 = ptx::cvt_relu_bf16x2_f32(make_float2(x[0][h + 0], x[0][h + 1]));
+            const auto a1 = ptx::cvt_relu_bf16x2_f32(make_float2(x[0][h + 2], x[0][h + 3]));
             s0[0] = __hfma2(a0, w[0][8 + h / 2 + 0], s0[0]);
             s1[0] = __hfma2(a1, w[0][8 + h / 2 + 1], s1[0]);
           }
@@ -1808,8 +1818,8 @@ struct Fp4IndexerH32Impl {
           for (uint32_t h = 0; h < 16; h += 4) {
 #pragma unroll
             for (uint32_t i = 1; i < BLOCK_Q; ++i) {
-              const auto a0 = cvt_relu_bf16x2_f32(make_float2(x[i][h + 0], x[i][h + 1]));
-              const auto a1 = cvt_relu_bf16x2_f32(make_float2(x[i][h + 2], x[i][h + 3]));
+              const auto a0 = ptx::cvt_relu_bf16x2_f32(make_float2(x[i][h + 0], x[i][h + 1]));
+              const auto a1 = ptx::cvt_relu_bf16x2_f32(make_float2(x[i][h + 2], x[i][h + 3]));
               s0[i] = __hfma2(a0, w[i][8 + h / 2 + 0], s0[i]);
               s1[i] = __hfma2(a1, w[i][8 + h / 2 + 1], s1[i]);
             }
@@ -1839,13 +1849,13 @@ struct Fp4IndexerH32Impl {
 #pragma unroll
           for (uint32_t i = 0; i < BLOCK_Q; ++i) {
             const uint32_t slot = kv_key - start[i];
-            st_global_u16_if(slot < len[i], params.cand_scores + (row0 * kCap + slot) + i * kCap, bits[i]);
+            ptx::st_global_u16_if(slot < len[i], params.cand_scores + (row0 * kCap + slot) + i * kCap, bits[i]);
           }
         } else {
           const uint32_t p01 = __byte_perm(bits[0], bits[1], 0x5410);
           const uint32_t p23 = __byte_perm(bits[2], bits[3], 0x5410);
-          uint32_t m01 = bf16x2_ge_mask(p01, thr_pair[0]);
-          uint32_t m23 = bf16x2_ge_mask(p23, thr_pair[1]);
+          uint32_t m01 = ptx::set_ge_bf16x2(p01, thr_pair[0]);
+          uint32_t m23 = ptx::set_ge_bf16x2(p23, thr_pair[1]);
           if constexpr (kKind == Kind::BOUND) {
             const uint32_t kv_key = plan.kv_base + (t << 7) + tile_pos;
             const uint32_t b01 =
@@ -2047,7 +2057,7 @@ struct Fp4IndexerKernel {
     auto N = SymbolicSize{"keys"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLCUDA>();
-    TensorMatcher({R, kNumHeads, Impl::kKeyBytes})
+    TensorMatcher({R, kNumHeads, Impl::kKeyBytes})  //
         .with_dtype<int8_t>()
         .with_device(device_)
         .ensure_alignment(16)
@@ -2072,7 +2082,7 @@ struct Fp4IndexerKernel {
         .with_device(device_)
         .ensure_alignment(16)
         .verify(weights);
-    TensorMatcher({R})
+    TensorMatcher({R})  //
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(ks)

@@ -51,6 +51,41 @@
 
 namespace sglang {
 
+namespace device::ptx {
+
+SGL_DEVICE uint32_t sub_rn_bf16x2(uint32_t a, uint32_t b) {
+  uint32_t d;
+  asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+  return d;
+}
+
+SGL_DEVICE uint32_t max_u16x2(uint32_t a, uint32_t b) {
+  uint32_t d;
+  asm("max.u16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+  return d;
+}
+
+SGL_DEVICE uint32_t min_u16x2(uint32_t a, uint32_t b) {
+  uint32_t d;
+  asm("min.u16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+  return d;
+}
+
+SGL_DEVICE uint32_t cvt_rzi_sat_u32_f32(float x) {
+  uint32_t d;
+  asm("cvt.rzi.sat.u32.f32 %0, %1;" : "=r"(d) : "f"(x));
+  return d;
+}
+
+// Per-half 0xFFFF / 0x0000 mask of `a >= b` on packed bf16x2.
+SGL_DEVICE uint32_t set_ge_bf16x2(uint32_t a, uint32_t b) {
+  uint32_t d;
+  asm("set.ge.u32.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+  return d;
+}
+
+}  // namespace device::ptx
+
 struct TopKCandidatesBF16Params {
   const uint32_t* __restrict__ scores;  // [rows, cap] bf16, viewed as packed pairs
   const int32_t* __restrict__ indices;  // [rows, cap]
@@ -82,9 +117,9 @@ struct TopKCandidatesBF16Impl {
   static constexpr uint32_t kGroups = kStageElems / kVecElems / kBlockSize;  // vectors per thread per stage
   static constexpr uint32_t kElemsPerThread = kGroups * kVecElems;           // per stage
   // bins: (bf16 bits of y) >> kBinShift, i.e. exponent and 7 - kBinShift mantissa bits, minus the
-  // window base 2^-16; 32 octaves. 1024 bins for k <= 1024 (the smaller histogram is what fits 7
-  // CTAs per SM there; measured 7-11% faster than 2048 bins at 6); 2048 for k = 2048, whose
-  // 8 KB of selected ids hold it at 6 CTAs anyway and whose bf16 rows have wide ties
+  // window base 2^-16; 32 octaves. 1024 bins for k <= 1024 (the smaller histogram fits 7 CTAs per
+  // SM); 2048 for k = 2048, whose 8 KB of selected ids hold it at 6 CTAs anyway and whose bf16
+  // rows have wide ties.
   static constexpr uint32_t kBinShift = kTopK == 2048 ? 1 : 2;
   static constexpr uint32_t kNumBins = 32u << (7 - kBinShift);
   static constexpr uint32_t kBinBase = (127 - 16) << (7 - kBinShift);
@@ -273,9 +308,7 @@ struct TopKCandidatesBF16Impl {
   // y = score - T for the two bf16 of `w`, as bf16x2 bits (>= 0 by the slab contract; -0 when
   // score = -0 and T = +0).
   SGL_DEVICE uint32_t y_of(uint32_t w) const {
-    uint32_t y;
-    asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(y) : "r"(w), "r"(thr_x2));
-    return y;
+    return device::ptx::sub_rn_bf16x2(w, thr_x2);
   }
 
   // The two bins of a bf16x2 y, packed u16x2: (bits >> kBinShift) clamped to the window (masking
@@ -283,24 +316,15 @@ struct TopKCandidatesBF16Impl {
   // the top bin.
   SGL_DEVICE static uint32_t bins_of(uint32_t y) {
     constexpr uint32_t kLo = kBinBase << 16 | kBinBase, kHi = (kBinBase + kNumBins - 1) * 0x10001u;
-    uint32_t b = (y >> kBinShift) & ((0x7FFFu >> kBinShift) * 0x10001u);
-    asm("max.u16x2 %0, %0, %1;\n\tmin.u16x2 %0, %0, %2;" : "+r"(b) : "r"(kLo), "r"(kHi));
-    return b - kLo;  // no borrow between the halves: both are >= the base
+    const uint32_t b = (y >> kBinShift) & ((0x7FFFu >> kBinShift) * 0x10001u);
+    return device::ptx::min_u16x2(device::ptx::max_u16x2(b, kLo), kHi) - kLo;  // no borrow between halves
   }
 
   // T = -inf rows: the two linear bins of a bf16x2 score over the row's [min, max], packed u16x2.
   SGL_DEVICE uint32_t lin_bins(uint32_t w) const {
-    uint32_t lo, hi;
-    asm("cvt.rzi.sat.u32.f32 %0, %1;" : "=r"(lo) : "f"(fmaf(__uint_as_float(w << 16), lin_scale, lin_bias)));
-    asm("cvt.rzi.sat.u32.f32 %0, %1;" : "=r"(hi) : "f"(fmaf(__uint_as_float(w & 0xFFFF0000u), lin_scale, lin_bias)));
+    const uint32_t lo = device::ptx::cvt_rzi_sat_u32_f32(fmaf(__uint_as_float(w << 16), lin_scale, lin_bias));
+    const uint32_t hi = device::ptx::cvt_rzi_sat_u32_f32(fmaf(__uint_as_float(w & 0xFFFF0000u), lin_scale, lin_bias));
     return min(lo, kNumBins - 1) | min(hi, kNumBins - 1) << 16;
-  }
-
-  // Per-half 0xFFFF / 0x0000 mask of `a >= b` on packed bf16x2.
-  SGL_DEVICE static uint32_t set_ge_bf16x2(uint32_t a, uint32_t b) {
-    uint32_t d;
-    asm("set.ge.u32.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
-    return d;
   }
 
   // One hit bit per element of an 8-wide vector from its four per-half masks.
@@ -398,15 +422,15 @@ struct TopKCandidatesBF16Impl {
           y[w] = y_of(v[w]);
         }
         gt = pack_hits8(
-            set_ge_bf16x2(y[0], hi_x2),
-            set_ge_bf16x2(y[1], hi_x2),
-            set_ge_bf16x2(y[2], hi_x2),
-            set_ge_bf16x2(y[3], hi_x2));
+            device::ptx::set_ge_bf16x2(y[0], hi_x2),
+            device::ptx::set_ge_bf16x2(y[1], hi_x2),
+            device::ptx::set_ge_bf16x2(y[2], hi_x2),
+            device::ptx::set_ge_bf16x2(y[3], hi_x2));
         ge = pack_hits8(
-            set_ge_bf16x2(y[0], lo_x2),
-            set_ge_bf16x2(y[1], lo_x2),
-            set_ge_bf16x2(y[2], lo_x2),
-            set_ge_bf16x2(y[3], lo_x2));
+            device::ptx::set_ge_bf16x2(y[0], lo_x2),
+            device::ptx::set_ge_bf16x2(y[1], lo_x2),
+            device::ptx::set_ge_bf16x2(y[2], lo_x2),
+            device::ptx::set_ge_bf16x2(y[3], lo_x2));
       }
       const uint32_t valid = (1u << min(n_s - pos, kVecElems)) - 1;
       gt_mask |= (gt & valid) << (kVecElems * g);
@@ -517,15 +541,15 @@ struct TopKCandidatesBF16Impl {
         y[w] = y_of(v[w]);
       }
       const uint32_t gt = pack_hits8(
-          set_ge_bf16x2(y[0], hi_x2),
-          set_ge_bf16x2(y[1], hi_x2),
-          set_ge_bf16x2(y[2], hi_x2),
-          set_ge_bf16x2(y[3], hi_x2));
+          device::ptx::set_ge_bf16x2(y[0], hi_x2),
+          device::ptx::set_ge_bf16x2(y[1], hi_x2),
+          device::ptx::set_ge_bf16x2(y[2], hi_x2),
+          device::ptx::set_ge_bf16x2(y[3], hi_x2));
       const uint32_t ge = pack_hits8(
-          set_ge_bf16x2(y[0], lo_x2),
-          set_ge_bf16x2(y[1], lo_x2),
-          set_ge_bf16x2(y[2], lo_x2),
-          set_ge_bf16x2(y[3], lo_x2));
+          device::ptx::set_ge_bf16x2(y[0], lo_x2),
+          device::ptx::set_ge_bf16x2(y[1], lo_x2),
+          device::ptx::set_ge_bf16x2(y[2], lo_x2),
+          device::ptx::set_ge_bf16x2(y[3], lo_x2));
       const uint32_t valid = (1u << nv) - 1;
       gt_mask |= (gt & valid) << (kVecElems * g);
       ge_mask |= (ge & valid) << (kVecElems * g);
@@ -655,7 +679,7 @@ struct TopKCandidatesBF16Impl {
     // all partial sums are < 2^16 (one row), so two chunks scan in one word
     const uint32_t packed = local[0] | (kChunks > 1 ? local[kChunks - 1] << 16 : 0u);
     const uint32_t inc = topk_cands::suffix_sum(packed);  // lanes >= L
-    const uint32_t tot = __shfl_sync(device::warp::kFullMask, inc, 0);
+    const uint32_t tot = device::warp::broadcast(inc, 0);
     excl[0] = (inc - packed) & 0xFFFFu, total[0] = tot & 0xFFFFu;
     if constexpr (kChunks > 1) excl[1] = (inc - packed) >> 16, total[1] = tot >> 16;
     uint32_t warp_total = 0;
@@ -731,8 +755,8 @@ struct TopKCandidatesBF16Impl {
     const bool mine = tx < num;
     const uint32_t key = mine ? smem.sel.tie_key[tx] >> 16 : 0;  // the order key of the value
     const int32_t pos = mine ? static_cast<int32_t>(0xFFFFu - (smem.sel.tie_key[tx] & 0xFFFFu)) : 0;
-    const uint32_t warp_min = __reduce_min_sync(device::warp::kFullMask, mine ? key : 0xFFFFu);
-    const uint32_t warp_max = __reduce_max_sync(device::warp::kFullMask, key);
+    const uint32_t warp_min = device::warp::reduce_min(mine ? key : 0xFFFFu);
+    const uint32_t warp_max = device::warp::reduce_max(key);
     if (lane_id == 0) r.value_min[warp_id] = warp_min, r.value_max[warp_id] = warp_max;
     r.hist[0][tx] = 0;
     if (tx == 0) r.counter = 0, r.eq_counter = 0;
@@ -902,7 +926,7 @@ struct TopKCandidatesBF16Impl {
                 dst + b * kSpec12SlotCap, src + b * (params.cap / kSpec12Banks), 4 * kSpec12SlotCap, &smem.spec_bar);
           }
         } else if (layout == 2 && banks == kSpec12Banks && spec12_ok_wide(params)) {
-          // 12 x 256 bf16 = 6 KiB covers 98-99.5% of 12-bank rows in one prologue TMA copy
+          // 12 x 256 bf16 = 6 KiB covers the 12-bank slots in one prologue TMA copy
           const uint16_t* const src = reinterpret_cast<const uint16_t*>(params.scores + bx * params.scores_stride);
           uint16_t* const dst = const_cast<uint16_t*>(stg16());
           ptx::mbar_arrive_expect_tx(&smem.spec_bar, 2 * kSpec12Elems);
@@ -953,7 +977,7 @@ struct TopKCandidatesBF16Impl {
         // banked row: meta[0..7] = banks 0..7, meta[8] = spill, meta[9] = bank_cap, meta[10] = banks,
         // meta[11..14] = banks 8..11 when banks > 8. Lane s < kMaxBanks owns bank s; lane kMaxBanks owns spill.
         const uint32_t bank_cap = warp::broadcast(m, 9), banks = warp::broadcast(m, 10);
-        const uint32_t m_hi = __shfl_sync(warp::kFullMask, m, min(lane_id + 3u, 31u));
+        const uint32_t m_hi = warp::broadcast(m, min(lane_id + 3u, 31u));
         const uint32_t spill = warp::broadcast(m, 8);
         const uint32_t c = lane_id < 8            ? (lane_id < banks ? m : 0u)
                            : lane_id < kMaxBanks  ? (lane_id < banks ? m_hi : 0u)
@@ -1266,19 +1290,16 @@ struct TopKCandidatesBF16Kernel {
     using namespace host;
     auto R = SymbolicSize{"rows"};
     auto L = SymbolicSize{"cap"};
-    auto S = SymbolicSize{"scores_stride"};
-    auto SI = SymbolicSize{"indices_stride"};
-    auto O = SymbolicSize{"out_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLCUDA>();
     TensorMatcher({R, L})  // scores
-        .with_strides({S, 1})
+        .with_strides({-1, 1})
         .with_dtype<bf16_t>()
         .with_device(device_)
         .ensure_alignment(16)
         .verify(scores);
     TensorMatcher({R, L})  // indices
-        .with_strides({SI, 1})
+        .with_strides({-1, 1})
         .with_dtype<int32_t>()
         .with_device(device_)
         .ensure_alignment(16)
@@ -1293,16 +1314,15 @@ struct TopKCandidatesBF16Kernel {
         .with_device(device_)
         .verify(thr);
     TensorMatcher({R, kTopK})  // out
-        .with_strides({O, 1})
+        .with_strides({-1, 1})
         .with_dtype<int32_t>()
         .with_device(device_)
         .ensure_alignment(16)
         .verify(out);
     // stage 0 is copied whole whatever the count, and every bulk copy / L2 prefetch is 16 B granular
-    CHECK_HOST(
-        L.unwrap() >= C::kStageElems && L.unwrap() <= C::kMaxCands && L.unwrap() % 8 == 0 && S.unwrap() % 8 == 0 &&
-        SI.unwrap() % 4 == 0)
-        << "cap must be in [" << C::kStageElems << ", " << C::kMaxCands << "], rows 16-byte aligned";
+    const auto cap = static_cast<uint32_t>(L.unwrap());
+    CHECK_HOST(cap >= C::kStageElems && cap <= C::kMaxCands && cap % 8 == 0)
+        << "cap must be in [" << C::kStageElems << ", " << C::kMaxCands << "] and a multiple of 8";
     auto params = TopKCandidatesBF16Params{
         .scores = static_cast<const uint32_t*>(scores.data_ptr()),
         .indices = static_cast<const int32_t*>(indices.data_ptr()),
@@ -1312,10 +1332,10 @@ struct TopKCandidatesBF16Kernel {
         .thr = static_cast<const float*>(thr.data_ptr()),
         .out_offsets = nullptr,
         .out = static_cast<int32_t*>(out.data_ptr()),
-        .scores_stride = S.unwrap() / 2,
-        .indices_stride = SI.unwrap(),
-        .out_stride = O.unwrap(),
-        .cap = static_cast<uint32_t>(L.unwrap()),
+        .scores_stride = scores.stride(0) / 2,
+        .indices_stride = indices.stride(0),
+        .out_stride = out.stride(0),
+        .cap = cap,
     };
     if (layout.has_value()) {
       TensorMatcher({R})  // layout
