@@ -4,22 +4,24 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
+  SGLANG_CONTAINER=sglang_dev SGLANG_REPO_DIR=/path/to/sglang \
   run_sglang_torch_profile_host.sh \
     --model Qwen/Qwen3-8B \
-    --run-dir /data/bbuf/validate/unified_llm_profiler_skill/runs/example_sglang \
+    --run-dir /path/to/runs/example_sglang \
     --port 30088 \
     --gpus 0
 
+  SGLANG_CONTAINER=sglang_dev SGLANG_REPO_DIR=/path/to/sglang \
   run_sglang_torch_profile_host.sh \
     --model openai/gpt-oss-20b \
-    --run-dir /data/bbuf/validate/unified_llm_profiler_skill/runs/example_sglang_4gpu \
+    --run-dir /path/to/runs/example_sglang_4gpu \
     --port 30088 \
     --gpus 2,3,4,5 \
     --tp-size 4
 
 Options:
   --model TEXT                  Model id or local path for SGLang.
-  --run-dir PATH               Shared /data directory for logs and traces.
+  --run-dir PATH               Shared directory for logs and traces.
   --port INT                   Server port.
   --gpus TEXT                  CUDA_VISIBLE_DEVICES value, for example 0 or 2,3,4,5.
   --gpu TEXT                   Alias for --gpus.
@@ -34,12 +36,17 @@ Options:
   --prefill-output-len INT     Synthetic prefill output length. Defaults to 1.
   --decode-input-len INT       Synthetic decode prompt length. Defaults to 1.
   --decode-output-len INT      Synthetic decode output length. Defaults to 2048.
-  --repo-dir PATH              SGLang repo path inside `sglang_bbuf`.
-  --server-extra TEXT          Extra args appended to launch_server.
+  --container TEXT             Docker container name (or set SGLANG_CONTAINER).
+  --repo-dir PATH              SGLang repo path inside container (or set SGLANG_REPO_DIR).
+  --server-extra TEXT          Extra args appended to `python3 -m sglang.launch_server`.
   --help                       Show this message.
 
+Environment:
+  SGLANG_CONTAINER             Required unless --container is passed.
+  SGLANG_REPO_DIR              Required unless --repo-dir is passed.
+
 Notes:
-  - Run this on the H100 host. It uses `docker exec sglang_bbuf`.
+  - Run this on the GPU host; executes SGLang inside SGLANG_CONTAINER.
   - The server is launched first, then the profiler capture runs with
     stage-separated prefill/decode workloads and `--profile-by-stage`.
   - A small benchmark summary is written after profiling.
@@ -61,7 +68,8 @@ PREFILL_INPUT_LEN=4090
 PREFILL_OUTPUT_LEN=1
 DECODE_INPUT_LEN=1
 DECODE_OUTPUT_LEN=2048
-SGLANG_REPO_DIR="${SGLANG_REPO_DIR:-/data/bbuf/repos/sglang}"
+SGLANG_CONTAINER="${SGLANG_CONTAINER:-}"
+SGLANG_REPO_DIR="${SGLANG_REPO_DIR:-}"
 SERVER_EXTRA=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -131,6 +139,10 @@ while [[ $# -gt 0 ]]; do
       DECODE_OUTPUT_LEN="$2"
       shift 2
       ;;
+    --container)
+      SGLANG_CONTAINER="$2"
+      shift 2
+      ;;
     --repo-dir)
       SGLANG_REPO_DIR="$2"
       shift 2
@@ -152,6 +164,16 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$MODEL" || -z "$RUN_DIR" || -z "$PORT" || -z "$GPUS" ]]; then
+  usage >&2
+  exit 2
+fi
+if [[ -z "$SGLANG_CONTAINER" ]]; then
+  echo "Missing required container: set SGLANG_CONTAINER or pass --container." >&2
+  usage >&2
+  exit 2
+fi
+if [[ -z "$SGLANG_REPO_DIR" ]]; then
+  echo "Missing required repo path: set SGLANG_REPO_DIR or pass --repo-dir." >&2
   usage >&2
   exit 2
 fi
@@ -185,12 +207,12 @@ if [[ -n "$SERVER_EXTRA" ]]; then
   SERVER_ARGS="$SERVER_ARGS $SERVER_EXTRA"
 fi
 
-docker exec sglang_bbuf bash -lc "mkdir -p '$RUN_DIR' '$PROFILE_ROOT'"
-docker exec sglang_bbuf bash -lc "pkill -f '$LAUNCH_PATTERN' >/dev/null 2>&1 || true"
-docker exec sglang_bbuf bash -lc "mkdir -p '$RUN_DIR' '$PROFILE_ROOT' && cd '$SGLANG_REPO_DIR' && rm -f '$PID_PATH' && (CUDA_VISIBLE_DEVICES=$GPUS PYTHONPATH=python nohup $SERVER_ARGS > '$LOG_PATH' 2>&1 < /dev/null & echo \$! > '$PID_PATH')"
+docker exec "$SGLANG_CONTAINER" bash -lc "mkdir -p '$RUN_DIR' '$PROFILE_ROOT'"
+docker exec "$SGLANG_CONTAINER" bash -lc "pkill -f '$LAUNCH_PATTERN' >/dev/null 2>&1 || true"
+docker exec "$SGLANG_CONTAINER" bash -lc "mkdir -p '$RUN_DIR' '$PROFILE_ROOT' && cd '$SGLANG_REPO_DIR' && rm -f '$PID_PATH' && (CUDA_VISIBLE_DEVICES=$GPUS PYTHONPATH=python nohup $SERVER_ARGS > '$LOG_PATH' 2>&1 < /dev/null & echo \$! > '$PID_PATH')"
 
 cleanup() {
-  docker exec sglang_bbuf bash -lc "pkill -f '$LAUNCH_PATTERN' >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+  docker exec "$SGLANG_CONTAINER" bash -lc "pkill -f '$LAUNCH_PATTERN' >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -204,7 +226,7 @@ for _ in $(seq 1 180); do
 done
 if [[ "$ready" -ne 1 ]]; then
   echo "SGLang server did not become ready on port ${PORT}. Recent logs:" >&2
-  ssh_log=$(docker exec sglang_bbuf bash -lc "tail -n 120 '$LOG_PATH'" 2>/dev/null || true)
+  ssh_log=$(docker exec "$SGLANG_CONTAINER" bash -lc "tail -n 120 '$LOG_PATH'" 2>/dev/null || true)
   printf '%s\n' "$ssh_log" >&2
   exit 1
 fi
@@ -232,10 +254,10 @@ text = body.get("text", "")
 print(text[:400])
 PY
 
-docker exec sglang_bbuf bash -lc "cd '$SCRIPT_DIR' && python3 analyze_llm_torch_profile.py --framework sglang --url http://127.0.0.1:${PORT} --output-dir '$PROFILE_ROOT' --num-steps 5 --warmup-steps '$WARMUP_STEPS' --probe-requests 1 --profile-by-stage --profile-workload '$PROFILE_WORKLOAD' --prefill-input-len '$PREFILL_INPUT_LEN' --prefill-output-len '$PREFILL_OUTPUT_LEN' --decode-input-len '$DECODE_INPUT_LEN' --decode-output-len '$DECODE_OUTPUT_LEN' > '$ANALYSIS_PATH'"
+docker exec "$SGLANG_CONTAINER" bash -lc "cd '$SCRIPT_DIR' && python3 analyze_llm_torch_profile.py --framework sglang --url http://127.0.0.1:${PORT} --output-dir '$PROFILE_ROOT' --num-steps 5 --warmup-steps '$WARMUP_STEPS' --probe-requests 1 --profile-by-stage --profile-workload '$PROFILE_WORKLOAD' --prefill-input-len '$PREFILL_INPUT_LEN' --prefill-output-len '$PREFILL_OUTPUT_LEN' --decode-input-len '$DECODE_INPUT_LEN' --decode-output-len '$DECODE_OUTPUT_LEN' > '$ANALYSIS_PATH'"
 python3 "$SCRIPT_DIR/probe_llm_server.py" \
   --framework sglang \
   --url "http://127.0.0.1:${PORT}" \
-  | docker exec -i sglang_bbuf bash -lc "cat > '$BENCHMARK_PATH'" >/dev/null
-docker exec sglang_bbuf bash -lc "sed -n '1,240p' '$ANALYSIS_PATH'"
+  | docker exec -i "$SGLANG_CONTAINER" bash -lc "cat > '$BENCHMARK_PATH'" >/dev/null
+docker exec "$SGLANG_CONTAINER" bash -lc "sed -n '1,240p' '$ANALYSIS_PATH'"
 echo "BENCHMARK_PATH=$BENCHMARK_PATH"

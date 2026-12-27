@@ -18,7 +18,6 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -176,11 +175,6 @@ def _sm120_fp4_sparse_decode():
 
 
 @lru_cache(maxsize=1)
-def _native_fp4_sparse_decode():
-    return envs.SGLANG_QSA_FP4_KV_NATIVE_DECODE.get()
-
-
-@lru_cache(maxsize=1)
 def _resolve_fa3_sparse_decode():
     """FA3 paged decode (page size 1) reading the selected rows in place, for SM90;
     the varlen fallback packs every selected K/V row into a scratch first."""
@@ -214,6 +208,15 @@ def _resolve_flydsl_sparse_decode():
     return qsa_flydsl
 
 
+def _import_external_flash_attn_varlen_func():
+    try:
+        from flash_attn import flash_attn_varlen_func
+
+        return flash_attn_varlen_func
+    except ImportError:
+        return None
+
+
 def _resolve_default_flash_attn_varlen_func():
     from sglang.srt.utils import is_hip
 
@@ -233,19 +236,20 @@ def _resolve_default_flash_attn_varlen_func():
                 return output[0] if isinstance(output, tuple) else output
 
             return flash_attn_varlen_func
+    external_varlen_func = _import_external_flash_attn_varlen_func()
+    if external_varlen_func is not None:
+        return external_varlen_func
     try:
-        from flash_attn import flash_attn_varlen_func
-
-        return flash_attn_varlen_func
-    except ImportError:
-        pass
-    try:
-        from sglang.kernels.ops.attention.flash_attn.cute.interface import (
-            flash_attn_varlen_func as cute_varlen_func,
+        from sglang.kernels.ops.attention.flash_attention_v4 import (
+            interface_flash_attn_varlen_func,
+            is_flash_attention_v4_available,
         )
 
-        def flash_attn_varlen_func(*args, **kwargs):
-            output = cute_varlen_func(*args, **kwargs)
+        if not is_flash_attention_v4_available():
+            raise ImportError("the vendored FA4 CuTe kernels failed to import")
+
+        def flash_attn_varlen_func(*, q, **kwargs):
+            output = interface_flash_attn_varlen_func(q.device)(q=q, **kwargs)
             # The cute interface returns (out, lse); lse is None here.
             return output[0] if isinstance(output, tuple) else output
 
@@ -294,6 +298,43 @@ def _resolve_flash_attn_varlen_func():
 
         return sm121_varlen_func
     return _resolve_default_flash_attn_varlen_func()
+
+
+# FA4 CuTe's FlashAttentionForwardSm80 tiles for head_dim=256 require 128 KiB
+# of shared memory, which exceeds the ~99 KiB opt-in limit on SM86/SM89 GPUs
+# (e.g. L20, L40S, RTX 4090, A10/A40). Route them to QSA's Triton kernel when
+# no external FA2 wheel is installed and decode would fall back to FA4 CuTe.
+_FA4_SM80_MIN_SMEM_BYTES = 128 * 1024
+
+
+@lru_cache(maxsize=1)
+def _has_external_flash_attn() -> bool:
+    """Whether an external flash_attn (FA2) varlen kernel is available."""
+    return _import_external_flash_attn_varlen_func() is not None
+
+
+@lru_cache(maxsize=8)
+def _has_insufficient_smem_for_fa4_sm80(device_index: Optional[int]) -> bool:
+    """Whether a CUDA device's opt-in shared memory is below FA4 SM80's budget."""
+    if torch.cuda.get_device_capability(device_index) >= (9, 0):
+        return False
+    shared_mem = getattr(
+        torch.cuda.get_device_properties(device_index),
+        "shared_memory_per_block_optin",
+        0,
+    )
+    return 0 < shared_mem < _FA4_SM80_MIN_SMEM_BYTES
+
+
+def _use_triton_packed_decode(device: torch.device) -> bool:
+    """Use Triton packed decode on HIP and SM < 9.0 CuTe fallbacks under 128 KiB."""
+    if is_hip():
+        return True
+    if device.type != "cuda":
+        return False
+    if not _has_insufficient_smem_for_fa4_sm80(device.index):
+        return False
+    return not _has_external_flash_attn()
 
 
 def _gather_cp_kv(
@@ -1309,7 +1350,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 seq_lens=seq_lens,
                 forward_mode=forward_mode,
                 spec_info=spec_info,
-                seq_lens_cpu=None,
                 num_padding=bs,
             )
         self._cuda_graph_metadata[(forward_mode, bs)] = metadata
@@ -1337,7 +1377,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 seq_lens=seq_lens,
                 forward_mode=forward_mode,
                 spec_info=spec_info,
-                seq_lens_cpu=seq_lens_cpu,
                 num_padding=num_padding,
             )
             self.forward_metadata = metadata
@@ -1431,7 +1470,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         seq_lens,
         forward_mode,
         spec_info,
-        seq_lens_cpu,
         num_padding: int = 0,
         seq_offset: int = 0,
     ) -> None:
@@ -2421,11 +2459,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         num_kv_heads = k_buffer.shape[1]
         head_dim = k_buffer.shape[2] * (1 if kv_scales is None else 2)
-        native_fp4 = (
-            kv_scales is not None
-            and is_sm100_supported()
-            and _native_fp4_sparse_decode()
-        )
+        native_fp4 = kv_scales is not None and is_sm100_supported()
         row_requests = metadata.row_req_pool_indices
         if row_requests is None:
             row_requests = forward_batch.req_pool_indices
@@ -2811,7 +2845,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if metadata.row_req_pool_indices is not None
             else forward_batch.req_pool_indices
         )
-        if is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get():
+        if is_hip():
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,
@@ -2894,7 +2928,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_scales=None if kv_scales is None else kv_scales[0],
             v_scales=None if kv_scales is None else kv_scales[1],
         )
-        if is_hip():
+        if _use_triton_packed_decode(q.device):
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)
@@ -3179,7 +3213,6 @@ class QwenSparseMultiStepDraftBackend:
                     seq_lens=forward_batch.seq_lens,
                     forward_mode=ForwardMode.DECODE,
                     spec_info=forward_batch.spec_info,
-                    seq_lens_cpu=forward_batch.seq_lens_cpu,
                     num_padding=num_padding,
                     seq_offset=step + 1,
                 )

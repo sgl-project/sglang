@@ -103,7 +103,7 @@ def _radix_topk_paged(
 
 
 def _debug_compare_radix_topk(
-    scores, seq_lens, page_table, page_indices, page_size, raw_indices
+    scores, seq_lens, page_table, page_indices, page_size
 ) -> None:
     """Both top-k paths on the same call; logs rows whose sorted raw / paged sets differ."""
     rows = scores.shape[0]
@@ -147,7 +147,7 @@ def topk_transform_paged_hip(
     if _radix_topk_applies(scores, seq_lens, page_indices):
         if envs.SGLANG_DEBUG_DSV41_RADIX_TOPK.get():
             _debug_compare_radix_topk(
-                scores, seq_lens, page_table, page_indices, page_size, raw_indices
+                scores, seq_lens, page_table, page_indices, page_size
             )
         _radix_topk_paged(
             scores, seq_lens, page_table, page_indices, page_size, raw_indices

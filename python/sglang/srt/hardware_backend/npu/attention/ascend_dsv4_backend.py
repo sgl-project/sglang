@@ -33,6 +33,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv4PrefillGraphMetadata,
     Dsv41PrefillGraphMetadata,
 )
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import uses_full_bf16
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowController,
@@ -51,6 +52,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     late_layer_whole_extend,
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
+from sglang.srt.layers.cp.utils import cp_materialize_global_token_order
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -1171,7 +1173,6 @@ class C4IndexerAscendBackendMixin:
         for i, _end_token in enumerate(end_pos):
             seq_i = int(seqlens_cpu[i])
             kv_indices = _get_kv_indices(
-                forward_batch,
                 seq_i // ratio,
                 page_table,
                 i,
@@ -1360,10 +1361,10 @@ class LowRatioCompressAscendBackendMixin:
 
     Mirrors ``DeepseekV4AttnBackend.forward_low_ratio_sources`` but keeps its own
     orchestration: ``deepseek_v4_backend`` imports Triton kernels at module scope,
-    and the two generations differ in kernels and cache row formats. The
-    context-parallel branches are CUDA-only.  The prefill-graph contract is
-    enabled on NPU by the concrete backend once the V4.1 fixed metadata is
-    complete; when enabled, sources and attention are captured as one flow.
+    and the two generations differ in kernels and cache row formats. Interleaved
+    prefill CP uses full-sequence compression and rank-local index queries.
+    Without CP, the NPU backend can capture sources and attention together
+    in the V4.1 prefill graph once the fixed metadata is complete.
 
     Unlike CUDA, the compress step hands its pre-RoPE ``latent`` to the index
     step, because ``indexer_prologue_k`` projects the index K from that latent.
@@ -1397,6 +1398,18 @@ class LowRatioCompressAscendBackendMixin:
         if layer.layer_id == self.tail_source_kv_layer_id:
             run_compressor = False
 
+        if getattr(self.forward_metadata, "dsv41_cp_kv_lens", None) is not None:
+            self._forward_low_ratio_sources_cp(
+                layer=layer,
+                x=x,
+                q_lora=q_lora,
+                positions=positions,
+                forward_batch=forward_batch,
+                run_compressor=run_compressor,
+                run_indexer=run_indexer,
+            )
+            return
+
         query_tokens = self._dsv41_query_row_count(forward_batch)
         if query_tokens is not None:
             # TP-only padding is not an extra query in the last request. Keep
@@ -1412,6 +1425,45 @@ class LowRatioCompressAscendBackendMixin:
             # latent may be None here: the index step checks it (a tail layer
             # whose compressor was skipped only scores against the stored K).
             self._low_ratio_index_topk(layer, latent, x, q_lora, pos, forward_batch)
+
+    def _forward_low_ratio_sources_cp(
+        self, *, layer, x, q_lora, positions, forward_batch, run_compressor, run_indexer
+    ) -> None:
+        # C2 pairs are adjacent in the logical sequence, not in a CP shard.
+        # Replicate the compressed history and pending pair state on every rank,
+        # so decode/verify can use the ordinary request-major cache layout.
+        if run_compressor and layer.compressor is not None:
+            x_global = cp_materialize_global_token_order(
+                x.contiguous(), forward_batch, torch.cuda.current_stream()
+            )
+            with self.use_dsv4_cp_full_metadata(forward_batch):
+                # Match the row extent used by _build_dsv41_ratio_metadata,
+                # including any physical rows required by the compressor ABI.
+                target_rows = min(
+                    forward_batch.positions.numel(), forward_batch.out_cache_loc.numel()
+                )
+                query_tokens = self._dsv41_query_row_count(forward_batch)
+                if query_tokens is not None:
+                    target_rows = min(target_rows, query_tokens)
+                if x_global.shape[0] < target_rows:
+                    x_global = F.pad(
+                        x_global, (0, 0, 0, target_rows - x_global.shape[0])
+                    )
+                latent = self._low_ratio_compress(
+                    layer,
+                    x_global[:target_rows],
+                    forward_batch.positions,
+                    forward_batch,
+                )
+                if run_indexer and layer.indexer is not None and layer.indexer.owns_k:
+                    self._dsv41_index_k_store(layer, latent)
+        elif run_indexer and layer.indexer is not None and layer.indexer.owns_k:
+            raise RuntimeError("DeepSeek-V4.1 CP index K requires its compressor")
+
+        if run_indexer and layer.indexer is not None:
+            self._low_ratio_index_topk(
+                layer, None, x, q_lora, positions, forward_batch, store_index_k=False
+            )
 
     def write_tail_source_kv(self, *, layer, x, positions, forward_batch) -> None:
         """Write the tail source layer's compressed KV and index K on the full
@@ -1516,7 +1568,8 @@ class LowRatioCompressAscendBackendMixin:
         pos,
         forward_batch,
         *,
-        rows_per_request=None,  # NOTE: only used under CP (unsupported here)
+        rows_per_request=None,
+        store_index_k: bool = True,
     ) -> None:
         """Store the indexer K from ``latent`` and score it with QLI.
 
@@ -1526,7 +1579,7 @@ class LowRatioCompressAscendBackendMixin:
         indexer = layer.indexer
         ratio = layer.compress_ratio
         fm = self.forward_metadata
-        if indexer.owns_k:
+        if indexer.owns_k and store_index_k:
             self._dsv41_index_k_store(layer, latent)
         if indexer.is_candidate_source:
             # Level one: the plain top-k this layer attends with, plus the
@@ -1869,23 +1922,16 @@ class LowRatioCompressAscendBackendMixin:
     def _dsv41_qli_kv_lens(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """Per-request FINAL KV length for the QLI/QSLI ``seqused_k`` bound.
 
-        The compressed K length is ``final_len // ratio`` where final_len
-        counts every KV row this forward can see. Decode satisfies that with
-        device ``seq_lens``; a verify window does not (device seq_lens stays at
-        the prefix length), so it reads ``seq_lens_cpu_int``, which the seq
-        refresh writes on both the eager path and graph replay.
+        Verify keeps the committed prefix in seq_lens. The graph-visible
+        KV buffer includes the query window and is refreshed on replay.
         """
+        local_lens = getattr(self.forward_metadata, "dsv41_cp_kv_lens", None)
+        if local_lens is not None:
+            return local_lens.to(torch.int64)
         mode = getattr(forward_batch, "forward_mode", None)
         if mode is None or not mode.is_target_verify():
             return forward_batch.seq_lens.to(torch.int64)
         bs = int(forward_batch.batch_size)
-        final_cpu = getattr(self.forward_metadata, "seq_lens_cpu_int", None)
-        if final_cpu is not None and 0 < bs <= int(final_cpu.numel()):
-            return final_cpu[:bs].to(
-                device=forward_batch.seq_lens.device, dtype=torch.int64
-            )
-        # No CPU mirror: fall back to the device-side final lengths the seq
-        # refresh writes on verify replay, then to seq_lens itself.
         final = getattr(self.forward_metadata, "actual_seq_lengths_kv", None)
         if final is not None and 0 < bs <= int(final.numel()):
             return final[:bs].to(torch.int64)
@@ -2075,7 +2121,7 @@ class LowRatioCompressAscendBackendMixin:
         cls,
         forward_batch: ForwardBatch,
         t: int,
-        final_kv_lens_cpu: Optional[torch.Tensor] = None,
+        final_kv_lens: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         """Per-flat-row liveness for the dead-row rule, or None when unknown.
 
@@ -2113,10 +2159,10 @@ class LowRatioCompressAscendBackendMixin:
         if n > 0 and t % n == 0 and mode is not None and mode.is_target_verify():
             # Verify rows repeat each request's window in request-major order.
             w = getattr(getattr(forward_batch, "spec_info", None), "draft_token_num", 0)
-            if final_kv_lens_cpu is not None and w and int(w) > 1:
-                final_cpu = final_kv_lens_cpu.reshape(-1)
-                if final_cpu.numel() >= n:
-                    per_req = final_cpu[:n].to(seq_lens.device) > int(w)
+            if final_kv_lens is not None and w and int(w) > 1:
+                final = final_kv_lens.reshape(-1)
+                if final.numel() >= n:
+                    per_req = final[:n] > int(w)
                     return per_req.repeat_interleave(t // n)
             return seq_lens.repeat_interleave(t // n) > 0
         return None
@@ -2124,18 +2170,16 @@ class LowRatioCompressAscendBackendMixin:
     def _dsv41_live_rows_for(self, fm, forward_batch, t: int):
         """Live rows for this step, from the replay-refreshed graph buffer.
 
-        Captured verify graphs must not trace the mask formula: at capture
-        time ``fm.seq_lens_cpu_int`` is None, so the traced fallback would
-        mark an idle dummy's rows live. The graph metadata instead carries one
-        persistent bool buffer that the eager refresh fills per replay (see
-        ``_refresh_graph_seq_metadata``); both the in-graph and eager recompute
-        read it.
+        The replay buffer accounts for idle ranks and graph padding.
+        Eager verify uses the device KV lengths including the window.
         """
+        if getattr(fm, "dsv41_cp_live_mask", None) is not None:
+            return fm.dsv41_cp_live_mask
         precomputed = getattr(fm, "dsv41_live_mask_buf", None)
         if precomputed is not None and int(precomputed.numel()) == t:
             return precomputed
         return self._dsv41_live_row_mask(
-            forward_batch, t, getattr(fm, "seq_lens_cpu_int", None)
+            forward_batch, t, getattr(fm, "actual_seq_lengths_kv", None)
         )
 
     def _dsv41_window_indices(self, forward_batch: ForwardBatch):
@@ -2365,6 +2409,9 @@ class LowRatioCompressAscendBackendMixin:
             return int(forward_batch.batch_size) * width
         if mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
             if not is_a5:
+                local_lens = getattr(self.forward_metadata, "dsv41_cp_kv_lens", None)
+                if local_lens is not None:
+                    return local_lens.numel()
                 # Eager prefill: packed TND rows must end at cu_q[-1], even when
                 # MLP sync padded the token axis for attention TP.
                 return int(self.forward_metadata.actual_seq_lengths_q_pa_cpu[-1])
@@ -2375,6 +2422,9 @@ class LowRatioCompressAscendBackendMixin:
 
     def _dsv41_a3_kv_lengths(self, forward_batch, *, metadata=None):
         fm = self.forward_metadata if metadata is None else metadata
+        cp_kv_lens = getattr(fm, "dsv41_cp_kv_lens", None)
+        if cp_kv_lens is not None:
+            return cp_kv_lens
         mode = getattr(forward_batch, "forward_mode", None)
         # DSpark keeps committed lengths on the device batch during verification.
         # The backend normalizes actual_seq_lengths_kv to include all query rows;
@@ -2468,10 +2518,12 @@ class LowRatioCompressAscendBackendMixin:
                 softmax_scale=layer.scaling,
                 **kwargs,
             )
-            live = (
-                forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
-                >= self.page_size
-            )
+            live = getattr(fm, "dsv41_cp_live_mask", None)
+            if live is None:
+                live = (
+                    forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
+                    >= self.page_size
+                )
             attn_out = attn_out.masked_fill(~live[:, None, None], 0)
             if attn_out.shape[0] < q.shape[0]:
                 attn_out = F.pad(
@@ -2800,7 +2852,6 @@ class LowRatioCompressAscendBackendMixin:
         self,
         metadata,
         bs: int,
-        tokens_per_req: int,
         device,
         num_tokens: int,
         *,
@@ -3145,6 +3196,7 @@ class DeepseekV4AscendAttnBackend(
     LowRatioCompressAscendBackendMixin,
 ):
     supports_prefill_cuda_graph_max_context_size = True
+    _uses_v4_kernel_metadata = True
 
     _DSV4_CP_LOCAL_FIELDS = (
         "actual_seq_lengths_q",
@@ -3166,10 +3218,32 @@ class DeepseekV4AscendAttnBackend(
         "c128_state_loc",
         "start_pos",
         "seqused",
+        "c1_page_table",
+        "c2_page_table",
+        "c1_index_page_table",
+        "c2_index_page_table",
+        "c1_topk_indices",
+        "c2_topk_indices",
+        "dsv41_cp_kv_lens",
+        "dsv41_cp_live_mask",
     )
 
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
+    _dsv41_device_seq_lens = False
+
+    def __new__(cls, model_runner=None, *args, **kwargs):
+        if (
+            cls is DeepseekV4AscendAttnBackend
+            and model_runner is not None
+            and uses_full_bf16(model_runner.model_config.hf_config)
+        ):
+            from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_backend import (
+                BF16AscendAttnBackend,
+            )
+
+            return super().__new__(BF16AscendAttnBackend)
+        return super().__new__(cls)
 
     def __init__(
         self,
@@ -3204,6 +3278,11 @@ class DeepseekV4AscendAttnBackend(
         # Generation, read from the model's own ratios: a draft worker empties
         # the list below, while the spec-support gate must still classify it.
         self._dsv4_is_v41_model = any(ratio in (1, 2) for ratio in hf.compress_ratios)
+        # Both DSpark workers must opt out before FutureMap can skip the D2H.
+        # The draft clears its local ratios below, so use the model generation.
+        self._dsv41_device_seq_lens = self._dsv4_is_v41_model and is_npu_arch35()
+        if self._dsv41_device_seq_lens:
+            self.needs_cpu_seq_lens = False
         if getattr(model_runner, "is_draft_worker", False):
             self._dsv4_compress_ratios = type(hf.compress_ratios)()
         self._dsv4_has_c4 = 4 in self._dsv4_compress_ratios
@@ -3650,7 +3729,7 @@ class DeepseekV4AscendAttnBackend(
         return indices, torch.where(row_valid, lengths, 0)
 
     def prepare_dsv4_cp_metadata(self, forward_batch: ForwardBatch) -> None:
-        if getattr(forward_batch, "dsv4_cp_metadata_prepared", False):
+        if getattr(self.forward_metadata, "dsv4_cp_full_fields", None) is not None:
             return
         if getattr(forward_batch, "attn_cp_metadata", None) is None:
             return
@@ -3760,11 +3839,40 @@ class DeepseekV4AscendAttnBackend(
             0, local_t + 1, dtype=torch.int32, device=device
         )
         fm.actual_seq_lengths_kv = seqused_kv
-        fm.kernel_metadata = self._kernel_metadata_from_parts(
-            bs=local_t,
-            actual_seq_lengths_q_pa=fm.actual_seq_lengths_q_pa,
-            actual_seq_lengths_kv=fm.actual_seq_lengths_kv,
-        )
+        if self._dsv4_has_low_ratio:
+            # Each strided query is a one-token sequence ending at its actual
+            # position. This preserves both SWA and compressed causal bounds.
+            slots = forward_batch.out_cache_loc.reshape(-1)
+            slot_live = F.pad(
+                slots >= self.page_size, (0, max(0, num_tokens - slots.numel()))
+            )
+            live = valid_rows.clone()
+            live[: local_idx.numel()] &= slot_live.index_select(0, local_idx)
+            fm.dsv41_cp_live_mask = live
+            fm.dsv41_cp_kv_lens = torch.where(live, seqused_kv, 1)
+            fm.actual_seq_lengths_kv = fm.dsv41_cp_kv_lens
+            # Padding must never dereference an unallocated request page. Page
+            # zero is reserved; the resulting query output is masked to zero.
+            fm.swa_page_table = torch.where(live[:, None], fm.swa_page_table, 0)
+            for ratio in self._dsv41_low_ratios():
+                for suffix in ("page_table", "index_page_table"):
+                    field = f"c{ratio}_{suffix}"
+                    table = _select_rows(full_fields[field])
+                    setattr(fm, field, torch.where(live[:, None], table, 0))
+            fm.kernel_metadata = {}
+            # Builders consume positions and sequence lengths in the same
+            # one-query-per-row geometry as the local page tables.
+            local_batch = copy(forward_batch)
+            local_batch.positions = local_positions
+            local_batch.batch_size = local_t
+            local_batch.seq_lens = fm.actual_seq_lengths_kv
+            fm.kernel_metadata = self._compute_kernel_metadata(local_batch)
+        else:
+            fm.kernel_metadata = self._kernel_metadata_from_parts(
+                bs=local_t,
+                actual_seq_lengths_q_pa=fm.actual_seq_lengths_q_pa,
+                actual_seq_lengths_kv=fm.actual_seq_lengths_kv,
+            )
         if self._dsv4_has_c4:
             fm.c4_topk_indices = torch.full(
                 (local_t, self._dsv4_index_topk),
@@ -3773,7 +3881,6 @@ class DeepseekV4AscendAttnBackend(
                 device=device,
             )
 
-        forward_batch.dsv4_cp_metadata_prepared = True
         forward_batch.dsv4_cp_global_positions = global_positions
         forward_batch.dsv4_cp_local_positions = local_positions
 
@@ -3845,6 +3952,9 @@ class DeepseekV4AscendAttnBackend(
                     dtype=torch.int32,
                     device=device,
                 )
+
+        if not self._uses_v4_kernel_metadata:
+            return
 
         # Sizes come from the V4 kernels' ABI rather than from probing synthetic
         # inputs. c1a/c4a/c128a/li_quant serve the V4 kernels; V4.1 sizes its own
@@ -4090,18 +4200,19 @@ class DeepseekV4AscendAttnBackend(
             metadata.positions_cmp_padding_c128 = torch.zeros(
                 c128_pad, dtype=torch.int64, device=device
             )
-            # c1a/c4a/c128a/li_quant are the V4 kernels' metadata buffers only.
-            metadata.kernel_metadata.update(
-                {
-                    "c1a_metadata": self.graph_metadata["kernel_metadata_c1a"],
-                    "c4a_metadata": self.graph_metadata["kernel_metadata_c4a"],
-                    "c128a_metadata": self.graph_metadata["kernel_metadata_c128a"],
-                    "li_quant_metadata": self.graph_metadata[
-                        "kernel_metadata_li_quant"
-                    ],
-                }
-            )
-            metadata.c4_topk_indices = self.graph_metadata["c4_topk_indices"][:T, :]
+            if self._uses_v4_kernel_metadata:
+                # c1a/c4a/c128a/li_quant are the V4 kernels' metadata buffers only.
+                metadata.kernel_metadata.update(
+                    {
+                        "c1a_metadata": self.graph_metadata["kernel_metadata_c1a"],
+                        "c4a_metadata": self.graph_metadata["kernel_metadata_c4a"],
+                        "c128a_metadata": self.graph_metadata["kernel_metadata_c128a"],
+                        "li_quant_metadata": self.graph_metadata[
+                            "kernel_metadata_li_quant"
+                        ],
+                    }
+                )
+                metadata.c4_topk_indices = self.graph_metadata["c4_topk_indices"][:T, :]
         elif self.is_draft_worker:
             # Draft worker decode graphs run the SWA kernels only; c1a is the
             # one dispatch table they read. Replay refreshes it in place via
@@ -4118,7 +4229,13 @@ class DeepseekV4AscendAttnBackend(
                 graph_shape=(n_tok, tokens_per_req),
             )
         if getattr(metadata, "request_window_layout", None) is None:
-            metadata.swa_loc = torch.zeros(n_tok, dtype=torch.int64, device=device)
+            if self._uses_v4_kernel_metadata:
+                metadata.swa_loc = torch.zeros(n_tok, dtype=torch.int64, device=device)
+            else:
+                # BF16 capture has no live writes. Slot zero is valid on A5.
+                metadata.swa_loc = torch.full(
+                    (n_tok,), -1, dtype=torch.int64, device=device
+                )
 
         if self._dsv4_has_low_ratio:
             # The live-row mask the captured graphs read; filled per replay by
@@ -4130,7 +4247,6 @@ class DeepseekV4AscendAttnBackend(
             self._init_dsv41_graph_metadata(
                 metadata,
                 bs,
-                tokens_per_req,
                 device,
                 num_tokens=n_tok,
                 forward_batch=forward_batch,
@@ -4252,7 +4368,11 @@ class DeepseekV4AscendAttnBackend(
         num_padding = int(getattr(forward_batch, "num_padding", 0) or 0)
 
         raw_bs = bs - num_padding
-        seq_lens_cpu = forward_batch.seq_lens_cpu
+        # A5 V4.1 derives lengths from the device, even when a mixed
+        # batch supplies a CPU mirror. V4 compressors still use host lengths.
+        seq_lens_cpu = (
+            None if self._dsv41_device_seq_lens else forward_batch.seq_lens_cpu
+        )
         # Mirrorless replay: no host mirror; live/final derivations stay on
         # device and the ctx *_cpu fields may hold device tensors.
         mirrorless = seq_lens_cpu is None
@@ -4283,7 +4403,9 @@ class DeepseekV4AscendAttnBackend(
             # Device seq_lens is the live (committed-prefix) length; final is
             # derived on device. Rows beyond raw_bs (padding/ghosts) are forced
             # to live=0, matching the replay idle semantics.
-            raw_seq_lens = forward_batch.seq_lens[:bs].to(torch.int64)
+            raw_seq_lens = forward_batch.seq_lens[:bs].to(
+                torch.int32 if self._dsv41_device_seq_lens else torch.int64
+            )
             if is_idle_replay:
                 live_seq_lens_cpu = torch.zeros_like(raw_seq_lens)
                 final_seq_lens_cpu = live_seq_lens_cpu
@@ -4471,21 +4593,23 @@ class DeepseekV4AscendAttnBackend(
             attn_seq_lens = torch.where(
                 valid_verify_rows, final_seq_lens, ctx.live_seq_lens
             )
-            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
-                int(ctx.final_seq_lens_cpu.numel())
-            )
-            fm.seq_lens_cpu_int.copy_(
-                torch.where(
-                    ctx.live_seq_lens_cpu > 0,
-                    ctx.final_seq_lens_cpu,
-                    ctx.live_seq_lens_cpu,
+        if not self._dsv41_device_seq_lens:
+            if ctx.graph_mode.is_target_verify():
+                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
+                    int(ctx.final_seq_lens_cpu.numel())
                 )
-            )
-        else:
-            # CPU mirror of the kv buffer written below, so the host metadata op
-            # reads it instead of syncing D2H.
-            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(ctx.bs)
-            fm.seq_lens_cpu_int.copy_(ctx.final_seq_lens_cpu[: ctx.bs].clamp(min=1))
+                fm.seq_lens_cpu_int.copy_(
+                    torch.where(
+                        ctx.live_seq_lens_cpu > 0,
+                        ctx.final_seq_lens_cpu,
+                        ctx.live_seq_lens_cpu,
+                    )
+                )
+            else:
+                # CPU mirror of the kv buffer written below, so the host metadata op
+                # reads it instead of syncing D2H.
+                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(ctx.bs)
+                fm.seq_lens_cpu_int.copy_(ctx.final_seq_lens_cpu[: ctx.bs].clamp(min=1))
         # Refresh the live-row mask the captured graphs read; this is the only
         # live mask the replay's in-graph length recompute sees.
         mask_buf = getattr(fm, "dsv41_live_mask_buf", None)
@@ -4504,14 +4628,12 @@ class DeepseekV4AscendAttnBackend(
                     )
 
                 else:
-                    per_req = ctx.final_seq_lens_cpu.reshape(-1)[: ctx.bs].to(
-                        torch.int64
-                    ) > int(ctx.tokens_per_bs)
+                    per_req = ctx.final_seq_lens_cpu[: ctx.bs] > int(ctx.tokens_per_bs)
                     mask = per_req.repeat_interleave(int(ctx.tokens_per_bs))
             else:
                 # Seq-len liveness, distinct from the window's slot mask; keep
                 # both until the combined semantics are validated on hardware.
-                mask = ctx.live_seq_lens_cpu[: ctx.bs].to(torch.int64) > 0
+                mask = ctx.live_seq_lens[: ctx.bs] > 0
             mask_buf.copy_(mask.to(mask_buf.dtype))
         fm.actual_seq_lengths_kv.copy_(attn_seq_lens.clamp(min=1))
 
@@ -4858,9 +4980,13 @@ class DeepseekV4AscendAttnBackend(
         metadata = self.graph_metadata[metadata_key]
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
-        seq_lens_cpu = (
-            forward_batch.seq_lens.cpu() if in_capture else forward_batch.seq_lens_cpu
-        )
+        seq_lens_cpu = None
+        if not self._dsv41_device_seq_lens:
+            seq_lens_cpu = (
+                forward_batch.seq_lens.cpu()
+                if in_capture
+                else forward_batch.seq_lens_cpu
+            )
         forward_mode = forward_batch.forward_mode
         spec_info = forward_batch.spec_info
 
@@ -4889,6 +5015,7 @@ class DeepseekV4AscendAttnBackend(
                 (max_len + self.page_size - 1) // self.page_size,
                 metadata.block_tables.shape[1],
             )
+            max_len = min(max_len, max_seq_pages * self.page_size)
 
         if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
             full_page_locs = self.req_to_token[
@@ -5128,12 +5255,9 @@ class DeepseekV4AscendAttnBackend(
         super().init_forward_metadata(forward_batch)
         fm = self.forward_metadata
 
-        # Route the base class's fresh CPU mirror through the persistent
-        # storage: the captured verify graphs' live-row H2D reads this tensor's
-        # address (see _seq_lens_cpu_int_view). The base already applied its
-        # speculative offset, so copying the final value is enough.
+        # Preserve the host mirror for V4 and A3.
         mirror = getattr(fm, "seq_lens_cpu_int", None)
-        if mirror is not None:
+        if not self._dsv41_device_seq_lens and mirror is not None:
             view = self._seq_lens_cpu_int_view(int(mirror.numel()))
             if mirror.data_ptr() != view.data_ptr():
                 view.copy_(mirror)
@@ -5215,38 +5339,43 @@ class DeepseekV4AscendAttnBackend(
                 .to(torch.int32)
                 .clamp_min_(1)
             )
-            fm.seq_lens_cpu_int = fm.actual_seq_lengths_kv.cpu().int()
+            if not self._dsv41_device_seq_lens:
+                fm.seq_lens_cpu_int = fm.actual_seq_lengths_kv.cpu().int()
         elif fm.actual_seq_lengths_kv is None:
-            if fm.seq_lens_cpu_int is not None:
+            if not self._dsv41_device_seq_lens and fm.seq_lens_cpu_int is not None:
                 fm.actual_seq_lengths_kv = fm.seq_lens_cpu_int.to(
                     device=forward_batch.seq_lens.device, dtype=torch.int32
                 )
             elif (
-                forward_batch.forward_mode.is_target_verify()
-                and self._dsv4_has_low_ratio
-                and not is_npu_arch35()
+                self._dsv4_is_v41_model
+                and forward_batch.forward_mode.is_target_verify()
             ):
-                # DSpark supplies the committed device prefix. Request slot 0
-                # is padding and does not own any rows of the verify block.
+                # Draft workers clear their compression ratios but still pass
+                # committed prefixes. Slot zero owns no rows of the block.
                 prefix = forward_batch.seq_lens.to(torch.int32)
                 fm.actual_seq_lengths_kv = torch.where(
                     forward_batch.req_pool_indices != 0, prefix + n_draft, prefix
                 )
-                if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
-                    # The base built only full pages. As in graph replay, leave
-                    # one page of slack for the potentially lagging host bound.
-                    hint = forward_batch.max_seq_len_host
-                    max_len = hint + self.page_size if hint else None
-                    full_locs = self.req_to_token[
-                        forward_batch.req_pool_indices, : max_len : self.page_size
-                    ]
-                    fm.block_tables_swa = (
-                        self.full_to_swa_index_mapping[full_locs] // self.page_size
-                    ).to(torch.int32)
             else:
                 fm.actual_seq_lengths_kv = forward_batch.seq_lens.to(torch.int32)
 
         if not self.enable_encoder_swa_bounded_replay:
+            if (
+                self._dsv4_is_v41_model
+                and self.is_hybrid_swa
+                and self.full_to_swa_index_mapping is not None
+                and fm.block_tables_swa is None
+            ):
+                # Without a host mirror the base builds only the full KV table.
+                # Allow one extra page for a potentially stale host bound.
+                hint = getattr(forward_batch, "max_seq_len_host", None)
+                max_len = hint + self.page_size if hint else None
+                full_locs = self.req_to_token[
+                    forward_batch.req_pool_indices, : max_len : self.page_size
+                ]
+                fm.block_tables_swa = (
+                    self.full_to_swa_index_mapping[full_locs] // self.page_size
+                ).to(torch.int32)
             fm.swa_page_table = (
                 fm.block_tables_swa
                 if fm.block_tables_swa is not None
@@ -5566,7 +5695,7 @@ class DeepseekV4AscendAttnBackend(
                 q, layer, forward_batch, attn_sink, compress_ratio
             )
         elif compress_ratio == 0:
-            out = self._forward_swa(q, layer, forward_batch, attn_sink)
+            out = self._forward_swa(q, layer, attn_sink)
         else:
             out = self._forward_compressed(
                 q, layer, forward_batch, attn_sink, compress_ratio
@@ -5615,7 +5744,6 @@ class DeepseekV4AscendAttnBackend(
         self,
         q: torch.Tensor,
         layer: RadixAttention,
-        forward_batch: ForwardBatch,
         attn_sink: Optional[torch.Tensor],
     ) -> torch.Tensor:
         fm = self.forward_metadata
@@ -5946,7 +6074,6 @@ class DeepseekV4AscendAttnBackend(
 
 
 def _get_kv_indices(
-    forward_batch: ForwardBatch,
     kv_len: int,
     page_table: torch.Tensor,
     req_idx: int,
