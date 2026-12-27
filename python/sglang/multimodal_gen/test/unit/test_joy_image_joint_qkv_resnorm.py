@@ -12,6 +12,11 @@ from sglang.multimodal_gen.runtime.layers.layernorm import (
 )
 from sglang.multimodal_gen.runtime.models.dits import joy_image
 
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires NVIDIA CUDA",
+)
+
 
 def _make_qkv_inputs(
     batch: int,
@@ -97,10 +102,6 @@ def _reference_joint_qkv(
     )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is not None,
-    reason="requires NVIDIA CUDA",
-)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     ("batch", "img_tokens", "txt_tokens", "heads", "with_txt_rope"),
@@ -128,66 +129,32 @@ def test_joy_joint_qkv_qknorm_rope_bit_exact_and_cudagraph(
         vis_cache,
         txt_cache,
     ) = _make_qkv_inputs(batch, img_tokens, txt_tokens, heads, dtype, with_txt_rope)
-    iq, ik, iv = img_qkv.unbind(2)
-    tq, tk, tv = txt_qkv.unbind(2)
+    # Keep views into the packed inputs so replay observes the in-place updates.
+    args = (
+        *img_qkv.unbind(2),
+        *txt_qkv.unbind(2),
+        iq_norm,
+        ik_norm,
+        tq_norm,
+        tk_norm,
+        vis_cache,
+        txt_cache,
+    )
     pristine_i = img_qkv.clone()
     pristine_t = txt_qkv.clone()
 
-    actual = joy_image._joy_joint_qkv_qknorm_rope(
-        iq,
-        ik,
-        iv,
-        tq,
-        tk,
-        tv,
-        iq_norm,
-        ik_norm,
-        tq_norm,
-        tk_norm,
-        vis_cache,
-        txt_cache,
-        None,
-        None,
-    )
-    expected = _reference_joint_qkv(
-        iq,
-        ik,
-        iv,
-        tq,
-        tk,
-        tv,
-        iq_norm,
-        ik_norm,
-        tq_norm,
-        tk_norm,
-        vis_cache,
-        txt_cache,
-    )
-    for left, right in zip(actual, expected, strict=True):
-        assert torch.equal(left.view(torch.int16), right.view(torch.int16))
-    assert torch.equal(img_qkv.view(torch.int16), pristine_i.view(torch.int16))
-    assert torch.equal(txt_qkv.view(torch.int16), pristine_t.view(torch.int16))
+    def check(outputs):
+        for actual, expected in zip(outputs, _reference_joint_qkv(*args), strict=True):
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        assert torch.equal(img_qkv.view(torch.int16), pristine_i.view(torch.int16))
+        assert torch.equal(txt_qkv.view(torch.int16), pristine_t.view(torch.int16))
+
+    check(joy_image._joy_joint_qkv_qknorm_rope(*args, None, None))
     assert gate.verified_sigs and not gate.disabled
 
-    # CUDA Graph capture + replay with mutated inputs
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        g_actual = joy_image._joy_joint_qkv_qknorm_rope(
-            iq,
-            ik,
-            iv,
-            tq,
-            tk,
-            tv,
-            iq_norm,
-            ik_norm,
-            tq_norm,
-            tk_norm,
-            vis_cache,
-            txt_cache,
-            None,
-            None,
-        )
+        captured = joy_image._joy_joint_qkv_qknorm_rope(*args, None, None)
     img_qkv.add_(0.125)
     txt_qkv.mul_(0.75)
     iq_norm.weight.mul_(1.125)
@@ -198,30 +165,9 @@ def test_joy_joint_qkv_qknorm_rope_bit_exact_and_cudagraph(
     pristine_i.copy_(img_qkv)
     pristine_t.copy_(txt_qkv)
     graph.replay()
-    g_expected = _reference_joint_qkv(
-        iq,
-        ik,
-        iv,
-        tq,
-        tk,
-        tv,
-        iq_norm,
-        ik_norm,
-        tq_norm,
-        tk_norm,
-        vis_cache,
-        txt_cache,
-    )
-    for left, right in zip(g_actual, g_expected, strict=True):
-        assert torch.equal(left.view(torch.int16), right.view(torch.int16))
-    assert torch.equal(img_qkv.view(torch.int16), pristine_i.view(torch.int16))
-    assert torch.equal(txt_qkv.view(torch.int16), pristine_t.view(torch.int16))
+    check(captured)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is not None,
-    reason="requires NVIDIA CUDA",
-)
 def test_joy_joint_qkv_grad_and_hook_fallback(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("grad or hooked input must use reference fallback")
@@ -238,65 +184,34 @@ def test_joy_joint_qkv_grad_and_hook_fallback(monkeypatch):
         txt_cache,
     ) = _make_qkv_inputs(1, 32, 16, 4, torch.bfloat16, False)
 
-    # Autograd fallback
-    img_qkv_g = img_qkv.clone().requires_grad_(True)
-    iq, ik, iv = img_qkv_g.unbind(2)
-    tq, tk, tv = txt_qkv.unbind(2)
-    jq, jk, jv = joy_image._joy_joint_qkv_qknorm_rope(
-        iq,
-        ik,
-        iv,
-        tq,
-        tk,
-        tv,
-        iq_norm,
-        ik_norm,
-        tq_norm,
-        tk_norm,
-        vis_cache,
-        txt_cache,
-        None,
-        None,
-    )
-    (jq.sum() + jk.sum() + jv.sum()).backward()
-    assert img_qkv_g.grad is not None
+    def project(image):
+        return joy_image._joy_joint_qkv_qknorm_rope(
+            *image.unbind(2),
+            *txt_qkv.unbind(2),
+            iq_norm,
+            ik_norm,
+            tq_norm,
+            tk_norm,
+            vis_cache,
+            txt_cache,
+            None,
+            None,
+        )
 
-    # Hook fallback
-    called = []
-    handle = iq_norm.register_forward_hook(lambda m, i, o: called.append(True))
-    try:
-        with torch.inference_mode():
-            iq2, ik2, iv2 = img_qkv.unbind(2)
-            joy_image._joy_joint_qkv_qknorm_rope(
-                iq2,
-                ik2,
-                iv2,
-                tq,
-                tk,
-                tv,
-                iq_norm,
-                ik_norm,
-                tq_norm,
-                tk_norm,
-                vis_cache,
-                txt_cache,
-                None,
-                None,
-            )
-    finally:
-        handle.remove()
+    with torch.enable_grad():
+        image = img_qkv.clone().requires_grad_(True)
+        jq, jk, jv = project(image)
+        (jq.sum() + jk.sum() + jv.sum()).backward()
+        assert image.grad is not None
+
+    with iq_norm.register_forward_hook(lambda *_: None), torch.inference_mode():
+        project(img_qkv)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is not None,
-    reason="requires NVIDIA CUDA",
-)
-@pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize(("batch", "tokens"), [(1, 256), (2, 128)])
 @torch.inference_mode()
-def test_joy_gated_residual_norm_bit_exact_and_cudagraph(
-    dtype, batch, tokens, monkeypatch
-):
+def test_joy_gated_residual_norm_bit_exact_and_cudagraph(batch, tokens, monkeypatch):
+    dtype = torch.bfloat16
     torch.manual_seed(99)
     gate = BitExactFusionGate("test Joy resnorm", per_signature=True)
     monkeypatch.setattr(joy_image, "_JOY_RESIDUAL_NORM", gate)
@@ -309,30 +224,27 @@ def test_joy_gated_residual_norm_bit_exact_and_cudagraph(
     scale = mod_table[:, 4]
     norm = LayerNormScaleShift(hidden, eps=1e-6, elementwise_affine=False).to("cuda")
 
-    ref_res = joy_image.fused_add_gate(res, upd, g)
-    ref_y = norm(ref_res, shift=shift, scale=scale)
-    opt_res, opt_y = joy_image._joy_gated_residual_norm(res, upd, g, norm, shift, scale)
-    assert torch.equal(opt_res.view(torch.int16), ref_res.view(torch.int16))
-    assert torch.equal(opt_y.view(torch.int16), ref_y.view(torch.int16))
+    args = (res, upd, g, norm, shift, scale)
+
+    def check(actual_res, actual_y):
+        expected = joy_image.fused_add_gate(res, upd, g)
+        y = norm(expected, shift=shift, scale=scale)
+        assert torch.equal(actual_res.view(torch.int16), expected.view(torch.int16))
+        assert torch.equal(actual_y.view(torch.int16), y.view(torch.int16))
+
+    check(*joy_image._joy_gated_residual_norm(*args))
     assert gate.verified_sigs and not gate.disabled
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        g_res, g_y = joy_image._joy_gated_residual_norm(res, upd, g, norm, shift, scale)
+        captured = joy_image._joy_gated_residual_norm(*args)
     res.add_(0.25)
     upd.mul_(0.5)
     mod_table.neg_()
     graph.replay()
-    ref_res2 = joy_image.fused_add_gate(res, upd, g)
-    ref_y2 = norm(ref_res2, shift=shift, scale=scale)
-    assert torch.equal(g_res.view(torch.int16), ref_res2.view(torch.int16))
-    assert torch.equal(g_y.view(torch.int16), ref_y2.view(torch.int16))
+    check(*captured)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is not None,
-    reason="requires NVIDIA CUDA",
-)
 def test_joy_gated_residual_norm_hook_and_grad_fallback(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("hooked or grad input must retain unfused fallback")
@@ -349,13 +261,12 @@ def test_joy_gated_residual_norm_hook_and_grad_fallback(monkeypatch):
     norm = LayerNormScaleShift(hidden, eps=1e-6, elementwise_affine=False).to("cuda")
 
     called = []
-    handle = norm.register_forward_hook(lambda m, i, o: called.append(True))
-    try:
-        with torch.inference_mode():
-            joy_image._joy_gated_residual_norm(res, upd, g, norm, shift, scale)
-        assert called == [True]
-    finally:
-        handle.remove()
+    with (
+        norm.register_forward_hook(lambda *_: called.append(True)),
+        torch.inference_mode(),
+    ):
+        joy_image._joy_gated_residual_norm(res, upd, g, norm, shift, scale)
+    assert called == [True]
 
     res_g = res.clone().requires_grad_(True)
     new_r, y = joy_image._joy_gated_residual_norm(res_g, upd, g, norm, shift, scale)
@@ -363,10 +274,6 @@ def test_joy_gated_residual_norm_hook_and_grad_fallback(monkeypatch):
     assert res_g.grad is not None
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is not None,
-    reason="requires NVIDIA CUDA",
-)
 @torch.inference_mode()
 def test_joy_gated_residual_norm_fp16_uses_reference_fallback(monkeypatch):
     def unexpected(*args, **kwargs):
