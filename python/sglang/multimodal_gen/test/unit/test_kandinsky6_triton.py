@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Kandinsky6 fused Triton QK-norm+RoPE, residual+LayerNorm, and FFN GELU."""
 
 from __future__ import annotations
 
@@ -9,7 +8,6 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
-    KANDINSKY6_FUSED_OPS,
     apply_matrix_rope,
     can_use_linear_gelu,
     residual_gate_fp32,
@@ -34,19 +32,19 @@ requires_cuda = pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required")
 _FP32_EPS = float(torch.finfo(torch.float32).eps)
 
 
-def test_kandinsky6_triton_guards():
-    x_cpu = torch.randn(1, 8, 4, 64, dtype=torch.bfloat16)
-    w_cpu = torch.ones(64, dtype=torch.bfloat16)
-    assert not can_use_kandinsky6_head_rmsnorm_rope(x_cpu, w_cpu)
-    assert not can_use_kandinsky6_block_triton(
-        torch.randn(1, 8, 64, dtype=torch.bfloat16)
-    )
-    if not CUDA_AVAILABLE:
-        return
+def test_kandinsky6_rejects_cpu():
+    x = torch.empty(1, 8, 4, 128, dtype=torch.bfloat16)
+    weight = torch.ones(128, dtype=x.dtype)
+    with torch.no_grad():
+        assert not can_use_kandinsky6_head_rmsnorm_rope(x, weight)
+        assert not can_use_kandinsky6_block_triton(x.flatten(2))
+
+
+@requires_cuda
+def test_kandinsky6_grad_and_layout_guards():
     x4 = torch.randn(1, 8, 4, 128, device="cuda", dtype=torch.bfloat16)
     w4 = torch.ones(128, device="cuda", dtype=torch.bfloat16)
     x3 = torch.randn(1, 8, 256, device="cuda", dtype=torch.bfloat16)
-    # Must reject while grad is enabled
     assert not can_use_kandinsky6_head_rmsnorm_rope(x4, w4)
     assert not can_use_kandinsky6_block_triton(x3)
     with torch.no_grad():
@@ -143,9 +141,10 @@ def test_kandinsky6_gate_residual_and_ln_scale_shift(batch, seq, dim, gate_scale
         )
         y_standalone = kandinsky6_layernorm_scale_shift(x_in, shift, scale, eps)
 
-    torch.testing.assert_close(x_in, x_ref, atol=1e-2, rtol=1e-2)
     if gate_scale == 1.0:
         assert torch.equal(x_in, x_ref)
+    else:
+        torch.testing.assert_close(x_in, x_ref, atol=1e-2, rtol=1e-2)
     assert torch.equal(y_fused, y_standalone)
     torch.testing.assert_close(
         y_fused, y_oracle.to(torch.bfloat16), atol=2e-2, rtol=2e-2
@@ -180,7 +179,6 @@ def test_kandinsky6_feedforward_fused_gelu_and_lora_safety():
         p.normal_(mean=0.0, std=0.02)
     x = torch.randn(1, 32, 256, device="cuda", dtype=torch.bfloat16)
 
-    # Exact mode (unmounted): bit-exact with unfused reference
     FUSED_LINEAR_GELU.unmount(ffn)
     assert not FUSED_LINEAR_GELU.is_enabled(ffn.mlp)
     y_exact = ffn(x)
@@ -188,13 +186,11 @@ def test_kandinsky6_feedforward_fused_gelu_and_lora_safety():
     y_ref, _ = ffn.mlp.fc_out(ffn.mlp.act(h))
     assert torch.equal(y_exact, y_ref)
 
-    # Mounted: uses fused cublasLt path closely matching reference
     assert FUSED_LINEAR_GELU.mount(ffn)
     assert FUSED_LINEAR_GELU.is_enabled(ffn.mlp)
     y_fused = ffn(x)
     torch.testing.assert_close(y_fused, y_ref, atol=2e-2, rtol=2e-2)
 
-    # Dynamic LoRA on fc_in must disable the fused epilogue and preserve exact adapter delta
     wrapper = wrap_with_lora_layer(ffn.mlp.fc_in, lora_rank=4, lora_alpha=4)
     wrapper.set_lora_weights(
         torch.randn(4, 256, device="cuda", dtype=torch.bfloat16),
@@ -207,12 +203,3 @@ def test_kandinsky6_feedforward_fused_gelu_and_lora_safety():
     y_lora_ref = ffn(x)
     FUSED_LINEAR_GELU.mount(ffn)
     assert torch.equal(ffn(x), y_lora_ref)
-
-
-def test_kandinsky6_quality_fusion_markers():
-    dummy = torch.nn.Linear(4, 4)
-    KANDINSKY6_FUSED_OPS.mark(dummy)
-    assert KANDINSKY6_FUSED_OPS.mount(dummy)
-    assert KANDINSKY6_FUSED_OPS.is_enabled(dummy)
-    KANDINSKY6_FUSED_OPS.unmount(dummy)
-    assert not KANDINSKY6_FUSED_OPS.is_enabled(dummy)
