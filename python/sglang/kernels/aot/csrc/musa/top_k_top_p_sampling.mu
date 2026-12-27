@@ -145,7 +145,7 @@ __global__ void TopKTopPSamplingFromProbKernel(DType* probs, IdType* top_k_arr, 
   int real_r_size = d > (BLOCK_THREADS * kRmemEles) ? BLOCK_THREADS * kRmemEles : d;
   int real_rd_size = d > (BLOCK_THREADS * kRmemEles) ? d - BLOCK_THREADS * kRmemEles : 0;
 
-  probs = probs + row_idx * d;
+  probs = probs + static_cast<size_t>(row_idx) * d;
   DType* global_rprobs = probs;
   DType* global_rprobs_d = probs + real_r_size;
 
@@ -167,7 +167,10 @@ __global__ void TopKTopPSamplingFromProbKernel(DType* probs, IdType* top_k_arr, 
 
   // sample and check
   do {
-    temp_storage.sampled_id = d;
+    if (tx == 0) {
+      temp_storage.sampled_id = d;
+      temp_storage.last_valid_id = 0;
+    }
     __syncthreads();
     float u = murand_uniform(&state) * q;
     aggregate = 0;
