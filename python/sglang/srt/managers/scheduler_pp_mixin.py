@@ -228,6 +228,51 @@ class SchedulerPPMixin:
     pp_comm_stream = None
     pp_comm_stream_ctx = nullcontext()
     _pp_stage_capacity_initialized: bool = False
+    # Class-level default for SchedulerPPMixin stand-ins that skip Scheduler.__init__.
+    gracefully_exit: bool = False
+
+    def _pp_may_launch(self: Scheduler) -> bool:
+        if not self.pause_state.may_launch():
+            return False
+        if not self.gracefully_exit:
+            return True
+        # Under attention DP, a rank that honored ShutdownReq still runs one
+        # batch selection so its MLP-sync gather carries the vote to peers.
+        return self.dp_attn_adapter.shutdown_vote_pending()
+
+    def _pp_should_exit(self: Scheduler) -> bool:
+        return (
+            self.gracefully_exit
+            and all(mb is None for mb in self.mbs)
+            and self.pp_outputs is None
+            and not self.last_rank_comm_queue
+            and not self._pp_local_outputs
+        )
+
+    def _pp_finish_shutdown(
+        self: Scheduler,
+        extra_send_windows: Tuple[Optional[PPSyncSendWindow], ...] = (),
+    ) -> None:
+        # Peer receive order: prior iteration's output before this iteration's
+        # requests and capacity digest.
+        self._pp_commit_comm_work(self.send_output_work)
+        self._pp_commit_comm_work(self.send_req_work)
+        self._pp_commit_comm_work(self._pp_capacity_send_work)
+        for window in (
+            self.pp_transfer_poll_send_window,
+            self.grammar_manager.pp_sync_send_window,
+            *extra_send_windows,
+        ):
+            if window is not None:
+                window.drain()
+        if isinstance(self.tree_cache, UnifiedRadixCache):
+            self.tree_cache.drain_pp_sync_work()
+        comm_stream = self.pp_comm_stream or self.schedule_stream
+        if comm_stream is not None:
+            comm_stream.synchronize()
+        # Fence stages so none tears down communicators while another still receives.
+        if self.pp_group.cpu_group is not None and torch.distributed.is_initialized():
+            torch.distributed.barrier(group=self.pp_group.cpu_group)
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -276,7 +321,7 @@ class SchedulerPPMixin:
                     self._pp_send_capacity_digest()
                 with torch.profiler.record_function("get_next_batch_to_run"):
                     batch = None
-                    if self.pause_state.may_launch():
+                    if self._pp_may_launch():
                         plan = self.get_next_batch_to_run(
                             running_batch=self.running_batch,
                             last_batch=self.last_batch,
@@ -347,6 +392,10 @@ class SchedulerPPMixin:
                 # `self.last_batch` is the one reloaded for this micro-batch, so
                 # pass the batch this iteration launched.
                 self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
+
+                if self._pp_should_exit():
+                    self._pp_finish_shutdown()
+                    return
 
             # When the server is idle, self-check and re-init some states
             if server_is_idle:
@@ -661,7 +710,7 @@ class SchedulerPPMixin:
                 )
                 self._process_hicache_events()
                 batch = None
-                if self.pause_state.may_launch():
+                if self._pp_may_launch():
                     prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
                     self.running_batch = prefill_plan.running_batch
@@ -739,6 +788,14 @@ class SchedulerPPMixin:
 
                 self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
 
+                if self._pp_should_exit():
+                    self._pp_finish_shutdown(
+                        extra_send_windows=(
+                            self.disagg_prefill_bootstrap_queue.pp_poll_send_window,
+                        )
+                    )
+                    return
+
             # When the server is idle, self-check and re-init some states
             if server_is_idle:
                 self._sched_idled = True
@@ -788,8 +845,8 @@ class SchedulerPPMixin:
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
 
-                # Paused: open no new queue consensus; every stage skips together.
-                may_launch = self.pause_state.may_launch()
+                # Paused or shutting down: open no new queue consensus; every stage skips together.
+                may_launch = self._pp_may_launch()
                 retract_rids = prealloc_rids = transferred_rids = None
                 if may_launch:
                     # reaching consensus through PP ranks
@@ -945,6 +1002,18 @@ class SchedulerPPMixin:
                 self.running_batch.batch_is_full = False
 
                 self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
+
+                if (
+                    self._pp_should_exit()
+                    and all(x is None for x in rmbs)
+                    and all(x is None for x in pmbs)
+                    and all(x is None for x in tmbs)
+                    and consensus_retract_rids is None
+                    and consensus_prealloc_rids is None
+                    and release_rids is None
+                ):
+                    self._pp_finish_shutdown()
+                    return
 
             # When the server is idle, self-check and re-init some states
             queue_size = (
