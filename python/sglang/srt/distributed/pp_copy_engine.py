@@ -14,9 +14,10 @@ small sampled outputs stay on NCCL.
 
 Copies run on copy engines (cuMemcpyDtoDAsync), a flag write is a one-word memset and
 a wait is a stream memory operation, so a receive posted early holds no SM while the
-forward runs, unlike an NCCL receive kernel. The sender's next forward only has to wait
-for its own staging copy, never for the receiver. The metadata of every message (keys,
-shapes, dtypes, offsets) travels on the PP group's CPU channel, in send order.
+forward runs, unlike an NCCL receive kernel. A graph replay that reuses the sent tensors
+waits for their staging copy, so at most until the receiver pulled the message before.
+The metadata of every message (keys, shapes, dtypes, offsets) travels on the PP group's
+CPU channel, in send order.
 """
 
 from __future__ import annotations
@@ -125,36 +126,6 @@ def plan_layout(
     return tuple(entries), offset
 
 
-def proxy_message_bytes(
-    *,
-    num_tokens: int,
-    hidden_size: int,
-    dtype: torch.dtype,
-    hc_hidden_size: Optional[int],
-    pp_proxy_topk_size: Optional[int],
-    pp_proxy_residual_num_blocks: Optional[int],
-    pp_proxy_dspark_hidden_size: int,
-) -> int:
-    """Staging bytes of the proxy a stage receives after a `num_tokens` forward,
-    keyed in the order the model adds its tensors."""
-    from sglang.srt.model_executor.runner_utils.buffers import (
-        allocate_pp_proxy_tensors,
-    )
-
-    with torch.device("meta"):
-        tensors = allocate_pp_proxy_tensors(
-            max_num_tokens=num_tokens,
-            max_hidden_tokens=num_tokens,
-            hidden_size=hidden_size,
-            dtype=dtype,
-            hc_hidden_size=hc_hidden_size,
-            pp_proxy_topk_size=pp_proxy_topk_size,
-            pp_proxy_residual_num_blocks=pp_proxy_residual_num_blocks,
-            pp_proxy_dspark_hidden_size=pp_proxy_dspark_hidden_size,
-        )
-    return plan_layout(list(tensors.items()))[1]
-
-
 def copy_engine_refusal(
     *,
     backend: str,
@@ -261,15 +232,11 @@ class PPCopyEngineTransport:
         self._send_seq = 0
         self._recv_seq = 0
 
-    @property
-    def send_stream(self) -> torch.cuda.Stream:
-        return self._send_stream
-
     def send(
         self,
         tensors: Sequence[Tuple[str, torch.Tensor]],
         *,
-        ready_event: Optional[torch.Event],
+        ready_event: torch.Event,
     ) -> Optional[Tuple[CopyEngineDescriptor, torch.Event]]:
         """Stage `tensors` for the next rank once `ready_event` fires. Returns the
         descriptor to send on the CPU channel and the event after the staging copy
@@ -281,8 +248,7 @@ class PPCopyEngineTransport:
         base = self._staging.data_ptr()
         stream = self._send_stream
         with self._device_module.stream(stream):
-            if ready_event is not None:
-                stream.wait_event(ready_event)
+            stream.wait_event(ready_event)
             if seq > 1:
                 self._driver.wait(stream, self._own_empty, seq - 1)
             for (_, source), entry in zip(tensors, entries):

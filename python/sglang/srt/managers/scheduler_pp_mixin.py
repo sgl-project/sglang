@@ -27,7 +27,7 @@ from sglang.srt.distributed.pp_copy_engine import (
     PPCopyEngineTransport,
     agree_on_copy_engine,
     copy_engine_refusal,
-    proxy_message_bytes,
+    plan_layout,
     set_up_pp_copy_engine,
 )
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
@@ -60,6 +60,7 @@ from sglang.srt.mem_cache.kv.alloc.invariants import STAGE_CAPACITY_AGREEMENT
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -1205,7 +1206,6 @@ class SchedulerPPMixin:
             logger.info(
                 "PP tensor communication overlap enabled on a dedicated CUDA stream"
             )
-        self._pp_copy_engine_proxy_staged = None
 
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
@@ -1386,25 +1386,28 @@ class SchedulerPPMixin:
         if chunked and schedule.enable_dynamic_chunking:
             num_tokens = max(chunk, schedule.max_prefill_tokens)
         model_config = model_runner.model_config
-        return proxy_message_bytes(
-            num_tokens=num_tokens,
-            hidden_size=model_config.hidden_size,
-            dtype=model_runner.dtype,
-            hc_hidden_size=model_config.hc_hidden_size,
-            pp_proxy_topk_size=model_runner.get_pp_proxy_topk_size(),
-            pp_proxy_residual_num_blocks=(
-                model_runner.get_pp_proxy_residual_num_blocks()
-            ),
-            pp_proxy_dspark_hidden_size=(
-                model_runner.get_pp_proxy_dspark_hidden_size()
-            ),
-        )
+        with torch.device("meta"):
+            tensors = allocate_pp_proxy_tensors(
+                max_num_tokens=num_tokens,
+                max_hidden_tokens=num_tokens,
+                hidden_size=model_config.hidden_size,
+                dtype=model_runner.dtype,
+                hc_hidden_size=model_config.hc_hidden_size,
+                pp_proxy_topk_size=model_runner.get_pp_proxy_topk_size(),
+                pp_proxy_residual_num_blocks=(
+                    model_runner.get_pp_proxy_residual_num_blocks()
+                ),
+                pp_proxy_dspark_hidden_size=(
+                    model_runner.get_pp_proxy_dspark_hidden_size()
+                ),
+            )
+        return plan_layout(list(tensors.items()))[1]
 
     def _pp_send_proxy_by_copy_engine(
         self: Scheduler,
         tensor_dict: Dict[str, torch.Tensor],
         *,
-        ready_event: Optional[torch.Event],
+        ready_event: torch.Event,
     ) -> Optional[List[P2PWork]]:
         """Stage the dict's device tensors for the next rank and send the rest, with
         the staging descriptor, on the CPU channel; None to use the NCCL path."""
@@ -1413,15 +1416,8 @@ class SchedulerPPMixin:
             for key, value in tensor_dict.items()
             if isinstance(value, torch.Tensor) and not value.is_cpu
         ]
-        if not tensors:
-            return None
-        if ready_event is None:
-            # Without a producer event, stage after everything queued on this stream.
-            ready_event = self.device_module.Event()
-            ready_event.record(self.device_module.current_stream())
         staged = self.pp_copy_engine.send(tensors, ready_event=ready_event)
         if staged is None:
-            self._pp_copy_engine_proxy_staged = None
             logger.warning_once(
                 "A PP proxy exceeds the copy-engine staging; sending it over NCCL."
             )
@@ -1471,7 +1467,7 @@ class SchedulerPPMixin:
             self.send_proxy_requires_forward_fence
             and self._pp_copy_engine_proxy_staged is not None
         ):
-            # The graph's output buffers are free once staged, whatever the next rank does.
+            # The graph's output buffers are free once staged.
             self.pp_send_done_event = self._pp_copy_engine_proxy_staged
         self._pp_copy_engine_proxy_staged = None
         self.send_proxy_requires_forward_fence = False

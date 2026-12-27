@@ -14,6 +14,7 @@ import torch.distributed as dist
 from sglang.srt.distributed import pp_copy_engine as ce
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, fork_ranks
 
@@ -33,9 +34,9 @@ class _Stream:
 
 
 class _Event:
-    def __init__(self):
+    def __init__(self, done=False):
         self.recorded_on = None
-        self.done = False
+        self.done = done
 
     def record(self, stream):
         self.recorded_on = stream
@@ -134,10 +135,10 @@ class TestCopyEngineProtocol(CustomTestCase):
         sent = []
         for i in range(5):
             tensors = _message(i)
-            descriptor, _ = sender.send(tensors, ready_event=None)
+            descriptor, _ = sender.send(tensors, ready_event=_Event(done=True))
             sent.append((descriptor, tensors))
         # The sender's stream runs ahead first, as far as its flags allow.
-        blocked = _run([sender.send_stream])
+        blocked = _run([sender._send_stream])
         self.assertEqual(
             [op[0] for _, op in blocked],
             ["wait"],
@@ -145,11 +146,11 @@ class TestCopyEngineProtocol(CustomTestCase):
         )
         for descriptor, tensors in sent:
             out, pulled = receiver.recv(descriptor, device="cpu")
-            _run([receiver._recv_stream, sender.send_stream])
+            _run([receiver._recv_stream, sender._send_stream])
             self.assertTrue(pulled.done)
             for key, tensor in tensors:
                 torch.testing.assert_close(out[key], tensor, rtol=0, atol=0)
-        self.assertEqual(_run([sender.send_stream, receiver._recv_stream]), [])
+        self.assertEqual(_run([sender._send_stream, receiver._recv_stream]), [])
 
     def test_zero_row_message_skips_its_copies_and_keeps_the_sequence(self):
         """An idle attention-DP rank sends a 0-row proxy: neither side may copy its
@@ -159,23 +160,23 @@ class TestCopyEngineProtocol(CustomTestCase):
             ("hidden_states", torch.zeros(0, 6, dtype=torch.bfloat16)),
             ("residual", torch.zeros(0, 6, dtype=torch.bfloat16)),
         ]
-        first, _ = sender.send(empty, ready_event=None)
+        first, _ = sender.send(empty, ready_event=_Event(done=True))
         out, _ = receiver.recv(first, device="cpu")
-        for stream in (sender.send_stream, receiver._recv_stream):
+        for stream in (sender._send_stream, receiver._recv_stream):
             self.assertNotIn("copy", [op[0] for op in stream.ops])
         self.assertEqual(out["hidden_states"].shape, (0, 6))
         tensors = _message(1)
-        second, _ = sender.send(tensors, ready_event=None)
+        second, _ = sender.send(tensors, ready_event=_Event(done=True))
         out, pulled = receiver.recv(second, device="cpu")
-        self.assertEqual(_run([sender.send_stream, receiver._recv_stream]), [])
+        self.assertEqual(_run([sender._send_stream, receiver._recv_stream]), [])
         self.assertTrue(pulled.done)
         for key, tensor in tensors:
             torch.testing.assert_close(out[key], tensor, rtol=0, atol=0)
 
     def test_messages_must_be_received_in_send_order(self):
         sender, receiver = _ring(2)
-        first, _ = sender.send(_message(0), ready_event=None)
-        second, _ = sender.send(_message(1), ready_event=None)
+        first, _ = sender.send(_message(0), ready_event=_Event(done=True))
+        second, _ = sender.send(_message(1), ready_event=_Event(done=True))
         with self.assertRaises(RuntimeError):
             receiver.recv(second, device="cpu")
         receiver.recv(first, device="cpu")
@@ -187,9 +188,9 @@ class TestCopyEngineProtocol(CustomTestCase):
         sender, receiver = _ring(2)
         forward_done = _Event()
         descriptor, staged = sender.send(_message(0), ready_event=forward_done)
-        kinds = [op[0] for op in sender.send_stream.ops]
+        kinds = [op[0] for op in sender._send_stream.ops]
         self.assertEqual(kinds, ["wait_event", "copy", "copy", "write", "record"])
-        self.assertIs(staged.recorded_on, sender.send_stream)
+        self.assertIs(staged.recorded_on, sender._send_stream)
         receiver.recv(descriptor, device="cpu")
         kinds = [op[0] for op in receiver._recv_stream.ops]
         self.assertEqual(kinds, ["wait", "copy", "copy", "write", "record"])
@@ -199,9 +200,9 @@ class TestCopyEngineProtocol(CustomTestCase):
         left behind would stall the next copy-engine message."""
         sender, _ = _ring(2, staging_bytes=256 + 40)
         tensors = [(key, torch.zeros(10, dtype=torch.float32)) for key in "abc"]
-        self.assertIsNone(sender.send(tensors, ready_event=None))
-        self.assertFalse(sender.send_stream.ops)
-        descriptor, _ = sender.send(tensors[:2], ready_event=None)
+        self.assertIsNone(sender.send(tensors, ready_event=_Event(done=True)))
+        self.assertFalse(sender._send_stream.ops)
+        descriptor, _ = sender.send(tensors[:2], ready_event=_Event(done=True))
         self.assertEqual(descriptor.seq, 1)
         self.assertEqual([entry.offset for entry in descriptor.entries], [0, 256])
 
@@ -210,7 +211,6 @@ class _Transport:
     def __init__(self, staged=True):
         self.staged = staged
         self.sent, self.pulled = [], []
-        self.send_stream = SimpleNamespace(name="ce-send")
 
     def send(self, tensors, ready_event):
         self.sent.append([k for k, _ in tensors])
@@ -255,7 +255,7 @@ def _scheduler(transport, inbound=()):
 class TestCopyEngineScheduling(CustomTestCase):
     def test_graph_outputs_wait_only_for_the_local_staging_copy(self):
         """A replayed graph overwrites its output buffers; the next forward must wait
-        until they are staged, and only that, not until the next stage pulled them."""
+        until they are staged, not until the next stage pulled this message."""
         transport = _Transport()
         scheduler, sent = _scheduler(transport)
         # Device tensors (meta: no data is touched); CPU tensors stay in the metadata.
@@ -276,11 +276,10 @@ class TestCopyEngineScheduling(CustomTestCase):
         self.assertIn(pp_mod._COPY_ENGINE_KEY, sent[0])
 
     def test_message_larger_than_the_staging_goes_over_nccl_with_its_tensors(self):
-        """A proxy that falls back to NCCL leaves no staging event behind, or the
-        next forward would be fenced on it instead of on the NCCL send."""
+        """A proxy that falls back to NCCL keeps its tensors and leaves no staging event,
+        or the next forward would be fenced on it instead of on the NCCL send."""
         transport = _Transport(staged=False)
         scheduler, sent = _scheduler(transport)
-        scheduler._pp_copy_engine_proxy_staged = "staged-earlier"
         scheduler._pp_send_dict_to_next_stage(
             {"hidden_states": torch.ones(2, device="meta")}, msg_type="proxy"
         )
@@ -354,15 +353,18 @@ class TestCopyEngineSelection(CustomTestCase):
         hidden, topk = 7, 5
         for name, topk_size in (("plain", None), ("dsa", topk)):
             with self.subTest(name):
-                staging = ce.proxy_message_bytes(
-                    num_tokens=33,
-                    hidden_size=hidden,
-                    dtype=torch.bfloat16,
-                    hc_hidden_size=None,
-                    pp_proxy_topk_size=topk_size,
-                    pp_proxy_residual_num_blocks=None,
-                    pp_proxy_dspark_hidden_size=0,
-                )
+                with torch.device("meta"):
+                    largest = allocate_pp_proxy_tensors(
+                        max_num_tokens=33,
+                        max_hidden_tokens=33,
+                        hidden_size=hidden,
+                        dtype=torch.bfloat16,
+                        hc_hidden_size=None,
+                        pp_proxy_topk_size=topk_size,
+                        pp_proxy_residual_num_blocks=None,
+                        pp_proxy_dspark_hidden_size=0,
+                    )
+                staging = ce.plan_layout(list(largest.items()))[1]
 
                 def message(tokens):
                     tensors = [
