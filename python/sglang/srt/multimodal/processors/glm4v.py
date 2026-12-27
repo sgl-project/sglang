@@ -674,7 +674,6 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             mm_feature_transport=self._feature_transport.mm_feature_transport,
             processor_device=processor_device,
             transport_dtype=self._pixel_values_dtype,
-            packed_uint8=False,
         )
         if not any(staged is not None for staged in planned):
             return None

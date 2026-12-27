@@ -3,7 +3,9 @@
 import bisect
 import logging
 import types
+import weakref
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple
 
@@ -38,6 +40,47 @@ _is_xpu = is_xpu()
 
 embedding_cache: Optional[MultiModalStaticCache] = None
 host_offload_event: Optional[torch.cuda.Event] = None
+_host_offload_tracked_event: Optional[torch.cuda.Event] = None
+_host_offload_pending: Dict[int, weakref.ReferenceType[torch.Tensor]] = {}
+
+
+def _discard_pending_offload(
+    ref: weakref.ReferenceType[torch.Tensor], tensor_id: int
+) -> None:
+    if _host_offload_pending.get(tensor_id) is ref:
+        _host_offload_pending.pop(tensor_id, None)
+
+
+def record_host_offload_event(
+    event: torch.cuda.Event, tensors: Sequence[torch.Tensor]
+) -> None:
+    """Track CPU tensors whose async D2H offload finishes at ``event``."""
+    global host_offload_event, _host_offload_tracked_event
+    host_offload_event = event
+    _host_offload_tracked_event = event
+    for tensor in tensors:
+        tensor_id = id(tensor)
+        _host_offload_pending[tensor_id] = weakref.ref(
+            tensor, lambda ref, tid=tensor_id: _discard_pending_offload(ref, tid)
+        )
+
+
+def _is_pending_host_offload(tensor: torch.Tensor) -> bool:
+    if host_offload_event is None or not tensor.is_cpu:
+        return False
+    if _host_offload_tracked_event is not host_offload_event:
+        return True
+    ref = _host_offload_pending.get(id(tensor))
+    return ref is not None and ref() is tensor
+
+
+def _synchronize_host_offload() -> None:
+    global host_offload_event, _host_offload_tracked_event
+    if host_offload_event is not None:
+        host_offload_event.synchronize()
+        host_offload_event = None
+        _host_offload_tracked_event = None
+        _host_offload_pending.clear()
 
 
 def init_mm_embedding_cache(max_size: int = 0, host_size: int = 0):
@@ -116,10 +159,10 @@ def _get_precomputed_embedding(
     """
     if host_offload_event is not None and any(
         isinstance(item.precomputed_embeddings, torch.Tensor)
-        and item.precomputed_embeddings.is_cpu
+        and _is_pending_host_offload(item.precomputed_embeddings)
         for item in items
     ):
-        host_offload_event.synchronize()
+        _synchronize_host_offload()
     precomputed_embeddings = []
     max_iterations = min(len(items_size) - 1, len(prefix_length))
 
@@ -296,30 +339,52 @@ def _move_items_to_device(
     data_embedding_func: DataEmbeddingFunc,
 ) -> None:
     """Wait for feature readiness and upload unless the encoder defers the move."""
-    defer_move = _can_skip_pre_embed_feature_move(data_embedding_func)
-    has_deferred_cpu = any(
-        isinstance(item.feature, torch.Tensor)
-        and item.feature.is_cpu
-        and has_deferred_image_preprocess(item)
-        for item in items
-    )
-    if host_offload_event is not None and any(
-        isinstance(item.feature, torch.Tensor) and item.feature.is_cpu for item in items
-    ):
-        if defer_move or has_deferred_cpu or device.type != "cuda":
-            # Deferred encoders can read CPU subsets of a mixed-device batch.
-            host_offload_event.synchronize()
-        else:
-            torch.cuda.current_stream(device).wait_event(host_offload_event)
-    if defer_move:
-        return
-    for item in items:
-        if (
+    if _can_skip_pre_embed_feature_move(data_embedding_func):
+        if host_offload_event is not None and any(
             isinstance(item.feature, torch.Tensor)
-            and item.feature.device != device
-            and not has_deferred_image_preprocess(item)
+            and _is_pending_host_offload(item.feature)
+            for item in items
         ):
-            item.feature = item.feature.to(device, non_blocking=True)
+            _synchronize_host_offload()
+        return
+
+    if host_offload_event is None:
+        for item in items:
+            feature = item.feature
+            if (
+                isinstance(feature, torch.Tensor)
+                and feature.device != device
+                and not has_deferred_image_preprocess(item)
+            ):
+                item.feature = feature.to(device, non_blocking=True)
+        return
+
+    to_upload: List[MultimodalDataItem] = []
+    needs_host_sync = False
+    needs_stream_wait = False
+    for item in items:
+        feature = item.feature
+        if not isinstance(feature, torch.Tensor):
+            continue
+        pending = _is_pending_host_offload(feature)
+        if not pending and feature.device == device:
+            continue
+        deferred = has_deferred_image_preprocess(item)
+        if pending:
+            if deferred or device.type != "cuda":
+                needs_host_sync = True
+            else:
+                needs_stream_wait = True
+        if feature.device != device and not deferred:
+            to_upload.append(item)
+
+    if needs_host_sync:
+        _synchronize_host_offload()
+    elif needs_stream_wait:
+        torch.cuda.current_stream(device).wait_event(host_offload_event)
+
+    for item in to_upload:
+        item.feature = item.feature.to(device, non_blocking=True)
 
 
 def _item_overlap(

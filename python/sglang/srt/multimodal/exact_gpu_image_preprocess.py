@@ -815,7 +815,6 @@ def plan_deferred_exact_gpu_images(
     mm_feature_transport: str,
     processor_device: Optional[str],
     transport_dtype: Optional[torch.dtype],
-    packed_uint8: bool = False,
 ) -> list[Optional[tuple[torch.Tensor, torch.Tensor, DeferredTorchvisionResizeSpec]]]:
     """Stage eligible images for deferred ``mm.resize_rgb`` execution on the vision rank.
 
@@ -888,13 +887,9 @@ def plan_deferred_exact_gpu_images(
         if canvas_h * canvas_w * 3 * temporal_patch_size > _MAX_INDEX:
             continue
 
-        if packed_uint8:
-            # #61137 transports single-frame uint8 patches when packing applies.
-            processed_bytes = canvas_h * canvas_w * 3
-        else:
-            processed_bytes = (
-                canvas_h * canvas_w * 3 * temporal_patch_size * unpacked_elem_bytes
-            )
+        processed_bytes = (
+            canvas_h * canvas_w * 3 * temporal_patch_size * unpacked_elem_bytes
+        )
 
         if not should_defer_gpu_image_preprocess(
             raw_bytes=raw_bytes,

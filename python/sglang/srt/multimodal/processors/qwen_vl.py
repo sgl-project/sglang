@@ -1045,7 +1045,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         deferred_planned: list[
             Optional[tuple[torch.Tensor, torch.Tensor, DeferredTorchvisionResizeSpec]]
         ] = [None] * len(entries)
-        if self.supports_deferred_image_preprocess:
+        # When lossless uint8 patch packing (#61137) applies, it already avoids
+        # float bloat while keeping resize asynchronous in the tokenizer.
+        if self.supports_deferred_image_preprocess and plan is None:
             deferred_planned = plan_deferred_exact_gpu_images(
                 processor.image_processor,
                 [entry.media for entry in entries],
@@ -1053,7 +1055,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 mm_feature_transport=self._feature_transport.mm_feature_transport,
                 processor_device=processor_device,
                 transport_dtype=self._pixel_values_dtype,
-                packed_uint8=plan is not None,
             )
 
         eager_indices = [

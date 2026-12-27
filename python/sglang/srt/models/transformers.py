@@ -1517,11 +1517,12 @@ class MultiModalMixin:
             return
         stream = torch.cuda.current_stream(feature.device)
         feature.record_stream(stream)
-        item.feature = feature.to("cpu", non_blocking=True)
+        host_feature = feature.to("cpu", non_blocking=True)
+        item.feature = host_feature
         copy_event = torch.cuda.Event()
         copy_event.record(stream)
         item.model_specific_data[CUDA_IPC_FEATURE_COPY_EVENT_KEY] = copy_event
-        mm_schedule.host_offload_event = copy_event
+        mm_schedule.record_host_offload_event(copy_event, (host_feature,))
 
     def _encode_modality_items(
         self, modality_name: str, items: list[MultimodalDataItem]
