@@ -43,7 +43,6 @@ _STAT_TIME_KEYS = ("created_time", "queue_start", "queue_end", "last_event_time"
 def _prepare_workload_requests(
     dataset: BaseDataset, *, id_prefix: str, role_label: str
 ) -> list[GenericRequest]:
-    """Copy workload records and assign collision-free position IDs where absent."""
     requests = [
         replace(
             req,
@@ -112,12 +111,25 @@ def _shutdown_runners(runners: Sequence) -> None:
         raise errors[0]
 
 
+def _validate_routing_arrival(req, previous_arrival: float) -> float:
+    arrival = float(req.custom_params.get("created_time", 0))
+    if not math.isfinite(arrival) or arrival < previous_arrival:
+        raise ValueError("created_time must be finite, non-negative and non-decreasing")
+    if any(
+        req.custom_params.get(key) is not None
+        for key in ("routing_prefix", "routing_engine_loads")
+    ):
+        raise ValueError(
+            "Thin policies do not replay routing_prefix or routing_engine_loads"
+        )
+    return arrival
+
+
 def _run_instance_subsets(
     runners: Sequence,
     subsets: Sequence[list[GenericRequest]],
     config: BenchmarkConfig,
 ) -> tuple[list[Optional[dict]], dict[str, dict]]:
-    """Run each instance on its routed subset and align timestamps to workload origin."""
     jobs = [(index, reqs) for index, reqs in enumerate(subsets) if reqs]
     if not jobs:
         return [None] * len(runners), {}
@@ -246,19 +258,9 @@ class PDRouter:
         prefill_policy = ROUTING_POLICIES[self.prefill_policy]()
         decode_policy = ROUTING_POLICIES[self.decode_policy]()
         for req in requests:
-            arrival = float(req.custom_params.get("created_time", 0))
-            if not math.isfinite(arrival) or arrival < previous_arrival:
-                raise ValueError(
-                    "created_time must be finite, non-negative and non-decreasing"
-                )
-            previous_arrival = arrival
-            if any(
-                req.custom_params.get(key) is not None
-                for key in ("routing_prefix", "routing_engine_loads")
-            ):
-                raise ValueError(
-                    "Thin policies do not replay routing_prefix or routing_engine_loads"
-                )
+            arrival = previous_arrival = _validate_routing_arrival(
+                req, previous_arrival
+            )
             end = end_times.get(req.extra_args.get("rid"))
             p = prefill_policy.select(
                 prefill.workers_at(arrival), SelectionContext(req)

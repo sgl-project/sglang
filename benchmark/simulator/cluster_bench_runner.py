@@ -1,6 +1,5 @@
 """In-process OFFLINE benchmark runner for multi-instance co-located serving clusters."""
 
-import math
 from dataclasses import asdict, replace
 from typing import Optional, Sequence, Union
 
@@ -26,6 +25,7 @@ from benchmark.simulator.pd_bench_runner import (
     _rebase_stats_to_origin,
     _run_instance_subsets,
     _shutdown_runners,
+    _validate_routing_arrival,
 )
 from sglang.srt.server_args import ServerArgs
 
@@ -71,19 +71,9 @@ class ClusterRouter:
         indices = []
         previous_arrival = 0.0
         for req in requests:
-            arrival = float(req.custom_params.get("created_time", 0))
-            if not math.isfinite(arrival) or arrival < previous_arrival:
-                raise ValueError(
-                    "created_time must be finite, non-negative and non-decreasing"
-                )
-            previous_arrival = arrival
-            if any(
-                req.custom_params.get(key) is not None
-                for key in ("routing_prefix", "routing_engine_loads")
-            ):
-                raise ValueError(
-                    "Thin policies do not replay routing_prefix or routing_engine_loads"
-                )
+            arrival = previous_arrival = _validate_routing_arrival(
+                req, previous_arrival
+            )
             worker = policy_impl.select(pool.workers_at(arrival), SelectionContext(req))
             if worker is None:
                 raise ValueError("No cluster worker selected")
@@ -253,10 +243,6 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
     def flush_cache(self):
         for runner in self.runners:
             runner.flush_cache()
-
-    def clear_hicache_storage(self):
-        for runner in self.runners:
-            runner.clear_hicache_storage()
 
     def shutdown(self):
         if self._shutdown:
