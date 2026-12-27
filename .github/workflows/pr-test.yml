@@ -10,14 +10,15 @@ run-name: >-
 on:
   schedule:
     - cron: '0 11,23 * * *'  # Run 2x daily, 12h apart, off PR-push peaks
-  # The workflow file comes from the base branch, so a PR cannot edit the gate (pr-gate.yml,
-  # approval-mode commit). No `labeled` type: a label event would cancel the run in progress
-  # through the concurrency group; the approving slash command reruns the gated run instead.
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main, 'release/**']
   workflow_dispatch:
     inputs:
+      enable_nvidia_gb300:
+        description: "Add the non-blocking NVIDIA GB300 pilot to this run; existing CI selection still applies"
+        required: false
+        type: boolean
+        default: false
       force_continue_on_error:
         description: "Force continue-on-error (test scheduled CI behavior)"
         required: false
@@ -56,7 +57,8 @@ concurrency:
   #   (without it, both resolve the branch segment to 'main' and block each other)
   # - a PR keys on its number: github.head_ref is a bare branch name with no owner,
   #   so two forks using the same name would share one group and cancel each other
-  group: pr-test-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref_name || 'default' }}-${{ inputs.git_ref || 'all' }}
+  # A pilot dispatch must not cancel an ordinary manual run on the same ref.
+  group: pr-test-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref_name || 'default' }}-${{ inputs.git_ref || 'all' }}${{ github.event_name == 'workflow_dispatch' && inputs.enable_nvidia_gb300 == true && '-nvidia-gb300-pilot' || '' }}
   cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 
 env:
@@ -192,7 +194,9 @@ jobs:
         needs.detect-changes.outputs.jit_kernel == 'true' ||
         needs.detect-changes.outputs.multimodal_gen == 'true' ||
         needs.detect-changes.outputs.processor == 'true' ||
-        needs.detect-changes.outputs.server_args_docs == 'true'
+        needs.detect-changes.outputs.server_args_docs == 'true' ||
+        needs.detect-changes.outputs.vlm == 'true' ||
+        needs.detect-changes.outputs.cookbook_commands == 'true'
       )
     uses: ./.github/workflows/pr-gate.yml
     with:
@@ -256,7 +260,8 @@ jobs:
        needs.check-changes.outputs.multimodal_gen != 'true' ||
        needs.check-changes.outputs.main_package == 'true' ||
        needs.check-changes.outputs.jit_kernel == 'true' ||
-       needs.check-changes.outputs.sgl_kernel == 'true') &&
+       needs.check-changes.outputs.sgl_kernel == 'true' ||
+       needs.check-changes.outputs.vlm == 'true') &&
       (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped')
       && needs.call-gate.outputs.opted-in != 'false'
     uses: ./.github/workflows/_pr-test-rust-ext-build.yml
@@ -265,11 +270,21 @@ jobs:
       git_ref: ${{ inputs.git_ref || '' }}
     secrets: inherit
 
+  # Only the base GPU stages (base-b / base-c) consume the aarch64 Rust
+  # extensions and sgl-router binaries; VLM-only, diffusion-only, and CPU-only
+  # PRs do not need them. Non-PR runs still seed the caches.
   # gb300 is Grace, and PyO3 modules are portable across neither arch nor
   # interpreter, so it can use nothing the job above builds.
   rust-ext-build-aarch64:
     needs: [check-changes, call-gate]
-    if: *build-gate
+    if: &base-build-gate |
+      !cancelled() &&
+      needs.check-changes.result == 'success' &&
+      (github.event_name != 'pull_request_target' ||
+       needs.check-changes.outputs.main_package == 'true' ||
+       needs.check-changes.outputs.sgl_kernel == 'true') &&
+      (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped')
+      && needs.call-gate.outputs.opted-in != 'false'
     uses: ./.github/workflows/_pr-test-rust-ext-build.yml
     with:
       runs_on: ubuntu-22.04-arm
@@ -281,7 +296,7 @@ jobs:
 
   sgl-router-build:
     needs: [check-changes, call-gate]
-    if: *build-gate
+    if: *base-build-gate
     uses: ./.github/workflows/_pr-test-sgl-router-build.yml
     with:
       runs_on: ubuntu-22.04
@@ -290,7 +305,7 @@ jobs:
 
   sgl-router-build-aarch64:
     needs: [check-changes, call-gate]
-    if: *build-gate
+    if: *base-build-gate
     uses: ./.github/workflows/_pr-test-sgl-router-build.yml
     with:
       runs_on: ubuntu-22.04-arm
@@ -318,19 +333,23 @@ jobs:
   # =============================================== jit-kernel ====================================================
 
   call-jit-kernel-tests:
-    needs: [check-changes, call-gate, sgl-kernel-build-wheels, rust-ext-build]
+    needs: [check-changes, call-gate, wait-for-base-a, sgl-kernel-build-wheels, rust-ext-build]
     # Run on scheduled/parallel-dispatch runs (same pattern as the base-* stages) so the
     # jit_kernel suite is exercised on main 3x daily, not only on PRs that touch kernels/**.
     # check-changes already forces jit_kernel='true' on scheduled runs (run_all_tests).
+    # Pure jit-kernel PRs leave wait-for-base-a skipped and dispatch immediately; PRs that
+    # also touch main_package/sgl_kernel gate behind wait-for-base-a.
     if: |
       (always() &&
-      ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) || (!failure() && !cancelled())) &&
+      ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) ||
+       (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled')) &&
       needs.check-changes.outputs.jit_kernel == 'true')
       && needs.call-gate.outputs.opted-in != 'false'
     uses: ./.github/workflows/pr-test-jit-kernel.yml
     with:
       runs_on_map: ${{ needs.check-changes.outputs.runs_on_map }}
       jit_kernel: ${{ needs.check-changes.outputs.jit_kernel }}
+      diffusion_kernel_only: ${{ needs.check-changes.outputs.diffusion_kernel_only == 'true' && !inputs.test_parallel_dispatch && !inputs.run_all_tests }}
       # On scheduled/parallel-dispatch runs sgl-kernel-build-wheels is skipped, so the wheel
       # artifact does not exist. Force sgl_kernel='false' there so the jit-kernel jobs skip the
       # wheel download and run against the released/pinned sgl-kernel instead of a fresh build.
@@ -386,6 +405,71 @@ jobs:
     # No `secrets: inherit`: this stage has no secret consumer, unlike the GPU
     # stages' coredump upload. GITHUB_TOKEN and permissions inherit regardless.
 
+  # A PR that only regenerates python/sglang/cli/_commands/ from the Cookbook runs
+  # the cli group of base-a-test-cpu here, not the whole suite. With main_package,
+  # base-a-test-cpu runs those files and this lane has no partition.
+  cli-test-cpu:
+    needs: [check-changes, call-gate, rust-ext-build]
+    if: |
+      (always() &&
+      needs.check-changes.result == 'success' &&
+      ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) || (!failure() && !cancelled())))
+      && needs.call-gate.outputs.opted-in != 'false'
+    uses: ./.github/workflows/_pr-test-stage-cpu.yml
+    with:
+      self_name: cli-test-cpu
+      gate: cookbook_commands
+      suites: base-a-test-cpu
+      test_group: cli
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      caller_inputs: ${{ toJson(inputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      run_timeout_minutes: '15'
+      rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
+
+  # Run alongside the GPU suites only when base-a-test-cpu doesn't already cover these files.
+  diffusion-test-cpu:
+    needs: [check-changes, call-gate, rust-ext-build]
+    if: |
+      always() && needs.check-changes.result == 'success' &&
+      needs.call-gate.outputs.opted-in != 'false' &&
+      needs.check-changes.outputs.processor != 'true' &&
+      needs.check-changes.outputs.server_args_docs != 'true' &&
+      (github.event_name == 'schedule' || inputs.test_parallel_dispatch == true || (!failure() && !cancelled()))
+    uses: ./.github/workflows/_pr-test-stage-cpu.yml
+    with:
+      self_name: diffusion-test-cpu
+      gate: multimodal_gen
+      suites: base-a-test-cpu
+      test_group: diffusion
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      caller_inputs: ${{ toJson(inputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      run_timeout_minutes: '15'
+      rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
+
+  # Run the vlm group of base-a-test-cpu on VLM-only PRs, not the whole CPU suite.
+  # With main_package (or processor / server_args_docs), base-a-test-cpu runs those files.
+  vlm-test-cpu:
+    needs: [check-changes, call-gate, rust-ext-build]
+    if: |
+      always() && needs.check-changes.result == 'success' &&
+      needs.call-gate.outputs.opted-in != 'false' &&
+      needs.check-changes.outputs.processor != 'true' &&
+      needs.check-changes.outputs.server_args_docs != 'true' &&
+      (github.event_name == 'schedule' || inputs.test_parallel_dispatch == true || (!failure() && !cancelled()))
+    uses: ./.github/workflows/_pr-test-stage-cpu.yml
+    with:
+      self_name: vlm-test-cpu
+      gate: vlm
+      suites: base-a-test-cpu
+      test_group: vlm
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      caller_inputs: ${{ toJson(inputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      run_timeout_minutes: '15'
+      rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
+
   base-b-test:
     name: base-b-test-${{ matrix.runner_config }}
     needs: [check-changes, call-gate, wait-for-base-a, sgl-kernel-build-wheels, rust-ext-build, sgl-router-build]
@@ -413,13 +497,44 @@ jobs:
       sgl_router_artifact: ${{ needs.sgl-router-build.outputs.artifact_name }}
     secrets: inherit
 
+  # The VLM tests of the 1-gpu suites, for a PR touching VLM code (the vlm filter). A PR
+  # that leaves main_package alone runs these and vlm-test-cpu, not the base stages;
+  # otherwise base-b already runs the base-b files, and this runs the extra-a ones.
+  vlm-test:
+    name: vlm-test-${{ matrix.runner_config }}
+    needs: [check-changes, call-gate, wait-for-base-a, sgl-kernel-build-wheels, rust-ext-build]
+    if: ${{ (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled') && needs.check-changes.result == 'success' && needs.call-gate.outputs.opted-in != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner_config: 1-gpu-small, run_timeout: '30', timeout_per_file: '' }
+          - { runner_config: 1-gpu-large, run_timeout: '60', timeout_per_file: '1800' }
+    uses: ./.github/workflows/_pr-test-stage.yml
+    with:
+      self_name: vlm-test-${{ matrix.runner_config }}
+      gate: vlm
+      suites: base-b-test-${{ matrix.runner_config }},extra-a-test-${{ matrix.runner_config }}
+      test_group: vlm
+      runner_config: ${{ matrix.runner_config }}
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      caller_inputs: ${{ toJson(inputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      run_timeout_minutes: ${{ matrix.run_timeout }}
+      timeout_per_file: ${{ matrix.timeout_per_file }}
+      rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
+    secrets: inherit
+
   call-multimodal-gen-tests:
-    needs: [check-changes, call-gate, sgl-kernel-build-wheels]
+    # Pure diffusion PRs leave wait-for-base-a skipped and dispatch immediately; PRs
+    # that also touch main_package/sgl_kernel wait for base-a before enqueueing H100s.
+    needs: [check-changes, call-gate, wait-for-base-a, sgl-kernel-build-wheels]
     if: |
       (always() &&
       !cancelled() &&
-      ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) || (!failure() && !cancelled())) &&
-      needs.check-changes.outputs.multimodal_gen == 'true')
+      ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) ||
+       (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled')) &&
+      needs.check-changes.outputs.multimodal_gen_gpu == 'true')
       && needs.call-gate.outputs.opted-in != 'false'
     uses: ./.github/workflows/pr-test-multimodal-gen.yml
     with:
@@ -427,13 +542,15 @@ jobs:
       runs_on_map: ${{ needs.check-changes.outputs.runs_on_map }}
       multimodal_gen: ${{ needs.check-changes.outputs.multimodal_gen }}
       multimodal_gen_server: ${{ needs.check-changes.outputs.multimodal_gen_server }}
+      diffusion_srt_smoke: ${{ (!inputs.test_parallel_dispatch && !inputs.run_all_tests) && needs.check-changes.outputs.diffusion_srt_smoke || '' }}
       diffusion_sm103: ${{ needs.check-changes.outputs.diffusion_sm103 }}
       sgl_kernel: ${{ needs.check-changes.outputs.sgl_kernel }}
       continue_on_error: ${{ needs.check-changes.outputs.continue_on_error }}
       git_ref: ${{ inputs.git_ref || '' }}
       test_parallel_dispatch: ${{ inputs.test_parallel_dispatch == true && 'true' || 'false' }}
-      caller_needs_failure: ${{ (needs.call-gate.result == 'failure' || needs.sgl-kernel-build-wheels.result == 'failure' || needs.check-changes.result == 'failure') && 'true' || 'false' }}
+      caller_needs_failure: ${{ (needs.call-gate.result == 'failure' || needs.sgl-kernel-build-wheels.result == 'failure' || needs.check-changes.result == 'failure' || needs.wait-for-base-a.result == 'failure' || needs.wait-for-base-a.result == 'cancelled') && 'true' || 'false' }}
       skip_pr_test_health_check: ${{ (inputs.skip_pr_test_health_check == true || inputs.test_parallel_dispatch == true || inputs.run_all_tests == true) && 'true' || 'false' }}
+      max_concurrency: ${{ needs.check-changes.outputs.max_concurrency == 'true' }}
     secrets: inherit
 
   base-c-test:
@@ -487,8 +604,128 @@ jobs:
       sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
     secrets: inherit
 
-  # List every build and test job: `skipped` passes here, so an omission turns that
-  # job's failure into a green run with no tests.
+  # Manual, per-run pilot alongside the existing logical suite. It has its own
+  # visible result but is excluded from the required finish check. Ordinary PR,
+  # scheduled and reusable release runs cannot opt in. The shared health check
+  # also isolates this caller's failures from required lanes; retain its name.
+  # Per-run max-parallel is not a global pool capacity limit.
+  base-c-test-nvidia-gb300:
+    name: NVIDIA base-c-test-4-gpu-gb300
+    needs: [check-changes, call-gate, wait-for-base-a, wait-for-base-b, sgl-kernel-build-wheels, rust-ext-build-aarch64, sgl-router-build-aarch64]
+    if: >-
+      ${{ github.repository == 'sgl-project/sglang' &&
+          github.event_name == 'workflow_dispatch' &&
+          inputs.enable_nvidia_gb300 == true &&
+          !inputs.git_ref &&
+          !failure() && !cancelled() &&
+          needs.wait-for-base-a.result != 'cancelled' && needs.wait-for-base-b.result != 'cancelled' &&
+          needs.check-changes.result == 'success' && needs.call-gate.outputs.opted-in != 'false' &&
+          (needs.check-changes.outputs.main_package == 'true' || needs.check-changes.outputs.sgl_kernel == 'true') }}
+    uses: ./.github/workflows/_pr-test-stage.yml
+    with:
+      self_name: base-c-test-4-gpu-gb300
+      runner_config: 4-gpu-gb300
+      nvidia_gb300: true
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      caller_inputs: ${{ toJson(inputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      rust_ext_artifact: ${{ needs.rust-ext-build-aarch64.outputs.artifact_name }}
+      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
+      run_timeout_minutes: '150'
+      timeout_per_file: '7200'
+      job_timeout_minutes: '240'
+    # No secret inheritance: read-only shared weights, released kernel wheels.
+
+  # Evict queued GPU jobs (especially 1-gpu-h100) as soon as an early stage fails,
+  # instead of letting them occupy the queue for hours only to fail-fast on pickup.
+  # Each boundary has its own single-dependency observer so one failure never waits
+  # on unrelated jobs or full producer matrices. Runs only trusted base-branch code
+  # (never checks out PR code), so job-level actions: write stays isolated from every
+  # job that executes PR code.
+  cancel-on-base-a-failure:
+    needs: [wait-for-base-a]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'pull_request_target' &&
+      !inputs.run_all_tests &&
+      !inputs.test_parallel_dispatch &&
+      !inputs.skip_pr_test_health_check &&
+      needs.wait-for-base-a.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: &early-cancel-permissions
+      actions: write
+      contents: read
+      pull-requests: read
+    steps: &early-cancel-steps
+      - name: Check out trusted CI scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Cancel remaining queued jobs on early failure
+        uses: actions/github-script@v8
+        with:
+          retries: 3
+          script: |
+            const { cancelOnEarlyFailure } = require(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/cancel-pr-test-on-early-failure.cjs`
+            );
+            await cancelOnEarlyFailure({ github, context, core });
+
+  # Pure VLM/processor/docs PRs skip wait-for-base-a while running base-a-test-cpu
+  # alongside queued H100 VLM jobs; watch base-a-test-cpu independently for those.
+  cancel-on-base-a-cpu-failure:
+    needs: [base-a-test-cpu]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'pull_request_target' &&
+      !inputs.run_all_tests &&
+      !inputs.test_parallel_dispatch &&
+      !inputs.skip_pr_test_health_check &&
+      needs.base-a-test-cpu.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: *early-cancel-permissions
+    steps: *early-cancel-steps
+
+  cancel-on-base-b-failure:
+    needs: [wait-for-base-b]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'pull_request_target' &&
+      !inputs.run_all_tests &&
+      !inputs.test_parallel_dispatch &&
+      !inputs.skip_pr_test_health_check &&
+      needs.wait-for-base-b.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: *early-cancel-permissions
+    steps: *early-cancel-steps
+
+  cancel-on-diffusion-cpu-failure:
+    needs: [diffusion-test-cpu]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.event_name == 'pull_request_target' &&
+      !inputs.run_all_tests &&
+      !inputs.test_parallel_dispatch &&
+      !inputs.skip_pr_test_health_check &&
+      needs.diffusion-test-cpu.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: *early-cancel-permissions
+    steps: *early-cancel-steps
+
+  # List every required build and test job: `skipped` passes here, so an omission
+  # hides that job's failure. The optional NVIDIA pilot deliberately reports its
+  # result separately, without delaying or failing this required check.
   pr-test-finish:
     needs:
       [
@@ -514,9 +751,14 @@ jobs:
 
         base-a-test,
         base-a-test-cpu,
+        cli-test-cpu,
+        diffusion-test-cpu,
+        vlm-test-cpu,
         base-b-test,
         base-c-test,
         base-c-test-aarch64,
+
+        vlm-test,
       ]
     if: always()
     runs-on: ubuntu-latest

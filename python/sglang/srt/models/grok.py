@@ -44,7 +44,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.radix_attention import RadixAttention, init_tp_attention_heads
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.rotary_embedding.yarn import (
     yarn_find_correction_range,
@@ -344,19 +344,7 @@ class Grok1Attention(nn.Module):
         self.layer_id = layer_id
         self.hidden_size = hidden_size
         tp_size = get_parallel().tp_size
-        self.total_num_heads = num_heads
-        assert self.total_num_heads % tp_size == 0
-        self.num_heads = self.total_num_heads // tp_size
-        self.total_num_kv_heads = num_kv_heads
-        if self.total_num_kv_heads >= tp_size:
-            # Number of KV heads is greater than TP size, so we partition
-            # the KV heads across multiple tensor parallel GPUs.
-            assert self.total_num_kv_heads % tp_size == 0
-        else:
-            # Number of KV heads is less than TP size, so we replicate
-            # the KV heads across multiple tensor parallel GPUs.
-            assert tp_size % self.total_num_kv_heads == 0
-        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
+        init_tp_attention_heads(self, num_heads, num_kv_heads, tp_size)
         self.head_dim = getattr(config, "head_dim", 128)
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
@@ -903,6 +891,8 @@ def _prepare_presharded_weights(
     fall_back_to_pt: bool,
     allow_patterns_overrides: Optional[list[str]] = None,
     safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+    *,
+    verify_checksum: bool = True,
 ) -> Tuple[str, list[str], bool]:
     import glob
     import os
@@ -915,6 +905,7 @@ def _prepare_presharded_weights(
             fall_back_to_pt,
             allow_patterns_overrides,
             safetensors_index_file,
+            verify_checksum=verify_checksum,
         )
 
     if not os.path.isdir(model_name_or_path):
@@ -951,6 +942,7 @@ def _prepare_presharded_weights(
             fall_back_to_pt,
             allow_patterns_overrides,
             safetensors_index_file,
+            verify_checksum=verify_checksum,
         )
 
     if hf_weights_files[0].endswith("safetensors"):

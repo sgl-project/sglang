@@ -18,6 +18,7 @@ from sglang.srt.observability.mooncake_trace import MooncakeRequestStage
 from sglang.srt.observability.req_time_stats import RequestStage
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.eventually import eventually
 from sglang.test.otel_collector import LightweightOtlpCollector
 from sglang.test.server_fixtures.disaggregation_fixture import (
     get_rdma_devices_args,
@@ -35,7 +36,7 @@ from sglang.utils import wait_for_http_ready
 logger = logging.getLogger(__name__)
 
 # CI registration - PD disaggregation requires 2 GPUs
-register_cuda_ci(est_time=69, stage="base-b", runner_config="2-gpu-large")
+register_cuda_ci(est_time=77, stage="base-b", runner_config="2-gpu-large")
 
 
 class TestTraceDisaggregation(CustomTestCase):
@@ -196,30 +197,32 @@ class TestTraceDisaggregation(CustomTestCase):
         )
         self.assertEqual(response.status_code, 200)
 
-        # Wait for async export
-        time.sleep(1)
+        # Spans are exported asynchronously and may arrive in several batches.
+        @eventually(timeout=30)
+        def _spans_exported():
+            # Verify spans were collected
+            self.assertGreater(
+                self.collector.count_spans(),
+                0,
+                "No spans collected from disaggregation request",
+            )
 
-        # Verify spans were collected
-        self.assertGreater(
-            self.collector.count_spans(),
-            0,
-            "No spans collected from disaggregation request",
-        )
+            # Verify disaggregation-specific spans exist
+            span_names = self.collector.get_span_names()
 
-        # Verify disaggregation-specific spans exist
-        span_names = self.collector.get_span_names()
+            # Check for transfer-related spans
+            self.assertTrue(
+                self.collector.has_all_spans(
+                    [
+                        RequestStage.PREFILL_TRANSFER_KV_CACHE.stage_name,
+                        RequestStage.DECODE_TRANSFERRED.stage_name,
+                        MooncakeRequestStage.MOONCAKE_WORKER_SEND.stage_name,
+                    ]
+                ),
+                f"Expected all disaggregation transfer spans, got {sorted(span_names)}",
+            )
 
-        # Check for transfer-related spans
-        self.assertTrue(
-            self.collector.has_all_spans(
-                [
-                    RequestStage.PREFILL_TRANSFER_KV_CACHE.stage_name,
-                    RequestStage.DECODE_TRANSFERRED.stage_name,
-                    MooncakeRequestStage.MOONCAKE_WORKER_SEND.stage_name,
-                ]
-            ),
-            f"Expected all disaggregation transfer spans, got {sorted(span_names)}",
-        )
+        _spans_exported()
 
 
 if __name__ == "__main__":

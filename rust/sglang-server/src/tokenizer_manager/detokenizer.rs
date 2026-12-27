@@ -239,11 +239,11 @@ impl DetokenizerBackend {
     /// Python's `batch_decode([[id] for id in ids])`). Runs on this CPU-bound
     /// shard, not the api-server I/O threads. `Skip` mode (no tokenizer) yields
     /// no text, so the `[logprob, token_id, text]` tuple's text slot stays null.
-    fn decode_logprob_texts(&self, idxs: &[i32]) -> Vec<String> {
+    fn decode_logprob_texts(&self, idxs: impl IntoIterator<Item = i32>) -> Vec<String> {
         match self.tokenizer() {
             Some(t) => idxs
-                .iter()
-                .map(|&id| {
+                .into_iter()
+                .map(|id| {
                     t.decode(&[id as u32], false)
                         .map(String::from)
                         .unwrap_or_default()
@@ -476,9 +476,11 @@ fn handle_chunk(
         // skip_tokenizer_init: no decode; the token ids pass through in `ev`.
         None => String::new(),
     };
-    // Stop STRING: trim it (and anything after) from the decoded delta's tail.
-    if let Some(Matched::Str(stop)) = &matched {
-        trim_stop_str(&mut delta_text, stop, no_stop_trim);
+    // Stop STRING / REGEX: trim the exact matched text (and anything after) from
+    // the decoded delta's tail, anchored from the end when the scheduler sent a
+    // suffix offset so an earlier quote inside reasoning is never cut.
+    if let Some((stop, suffix_chars)) = ev.finish_reason.as_ref().and_then(|fr| fr.stop_trim()) {
+        trim_stop_str(&mut delta_text, stop, no_stop_trim, suffix_chars);
     }
 
     // Streaming → Streaming (finish:false) or Streaming → Finalizing (finish:true).
@@ -489,12 +491,12 @@ fn handle_chunk(
     // stay parallel to the `idx` buffers, so `sglang_frame` just reads them. Only the
     // logprob-carrying frames have an `extras` box; a plain token frame skips this.
     if decode_logprob_text && let Some(ex) = ev.extras.as_deref_mut() {
-        ex.out_lp_txt = backend.decode_logprob_texts(&ex.out_lp_idx);
-        ex.in_lp_txt = backend.decode_logprob_texts(&ex.in_lp_idx);
-        ex.out_top_txt = backend.decode_logprob_texts(&ex.out_top_idx);
-        ex.in_top_txt = backend.decode_logprob_texts(&ex.in_top_idx);
-        ex.out_tid_txt = backend.decode_logprob_texts(&ex.out_tid_idx);
-        ex.in_tid_txt = backend.decode_logprob_texts(&ex.in_tid_idx);
+        ex.out_lp_txt = backend.decode_logprob_texts(ex.out_lp_idx.iter().copied());
+        ex.in_lp_txt = backend.decode_logprob_texts(ex.in_lp_idx.iter().copied());
+        ex.out_top_txt = backend.decode_logprob_texts(ex.out_top_idx.iter().copied());
+        ex.in_top_txt = backend.decode_logprob_texts(ex.in_top_idx.iter());
+        ex.out_tid_txt = backend.decode_logprob_texts(ex.out_tid_idx.iter().copied());
+        ex.in_tid_txt = backend.decode_logprob_texts(ex.in_tid_idx.iter().copied());
     }
 
     // Fill the decode outputs in place; the pre-decode columns (boxed logprobs/hidden,
@@ -556,10 +558,40 @@ fn trim_matched_stop_token<'a>(
     &token_ids[..token_ids.len().saturating_sub(usize::from(trim))]
 }
 
+/// Byte offset `suffix_chars` Unicode scalar values before the end of `text`,
+/// matching Python's `len(decoded) - m.end()` character count.
+fn byte_offset_chars_from_end(text: &str, suffix_chars: usize) -> Option<usize> {
+    if suffix_chars == 0 {
+        return Some(text.len());
+    }
+    text.char_indices()
+        .rev()
+        .nth(suffix_chars - 1)
+        .map(|(idx, _)| idx)
+}
+
 /// Remove the matched stop string from the decoded final chunk (Python
-/// `trim_matched_stop`, string branch); `no_stop_trim` keeps it. Truncates at
-/// the FIRST occurrence.
-fn trim_stop_str(text: &mut String, stop: &str, no_stop_trim: bool) {
+/// `trim_matched_stop`, string branch); `no_stop_trim` keeps it. When the
+/// scheduler provides `suffix_chars`, anchor from the tail so a quoted stop
+/// inside reasoning is preserved; otherwise fall back to the first occurrence.
+fn trim_stop_str(text: &mut String, stop: &str, no_stop_trim: bool, suffix_chars: Option<usize>) {
+    if let Some(suffix_chars) = suffix_chars {
+        if let Some(end) = byte_offset_chars_from_end(text, suffix_chars)
+            && let Some(pos) = end.checked_sub(stop.len())
+            && text.is_char_boundary(pos)
+            && &text[pos..end] == stop
+        {
+            text.truncate(if no_stop_trim { end } else { pos });
+            return;
+        }
+        if stop.is_empty() {
+            return;
+        }
+        if let Some(pos) = text.rfind(stop) {
+            text.truncate(if no_stop_trim { pos + stop.len() } else { pos });
+        }
+        return;
+    }
     if stop.is_empty() {
         return;
     }
@@ -622,26 +654,64 @@ mod tests {
     #[test]
     fn trim_stop_str_matches_base() {
         let mut t = " 1, 2, 3".to_string();
-        trim_stop_str(&mut t, "3", false);
+        trim_stop_str(&mut t, "3", false, None);
         assert_eq!(t, " 1, 2, ");
 
         let mut t = " 1, 2, 3".to_string();
-        trim_stop_str(&mut t, "3", true);
+        trim_stop_str(&mut t, "3", true, None);
         assert_eq!(t, " 1, 2, 3");
 
         // Empty / absent stop is a no-op.
         let mut t = "abc".to_string();
-        trim_stop_str(&mut t, "", false);
+        trim_stop_str(&mut t, "", false, None);
         assert_eq!(t, "abc");
 
-        // The stop can occur twice in the final chunk
+        // Unanchored: truncates at the first occurrence.
         let mut t = "a STOP b STOP".to_string();
-        trim_stop_str(&mut t, "STOP", false);
+        trim_stop_str(&mut t, "STOP", false, None);
         assert_eq!(t, "a ");
 
         let mut t = "a STOP b STOP".to_string();
-        trim_stop_str(&mut t, "STOP", true);
+        trim_stop_str(&mut t, "STOP", true, None);
         assert_eq!(t, "a STOP");
+
+        // Anchored from tail: preserves a quoted stop in reasoning and trims the
+        // answer occurrence, even when a single chunk spans `</think>`.
+        let mut t = "quote STOP</think>abcSTOP".to_string();
+        trim_stop_str(&mut t, "STOP", false, Some(0));
+        assert_eq!(t, "quote STOP</think>abc");
+
+        let mut t = "quote STOP</think>abcSTOP".to_string();
+        trim_stop_str(&mut t, "STOP", true, Some(0));
+        assert_eq!(t, "quote STOP</think>abcSTOP");
+
+        // Anchored with multi-byte trailing chars inside the final token.
+        let mut t = "quote STOP</think>abcSTOPéx".to_string();
+        trim_stop_str(&mut t, "STOP", false, Some(2));
+        assert_eq!(t, "quote STOP</think>abc");
+
+        // Zero-width regex match (e.g. `a?` before `b` -> stop="", suffix_chars=1).
+        let mut t = "b".to_string();
+        trim_stop_str(&mut t, "", false, Some(1));
+        assert_eq!(t, "");
+
+        let mut t = "b".to_string();
+        trim_stop_str(&mut t, "", true, Some(1));
+        assert_eq!(t, "");
+
+        let mut t = "é中".to_string();
+        trim_stop_str(&mut t, "", false, Some(1));
+        assert_eq!(t, "é");
+
+        // Zero-width match at end of text (suffix_chars=0) keeps full text.
+        let mut t = "abc".to_string();
+        trim_stop_str(&mut t, "", false, Some(0));
+        assert_eq!(t, "abc");
+
+        // Underflow on empty stop stays a no-op.
+        let mut t = "b".to_string();
+        trim_stop_str(&mut t, "", false, Some(5));
+        assert_eq!(t, "b");
     }
 
     #[test]

@@ -12,8 +12,11 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     InsertParams,
@@ -237,11 +240,12 @@ class TestUnifiedBufferWindowRepairAdmission(CustomTestCase):
             priority_scheduling_preemption_threshold=0,
         )
 
-        verdict = adder.add_one_req(
+        outcome = adder.add_one_req(
             req, has_chunked_req=False, truncation_align_size=None
         )
 
-        self.assertIs(verdict, AddReqResult.CONTINUE)
+        self.assertTrue(outcome.admitted)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         self.assertIsNotNone(
             cache.tree_core.get_component_device_value(head_node, SWA),
             "the reclaim stripped a window row the staged plan kept",

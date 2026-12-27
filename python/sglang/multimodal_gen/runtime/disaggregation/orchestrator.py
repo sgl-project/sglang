@@ -1,17 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Central request router for disaggregated diffusion pipelines."""
 
-import base64
 import json
 import logging
-import os
 import pickle
 import threading
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -49,15 +46,16 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     request_pickle_globals,
 )
 from sglang.multimodal_gen.runtime.observability.metrics import init_metrics
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
+    MemorySnapshot,
+    RequestMetrics,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
     Req,
 )
 from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
-    MemorySnapshot,
-    RequestMetrics,
-)
+from sglang.multimodal_gen.runtime.utils.image_io import inline_local_image_paths
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.glm_image import (
@@ -416,7 +414,12 @@ class DiffusionServer:
         # bind fixed listeners before outbound connections can claim their ports
         for role, pool in self._pools.items():
             result, _ = get_zmq_socket(
-                self._context, zmq.PULL, pool.result_endpoint, bind=True, same_port=True
+                self._context,
+                zmq.PULL,
+                pool.result_endpoint,
+                bind=True,
+                same_port=True,
+                use_peer_policy=True,
             )
             poller.register(result, zmq.POLLIN)
             result_roles[result] = role
@@ -424,13 +427,14 @@ class DiffusionServer:
 
         for pool in self._pools.values():
             for endpoint in pool.endpoints:
-                sock, _ = get_zmq_socket(self._context, zmq.PUSH, endpoint, bind=False)
+                sock, _ = get_zmq_socket(
+                    self._context, zmq.PUSH, endpoint, bind=False, use_peer_policy=True
+                )
                 pool.pushes.append(sock)
             all_sockets.extend(pool.pushes)
 
         self._encoder_pushes = self._pools[self._input_role].pushes
         self._denoiser_pushes = self._pools[RoleType.DENOISER].pushes
-        self._decoder_pushes = self._pools[RoleType.DECODER].pushes
         denoiser_monitors: list[zmq.Socket] = []
         for sock in self._denoiser_pushes:
             if self._glm_distributed_state is not None:
@@ -549,12 +553,7 @@ class DiffusionServer:
         payload = parts[-1]
 
         try:
-            reqs = RequestUnpickler(payload, self._request_pickle_globals).load()
-            if not isinstance(reqs, list):
-                reqs = [reqs]
-            if len(reqs) != 1:
-                raise ValueError("Disaggregated serving expects exactly one request")
-            req = reqs[0]
+            req = RequestUnpickler(payload, self._request_pickle_globals).load_single()
             if not isinstance(req, Req):
                 # preserve the lightweight ping response
                 frontend.send_multipart(
@@ -564,7 +563,7 @@ class DiffusionServer:
                 return
             if req.request_id is None:
                 req.request_id = f"ds-{time.monotonic_ns()}"
-                payload = pickle.dumps(reqs)
+                payload = pickle.dumps([req])
             request_id = req.request_id
             if not isinstance(request_id, str) or not request_id:
                 raise ValueError("request_id must be a nonempty string")
@@ -607,20 +606,9 @@ class DiffusionServer:
 
         if self._input_role == RoleType.PROMPT_ENCODER and req.image_path:
             # HTTP uploads belong to the head's filesystem, not the GPU workers'.
-            paths = (
-                req.image_path
-                if isinstance(req.image_path, (list, tuple))
-                else [req.image_path]
-            )
             try:
-                req.image_path = [
-                    "data:application/octet-stream;base64,"
-                    + base64.b64encode(Path(path).read_bytes()).decode("ascii")
-                    if isinstance(path, str) and os.path.isfile(path)
-                    else path
-                    for path in paths
-                ]
-                payload = pickle.dumps(reqs)
+                req.image_path = inline_local_image_paths(req.image_path)
+                payload = pickle.dumps([req])
             except OSError as error:
                 self._complete_with_error(
                     request_id, f"Cannot read reference image: {error}"
@@ -646,18 +634,21 @@ class DiffusionServer:
         if state.active_ar_batch is not None or not state.pending_ar_requests:
             return
 
+        base = state.pending_ar_requests[0]
+        mode = state.server_args.batching_mode
         batch_max_size = (
-            max(1, state.server_args.batching_max_size)
-            if state.server_args.batching_mode == "dynamic"
+            state.server_args.batching_max_size
+            if base.req.allows_dynamic_batching(mode)
             else 1
         )
-        base = state.pending_ar_requests[0]
         indices = [0]
         output_slots = max(1, int(base.req.num_outputs_per_prompt or 1))
         for index in range(1, len(state.pending_ar_requests)):
             if output_slots >= batch_max_size:
                 break
             candidate = state.pending_ar_requests[index]
+            if not candidate.req.allows_dynamic_batching(mode):
+                continue
             if (base.req.height, base.req.width) == (
                 candidate.req.height,
                 candidate.req.width,
