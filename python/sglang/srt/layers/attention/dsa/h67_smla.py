@@ -24,6 +24,14 @@ MVC = ENABLED and os.environ.get("SGLANG_OPT_H67_MVC", "0").strip() not in ("", 
 # trtllm-gen P quantization: P = e4m3(ex2(fma(s, scale, log2(448) - m*scale))), m = the 128-token tile max.
 FLAGS = int(os.environ.get("SGLANG_OPT_H67_FLAGS", "97"))
 P_SCALE = float(os.environ.get("SGLANG_OPT_H67_P_SCALE", "448"))
+# H138 flag 1024 (CM): the row's KV splits run as one thread-block cluster (T 256, <= 16 splits, rows <= 16) and merge
+# in DSMEM inside the core, which writes the merged BF16 latent (= h67_merge, bit-identical); with SGLANG_OPT_H67_MVC
+# the W_UV projection then runs as h67_uv (no merge, no cluster; bit-identical to h67_mvc). Other calls: unchanged.
+CM = ENABLED and bool(FLAGS & 1024) and not (FLAGS & 8)
+# H138 SGLANG_OPT_H138_UV=1 (with SGLANG_OPT_H67_MVC=1): instead of h67_mvc (split merge + split-K W_UV + cluster
+# DSMEM reduce), run h67_merge (the same merge, its own kernel) and h67_uv (full-K W_UV per (head, 32-wide v slice),
+# no cluster): bit-identical to h67_mvc (kb-h138 K8/K10), ~1.3-2.5 us shorter per call at TP8 6 rows. Rows <= 16.
+UV = MVC and os.environ.get("SGLANG_OPT_H138_UV", "0").strip() not in ("", "0") and not (FLAGS & 8)
 # Tokens per CTA (KV split): "auto" = 256 (2 tiles, own-tile max) for rows >= the big-rows bound, else 128. Bound:
 # SGLANG_OPT_H67_BIG_ROWS (10) at 16 heads/rank (TP4: T256 faster at 12 rows, T128 at 1-6), _BIG_ROWS8 (4) at 8 heads
 # (TP8: T256 faster at 6 and 12 rows, T128 at 1; bench r5).
@@ -49,7 +57,7 @@ DEFER = [False]
 # (o_proj weight, w_vc) of the layer whose attn_mqa runs now; set by forward_absorb_core.
 PF_WEIGHTS = [None]
 _PENDING = [None]
-_LOGGED = [False, False]
+_LOGGED = [False, False, False]
 
 
 @cache
@@ -64,6 +72,8 @@ def _module():
             ("run", "h67_smla::Binding::run"),
             ("merge", "h67_smla::Binding::merge"),
             ("mvc", "h67_smla::Binding::mvc"),
+            ("run_cm", "h67_smla::Binding::run_cm"),
+            ("uv", "h67_smla::Binding::uv"),
         ],
         extra_include_paths=[str(Path(sglang.__file__).parent / "kernels/jit/csrc")],
     )
@@ -114,6 +124,26 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
         raise RuntimeError("H67: a deferred sparse MLA merge was not consumed by the W_UV projection")
     rows, cols = q.shape[0], page_table.shape[1]
     nh = q.shape[-2]
+    if CM and rows <= 16 and cols <= 256 * 16:
+        out = torch.empty((rows, 1, nh, DIM), dtype=torch.bfloat16, device=q.device)
+        _module().run_cm(
+            q.reshape(rows, nh * DIM).view(torch.uint8),
+            kv_cache.view(torch.uint8).reshape(-1),
+            page_table,
+            lens[:rows],
+            out.view(rows, nh * DIM),
+            float(bmm1_scale) * LOG2E,
+            P_SCALE,
+            float(bmm2_scale),
+            FLAGS,
+            0,
+        )
+        if MVC and DEFER[0]:
+            _PENDING[0] = ("cm", out.data_ptr(), rows, out)
+        if not _LOGGED[2]:
+            _LOGGED[2] = True
+            logger.info(f"H138 CM sparse MLA core in use (cluster merge, T 256, rows {rows}, heads {nh}, flags {FLAGS}, W_UV h67_uv {MVC and DEFER[0]})")
+        return out
     partial, stats, _ = _buffers(q.device, cols)
     tok = _tokens(rows, nh)
     splits = -(-cols // tok)
@@ -140,13 +170,18 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
         *pf,
     )
     out = torch.empty((rows, 1, nh, DIM), dtype=torch.bfloat16, device=q.device)
-    if MVC and DEFER[0]:
+    if MVC and DEFER[0] and not (UV and rows <= 16):
         _PENDING[0] = (out.data_ptr(), rows, splits, float(bmm2_scale), sl, partial, stats)
         if not _LOGGED[1]:
             _LOGGED[1] = True
             logger.info("H67 sparse MLA: merge deferred to W_UV (h67_mvc) in use")
         return out
     mod.merge(partial, stats, out.view(rows, nh * DIM), rows, splits, float(bmm2_scale), sl, FLAGS)
+    if UV and DEFER[0] and rows <= 16:
+        _PENDING[0] = ("cm", out.data_ptr(), rows, out)
+        if not _LOGGED[2]:
+            _LOGGED[2] = True
+            logger.info(f"H138 UV in use: h67_merge + h67_uv in place of h67_mvc (rows {rows}, heads {nh}, tokens {tok})")
     if not _LOGGED[0]:
         _LOGGED[0] = True
         logger.info(f"H67 sparse MLA core in use (tokens {tok} at {rows} rows, auto={TOKENS == 0}, warps {WARPS}, flags {FLAGS}, p_scale {P_SCALE})")
@@ -159,6 +194,13 @@ def consume(attn_output, w_vc, out):
     pend = _PENDING[0]
     if pend is None:
         return False
+    if pend[0] == "cm":
+        _, ptr, rows, lat = pend
+        if ptr != attn_output.data_ptr() or attn_output.shape[0] != rows:
+            raise RuntimeError("H138: deferred W_UV input does not match the CM core output")
+        _PENDING[0] = None
+        _module().uv(lat.view(rows, -1), w_vc, out, rows, 0)
+        return True
     ptr, rows, splits, bmm2, sl, partial, stats = pend
     if ptr != attn_output.data_ptr() or attn_output.shape[0] != rows:
         raise RuntimeError("H67: deferred merge does not match the W_UV input")

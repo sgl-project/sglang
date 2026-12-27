@@ -42,7 +42,37 @@ struct Params {
   // issued before griddepcontrol.wait (weights are not predecessor data): they stream while the top-k finishes.
   const uint8_t* pf[2];
   int64_t pf_bytes[2];
+  // H138 CM (cluster merge, run_cm): the row's splits form one cluster; the merged BF16 latent [rows, NH*512]
+  // (= h67_merge's output, bit-identical) is written here instead of partial/stats.
+  __nv_bfloat16* cm_out;
+  int64_t cm_stride;
+  float out_scale;
 };
+// H138 CM: per-CTA unnormalized partial and stats kept in SMEM for the in-cluster merge (DSMEM).
+template <int NH>
+struct CmSmem {
+  float u[NH][512];
+  float2 st[NH];
+};
+__device__ __forceinline__ void cm_cluster_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+}
+__device__ __forceinline__ uint32_t cm_map(uint32_t addr, uint32_t rank) {
+  uint32_t r;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(addr), "r"(rank));
+  return r;
+}
+__device__ __forceinline__ float4 cm_ld4(uint32_t addr) {
+  float4 v;
+  asm volatile("ld.shared::cluster.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "r"(addr) : "memory");
+  return v;
+}
+__device__ __forceinline__ float2 cm_ld2(uint32_t addr) {
+  float2 v;
+  asm volatile("ld.shared::cluster.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "r"(addr) : "memory");
+  return v;
+}
+
 __device__ __forceinline__ void prefetch_l2(const void* p, uint32_t bytes) {
   asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p), "r"(bytes) : "memory");
 }
@@ -63,6 +93,8 @@ struct Smem {
   float sum[W][NH];
   uint64_t bar[16];  // H121 B1 (flag 512): one mbarrier per (warp, 16-row m-tile) for the bulk KV row gather
 };
+template <int T, int W, int NH>
+constexpr int cm_offset() { return (static_cast<int>(sizeof(Smem<T, W, NH>)) + 127) / 128 * 128; }
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -157,7 +189,7 @@ __device__ __forceinline__ float q_e4m3(float x) {
 }
 
 // W warps gather and score T / W tokens each (multiple of 16); every warp then runs P.V for 512 / W latent dims.
-template <int T, int W, int MB = 1, int NH = 16>
+template <int T, int W, int MB = 1, int NH = 16, bool CM = false>
 __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_constant__ Params p) {
   static_assert(W == 4 || W == 8 || W == 16, "4, 8 or 16 warps");
   static_assert(T % (16 * W) == 0, "16-token m-tiles per warp");
@@ -170,6 +202,7 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
   static_assert(kTiles <= 2, "at most 2 KV tiles of 128 per split");
   extern __shared__ __align__(128) uint8_t smem_raw[];
   Smem<T, W, NH>& s = *reinterpret_cast<Smem<T, W, NH>*>(smem_raw);
+  CmSmem<NH>& cm = *reinterpret_cast<CmSmem<NH>*>(smem_raw + cm_offset<T, W, NH>());
   const int split = blockIdx.x, row = blockIdx.y;
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
   const bool f_fma = p.flags & 1, f_lq = p.flags & 2, f_run = p.flags & 4, f_bfp = p.flags & 8, f_nq = p.flags & 16;
@@ -491,7 +524,9 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
             v0 += alpha[tl] * o[tl][j][hb][nt][k];
             v1 += alpha[tl] * o[tl][j][hb][nt][k + 2];
           }
-          if (f_bfp) {
+          if constexpr (CM) {
+            *reinterpret_cast<float2*>(&cm.u[h][dim]) = make_float2(v0, v1);
+          } else if (f_bfp) {
             __nv_bfloat16* pb = reinterpret_cast<__nv_bfloat16*>(p.partial + (base + h) * kDim);
             *reinterpret_cast<__nv_bfloat162*>(pb + dim) = __floats2bfloat162_rn(v0 * inv_l, v1 * inv_l);
           } else {
@@ -500,10 +535,56 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
         }
       if (g == 0 && warp == 0) {
         // m in x units (raw score when f_fma: scaled at merge)
-        p.stats[base + h] = make_float2(mlast, l);
+        if constexpr (CM) cm.st[h] = make_float2(mlast, l);
+        else p.stats[base + h] = make_float2(mlast, l);
       }
     }
   if (dbg && tid == 0) dbg[4] = gtimer();
+  if constexpr (CM) {
+    // H138: the row's S = gridDim.x splits are one cluster (rank = split). After the cluster barrier, CTA c merges
+    // groups of 4 latent values (h, 4q) for g = c, c + S, ... over the S splits' SMEM partials (DSMEM), in split
+    // order with h67 merge_vals' exact expression forms, and writes bf16(acc * out_scale / den).
+    cm_cluster_sync();
+    const int S = gridDim.x;
+    const bool cf_fma = p.flags & 1;
+    constexpr int kGroups = NH * (kDim / 4);
+    for (int gi = split + S * tid; gi < kGroups; gi += S * kThreads) {
+      const int h = gi / (kDim / 4), d0 = 4 * (gi % (kDim / 4));
+      const uint32_t ust = smem_addr(&cm.st[h]), uu = smem_addr(&cm.u[h][d0]);
+      float2 st[16];
+      float4 u[16];
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        if (c < S) {
+          st[c] = cm_ld2(cm_map(ust, c));
+          u[c] = cm_ld4(cm_map(uu, c));
+        }
+      }
+      float M = -INFINITY;
+#pragma unroll
+      for (int c = 0; c < 16; ++c)
+        if (c < S) M = fmaxf(M, st[c].x);
+      float acc[4] = {0.f, 0.f, 0.f, 0.f};
+      float den = 0.f;
+      if (M != -INFINITY) {
+#pragma unroll
+        for (int c = 0; c < 16; ++c) {
+          const bool ok = c < S && st[c].x != -INFINITY;
+          if (ok) {
+            const float w = ex2(cf_fma ? (st[c].x - M) * p.scale_log2 : st[c].x - M);
+            acc[0] += w * u[c].x; acc[1] += w * u[c].y;
+            acc[2] += w * u[c].z; acc[3] += w * u[c].w;
+            den += w * st[c].y;
+          }
+        }
+      }
+      const float sc = den > 0.f ? p.out_scale / den : 0.f;
+      __nv_bfloat162 o2[2] = {__floats2bfloat162_rn(acc[0] * sc, acc[1] * sc), __floats2bfloat162_rn(acc[2] * sc, acc[3] * sc)};
+      *reinterpret_cast<uint2*>(p.cm_out + row * p.cm_stride + h * kDim + d0) = *reinterpret_cast<uint2*>(o2);
+    }
+    if (dbg && tid == 0) dbg[5] = gtimer();
+    cm_cluster_sync();  // no CTA leaves while a peer may still read its SMEM
+  }
 }
 
 // Merge NV consecutive latent values at d over the splits of (row, head) (base = row * splits * 16 + h): all stats
@@ -785,6 +866,98 @@ __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(128) h67_mvc_kernel(
   if (dbg && tid == 0) dbg[7] = gtimer();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// H138 h67_uv: W_UV on the merged BF16 latent written by the CM core (no merge, no cluster). Grid (8 v-slices of 32,
+// heads), 128 threads; warp w -> v in [32j + 8w, 32j + 8w + 8). Pre-wait: w[h, :, 32j:32j+32] -> SMEM. Then the
+// latent O[r, h, :] (rows <= 16; zero rows above) -> SMEM, and per 64-dim chunk k: Y_k = mma chain over its 4
+// k-steps from 0 (= h67_mvc's per-CTA Y_k), out = bf16(((0 + Y_0) + Y_1) + ... + Y_7) (= h67_mvc's rank-order
+// DSMEM reduce). Bit-identical to h67_mvc.
+struct UvParams {
+  const __nv_bfloat16* a;  // [rows, heads*512] BF16 (row stride a_stride)
+  const __nv_bfloat16* w;  // [heads, 512, 256] BF16
+  __nv_bfloat16* out;      // [rows, heads*256] (row stride out_stride)
+  int64_t a_stride, out_stride;
+  int rows;
+  unsigned long long* dbg;  // optional [heads*8][8] globaltimer stamps
+};
+constexpr int kUvV = 32, kUvWPitch = kUvV + 8, kUvAPitch = kDim + 8;
+template <int WT>
+struct UvSmem {
+  __nv_bfloat16 w[WT ? kUvV : kDim][WT ? kUvAPitch : kUvWPitch];
+  __nv_bfloat16 a[16][kUvAPitch];
+};
+template <int WT>
+__global__ void __launch_bounds__(128) h67_uv_kernel(const __grid_constant__ UvParams p) {
+  extern __shared__ __align__(128) uint8_t smem_raw[];
+  UvSmem<WT>& s = *reinterpret_cast<UvSmem<WT>*>(smem_raw);
+  const int j = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int g = lane / 4, t = lane % 4;
+  unsigned long long* dbg = p.dbg ? p.dbg + 8 * (h * 8 + j) : nullptr;
+  if (dbg && tid == 0) dbg[0] = gtimer();
+  pdl_trigger();
+  if constexpr (WT == 0) {
+    // 512 rows (d) x 64 B (v slice); physical [h][d][256]
+    const __nv_bfloat16* wsrc = p.w + static_cast<int64_t>(h) * kDim * kV + kUvV * j;
+#pragma unroll
+    for (int i = 0; i < kDim * kUvV / 8 / 128; ++i) {
+      const int c = tid + 128 * i, r = c / (kUvV / 8), col = (c % (kUvV / 8)) * 8;
+      cp_async16(&s.w[r][col], wsrc + static_cast<int64_t>(r) * kV + col);
+    }
+  } else {
+    // 32 rows (v) x 1 KB (d); physical [h][v][512]
+    const __nv_bfloat16* wsrc = p.w + (static_cast<int64_t>(h) * kV + kUvV * j) * kDim;
+#pragma unroll
+    for (int i = 0; i < kDim * kUvV / 8 / 128; ++i) {
+      const int c = tid + 128 * i, r = c / (kDim / 8), col = (c % (kDim / 8)) * 8;
+      cp_async16(&s.w[r][col], wsrc + static_cast<int64_t>(r) * kDim + col);
+    }
+  }
+  cp_async_commit();
+  pdl_wait();
+  if (dbg && tid == 0) dbg[1] = gtimer();
+  // latent rows: 16 x 64 chunks of 16 B
+#pragma unroll
+  for (int i = 0; i < 16 * (kDim / 8) / 128; ++i) {
+    const int c = tid + 128 * i, r = c / (kDim / 8), col = (c % (kDim / 8)) * 8;
+    if (r < p.rows) cp_async16(&s.a[r][col], p.a + r * p.a_stride + h * kDim + col);
+    else *reinterpret_cast<uint4*>(&s.a[r][col]) = make_uint4(0, 0, 0, 0);
+  }
+  cp_async_commit();
+  cp_async_wait<0>();
+  __syncthreads();
+  if (dbg && tid == 0) dbg[2] = gtimer();
+  const int mi = lane / 8, lr = lane % 8;
+  float sum[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int k = 0; k < kDim / kChunk; ++k) {
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int kp = 0; kp < kChunk / 32; ++kp) {  // two 16-deep k-steps per x4 B load
+      const int d0 = kChunk * k + 32 * kp;
+      uint32_t r4[4];
+      if constexpr (WT == 0) {
+        ldsm_x4_trans_p(r4, smem_addr(&s.w[d0 + 8 * mi + lr][8 * warp]));
+      } else {
+        ldsm_x4_p(r4, smem_addr(&s.w[8 * warp + lr][d0 + 8 * mi]));
+      }
+#pragma unroll
+      for (int q = 0; q < 2; ++q) {
+        uint32_t a[4];
+        ldsm_x4_p(a, smem_addr(&s.a[(mi & 1) * 8 + lr][d0 + 16 * q + (mi >> 1) * 8]));
+        mma_bf16(acc, a, r4[2 * q], r4[2 * q + 1]);
+      }
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) sum[e] += acc[e];
+  }
+  const int v = h * kV + kUvV * j + 8 * warp + 2 * t;
+  if (g < p.rows)
+    *reinterpret_cast<__nv_bfloat162*>(p.out + g * p.out_stride + v) = __floats2bfloat162_rn(sum[0], sum[1]);
+  if (g + 8 < p.rows)
+    *reinterpret_cast<__nv_bfloat162*>(p.out + (g + 8) * p.out_stride + v) = __floats2bfloat162_rn(sum[2], sum[3]);
+  if (dbg && tid == 0) dbg[3] = gtimer();
+}
+
 }  // namespace h67_smla
 
 #ifndef H67_SMLA_DEVICE_ONLY
@@ -904,6 +1077,71 @@ struct Binding {
       LaunchKernel(dim3(static_cast<unsigned>(heads), static_cast<unsigned>(rows)), 128, out.device(), 0)
           .config({.use_pdl = true})(h67_merge_kernel<17>, p);
     }
+  }
+  // H138: CM core (cluster merge over the row's splits, T 256 W 8) -> merged BF16 latent out [rows, heads*512]
+  static void run_cm(const tvm::ffi::TensorView q, const tvm::ffi::TensorView kv, const tvm::ffi::TensorView selected,
+                     const tvm::ffi::TensorView lengths, const tvm::ffi::TensorView out, const double scale_log2,
+                     const double p_scale, const double out_scale, const int64_t flags, const int64_t dbg_ptr) {
+    using namespace sglang::host;
+    const int64_t rows = selected.size(0), cols = selected.size(1);
+    constexpr int64_t tokens = 256;
+    const int64_t splits = (cols + tokens - 1) / tokens;
+    const int64_t heads = q.size(1) / kDim;
+    RuntimeCheck(rows >= 1 && rows <= 65535, "rows");
+    RuntimeCheck(splits >= 1 && splits <= 16, "cm: at most 16 splits (one cluster per row)");
+    RuntimeCheck(!(flags & 8), "cm: FP32 partials only");
+    RuntimeCheck(selected.stride(1) == 1, "selected [rows, cols] int32");
+    RuntimeCheck(kv.ndim() == 1 && kv.stride(0) == 1 && kv.size(0) % kDim == 0, "kv pool: flat uint8 [slots * 512]");
+    RuntimeCheck(q.ndim() == 2 && q.stride(1) == 1 && q.stride(0) % 16 == 0 && q.size(1) % kDim == 0, "query rows");
+    RuntimeCheck(out.ndim() == 2 && out.stride(1) == 1 && out.size(1) == heads * kDim && out.size(0) >= rows, "cm out");
+    Params p{};
+    p.q = static_cast<const uint8_t*>(q.data_ptr());
+    p.kv = static_cast<const uint8_t*>(kv.data_ptr());
+    p.selected = static_cast<const int32_t*>(selected.data_ptr());
+    p.lengths = static_cast<const int32_t*>(lengths.data_ptr());
+    p.q_stride = q.stride(0);
+    p.sel_stride = selected.stride(0);
+    p.num_slots = kv.size(0) / kDim;
+    p.cols = static_cast<int>(cols);
+    p.splits = static_cast<int>(splits);
+    p.flags = static_cast<int>(flags);
+    p.scale_log2 = static_cast<float>(scale_log2);
+    p.p_scale = static_cast<float>(p_scale);
+    p.dbg = reinterpret_cast<unsigned long long*>(dbg_ptr);
+    p.cm_out = static_cast<__nv_bfloat16*>(out.data_ptr());
+    p.cm_stride = out.stride(0);
+    p.out_scale = static_cast<float>(out_scale);
+    auto go = [&](auto kernel, size_t bytes) {
+      CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+      CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+      LaunchKernel(dim3(static_cast<unsigned>(splits), static_cast<unsigned>(rows)), 256, kv.device(), bytes)
+          .config({.use_pdl = true, .cluster_dim = dim3(static_cast<unsigned>(splits), 1, 1)})(kernel, p);
+    };
+    RuntimeCheck(heads == 8 || heads == 16, "cm: 8 or 16 heads");
+    if (heads == 8) go(h67_smla_kernel<256, 8, 1, 8, true>, cm_offset<256, 8, 8>() + sizeof(CmSmem<8>));
+    else go(h67_smla_kernel<256, 8, 1, 16, true>, cm_offset<256, 8, 16>() + sizeof(CmSmem<16>));
+  }
+  // H138: W_UV on the CM core's merged latent a [rows, heads*512] -> out [rows, heads*256] (bit-identical to mvc)
+  static void uv(const tvm::ffi::TensorView a, const tvm::ffi::TensorView w, const tvm::ffi::TensorView out,
+                 const int64_t rows, const int64_t dbg_ptr) {
+    using namespace sglang::host;
+    RuntimeCheck(rows >= 1 && rows <= 16, "uv rows 1-16");
+    const int64_t heads = w.size(0);
+    RuntimeCheck(heads == 8 || heads == 16, "w_uv: 8 or 16 heads");
+    RuntimeCheck(a.ndim() == 2 && a.stride(1) == 1 && a.size(1) == heads * kDim && a.stride(0) % 8 == 0, "uv a");
+    RuntimeCheck(out.ndim() == 2 && out.stride(1) == 1 && out.size(1) >= heads * kV, "out [rows, heads*256] bf16");
+    RuntimeCheck(w.ndim() == 3 && w.size(1) == kDim && w.size(2) == kV && w.stride(0) == kDim * kV, "w_uv [h, 512, 256]");
+    const bool wt = w.stride(1) == 1 && w.stride(2) == kDim;
+    RuntimeCheck(wt || (w.stride(2) == 1 && w.stride(1) == kV), "w_uv: v- or d-contiguous");
+    UvParams p{static_cast<const __nv_bfloat16*>(a.data_ptr()), static_cast<const __nv_bfloat16*>(w.data_ptr()),
+               static_cast<__nv_bfloat16*>(out.data_ptr()), a.stride(0), out.stride(0), static_cast<int>(rows),
+               reinterpret_cast<unsigned long long*>(dbg_ptr)};
+    auto go = [&](auto kernel, size_t bytes) {
+      CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+      LaunchKernel(dim3(8, static_cast<unsigned>(heads)), 128, out.device(), bytes).config({.use_pdl = true})(kernel, p);
+    };
+    if (wt) go(h67_uv_kernel<1>, sizeof(UvSmem<1>));
+    else go(h67_uv_kernel<0>, sizeof(UvSmem<0>));
   }
   static void mvc(const tvm::ffi::TensorView partial, const tvm::ffi::TensorView stats, const tvm::ffi::TensorView w,
                   const tvm::ffi::TensorView out, const int64_t rows, const int64_t splits, const double out_scale,
