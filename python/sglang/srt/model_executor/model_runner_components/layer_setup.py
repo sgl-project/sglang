@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import msgspec
 from torch import nn
+
+from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -18,11 +20,14 @@ class AttentionAndMoeLayers(NamedTuple):
 
 
 def _get_loop_num(hf_config: Any) -> int:
-    # Nanbeige uses num_loops; IQuestLoopCoder uses loop_num.
+    # Preserve the legacy multiplier for architectures without a full-stack plan.
     return int(getattr(hf_config, "loop_num", getattr(hf_config, "num_loops", 1)) or 1)
 
 
 def compute_attention_and_moe_layers(layer_model: Any) -> AttentionAndMoeLayers:
+    """``layer_model`` (the module owning ``layers``) may define
+    ``get_attention_layers()``, returning one attention module (or None) per
+    layer, in place of the attribute-path lookup of attention modules."""
     attention_layers: list[Any] = []
     moe_layers: list[Any] = []
     moe_fusions: list[Any] = []
@@ -37,10 +42,20 @@ def compute_attention_and_moe_layers(layer_model: Any) -> AttentionAndMoeLayers:
     layers = layer_model.layers
     if isinstance(layers, nn.ModuleDict):
         layers = layers.values()
-    for layer in layers:
+    model_attention_layers = None
+    if hasattr(layer_model, "get_attention_layers"):
+        model_attention_layers = list(layer_model.get_attention_layers())
+        if len(model_attention_layers) != len(layers):
+            raise ValueError(
+                f"get_attention_layers() returned {len(model_attention_layers)} "
+                f"entries for {len(layers)} layers"
+            )
+    for i, layer in enumerate(layers):
         attn_layer = None
         mha_companion_layer = None
-        if hasattr(layer, "self_attn"):
+        if model_attention_layers is not None:
+            attn_layer = model_attention_layers[i]
+        elif hasattr(layer, "self_attn"):
             if hasattr(layer.self_attn, "attn"):
                 attn_layer = layer.self_attn.attn
             elif hasattr(layer.self_attn, "attn_mqa"):
@@ -130,6 +145,11 @@ class ModelLayerInfo(msgspec.Struct, frozen=True, kw_only=True):
     start_layer: int
     end_layer: int
     num_effective_layers: int
+    # Global ids of the layers this runner owns; None when the model has no split.
+    swa_attention_layer_ids: Optional[list[int]] = None
+    full_attention_layer_ids: Optional[list[int]] = None
+    # Owns the single block at layer_id == draft_model_idx, not a [start, end) slice.
+    draft_owns_its_depth: bool = False
 
 
 def resolve_layer_indices(
@@ -137,6 +157,7 @@ def resolve_layer_indices(
     model: Any,
     model_config: ModelConfig,
     is_draft_worker: bool,
+    draft_model_idx: Optional[int] = None,
 ) -> ModelLayerInfo:
     # For MTP models like DeepSeek-V3 or GLM-4.5, the MTP layer(s) are used separately as draft
     # models for speculative decoding. In those cases, `num_nextn_predict_layers` is used to
@@ -147,15 +168,75 @@ def resolve_layer_indices(
     pp_range = _resolve_pp_layer_range(model=model, model_num_layers=model_num_layers)
     num_effective_layers = pp_range.end_layer - pp_range.start_layer
 
-    # For LoopCoder models, each loop has its own layer_id, so we need to multiply by loop_num
-    loop_num = _get_loop_num(model_config.hf_config)
-    if loop_num > 1:
-        num_effective_layers = num_effective_layers * loop_num
+    # A wrapper may expose the physical range or inherit the expanded depth.
+    loop_builder = get_full_stack_loop_builder(model_config.hf_config.architectures)
+    if loop_builder is not None:
+        if not (is_draft_worker and model_config.num_nextn_predict_layers):
+            num_effective_layers = model_config.num_attention_layers
+    else:
+        loop_num = _get_loop_num(model_config.hf_config)
+        if loop_num > 1:
+            num_effective_layers *= loop_num
+
+    draft_owns_its_depth = (
+        is_draft_worker
+        and draft_model_idx is not None
+        and getattr(model, "mtp_layer_id_is_depth", False)
+    )
+    owned_layers = (
+        range(draft_model_idx, draft_model_idx + 1)
+        if draft_owns_its_depth
+        else range(pp_range.start_layer, pp_range.end_layer)
+    )
+    swa_attention_layer_ids, full_attention_layer_ids = (
+        _resolve_local_hybrid_swa_layer_ids(
+            model_config=model_config, owned_layers=owned_layers
+        )
+    )
 
     return ModelLayerInfo(
         start_layer=pp_range.start_layer,
         end_layer=pp_range.end_layer,
         num_effective_layers=num_effective_layers,
+        swa_attention_layer_ids=swa_attention_layer_ids,
+        full_attention_layer_ids=full_attention_layer_ids,
+        draft_owns_its_depth=draft_owns_its_depth,
+    )
+
+
+def check_layer_types_hybrid_swa_split(*, model: nn.Module, model_config: ModelConfig):
+    """Fail if `layer_types` put a layer in the KV pool its attention does not use.
+
+    Only a split taken from `layer_types` alone is checked: the model code decides
+    each layer's window, and it may not read `layer_types`.
+    """
+    from sglang.srt.layers.radix_attention import RadixAttention
+
+    swa_layer_ids = set(model_config.swa_attention_layer_ids)
+    misplaced = sorted(
+        module.layer_id
+        for module in model.modules()
+        if isinstance(module, RadixAttention)
+        and (module.layer_id in swa_layer_ids) != (module.sliding_window_size > 0)
+    )
+    if misplaced:
+        raise ValueError(
+            f"{model_config.hf_config.architectures[0]}: layer_types puts layers "
+            f"{misplaced} in the wrong KV pool for the attention the model builds. "
+            "Pass --disable-hybrid-swa-memory to serve it from a single KV pool."
+        )
+
+
+def _resolve_local_hybrid_swa_layer_ids(
+    *,
+    model_config: ModelConfig,
+    owned_layers: range,
+) -> tuple[Optional[list[int]], Optional[list[int]]]:
+    if model_config.swa_attention_layer_ids is None:
+        return None, None
+    return (
+        [i for i in model_config.swa_attention_layer_ids if i in owned_layers],
+        [i for i in model_config.full_attention_layer_ids if i in owned_layers],
     )
 
 
@@ -180,14 +261,13 @@ def _compute_model_num_layers(
             model_config.num_attention_layers,
         )
     )
-    if model_config.hf_config.architectures[0] == "MiMoV2MTP":
-        model_num_layers = 1
-    elif model_config.hf_config.architectures[0] == "Step3p5MTP":
-        model_num_layers = 1
-    elif (
-        model_config.hf_config.architectures[0] == "InklingForConditionalGenerationMTP"
+    if model_config.hf_config.architectures[0] in (
+        "MiMoV2MTP",
+        "Step3p5MTP",
+        "Step5MTP",
+        "InklingForConditionalGenerationMTP",
     ):
-        model_num_layers = 1
+        return 1
     return model_num_layers
 
 
@@ -196,32 +276,3 @@ def _resolve_pp_layer_range(*, model: Any, model_num_layers: int) -> _PPLayerRan
         start_layer=getattr(model, "start_layer", 0),
         end_layer=getattr(model, "end_layer", model_num_layers),
     )
-
-
-def adjust_hybrid_swa_layer_ids(
-    *,
-    model_config: ModelConfig,
-    start_layer: int,
-    end_layer: int,
-    is_hybrid_swa: bool,
-) -> None:
-    if not is_hybrid_swa:
-        return
-
-    if model_config.is_deepseek_v4_arch:
-        return
-
-    full_attention_layer_ids = [
-        layer_idx
-        for layer_idx in range(start_layer, end_layer + 1)
-        if hasattr(model_config, "full_attention_layer_ids")
-        and layer_idx in model_config.full_attention_layer_ids
-    ]
-    swa_attention_layer_ids = [
-        layer_idx
-        for layer_idx in range(start_layer, end_layer + 1)
-        if hasattr(model_config, "swa_attention_layer_ids")
-        and layer_idx in model_config.swa_attention_layer_ids
-    ]
-    model_config.swa_attention_layer_ids = swa_attention_layer_ids
-    model_config.full_attention_layer_ids = full_attention_layer_ids

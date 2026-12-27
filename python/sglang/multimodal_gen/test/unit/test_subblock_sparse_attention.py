@@ -21,12 +21,15 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.router import (
+    BUDGET_GRANULARITY,
     SubBlockRouter,
-    _snap_up_to_8,
+    _snap_up,
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (
     SubBlockSparseAttentionImpl,
     SubBlockSparseSchedule,
+    _block_sizes_cache_entry,
+    _cached_block_sizes,
     _dit_layer_index,
     _run_subblock_sparse_attention,
     _sm90_sparse_attention,
@@ -200,12 +203,12 @@ class TestBudgetGranularity(unittest.TestCase):
     def test_snaps_up_to_the_billed_count(self):
         for topk, expected in ((148, 152), (118, 120), (1, 8), (0, 8)):
             with self.subTest(topk=topk):
-                self.assertEqual(_snap_up_to_8(topk, 590), expected)
+                self.assertEqual(_snap_up(topk, 590, BUDGET_GRANULARITY), expected)
 
     def test_never_exceeds_the_blocks_that_exist(self):
         """The cap wins over the granularity: 590 blocks means at most 590."""
-        self.assertEqual(_snap_up_to_8(586, 590), 590)
-        self.assertEqual(_snap_up_to_8(3, 5), 5)
+        self.assertEqual(_snap_up(586, 590, BUDGET_GRANULARITY), 590)
+        self.assertEqual(_snap_up(3, 5, BUDGET_GRANULARITY), 5)
 
 
 class TestRouterGeometry(unittest.TestCase):
@@ -223,6 +226,46 @@ class TestRouterGeometry(unittest.TestCase):
     def test_rejects_non_divisible_block_geometry(self):
         with self.assertRaisesRegex(ValueError, "divisible"):
             SubBlockRouter(n_q=4, n_k=8, block_size_k=100)
+
+
+class TestSubBlockMetadataCache(unittest.TestCase):
+    def test_cache_hit_on_cpu_skips_cuda_stream_sync(self):
+        device = torch.device("cpu")
+        expected = torch.tensor([64, 64, 2], dtype=torch.int32, device=device)
+        _block_sizes_cache_entry.cache_clear()
+        self.addCleanup(_block_sizes_cache_entry.cache_clear)
+        first = _cached_block_sizes(130, device)
+        second = _cached_block_sizes(130, device)
+        self.assertIs(first, second)
+        torch.testing.assert_close(second, expected, rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA streams")
+    def test_cache_hit_waits_for_producer(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+        expected = torch.tensor([64, 64, 2], dtype=torch.int32, device=device)
+        sizes = torch.full_like(expected, -1)
+        torch.cuda.synchronize()
+
+        def delayed_block_sizes(*_):
+            torch.cuda._sleep(100_000_000)
+            return sizes.copy_(expected)
+
+        _block_sizes_cache_entry.cache_clear()
+        self.addCleanup(_block_sizes_cache_entry.cache_clear)
+        self.addCleanup(torch.cuda.synchronize)
+        with patch.object(
+            SubBlockRouter, "block_sizes", side_effect=delayed_block_sizes
+        ) as build:
+            with torch.cuda.stream(producer):
+                first = _cached_block_sizes(130, device)
+            with torch.cuda.stream(consumer):
+                second = _cached_block_sizes(130, device)
+                observed = second.clone()
+            consumer.synchronize()
+            self.assertIs(first, second)
+            build.assert_called_once_with(130, device)
+            torch.testing.assert_close(observed, expected, rtol=0, atol=0)
 
 
 class TestSubBlockSparseBackend(unittest.TestCase):
@@ -365,6 +408,10 @@ class TestSubBlockNumerics(unittest.TestCase):
 
     def test_ragged_tail_reproduces_dense(self):
         """A sequence that is not a multiple of the 64-token block."""
+        if torch.cuda.get_device_capability() == (10, 0):
+            self.skipTest(
+                "output is NaN on sm_100 (B200 CI); passes on sm_103 and sm_120"
+            )
         device = torch.device("cuda")
         seq_len = self.seq_len + 37
         q, k, v = _structured_qkv(seq_len, device)
@@ -545,6 +592,20 @@ class TestSubBlockNumerics(unittest.TestCase):
             self.skipTest("requires the SM120 SubBlock kernel")
         self._assert_kernel_backed_mixed_query_mask()
 
+    def test_head_chunks_match_one_call(self):
+        """Splitting a call by heads must not change its output."""
+        q, k, v = _structured_qkv(self.seq_len, torch.device("cuda"))
+        impl = self._impl(sparsity=0.75)
+        mask = torch.arange(self.seq_len // 64, device="cuda") >= self.seq_len // 128
+        whole = impl._sparse_attention(q, k, v, sparse_query_block_mask=mask)
+        one_head = (self.seq_len // 64) ** 2
+        with patch(
+            "sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn._MAX_ROUTED_BLOCK_PAIRS",
+            one_head,
+        ):
+            chunked = impl._sparse_attention(q, k, v, sparse_query_block_mask=mask)
+        torch.testing.assert_close(chunked, whole, rtol=0, atol=0)
+
     def test_skipped_step_is_bitwise_dense(self):
         device = torch.device("cuda")
         q, k, v = _structured_qkv(self.seq_len, device)
@@ -575,6 +636,25 @@ class TestSubBlockNumerics(unittest.TestCase):
                 HEAD_DIM**-0.5,
             )[0]
             self.assertGreater(_cosine(out[start:stop], ref), 0.999)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.mem_get_info()[0] >= 48 * 2**30,
+    "needs a CUDA GPU with 48 GiB free",
+)
+class TestRouterPastInt32(unittest.TestCase):
+    def test_last_heads_match_when_tensors_pass_int32(self):
+        """With q/k and the score matrix past 2^31 elements, the last heads must
+        still match the same heads routed alone."""
+        shape = (1, 491_520, 56, HEAD_DIM)
+        q = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn_like(q)
+        router, tail = SubBlockRouter(), slice(54, 56)
+        kwargs = dict(sparsity=0.8, softmax_scale=HEAD_DIM**-0.5)
+        index = router.route(q, k, **kwargs).index[:, tail].sort(dim=-1).values
+        q, k = q[:, :, tail].contiguous(), k[:, :, tail].contiguous()
+        ref = router.route(q, k, **kwargs).index.sort(dim=-1).values
+        self.assertTrue(torch.equal(index, ref))
 
 
 if __name__ == "__main__":

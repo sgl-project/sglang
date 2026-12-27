@@ -9,3 +9,75 @@
 3. **Make protocol declarations minimal and declarative.** A reviewer should be able to understand the wire format from its type declarations alone, without tracing fillers, conversion code, macros, or repeated field lists.
 4. **Use one representation per semantic stage.** Separate external input, normalized domain data, and wire data, and convert between them once at explicit boundaries; do not keep multiple overlapping representations of the same state.
 5. **Design compatibility and safety explicitly.** Version protocols, reject unsupported or malformed inputs clearly, validate lengths and resource bounds before allocation, preserve invariants in types, and test compatibility across the real Rust and Python codecs.
+
+## TLS listener (`--ssl-port`)
+
+`--port` is always plaintext, and every `--ssl-*` flag configures the
+`--ssl-port` listener:
+
+| Flags | `--port` | `--ssl-port` |
+|---|---|---|
+| no `--ssl-*` flag | plaintext | not served |
+| `--ssl-port` with `--ssl-certfile` and `--ssl-keyfile` (`--ssl-client-auth none`, the default) | plaintext | HTTPS, no client certificate requested |
+| plus `--ssl-client-auth required`, `--ssl-ca-certs` and `--ssl-allowed-client-identities` | plaintext | HTTPS; the client certificate must chain to the CA and carry an allowed identity |
+| plus `--plaintext-listener-routes probe` | to other hosts only probes, `/metrics`, the PD bootstrap registry and the DP relay | as above |
+| `--ssl-certfile` without `--ssl-port` | refused at startup | not served |
+
+With `--ssl-port`, each listener also serves the same app over TLS 1.3 on
+`--ssl-port` plus its DP port offset. With `--ssl-client-auth required`, every
+TLS client must present a certificate that chains to `--ssl-ca-certs` and
+carries one of `--ssl-allowed-client-identities`; any other client fails the
+handshake. A `ClientIdentityExtractor` reads the identities (by default the
+URI SANs without their query); an embedding package installs its own with
+`Server::start_with_extensions`. The single value `*` accepts any client
+certificate that chains to `--ssl-ca-certs` and skips the extractor, with a
+warning at startup: use it only with a private CA that signs nothing but your
+serving fleet, since with a company-wide CA it admits any holder of a
+certificate. With `--enable-ssl-refresh`, a background task reads the
+certificate and key every 10 s and swaps in the new pair when their content
+changed (whatever their mtimes), the key matches the leaf certificate and the
+leaf is valid now; otherwise the loaded pair keeps serving, and the failure is
+logged once per content. Handshakes never read the files. With metrics on,
+`sglang:frontend_tls_certificate_expiry_timestamp_seconds` exports the loaded
+leaf's notAfter and `sglang:frontend_tls_certificate_reloads_total` counts the
+reloads by `outcome`. ALPN offers `h2` only with `--enable-http2`. Requests
+carry an `AcceptedOn` extension naming the listener. `tls_client_config` is the
+same certificate's client side, for an embedding package's calls to a peer
+engine's TLS listener: it presents the certificate (reloaded as the listener
+reloads it) and accepts a peer whose certificate chains to `--ssl-ca-certs` and
+names the dialed host, with no identity check. It needs `--ssl-client-auth
+required`, which alone sets `--ssl-ca-certs`.
+
+`--plaintext-listener-routes probe` limits what the plaintext listener serves
+to peers on other hosts: health probes and `/metrics`, the PD bootstrap
+registry, and the peer-token-checked DP relay. Every other route answers 403
+there. Peers on the same host (loopback, or the listener's own address) keep
+every route. It needs `--ssl-client-auth required`, so no route is served
+unauthenticated, and refuses `--grpc-port`, whose listener has no TLS. The code
+is in `api_server/http/{tls,listener_routes}.rs`.
+
+The Python frontend keeps its legacy TLS for now: `--ssl-certfile` and
+`--ssl-keyfile` serve HTTPS on `--port`, and it refuses `--ssl-port` and
+`--ssl-client-auth required`.
+
+## api.v1 engine instance identity
+
+**Contract.** `GetServerInfoResponse.instance_id` (proto field 16) is an opaque string owning-runtime boot identity. The embedded Rust serving runtime mints a nonempty random UUIDv4 once when constructing `CoreHandle` / `CoreInner`, stores it on `CoreInner`, and exposes it through typed `ServerInfo` and the gRPC info mapper. HTTP `/server_info` carries the same typed field; typed fields override stale `launch_fields` snapshots, including a stale `launch_fields.instance_id`.
+
+**Lifecycle.** The id is stable for one owning runtime across repeated reads, `CoreHandle` clones, and HTTP/gRPC adapters that share that handle. Reconnecting transports or restarting an out-of-process sidecar must not change it. A fresh owning runtime, even with the same host/port/model/version, mints a new value. It is never derived from version, topology, PID, or startup duration, and never minted per RPC. Do not reuse `PortArgs.instance_id` (shared IPC/load snapshot namespace across DP scheduler children; may be reused on worker recovery).
+
+**Distributed scope.** Scope is the embedded Rust runtime that serves this listener and owns the scheduler process. Multiple protocol listeners sharing one `CoreHandle` share the id. Independent DP/node owning runtimes each have their own id. This is not a cluster-wide epoch and does not prove that every TP follower restarted. Server info still uses its normal scheduler round-trip; this field alone is not a health check or request-cleanup proof. An empty field from an older peer means identity is unsupported/unknown; clients must not replace it with static model metadata.
+
+**Compatibility.** Older peers omit field 16; current decoders treat that as an empty id. Legacy readers ignore the new field and keep their `version`. `sglang-api-types` is bumped to 0.2.0 for the schema change.
+
+**Validation.** Deterministic fake-transport coverage lives in the existing Rust unit tests (no GPU/model required):
+
+```bash
+cargo test -p sglang-server --lib server_info_instance_id
+cargo test -p sglang-api-types get_server_info_instance_id_is_wire_compatible
+cargo test -p sglang-api-types --test json_parity
+```
+
+These tests are written but have not been executed. Only code generation and
+static checks have run; compilation, CPU execution, live engine restart and GPU
+validation remain pending. Tracking: https://github.com/sgl-project/sglang/issues/38075.

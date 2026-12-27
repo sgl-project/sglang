@@ -5,15 +5,17 @@
 """Utilities for downloading, loading, initializing and verifying model weights."""
 
 import hashlib
-import json
 import os
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 
 import filelock
 import torch
+from safetensors.torch import load_file as safetensors_load_file
 from safetensors.torch import safe_open
 from torch.distributed.tensor import DTensor
 from tqdm.auto import tqdm
@@ -26,11 +28,18 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_readers import (
     FALLBACK_READER,
+    ParallelSafetensorsReader,
     RunaiStreamerReader,
     select_weight_reader,
 )
+from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
+    checkpoint_metadata_check,
+)
 from sglang.multimodal_gen.runtime.loader.weight_readers.runai_streamer import (
     HAS_RUNAI_MODEL_STREAMER,
+)
+from sglang.multimodal_gen.runtime.loader.weight_readers.safetensors_mmap import (
+    on_device_or_cpu,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -54,9 +63,9 @@ def checkpoint_weights_iterator(
         )
         return
     if os.path.isfile(model_path):
-        files = [model_path] if model_path.endswith((".bin", ".pt")) else []
+        files = [model_path] if model_path.endswith((".bin", ".pt", ".pth")) else []
     else:
-        for suffix in ("*.bin", "*.pt"):
+        for suffix in ("*.bin", "*.pt", "*.pth"):
             files = filter_files_not_needed_for_inference(
                 sorted(str(path) for path in Path(model_path).glob(suffix))
             )
@@ -114,12 +123,6 @@ if HAS_RUNAI_MODEL_STREAMER:
 temp_dir = tempfile.gettempdir()
 
 
-class DisabledTqdm(tqdm):
-    def __init__(self, *args, **kwargs):
-        kwargs["disable"] = True
-        super().__init__(*args, **kwargs)
-
-
 def get_lock(model_name_or_path: str | Path, cache_dir: str | None = None):
     lock_dir = cache_dir or temp_dir
     model_name_or_path = str(model_name_or_path)
@@ -137,38 +140,6 @@ def get_lock(model_name_or_path: str | Path, cache_dir: str | None = None):
     # mode 0o666 is required for the filelock to be shared across users
     lock = filelock.FileLock(os.path.join(lock_dir, lock_file_name), mode=0o666)
     return lock
-
-
-# For models like Mistral-7B-v0.3, there are both sharded
-# safetensors files and a consolidated safetensors file.
-# Passing both of these to the weight loader functionality breaks.
-# So, we use the index_file to
-# look up which safetensors files should be used.
-def filter_duplicate_safetensors_files(
-    hf_weights_files: list[str],
-    hf_folder: str,
-    index_file: str,
-    key_filter: Callable[[str], bool] | None = None,
-) -> list[str]:
-    # model.safetensors.index.json is a mapping from keys in the
-    # torch state_dict to safetensors file holding that weight.
-    index_file_name = os.path.join(hf_folder, index_file)
-    if not os.path.isfile(index_file_name):
-        return hf_weights_files
-
-    # Iterate through the weight_map (weight_name: safetensors files)
-    # to identify weights that we should use.
-    with open(index_file_name) as f:
-        weight_map = json.load(f)["weight_map"]
-    weight_files_in_index = set()
-    for weight_name in weight_map:
-        # remove only shards whose indexed tensors are all filtered
-        if key_filter is not None and not key_filter(weight_name):
-            continue
-        weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
-    # Filter out any fields that are not found in the index file.
-    hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
-    return hf_weights_files
 
 
 def filter_files_not_needed_for_inference(hf_weights_files: list[str]) -> list[str]:
@@ -201,7 +172,7 @@ def _scan_safetensors_files(
     hf_weights_files: list[str],
 ) -> tuple[list[str], dict[str, set[str]]]:
     """Validate headers and detect cross-file duplicate keys in one pass."""
-    corrupted_files: list[str] = []
+    unreadable_files: list[str] = []
     key_to_file: dict[str, str] = {}
     duplicate_files_by_key: dict[str, set[str]] = defaultdict(set)
 
@@ -216,14 +187,14 @@ def _scan_safetensors_files(
                         duplicate_files_by_key[name].update((previous_file, st_file))
         except Exception as e:
             logger.error(
-                "Corrupted safetensors file detected: %s - %s: %s",
+                "Failed to read safetensors file: %s - %s: %s",
                 st_file,
                 type(e).__name__,
                 str(e),
             )
-            corrupted_files.append(st_file)
+            unreadable_files.append(st_file)
 
-    return corrupted_files, duplicate_files_by_key
+    return unreadable_files, duplicate_files_by_key
 
 
 def _raise_if_duplicate_safetensors_keys(
@@ -249,6 +220,17 @@ def _raise_if_duplicate_safetensors_keys(
     )
 
 
+def load_safetensors_file(
+    path: str | os.PathLike[str], *, device: torch.device | str
+) -> dict[str, torch.Tensor]:
+    tensors, move_to = on_device_or_cpu(
+        partial(safetensors_load_file, str(path)), device=str(device)
+    )
+    if move_to is not None:
+        tensors = {name: tensor.to(move_to) for name, tensor in tensors.items()}
+    return tensors
+
+
 def safetensors_weights_iterator(
     hf_weights_files: list[str],
     to_cpu: bool = True,
@@ -256,8 +238,13 @@ def safetensors_weights_iterator(
     key_filter: Callable[[str], bool] | None = None,
     clone_streamed_tensors: bool = True,
     weight_load_plan: WeightLoadPlan | None = None,
+    load_group: torch.distributed.ProcessGroup | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Iterate over the weights in the model safetensor files."""
+    """Iterate over the weights in the model safetensor files.
+
+    `load_group` names ranks that all load these files now; a reader may split the
+    reads across them.
+    """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -267,9 +254,6 @@ def safetensors_weights_iterator(
         device = str(checkpoint_device)
     else:
         device = "cpu" if to_cpu else str(get_local_torch_device())
-    # The caller may still pass the old boolean; map it onto a backend name so
-    # there is one place that decides, and it is the place that knows which
-    # backends can skip keys.
     requested = None
     if use_runai_model_streamer is not None:
         requested = (
@@ -290,39 +274,24 @@ def safetensors_weights_iterator(
         requested=requested, needs_key_filter=key_filter is not None
     )
 
-    # Validate files before loading
-    corrupted_files, duplicate_files_by_key = _scan_safetensors_files(hf_weights_files)
-
-    if corrupted_files:
-        # Delete corrupted files (both symlink and blob if applicable)
-        for file_path in corrupted_files:
-            try:
-                if os.path.islink(file_path):
-                    blob_path = os.path.realpath(file_path)
-                    os.remove(file_path)
-                    logger.info(
-                        "Removed corrupted symlink: %s", os.path.basename(file_path)
-                    )
-                    if os.path.exists(blob_path):
-                        os.remove(blob_path)
-                        logger.info(
-                            "Removed corrupted blob: %s", os.path.basename(blob_path)
-                        )
-                elif os.path.isfile(file_path):
-                    os.remove(file_path)
-                    logger.info(
-                        "Removed corrupted file: %s", os.path.basename(file_path)
-                    )
-            except Exception as e:
-                logger.warning("Failed to remove corrupted file %s: %s", file_path, e)
-
-        raise RuntimeError(
-            f"Found {len(corrupted_files)} corrupted safetensors file(s). "
-            f"Files have been removed: {[os.path.basename(f) for f in corrupted_files]}. "
-            "Please retry - the files will be re-downloaded automatically."
+    # validation must not modify checkpoints or shared cache blobs
+    with (
+        checkpoint_metadata_check(torch.device(device), load_group)
+        if isinstance(backend, ParallelSafetensorsReader) and load_group is not None
+        else nullcontext()
+    ):
+        unreadable_files, duplicate_files_by_key = _scan_safetensors_files(
+            hf_weights_files
         )
+        if unreadable_files:
+            raise RuntimeError(
+                f"Cannot read {len(unreadable_files)} safetensors file(s): "
+                f"{[os.path.basename(f) for f in unreadable_files]}. "
+                "Files were not modified. Check permissions and checkpoint integrity; "
+                "repair or re-download the checkpoint if needed."
+            )
 
-    _raise_if_duplicate_safetensors_keys(duplicate_files_by_key)
+        _raise_if_duplicate_safetensors_keys(duplicate_files_by_key)
 
     yield from backend.iter_weights(
         hf_weights_files,
@@ -331,27 +300,26 @@ def safetensors_weights_iterator(
         key_filter=key_filter,
         clone_tensors=clone_streamed_tensors,
         show_progress=enable_tqdm,
+        load_group=load_group,
     )
 
 
-def _load_pt_file(bin_file: str, device: str) -> dict:
-    """Load a PyTorch checkpoint file, handling legacy tar format.
+def mmap_safetensors_to_device(
+    files: list[str],
+    device: torch.device,
+    *,
+    key_filter: Callable[[str], bool] | None = None,
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Upload one CPU mapping at a time; the caller can adopt its device storage."""
+    for name, tensor in safetensors_weights_iterator(
+        files, to_cpu=True, key_filter=key_filter
+    ):
+        yield name, tensor.to(device)
 
-    PyTorch 2.6 changed the default of weights_only from False to True.
-    Legacy tar format files cannot be loaded with weights_only=True.
-    This function tries weights_only=True first, then falls back to False
-    for legacy tar format files from trusted sources (HuggingFace Hub).
-    """
-    try:
-        return torch.load(bin_file, map_location=device, weights_only=True)
-    except RuntimeError as e:
-        if "legacy .tar format" in str(e):
-            logger.warning(
-                "Loading %s with weights_only=False (legacy tar format)",
-                os.path.basename(bin_file),
-            )
-            return torch.load(bin_file, map_location=device, weights_only=False)
-        raise
+
+def _load_pt_file(bin_file: str, device: str) -> dict:
+    """Load a PyTorch checkpoint file with weights_only=True (no pickle execution)."""
+    return torch.load(bin_file, map_location=device, weights_only=True)
 
 
 def pt_weights_iterator(
@@ -376,23 +344,46 @@ def pt_weights_iterator(
 
 def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
     """Default weight loader."""
-    try:
-        if param.numel() == 1 and loaded_weight.numel() == 1:
-            # Sometimes scalar values aren't considered tensors with shapes
-            # so if both param and loaded_weight are a scalar,
-            # "broadcast" instead of copy
-            param.data.fill_(loaded_weight.item())
-        else:
-            assert param.size() == loaded_weight.size(), (
-                f"Attempted to load weight ({loaded_weight.size()}) "
-                f"into parameter ({param.size()})"
-            )
+    if param.numel() == 1 and loaded_weight.numel() == 1:
+        # Sometimes scalar values aren't considered tensors with shapes
+        # so if both param and loaded_weight are a scalar,
+        # "broadcast" instead of copy
+        param.data.fill_(loaded_weight.item())
+    else:
+        assert param.size() == loaded_weight.size(), (
+            f"Attempted to load weight ({loaded_weight.size()}) "
+            f"into parameter ({param.size()})"
+        )
 
-            param.data.copy_(loaded_weight)
-    except Exception:
-        # NOTE: This exception is added for the purpose of setting breakpoint to
-        # debug weight loading issues.
-        raise
+        param.data.copy_(loaded_weight)
+
+
+def load_stacked_weight(
+    name: str,
+    loaded_weight: torch.Tensor,
+    params_dict: dict[str, torch.nn.Parameter],
+    stacked_params_mapping: Iterable[tuple[str, str, str | int]],
+) -> str | None:
+    """Load a known parameter or its fused shard; return None for unknown names."""
+    for param_name, weight_name, shard_id in stacked_params_mapping:
+        if weight_name not in name:
+            continue
+        name = name.replace(weight_name, param_name)
+        if name not in params_dict:
+            continue
+        param = params_dict[name]
+        param.weight_loader(param, loaded_weight, shard_id)
+        return name
+
+    if name not in params_dict:
+        return None
+    param = params_dict[name]
+    try:
+        weight_loader = param.weight_loader
+    except AttributeError:
+        weight_loader = default_weight_loader
+    weight_loader(param, loaded_weight)
+    return name
 
 
 def maybe_remap_kv_scale_name(name: str, params_dict: dict) -> str | None:
@@ -455,6 +446,36 @@ def maybe_remap_kv_scale_name(name: str, params_dict: dict) -> str | None:
 
     # If there were no matches, return the untouched param name
     return name
+
+
+def load_llm_encoder_weights(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    params_dict: dict[str, torch.nn.Parameter],
+    stacked_params_mapping: Iterable[tuple[str, str, str | int]],
+    *,
+    strip_prefix: str = "",
+) -> set[str]:
+    """Load Llama/Qwen-style encoder weights, excluding rotary cache tensors."""
+    loaded_params: set[str] = set()
+    for name, loaded_weight in weights:
+        if strip_prefix and name.startswith(strip_prefix):
+            name = name[len(strip_prefix) :]
+        if (
+            "rotary_emb.inv_freq" in name
+            or "rotary_emb.cos_cached" in name
+            or "rotary_emb.sin_cached" in name
+        ):
+            continue
+        if "scale" in name:
+            name = maybe_remap_kv_scale_name(name, params_dict)
+            if name is None:
+                continue
+        name = load_stacked_weight(
+            name, loaded_weight, params_dict, stacked_params_mapping
+        )
+        if name is not None:
+            loaded_params.add(name)
+    return loaded_params
 
 
 def compute_weights_checksum(

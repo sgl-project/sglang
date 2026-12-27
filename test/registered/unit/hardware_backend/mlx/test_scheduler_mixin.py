@@ -4,6 +4,7 @@ Covers:
   - Every MLX launch advances forward_ct and stamps forward_iter/launch_ts.
   - The profiler predicate runs before the async forward is enqueued, matching
     Scheduler.run_batch() so step-bounded profiling stops on the right step.
+  - A retract-mode pause processes the in-flight MLX job before retracting.
 
 Skips on non-Apple-Silicon platforms and when ``mlx`` is missing (importing
 scheduler_mixin requires ``mlx.core``).
@@ -16,13 +17,21 @@ import platform
 import unittest
 from unittest.mock import MagicMock, patch
 
+from sglang.srt.managers.scheduler_components.pause_state import PauseState
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_mlx_ci
 
-register_mlx_ci(est_time=5, suite="stage-a-unit-test-mlx")
+register_mlx_ci(est_time=5, suite="extra-unit-test-mlx")
 
 _IS_APPLE_SILICON = platform.system() == "Darwin" and platform.machine() == "arm64"
 _HAS_MLX = importlib.util.find_spec("mlx") is not None
 _SKIP_REASON = "requires Apple Silicon and mlx"
+
+
+def _use_real_launch_hook(scheduler):
+    from sglang.srt.managers.scheduler import Scheduler
+
+    scheduler._on_step_launch.side_effect = Scheduler._on_step_launch.__get__(scheduler)
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
@@ -33,6 +42,7 @@ class TestMlxLaunchBookkeeping(unittest.TestCase):
         scheduler = MagicMock()
         scheduler.forward_ct = 0
         scheduler._sched_idled = False
+        _use_real_launch_hook(scheduler)
         result = MagicMock()
         result.next_token_ids = None
         scheduler.tp_worker.finalize_mlx_result.return_value = result
@@ -116,10 +126,11 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
         scheduler._prepare_mlx_launch.side_effect = lambda batch: (
             SchedulerMlxOverlapMixin._prepare_mlx_launch(scheduler, batch)
         )
+        _use_real_launch_hook(scheduler)
         scheduler.gracefully_exit = False
-        scheduler._engine_paused = False
+        scheduler.pause_state = PauseState()
         scheduler.waiting_queue = []
-        scheduler.result_queue = deque()
+        scheduler.mlx_pending_jobs = deque()
         scheduler.ingest_requests.side_effect = recv_side_effect
         result = MagicMock()
         result.next_token_ids = None
@@ -162,7 +173,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
 
         with (
             patch(
-                "sglang.srt.hardware_backend.mlx.scheduler_mixin.time.monotonic",
+                "sglang.srt.managers.scheduler.time.monotonic",
                 side_effect=lambda: (events.append("launch_ts"), 1.0)[1],
             ),
             patch(
@@ -177,7 +188,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
         self.assertEqual(len(launch_ts_at_copy_time), 1)
         self.assertEqual(launch_ts_at_copy_time[0], 1.0)
 
-    def test_chained_launch_restamps_launch_ts(self):
+    def _run_two_decodes(self, *, still_running):
         from sglang.srt.hardware_backend.mlx.scheduler_mixin import (
             SchedulerMlxOverlapMixin,
         )
@@ -190,6 +201,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
         events = []
         req = MagicMock()
         req.finished.return_value = False
+        scheduler.running_reqs = [req] if still_running else []
         batch = MagicMock()
         batch.reqs = [req]
         fresh_copy = MagicMock()
@@ -229,7 +241,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
 
         with (
             patch(
-                "sglang.srt.hardware_backend.mlx.scheduler_mixin.time.monotonic",
+                "sglang.srt.managers.scheduler.time.monotonic",
                 side_effect=record_launch_ts,
             ),
             patch(
@@ -238,6 +250,12 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
             self.assertRaises(_StopLoop),
         ):
             SchedulerMlxOverlapMixin.event_loop_overlap_mlx(scheduler)
+        return scheduler, events, batch, chained_copy
+
+    def test_chained_launch_restamps_launch_ts(self):
+        scheduler, events, batch, chained_copy = self._run_two_decodes(
+            still_running=True
+        )
 
         scheduler.tp_worker.async_chained_decode_mlx.assert_called_once()
         self.assertLess(events.index("launch_ts:2.0"), events.index("chained_forward"))
@@ -249,82 +267,164 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
-class TestOverlapLoopGracefulExit(unittest.TestCase):
-    """The MLX overlap loop must honor ``gracefully_exit`` like the standard loops.
+class TestRetractPauseDrainsInflightJob(unittest.TestCase):
+    """``pause_generation(mode="retract")`` must process the in-flight MLX job first.
 
-    ``handle_shutdown`` (ShutdownReq) only sets ``scheduler.gracefully_exit``;
-    actual teardown happens after the event loop returns —
-    ``run_scheduler_process``'s ``finally`` calls ``release_host_resources()``
-    only once the loop breaks.  ``event_loop_normal`` and ``event_loop_overlap``
-    check the flag at the top of every iteration; a loop that never checks it
-    spins forever, so the TokenizerManager's shutdown path times out after its
-    15 s grace period and falls back to ``kill_process_tree`` — host resources
-    never get their user-space release.
+    The MLX overlap loop leaves a launched job queued in ``mlx_pending_jobs`` at
+    the top of each iteration.  A retract-mode pause that does not drain it
+    retracts the job's requests and frees their KV, and on resume the loop
+    processes the stale job for requests that are back in the waiting queue.
     """
 
-    def _make_scheduler(self, *, recv_side_effect):
+    def _make_scheduler(self, *, ingest_steps, events):
         from collections import deque
+
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.hardware_backend.mlx.scheduler_mixin import (
+            SchedulerMlxOverlapMixin,
+        )
+        from sglang.srt.hardware_backend.mlx.tp_worker import MlxLaunch
+        from sglang.srt.managers.scheduler import Scheduler
 
         scheduler = MagicMock()
         scheduler.forward_ct = 0
+        scheduler._sched_idled = False
         scheduler.gracefully_exit = False
-        scheduler._engine_paused = False
+        scheduler.pause_state = PauseState()
+        scheduler.enable_overlap_mlx = True
+        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        scheduler.chunked_req = None
+        scheduler.decode_offload_manager = None
+        scheduler.hisparse_coordinator = None
+        scheduler.dllm_config = None
+        scheduler.last_batch = None
         scheduler.waiting_queue = []
-        scheduler.result_queue = deque()
-        recv_requests = MagicMock(side_effect=recv_side_effect)
+        scheduler.mlx_pending_jobs = deque()
+        scheduler.metrics_reporter.current_scheduler_metrics_enabled = False
+        for name in (
+            "_prepare_mlx_launch",
+            "_finalize_mlx_pending_job",
+            "_drain_mlx_pending_jobs",
+        ):
+            getattr(scheduler, name).side_effect = getattr(
+                SchedulerMlxOverlapMixin, name
+            ).__get__(scheduler)
+        scheduler.pause_generation.side_effect = Scheduler.pause_generation.__get__(
+            scheduler
+        )
+        scheduler._retract_batches.side_effect = Scheduler._retract_batches.__get__(
+            scheduler
+        )
+
+        req = MagicMock()
+        req.rid = "r1"
+        req.finished.return_value = False
+        batch = MagicMock()
+        batch.reqs = [req]
+        batch.return_logprob = False
+        batch.forward_mode.is_extend.return_value = False
+        batch.copy.side_effect = lambda: MagicMock(reqs=list(batch.reqs))
+        batch.filter_batch.side_effect = lambda keep_indices: setattr(
+            batch, "reqs", [batch.reqs[i] for i in keep_indices]
+        )
+        scheduler.running_batch = batch
+
+        def get_next_batch_to_run(running_batch, last_batch):
+            plan = MagicMock()
+            plan.running_batch = running_batch
+            plan.batch_to_run = running_batch if running_batch.reqs else None
+            return plan
+
+        scheduler.get_next_batch_to_run.side_effect = get_next_batch_to_run
+        # A decode launch without a chainable handle: one job in flight.
+        scheduler.tp_worker.async_forward_batch_generation_mlx.side_effect = lambda b: (
+            events.append(("launch", [r.rid for r in b.reqs])),
+            MlxLaunch(
+                lazy_tokens=None,
+                prefills=[],
+                extends=[],
+                decode=None,
+                mode="decode",
+            ),
+        )[1]
+        result = MagicMock()
+        result.next_token_ids = None
+        scheduler.tp_worker.finalize_mlx_result.return_value = result
+        scheduler.process_batch_result.side_effect = lambda b, _r: events.append(
+            ("process", [r.rid for r in b.reqs])
+        )
+
+        steps = iter(ingest_steps)
 
         def ingest_requests():
-            reqs = recv_requests()
-            # Ingestion dispatches the shutdown request before the loop resumes.
-            if reqs:
-                scheduler.gracefully_exit = True
-            return reqs
+            step = next(steps, None)
+            if step is None:
+                raise _StopLoop()
+            step(scheduler)
 
         scheduler.ingest_requests.side_effect = ingest_requests
-        plan = MagicMock()
-        plan.batch_to_run = None
-        scheduler.get_next_batch_to_run.return_value = plan
         return scheduler
 
-    def test_loop_exits_after_shutdown_req(self):
+    def _run_loop(self, scheduler, events):
         from sglang.srt.hardware_backend.mlx.scheduler_mixin import (
             SchedulerMlxOverlapMixin,
         )
 
-        # Iteration 1: recv the ShutdownReq stand-in (flag flips inside
-        # process_input_requests).  Iteration 2 must break before polling
-        # again; the sentinel raising instead means the loop never exits.
-        scheduler = self._make_scheduler(recv_side_effect=[[MagicMock()], _StopLoop()])
+        def fake_retract_all(reqs, **_kwargs):
+            events.append(("retract", [r.rid for r in reqs]))
+            return []
 
-        with patch(
-            "sglang.srt.hardware_backend.mlx.scheduler_mixin.mx.synchronize"
-        ) as synchronize:
+        with (
+            patch("sglang.srt.managers.scheduler.retract_all", fake_retract_all),
+            patch(
+                "sglang.srt.managers.scheduler.get_parallel",
+                return_value=MagicMock(pp_size=1),
+            ),
+            patch(
+                "sglang.srt.hardware_backend.mlx.scheduler_mixin.resolve_forward_inputs"
+            ),
+            self.assertRaises(_StopLoop),
+        ):
             SchedulerMlxOverlapMixin.event_loop_overlap_mlx(scheduler)
 
-        self.assertEqual(scheduler.ingest_requests.call_count, 1)
-        synchronize.assert_called_once_with()
+    def _pause(self, mode):
+        from sglang.srt.managers.io_struct import PauseGenerationReqInput
 
-    def test_loop_exits_when_shutdown_arrives_while_paused(self):
-        from sglang.srt.hardware_backend.mlx.scheduler_mixin import (
-            SchedulerMlxOverlapMixin,
+        return lambda s: s.pause_generation(PauseGenerationReqInput(mode=mode))
+
+    @staticmethod
+    def _resume(scheduler):
+        scheduler.pause_state = PauseState()
+
+    def test_retract_pause_processes_inflight_job_before_retract(self):
+        # Iteration 1 launches a decode job.  Iteration 2 pauses with retract
+        # while that job is in flight.  Iteration 3 resumes; the retracted
+        # request is no longer running, so the loop idles.
+        events = []
+        queue_after_pause = []
+        pause = self._pause("retract")
+        scheduler = self._make_scheduler(
+            ingest_steps=[
+                lambda s: None,
+                lambda s: (pause(s), queue_after_pause.append(len(s.mlx_pending_jobs))),
+                self._resume,
+            ],
+            events=events,
         )
 
-        # A paused engine still recvs and processes control requests — that is
-        # how unpause (and shutdown) arrive — but `continue`s past the rest of
-        # the body.  The flag check must sit above the paused-continue, like in
-        # event_loop_normal/event_loop_overlap, or shutdown during a pause
-        # spins forever.
-        scheduler = self._make_scheduler(recv_side_effect=[[MagicMock()], _StopLoop()])
-        scheduler._engine_paused = True
+        # Publish MLX's overlap loop: the torch overlap drain stays off.
+        with (
+            patch("sglang.srt.hardware_backend.mlx.runtime.use_mlx", return_value=True),
+            get_context().override_server_args(disable_overlap_schedule=False),
+        ):
+            self._run_loop(scheduler, events)
 
-        with patch(
-            "sglang.srt.hardware_backend.mlx.scheduler_mixin.mx.synchronize"
-        ) as synchronize:
-            SchedulerMlxOverlapMixin.event_loop_overlap_mlx(scheduler)
-
-        self.assertEqual(scheduler.ingest_requests.call_count, 1)
-        scheduler.get_next_batch_to_run.assert_not_called()
-        synchronize.assert_called_once_with()
+        self.assertEqual(
+            events,
+            [("launch", ["r1"]), ("process", ["r1"]), ("retract", ["r1"])],
+        )
+        self.assertEqual(queue_after_pause, [0])
+        self.assertEqual(len(scheduler.mlx_pending_jobs), 0)
 
 
 if __name__ == "__main__":

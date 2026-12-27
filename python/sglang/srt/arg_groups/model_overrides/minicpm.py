@@ -1,7 +1,4 @@
-"""Config-time override declarations for minicpm.
-
-Architectures: MiniCPMForCausalLM, MiniCPMSALAForCausalLM.
-"""
+"""Config-time override declarations for minicpm."""
 
 from typing import Any, Dict
 
@@ -10,14 +7,13 @@ from sglang.srt.arg_groups.model_override_base import (
     is_attention_backend_not_set,
     resolving_view,
 )
-from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 
 @_register_for("MiniCPMForCausalLM", "MiniCPMSALAForCausalLM")
 def _minicpm_sala_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
-    if cfg.enable_dp_attention:
+    if attn_dp_enabled_of(cfg):
         raise ValueError("MiniCPM does not support DP attention")
     has_sparse_attention = getattr(hf_config, "has_minicpm_sparse_attention", False)
     has_hybrid_attention = has_sparse_attention or getattr(
@@ -28,23 +24,7 @@ def _minicpm_sala_overrides(server_args: Any, hf_config: Any) -> dict:
         if cfg.enable_hierarchical_cache:
             raise ValueError("MiniCPM SALA does not support hierarchical cache")
         overrides["disable_radix_cache"] = True
-    if envs.SGLANG_MINICPM_FORCE_DENSE.get():
-        dense_backends = {
-            "minicpm_flashattn": ("fa4" if get_platform().is_blackwell else "fa3"),
-            "minicpm_flashinfer": "flashinfer",
-        }
-        # Keep the three backend decisions explicit so each resolved field is
-        # easy to review independently.
-        dense_attention = dense_backends.get(cfg.attention_backend)
-        if dense_attention is not None:
-            overrides["attention_backend"] = dense_attention
-        dense_prefill = dense_backends.get(cfg.prefill_attention_backend)
-        if dense_prefill is not None:
-            overrides["prefill_attention_backend"] = dense_prefill
-        dense_decode = dense_backends.get(cfg.decode_attention_backend)
-        if dense_decode is not None:
-            overrides["decode_attention_backend"] = dense_decode
-    elif has_sparse_attention:
+    if has_sparse_attention:
         uses_sparse_backend = is_attention_backend_not_set(cfg) or any(
             backend in ("minicpm_flashattn", "minicpm_flashinfer")
             for backend in (
@@ -56,6 +36,12 @@ def _minicpm_sala_overrides(server_args: Any, hf_config: Any) -> dict:
         if uses_sparse_backend and cfg.disaggregation_mode != "null":
             raise ValueError(
                 "MiniCPM sparse attention does not support PD disaggregation"
+            )
+        if uses_sparse_backend and cfg.enable_unified_memory:
+            raise ValueError(
+                "MiniCPM sparse attention does not support "
+                "--enable-unified-memory: its compressed cache is attached to "
+                "a request pool the unified pool does not use"
             )
         if is_attention_backend_not_set(cfg):
             overrides["attention_backend"] = (

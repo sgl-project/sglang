@@ -4,6 +4,10 @@
 import json
 import os
 
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    maybe_download_model,
+    maybe_download_model_index,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -16,10 +20,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.e
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding import (
     TextEncodingStage,
-)
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    maybe_download_model,
-    maybe_download_model_index,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -40,7 +40,9 @@ class ErnieImagePipeline(LoRAPipeline, ComposedPipelineBase):
     def _has_pe_in_model_index(self, server_args) -> bool:
         try:
             model_index = maybe_download_model_index(server_args.model_path)
-            return "pe" in model_index and model_index["pe"] is not None
+            entry = model_index.get("pe")
+            # model_index.json records an absent component as [null, null].
+            return bool(entry) and entry[0] is not None
         except Exception:
             return False
 

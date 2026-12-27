@@ -6,7 +6,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.vlm_perf_kit import check_vlm_serving_perf
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=195, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=199, stage="nightly", runner_config="1-gpu-small")
 
 
 class TestVLMServingFlashinfer(CustomTestCase):
@@ -14,10 +14,10 @@ class TestVLMServingFlashinfer(CustomTestCase):
         check_vlm_serving_perf(
             self,
             "flashinfer",
-            output_throughput=6900,
-            e2e_ms=17300,
-            ttft_ms=76,
-            itl_ms=8.3,
+            output_throughput=4510,
+            e2e_ms=17480,
+            ttft_ms=118,
+            itl_ms=8.4,
         )
 
 

@@ -19,7 +19,7 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import WhitespaceSplit
 from transformers import CLIPImageProcessor, LlavaProcessor, PreTrainedTokenizerFast
 
-from sglang.srt.utils.hf_transformers import (
+from sglang.srt.hf_transformers import (
     get_config,
     get_context_length,
     get_hf_text_config,
@@ -30,7 +30,7 @@ from sglang.srt.utils.hf_transformers import (
 from sglang.srt.utils.patch_tokenizer import unpatch_tokenizer
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class TestHFTransformersLoading(unittest.TestCase):
@@ -129,6 +129,55 @@ class TestHFTransformersLoading(unittest.TestCase):
         self.assertEqual(get_context_length(text), 1024)
         self.assertEqual(config.vision_config.patch_size, 14)
 
+    def llama3_rope_config(self):
+        config = self.text_config()
+        config["rope_parameters"] = {
+            "rope_type": "llama3",
+            "rope_theta": 500000.0,
+            "factor": 8.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 128,
+        }
+        return config
+
+    def test_rope_scaling_override_merges_with_checkpoint(self):
+        # Regression for #41227: v5's rope_scaling setter replaces
+        # rope_parameters wholesale, dropping an unmentioned rope_theta.
+        self.write_config(self.llama3_rope_config())
+        restated = {
+            "rope_type": "llama3",
+            "factor": 32.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 128,
+        }
+
+        for key in ("rope_scaling", "rope_parameters"):
+            with self.subTest(key=key):
+                config = get_config(
+                    self.model_path,
+                    trust_remote_code=False,
+                    local_files_only=True,
+                    model_override_args={key: restated},
+                )
+                theta, rope = get_rope_config(get_hf_text_config(config))
+
+                self.assertEqual(theta, 500000.0)
+                self.assertEqual(rope["factor"], 32.0)
+                self.assertEqual(rope["rope_type"], "llama3")
+
+        config = get_config(
+            self.model_path,
+            trust_remote_code=False,
+            local_files_only=True,
+            model_override_args={"rope_scaling": {"rope_theta": 1000000.0}},
+        )
+        theta, rope = get_rope_config(get_hf_text_config(config))
+
+        self.assertEqual(theta, 1000000.0)
+        self.assertEqual(rope["factor"], 8.0)
+
     def test_tokenizer_loading_preserves_batch_special_tokens_and_chat(self):
         self.write_config(self.text_config())
         self.make_tokenizer().save_pretrained(self.model_path)
@@ -186,6 +235,61 @@ class TestHFTransformersLoading(unittest.TestCase):
                 self.assertTrue(torch.isfinite(batch["pixel_values"]).all())
                 self.assertEqual(batch["input_ids"].tolist(), [[3, 3, 3, 3, 5]])
                 self.assertEqual(batch["attention_mask"].tolist(), [[1, 1, 1, 1, 1]])
+
+    def write_remote_processor_checkpoint(self):
+        """Write a checkpoint whose processor only the manual fallback can build.
+
+        Its preprocessor_config.json names a built-in processor_class plus an
+        auto_map.AutoProcessor module, and neither declares a feature extractor
+        this model type maps to. The module creates a marker file on import.
+        """
+        self.write_multimodal_config()
+        self.make_tokenizer().save_pretrained(self.model_path)
+        Path(self.model_path, "preprocessor_config.json").write_text(
+            json.dumps(
+                {
+                    "processor_class": "Wav2Vec2Processor",
+                    "auto_map": {"AutoProcessor": "processing_custom.CustomProcessor"},
+                }
+            )
+        )
+        marker = Path(self.model_path, "imported")
+        Path(self.model_path, "processing_custom.py").write_text(
+            f"open({str(marker)!r}, 'w').close()\n\n"
+            "from transformers import ProcessorMixin\n\n\n"
+            "class CustomProcessor(ProcessorMixin):\n"
+            "    def __init__(self, feature_extractor=None, tokenizer=None):\n"
+            "        self.feature_extractor = feature_extractor\n"
+            "        self.tokenizer = tokenizer\n"
+        )
+        return marker
+
+    def test_processor_fallback_does_not_import_untrusted_checkpoint_code(self):
+        # The built-in processor_class sends AutoProcessor down its local branch
+        # past its trust check. Its feature extractor then fails to resolve, and
+        # the manual fallback imported auto_map.AutoProcessor without checking.
+        marker = self.write_remote_processor_checkpoint()
+
+        with self.assertRaisesRegex(ValueError, "trust_remote_code"):
+            get_processor(
+                self.model_path, trust_remote_code=False, local_files_only=True
+            )
+        self.assertFalse(marker.exists())
+
+    def test_processor_fallback_builds_trusted_checkpoint_processor(self):
+        marker = self.write_remote_processor_checkpoint()
+
+        processor = get_processor(
+            self.model_path, trust_remote_code=True, local_files_only=True
+        )
+        self.addCleanup(unpatch_tokenizer, processor.tokenizer)
+
+        self.assertTrue(marker.exists())
+        self.assertEqual(type(processor).__name__, "CustomProcessor")
+        self.assertEqual(
+            processor.tokenizer.encode("hello world", add_special_tokens=False),
+            [5, 6],
+        )
 
 
 if __name__ == "__main__":
