@@ -7802,17 +7802,16 @@ class MiniMaxSparseKVPool(KVCache):
     ) -> None:
         """Store main K/V + index K (+ optional index V) for a sparse layer in
         one fused JIT launch, falling back to separate stores when not applicable."""
-        # Both fused routes below write through raw kernel launches, bypassing the
-        # stale-slot detectors that MHATokenToKVPool.set_kv_buffer runs on the
-        # fallback route. Hoisting it here keeps every exit from this function
-        # covered, so a bad `loc` cannot become silent KV corruption on whichever
-        # route a layout capability check happens to select. It is a no-op
-        # unless SGLANG_ENABLE_ASYNC_ASSERT is set, so the fallback repeating
-        # it costs nothing outside that debug mode.
-        _pool = self._pool_for(layer.layer_id)
-        maybe_detect_oob(
-            loc, 0, _pool.size + _pool.page_size, "set_fused_kv_index_buffer"
-        )
+        # The fused route writes through a raw kernel launch, skipping the
+        # stale-slot detector MHATokenToKVPool.set_kv_buffer runs on the fallback.
+        # HiSparse never takes that route, and its `loc` is a logical slot that
+        # outruns the physical main pool, so leave it to the translate-then-check
+        # in HiSparseMHAMainPool.set_kv_buffer.
+        if not self._enable_hisparse:
+            pool = self._pool_for(layer.layer_id)
+            maybe_detect_oob(
+                loc, 0, pool.size + pool.page_size, "set_fused_kv_index_buffer"
+            )
 
         disable_value = cache_idx_v is None
         index_pool = self.index_k_pool if disable_value else self.index_kv_pool
