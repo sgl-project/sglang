@@ -26,25 +26,19 @@ def load_mesh_processor():
     if _mesh_processor_kernel is not None:
         return _mesh_processor_kernel
 
+    def build(*flags: str):
+        return load_extension_with_recovery(
+            name="mesh_processor_kernel",
+            sources=[f"{_abs_path}/mesh_processor.cpp"],
+            extra_cflags=["-O3", *flags],
+            extra_ldflags=list(flags),
+            verbose=False,
+        )
+
     try:
-        _mesh_processor_kernel = load_extension_with_recovery(
-            name="mesh_processor_kernel",
-            sources=[
-                f"{_abs_path}/mesh_processor.cpp",
-            ],
-            extra_cflags=["-O3", "-fopenmp"],
-            extra_ldflags=["-fopenmp"],
-            verbose=False,
-        )
-    except Exception:
-        _mesh_processor_kernel = load_extension_with_recovery(
-            name="mesh_processor_kernel",
-            sources=[
-                f"{_abs_path}/mesh_processor.cpp",
-            ],
-            extra_cflags=["-O3"],
-            verbose=False,
-        )
+        _mesh_processor_kernel = build("-fopenmp")
+    except (RuntimeError, OSError, ImportError):
+        _mesh_processor_kernel = build()
     return _mesh_processor_kernel
 
 

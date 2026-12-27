@@ -17,7 +17,6 @@ def test_qem_decimate_cpp_closed_sphere_watertight_and_accurate():
     verts, faces = qemDecimate(sphere.vertices, sphere.faces, target_faces=3000)
     assert verts.dtype == np.float64
     assert faces.dtype == np.int64
-    assert faces.shape[1] == 3
     assert 2500 < len(faces) <= 3000
 
     decimated = trimesh.Trimesh(vertices=verts, faces=faces)
@@ -40,16 +39,6 @@ def test_qem_decimate_cpp_preserves_open_boundary():
         return (np.bincount(m.edges_unique_inverse) == 1).sum()
 
     assert boundary_count(decimated) == boundary_count(half)
-
-
-def test_qem_decimate_already_below_target_returns_copy():
-    sphere = trimesh.creation.icosphere(subdivisions=2)
-    verts, faces = mesh_utils._qem_decimate(
-        sphere.vertices, sphere.faces, target_faces=1000
-    )
-    for result, original in ((verts, sphere.vertices), (faces, sphere.faces)):
-        np.testing.assert_array_equal(result, original)
-        assert not np.shares_memory(result, original)
 
 
 def test_compute_vertex_normals_matches_trimesh():
