@@ -29,8 +29,8 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.models.gemma3n_audio import Gemma3nAudioEncoder
 from sglang.srt.models.gemma3n_causal import Gemma3nRMSNorm, Gemma3nTextModel
+from sglang.srt.models.gemma_common.gemma3n_audio import Gemma3nAudioEncoder
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.utils import flatten_nested_list
 
