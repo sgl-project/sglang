@@ -11,6 +11,7 @@ import torch.distributed as dist
 
 from sglang.srt.arg_groups.auto_kv_sizing import recorded_auto_kv_sizing
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.distributed.communication_op import all_reduce_launch_ranks
 from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_state,
     refresh_megakernel_pool_view,
@@ -200,10 +201,7 @@ def _dsa_indexer_logits_reserve_bytes(model_runner: ModelRunner) -> int:
 
 def _agreed_min(value: int) -> int:
     """The smallest ``value`` any rank chose."""
-    # Local import: avoid importing model_runner from mem_cache at module load.
-    from sglang.srt.model_executor.model_runner import _all_ranks
-
-    (agreed,) = _all_ranks([value], op=dist.ReduceOp.MIN)
+    (agreed,) = all_reduce_launch_ranks([value], op=dist.ReduceOp.MIN)
     return agreed
 
 

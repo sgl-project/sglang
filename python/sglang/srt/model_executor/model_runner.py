@@ -50,6 +50,7 @@ from sglang.srt.configs.model_execution import (
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
 from sglang.srt.debug_utils.dumper import dumper
 from sglang.srt.distributed import bootstrap
+from sglang.srt.distributed.communication_op import all_reduce_launch_ranks
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPStateManager,
@@ -363,15 +364,6 @@ def _prefill_cuda_graph_allows_pooled_positions(
         # Not validated under pipeline parallelism.
         and parallel.pp_size == 1
     )
-
-
-def _all_ranks(values: list[int], *, op: dist.ReduceOp) -> list[int]:
-    """``values`` reduced with ``op`` over every launch rank (identity alone)."""
-    if get_parallel().launch_world_size == 1 or get_exec().moe.is_ep_offset_joiner:
-        return list(values)
-    reduced = torch.tensor([int(v) for v in values], dtype=torch.int64)
-    dist.all_reduce(reduced, op=op, group=get_parallel().world_group.cpu_group)
-    return reduced.tolist()
 
 
 @dataclass
@@ -1285,7 +1277,7 @@ class ModelRunner:
                 return
         # A rank that skips a probe the others replay would leave them waiting
         # in its collectives; replay a shape only where every rank can.
-        (can_run,) = _all_ranks(
+        (can_run,) = all_reduce_launch_ranks(
             [runner.can_run_graph(forward_batch)], op=dist.ReduceOp.MIN
         )
         if not can_run:

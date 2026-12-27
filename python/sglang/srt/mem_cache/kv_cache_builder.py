@@ -669,19 +669,15 @@ class KVCacheBuilder:
 
     def allocate_pools(self) -> None:
         runner = self.tp_worker.model_runner
-        if (
-            runner.memory_pool_config is not None
-            and runner.req_to_token_pool is not None
+        pools_ready = (
+            runner.req_to_token_pool is not None
             and runner.token_to_kv_pool_allocator is not None
-        ):
-            pass
-        elif (
-            runner.token_to_kv_pool is not None
-            and runner.req_to_token_pool is not None
-            and runner.token_to_kv_pool_allocator is not None
-        ):
-            self.tp_worker.validate_memory_pool()
-        else:
+            and (
+                runner.memory_pool_config is not None
+                or runner.token_to_kv_pool is not None
+            )
+        )
+        if not pools_ready:
             preloaded_weights_bytes = self.tp_worker.preloaded_weights_bytes
             if self.draft_worker is not None:
                 preloaded_weights_bytes += self.draft_worker.preloaded_weights_bytes
@@ -694,9 +690,9 @@ class KVCacheBuilder:
                     else None
                 ),
             )
-            self.tp_worker.validate_memory_pool()
             if configurator.post_capture_kv_active:
                 self._post_capture_configurator = configurator
+        self.tp_worker.assert_memory_pool_capacity()
         # Lands the retraction backend on the disagg bag before the draft
         # worker's HiCache plan and CPU-retraction registration read it.
         resolve_decode_retraction_backup(tp_worker=self.tp_worker)

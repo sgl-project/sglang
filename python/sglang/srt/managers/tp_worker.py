@@ -86,7 +86,6 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 
 logger = logging.getLogger(__name__)
@@ -465,9 +464,9 @@ class TpModelWorker(BaseTpWorker):
                 draft_parallel_layout=draft_parallel_layout,
             )
 
-        self.validate_memory_pool()
+        self.assert_memory_pool_capacity()
 
-    def validate_memory_pool(self):
+    def assert_memory_pool_capacity(self):
         assert self.model_runner.max_running_requests > 0, "max_running_request is zero"
         assert (
             min(

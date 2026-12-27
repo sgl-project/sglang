@@ -296,7 +296,9 @@ class TestPostCaptureTransient(CustomTestCase):
             patch.object(
                 post_capture_transient, "_speculative_step", return_value=5 * _GIB
             ),
-            patch.object(post_capture_transient, "_all_ranks", all_ranks_fn),
+            patch.object(
+                post_capture_transient, "all_reduce_launch_ranks", all_ranks_fn
+            ),
         ):
             post_capture_transient.measure_post_capture_transient(scheduler)
         return replays, runner.post_capture_transient_bytes
