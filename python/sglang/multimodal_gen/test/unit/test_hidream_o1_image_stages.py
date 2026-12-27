@@ -707,8 +707,8 @@ class TestHiDreamO1HopperSM90Optimizations(unittest.TestCase):
         hq, hkv, head_dim, eps = 32, 8, 128, 1e-6
         q_norm = RMSNorm(head_dim, eps=eps).cuda().to(torch.bfloat16)
         k_norm = RMSNorm(head_dim, eps=eps).cuda().to(torch.bfloat16)
-        q_norm.weight.data.normal_(1.0, 0.2)
-        k_norm.weight.data.normal_(1.0, 0.2)
+        q_weight = q_norm.weight.data.normal_(1.0, 0.2)
+        k_weight = k_norm.weight.data.normal_(1.0, 0.2)
 
         for seq_len in (1049, 4121):
             with self.subTest(seq_len=seq_len):
@@ -729,19 +729,20 @@ class TestHiDreamO1HopperSM90Optimizations(unittest.TestCase):
                 q_in, k_in, _ = qkv.split(
                     [hq * head_dim, hkv * head_dim, hkv * head_dim], dim=-1
                 )
-                q_ref = fused_rope_rotate_half_bitexact(
-                    q_norm(q_in.reshape(1, seq_len, hq, head_dim)),
-                    cos.unsqueeze(2),
-                    sin.unsqueeze(2),
-                )
-                k_ref = fused_rope_rotate_half_bitexact(
-                    k_norm(k_in.reshape(1, seq_len, hkv, head_dim)),
-                    cos.unsqueeze(2),
-                    sin.unsqueeze(2),
-                )
-                q_act, k_act = fused_qkv_qknorm_rope_bitexact(
-                    qkv, q_norm.weight.data, k_norm.weight.data, cos, sin, hq, hkv, eps
-                )
+                q = q_norm(q_in.reshape(1, seq_len, hq, head_dim))
+                k = k_norm(k_in.reshape(1, seq_len, hkv, head_dim))
+                cos_b, sin_b = cos.unsqueeze(2), sin.unsqueeze(2)
+                q_ref = fused_rope_rotate_half_bitexact(q, cos_b, sin_b)
+                k_ref = fused_rope_rotate_half_bitexact(k, cos_b, sin_b)
+                if torch.version.hip is None:
+                    q_act, k_act = fused_qkv_qknorm_rope_bitexact(
+                        qkv, q_weight, k_weight, cos, sin, hq, hkv, eps
+                    )
+                else:
+                    # ROCm applies RoPE after the platform RMSNorm.
+                    q_act, k_act = hidream_dit.qwen3_apply_rotary_pos_emb(
+                        q, k, cos_b, sin_b
+                    )
                 self.assertTrue(torch.equal(q_act, q_ref))
                 self.assertTrue(torch.equal(k_act, k_ref))
 
