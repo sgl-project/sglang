@@ -21,7 +21,7 @@ Install [SGLang Diffusion](/docs/sglang-diffusion/installation), then pick your 
 
 ## 2. Model capabilities
 
-[DM1-Flash](https://huggingface.co/Dexmal/DM1-Flash) predicts 50-step continuous robot action chunks from multi-view RGB observations, optional 1 Hz visual episode history up to 16 frames, robot state feedback, and a natural-language task instruction. It serves both standard SGLang action endpoints and Dexinf-compatible multipart routes across nine robot profiles with built-in kinematic restoration and bounded damped-LS inverse kinematics.
+[DM1-Flash](https://huggingface.co/Dexmal/DM1-Flash) predicts 50-step continuous robot action chunks from multi-view RGB observations, optional 1 Hz visual episode history up to 16 frames, robot state feedback, and a natural-language task instruction. It serves SGLang action routes and Dexinf `/v1/infer` (multipart and JSON) plus legacy routes across nine robots with built-in kinematic restoration and server-side IK.
 
 Use `no_cot` for low-latency reactive control and `cot` for grounded chain-of-thought reasoning before denoising. Scale single-robot CoT latency and per-GPU VRAM with tensor parallelism (`--tp-size 2` or `4`), or scale multi-robot throughput with data parallelism (`--dp-size 4`) and hybrid `DP x TP` layouts. Sequence parallelism, pipeline parallelism, quantization, CPU offload, and `torch.compile` are rejected at startup.
 
@@ -216,13 +216,23 @@ python3 /path/to/DM1-Flash/infer.py \
   "ik_hold_steps": 8,
   "thinking": "The <point view=\"1\" xy=\"500,500\">blue block</point> is near the middle of the overview, with a faint lighter edge that helps locate it against the gray background...",
   "answer": "Bring the right wrist inward toward the blue block and pitch it down toward the tabletop, keeping the jaws at their current opening and the fingertips clear of the block and table.",
+  "actions": ["... 50 x 14 joint target rows ..."],
   "response": ["... 50 x 14 joint target rows ..."],
+  "metadata": {
+    "latency_ms": 1094.62,
+    "model_ms": 1083.44,
+    "mode": "cot",
+    "robot_type": "piperx",
+    "output": "joint",
+    "state_space": "joint",
+    "tensor_parallel_size": 1
+  },
   "timings": {
-    "vision_ms": 6.02,
-    "vlm_ms": 895.46,
-    "action_expert_ms": 5.93,
-    "ik_ms": 1.33,
-    "total_ms": 907.41
+    "vision_ms": 7.46,
+    "vlm_ms": 1069.95,
+    "action_expert_ms": 6.04,
+    "ik_ms": 1.44,
+    "total_ms": 1083.44
   }
 }
 ```

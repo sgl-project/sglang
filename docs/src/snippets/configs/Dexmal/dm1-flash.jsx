@@ -328,7 +328,10 @@ PY`
     const compositeFlags = robot === "so101_nexarm"
       ? `  -F 'joint_units={"left":"lerobot_degrees","right":"urdf_radians"}' \\\n  -F 'calibration_sha256={"left":"106a649b7b619468bd83195fb19d880659188f3b72bb26f1682a021258156708"}' \\\n`
       : ""
-    return `curl -sS --fail-with-body -X POST ${base}/${mode}/${robot}/${control}/process_frame \\
+    return `curl -sS --fail-with-body -X POST ${base}/v1/infer \\
+  -F 'mode=${mode}' \\
+  -F 'robot_type=${robot}' \\
+  -F 'output=${control}' \\
   -F 'text=pick up the blue block' \\
   -F 'state_space=joint' \\
   -F 'states=${JSON.stringify(Array(jointWidth).fill(0.0))}' \\

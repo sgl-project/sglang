@@ -680,6 +680,137 @@ def test_standard_v1_actions_endpoint_json_and_msgpack(client, monkeypatch):
     assert decoded["data"][0]["action"]["shape"] == [50, 14]
 
 
+def test_unified_dexinf_infer_and_ready_routes(client, monkeypatch):
+    import base64
+
+    tc, app = client
+    png = _png_bytes()
+    b64_png = base64.b64encode(png).decode("ascii")
+
+    r_ready = tc.get("/ready")
+    assert r_ready.status_code == 200
+    assert r_ready.json()["ready"] is True
+    assert r_ready.json()["status"] == "ready"
+
+    monkeypatch.setattr(
+        api_mod, "infer_action", AsyncMock(return_value=_stub_infer_output())
+    )
+    r_mp = tc.post(
+        "/v1/infer",
+        data={
+            "mode": "no_cot",
+            "robot_type": "piperx",
+            "output": "tcp",
+            "state_space": "joint",
+            "text": "pick up the blue block",
+            "states": json.dumps([0.0] * 14),
+            "image_keys": json.dumps(["head", "left_wrist", "right_wrist"]),
+        },
+        files=[("image", ("v.png", png, "image/png"))] * 3,
+    )
+    assert r_mp.status_code == 200
+    body_mp = r_mp.json()
+    assert body_mp["actions"] == body_mp["response"]
+    assert len(body_mp["actions"]) == 50
+    assert body_mp["metadata"]["latency_ms"] >= 0.0
+    assert body_mp["metadata"]["robot_type"] == "piperx"
+    assert body_mp["metadata"]["output"] == "tcp"
+    assert r_mp.headers["x-dm05-output-mode"] == "tcp"
+
+    r_json = tc.post(
+        "/v1/infer",
+        json={
+            "mode": "no_cot",
+            "robot_type": "so101_nexarm",
+            "output": "joint",
+            "state_space": "joint",
+            "text": "pick up the blue block",
+            "states": [0.0] * 12,
+            "image_keys": ["head", "left_wrist", "right_wrist"],
+            "joint_units": {"left": "lerobot_degrees", "right": "urdf_radians"},
+            "calibration_sha256": {"left": api_mod.SO101_NEXARM_CALIBRATION_SHA256},
+            "images": [b64_png, b64_png, b64_png],
+        },
+    )
+    assert r_json.status_code == 200
+    assert r_json.json()["actions"] == r_json.json()["response"]
+
+    r_alias = tc.post(
+        "/process_frame",
+        json={
+            "mode": "no_cot",
+            "robot_type": "piperx",
+            "output": "tcp",
+            "state_space": "joint",
+            "text": "pick up the blue block",
+            "states": [0.0] * 14,
+            "images": [b64_png, b64_png, b64_png],
+        },
+    )
+    assert r_alias.status_code == 200
+    assert r_alias.json()["actions"] == r_alias.json()["response"]
+
+    assert (
+        tc.post(
+            "/v1/infer",
+            json={
+                "mode": "no_cot",
+                "robot_type": "piperx",
+                "output": "tcp",
+                "text": "grasp",
+                "states": [0.0] * 14,
+                "images": ["not-valid-base64!!!"],
+            },
+        ).status_code
+        == 400
+    )
+    assert (
+        tc.post(
+            "/v1/infer",
+            content='{"mode":"no_cot","robot_type":"piperx","output":"tcp","text":"grasp","states":[NaN],"images":["'
+            + b64_png
+            + '"]}',
+            headers={"content-type": "application/json"},
+        ).status_code
+        == 400
+    )
+    assert (
+        tc.post(
+            "/v1/infer",
+            json={
+                "mode": "no_cot",
+                "robot_type": "piperx",
+                "output": "tcp",
+                "control": "joint",
+                "text": "grasp",
+                "states": [0.0] * 14,
+                "images": [b64_png, b64_png, b64_png],
+            },
+        ).status_code
+        == 400
+    )
+    assert (
+        tc.post(
+            "/v1/infer",
+            content="plain",
+            headers={"content-type": "text/plain"},
+        ).status_code
+        == 400
+    )
+
+    from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+        async_scheduler_client,
+    )
+
+    monkeypatch.setattr(
+        async_scheduler_client, "failure_reason", "Scheduler worker exited"
+    )
+    r_dead = tc.get("/ready")
+    assert r_dead.status_code == 503
+    assert r_dead.json()["ready"] is False
+    assert "Scheduler worker exited" in r_dead.json()["error"]
+
+
 def test_custom_router_does_not_shadow_standard_sglang_routes():
     paths = {route.path for route in api_mod.router.routes}
     assert "/health" not in paths

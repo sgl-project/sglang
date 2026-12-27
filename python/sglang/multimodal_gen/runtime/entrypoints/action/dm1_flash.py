@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import io
 import json
 import math
@@ -66,6 +68,7 @@ from sglang.multimodal_gen.runtime.models.vlas.dm1_flash_policy import (
 from sglang.srt.utils.json_response import orjson_response
 
 MAX_BODY_BYTES = 34 * 1024 * 1024
+MAX_JSON_BODY_BYTES = 48 * 1024 * 1024
 MAX_FIELDS = 32
 MAX_FORM_FIELD_BYTES = 512 * 1024
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -572,6 +575,121 @@ async def _read_form_and_uploads(
     )
 
 
+async def _read_json_infer_payload(
+    request: Request,
+) -> tuple[dict[str, list[str]], list[_Upload]]:
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            content_len = int(content_length)
+        except ValueError as exc:
+            raise _WireError(400, "Invalid Content-Length header") from exc
+        if content_len > MAX_JSON_BODY_BYTES:
+            raise _WireError(413, "Request body exceeds 48 MiB")
+
+    body = await request.body()
+    if len(body) > MAX_JSON_BODY_BYTES:
+        raise _WireError(413, "Request body exceeds 48 MiB")
+    try:
+        raw_text = body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _WireError(400, "Invalid UTF-8 JSON body") from exc
+    parsed = _strict_json_loads(raw_text, "body")
+    if not isinstance(parsed, dict):
+        raise _WireError(400, "Expected a JSON object body")
+    if len(parsed) > MAX_FIELDS:
+        raise _WireError(413, "Too many request fields")
+
+    raw_images = parsed.get("images")
+    if not isinstance(raw_images, list) or not raw_images:
+        raise _WireError(400, "images must be a nonempty list of Base64 strings")
+    if len(raw_images) > MAX_FIELDS:
+        raise _WireError(413, "Too many images")
+
+    max_b64_len = ((MAX_IMAGE_BYTES + 2) // 3) * 4 + 4
+    uploads: list[_Upload] = []
+    total_decoded = 0
+    for idx, item in enumerate(raw_images, 1):
+        if not isinstance(item, str) or not item:
+            raise _WireError(400, "Each image must be a nonempty Base64 string")
+        if len(item) > max_b64_len:
+            raise _WireError(413, "Uploaded image exceeds 8 MiB")
+        try:
+            data = base64.b64decode(item, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise _WireError(400, "Invalid Base64 image payload") from exc
+        if not data:
+            raise _WireError(400, "Expected nonempty image of at most 8 MiB")
+        if len(data) > MAX_IMAGE_BYTES:
+            raise _WireError(413, "Uploaded image exceeds 8 MiB")
+        total_decoded += len(data)
+        if total_decoded > MAX_BODY_BYTES:
+            raise _WireError(413, "Decoded images exceed 34 MiB")
+        uploads.append(_Upload(name="image", filename=f"view{idx}", data=data))
+
+    values: dict[str, list[str]] = {}
+    for key, val in parsed.items():
+        if key == "images" or val is None:
+            continue
+        if isinstance(val, bool):
+            text_val = "true" if val else "false"
+        elif isinstance(val, (int, float)):
+            if not math.isfinite(val):
+                raise _WireError(400, f"Non-finite value for {key}")
+            text_val = str(val)
+        elif isinstance(val, str):
+            text_val = val
+        elif isinstance(val, (list, dict)):
+            try:
+                text_val = json.dumps(val, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise _WireError(400, f"Invalid JSON value for {key}") from exc
+        else:
+            raise _WireError(400, f"Unsupported JSON type for {key}")
+        if len(text_val.encode("utf-8")) > MAX_FORM_FIELD_BYTES:
+            raise _WireError(413, "DM1-Flash form field exceeds 512 KiB")
+        values[key] = [text_val]
+    return values, uploads
+
+
+def _resolve_unified_route(
+    request: Request, values: dict[str, list[str]]
+) -> tuple[str, str, str]:
+    raw_mode = _form_get(values, "mode")
+    if raw_mode is None:
+        mode = "no_cot"
+    else:
+        mode = _MODE_ALIASES.get(raw_mode.strip().lower())
+        if mode is None:
+            raise _WireError(400, f"Invalid mode {raw_mode!r}")
+
+    raw_robot_type = _form_get(values, "robot_type")
+    raw_robot = _form_get(values, "robot")
+    if raw_robot_type is not None and raw_robot is not None:
+        if canonical_robot_name(raw_robot_type) != canonical_robot_name(raw_robot):
+            raise _WireError(400, "robot and robot_type mismatch")
+    chosen_robot = raw_robot_type if raw_robot_type is not None else raw_robot
+    if chosen_robot is None:
+        robot = request.app.state.server_args.pipeline_config.default_robot
+    else:
+        robot = canonical_robot_name(chosen_robot)
+    if robot not in DM1_FLASH_ROBOTS:
+        raise _WireError(400, f"Unknown DM1-Flash robot {chosen_robot!r}")
+
+    controls_seen: set[str] = set()
+    for field_name in ("output", "control", "control_mode", "output_mode"):
+        raw_ctrl = _form_get(values, field_name)
+        if raw_ctrl is not None:
+            norm_ctrl = raw_ctrl.strip().lower()
+            if norm_ctrl not in DM1_FLASH_CONTROLS:
+                raise _WireError(400, f"Expected joint, tcp, or eef, got {raw_ctrl!r}")
+            controls_seen.add(norm_ctrl)
+    if len(controls_seen) > 1:
+        raise _WireError(400, "Conflicting output and control fields")
+    control = next(iter(controls_seen)) if controls_seen else "tcp"
+    return mode, robot, control
+
+
 def _form_get(values: dict[str, list[str]], key: str) -> str | None:
     bucket = values.get(key)
     return bucket[0] if bucket else None
@@ -1013,6 +1131,9 @@ async def _handle_dexinf_operation(
     control_raw: str | None,
     order_raw: str | None,
     operation: str,
+    *,
+    preloaded: tuple[dict[str, list[str]], list[_Upload]] | None = None,
+    unified: bool = False,
 ) -> Response:
     started = time.perf_counter()
     try:
@@ -1023,7 +1144,10 @@ async def _handle_dexinf_operation(
                 if _parse_bool(qval) != (route.mode == "cot"):
                     raise _WireError(400, "Requested CoT mode conflicts with the URL")
 
-        values, uploads = await _read_form_and_uploads(request)
+        if preloaded is not None:
+            values, uploads = preloaded
+        else:
+            values, uploads = await _read_form_and_uploads(request)
         for field_name in ("cot", "enable_cot"):
             for val in values.get(field_name, []):
                 if _parse_bool(val) != (route.mode == "cot"):
@@ -1340,10 +1464,22 @@ async def _handle_dexinf_operation(
         timings = dict(dexinf.get("timings") or {})
         timings["server_ms"] = (time.perf_counter() - started) * 1000.0
         dexinf["timings"] = timings
+        tp_size = int(request.app.state.server_args.tp_size)
+        if unified:
+            dexinf["actions"] = dexinf["response"]
+            dexinf["metadata"] = {
+                "latency_ms": timings["server_ms"],
+                "model_ms": timings.get("total_ms"),
+                "mode": dexinf["mode"],
+                "robot_type": dexinf["robot"],
+                "output": dexinf["output"],
+                "state_space": space,
+                "tensor_parallel_size": tp_size,
+            }
         return _attach_dm05_headers(
             JSONResponse(dexinf),
             dexinf,
-            tp_size=int(request.app.state.server_args.tp_size),
+            tp_size=tp_size,
         )
     except _WireError as exc:
         return JSONResponse(status_code=exc.status_code, content={"error": exc.message})
@@ -1485,6 +1621,49 @@ async def dm1_action_realtime_ws(websocket: WebSocket):
             output, server_args, preserve_numpy=True
         ),
     )
+
+
+async def _handle_unified_infer(request: Request) -> Response:
+    try:
+        content_type = request.headers.get("content-type", "")
+        mime = content_type.split(chr(59), 1)[0].strip().lower()
+        if mime == "application/json":
+            values, uploads = await _read_json_infer_payload(request)
+        elif mime in ("multipart/form-data", "application/x-www-form-urlencoded"):
+            values, uploads = await _read_form_and_uploads(request)
+        else:
+            raise _WireError(
+                400,
+                "Expected multipart/form-data, application/json, or application/x-www-form-urlencoded",
+            )
+        mode, robot, control = _resolve_unified_route(request, values)
+    except _WireError as exc:
+        return JSONResponse(status_code=exc.status_code, content={"error": exc.message})
+    return await _handle_dexinf_operation(
+        request,
+        mode,
+        robot,
+        control,
+        None,
+        "process_frame",
+        preloaded=(values, uploads),
+        unified=True,
+    )
+
+
+@router.get("/ready")
+async def dm1_ready_endpoint(request: Request) -> JSONResponse:
+    return _health_response(request, _build_health_info(request))
+
+
+@router.post("/v1/infer")
+async def dm1_unified_infer_endpoint(request: Request) -> Response:
+    return await _handle_unified_infer(request)
+
+
+@router.post("/process_frame")
+async def dm1_unified_process_frame_alias(request: Request) -> Response:
+    return await _handle_unified_infer(request)
 
 
 def _register_explicit_dexinf_routes() -> None:
