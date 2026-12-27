@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for MOVA fused DiT/bridge Triton kernels and quality-gated fusions."""
 
 from __future__ import annotations
 
@@ -36,25 +35,27 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.models.bridges.mova_dual_tower import (
     DualTowerConditionalBridge,
 )
-from sglang.multimodal_gen.runtime.models.dits.mova_audio_dit import WanAudioModel
-from sglang.multimodal_gen.runtime.models.dits.mova_video_dit import (
-    _MOVAGELUMLP,
-    WanModel,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     toggle_quality_fusions,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.mova import (
-    MOVADenoisingStage,
-)
 from sglang.multimodal_gen.test.unit.host_sync_guard import tiny_dit_runtime
 
-requires_cuda = pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="MOVA Triton kernels require CUDA"
 )
 
 
-@requires_cuda
+def _normalize(x):
+    centered = x - x.mean(dim=-1, keepdim=True)
+    return centered * torch.rsqrt(centered.square().mean(dim=-1, keepdim=True) + 1e-6)
+
+
+def _check_rms(fused, eager, reference):
+    fused_rms = (fused.double() - reference).square().mean().sqrt()
+    eager_rms = (eager.double() - reference).square().mean().sqrt()
+    assert fused_rms <= eager_rms * 1.05 + 1e-6
+
+
 @pytest.mark.parametrize("dim", [128, 1536, 5120])
 @pytest.mark.parametrize(
     "gate_kind", ["broadcast", "per_token", "scalar_one", "scalar_half", "tensor_1"]
@@ -71,26 +72,17 @@ def test_mova_gated_residual_layernorm_affine_vs_fp64_oracle(dim: int, gate_kind
     nn.init.normal_(ln.weight, mean=1.0, std=0.1)
     nn.init.normal_(ln.bias, mean=0.0, std=0.1)
 
-    if gate_kind == "broadcast":
-        gate = torch.randn(b, 1, dim, device=device, dtype=dtype)
-        g64 = gate.double()
-        eager_res = res + gate * x
-    elif gate_kind == "per_token":
-        gate = torch.randn(b, s, dim, device=device, dtype=dtype)
-        g64 = gate.double()
-        eager_res = res + gate * x
-    elif gate_kind == "scalar_one":
-        gate = None
-        g64 = 1.0
-        eager_res = res + x
-    elif gate_kind == "scalar_half":
-        gate = 0.5
-        g64 = 0.5
-        eager_res = res + x * 0.5
-    else:
+    if gate_kind in ("broadcast", "per_token"):
+        rows = 1 if gate_kind == "broadcast" else s
+        gate = torch.randn(b, rows, dim, device=device, dtype=dtype)
+    elif gate_kind == "tensor_1":
         gate = torch.tensor([0.75], device=device, dtype=torch.float32)
-        g64 = gate.double()
-        eager_res = (res + x * gate).to(dtype)
+    else:
+        gate = {"scalar_one": None, "scalar_half": 0.5}[gate_kind]
+
+    factor = 1.0 if gate is None else gate
+    eager_res = (res + x * factor).to(dtype)
+    g64 = factor.double() if isinstance(factor, torch.Tensor) else factor
 
     assert can_use_mova_fused_norm(res, x)
     y_fused, r_fused = mova_gated_residual_layernorm(
@@ -99,21 +91,12 @@ def test_mova_gated_residual_layernorm_affine_vs_fp64_oracle(dim: int, gate_kind
     y_eager = ln(eager_res)
 
     r64 = res.double() + g64 * x.double()
-    m64 = r64.mean(dim=-1, keepdim=True)
-    v64 = ((r64 - m64) ** 2).mean(dim=-1, keepdim=True)
-    y64 = (r64 - m64) * torch.rsqrt(v64 + 1e-6) * ln.weight.double() + ln.bias.double()
-
-    fused_r_rms = (r_fused.double() - r64).pow(2).mean().sqrt().item()
-    eager_r_rms = (eager_res.double() - r64).pow(2).mean().sqrt().item()
-    fused_y_rms = (y_fused.double() - y64).pow(2).mean().sqrt().item()
-    eager_y_rms = (y_eager.double() - y64).pow(2).mean().sqrt().item()
-
-    assert fused_r_rms <= eager_r_rms * 1.05 + 1e-6
-    assert fused_y_rms <= eager_y_rms * 1.05 + 1e-6
+    y64 = _normalize(r64) * ln.weight.double() + ln.bias.double()
+    _check_rms(r_fused, eager_res, r64)
+    _check_rms(y_fused, y_eager, y64)
     torch.testing.assert_close(y_fused, y_eager, rtol=2e-2, atol=4e-2)
 
 
-@requires_cuda
 @pytest.mark.parametrize("dim", [128, 1536, 5120])
 @pytest.mark.parametrize("has_seq", [False, True])
 @torch.no_grad()
@@ -136,18 +119,13 @@ def test_mova_gated_residual_layernorm_scale_shift_vs_fp64_oracle(
     )
 
     r64 = res.double() + gate.double() * x.double()
-    m64 = r64.mean(dim=-1, keepdim=True)
-    v64 = ((r64 - m64) ** 2).mean(dim=-1, keepdim=True)
-    y64 = (r64 - m64) * torch.rsqrt(v64 + 1e-6) * (
-        1.0 + scale.double()
-    ) + shift.double()
+    y64 = _normalize(r64) * (1.0 + scale.double()) + shift.double()
 
     y_rms = (y_fused.double() - y64).pow(2).mean().sqrt().item()
     assert y_rms < 5e-3
     torch.testing.assert_close(r_fused, r64.to(dtype), rtol=1e-2, atol=2e-2)
 
 
-@requires_cuda
 @pytest.mark.parametrize("dim,num_heads", [(128, 1), (1536, 12), (5120, 40)])
 @torch.no_grad()
 def test_mova_rmsnorm_neox_rope_vs_fp64_oracle(dim: int, num_heads: int):
@@ -163,16 +141,13 @@ def test_mova_rmsnorm_neox_rope_vs_fp64_oracle(dim: int, num_heads: int):
 
     assert can_use_mova_rmsnorm_neox_rope(x0, norm.weight, cos_sin, head_dim)
 
-    # Eager reference (with redundant clone as in baseline bridge)
     qn = norm(x0).view(b, s, num_heads, head_dim)
     q_ref, _ = apply_flashinfer_rope_qk_inplace(qn, qn.clone(), cos_sin, is_neox=True)
     q_ref = q_ref.view(b, s, dim)
 
-    # Fused single-tensor in-place kernel
     q_fused = x0.clone()
     mova_rmsnorm_neox_rope_(q_fused, norm.weight, cos_sin, 1e-6, head_dim)
 
-    # FP64 oracle
     xf = x0.double()
     xn = (
         xf
@@ -189,13 +164,10 @@ def test_mova_rmsnorm_neox_rope_vs_fp64_oracle(dim: int, num_heads: int):
         dim=-1,
     ).view(b, s, dim)
 
-    ref_rms = (q_ref.double() - q64).pow(2).mean().sqrt().item()
-    fused_rms = (q_fused.double() - q64).pow(2).mean().sqrt().item()
-    assert fused_rms <= ref_rms * 1.05 + 1e-6
+    _check_rms(q_fused, q_ref, q64)
     torch.testing.assert_close(q_fused, q_ref, rtol=2e-2, atol=2e-2)
 
 
-@requires_cuda
 @pytest.mark.parametrize("dim", [128, 1536, 5120])
 @torch.no_grad()
 def test_mova_mul_add_matches_reference(dim: int):
@@ -210,10 +182,11 @@ def test_mova_mul_add_matches_reference(dim: int):
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
-@requires_cuda
 @pytest.mark.usefixtures("single_process_model_parallel")
 @torch.no_grad()
 def test_mova_gelu_mlp_mounts_fused_linear_gelu():
+    from sglang.multimodal_gen.runtime.models.dits.mova_video_dit import _MOVAGELUMLP
+
     torch.manual_seed(4)
     device = torch.device("cuda")
     dtype = torch.bfloat16
@@ -233,10 +206,15 @@ def test_mova_gelu_mlp_mounts_fused_linear_gelu():
     torch.testing.assert_close(out_lossless, out_exact, rtol=2e-2, atol=2e-2)
 
 
-@requires_cuda
 @pytest.mark.usefixtures("single_process_model_parallel")
 @torch.no_grad()
 def test_mova_dual_tower_exact_vs_lossless_parity():
+    from sglang.multimodal_gen.runtime.models.dits.mova_audio_dit import WanAudioModel
+    from sglang.multimodal_gen.runtime.models.dits.mova_video_dit import WanModel
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.mova import (
+        MOVADenoisingStage,
+    )
+
     device = torch.device("cuda")
     dtype = torch.bfloat16
     with tiny_dit_runtime(dtype), set_forward_context(0, None, quality="exact"):
@@ -291,28 +269,20 @@ def test_mova_dual_tower_exact_vs_lossless_parity():
         tv = torch.tensor([500.0], device=device)
         ta = torch.tensor([500.0], device=device)
 
-        toggle_quality_fusions([video_dit, audio_dit, bridge], "exact")
-        assert not MOVA_FUSED_OPS.is_enabled(video_dit)
-        v_exact_1, a_exact_1 = stage.inference_single_step(
-            video_dit, visual, audio, None, context, tv, ta, 24.0
-        )
-        v_exact_2, a_exact_2 = stage.inference_single_step(
-            video_dit, visual, audio, None, context, tv, ta, 24.0
-        )
-        assert torch.equal(v_exact_1, v_exact_2)
-        assert torch.equal(a_exact_1, a_exact_2)
+        def run_twice(quality):
+            toggle_quality_fusions([video_dit, audio_dit, bridge], quality)
+            assert MOVA_FUSED_OPS.is_enabled(video_dit) == (quality == "lossless")
+            if quality == "lossless":
+                assert MOVA_FUSED_OPS.is_enabled(bridge)
+            args = (video_dit, visual, audio, None, context, tv, ta, 24.0)
+            with set_forward_context(0, None, quality=quality):
+                video_out, audio_out = stage.inference_single_step(*args)
+                video_next, audio_next = stage.inference_single_step(*args)
+            assert torch.equal(video_out, video_next)
+            assert torch.equal(audio_out, audio_next)
+            return video_out, audio_out
 
-        toggle_quality_fusions([video_dit, audio_dit, bridge], "lossless")
-        assert MOVA_FUSED_OPS.is_enabled(video_dit)
-        assert MOVA_FUSED_OPS.is_enabled(bridge)
-        with set_forward_context(0, None, quality="lossless"):
-            v_lossless_1, a_lossless_1 = stage.inference_single_step(
-                video_dit, visual, audio, None, context, tv, ta, 24.0
-            )
-            v_lossless_2, a_lossless_2 = stage.inference_single_step(
-                video_dit, visual, audio, None, context, tv, ta, 24.0
-            )
-        assert torch.equal(v_lossless_1, v_lossless_2)
-        assert torch.equal(a_lossless_1, a_lossless_2)
-        torch.testing.assert_close(v_lossless_1, v_exact_1, rtol=3e-2, atol=3e-2)
-        torch.testing.assert_close(a_lossless_1, a_exact_1, rtol=3e-2, atol=3e-2)
+        v_ref, a_ref = run_twice("exact")
+        video_out, audio_out = run_twice("lossless")
+        torch.testing.assert_close(video_out, v_ref, rtol=3e-2, atol=3e-2)
+        torch.testing.assert_close(audio_out, a_ref, rtol=3e-2, atol=3e-2)
