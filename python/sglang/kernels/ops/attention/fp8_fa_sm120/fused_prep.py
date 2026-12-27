@@ -120,7 +120,10 @@ def _head_scales(
 # out in [token, column] order; the V tile is transposed in registers/shared and
 # goes out in [column, token]. Loads are masked on the input token, stores on the
 # buffer position, so padding positions receive quantized zeros.
-@triton.jit
+# Both pack kernels use runtime extents so changing S does not recompile them.
+# The padded strides are always multiples of 128 and 32, respectively, so they
+# retain Triton's normal alignment specialization even as their values change.
+@triton.jit(do_not_specialize=["sequence"])
 def _pack_qkv(
     q,
     k,
@@ -132,8 +135,8 @@ def _pack_qkv(
     sequence,
     head_stride: tl.constexpr,
     token_stride: tl.constexpr,
-    padded_queries: tl.constexpr,
-    padded_keys: tl.constexpr,
+    padded_queries,
+    padded_keys,
     heads: tl.constexpr,
     block_tokens: tl.constexpr,
 ):
@@ -232,7 +235,7 @@ def _quantize_destination_major(
 # _pack_qkv for operands that are already E4M3: the same stores, fed by byte
 # loads instead of the quantization. Masked positions load 0, the byte the
 # quantization writes for a zero.
-@triton.jit
+@triton.jit(do_not_specialize=["sequence"])
 def _pack_quantized(
     q,
     k,
@@ -243,8 +246,8 @@ def _pack_quantized(
     sequence,
     head_stride: tl.constexpr,
     token_stride: tl.constexpr,
-    padded_queries: tl.constexpr,
-    padded_keys: tl.constexpr,
+    padded_queries,
+    padded_keys,
     block_tokens: tl.constexpr,
 ):
     head = tl.program_id(0)
