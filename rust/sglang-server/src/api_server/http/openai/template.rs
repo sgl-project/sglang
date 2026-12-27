@@ -196,6 +196,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn legacy_prepare_chat_prompt_merges_template_and_request_stops() {
+        let formatter =
+            sglang_processor::load_chat_formatter(None, None, None, Some("llama-2")).unwrap();
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "red"}],
+            "stop": "end",
+        });
+        let mut request = super::super::chat::ChatRequest::from_fields(&body)
+            .unwrap()
+            .request;
+        super::super::chat::prepare_chat_prompt(&formatter, &body, &mut request, &HashMap::new())
+            .unwrap();
+        assert_eq!(
+            request.stop.unwrap().strings().unwrap(),
+            ["[INST]", "[/INST]", "<<SYS>>", "<</SYS>>", "end"]
+        );
+    }
+
     /// Negative-zero inputs Qwen3.8's renderer declines render through the
     /// template instead of failing the request.
     #[test]
@@ -320,12 +340,14 @@ mod tests {
             ],
         });
         let chat = ValidatedChat::new(body.clone(), &empty, STANDALONE_PREPARE_OPTIONS).unwrap();
-        let rendered = render_validated_chat(&formatter, &chat, &empty, true).unwrap();
-        assert_eq!(rendered.prompt.as_str(), "red");
+        assert_eq!(
+            render_validated_chat(&formatter, &chat, &empty, true)
+                .unwrap()
+                .prompt
+                .as_str(),
+            "red"
+        );
 
-        // Server-default `chat_template` overrides cannot be applied by the
-        // compiled checkpoint formatter, so compat rendering must decline
-        // rather than silently rendering the wrong template.
         let template_defaults: ChatTemplateKwargs = [(
             "chat_template".into(),
             Value::String("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
@@ -333,52 +355,32 @@ mod tests {
         .into();
         let template_chat =
             ValidatedChat::new(body, &template_defaults, STANDALONE_PREPARE_OPTIONS).unwrap();
-        match render_validated_chat(&formatter, &template_chat, &template_defaults, true) {
-            Err(TemplateError::NeedsRenderFallback { message }) => {
-                assert_eq!(message, "chat_template_kwargs.chat_template");
-            }
-            other => panic!("expected chat_template NeedsRenderFallback, got {other:?}"),
-        }
+        assert!(matches!(
+            render_validated_chat(&formatter, &template_chat, &template_defaults, true),
+            Err(TemplateError::NeedsRenderFallback { ref message }) if message == "chat_template_kwargs.chat_template"
+        ));
 
-        // Developer message-level tools are dropped by Dynamo's typed message
-        // schema, so compat rendering must reject them rather than omitting them.
-        let dev_tools_body = serde_json::json!({
-            "model": "model",
-            "messages": [
-                {
-                    "role": "developer",
-                    "content": "be helpful",
-                    "tools": [{"type": "function", "function": {"name": "ping"}}],
-                },
-                {"role": "user", "content": "red"},
-            ],
-        });
-        let dev_chat =
-            ValidatedChat::new(dev_tools_body, &empty, STANDALONE_PREPARE_OPTIONS).unwrap();
-        match render_validated_chat(&formatter, &dev_chat, &empty, true) {
-            Err(TemplateError::Renderer { message }) => {
-                assert!(
-                    message.contains("non-system message-level tools"),
-                    "{message}"
-                );
-            }
-            other => panic!("expected Renderer error for developer tools, got {other:?}"),
-        }
+        let dev_chat = ValidatedChat::new(
+            serde_json::json!({"model": "model", "messages": [{"role": "developer", "content": "be helpful", "tools": [{"type": "function", "function": {"name": "ping"}}]}, {"role": "user", "content": "red"}]}),
+            &empty,
+            STANDALONE_PREPARE_OPTIONS,
+        )
+        .unwrap();
+        assert!(matches!(
+            render_validated_chat(&formatter, &dev_chat, &empty, true),
+            Err(TemplateError::Renderer { ref message }) if message.contains("non-system message-level tools")
+        ));
 
-        // Formatters that forbid compat fallback (Kimi-K3) must still surface
-        // the strict renderer decline rather than falling back to Dynamo.
         let kimi_defaults: ChatTemplateKwargs = [("padding".into(), Value::Bool(true))].into();
-        let kimi_body = serde_json::json!({
-            "model": "model",
-            "messages": [{"role": "user", "content": "red"}],
-        });
-        let kimi_chat =
-            ValidatedChat::new(kimi_body, &kimi_defaults, STANDALONE_PREPARE_OPTIONS).unwrap();
-        match render_validated_chat(&ChatFormatter::KimiK3, &kimi_chat, &kimi_defaults, true) {
-            Err(TemplateError::NeedsRenderFallback { message }) => {
-                assert!(message.contains("Kimi K3 tokenizer arguments"), "{message}");
-            }
-            other => panic!("expected Kimi-K3 NeedsRenderFallback, got {other:?}"),
-        }
+        let kimi_chat = ValidatedChat::new(
+            serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "red"}]}),
+            &kimi_defaults,
+            STANDALONE_PREPARE_OPTIONS,
+        )
+        .unwrap();
+        assert!(matches!(
+            render_validated_chat(&ChatFormatter::KimiK3, &kimi_chat, &kimi_defaults, true),
+            Err(TemplateError::NeedsRenderFallback { ref message }) if message.contains("Kimi K3 tokenizer arguments")
+        ));
     }
 }

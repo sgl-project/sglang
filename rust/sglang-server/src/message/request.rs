@@ -771,44 +771,6 @@ pub enum TokenizeInput {
     Chat(Box<RenderedChat>),
 }
 
-/// A rendered chat prompt and the `continue_final_message` text after it.
-#[derive(Debug, Clone)]
-pub struct RenderedChat {
-    pub prompt: RenderedPrompt,
-    pub continuation: String,
-    /// The ids a formatter that encodes its own prompts returned: DeepSeek-V4
-    /// and V4.1 through deepseek-recipe (`ChatFormatter::encode_request`).
-    pub ids: Option<Vec<u32>>,
-}
-
-impl RenderedChat {
-    /// Python's chat encode, through the processor's tokenizer.
-    pub fn encode(
-        &self,
-        tokenizer: &dyn sglang_processor::TextTokenizer,
-    ) -> Result<Vec<i32>, sglang_processor::ProcessorError> {
-        if let Some(ids) = &self.ids {
-            return Ok(ids.iter().map(|&id| id as i32).collect());
-        }
-        let segments = self.prompt.encode_segments().unwrap_or_else(|| {
-            vec![sglang_processor::dynamo_tokenizers::EncodeSegment::new(
-                self.prompt.as_str(),
-                true,
-            )]
-        });
-        tokenizer.encode_chat(&segments, &self.continuation)
-    }
-
-    pub fn text(&self) -> String {
-        self.prompt.as_str().to_owned() + &self.continuation
-    }
-
-    #[cfg(test)]
-    pub fn into_text(self) -> String {
-        self.prompt.into_text() + &self.continuation
-    }
-}
-
 /// A single in-flight generation request (one item after adapter fan-out),
 /// serialized to the scheduler wire once tokenized (see `to_header_msgpack`). Not a
 /// wire type — built by the API adapters, never (de)serialized; `input_ids` is
