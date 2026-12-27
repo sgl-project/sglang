@@ -62,6 +62,7 @@ try:
         causal_replicate_pad3d_ndhwc,
         conv_bias_epilogue_gn_stats_5d,
         group_norm_silu_causal_replicate_pad3d_ndhwc,
+        valid_upsample_factor,
     )
     from sglang.kernels.ops.diffusion.modulate.conv_bias_epilogue_triton import (
         can_use_conv_bias_epilogue,
@@ -205,11 +206,7 @@ def _decoder_compatible(decoder: nn.Module) -> bool:
                     type(up) is HunyuanVideoUpsampleCausal3D
                     and not _has_hooks(up)
                     and "forward" not in vars(up)
-                    and len(up.upsample_factor) == 3
-                    and all(
-                        isinstance(f, int) and not isinstance(f, bool) and f >= 1
-                        for f in up.upsample_factor
-                    )
+                    and valid_upsample_factor(up.upsample_factor)
                     and _plain_causal_conv3d(up.conv, kernel_size=(3, 3, 3))
                 ):
                     return False
@@ -460,11 +457,9 @@ def _decoder_fast_forward(
 
 def maybe_optimize_hunyuan_vae(vae: nn.Module) -> nn.Module:
     """Install the quality-gated NDHWC Triton decoder fast path on AutoencoderKLHunyuanVideo."""
-    if not isinstance(vae, AutoencoderKLHunyuanVideo):
+    if not _HAS_TRITON or not isinstance(vae, AutoencoderKLHunyuanVideo):
         return vae
-    decoder = getattr(vae, "decoder", None)
-    if decoder is None or not _HAS_TRITON:
-        return vae
+    decoder = vae.decoder
     if getattr(vae, "_spatial_parallel_decode_enabled", False):
         logger.info(
             "HunyuanVideo VAE: spatial-parallel decode enabled; skipping NDHWC fast path."

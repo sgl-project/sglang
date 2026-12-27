@@ -236,11 +236,10 @@ def can_use_causal_replicate_pad3d_ndhwc(x: torch.Tensor) -> bool:
         and x.is_cuda
         and not torch.compiler.is_compiling()
         and not (torch.is_grad_enabled() and x.requires_grad)
-        and x.dim() == 5
         and x.numel() > 0
         and x.dtype in _SUPPORTED_DTYPES
         and _dense_ndhwc(x)
-        and 1 < x.shape[1] <= _MAX_CHANNELS
+        and x.shape[1] <= _MAX_CHANNELS
     )
 
 
@@ -473,24 +472,21 @@ def conv_bias_epilogue_gn_stats_5d(
     return out, (psum, psq, nchunks)
 
 
+def valid_upsample_factor(factor: tuple[int, ...]) -> bool:
+    return (
+        isinstance(factor, (tuple, list))
+        and len(factor) == 3
+        and all(
+            isinstance(f, int) and not isinstance(f, bool) and f >= 1 for f in factor
+        )
+    )
+
+
 def can_use_causal_nearest_upsample3d_pad_ndhwc(
     x: torch.Tensor, upsample_factor: tuple[int, ...]
 ) -> bool:
-    if not can_use_causal_replicate_pad3d_ndhwc(x):
-        return False
-    if not isinstance(upsample_factor, (tuple, list)) or len(upsample_factor) != 3:
-        return False
-    ft, fh, fw = upsample_factor
-    return (
-        isinstance(ft, int)
-        and isinstance(fh, int)
-        and isinstance(fw, int)
-        and not isinstance(ft, bool)
-        and not isinstance(fh, bool)
-        and not isinstance(fw, bool)
-        and ft >= 1
-        and fh >= 1
-        and fw >= 1
+    return can_use_causal_replicate_pad3d_ndhwc(x) and valid_upsample_factor(
+        upsample_factor
     )
 
 
