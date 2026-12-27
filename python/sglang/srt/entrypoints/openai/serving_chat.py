@@ -662,8 +662,9 @@ def _text_opens_inline_reasoning(prompt: str, start_tok: str, end_tok: str) -> b
         return False
     turn = max(prompt.rfind("<|im_start|>"), prompt.rfind("<|im_end|>"))
     tail = prompt[turn:] if turn != -1 else prompt
-    pos = tail.find(start_tok)
-    return pos != -1 and end_tok not in tail[pos + len(start_tok) :]
+    # The latest marker decides: an earlier closed block may precede a new one.
+    start = tail.rfind(start_tok)
+    return start != -1 and start > tail.rfind(end_tok)
 
 
 def _prompt_opens_inline_reasoning(
@@ -681,14 +682,20 @@ def _prompt_opens_inline_reasoning(
     end_seq = _token_ids_for(tokenizer, end_tok)
     if start_seq and end_seq and start_seq != end_seq:
 
-        def _find(sub: list[int], start: int) -> int:
+        def _find_last(sub: list[int], start: int) -> int:
             n = len(sub)
             if n == 1:
+                needle = sub[0]
                 try:
-                    return prompt_ids.index(sub[0], start)
+                    last = prompt_ids.index(needle, start)
                 except ValueError:
                     return -1
-            for i in range(start, len(prompt_ids) - n + 1):
+                while True:
+                    try:
+                        last = prompt_ids.index(needle, last + 1)
+                    except ValueError:
+                        return last
+            for i in range(len(prompt_ids) - n, start - 1, -1):
                 if prompt_ids[i : i + n] == sub:
                     return i
             return -1
@@ -702,8 +709,8 @@ def _prompt_opens_inline_reasoning(
                     if prompt_ids[i : i + n] == bseq:
                         turn = max(turn, i + n)
                         break
-        pos = _find(start_seq, turn)
-        return pos != -1 and _find(end_seq, pos + len(start_seq)) == -1
+        start = _find_last(start_seq, turn)
+        return start != -1 and start > _find_last(end_seq, turn)
 
     if fallback_prompt:
         return _text_opens_inline_reasoning(fallback_prompt, start_tok, end_tok)
