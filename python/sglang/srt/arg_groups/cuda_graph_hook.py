@@ -393,8 +393,6 @@ def handle_cuda_graph_persistence(server_args: Any):
 
 
 def _unpersisted_feature(cfg: Any) -> Optional[str]:
-    if cfg.enable_unified_memory:
-        return "--enable-unified-memory"
     if cfg.is_embedding:
         return "embedding models (--is-embedding)"
     if cfg.enable_hierarchical_cache:
