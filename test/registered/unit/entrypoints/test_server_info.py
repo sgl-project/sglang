@@ -325,8 +325,11 @@ class TestModelInfoTransportParity(CustomTestCase):
             DisaggregationMode=SimpleNamespace(
                 Null="null", Prefill="prefill", Decode="decode"
             ),
+            PlaintextListenerRoutes=SimpleNamespace(All="all", Probe="probe"),
             ModelConfig=MagicMock(),
             DefaultSamplingParams=MagicMock(),
+            RequestLogConfig=MagicMock(),
+            RuntimeLoggingConfig=MagicMock(),
             ServerArgs=MagicMock(),
         )
         scheduler = SimpleNamespace(
@@ -519,6 +522,18 @@ class TestLoadPublishEndpointValidation(CustomTestCase):
             kv_events_config='{"publisher": "zmq", "endpoint": "tcp://*:5557"}',
             dp_size=4,
             load_publish_endpoint="tcp://*:5558",
+        )
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            check_load_publish_args(args)
+
+    def test_rejects_endpoint_overlapping_the_snapshot_port(self):
+        args = ServerArgs(
+            model_path="dummy",
+            kv_events_config=(
+                '{"publisher": "zmq", "endpoint": "tcp://*:5557",'
+                ' "snapshot_endpoint": "tcp://*:6000"}'
+            ),
+            load_publish_endpoint="tcp://*:6000",
         )
         with self.assertRaisesRegex(ValueError, "overlaps"):
             check_load_publish_args(args)

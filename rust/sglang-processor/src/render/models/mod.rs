@@ -8,6 +8,7 @@ mod kimi_k3;
 mod minimax_m3;
 mod pydantic_dump;
 mod qwen38;
+mod schema_regex;
 mod schema_types;
 mod step3p5;
 mod template_context;
@@ -29,8 +30,7 @@ pub(super) use self::kimi_k3::{
 };
 pub(super) use self::kimi_k25::{deep_sort, encode_tools_to_typescript};
 pub(super) use self::minimax_m3::{
-    IMAGE_PLACEHOLDER as MINIMAX_M3_IMAGE_TOKEN, RenderTarget as MiniMaxM3RenderTarget,
-    is_minimax_m3, prints_arguments_as_xml, render as render_minimax_m3,
+    IMAGE_PLACEHOLDER as MINIMAX_M3_IMAGE_TOKEN, is_minimax_m3, render as render_minimax_m3,
     validate_request as validate_minimax_m3,
 };
 pub use self::pydantic_dump::continues_final_message;

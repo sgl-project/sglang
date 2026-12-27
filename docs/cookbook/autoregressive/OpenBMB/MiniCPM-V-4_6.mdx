@@ -307,7 +307,7 @@ To get the final natural-language answer, feed the tool's result back as a `tool
 **Common Server Launch Command:**
 
 ```bash Command
-CUDA_VISIBLE_DEVICES=0 python -m sglang.launch_server \
+CUDA_VISIBLE_DEVICES=0 sglang serve \
   --model-path openbmb/MiniCPM-V-4.6 \
   --trust-remote-code \
   --dtype bfloat16 \

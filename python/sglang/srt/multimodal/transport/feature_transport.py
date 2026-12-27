@@ -19,7 +19,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     MmItemMemoryPool,
     get_mm_feature_pool_size_per_worker,
 )
-from sglang.srt.multimodal.transport.host_copy import copy_to_host
+from sglang.srt.multimodal.transport.host_copy import move_feature_to_cpu
 from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
 from sglang.srt.runtime_context import get_serving
 from sglang.srt.utils import envs, logger
@@ -224,13 +224,3 @@ def _create_cuda_ipc_pool(base_gpu_id: int) -> MmItemMemoryPool:
         get_mm_feature_consumer_count(),
     )
     return cudaipc_mmfeature_pool
-
-
-def move_feature_to_cpu(value):
-    if isinstance(value, torch.Tensor):
-        return copy_to_host(value)
-    if isinstance(value, list):
-        return [move_feature_to_cpu(v) for v in value]
-    if isinstance(value, tuple):
-        return tuple(move_feature_to_cpu(v) for v in value)
-    return value
