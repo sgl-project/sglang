@@ -201,6 +201,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
         configurator.is_hybrid_swa = True
         configurator.use_mla_backend = False
         configurator.is_draft_worker = False
+        configurator.token_to_kv_pool = None
         target = configurator._derive_pool_sizes(config=config)
         configurator.is_draft_worker = True
         draft = configurator._derive_pool_sizes(config=config)
