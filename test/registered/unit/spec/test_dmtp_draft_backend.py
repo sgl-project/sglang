@@ -7,6 +7,7 @@ from sglang.srt.arg_groups.speculative_hook import (
     _resolve_dflash_draft_attention_backend,
 )
 from sglang.srt.platforms.interface import SRTPlatform
+from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -26,6 +27,7 @@ class TestDMTPDraftBackend(CustomTestCase):
         is_causal=False,
         dflash_config=None,
         page_size,
+        sm=100,
     ):
         args = ServerArgs(
             model_path="dummy",
@@ -46,11 +48,13 @@ class TestDMTPDraftBackend(CustomTestCase):
         )
         with (
             patch(f"{HOOK_MODULE}.current_platform", platform),
-            patch(
-                f"{HOOK_MODULE}.get_platform",
-                return_value=SimpleNamespace(
-                    is_xpu=False, is_hip=False, is_gfx95=False, is_sm100=True
-                ),
+            override_platform(
+                is_xpu=False,
+                is_hip=False,
+                is_gfx95=False,
+                is_sm100=sm == 100,
+                is_sm90=sm == 90,
+                is_sm120=sm == 120,
             ),
             patch(f"{HOOK_MODULE}.attention_backends_of", return_value=("fa3", "fa3")),
             patch("sglang.srt.hf_transformers.get_config", return_value=config),
@@ -71,6 +75,18 @@ class TestDMTPDraftBackend(CustomTestCase):
                     self._resolve(
                         draft_backend, dflash_config=DMTP, page_size=page_size
                     ),
+                    expected,
+                )
+
+    def test_trtllm_mha_requires_a_supported_gpu(self):
+        for sm, expected in (
+            (86, "flashinfer"),
+            (90, "trtllm_mha"),
+            (120, "trtllm_mha"),
+        ):
+            with self.subTest(sm=sm):
+                self.assertEqual(
+                    self._resolve("trtllm_mha", is_causal=True, page_size=64, sm=sm),
                     expected,
                 )
 
