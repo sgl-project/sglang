@@ -399,6 +399,8 @@ class KVCacheConfigResult(msgspec.Struct, frozen=True, kw_only=True):
     token_to_kv_pool: KVCache
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     memory_pool_config: MemoryPoolConfig
+    loc_space_scale: int = 1
+    modelslim_cache_layout: Optional[Any] = None
 
 
 class _InitializedPools(msgspec.Struct, frozen=True, kw_only=True):
@@ -483,6 +485,38 @@ def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) ->
     return dcp_size // execution_width
 
 
+def hybrid_swa_token_capacity(
+    *,
+    allocator: BaseTokenToKVPoolAllocator,
+    full_capacity: Optional[int],
+    swa_capacity: Optional[int],
+) -> int:
+    if get_memory().enable_unified_memory:
+        capacity = allocator.size_full
+        max_total_tokens = get_schedule().max_total_tokens
+        return (
+            min(capacity, max_total_tokens)
+            if max_total_tokens is not None
+            else capacity
+        )
+    return full_capacity or swa_capacity
+
+
+def logical_token_capacity(
+    *,
+    max_total_num_tokens: int,
+    is_hybrid_swa: bool,
+    loc_space_scale: int = 1,
+) -> int:
+    """Request tokens a pool of `max_total_num_tokens` per-rank rows holds."""
+    # SWA allocators never widen under DCP.
+    if is_hybrid_swa:
+        return max_total_num_tokens
+    # Target rows widen into attn_dcp_size ids; a draft that spans the
+    # widened space carries that widening in its own size (loc_space_scale).
+    return max_total_num_tokens * get_parallel().attn_dcp_size // loc_space_scale
+
+
 @dataclass(slots=True, kw_only=True)
 class KVCacheConfigurator:
     device: str
@@ -511,6 +545,7 @@ class KVCacheConfigurator:
     sampling_params_pool: Optional[SamplingParamsPool]
     token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator]
     memory_pool_config: Optional[MemoryPoolConfig]
+    token_to_kv_pool: Optional[KVCache] = None
     draft_parallel_layout: DraftParallelLayout | None = None
     dflash_draft_cell_size_per_token: int | None = field(init=False, default=None)
     dflash_draft_loc_space_scale: int = field(init=False, default=1)
@@ -600,32 +635,11 @@ class KVCacheConfigurator:
                 use_mla_backend=self.use_mla_backend,
             )
 
-    def hybrid_swa_token_capacity(
-        self,
-        *,
-        allocator: BaseTokenToKVPoolAllocator,
-        full_capacity: Optional[int],
-        swa_capacity: Optional[int],
-    ) -> int:
-        if get_memory().enable_unified_memory:
-            capacity = allocator.size_full
-            max_total_tokens = get_schedule().max_total_tokens
-            return (
-                min(capacity, max_total_tokens)
-                if max_total_tokens is not None
-                else capacity
-            )
-        return full_capacity or swa_capacity
-
     def logical_token_capacity(self, *, max_total_num_tokens: int) -> int:
-        """Request tokens a pool of `max_total_num_tokens` per-rank rows holds."""
-        # SWA allocators never widen under DCP.
-        if self.is_hybrid_swa:
-            return max_total_num_tokens
-        # Target rows widen into attn_dcp_size ids; a draft that spans the
-        # widened space carries that widening in its own size (loc_space_scale).
-        return (
-            max_total_num_tokens * get_parallel().attn_dcp_size // self.loc_space_scale
+        return logical_token_capacity(
+            max_total_num_tokens=max_total_num_tokens,
+            is_hybrid_swa=self.is_hybrid_swa,
+            loc_space_scale=self.loc_space_scale,
         )
 
     def _resolve_kv_shard(self) -> None:
@@ -728,6 +742,7 @@ class KVCacheConfigurator:
             sizes=sizes,
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+            token_to_kv_pool=self.token_to_kv_pool,
             sparse_kv_hbm_sizing=sparse_kv_hbm_sizing,
         )
         if self.use_fabric_backend:
@@ -779,6 +794,8 @@ class KVCacheConfigurator:
             token_to_kv_pool=pools.token_to_kv_pool,
             token_to_kv_pool_allocator=pools.token_to_kv_pool_allocator,
             memory_pool_config=config,
+            loc_space_scale=self.loc_space_scale,
+            modelslim_cache_layout=self.modelslim_cache_layout,
         )
 
     @property
@@ -806,7 +823,7 @@ class KVCacheConfigurator:
     # 2. A pool must page as its allocator does, or its last page falls short.
     @property
     def loc_space_scale(self) -> int:
-        if not self.is_draft_worker:
+        if not self.is_draft_worker or self.token_to_kv_pool is not None:
             return 1
         if get_spec().speculative_dflash_draft_kv_ring and not self.use_mla_backend:
             return 1
@@ -883,10 +900,28 @@ class KVCacheConfigurator:
         sizes: _PoolSizes,
         req_to_token_pool: Optional[ReqToTokenPool],
         token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator],
+        token_to_kv_pool: Optional[KVCache] = None,
         sparse_kv_hbm_sizing: Optional[SparseKVHBMSizing] = None,
     ) -> _InitializedPools:
         """Initialize the memory pools."""
-        token_to_kv_pool = None
+        if token_to_kv_pool is not None:
+            assert self.is_draft_worker, (
+                "Only a draft worker may borrow an existing token_to_kv_pool"
+            )
+            assert (
+                req_to_token_pool is not None
+                and token_to_kv_pool_allocator is not None
+                and token_to_kv_pool is token_to_kv_pool_allocator.get_kvcache()
+            ), (
+                "Borrowing token_to_kv_pool requires sharing the target's "
+                "req_to_token_pool and token_to_kv_pool_allocator"
+            )
+            return _InitializedPools(
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool=token_to_kv_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+                state=None,
+            )
 
         # Unified-pool fast path: build req_to_token + token_to_kv pool + allocator
         # from one byte buffer, then return. Target worker only: a compact-window
@@ -4692,7 +4727,7 @@ class KVCacheConfigurator:
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
         elif self.post_capture_mamba_active:
-            # Sized with the KV pool after capture (kv_pool_runtime): reserve VA
+            # Sized with the KV pool after capture (kv_pool_setup): reserve VA
             # for as many slots as the whole budget could hold and back none now.
             per_slot = stage_per_req + extra_per_slot
             reserved_slots = max(

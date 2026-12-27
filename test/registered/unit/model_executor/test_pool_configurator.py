@@ -84,7 +84,7 @@ class TestKVPoolSelection(CustomTestCase):
     def _config(self, *, layout=None, **options):
         import torch
 
-        from sglang.srt.model_executor import model_runner
+        from sglang.srt.mem_cache import kv_pool_setup
 
         runner = _make_model_runner(self, num_layers=2, page_size=64, **options)
         runner.device = "cpu"
@@ -96,10 +96,9 @@ class TestKVPoolSelection(CustomTestCase):
         if layout is not None:
             runner.model._megakernel = SimpleNamespace(pool_layout=layout, built=None)
         with patch.object(
-            model_runner, "is_post_capture_kv_active", return_value=False
+            kv_pool_setup, "is_post_capture_kv_active", return_value=False
         ):
-            model_runner.ModelRunner.init_kv_cache_configurator(runner)
-        return runner.kv_cache_configurator
+            return kv_pool_setup.build_kv_cache_configurator(runner)
 
     def _build(self, cfg, *, dsa=False, platform_pools=None):
         import torch
@@ -323,6 +322,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
         configurator.is_hybrid_swa = True
         configurator.use_mla_backend = False
         configurator.is_draft_worker = False
+        configurator.token_to_kv_pool = None
         target = configurator._derive_pool_sizes(config=config)
         configurator.is_draft_worker = True
         draft = configurator._derive_pool_sizes(config=config)

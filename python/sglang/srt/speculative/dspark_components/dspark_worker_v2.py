@@ -1,6 +1,8 @@
+from __future__ import annotations
+
 import logging
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol, runtime_checkable
 
 import torch
 
@@ -19,6 +21,7 @@ from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -37,7 +40,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     build_draft_kv_ring,
@@ -116,10 +119,11 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import (
     is_cuda,
     is_cuda_alike,
+    is_gfx942_supported,
     is_hip,
     is_npu,
 )
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, empty_device_cache
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -187,6 +191,17 @@ def _validate_dp_deepep_draft(draft_spec: DraftParallelSpec) -> None:
         )
 
 
+def _can_allocate(device: str, num_bytes: int) -> bool:
+    try:
+        probe = torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+    except torch.OutOfMemoryError:
+        return False
+    del probe
+    # The graph pool cannot take blocks the default pool keeps cached.
+    empty_device_cache()
+    return True
+
+
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
@@ -198,8 +213,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_relayed_in_graph_steps = 0
     _runtime = None
 
-    def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
-        return [("draft", self.draft_model_runner)] if self._hosts_draft else []
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
+        return (self.draft_model_runner,) if self._hosts_draft else ()
 
     def refresh_weight_copies(self) -> None:
         if not self._hosts_draft:
@@ -855,6 +870,30 @@ class DSparkWorkerV2(BaseSpecWorker):
             "update_mamba_state_after_mtp_verify",
         )
 
+    def _fits_below_memory_gate(self, available_mem: float) -> bool:
+        # gfx942: amdgpu_amdkfd_get_available_memory counts buffers rounded up to 2 MB,
+        # so it reads low after thousands of graphs; a real 1 GB allocation decides.
+        tried = is_gfx942_supported()
+        if tried and self._tp_sync.group_all(
+            SpecTpSyncSite.DSPARK_MEM,
+            flag=_can_allocate(device=self.device, num_bytes=1 << 30),
+            group=self._draft_graph_group,
+        ):
+            logger.info(
+                "Capture DSpark draft cuda graph: %.2f GB GPU memory is reported "
+                "available after target backend initialization, and 1 GB could "
+                "be allocated.",
+                available_mem,
+            )
+            return True
+        logger.warning(
+            "Disable DSpark draft cuda graph because only %.2f GB GPU "
+            "memory is available after target backend initialization%s.",
+            available_mem,
+            ", and 1 GB could not be allocated on every rank" if tried else "",
+        )
+        return False
+
     def init_cuda_graphs(self):
         if not self._hosts_draft:
             return
@@ -865,14 +904,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.gpu_id,
             group=self._draft_graph_group,
         )
-        if is_cuda_alike() and capture_decode_cuda_graph:
-            if available_mem < 1.0:
-                capture_decode_cuda_graph = False
-                logger.warning(
-                    "Disable DSpark draft cuda graph because only %.2f GB GPU "
-                    "memory is available after target backend initialization.",
-                    available_mem,
-                )
+        if is_cuda_alike() and capture_decode_cuda_graph and available_mem < 1.0:
+            capture_decode_cuda_graph = self._fits_below_memory_gate(available_mem)
         with draft_pp_context(), self._draft_context():
             if capture_decode_cuda_graph:
                 # Keep the draft model graph enabled when folded proposal is
@@ -963,17 +996,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
         self._verify_planner.set_forced_budget_frac(frac)
 
-    def dump_info_records(self) -> Optional[dict]:
-        if not self._hosts_draft:
-            return None
-        return self._observers.dump_info_records()
-
     def clear_info_records(self) -> None:
         if not self._hosts_draft:
             return
         self._observers.clear_info_records()
 
-    def block_accept_estimate_log_suffix(self) -> Optional[str]:
+    def extra_internal_state(self) -> dict[str, Any]:
+        if not self._hosts_draft:
+            return {}
+        info_record = self._observers.dump_info_records()
+        if info_record is None:
+            return {}
+        return {"dspark_info_record": info_record}
+
+    def spec_metrics_log_suffix(self) -> Optional[str]:
         if not self._hosts_draft:
             return None
         return self._observers.block_accept_estimate_log_suffix()

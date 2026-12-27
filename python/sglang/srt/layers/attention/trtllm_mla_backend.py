@@ -207,6 +207,24 @@ class TRTLLMMLADecodeMetadata:
     global_seq_lens_k: Optional[torch.Tensor] = None
 
 
+class MlaPrefillGraphBreakLayer:
+    """Marks a decoder layer that runs its MLA attention as one eager break of the
+    breakable prefill graph when ``mla_runs_as_prefill_graph_break`` is set on its
+    TRTLLMMLABackend, so the layer never reads the FlashInfer fallback."""
+
+
+def mla_runs_as_prefill_graph_break(
+    backend_cls: type, disable_chunked_prefix_cache: bool, model: torch.nn.Module
+) -> bool:
+    # Exact type: the CuteDSL subclasses build Q/K with a fused RoPE that takes
+    # 1-D positions only, so their MLA stays captured.
+    return (
+        backend_cls is TRTLLMMLABackend
+        and not disable_chunked_prefix_cache
+        and any(isinstance(m, MlaPrefillGraphBreakLayer) for m in model.modules())
+    )
+
+
 class TRTLLMMLABackend(FlashInferMLAAttnBackend):
     """TRTLLM MLA attention kernel from flashinfer."""
 
@@ -314,6 +332,10 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         self.forward_decode_metadata: Union[TRTLLMMLADecodeMetadata, None] = None
 
         self.disable_chunked_prefix_cache = get_schedule().disable_chunked_prefix_cache
+        # Fixed before any forward, so a Foundry LOAD that runs none agrees with it.
+        self.mla_runs_as_prefill_graph_break = mla_runs_as_prefill_graph_break(
+            type(self), self.disable_chunked_prefix_cache, model_runner.model
+        )
 
         self.num_draft_tokens = get_spec().speculative_num_draft_tokens
         # (id(forward_batch), layer_id, indices, counts); a new forward restarts lower.
@@ -853,6 +875,9 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                 (self.disable_chunked_prefix_cache and has_prefix)
                 or is_in_tc_piecewise_cuda_graph()
                 or is_in_breakable_cuda_graph()
+            ) and not (
+                # Skips a host-synchronizing plan that no layer reads.
+                self.mla_runs_as_prefill_graph_break and is_in_breakable_cuda_graph()
             )
             if fallback_to_flashinfer_impl:
                 super().init_forward_metadata(forward_batch)
