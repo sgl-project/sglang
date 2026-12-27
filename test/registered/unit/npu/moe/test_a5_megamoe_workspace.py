@@ -7,10 +7,10 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe import mega_moe
 from sglang.srt.layers.moe.utils import AscendOpsConfig, MoeA2ABackend
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_npu_ci(est_time=2, suite="extra-a-test-npu")
 
 
 class TestArch35Workspace(CustomTestCase):

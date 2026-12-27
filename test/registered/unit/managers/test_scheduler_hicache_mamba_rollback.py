@@ -183,6 +183,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             poll_storage_prefetches=Mock(),
             bounded_lpm_active=False,
             mark_admission_skipped=Mock(),
+            needs_consensus_clock=False,
         )
         sched.req_to_token_pool = req_to_token_pool
         sched.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -464,7 +465,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         cache.lock = Mock()
         queue = SimpleNamespace(
             tree_cache=cache,
-            _uses_swa_tail_prealloc=lambda: False,
+            preallocator=Mock(prefix_limit=Mock(return_value=None)),
             _build_decode_prefix_match=Mock(),
         )
         DecodePreallocQueue._match_prefix_and_lock(queue, req)

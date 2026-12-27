@@ -2134,11 +2134,8 @@ class TestDeclaredParts(CustomTestCase):
         )
         # PD must admit against reclaimable space without consuming another
         # request's reservation, and realize that credit before allocating.
-        from sglang.srt.disaggregation.decode import DecodePreallocQueue
+        from sglang.srt.mem_cache.capacity import reclaim_for_prealloc
 
-        queue = object.__new__(DecodePreallocQueue)
-        queue.tree_cache = cache
-        queue.token_to_kv_pool_allocator = a
         full_budget = (
             largest_take(a, a.full_attn_allocator.sub_pool_name)
             + cache.full_evictable_size()
@@ -2182,15 +2179,11 @@ class TestDeclaredParts(CustomTestCase):
             pending = create_prefill_budget(a, cache)
             pending.hold_at_least(full_budget - full, {target: swa_budget - swa})
             self.assertEqual(
-                queue._prealloc_reservation_fits(
-                    token_demand(a, need, need), budget=pending
-                ),
+                pending.admits(token_demand(a, need, need)),
                 jointly(full, swa),
             )
         self.assertTrue(jointly(full_budget, swa_budget))
-        self.assertIsNone(
-            queue._reclaim_prealloc_capacity(token_demand(a, need, need), "resume")
-        )
+        self.assertIsNone(reclaim_for_prealloc(cache, a, token_demand(a, need, need)))
         fresh = a.alloc(need)
         self.assertIsNotNone(fresh)
         a.free(fresh)

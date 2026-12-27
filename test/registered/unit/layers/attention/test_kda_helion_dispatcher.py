@@ -10,7 +10,6 @@ from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     KDAKernelDispatcher,
 )
-from sglang.srt.layers.attention.linear.kernels.kda_helion import HelionKDAKernel
 from sglang.srt.layers.attention.linear.utils import (
     LinearAttnBackends,
     LinearAttnKernelBackend,
@@ -23,35 +22,6 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestHelionKDADispatcher(unittest.TestCase):
-    def _make_dispatcher(
-        self,
-        decode_backend,
-        prefill_backend,
-        verify_backend=LinearAttnKernelBackend.TRITON,
-    ):
-        helion_kernel = MagicMock(
-            spec=HelionKDAKernel,
-            supports_packed_decode=True,
-            supports_packed_decode_safe_gate=HelionKDAKernel.supports_packed_decode_safe_gate,
-            supports_safe_gate_verify=HelionKDAKernel.supports_safe_gate_verify,
-        )
-        with (
-            patch(
-                "sglang.srt.layers.attention.linear.kda_backend.is_cuda",
-                return_value=True,
-            ),
-            patch(
-                "sglang.srt.layers.attention.linear.kernels.kda_helion.HelionKDAKernel",
-                return_value=helion_kernel,
-            ) as constructor,
-        ):
-            dispatcher = KDAKernelDispatcher(
-                decode_backend=decode_backend,
-                prefill_backend=prefill_backend,
-                verify_backend=verify_backend,
-            )
-        return dispatcher, helion_kernel, constructor
-
     def test_replayssm_accepts_helion_and_rejects_other_backends(self):
         with (
             override_platform(is_sm100=False),
@@ -162,7 +132,9 @@ class TestKDABackendDeterministicWiring(unittest.TestCase):
             patch.object(
                 kda_backend,
                 "get_spec",
-                return_value=SimpleNamespace(speculative_eagle_topk=None),
+                return_value=SimpleNamespace(
+                    speculative_eagle_topk=None, speculative_algorithm=None
+                ),
             ),
             # Stop right after the check; the rest of init needs real pools.
             patch.object(
@@ -229,7 +201,9 @@ class TestKDABackendDeterministicWiring(unittest.TestCase):
             patch.object(
                 kda_backend,
                 "get_spec",
-                return_value=SimpleNamespace(speculative_eagle_topk=None),
+                return_value=SimpleNamespace(
+                    speculative_eagle_topk=None, speculative_algorithm=None
+                ),
             ),
             patch.object(
                 KDAAttnBackend,

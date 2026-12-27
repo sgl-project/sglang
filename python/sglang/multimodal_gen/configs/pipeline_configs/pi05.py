@@ -108,7 +108,7 @@ class Pi05PipelineConfig(PipelineConfig):
         self._validate_int8_config()
 
     def _validate_int8_config(self) -> None:
-        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+        from sglang.multimodal_gen.runtime.vla.pi05.int8 import (
             validate_int8_components,
             validate_w8a8_components,
         )

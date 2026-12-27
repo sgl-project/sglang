@@ -294,6 +294,18 @@ def match_kv_cache(
     return match_result
 
 
+def has_unprotected_window_branch(req: Req) -> bool:
+    branch = req.swa_branching_seqlen
+    return branch is not None and branch > req.kv.cache_protected_len
+
+
+def checkpoint_prebuilt_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
+    """A prebuilt row has no locally materialized branching window."""
+    if req.swa_branching_seqlen is not None:
+        req.swa_branching_seqlen = None
+    checkpoint_kv_cache(req, tree_cache)
+
+
 def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     """Publish what the running request has computed so far, unless it is
     barred from the tree."""
