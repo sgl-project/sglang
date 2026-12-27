@@ -54,6 +54,11 @@ if is_npu():
     from sgl_kernel_npu.operators.quant import dynamic_quant
     from sgl_kernel_npu.operators.rope import rotary_mul
 
+    try:
+        from sgl_kernel_npu.operators.rope import fused_rope_qk_mqa
+    except ImportError:
+        fused_rope_qk_mqa = None
+
     from sglang.srt.hardware_backend.npu.attention.dsa_index_k import (
         score_sharded_index_k,
     )
@@ -758,6 +763,34 @@ def _try_fused_prep_qwk(
     )
 
 
+def _apply_local_qk_rope(rotary_emb, cos_sin, q_pe, k_pe):
+    """Rotate q_pe/k_pe with one explicit preselected cos_sin table.
+
+    Mirror of ``_apply_local_qk_rope`` in
+    ``hardware_backend/npu/modules/deepseek_v2_attention_mla_npu.py`` (this
+    module cannot import it without a cycle). The fused MQA kernel rotates
+    both tensors with the same table, so callers that need q and k on
+    different tables (token-sharded q on local rows, gathered k on full rows)
+    call twice — once with ``(q_pe, q_pe)`` and once with ``(k_pe, k_pe)`` —
+    keeping only the relevant output. Never touches the shared
+    ``rotary_emb.sin_cos_cache``.
+    """
+    if fused_rope_qk_mqa is not None and q_pe.shape[0] < 65535:
+        return fused_rope_qk_mqa(
+            q_pe, k_pe, cos_sin, rotary_emb.rotary_dim, rotary_emb.is_neox_style
+        )
+    cos, sin = cos_sin.chunk(2, dim=-1)
+    q_rot = rotary_emb._apply_rotary_emb_wrapped(
+        q_pe[..., : rotary_emb.rotary_dim], cos, sin, rotary_emb.is_neox_style
+    )
+    k_rot = rotary_emb._apply_rotary_emb_wrapped(
+        k_pe[..., : rotary_emb.rotary_dim], cos, sin, rotary_emb.is_neox_style
+    )
+    q_pe = torch.cat([q_rot, q_pe[..., rotary_emb.rotary_dim :]], dim=-1)
+    k_pe = torch.cat([k_rot, k_pe[..., rotary_emb.rotary_dim :]], dim=-1)
+    return q_pe, k_pe
+
+
 class DSANPUIndexerMixin:
     supports_token_sharded_input = True
 
@@ -1113,21 +1146,27 @@ class DSANPUIndexerMixin:
                 )
 
             if input_already_sharded_by_tokens:
-                # q is already this rank's rows; rotate it with sliced positions
-                # while k (just gathered to full width) keeps full positions.
-                # RotaryEmbedding is shared process-wide and forward_npu prefers
-                # its existing sin_cos_cache over the positions argument. Select
-                # the local rows explicitly so nonzero ranks do not reuse rank
-                # 0's full-width cache prefix, then restore the table for index-K.
+                # q is already this rank's rows; k was just gathered to full
+                # width. Rotate each with an explicit table instead of swapping
+                # the process-wide RotaryEmbedding.sin_cos_cache: a local-table
+                # write that raised mid-way would leave the shared cache on
+                # rank-local rows for every later layer (contradicting the PR's
+                # "no mutation" claim). The fused MQA kernel takes one table, so
+                # rotate q with the local rows and k with the full rows in two
+                # calls, mirroring the attention path.
                 q_positions = dsa_token_shard_slice(positions_rope, plan)
-                self.rotary_emb.sin_cos_cache = (
-                    self.rotary_emb.cos_sin_cache.index_select(0, q_positions)
+                cos_sin_local = self.rotary_emb.cos_sin_cache.index_select(
+                    0, q_positions
                 )
-                q_pe = self.rotary_emb(q_positions, q_pe, q_pe)[0]
-                self.rotary_emb.sin_cos_cache = (
-                    self.rotary_emb.cos_sin_cache.index_select(0, positions_rope)
+                cos_sin_full = self.rotary_emb.cos_sin_cache.index_select(
+                    0, positions_rope
                 )
-                _, k_pe = self.rotary_emb(positions_rope, k_pe, k_pe)
+                q_pe = _apply_local_qk_rope(self.rotary_emb, cos_sin_local, q_pe, q_pe)[
+                    0
+                ]
+                _, k_pe = _apply_local_qk_rope(
+                    self.rotary_emb, cos_sin_full, k_pe, k_pe
+                )
             else:
                 q_pe, k_pe = self.rotary_emb(positions_rope, q_pe, k_pe)
             k_pe = k_pe.squeeze(1)
