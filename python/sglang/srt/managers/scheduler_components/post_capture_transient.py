@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
+from sglang.srt.distributed.communication_op import all_reduce_launch_ranks
 from sglang.srt.layers.dp_attention import require_mlp_sync, require_mlp_tp_gather
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -18,7 +19,6 @@ from sglang.srt.mem_cache.allocation_sizing import (
     get_spec_decode_headroom,
 )
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
-from sglang.srt.model_executor.model_runner import _all_ranks
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
@@ -293,7 +293,7 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
     else:
         decode_label = "decode"
         decode = _peak_growth(lambda: model_runner.replay_post_capture_shape("decode"))
-    (model_runner.post_capture_transient_bytes,) = _all_ranks(
+    (model_runner.post_capture_transient_bytes,) = all_reduce_launch_ranks(
         [max(prefill, eager_prefill, decode)], op=dist.ReduceOp.MAX
     )
     eager_note = (
