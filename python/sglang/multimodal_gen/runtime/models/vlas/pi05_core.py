@@ -37,18 +37,18 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
-from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+from sglang.multimodal_gen.runtime.vla.pi05.int8 import (
     Pi05Int8Linear,
     Pi05QuantizedInput,
 )
-from sglang.multimodal_gen.runtime.vla.pi05_ragged import VLARaggedPrefixCache
+from sglang.multimodal_gen.runtime.vla.pi05.ragged import VLARaggedPrefixCache
 from sglang.multimodal_gen.runtime.vla.prefix_cache import VLADensePrefixCache
 from sglang.srt.layers.activation import GeluAndMul
 from sglang.srt.layers.rotary_embedding import (

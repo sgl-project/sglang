@@ -3,7 +3,7 @@ import unittest
 import torch
 
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.kits.attention_unittest import dense_cases
+from sglang.test.kits.attention_unittest import case_checks, dense_cases
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     make_dense_cases,
     run_dense_attention_case,
@@ -24,9 +24,7 @@ class TestFlexDenseAttentionBackendCorrectness(CustomTestCase):
     SPLIT_OP_CASES = dense_cases.split_op_cases("flex_attention")
 
     def test_projected_dense_attention_cases(self):
-        for case in self.CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_dense_attention_case(self, case)
+        case_checks.run_cases(self, self.CASES, run_dense_attention_case)
 
     # Layout-robustness. See dense/test_triton.py for full rationale.
     # Flex attention uses PyTorch flex_attention which builds the mask
@@ -34,32 +32,14 @@ class TestFlexDenseAttentionBackendCorrectness(CustomTestCase):
     LAYOUT_ROBUSTNESS_CASES = dense_cases.layout_cases("flex_attention")
 
     def test_layout_robustness_cases(self):
-        for case in self.LAYOUT_ROBUSTNESS_CASES:
-            # shuffled_pages is the default and already covered.
-            for layout in (
-                "interleaved_pages",
-                "non_monotonic_extend",
-            ):
-                if layout == "non_monotonic_extend" and case.forward_mode.is_decode():
-                    continue
-                with self.subTest(case=case.name, layout=layout):
-                    run_dense_attention_case(self, case, loc_layout=layout)
+        case_checks.check_layouts(
+            self, self.LAYOUT_ROBUSTNESS_CASES, run_dense_attention_case
+        )
 
     def test_runner_mode_split_op_extend_cases(self):
-        for case, static_num_tokens in self.SPLIT_OP_CASES:
-            for breakable in (False, True):
-                runner = "bcg" if breakable else "pcg"
-                with self.subTest(
-                    case=case.name,
-                    backend=case.backend,
-                    runner=runner,
-                ):
-                    run_dense_split_op_extend_case(
-                        self,
-                        case,
-                        breakable=breakable,
-                        static_num_tokens=static_num_tokens,
-                    )
+        case_checks.check_split_op(
+            self, self.SPLIT_OP_CASES, run_dense_split_op_extend_case
+        )
 
 
 if __name__ == "__main__":

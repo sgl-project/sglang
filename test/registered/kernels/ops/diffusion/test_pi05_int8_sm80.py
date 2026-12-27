@@ -50,7 +50,7 @@ class TestPi05Int8SM80(CustomTestCase):
         from sgl_kernel import int8_scaled_mm
 
         from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
-        from sglang.multimodal_gen.runtime.vla.pi05_int8 import Pi05Int8Linear
+        from sglang.multimodal_gen.runtime.vla.pi05.int8 import Pi05Int8Linear
 
         torch.manual_seed(15)
         for k, rows, bias in [
