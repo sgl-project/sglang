@@ -258,6 +258,7 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
         self,
         runner=None,
         monokernel=False,
+        deterministic=False,
         env=None,
         serialized=True,
         gfx95=True,
@@ -283,6 +284,10 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
             patch.object(quark_moe, "_use_triton_w4a16", False),
             patch.object(
                 quark_moe, "get_exec", return_value=SimpleNamespace(kernel=kernel)
+            ),
+            patch(
+                "sglang.srt.layers.moe.moe_runner.aiter.deterministic_inference_enabled",
+                return_value=deterministic,
             ),
             patch.object(quark_moe, "_aiter_has_flydsl", return_value=flydsl),
             patch.object(smallm_moe_gfx950, "smallm_moe_enabled", return_value=smallm),
@@ -312,6 +317,7 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
     def test_other_paths_keep_the_generic_alignment(self):
         cases = {
             "amd_monokernel": {"monokernel": True},
+            "deterministic_inference": {"deterministic": True},
             "situ": {"runner": {"activation": "situ"}},
             "swiglu_limit": {"runner": {"swiglu_limit": 10.0}},
             "swiglu_oai_clamp": {

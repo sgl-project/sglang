@@ -258,6 +258,8 @@ FLYDSL_MXFP4_PADDING_SIZE = 64
 
 
 def _pads_for_flydsl_mxfp4(layer: torch.nn.Module) -> bool:
+    from sglang.srt.layers.moe.moe_runner.aiter import deterministic_inference_enabled
+
     cfg = layer.moe_runner_config
     return (
         _is_gfx95
@@ -268,6 +270,8 @@ def _pads_for_flydsl_mxfp4(layer: torch.nn.Module) -> bool:
         and os.environ.get("AITER_FLYDSL_FORCE", "1") == "1"
         # The monokernels read these weights at the generic alignment.
         and not get_exec().kernel.enable_amd_monokernel
+        # AITER tests fused_moe(deterministic=True) at multiples of 256 columns only.
+        and not deterministic_inference_enabled()
         and _aiter_has_flydsl()
     )
 
