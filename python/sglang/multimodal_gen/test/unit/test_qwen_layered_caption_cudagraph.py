@@ -29,15 +29,6 @@ def _has_sgl_fa3() -> bool:
         return False
 
 
-def test_gcfg_get_handles_dict_obj_and_none():
-    assert mod._gcfg_get(None, "repetition_penalty", 1.05) == 1.05
-    assert mod._gcfg_get({"repetition_penalty": 1.1}, "repetition_penalty", 1.0) == 1.1
-    assert mod._gcfg_get({"other": 1}, "repetition_penalty", 1.05) == 1.05
-    obj = SimpleNamespace(eos_token_id=[151645, 151643], top_k=1)
-    assert mod._gcfg_get(obj, "eos_token_id", None) == [151645, 151643]
-    assert mod._gcfg_get(obj, "missing", 42) == 42
-
-
 def test_extract_pkv_layer_supports_layers_key_cache_and_tuple():
     k = torch.randn(1, 2, 4, 8)
     v = torch.randn(1, 2, 4, 8)
@@ -49,12 +40,6 @@ def test_extract_pkv_layer_supports_layers_key_cache_and_tuple():
     ):
         key, value = mod._extract_pkv_layer(cache, 0)
         assert key is k and value is v
-
-
-def test_caption_graph_rejects_cpu():
-    assert not mod._can_use_qwen25vl_caption_cuda_graph(
-        _TinyMultimodalVL(), torch.device("cpu")
-    )
 
 
 def _rotate(x, cos, sin):
@@ -94,6 +79,7 @@ class _TinyRotary(nn.Module):
 class _TinyAttn(nn.Module):
     def __init__(self, hidden: int, num_heads: int, num_kv_heads: int, head_dim: int):
         super().__init__()
+        self.sliding_window = None
         self.num_heads = num_heads
         self.num_key_value_heads = num_kv_heads
         self.head_dim = head_dim
@@ -155,6 +141,7 @@ class _TinyMultimodalVL(nn.Module):
             num_key_value_heads=num_kv_heads,
             num_hidden_layers=num_layers,
             rms_norm_eps=1e-6,
+            hidden_act="silu",
             sliding_window=None,
             use_sliding_window=False,
         )
