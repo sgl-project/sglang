@@ -150,6 +150,28 @@ class TestHistory(CustomTestCase):
         torch.testing.assert_close(additive, expected)
         self.assertEqual(pool.live_tables().lens[reqs[0].penalty_index].item(), 1)
 
+    def test_readmission_history_skips_ids_outside_the_vocab(self):
+        """Replayed output_ids count only in-vocab ids, like the increment path."""
+        pool = _pool()
+        req = _req(
+            1,
+            output_ids=[3, -1, VOCAB_SIZE, 3, VOCAB_SIZE + 5],
+            frequency_penalty=1.0,
+            presence_penalty=0.5,
+            repetition_penalty=1.5,
+            min_new_tokens=3,
+            stop_token_ids=[7],
+        )
+        _admit(pool, req)
+
+        tables = pool.live_tables()
+        self.assertEqual(tables.lens.tolist(), [2])
+        self.assertEqual(tables.counts[req.penalty_index].sum().item(), 2)
+        additive, scaling = build_penalty_rows([req], pool).logit_penalties()
+        expected_additive, expected_scaling = _expected_penalties([req], [[3, 3]])
+        torch.testing.assert_close(additive, expected_additive)
+        torch.testing.assert_close(scaling, expected_scaling)
+
     def test_commit_into_freed_index_is_reset_by_next_admission(self):
         pool = _pool()
         live = _req(3, frequency_penalty=1.0)

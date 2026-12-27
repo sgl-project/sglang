@@ -177,7 +177,14 @@ class PenaltyStatePool:
     def reset_history(self, reqs: Sequence) -> None:
         for req in reqs:
             if req.penalty_index is not None:
-                self.pending_init[req.penalty_index] = list(req.output_ids)
+                # Count only in-vocabulary ids, as the increment path does: a
+                # NaN-logit sample or a masked draft slot can leave an id outside
+                # the vocab, which would index past the counts table here.
+                self.pending_init[req.penalty_index] = [
+                    token_id
+                    for token_id in req.output_ids
+                    if 0 <= token_id < self.vocab_size
+                ]
 
     def free(self, req) -> None:
         if self.num_indices == 0:
