@@ -93,6 +93,7 @@ from sglang.srt.utils import (
     is_flashinfer_available,
     print_info_once,
 )
+from sglang.srt.utils.device import get_device_capability
 
 logger = logging.getLogger(__name__)
 
@@ -383,6 +384,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # BF16 Q/O. TRT-LLM GenMHA (SM100) consumes physical HND scales and
         # requires FP8 Q/O.
         self.is_xqa_impl = get_platform().is_sm90 or get_platform().is_sm120
+        # The SM103 decode kernel finishes a ragged batch sooner with long rows first.
+        self.prefers_longest_kv_first = get_device_capability() == (10, 3)
         if self.prefill_uses_native_fp4 and self.is_xqa_impl:
             raise ValueError(
                 "Native NVFP4 prefill with trtllm_mha requires SM100 "

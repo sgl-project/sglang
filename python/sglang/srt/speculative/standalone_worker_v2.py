@@ -17,7 +17,6 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.eagle_utils import default_tree_mask_mode
 from sglang.srt.speculative.eagle_worker_common import (
-    EagleDraftWorkerBase,
     check_draft_branch_tail_copy,
 )
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
@@ -41,8 +40,6 @@ class StandaloneDraftWorker(EagleDraftWorker):
         nccl_port: int,
         target_worker: TpModelWorker,
     ):
-        EagleDraftWorkerBase.__init__(self)
-
         # copy args
         self.server_args = server_args
         self.gpu_id = gpu_id
