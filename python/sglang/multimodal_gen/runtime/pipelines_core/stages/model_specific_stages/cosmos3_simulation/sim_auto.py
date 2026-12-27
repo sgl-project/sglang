@@ -23,6 +23,7 @@ import torch
 from sglang.multimodal_gen.configs.models.dits.cosmos3_sim_auto import (
     Cosmos3SimAutoManifest,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
@@ -33,6 +34,7 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos3_multiview import (
     unpack_state,
 )
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_sim_auto import (
+    ChunkReuse,
     Cosmos3SimAutoTransformer,
     KVPair,
     current_ulysses_group,
@@ -41,8 +43,11 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos3_sim_auto import (
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_attention import (
     REPLAY_BACKENDS,
     ReplayMask,
+    ReplayPlan,
     build_replay_mask,
     build_replay_plan,
+    drop_unused_query_blocks,
+    reusable_token_mask,
 )
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_layout import (
     PASS_CLEAN,
@@ -195,15 +200,18 @@ def camera_major_slice(
     *,
     num_views: int,
     frames_per_view: int,
-    frames: Sequence[int],
+    frames: torch.Tensor,
 ) -> torch.Tensor:
-    """Select ``frames`` of every view from camera-major ``[1, C, V*T, h, w]`` -> ``[1, C, V*n, h, w]``."""
+    """Select ``frames`` of every view from camera-major ``[1, C, V*T, h, w]`` -> ``[1, C, V*n, h, w]``.
+
+    ``frames`` is a long index on the latents' device: the per-step callers keep
+    one, since building it from host ints is a blocking upload.
+    """
     grid = latents.view(
         1, latents.shape[1], num_views, frames_per_view, *latents.shape[3:]
     )
-    index = torch.tensor(list(frames), device=latents.device, dtype=torch.long)
-    return grid.index_select(3, index).reshape(
-        1, latents.shape[1], num_views * len(frames), *latents.shape[3:]
+    return grid.index_select(3, frames).reshape(
+        1, latents.shape[1], num_views * frames.numel(), *latents.shape[3:]
     )
 
 
@@ -213,17 +221,16 @@ def camera_major_write(
     *,
     num_views: int,
     frames_per_view: int,
-    frames: Sequence[int],
+    frames: torch.Tensor,
 ) -> None:
-    """Write ``[1, C, V*n, h, w]`` values into ``frames`` of every view of a camera-major tensor."""
+    """Write ``[1, C, V*n, h, w]`` values into ``frames`` (a device long index) of every view of a camera-major tensor."""
     grid = latents.view(
         1, latents.shape[1], num_views, frames_per_view, *latents.shape[3:]
     )
-    index = torch.tensor(list(frames), device=latents.device, dtype=torch.long)
     grid.index_copy_(
         3,
-        index,
-        values.view(1, values.shape[1], num_views, len(frames), *values.shape[3:]),
+        frames,
+        values.view(1, values.shape[1], num_views, frames.numel(), *values.shape[3:]),
     )
 
 
@@ -333,6 +340,9 @@ class _Session(msgspec.Struct, eq=False, kw_only=True):
     und_kv: list[KVPair]
     ring: ReplayRing
     masks: dict[tuple[Any, ...], ReplayMask]
+    reuse_enabled: bool
+    # Per plan key, the rows later forwards recompute, None to run each in full.
+    recomputed_rows: dict[tuple[Any, ...], torch.Tensor | None]
     device: torch.device
 
 
@@ -344,10 +354,11 @@ class _FlatLayout(msgspec.Struct, eq=False, kw_only=True):
     """
 
     num_views: int
-    noisy_rgb: tuple[int, ...]
-    noisy_sweeps: tuple[int, ...]
-    local_rgb: list[int]
-    local_sweeps: list[int]
+    noisy_rgb: torch.Tensor
+    noisy_sweeps: torch.Tensor
+    # chunk-local device indexes, built once per chunk instead of every step
+    local_rgb: torch.Tensor
+    local_sweeps: torch.Tensor
     rgb_shape: tuple[int, ...]
     lidar_shape: tuple[int, ...]
     rgb_size: int
@@ -381,12 +392,17 @@ class _FlatLayout(msgspec.Struct, eq=False, kw_only=True):
                 len(noisy_sweeps),
                 *lidar_base.shape[3:],
             )
+        device = rgb_base.device
         return cls(
             num_views=num_views,
-            noisy_rgb=noisy_rgb,
-            noisy_sweeps=noisy_sweeps,
-            local_rgb=[rgb_item.frames.index(frame) for frame in noisy_rgb],
-            local_sweeps=local_sweeps,
+            noisy_rgb=torch.tensor(noisy_rgb, dtype=torch.long, device=device),
+            noisy_sweeps=torch.tensor(noisy_sweeps, dtype=torch.long, device=device),
+            local_rgb=torch.tensor(
+                [rgb_item.frames.index(frame) for frame in noisy_rgb],
+                dtype=torch.long,
+                device=device,
+            ),
+            local_sweeps=torch.tensor(local_sweeps, dtype=torch.long, device=device),
             rgb_shape=rgb_shape,
             lidar_shape=lidar_shape,
             rgb_size=math.prod(rgb_shape) if noisy_rgb else 0,
@@ -414,8 +430,10 @@ class _FlatLayout(msgspec.Struct, eq=False, kw_only=True):
             current[1] = noisy
         if self.lidar_size:
             noisy_lidar = latents[3].clone()
-            noisy_lidar[:, :, self.local_sweeps] = (
-                x[:, self.rgb_size :].reshape(self.lidar_shape).to(noisy_lidar.dtype)
+            noisy_lidar.index_copy_(
+                2,
+                self.local_sweeps,
+                x[:, self.rgb_size :].reshape(self.lidar_shape).to(noisy_lidar.dtype),
             )
             current[3] = noisy_lidar
         return current
@@ -433,7 +451,7 @@ class _FlatLayout(msgspec.Struct, eq=False, kw_only=True):
                 ).reshape(1, -1)
             )
         if self.lidar_size:
-            parts.append(targets[1][:, :, self.local_sweeps].reshape(1, -1))
+            parts.append(targets[1].index_select(2, self.local_sweeps).reshape(1, -1))
         return torch.cat(parts, dim=1).float()
 
     def write_back(self, session: _Session, denoised: torch.Tensor) -> None:
@@ -446,9 +464,11 @@ class _FlatLayout(msgspec.Struct, eq=False, kw_only=True):
                 frames=self.noisy_rgb,
             )
         if self.lidar_size:
-            session.lidar_target[:, :, list(self.noisy_sweeps)] = denoised[
-                :, self.rgb_size :
-            ].reshape(self.lidar_shape)
+            session.lidar_target.index_copy_(
+                2,
+                self.noisy_sweeps,
+                denoised[:, self.rgb_size :].reshape(self.lidar_shape),
+            )
 
 
 class Cosmos3SimAutoRolloutStage(PipelineStage):
@@ -540,7 +560,6 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
         }
 
     def _prepare(self, batch: Req, device: torch.device) -> _Session:
-        manifest = self.manifest
         extra = batch.extra
         if extra.get(EXTRA_KNOWN_VIEWS):
             raise ValueError(
@@ -614,6 +633,10 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
                 fps=fps,
             ),
             masks={},
+            # Recomputing a subset of rows changes the GEMM batch shapes, which
+            # can move results by a rounding step.
+            reuse_enabled=quality_allows(batch.sampling_params.quality, "lossless"),
+            recomputed_rows={},
             device=device,
         )
 
@@ -814,10 +837,35 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
                         source,
                         num_views=session.num_views,
                         frames_per_view=session.latent_frames,
-                        frames=item.frames,
+                        frames=torch.tensor(
+                            item.frames, dtype=torch.long, device=source.device
+                        ),
                     )
                 )
         return latents
+
+    def _plan_key(
+        self, session: _Session, chunk: Chunk, items: Sequence[StreamItem]
+    ) -> tuple[Any, ...]:
+        # Plans depend on the chunk shape, on which ring slots are populated and
+        # on whether chunk 0 is still inside the cross-view window (chunk 1
+        # only); absolute time otherwise shifts every stream together.
+        return (
+            min(chunk.step, 2),
+            tuple(
+                (item.kind, len(item.frames), item.condition_frames) for item in items
+            ),
+            session.ring.signature(),
+        )
+
+    def _plan(self, session: _Session, metadata: TokenMetadata) -> ReplayPlan:
+        return build_replay_plan(
+            current=metadata,
+            history=session.ring.history(),
+            history_tokens=session.ring.capacity,
+            captions=session.captions,
+            window_seconds=self.manifest.cross_view_past_window_seconds,
+        )
 
     def _block_mask(
         self,
@@ -826,32 +874,49 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
         items: Sequence[StreamItem],
         metadata: TokenMetadata,
         pass_kind: str,
+        reuse: ChunkReuse | None = None,
     ) -> ReplayMask:
-        # Plans depend on the chunk shape, on which ring slots are populated and
-        # on whether chunk 0 is still inside the cross-view window (chunk 1
-        # only); absolute time otherwise shifts every stream together.
-        key = (
-            pass_kind,
-            min(chunk.step, 2),
-            tuple(
-                (item.kind, len(item.frames), item.condition_frames) for item in items
-            ),
-            session.ring.signature(),
-        )
+        key = (pass_kind, *self._plan_key(session, chunk, items))
         mask = session.masks.get(key)
         if mask is None:
-            plan = build_replay_plan(
-                current=metadata,
-                history=session.ring.history(),
-                history_tokens=session.ring.capacity,
-                captions=session.captions,
-                window_seconds=self.manifest.cross_view_past_window_seconds,
-            )
             mask = build_replay_mask(
-                plan, device=session.device, backend=self.attention_backend
+                self._plan(session, metadata),
+                device=session.device,
+                backend=self.attention_backend,
             )
             session.masks[key] = mask
-        return mask
+        if reuse is None or not reuse.ready:
+            return mask
+        reduced = session.masks.get(("recomputed", *key))
+        if reduced is None:
+            reduced = drop_unused_query_blocks(mask, reuse.rows)
+            session.masks[("recomputed", *key)] = reduced
+        return reduced
+
+    def _chunk_reuse(
+        self, session: _Session, chunk: Chunk, items: Sequence[StreamItem]
+    ) -> ChunkReuse | None:
+        if not session.reuse_enabled:
+            return None
+        key = self._plan_key(session, chunk, items)
+        if key not in session.recomputed_rows:
+            reusable = reusable_token_mask(
+                [
+                    self._plan(
+                        session,
+                        chunk_token_metadata(
+                            items, step=chunk.step, pass_kind=pass_kind
+                        ),
+                    )
+                    for pass_kind in (PASS_NOISY, PASS_CLEAN)
+                ]
+            )
+            rows = None
+            if bool(reusable.any()) and not bool(reusable.all()):
+                rows = torch.nonzero(~reusable).flatten().to(session.device)
+            session.recomputed_rows[key] = rows
+        rows = session.recomputed_rows[key]
+        return None if rows is None else ChunkReuse(rows=rows)
 
     def _forward(
         self,
@@ -862,6 +927,8 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
         timestep: torch.Tensor | None,
         mask: ReplayMask,
         step_index: int,
+        reuse: ChunkReuse | None,
+        kv_only: bool = False,
     ):
         with set_forward_context(current_timestep=step_index, attn_metadata=None):
             return self.transformer(
@@ -873,6 +940,8 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
                 history_kv=session.ring.layer_kv(),
                 mask=mask,
                 rig_view_ids=session.rig_view_ids,
+                reuse=reuse,
+                kv_only=kv_only,
             )
 
     def _run_chunk(self, session: _Session, chunk: Chunk) -> None:
@@ -881,17 +950,29 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
         lidar_target = items[3] if len(items) == 4 else None
         noisy_rgb = rgb_target.generated_frames
         noisy_sweeps = lidar_target.generated_frames if lidar_target is not None else ()
+        reuse = None
         if noisy_rgb or noisy_sweeps:
+            reuse = self._chunk_reuse(session, chunk, items)
             self._denoise(
-                session, chunk, items, noisy_rgb=noisy_rgb, noisy_sweeps=noisy_sweeps
+                session,
+                chunk,
+                items,
+                noisy_rgb=noisy_rgb,
+                noisy_sweeps=noisy_sweeps,
+                reuse=reuse,
             )
         if chunk.step != session.schedule[-1].step:
-            self._commit(session, chunk, items)
+            self._commit(session, chunk, items, reuse=reuse)
         self.log_info(
             f"Chunk {chunk.step + 1}/{len(session.schedule)}: RGB latents {list(chunk.rgb_frames)}"
             f"{', LiDAR sweeps %s' % list(chunk.lidar_sweeps) if chunk.lidar_sweeps else ''}, "
             f"{len(noisy_rgb) * session.num_views + len(noisy_sweeps)} generated frames, "
             f"ring slots {sorted(session.ring.slots)}"
+            + (
+                f", {reuse.rows.numel()} of {chunk_token_count(items)} tokens recomputed after the first forward"
+                if reuse is not None
+                else ""
+            )
         )
 
     def _denoise(
@@ -902,6 +983,7 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
         *,
         noisy_rgb: tuple[int, ...],
         noisy_sweeps: tuple[int, ...],
+        reuse: ChunkReuse | None,
     ) -> None:
         """Fixed-step SDE over the chunk's generated frames; history K/V is read but never written."""
         manifest = self.manifest
@@ -914,7 +996,6 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
             noisy_sweeps=noisy_sweeps,
         )
         metadata = chunk_token_metadata(items, step=chunk.step, pass_kind=PASS_NOISY)
-        mask = self._block_mask(session, chunk, items, metadata, PASS_NOISY)
         # The reference seeds RGB rollouts by the chunk's first latent and joint rollouts by the step.
         sample_index = chunk.step if session.joint else chunk.rgb_frames[0]
         step_counter = [0]
@@ -925,8 +1006,11 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
                 items=items,
                 latents=layout.scatter(latents, x),
                 timestep=timestep.reshape(1),
-                mask=mask,
+                mask=self._block_mask(
+                    session, chunk, items, metadata, PASS_NOISY, reuse
+                ),
                 step_index=step_counter[0],
+                reuse=reuse,
             )
             step_counter[0] += 1
             return layout.gather(output.targets)
@@ -953,18 +1037,24 @@ class Cosmos3SimAutoRolloutStage(PipelineStage):
         layout.write_back(session, denoised)
 
     def _commit(
-        self, session: _Session, chunk: Chunk, items: Sequence[StreamItem]
+        self,
+        session: _Session,
+        chunk: Chunk,
+        items: Sequence[StreamItem],
+        *,
+        reuse: ChunkReuse | None,
     ) -> None:
         """Clean refresh forward (no time embed) whose K/V becomes the chunk's ring slot."""
         metadata = chunk_token_metadata(items, step=chunk.step, pass_kind=PASS_CLEAN)
-        mask = self._block_mask(session, chunk, items, metadata, PASS_CLEAN)
         output = self._forward(
             session,
             items=items,
             latents=self._item_latents(session, items),
             timestep=None,
-            mask=mask,
+            mask=self._block_mask(session, chunk, items, metadata, PASS_CLEAN, reuse),
             step_index=0,
+            reuse=reuse,
+            kv_only=True,
         )
         slot = ring_slot_for_step(
             chunk.step,

@@ -9,6 +9,7 @@ from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
@@ -17,7 +18,6 @@ from sglang.srt.models.qwen3_vl_moe import (
     Qwen3MoeLLMModel,
     Qwen3VLMoeForConditionalGeneration,
 )
-from sglang.srt.utils import add_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +58,9 @@ class InternS1ProTextAttention(Qwen3MoeAttention):
             base=rope_theta,
             rope_scaling=rope_scaling,
         )
-        self.compatible_with_fused_kv_buffer = False
         self.use_fused_qk_norm_rope = False
-        self._used_fused_qk_norm_rope_last_call = False
+        # The parent built self.attn with its own RoPE; this model never fused the K/V store.
+        self.attn.set_rope(self.rotary_emb, allow_fused_kv_store=False)
 
     def forward_prepare_npu(
         self,
@@ -126,6 +126,7 @@ class InternS1ProTextDecoderLayer(Qwen3MoeDecoderLayer):
                 layer_id=layer_id,
                 custom_routing_function=self._custom_routing_function,
             )
+            self.mlp.topk.bind_runner_backend(self.mlp.experts.runner_backend)
 
     @staticmethod
     @functools.lru_cache

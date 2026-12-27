@@ -17,6 +17,8 @@ from typing import Literal, Optional
 
 import torch
 
+from sglang.kernels.ops.moe.eplb_map_record import eplb_map_and_record
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.runtime_context import get_exec
 
@@ -37,15 +39,20 @@ class ExpertLocationDispatchInfo:
     # logical expert several times. With one, each rank dispatches only its own
     # tokens and is free to disagree.
     rank_invariant: bool = False
+    # This layer's MegaGate int32 (physical map, replica count); None casts per call.
+    mega_gate_maps: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 
     @classmethod
-    def init_new(cls, layer_id: int):
+    def init_new(cls, layer_id: int, *, is_draft: bool = False):
+        if is_draft:
+            return None
         ep_dispatch_algorithm = get_exec().moe.ep_dispatch_algorithm
-        expert_location_metadata = get_global_expert_location_metadata()
-        assert expert_location_metadata is not None
-
         if ep_dispatch_algorithm is None:
             return None
+        expert_location_metadata = get_global_expert_location_metadata()
+        assert expert_location_metadata is not None, (
+            "Expert dispatch requires placement metadata"
+        )
 
         return cls(
             ep_dispatch_algorithm=ep_dispatch_algorithm,
@@ -65,6 +72,17 @@ class ExpertLocationDispatchInfo:
                 layer_id, :
             ],
             num_physical_experts=expert_location_metadata.num_physical_experts,
+            mega_gate_maps=(
+                tuple(
+                    m[layer_id]
+                    for m in expert_location_metadata.mega_gate_maps(
+                        ep_dispatch_algorithm
+                    )
+                )
+                if envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()
+                and ep_dispatch_algorithm in ("static", "dynamic")
+                else None
+            ),
         )
 
 
@@ -78,6 +96,28 @@ def transform_select_experts_inputs(
         if correction_bias is not None:
             correction_bias = torch.zeros_like(correction_bias)
     return router_logits, correction_bias
+
+
+def solve_lplb_prob(
+    topk_ids: torch.Tensor,
+    info: Optional[ExpertLocationDispatchInfo],
+    layer_id: Optional[int],
+) -> Optional[torch.Tensor]:
+    """Run this layer's LPLB solver for ``topk_ids``, if LP dispatch is active.
+
+    The solver contains an EP all-reduce, so it must run outside any compiled
+    region and every EP rank must call it on every forward (including ranks with
+    an empty ``topk_ids``).  Callers pass the routed ids, without fused shared
+    expert columns.
+    """
+    if info is None or info.ep_dispatch_algorithm != "lp":
+        return None
+    from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
+
+    lplb_solver = get_global_lplb_solver(layer_id)
+    if lplb_solver is None:
+        return None
+    return lplb_solver.solve(topk_ids)
 
 
 def topk_ids_logical_to_physical(
@@ -100,6 +140,20 @@ def topk_ids_logical_to_physical(
             )
         return _topk_ids_logical_to_physical_probability(topk_ids, info, log2phy_prob)
     raise NotImplementedError(f"Unknown algorithm {info.ep_dispatch_algorithm}")
+
+
+def topk_ids_logical_to_physical_and_record(
+    topk_ids: torch.Tensor,
+    info: Optional[ExpertLocationDispatchInfo],
+    load_buffer: torch.Tensor,
+    num_token_non_padded: Optional[torch.Tensor],
+) -> Optional[torch.Tensor]:
+    if info is not None and info.ep_dispatch_algorithm != "static":
+        return None
+    dispatch = (
+        info.partial_logical_to_rank_dispatch_physical_map if info is not None else None
+    )
+    return eplb_map_and_record(topk_ids, dispatch, load_buffer, num_token_non_padded)
 
 
 def _topk_ids_logical_to_physical_static(
@@ -158,17 +212,13 @@ def _topk_ids_logical_to_physical_probability(
     info: ExpertLocationDispatchInfo,
     log2phy_prob: torch.Tensor,
 ) -> torch.Tensor:
-    """Select physical experts via the JIT-compiled CUDA dispatch kernel.
+    """Select physical experts via the platform's fused dispatch kernel.
 
-    Raises if ``topk_ids`` isn't on CUDA — the LP path requires the fused
-    kernel and there is no torch reference fallback at runtime.
+    CUDA runs the JIT kernel; Ascend NPU runs the Triton-Ascend port. There is
+    no torch-reference fallback at runtime on either platform.
     """
-    if not topk_ids.is_cuda:
-        raise RuntimeError(
-            f"LP dispatch requires CUDA tensors; got topk_ids on {topk_ids.device}."
-        )
-    from sglang.kernels.ops.lplb import cuda_solver
+    from sglang.srt.eplb.lplb_backend import get_lplb_backend
 
-    return cuda_solver.dispatch_probability(
+    return get_lplb_backend().dispatch_probability(
         topk_ids, log2phy_prob, info.partial_logical_to_all_physical_map
     )

@@ -17,9 +17,31 @@ from __future__ import annotations
 import base64
 import json
 import zlib
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, Optional, Set, Tuple
 
 CUSTOM_TOOL_INPUT_KEY = "input"
+
+
+def tool_search_output_tools(item: dict) -> list[dict]:
+    """Read the tool list before merging a client-side search result."""
+    tools = item.get("tools")
+    if not isinstance(tools, list) or not all(
+        isinstance(tool, dict)
+        and tool.get("type") in ("function", "namespace", "custom")
+        and isinstance(tool.get("name"), str)
+        and tool["name"]
+        for tool in tools
+    ):
+        raise ValueError(
+            "tool_search_output tools must be a list of function, namespace "
+            "or custom tools, each with a name"
+        )
+    return tools
+
+
+def response_tool_name(name, names):
+    return names.get(name, {"name": name})
+
 
 _SIMPLE_ESCAPES = {
     '"': '"',
@@ -70,6 +92,27 @@ def custom_tool_description(
 
 def custom_tool_names(tools: Any) -> Set[str]:
     return {tool.name for tool in tools or [] if tool.type == "custom" and tool.name}
+
+
+def namespace_functions(tool: Any) -> Iterator[Dict[str, Any]]:
+    """Unwrap the flat and OpenAI-wrapped members accepted by Muse's template."""
+    for member in tool.tools or []:
+        if member.get("type", "function") != "function":
+            continue
+        function = member.get("function", member)
+        if isinstance(function, dict) and function.get("name"):
+            yield function
+
+
+def namespace_function_names(tools: Any) -> Dict[str, Tuple[str, str]]:
+    """Map each namespace member's call name ``<namespace>.<function>`` to
+    ``(namespace, function)``."""
+    return {
+        f"{tool.name}.{member['name']}": (tool.name, member["name"])
+        for tool in tools or []
+        if tool.type == "namespace" and tool.name
+        for member in namespace_functions(tool)
+    }
 
 
 def encode_custom_tool_input(payload: str) -> str:

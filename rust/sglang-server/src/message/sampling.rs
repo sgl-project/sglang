@@ -9,12 +9,14 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::types::OneOrMany;
-use crate::utils::{error::Error, regex::RegexPattern};
+use crate::utils::{error::Error, python_float_repr, regex::RegexPattern};
 
 /// `_SAMPLING_EPS` — temperatures in `[0, eps)` mean greedy decoding.
 const SAMPLING_EPS: f64 = 1e-6;
 /// `TOP_K_ALL = 1 << 30` — `top_k` sentinel for "consider the whole vocabulary".
 const TOP_K_ALL: i64 = 1 << 30;
+/// A larger bias, divided by a temperature >= `SAMPLING_EPS`, overflows f32 and NaNs the softmax.
+const LOGIT_BIAS_ABS_MAX: f64 = 1e30;
 /// Most stop STRINGS accepted per request. The scheduler scans the decoded text
 /// once per stop per decode step, so this is a per-step multiplier: 50k stops
 /// measured 20.4 ms/step from a 586 KB body.
@@ -217,12 +219,17 @@ pub struct SamplingParams {
         deserialize_with = "bool_false::deserialize"
     )]
     pub no_stop_trim: bool,
+    #[serde(
+        default = "bool_false::default",
+        deserialize_with = "bool_false::deserialize"
+    )]
+    pub ignore_stop_in_reasoning: bool,
     #[serde(default)]
     pub stream_interval: Option<i64>,
 
     // Logit processing and reproducibility.
     /// Token id (as a string key, matching Python) → bias. Keys are vocab-bounded
-    /// by [`verify`](Self::verify).
+    /// and values magnitude-bounded by [`verify`](Self::verify).
     #[serde(default)]
     pub logit_bias: Option<BTreeMap<String, f64>>,
     #[serde(default)]
@@ -233,6 +240,11 @@ pub struct SamplingParams {
     pub custom_params: Option<BTreeMap<String, CustomParamValue>>,
     #[serde(default)]
     pub watermark: Option<WatermarkRequestConfig>,
+    #[serde(
+        default = "bool_false::default",
+        deserialize_with = "bool_false::deserialize"
+    )]
+    pub stop_token_ids_only: bool,
 
     // Normalized internal fields.
     //
@@ -293,8 +305,10 @@ impl Default for SamplingParams {
             skip_special_tokens: bool_true::default(),
             spaces_between_special_tokens: bool_true::default(),
             no_stop_trim: bool_false::default(),
+            ignore_stop_in_reasoning: bool_false::default(),
             custom_params: None,
             watermark: None,
+            stop_token_ids_only: bool_false::default(),
             stream_interval: None,
             logit_bias: None,
             sampling_seed: None,
@@ -308,7 +322,24 @@ impl Default for SamplingParams {
     }
 }
 
+/// 2**64 / golden ratio: a request's samples get seeds far from each other and from
+/// the small seeds clients pick by hand.
+const SAMPLE_SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
+
 impl SamplingParams {
+    /// These params for sample `sample_index` of the request's `n` samples.
+    /// Sample 0 keeps the request's seed, so `n == 1` is unchanged; the others get
+    /// seeds of their own, or `n` samples sharing a seed and prompt would be `n`
+    /// copies. Python's `SamplingParams.for_sample` derives the same seeds.
+    pub fn for_sample(&self, sample_index: usize) -> Self {
+        let mut params = self.clone();
+        params.sampling_seed = self.sampling_seed.map(|seed| {
+            (seed as u64).wrapping_add((sample_index as u64).wrapping_mul(SAMPLE_SEED_STRIDE))
+                as i64
+        });
+        params
+    }
+
     /// `__post_init__` → `normalize` → `verify`, the order
     /// `TokenizerManager._create_tokenized_object` runs them in. `Err` is a
     /// request-local 400. `skip_tokenizer_init` stands in for Python's
@@ -317,6 +348,19 @@ impl SamplingParams {
         self.post_init();
         self.normalize_stops(skip_tokenizer_init)?;
         self.verify(vocab_size)
+    }
+
+    /// `temperature` and `top_k` as the scheduler samples with them, which
+    /// [`normalize`](Self::normalize) settles: a greedy temperature samples at
+    /// 1.0 from the top token, and `top_k = -1` is the whole vocabulary.
+    pub fn sampled_temperature_top_k(&self) -> (f64, i64) {
+        if (0.0..SAMPLING_EPS).contains(&self.temperature) {
+            (1.0, 1)
+        } else if self.top_k == -1 {
+            (self.temperature, TOP_K_ALL)
+        } else {
+            (self.temperature, self.top_k)
+        }
     }
 
     /// Python `__post_init__` (minus the null-to-default coercions, which the
@@ -337,14 +381,7 @@ impl SamplingParams {
         if self.stop_token_ids.as_ref().is_some_and(|v| v.is_empty()) {
             self.stop_token_ids = None;
         }
-        if (0.0..SAMPLING_EPS).contains(&self.temperature) {
-            // Greedy: temperature ~0 → temperature=1.0, top_k=1.
-            self.temperature = 1.0;
-            self.top_k = 1;
-        }
-        if self.top_k == -1 {
-            self.top_k = TOP_K_ALL; // -1 disables top_k → whole vocabulary
-        }
+        (self.temperature, self.top_k) = self.sampled_temperature_top_k();
         for constraint in [
             &mut self.json_schema,
             &mut self.regex,
@@ -497,7 +534,7 @@ impl SamplingParams {
         // *range* check needs the vocab size (`None` = unknown, skip it); the key
         // format is checked either way, since `int(key)` runs regardless.
         if let Some(logit_bias) = &self.logit_bias {
-            for key in logit_bias.keys() {
+            for (key, &bias) in logit_bias {
                 let token_id: u64 = key
                     .parse()
                     .map_err(|_| bad(format!("logit_bias keys must be token ids, got {key:?}")))?;
@@ -505,6 +542,13 @@ impl SamplingParams {
                     return Err(bad(format!(
                         "logit_bias must have keys in [0, {}], got {token_id}",
                         vocab_size - 1
+                    )));
+                }
+                if !bias.is_finite() || bias.abs() > LOGIT_BIAS_ABS_MAX {
+                    return Err(bad(format!(
+                        "logit_bias values must be finite numbers with magnitude <= \
+                         {LOGIT_BIAS_ABS_MAX:?}, got {} for token {key}.",
+                        python_float_repr(bias)
                     )));
                 }
             }
@@ -539,6 +583,22 @@ impl SamplingParams {
                         vocab_size
                     )));
                 }
+            }
+        }
+        if self.stop_token_ids_only {
+            if self.ignore_eos {
+                return Err(bad(
+                    "stop_token_ids_only cannot be combined with ignore_eos=True".into(),
+                ));
+            }
+            if self
+                .stop_token_ids
+                .as_ref()
+                .is_none_or(|ids| ids.is_empty())
+            {
+                return Err(bad(
+                    "stop_token_ids_only requires a non-empty stop_token_ids".into(),
+                ));
             }
         }
         // Grammars are mutually exclusive.
@@ -633,6 +693,15 @@ mod tests {
 
     fn get(v: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
         v.get(key).cloned()
+    }
+
+    /// Python's `TestForSample` checks the same seeds.
+    #[test]
+    fn seeds_for_samples_match_python() {
+        let sp = norm(r#"{"sampling_seed": 42}"#);
+        assert_eq!(sp.for_sample(0).sampling_seed, Some(42));
+        assert_eq!(sp.for_sample(1).sampling_seed, Some(-7046029254386353089));
+        assert_eq!(sp.for_sample(2).sampling_seed, Some(4354685564936845396));
     }
 
     #[test]
@@ -745,11 +814,13 @@ mod tests {
         "skip_special_tokens",
         "spaces_between_special_tokens",
         "no_stop_trim",
+        "ignore_stop_in_reasoning",
         "stream_interval",
         "logit_bias",
         "sampling_seed",
         "custom_params",
         "watermark",
+        "stop_token_ids_only",
         "stop_strs",
         "stop_regex_strs",
         "stop_str_max_len",
@@ -788,6 +859,7 @@ mod tests {
             skip_special_tokens: false,
             spaces_between_special_tokens: false,
             no_stop_trim: true,
+            ignore_stop_in_reasoning: true,
             stream_interval: Some(30),
             sampling_seed: Some(31),
             ..Default::default()
@@ -823,6 +895,7 @@ mod tests {
         assert_eq!(arr[at("ignore_eos")].as_bool(), Some(true));
         assert_eq!(arr[at("skip_special_tokens")].as_bool(), Some(false));
         assert_eq!(arr[at("no_stop_trim")].as_bool(), Some(true));
+        assert_eq!(arr[at("ignore_stop_in_reasoning")].as_bool(), Some(true));
         assert_eq!(arr[at("stream_interval")].as_i64(), Some(30));
         assert_eq!(arr[at("sampling_seed")].as_i64(), Some(31));
         // Unset optionals ride as nil rather than being skipped.
@@ -1112,6 +1185,112 @@ mod tests {
         assert!(norm(r#"{"logit_bias": {"7": 1.0}}"#).logit_bias.is_some());
     }
 
+    fn with_bias(token: &str, bias: f64) -> SamplingParams {
+        SamplingParams {
+            logit_bias: Some(BTreeMap::from([(token.to_string(), bias)])),
+            ..SamplingParams::default()
+        }
+    }
+
+    /// The scheduler divides the f32 bias by a temperature as low as
+    /// `SAMPLING_EPS`; a value past 1e30, or a non-finite one, NaNs the softmax.
+    /// JSON cannot carry inf or NaN, but gRPC's `double` can.
+    #[test]
+    fn logit_bias_values_are_finite_and_at_most_1e30() {
+        for bias in [1e30, -1e30, 0.0, -100.0] {
+            with_bias("7", bias)
+                .normalize(false, TEST_VOCAB)
+                .unwrap_or_else(|e| panic!("{bias:?} is in range but was rejected: {e}"));
+        }
+        let mut wrong = Vec::new();
+        // Each value as Python's message prints it (`{bias!r}`).
+        for (bias, repr) in [
+            (1e30_f64.next_up(), "1.0000000000000002e+30"),
+            ((-1e30_f64).next_down(), "-1.0000000000000002e+30"),
+            (1e31, "1e+31"),
+            (-1e31, "-1e+31"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (-f64::MAX, "-1.7976931348623157e+308"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "-inf"),
+            (f64::NAN, "nan"),
+            (-f64::NAN, "nan"),
+        ] {
+            let want = format!(
+                "logit_bias values must be finite numbers with magnitude <= 1e30, \
+                 got {repr} for token 0."
+            );
+            match with_bias("0", bias).normalize(false, TEST_VOCAB) {
+                Err(err) if err.to_string().contains(&want) => {}
+                got => wrong.push(format!("{repr}: {:?}", got.map_err(|e| e.to_string()))),
+            }
+        }
+        assert!(wrong.is_empty(), "want Python's message: {wrong:#?}");
+        // Python checks each entry's key before its value, so a bad key wins.
+        let err = with_bias("1000", f64::INFINITY).normalize(false, 1000);
+        assert!(err.unwrap_err().to_string().contains("must have keys in"));
+        let err = with_bias("abc", f64::NAN).normalize(false, 1000);
+        assert!(err.unwrap_err().to_string().contains("must be token ids"));
+    }
+
+    /// What native `/generate` JSON delivers here (body as axum's `Json<Value>`
+    /// parses it, then the wire params): a literal past f64 range or a non-number
+    /// fails to parse, while an integer too big for u64 parses as a finite f64.
+    #[test]
+    fn logit_bias_json_values_reach_verify_only_when_finite() {
+        use sglang_api_types::api::v1 as api;
+
+        fn native(json: &str) -> Result<SamplingParams, String> {
+            let body: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+            let wire: api::SamplingParams =
+                serde_json::from_value(body).map_err(|e| e.to_string())?;
+            SamplingParams::try_from(wire)
+        }
+
+        let past_f64 = format!(r#"{{"logit_bias": {{"0": 1{}}}}}"#, "0".repeat(400));
+        for json in [
+            r#"{"logit_bias": {"0": 1e309}}"#,
+            r#"{"logit_bias": {"0": -1e309}}"#,
+            &past_f64,
+        ] {
+            let err = native(json).expect_err("must not parse");
+            assert!(err.contains("number out of range"), "{json}: {err}");
+        }
+        for json in [
+            r#"{"logit_bias": {"0": "1.0"}}"#,
+            r#"{"logit_bias": {"0": "Infinity"}}"#,
+            r#"{"logit_bias": {"0": true}}"#,
+            r#"{"logit_bias": {"0": null}}"#,
+            r#"{"logit_bias": {"0": [1.0]}}"#,
+        ] {
+            let err = native(json).expect_err("must not parse");
+            assert!(err.contains("invalid type"), "{json}: {err}");
+        }
+
+        let mut at_max = native(r#"{"logit_bias": {"0": 1000000000000000000000000000000}}"#)
+            .expect("10^30 parses");
+        at_max
+            .normalize(false, TEST_VOCAB)
+            .expect("10^30 rounds to 1e30");
+
+        let err = native(r#"{"logit_bias": {"0": 1e31}}"#)
+            .unwrap()
+            .normalize(false, TEST_VOCAB)
+            .unwrap_err();
+        assert!(err.to_string().contains("got 1e+31 for token 0."), "{err}");
+
+        let mut sp = native(r#"{"logit_bias": {"0": 1000000000000000000000000000000000000000}}"#)
+            .expect("an integer past u64 parses as f64");
+        assert_eq!(sp.logit_bias.as_ref().unwrap()["0"], 1e39);
+        let Err(err) = sp.normalize(false, TEST_VOCAB) else {
+            panic!("1e39 is out of range but was accepted");
+        };
+        // orjson reads an integer past 64 bits as a float, so Python's message
+        // prints this one the same way. No orjson int reaches the message:
+        // 64 bits bound them all well under the 1e30 limit.
+        assert!(err.to_string().contains("got 1e+39 for token 0."), "{err}");
+    }
+
     /// Both `stop_regex` caps, neither of which had a test: deleting either `if`
     /// left the suite green. The count cap bounds per-step recompilation (Python's
     /// `re` cache is 512 entries); the length cap bounds compile time (a 1 MB
@@ -1148,5 +1327,26 @@ mod tests {
         let json = serde_json::json!({ "stop": stops }).to_string();
         let err = norm_err(&json).to_string();
         assert!(err.contains("at most"), "{err}");
+    }
+
+    #[test]
+    fn stop_token_ids_only_validation() {
+        let err = norm_err(r#"{"stop_token_ids_only": true}"#).to_string();
+        assert!(err.contains("stop_token_ids_only"), "{err}");
+
+        let err = norm_err(r#"{"stop_token_ids_only": true, "stop_token_ids": []}"#).to_string();
+        assert!(err.contains("stop_token_ids_only"), "{err}");
+
+        let err = norm_err(
+            r#"{"stop_token_ids_only": true, "stop_token_ids": [99], "ignore_eos": true}"#,
+        )
+        .to_string();
+        assert!(err.contains("ignore_eos"), "{err}");
+
+        let mut ok: SamplingParams =
+            serde_json::from_str(r#"{"stop_token_ids_only": true, "stop_token_ids": [99]}"#)
+                .unwrap();
+        assert!(ok.normalize(false, TEST_VOCAB).is_ok());
+        assert!(ok.stop_token_ids_only);
     }
 }

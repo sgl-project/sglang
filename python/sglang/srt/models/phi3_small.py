@@ -17,6 +17,8 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
     ParallelLMHead,
@@ -25,17 +27,17 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import add_prefix, make_pp_layers
+from sglang.srt.utils import get_compiler_backend
 
 
-@torch.jit.script
 def quick_gelu(x):
     return x * torch.sigmoid(1.702 * x)
 
 
-@torch.jit.script
+@torch.compile(dynamic=True, backend=get_compiler_backend())
 def gegelu(input, limit: Optional[float] = None):
-    a_gelu, a_linear = input[..., ::2], input[..., 1::2]
+    # Flatten the interleaved pairs to keep compiled indexing one-dimensional.
+    a_gelu, a_linear = input.reshape(-1, 2).unbind(-1)
     if limit is not None:
         a_gelu = torch.where(
             torch.isinf(a_gelu), a_gelu, a_gelu.clamp(min=None, max=limit)
@@ -46,7 +48,7 @@ def gegelu(input, limit: Optional[float] = None):
             a_linear.clamp(min=-limit, max=limit),
         )
     out_gelu = quick_gelu(a_gelu)
-    return out_gelu * (a_linear + 1)
+    return (out_gelu * (a_linear + 1)).view(*input.shape[:-1], input.shape[-1] // 2)
 
 
 class Phi3SmallMLP(nn.Module):
@@ -177,23 +179,6 @@ class Phi3SmallSelfAttention(nn.Module):
         self.blocksparse_block_size = config.blocksparse_block_size
         self.blocksparse_num_local_blocks = config.blocksparse_num_local_blocks
         self.blocksparse_vert_stride = config.blocksparse_vert_stride
-
-        use_dense_attn = (
-            getattr(self.config, "dense_attention_every_n_layers", None)
-            and (self.layer_id + 1) % self.config.dense_attention_every_n_layers == 0
-        )
-
-        bs_params = None
-        if not use_dense_attn:
-            bs_params = {
-                "max_seqlen": self.max_position_embeddings,
-                "num_heads": self.num_heads_per_partition,
-                "num_kv_heads": self.num_kv_heads_per_partion,
-                "block_size": self.sparse_block_size,
-                "local_blocks": self.local_blocks,
-                "vert_stride": self.vert_stride,
-                "homo_head": self.homo_heads,
-            }
 
         self.attn = RadixAttention(
             self.num_heads_per_partition,

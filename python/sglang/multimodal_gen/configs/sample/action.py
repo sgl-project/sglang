@@ -2,16 +2,17 @@
 
 import argparse
 import dataclasses
+import math
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.sampling_params import (
-    DataType,
     SamplingParams,
     _sanitize_filename,
 )
-from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.utils.argparse import StoreBoolean
 
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 class ActionSamplingParams:
     """Sampling parameters for policies that generate continuous actions."""
 
+    supports_action_sessions: ClassVar[bool] = False
     data_type: DataType = DataType.ACTION
     task_type: ModelTaskType = ModelTaskType.VLA_ACTION
     request_id: str | None = field(default=None, metadata={"batch_sig_exclude": True})
@@ -30,9 +32,16 @@ class ActionSamplingParams:
         default="", metadata={"batch_sig_exclude": True}
     )
     num_outputs_per_prompt: int = 1
+    allow_dynamic_batching: bool | None = field(
+        default=None, metadata={"batch_sig_exclude": True}
+    )
     seed: int | list[int] = field(default=42, metadata={"batch_sig_exclude": True})
     generator_device: str | None = None
     num_inference_steps: int = 10
+    # Latency budget from scheduler arrival; used by segmented action scheduling.
+    deadline_ms: float | None = field(
+        default=None, metadata={"batch_sig_exclude": True}
+    )
 
     output_path: str | None = field(default=None, metadata={"batch_sig_exclude": True})
     output_file_name: str | None = field(
@@ -62,16 +71,26 @@ class ActionSamplingParams:
         self.data_type = DataType.ACTION
         self._validate()
 
-        env_steps = os.environ.get("SGLANG_TEST_NUM_INFERENCE_STEPS")
+        env_steps = envs.SGLANG_TEST_NUM_INFERENCE_STEPS
         if env_steps is not None and self.num_inference_steps is not None:
-            self.num_inference_steps = int(env_steps)
+            self.num_inference_steps = env_steps
 
     build_request_extra = SamplingParams.build_request_extra
+    request_task = SamplingParams.request_task
 
     def apply_request_extra(self, req: Any) -> None:
         req.extra.update(self.build_request_extra())
+        if self.supports_action_sessions:
+            session_id = req.extra["vla"]["observation"].get("session_id")
+            if session_id is not None:
+                req.realtime_session_id = f"action/{session_id}"
+                req.extra["action_session"] = True
 
     def _validate(self):
+        if self.allow_dynamic_batching is not None and not isinstance(
+            self.allow_dynamic_batching, bool
+        ):
+            raise ValueError("allow_dynamic_batching must be a boolean")
         if (
             not isinstance(self.num_outputs_per_prompt, int)
             or self.num_outputs_per_prompt <= 0
@@ -105,6 +124,16 @@ class ActionSamplingParams:
             raise ValueError(
                 "num_inference_steps must be a positive int, "
                 f"got {self.num_inference_steps!r}"
+            )
+
+        if self.deadline_ms is not None and (
+            isinstance(self.deadline_ms, bool)
+            or not isinstance(self.deadline_ms, (int, float))
+            or not math.isfinite(self.deadline_ms)
+            or self.deadline_ms <= 0
+        ):
+            raise ValueError(
+                f"deadline_ms must be a positive number, got {self.deadline_ms!r}"
             )
 
         if self.generator_device not in (None, "cuda", "musa", "cpu"):
@@ -262,9 +291,3 @@ class ActionSamplingParams:
         if isinstance(cli_args.get("seed"), list) and len(cli_args["seed"]) == 1:
             cli_args["seed"] = cli_args["seed"][0]
         return cli_args
-
-    def output_size_str(self) -> str:
-        return "action"
-
-    def seconds(self) -> float:
-        return 0.0

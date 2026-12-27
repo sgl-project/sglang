@@ -13,28 +13,24 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.diffusion import (
-    mount_helios_gated_residual,
-    unmount_helios_gated_residual,
-)
-from sglang.multimodal_gen.configs.sample.sampling_params import (
-    quality_allows,
-)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
+from sglang.multimodal_gen.runtime.observability.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     get_or_create_request_scheduler,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+    toggle_quality_fusions,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
-from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 
 logger = init_logger(__name__)
 
@@ -110,27 +106,14 @@ class HeliosChunkedDenoisingStage(PipelineStage):
         super().__init__()
         self.transformer = transformer
         self.scheduler = scheduler
-        self._quality_fusions_mounted = False
+        self._mounted_quality = "exact"
 
     def _maybe_toggle_quality_fusions(self, batch: Req) -> None:
-        # The gated-residual fusion rounds the FP32 gate and update to BF16
-        # before multiplying, which moves a rounding without lowering the
-        # reference's own operand precision: tier "lossless". The "exact"
-        # default keeps the reference FP32-multiply form bit-for-bit.
         quality = getattr(batch.sampling_params, "quality", "lossless")
-        want = quality_allows(quality, "lossless")
-        if want == self._quality_fusions_mounted:
+        if quality == self._mounted_quality:
             return
-        self._quality_fusions_mounted = want
-        if self.transformer is None:
-            return
-        if want:
-            if mount_helios_gated_residual(self.transformer):
-                logger.debug(
-                    "Mounted Helios per-token gated residual for quality=%s", quality
-                )
-        else:
-            unmount_helios_gated_residual(self.transformer)
+        toggle_quality_fusions([self.transformer], quality)
+        self._mounted_quality = quality
 
     @property
     def role_affinity(self) -> RoleType:
@@ -304,7 +287,6 @@ class HeliosChunkedDenoisingStage(PipelineStage):
         use_zero_init=True,
         zero_steps=1,
         batch=None,
-        server_args=None,
         global_step_offset=0,
         scheduler=None,
     ):
@@ -579,10 +561,10 @@ class HeliosChunkedDenoisingStage(PipelineStage):
             dtype=torch.float32,
         )
 
-        # Build frame indices
+        # Build frame indices on the device: every forward embeds them four times
         if keep_first_frame:
             indices = torch.arange(
-                0, sum([1, *history_sizes, num_latent_frames_per_chunk])
+                0, sum([1, *history_sizes, num_latent_frames_per_chunk]), device=device
             )
             (
                 indices_prefix,
@@ -596,7 +578,7 @@ class HeliosChunkedDenoisingStage(PipelineStage):
             )
         else:
             indices = torch.arange(
-                0, sum([*history_sizes, num_latent_frames_per_chunk])
+                0, sum([*history_sizes, num_latent_frames_per_chunk]), device=device
             )
             (
                 indices_latents_history_long,
@@ -718,7 +700,6 @@ class HeliosChunkedDenoisingStage(PipelineStage):
                     use_zero_init=True,
                     zero_steps=zero_steps,
                     batch=batch,
-                    server_args=server_args,
                     global_step_offset=global_step_offset,
                     scheduler=scheduler,
                 )
@@ -770,9 +751,5 @@ class HeliosChunkedDenoisingStage(PipelineStage):
         # separately to avoid temporal artifacts at chunk boundaries.
         batch.latent_chunks = chunk_latents_list
         batch.latents = history_latents[:, :, -total_generated_latent_frames:]
-        batch.record_stage_iterations(
-            global_step_offset,
-            global_step_offset if is_enable_stage2 else None,
-        )
 
         return batch

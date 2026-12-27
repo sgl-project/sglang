@@ -1,8 +1,7 @@
 """Runtime glue for the unified_kv backend.
 
 Builds unified_kv-style flat ``kv_indices`` / ``kv_indptr`` from SGLang's already-computed
-DSV4 metadata, scatters SWA K into the ``unified_kv`` ring, and dispatches the
-vendored paged decode/prefill kernels.
+DSV4 metadata and dispatches the vendored paged decode/prefill kernels.
 
 unified_kv[L] layout (page_size 1, row-major):
   - rows ``[0, swa_pages)``    = SWA ring (``state_slot * win + pos % win``);
@@ -51,174 +50,6 @@ from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.paged_prefill import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-# ---------------------------------------------------------------------------
-# SWA ring scatter
-# ---------------------------------------------------------------------------
-@triton.jit
-def _swa_scatter_kernel(
-    kv_ptr,  # [T, D] bf16
-    state_slot_ptr,  # [T] int
-    positions_ptr,  # [T] int
-    final_pos_ptr,  # [T] int
-    unified_ptr,  # [pages, D] bf16
-    n_rows,
-    ring_stride,  # SWA ring per-slot stride
-    win: tl.constexpr,
-    D: tl.constexpr,
-    HAS_FINAL: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    row = tl.program_id(0)
-    if row >= n_rows:
-        return
-    pos = tl.load(positions_ptr + row)
-    if HAS_FINAL:
-        fp = tl.load(final_pos_ptr + row)
-        if pos <= fp - win:
-            return
-    s = tl.load(state_slot_ptr + row)
-    loc = s * ring_stride + (pos % ring_stride)
-    offs = tl.arange(0, BLOCK_D)
-    mask = offs < D
-    vals = tl.load(kv_ptr + row * D + offs, mask=mask, other=0.0)
-    tl.store(unified_ptr + loc * D + offs, vals, mask=mask)
-
-
-def store_swa_into_unified(
-    *,
-    kv: torch.Tensor,  # [T, head_dim] bf16, or [T, nope_row_bytes] packed fp8
-    state_slot: torch.Tensor,  # [T] int
-    positions: torch.Tensor,  # [T] int
-    unified_kv: torch.Tensor,  # [pages, ...] same dtype and row width as kv
-    win: int,  # SWA attention window length
-    ring_stride: int,  # SWA ring stride
-    final_pos: Optional[torch.Tensor] = None,  # [T] req's last position
-    kv_rope: Optional[torch.Tensor] = None,  # [T, rope_dim] bf16, fp8 layout only
-    unified_kv_rope: Optional[torch.Tensor] = None,  # [pages, rope_dim] bf16
-) -> None:
-    """Scatter SWA K into ring row ``state_slot * ring_stride + pos % ring_stride``.
-
-    Under the fp8 layout the latent is split over two pools, so ``kv`` carries the
-    already-packed nope row (DSV4_FP8_NOPE_ROW_BYTES wide: values + E8M0 scales +
-    pad; nothing is quantized here) and ``kv_rope`` the bf16 rope half. That width
-    is a byte count that happens to equal the bf16 head_dim in elements -- the two
-    are not the same thing. The scatter itself takes the row width off the tensor;
-    only the pair check reads the constant.
-
-    Both scatters recompute the row index from the same ``state_slot`` /
-    ``positions``, so the two pools stay in lockstep with each other and with the
-    bf16 layout. What a caller can still get wrong is passing two pools that aren't
-    a pair, so the pair goes through ``check_two_pool_pair`` before the first launch
-    -- shared with the fused store, which has the same coupling.
-    """
-    n_rows = kv.shape[0]
-    if n_rows == 0:
-        return
-
-    has_final = final_pos is not None
-    fp_arg = final_pos if has_final else positions
-    assert kv.is_contiguous() and kv.dtype == unified_kv.dtype
-    assert state_slot.is_contiguous() and positions.is_contiguous()
-    assert fp_arg.is_contiguous()
-    two_pool = kv_rope is not None
-    assert two_pool == (unified_kv_rope is not None), (
-        "kv_rope and unified_kv_rope come together"
-    )
-    if two_pool:
-        assert kv_rope.is_contiguous(), (
-            f"kv_rope must be contiguous, got strides {kv_rope.stride()}"
-        )
-        assert kv_rope.shape[0] == n_rows, (
-            f"kv_rope holds {kv_rope.shape[0]} rows, kv holds {n_rows}"
-        )
-        check_two_pool_pair(
-            unified_kv,
-            unified_kv_rope,
-            rope_width=kv_rope.shape[1],
-            rope_dtype=kv_rope.dtype,
-        )
-
-    def _scatter(src: torch.Tensor, dst: torch.Tensor) -> None:
-        D = src.shape[1]
-        assert dst.shape[1] == D, f"row width {D} does not fit pool {dst.shape[1]}"
-        _swa_scatter_kernel[(n_rows,)](
-            src,
-            state_slot,
-            positions,
-            fp_arg,
-            dst,
-            n_rows,
-            ring_stride,
-            win=win,
-            D=D,
-            HAS_FINAL=has_final,
-            BLOCK_D=triton.next_power_of_2(D),
-            num_warps=8,
-        )
-
-    if kv.element_size() == 1:
-        # single-byte rows (any fp8 variant) are a pure byte move, and the E8M0
-        # scale bytes aren't floats -- uint8 avoids a triton convert for `other=`
-        assert unified_kv.is_contiguous()
-        _scatter(kv.view(torch.uint8), unified_kv.view(torch.uint8))
-    else:
-        _scatter(kv, unified_kv)
-
-    if two_pool:
-        _scatter(kv_rope, unified_kv_rope)
-
-
-@triton.jit
-def _scatter_loc_kernel(
-    kv_ptr,  # [T, D] bf16
-    loc_ptr,  # [T] int (unified row index; <0 => skip)
-    unified_ptr,  # [pages, D] bf16
-    n_rows,
-    D: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    row = tl.program_id(0)
-    if row >= n_rows:
-        return
-    loc = tl.load(loc_ptr + row).to(tl.int64)
-    if loc < 0:
-        return
-    offs = tl.arange(0, BLOCK_D)
-    mask = offs < D
-    vals = tl.load(kv_ptr + row * D + offs, mask=mask, other=0.0)
-    tl.store(unified_ptr + loc * D + offs, vals, mask=mask)
-
-
-def scatter_bf16_into_unified(
-    *,
-    kv: torch.Tensor,  # [T, head_dim] bf16 (already norm+rope'd)
-    loc: torch.Tensor,  # [T] int32/int64 unified ring row; <0 => skip
-    unified_kv: torch.Tensor,  # [pages, head_dim] bf16
-) -> None:
-    """Scatter already-norm+rope'd bf16 K into ``unified_kv[loc]`` (skip loc < 0).
-
-    Companion to ``store_swa_into_unified`` for callers that already hold the
-    precomputed ring row index (the DSpark draft: ``get_unified_swa_loc`` for the
-    draft forward, or the commit-inject layout for target-hidden injection) and
-    need per-row commit masking expressed as ``loc == -1``.
-    """
-    n_rows, D = kv.shape
-    if n_rows == 0:
-        return
-    assert kv.is_contiguous() and kv.dtype == unified_kv.dtype
-    assert loc.is_contiguous()
-    assert unified_kv.is_contiguous()
-    _scatter_loc_kernel[(n_rows,)](
-        kv,
-        loc,
-        unified_kv,
-        n_rows,
-        D=D,
-        BLOCK_D=triton.next_power_of_2(D),
-        num_warps=8,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -398,13 +229,12 @@ def _dev_key(device) -> int:
 
 def prepare_fp8_hca_persist(device, num_heads: int) -> bool:
     """Allocate this device's persistent-decode workspace (~64 MiB) when the
-    switch is on and the kernel can serve this rank. Call outside capture,
+    kernel can serve this rank. Call outside capture,
     before warmup; idempotent. One workspace per device is enough because
     every decode layer runs on the forward's compute stream in order."""
-    from sglang.srt.environ import envs
     from sglang.srt.utils import is_gfx95_supported
 
-    if not envs.SGLANG_DSV4_FP8_HCA_PERSIST.get() or num_heads != HCA_PS_HEADS:
+    if num_heads != HCA_PS_HEADS:
         return False
     if not is_gfx95_supported():
         return False
@@ -438,7 +268,6 @@ def fp8_hca_persist_wanted(
         and v_head_dim == 512
         and max_seqlen_q == 1
         and per_token
-        and envs.SGLANG_DSV4_FP8_HCA_PERSIST.get()
         and envs.SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS.get() <= T <= HCA_PS_MAX_ROWS
     ):
         return False
@@ -487,14 +316,12 @@ _FLYDSL_V4_DECODE_SOURCES = ("auto", "aiter", "intree")
 def _flydsl_v4_decode():
     """The FlyDSL v4 nm decode API (ROCm/aiter#5882) or None (asm kernel).
 
-    SGLANG_DSV4_FLYDSL_DECODE=0 forces None. SGLANG_DSV4_FLYDSL_DECODE_SOURCE:
+    SGLANG_DSV4_FLYDSL_DECODE_SOURCE:
     auto (default) takes aiter.ops.flydsl when the installed aiter ships it, else
     sglang's in-tree copy (flydsl_v4nm); aiter / intree take only that one.
     """
     from sglang.srt.environ import envs
 
-    if not envs.SGLANG_DSV4_FLYDSL_DECODE.get():
-        return None
     source = envs.SGLANG_DSV4_FLYDSL_DECODE_SOURCE.get()
     if source not in _FLYDSL_V4_DECODE_SOURCES:
         raise ValueError(
@@ -588,11 +415,9 @@ def decode_fp8_2buff(
     """Decode over the two-pool fp8 unified_kv, through aiter's FlyDSL v4 nm
     decode (split merge in the same launch) where available, else the asm kernel.
 
-    On the asm kernel, with ``SGLANG_DSV4_FP8_HCA_PERSIST`` the HCA stream
-    (H128, one q row per sequence) takes the persistent kernel, and with
-    ``SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL`` plus ``kv_len_hint`` (the longest
-    KV a row of this stream can see, fixed per server) the split count comes
-    from aiter's latency model with a constant ``split_indptr``.
+    On gfx950 the HCA stream can use persistent asm for 128 heads and one
+    query per sequence. Otherwise, when available, the server's KV length
+    hint selects a constant split plan from AITER's latency model.
 
     Q arrives in the same packed form as the pool rows (nope fp8 + duplicated
     e8m0 tile scales) with its rope half beside it in bf16, which is why this
@@ -675,12 +500,9 @@ def decode_fp8_2buff(
             )
         split_indptr = None
         if num_kv_splits is None and kv_len_hint is not None:
-            from sglang.srt.environ import envs
-
-            if envs.SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL.get():
-                plan = fp8_decode_split_plan(n_seq, H, kv_len_hint, q.device)
-                if plan is not None:
-                    num_kv_splits, split_indptr = plan
+            plan = fp8_decode_split_plan(n_seq, H, kv_len_hint, q.device)
+            if plan is not None:
+                num_kv_splits, split_indptr = plan
         # Left None, the wrapper's occupancy heuristic picks it, folds the
         # cross-split merge back into `out`, and leaves the final bf16 there
         # whether or not it split. Pinning it to 1 costs 6.9x at bs=1 kv=2048.
@@ -864,11 +686,14 @@ def _prefill_lengths_kernel(
     positions_ptr,  # [T] int
     chunk_start_ptr,  # [T] int
     page_idx_ptr,  # [T, Wc] int (front-packed, -1 padded)
+    topk_len_ptr,  # [T] int, compressed slot count when the tail is filled later
     prefix_len_ptr,  # [T] int32 out
     extend_len_ptr,  # [T] int32 out
+    prefix_swa_len_ptr,  # [T] int32 out, written with HAS_TOPK_LEN
     win: tl.constexpr,
     Wc: tl.constexpr,
     HAS_COMPRESS: tl.constexpr,
+    HAS_TOPK_LEN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Per token: write extend/prefix segment lengths"""
@@ -880,7 +705,11 @@ def _prefill_lengths_kernel(
     extend_count = tl.minimum(tpic + 1, win)
     prefix_swa_count = tl.minimum(tl.maximum(cstart - swa_low, 0), win)
     tl.store(extend_len_ptr + t, extend_count)
-    if HAS_COMPRESS:
+    if HAS_TOPK_LEN:
+        nc = tl.load(topk_len_ptr + t).to(tl.int32)
+        tl.store(prefix_swa_len_ptr + t, prefix_swa_count)
+        tl.store(prefix_len_ptr + t, prefix_swa_count + nc)
+    elif HAS_COMPRESS:
         nc = 0
         for off in tl.range(0, Wc, BLOCK):
             j = off + tl.arange(0, BLOCK)
@@ -965,42 +794,64 @@ def build_prefill_indices(
     ring_stride: int,  # SWA ring per-slot stride / modulo (win_with_spec)
     swa_pages: int,
     c128_page_indices: Optional[torch.Tensor],
-    c4_sparse_page_indices: Optional[torch.Tensor],
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build ragged prefill indices: prefix (SWA ring + swa_pages + compressed) into unified_kv + extend into current-chunk kv; returns (prefix_indices, prefix_indptr, extend_indices, extend_indptr)."""
+    c4_sparse_page_indices: Optional[torch.Tensor] = None,
+    c4_topk_lengths: Optional[torch.Tensor] = None,  # [T] int32 top-k slots per token
+    c4_topk_width: int = 0,
+) -> Tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]
+]:
+    """Build ragged prefill indices: prefix (SWA ring + swa_pages + compressed) into unified_kv + extend into current-chunk kv; returns (prefix_indices, prefix_indptr, extend_indices, extend_indptr, prefix_swa_len).
+
+    Ratio 4 with c4_topk_lengths sizes each prefix segment by it and leaves its
+    compressed tail unwritten: the top-k slots differ per layer and go in at
+    prefix_swa_len with fill_compress_tail. Otherwise prefix_swa_len is None."""
     device = state_slot.device
     T = state_slot.shape[0]
     assert positions.is_contiguous() and chunk_start.is_contiguous()
     assert cu_q.is_contiguous() and state_slot.is_contiguous()
 
+    page_idx = None
+    topk_len = None
     if compress_ratio == 0:
-        page_idx = None
+        Wc = 0
     elif compress_ratio == 128:
         assert c128_page_indices is not None
         page_idx = c128_page_indices[:T]
+        assert page_idx.is_contiguous()
+        Wc = page_idx.shape[1]
+    elif compress_ratio == 4 and c4_topk_lengths is not None:
+        assert c4_topk_width > 0
+        topk_len = c4_topk_lengths[:T]
+        assert topk_len.is_contiguous()
+        Wc = c4_topk_width
     elif compress_ratio == 4:
         assert c4_sparse_page_indices is not None
         page_idx = c4_sparse_page_indices[:T]
+        assert page_idx.is_contiguous()
+        Wc = page_idx.shape[1]
     else:
         raise ValueError(f"bad compress_ratio {compress_ratio}")
 
     has_compress = page_idx is not None
-    if has_compress:
-        assert page_idx.is_contiguous()
-    Wc = page_idx.shape[1] if has_compress else 0
-
+    has_topk_len = topk_len is not None
     block = min(1024, triton.next_power_of_2(max(win, Wc, 1)))
     prefix_len = torch.empty(T, dtype=torch.int32, device=device)
     extend_len = torch.empty(T, dtype=torch.int32, device=device)
+    prefix_swa_len = (
+        torch.empty(T, dtype=torch.int32, device=device) if has_topk_len else None
+    )
     _prefill_lengths_kernel[(T,)](
         positions,
         chunk_start,
-        page_idx if has_compress else positions,  # dummy ptr when no compress
+        page_idx if has_compress else positions,  # dummy ptrs when unused
+        topk_len if has_topk_len else positions,
         prefix_len,
         extend_len,
+        prefix_swa_len if has_topk_len else prefix_len,
         win=win,
         Wc=Wc if has_compress else 1,
         HAS_COMPRESS=has_compress,
+        HAS_TOPK_LEN=has_topk_len,
         BLOCK=block,
         num_warps=4,
     )
@@ -1028,7 +879,13 @@ def build_prefill_indices(
         BLOCK=block,
         num_warps=4,
     )
-    return kv_indices_prefix, kv_indptr_prefix, kv_indices_extend, kv_indptr_extend
+    return (
+        kv_indices_prefix,
+        kv_indptr_prefix,
+        kv_indices_extend,
+        kv_indptr_extend,
+        prefix_swa_len,
+    )
 
 
 def prefill_fp8_2buff(

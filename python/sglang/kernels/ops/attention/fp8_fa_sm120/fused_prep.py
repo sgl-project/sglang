@@ -12,6 +12,13 @@ Scales stay per head and the quantization recipe is the same (amax/448, div.rn,
 clamp, E4M3), so the kernel's numerics do not move. The pack pass writes every
 position of the padded buffers, padding included, because the workspace comes
 from torch.empty.
+
+The same passes split for a Ulysses exchange in the kernel's format: each rank
+folds its sequence shard into the per-head maximums (a max, so any reduction
+order gives the same bytes), the group all-reduces them,
+quantize_heads_destination_major() writes the E4M3 bytes grouped by the rank
+that owns each head, and pack_quantized() moves the received bytes into the
+workspace. The bytes match fused_prepare() on the gathered BF16 sequence.
 """
 
 import torch
@@ -88,7 +95,9 @@ def _head_amax_qkv(
 
 # Torch evaluates `tensor / 448.0` as `tensor * (1/448)` with the reciprocal in
 # FP32 (CPU-scalar divisor fast path). The same product keeps the scales bit-equal.
-INVERSE_FP8_MAX = (torch.ones((), dtype=torch.float32) / 448.0).item()
+# The device is explicit: models first import this backend while they are built
+# under a meta-device context, where .item() fails.
+INVERSE_FP8_MAX = (torch.ones((), dtype=torch.float32, device="cpu") / 448.0).item()
 
 
 # scales[operand, head] = amax * (1/448), or 1 for an all-zero head.
@@ -151,7 +160,7 @@ def _pack_qkv(
 
     # The kernel packs P straight from the score fragment; V^T's stored key
     # order must follow it: stored position p holds key
-    # p//16*16 + 8*((p%4)//2) + 2*((p%16)//4) + p%2 (see key_order_for_positions).
+    # p//16*16 + 8*((p%4)//2) + 2*((p%16)//4) + p%2.
     # The permutation is applied on the LOAD side as a row gather: every gathered
     # row is still 256 contiguous bytes, and the transposed store stays contiguous.
     # Permuting the store instead scatters bytes inside 16 B windows and doubled
@@ -179,6 +188,182 @@ def _pack_qkv(
     )
 
 
+# One program per (head, token block) of the local shard: Q, K and V of a
+# (token, head) go out as one 384-byte record at
+# records[head // local_heads, token, head % local_heads], the layout of a
+# destination-major Ulysses exchange.
+@triton.jit
+def _quantize_destination_major(
+    q,
+    k,
+    v,
+    records,
+    scales,
+    sequence,
+    head_stride: tl.constexpr,
+    token_stride: tl.constexpr,
+    heads: tl.constexpr,
+    local_heads: tl.constexpr,
+    block_tokens: tl.constexpr,
+):
+    head = tl.program_id(0)
+    tokens = tl.program_id(1) * block_tokens + tl.arange(0, block_tokens)
+    columns = tl.arange(0, 128)
+    valid = tokens[:, None] < sequence
+
+    q_scale = tl.load(scales + 0 * heads + head)
+    k_scale = tl.load(scales + 1 * heads + head)
+    v_scale = tl.load(scales + 2 * heads + head)
+
+    destination = head // local_heads
+    rows = destination * sequence + tokens.to(tl.int64)
+    offsets = (rows[:, None] * local_heads + head % local_heads) * 384 + columns[
+        None, :
+    ]
+
+    q_tile = _load_tile(q, head, tokens, columns, valid, head_stride, token_stride)
+    tl.store(records + offsets, _quantize(q_tile, q_scale), mask=valid)
+    k_tile = _load_tile(k, head, tokens, columns, valid, head_stride, token_stride)
+    tl.store(records + offsets + 128, _quantize(k_tile, k_scale), mask=valid)
+    v_tile = _load_tile(v, head, tokens, columns, valid, head_stride, token_stride)
+    tl.store(records + offsets + 256, _quantize(v_tile, v_scale), mask=valid)
+
+
+# _pack_qkv for operands that are already E4M3: the same stores, fed by byte
+# loads instead of the quantization. Masked positions load 0, the byte the
+# quantization writes for a zero.
+@triton.jit
+def _pack_quantized(
+    q,
+    k,
+    v,
+    q_fp8,
+    k_fp8,
+    v_fp8,
+    sequence,
+    head_stride: tl.constexpr,
+    token_stride: tl.constexpr,
+    padded_queries: tl.constexpr,
+    padded_keys: tl.constexpr,
+    block_tokens: tl.constexpr,
+):
+    head = tl.program_id(0)
+    tokens = tl.program_id(1) * block_tokens + tl.arange(0, block_tokens)
+    columns = tl.arange(0, 128)
+    valid = tokens[:, None] < sequence
+
+    hsd_offsets = head * padded_queries * 128 + tokens[:, None] * 128 + columns[None, :]
+    k_offsets = head * padded_keys * 128 + tokens[:, None] * 128 + columns[None, :]
+    in_queries = tokens[:, None] < padded_queries
+    in_keys = tokens[:, None] < padded_keys
+    source = head * head_stride + tokens[:, None] * token_stride + columns[None, :]
+
+    tl.store(
+        q_fp8 + hsd_offsets, tl.load(q + source, mask=valid, other=0), mask=in_queries
+    )
+    tl.store(k_fp8 + k_offsets, tl.load(k + source, mask=valid, other=0), mask=in_keys)
+
+    source_tokens = (
+        tokens // 16 * 16
+        + 8 * ((tokens % 4) // 2)
+        + 2 * ((tokens % 16) // 4)
+        + tokens % 2
+    )
+    valid_source = source_tokens[:, None] < sequence
+    hds_offsets = (
+        head * 128 * padded_keys + columns[:, None] * padded_keys + tokens[None, :]
+    )
+    v_source = (
+        head * head_stride + source_tokens[:, None] * token_stride + columns[None, :]
+    )
+    tl.store(
+        v_fp8 + hds_offsets,
+        tl.trans(tl.load(v + v_source, mask=valid_source, other=0)),
+        mask=tokens[None, :] < padded_keys,
+    )
+
+
+def head_maximums(q, k, v, maximums):
+    """Fold max |x| of each head of [H, S, 128] views into ``maximums`` [3, H] FP32.
+
+    ``maximums`` starts at zero, or at the maximums of other tokens of the same heads.
+    """
+    heads, sequence = q.shape[:2]
+    with torch.cuda.device(q.device):
+        _head_amax_qkv[(heads, triton.cdiv(sequence, BLOCK_TOKENS))](
+            q,
+            k,
+            v,
+            maximums,
+            sequence,
+            head_stride=q.stride(0),
+            token_stride=q.stride(1),
+            heads=heads,
+            block_tokens=BLOCK_TOKENS,
+            num_warps=8,
+        )
+
+
+def head_scales(maximums, scales):
+    """scales[operand, head] = maximums * (1/448), or 1 for an all-zero head."""
+    count = maximums.numel()
+    with torch.cuda.device(maximums.device):
+        _head_scales[(1,)](
+            maximums,
+            scales,
+            INVERSE_FP8_MAX,
+            count=count,
+            block=triton.next_power_of_2(count),
+            num_warps=1,
+        )
+
+
+def quantize_heads_destination_major(q, k, v, scales, world, records):
+    """Quantize [H, S, 128] views with ``scales`` [3, H] into the exchange records.
+
+    ``records`` is [world, S, H / world, 384] E4M3: block p holds the heads rank p
+    owns, each (token, head) as its Q, K and V bytes in order.
+    """
+    heads, sequence = q.shape[:2]
+    with torch.cuda.device(q.device):
+        _quantize_destination_major[(heads, triton.cdiv(sequence, BLOCK_TOKENS))](
+            q,
+            k,
+            v,
+            records,
+            scales,
+            sequence,
+            head_stride=q.stride(0),
+            token_stride=q.stride(1),
+            heads=heads,
+            local_heads=heads // world,
+            block_tokens=BLOCK_TOKENS,
+            num_warps=8,
+        )
+
+
+def pack_quantized(q, k, v, workspace):
+    """Move [H, S, 128] E4M3 views into the workspace as fused_prepare() lays it out."""
+    heads, sequence = q.shape[:2]
+    padded_queries = workspace.q_fp8.shape[1]
+    with torch.cuda.device(q.device):
+        _pack_quantized[(heads, triton.cdiv(padded_queries, BLOCK_TOKENS))](
+            q.view(torch.uint8),
+            k.view(torch.uint8),
+            v.view(torch.uint8),
+            workspace.q_fp8.view(torch.uint8),
+            workspace.k_fp8.view(torch.uint8),
+            workspace.v_fp8.view(torch.uint8),
+            sequence,
+            head_stride=q.stride(0),
+            token_stride=q.stride(1),
+            padded_queries=padded_queries,
+            padded_keys=workspace.k_fp8.shape[1],
+            block_tokens=BLOCK_TOKENS,
+            num_warps=8,
+        )
+
+
 def fused_prepare(q, k, v, workspace):
     """Three launches: per-head amax, scale finalize, direct pack into the workspace.
 
@@ -192,27 +377,9 @@ def fused_prepare(q, k, v, workspace):
     head_stride = q.stride(0)
     token_stride = q.stride(1)
 
+    head_maximums(q, k, v, workspace.maximums)
+    head_scales(workspace.maximums, workspace.scales)
     with torch.cuda.device(q.device):
-        _head_amax_qkv[(heads, triton.cdiv(sequence, BLOCK_TOKENS))](
-            q,
-            k,
-            v,
-            workspace.maximums,
-            sequence,
-            head_stride=head_stride,
-            token_stride=token_stride,
-            heads=heads,
-            block_tokens=BLOCK_TOKENS,
-            num_warps=8,
-        )
-        _head_scales[(1,)](
-            workspace.maximums,
-            workspace.scales,
-            INVERSE_FP8_MAX,
-            count=3 * heads,
-            block=triton.next_power_of_2(3 * heads),
-            num_warps=1,
-        )
         _pack_qkv[(heads, triton.cdiv(padded_queries, BLOCK_TOKENS))](
             q,
             k,
