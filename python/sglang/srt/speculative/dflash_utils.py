@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from numbers import Integral
 from typing import Any, List, Optional, Tuple
 
@@ -14,7 +15,8 @@ from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.verify_sampling import (
     tree_speculative_sampling_target_only,
 )
-from sglang.srt.environ import envs
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.sampler import top_p_normalize_probs_torch
 from sglang.srt.layers.sampling_renorm import (
@@ -25,7 +27,15 @@ from sglang.srt.layers.sampling_renorm import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
-from sglang.srt.runtime_context import get_schedule, get_spec
+from sglang.srt.runtime_context import (
+    get_context,
+    get_model,
+    get_parallel,
+    get_resources,
+    get_schedule,
+    get_spec,
+    process_model_config,
+)
 from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_cuda, is_npu
@@ -40,6 +50,23 @@ if _is_cuda:
     from sglang.kernels.ops.speculative.dflash_simulated_accept import (
         dflash_simulated_accept,
     )
+
+try:
+    from flashinfer.sampling import softmax as _flashinfer_softmax
+except ImportError:
+    _flashinfer_softmax = None
+    _MissingJITCacheError: Any = ()
+else:
+    try:
+        from flashinfer.jit import MissingJITCacheError as _MissingJITCacheError
+    except ImportError:
+        try:
+            from flashinfer.jit.core import (
+                MissingJITCacheError as _MissingJITCacheError,
+            )
+        except ImportError:
+            _MissingJITCacheError = ()
+
 
 DEFAULT_DFLASH_MASK_TOKEN = "<|MASK|>"
 _DFLASH_ATTENTION_MODES = frozenset({"gqa", "mha", "mla"})
@@ -545,12 +572,8 @@ def validate_dflash_mla_draft_config(draft_hf_config: Any) -> None:
 def mla_draft_compact_window_narrows(
     *, dcp_size: int, page_size: int, megakernel: bool
 ) -> bool:
-    return (
-        megakernel
-        # dcp_size must divide page_size so each compact slot keeps its owner.
-        and (dcp_size == 1 or page_size % dcp_size == 0)
-        and not envs.SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW.get()
-    )
+    # dcp_size must divide page_size so each compact slot keeps its owner.
+    return megakernel and (dcp_size == 1 or page_size % dcp_size == 0)
 
 
 def resolve_mla_draft_compact_window(
@@ -1253,6 +1276,76 @@ def _adjust_top_p_for_top_k(
     return torch.clamp(top_ps * (full_sum / topk_sum), max=1.0)
 
 
+_ERGO_FAST_PROBS_CACHE_KEY = "dflash_ergo_fast_probs_supported"
+_FLASHINFER_SOFTMAX_UNAVAILABLE_KEY = "dflash_flashinfer_softmax_unavailable"
+
+
+@lru_cache(maxsize=None)
+def _ergo_fast_probs_device_supported(device_index: Optional[int]) -> bool:
+    return torch.cuda.get_device_capability(device_index) in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    )
+
+
+def _resolve_ergo_fast_probs_model_supported() -> bool:
+    try:
+        config = process_model_config()
+    except Exception:
+        return False
+    return getattr(getattr(config, "hf_config", None), "model_type", None) == "ergo"
+
+
+def _ergo_fast_probs_supported(probs: torch.Tensor) -> bool:
+    if (
+        not probs.is_cuda
+        or torch.version.hip
+        or probs.ndim != 2
+        or probs.dtype != torch.float32
+        or not probs.is_contiguous()
+        or not _ergo_fast_probs_device_supported(probs.device.index)
+    ):
+        return False
+    ctx = get_context()
+    if not ctx.is_config_namespace_published("model"):
+        return _resolve_ergo_fast_probs_model_supported()
+    model_bag = get_model()
+    model_path = model_bag.model_path
+    buffers = get_resources().buffers
+    cache = buffers.get(_ERGO_FAST_PROBS_CACHE_KEY)
+    if cache is None or cache[0] is not model_bag or cache[1] != model_path:
+        supported = _resolve_ergo_fast_probs_model_supported()
+        buffers[_ERGO_FAST_PROBS_CACHE_KEY] = (model_bag, model_path, supported)
+        return supported
+    return cache[2]
+
+
+def _verify_softmax(logits: torch.Tensor, temperatures: torch.Tensor) -> torch.Tensor:
+    if (
+        _flashinfer_softmax is not None
+        and not is_batch_invariant_mode_enabled()
+        and _ergo_fast_probs_supported(logits)
+        and not get_resources().buffers.get(_FLASHINFER_SOFTMAX_UNAVAILABLE_KEY, False)
+        and temperatures.device == logits.device
+        and temperatures.numel() == logits.shape[0]
+    ):
+        try:
+            return _flashinfer_softmax(
+                logits,
+                temperature=temperatures.reshape(-1).to(torch.float32).contiguous(),
+            )
+        except _MissingJITCacheError as e:
+            get_resources().buffers[_FLASHINFER_SOFTMAX_UNAVAILABLE_KEY] = True
+            logger.warning(
+                "Disabling FlashInfer verify softmax; JIT cache unavailable: %s",
+                e,
+            )
+        except (TypeError, ValueError, NotImplementedError):
+            pass
+    return F.softmax(logits / temperatures, dim=-1)
+
+
 def build_speculative_verify_target_probs(
     *,
     next_token_logits: torch.Tensor,
@@ -1330,7 +1423,7 @@ def build_speculative_verify_target_probs(
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
-        target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+        target_probs = _verify_softmax(next_token_logits, expanded_temperature)
         if need_top_p:
             target_probs = request_top_p_renorm(
                 target_probs,
@@ -1374,6 +1467,14 @@ def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
         )
 
     return None
+
+
+def dspark_split_accept_group():
+    """The DP-TP group that dense top-p accept sampling splits its requests over, or None."""
+    if get_parallel().pp_size != 1:
+        return None
+    group = get_dp_tp_group()
+    return group if group.world_size > 1 else None
 
 
 def is_dmtp_draft_config(draft_hf_config: Any) -> bool:

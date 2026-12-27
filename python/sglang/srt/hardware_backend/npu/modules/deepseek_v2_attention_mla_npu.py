@@ -1,3 +1,4 @@
+import os
 from dataclasses import fields
 from typing import TYPE_CHECKING, Optional, Tuple
 
@@ -11,6 +12,7 @@ import sglang.srt.layers.dcp.comm as dcp_comm
 import sglang.srt.layers.dcp.layout as dcp_layout
 import sglang.srt.model_executor.forward_context as forward_context
 import sglang.srt.runtime_context as runtime_context
+from sglang.srt.configs.model_config import get_dsa_index_topk
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.dcp import (
     forward_mla_attention_npu,
@@ -23,8 +25,10 @@ from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
 )
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
+    dcp_extend_crop_free,
     dcp_extend_gather_buffer,
     dcp_extend_gathers_kv,
+    dcp_issue_gather_chunks,
 )
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import scattered_to_tp_attn_full
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
@@ -36,16 +40,19 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard import (
 from sglang.srt.layers.attention.dsa.utils import (
     dsa_use_prefill_cp,
 )
+from sglang.srt.layers.dcp.layout import DcpPackedReadPlan, remap_topk_to_packed
 from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metadata
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
+from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
-from sglang.srt.runtime_context import get_disagg
+from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
     from sglang.srt.utils import BumpAllocator
+
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
 
 
@@ -60,7 +67,7 @@ def _dsa_dcp_extend_gathers_kv(forward_batch: "ForwardBatch") -> bool:
         isinstance(dcp_metadata, NPUDecodeContextParallelMetadata)
         and dcp_metadata.extend_gather_plan is not None
         # Per model, not per batch: never the draft model's layers.
-        and not forward_context.get_attn_backend().is_draft_worker
+        and not get_mla_dcp_backend(forward_context.get_attn_backend()).is_draft_worker
     )
 
 
@@ -209,6 +216,24 @@ def forward_mha_core_npu(
 
 
 # region MLA
+def _dcp_q_mode(m, forward_batch):
+    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+    partial = backend.uses_dcp_partial_attention(forward_batch)
+    replicate = (
+        partial
+        and m.w_kc_qrep is not None
+        and m.is_dcp_q_replicate_phase(forward_batch)
+    )
+    return partial, replicate
+
+
+def _project_q(m, x, replicate):
+    if replicate:
+        return m.q_b_proj_replicated_forward(x)
+    proj = m.q_b_proj if m.q_lora_rank is not None else m.q_proj
+    return proj(x)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+
+
 def forward_mla_prepare_npu(
     m: "DeepseekV2AttentionMLA",
     positions: torch.Tensor,
@@ -219,6 +244,7 @@ def forward_mla_prepare_npu(
 ):
     kv_quant_scheme = getattr(m.attn_mqa, "scheme", None)
     q_descale = None
+    partial, replicate = _dcp_q_mode(m, forward_batch)
     if is_mla_preprocess_enabled():
         if not hasattr(m, "mla_preprocess"):
             m.mla_preprocess = NPUFusedMLAPreprocess(
@@ -294,9 +320,9 @@ def forward_mla_prepare_npu(
             if m.use_dsa:
                 q_lora = q
 
-            q = m.q_b_proj(q)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+            q = _project_q(m, q, replicate)
         else:
-            q = m.q_proj(hidden_states)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+            q = _project_q(m, hidden_states, replicate)
             latent_cache = m.kv_a_proj_with_mqa(hidden_states)[0]
             k_nope = latent_cache[..., : m.kv_lora_rank]
             k_nope = m.kv_a_layernorm(k_nope).unsqueeze(1)
@@ -304,7 +330,8 @@ def forward_mla_prepare_npu(
 
         q_nope, q_pe = q.split([m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1)
 
-        q_nope_out = torch.bmm(q_nope.transpose(0, 1), m.w_kc)
+        w_kc = m.w_kc_qrep if replicate else m.w_kc
+        q_nope_out = torch.bmm(q_nope.transpose(0, 1), w_kc)
 
         q_nope_out = q_nope_out.transpose(0, 1)
 
@@ -332,8 +359,7 @@ def forward_mla_prepare_npu(
                 torch.bfloat16
             )
 
-    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-    if backend.uses_dcp_partial_attention(forward_batch):
+    if partial and not replicate:
         q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
 
     return (
@@ -420,10 +446,16 @@ def forward_dsa_prepare_npu(
     dynamic_scale = None
     # Resolved here so the core can read the cached plan back.
     get_dsa_token_shard_plan(forward_batch)
+    # Prime the first packed prefix before QKV and indexer work is issued.
+    if _dsa_dcp_extend_gathers_kv(forward_batch):
+        metadata = forward_batch.attn_dcp_metadata
+        if isinstance(metadata.extend_gather_plan, DcpPackedReadPlan):
+            _dcp_gather_prefetcher_get().prime(m, metadata, metadata.extend_gather_plan)
     mla_preprocess_used = (
         is_mla_preprocess_enabled()
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
     )
+    partial, replicate = _dcp_q_mode(m, forward_batch)
     if mla_preprocess_used:
         (
             q_pe,
@@ -436,11 +468,7 @@ def forward_dsa_prepare_npu(
             positions,
             dynamic_scale,
         ) = npu_mla_preprocess(
-            m,
-            hidden_states,
-            positions,
-            forward_batch,
-            zero_allocator,
+            m, hidden_states, positions, forward_batch, zero_allocator
         )
     else:
         fused_qkv_a_proj_out = m.fused_qkv_a_proj_with_mqa(hidden_states)[0]
@@ -461,10 +489,10 @@ def forward_dsa_prepare_npu(
             if m.alt_stream is not None:
                 m.alt_stream.wait_stream(torch.npu.current_stream())
                 with torch.npu.stream(m.alt_stream):
-                    q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+                    q = _project_q(m, q_lora, replicate)
                     q_event = m.alt_stream.record_event()
             else:
-                q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+                q = _project_q(m, q_lora, replicate)
 
             k_nope, k_pe = latent_cache.unsqueeze(1).split(
                 [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
@@ -504,11 +532,12 @@ def forward_dsa_prepare_npu(
                     [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
                 )
                 k_nope = m.kv_a_layernorm(k_nope)
-            q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+            q = _project_q(m, q_lora, replicate)
 
         q_nope, q_pe = q.split([m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1)
 
-        q_nope_out = batch_matmul_transpose(q_nope, m.w_kc, impl="torch_npu")
+        w_kc = m.w_kc_qrep if replicate else m.w_kc
+        q_nope_out = batch_matmul_transpose(q_nope, w_kc, impl="torch_npu")
 
         # NoPE layers (skip_rope=True, rotary_emb=None) skip rope entirely,
         # mirroring the None guard in forward_mla_prepare_npu.
@@ -535,7 +564,6 @@ def forward_dsa_prepare_npu(
                 latent_cache, forward_batch, k_nope, k_pe
             )
 
-    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
         topk_indices = m.indexer(
             hidden_states,
@@ -549,7 +577,7 @@ def forward_dsa_prepare_npu(
         # DSA layers that skip the indexer reuse ``prev_topk_indices``. Remap
         # only when a fresh global top-k is produced so shared-index layers do
         # not repeat the same DCP partitioning work.
-        if backend.uses_dcp_partial_attention(forward_batch):
+        if partial:
             parallel = runtime_context.get_parallel()
             topk_indices = dcp_layout.remap_dcp_sparse_indices(
                 topk_indices,
@@ -559,7 +587,7 @@ def forward_dsa_prepare_npu(
     else:
         topk_indices = prev_topk_indices
 
-    if backend.uses_dcp_partial_attention(forward_batch):
+    if partial and not replicate:
         q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
 
     topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)
@@ -585,13 +613,21 @@ def prepare_dcp_extend_metadata_npu(
     NPU decode and short-tail extends gather the query and read rank-local
     metadata off the attention backend instead.
     """
+    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     # Draft KV is replicated and never uses this target KV gather plan.
-    if get_mla_dcp_backend(forward_context.get_attn_backend()).is_draft_worker:
+    if backend.is_draft_worker:
         return None
 
     # The gathered-KV operator path is bf16/fp16 only; any other KV dtype keeps
     # the query gather rather than raising there.
-    if not m.use_dsa or kv_cache_dtype not in (torch.bfloat16, torch.float16):
+    if not getattr(m, "use_dsa", False) or kv_cache_dtype not in (
+        torch.bfloat16,
+        torch.float16,
+    ):
+        return None
+    pool = getattr(backend, "token_to_kv_pool", None)
+    # The gathered operator reads separate latent and RoPE buffers.
+    if getattr(pool, "dsa_kv_cache_store_fp8", False) or not m.config.qk_rope_head_dim:
         return None
     parallel = runtime_context.get_parallel()
     prefix_sum = sum(int(p) for p in extend_prefix_lens_cpu)
@@ -617,7 +653,11 @@ def prepare_dcp_extend_metadata_npu(
         return None
     # The gather plan needs extend_seq_lens_cpu, so the backend fills it in.
     return NPUDecodeContextParallelMetadata(
-        **{f.name: getattr(metadata, f.name) for f in fields(metadata)}
+        **{f.name: getattr(metadata, f.name) for f in fields(metadata)},
+        extend_crop_free=dcp_extend_crop_free(
+            extend_prefix_lens_cpu,
+            get_dsa_index_topk(m.config),
+        ),
     )
 
 
@@ -630,6 +670,141 @@ def _pad_dcp_extend_send(shards: torch.Tensor, plan) -> torch.Tensor:
         send[dst : dst + local_len] = shards[src : src + local_len]
         src += local_len
         dst += padded_len
+    return send
+
+
+class _DcpGatherPrefetcher:
+    """Gather packed prefixes on a side stream into two layer-parity slots."""
+
+    def __init__(self) -> None:
+        self.stream = torch.npu.Stream(priority=0)
+        # HCCL's default wait enqueues a dependency on the current NPU stream.
+        # With blocking wait enabled, prefetch would stall the host before it
+        # can enqueue the layer's compute. Gather on demand in that mode.
+        # Match ProcessGroupHCCL's getCvarBool aliases and variable precedence.
+        blocking_wait = os.getenv("TORCH_HCCL_BLOCKING_WAIT")
+        if blocking_wait is None:
+            blocking_wait = os.getenv("HCCL_BLOCKING_WAIT", "0")
+        blocking_wait_enabled = blocking_wait.lower() in ("1", "true", "t", "yes", "y")
+        self.prefetch = not (blocking_wait_enabled or is_tbo_enabled())
+
+    def _gather_prefix(self, m, metadata, plan, layer_id):
+        slot = layer_id % 2
+        pool = get_token_to_kv_pool()
+        compute_stream = torch.npu.current_stream()
+        # The previous reader of this slot and the prefix's pool writes must
+        # finish before the side stream reuses the storage.
+        self.stream.wait_stream(compute_stream)
+        with torch.npu.stream(self.stream):
+            read_kwargs = (
+                {}
+                if layer_id == m.attn_mqa.layer_id
+                else {"layer_id_override": layer_id}
+            )
+            send_nope, send_rope = pool.get_mla_kv_buffer(
+                m.attn_mqa, metadata.dcp_local_prefix_kv_indices, **read_kwargs
+            )
+            parallel = get_parallel()
+            send_nope = _pad_dcp_packed_send(send_nope, plan, parallel.dcp_rank)
+            send_rope = _pad_dcp_packed_send(send_rope, plan, parallel.dcp_rank)
+            out_nope = dcp_extend_gather_buffer(
+                f"packed_latent_{slot}", send_nope, plan.rows
+            )
+            out_rope = dcp_extend_gather_buffer(
+                f"packed_rope_{slot}", send_rope, plan.rows
+            )
+            dcp_issue_gather_chunks(parallel.dcp_group, out_nope, send_nope, plan)
+            dcp_issue_gather_chunks(parallel.dcp_group, out_rope, send_rope, plan)
+            ready = self.stream.record_event()
+        return layer_id, out_nope, out_rope, ready
+
+    def prime(self, m, metadata, plan) -> None:
+        if self.prefetch and not metadata.packed_started:
+            metadata.packed_pending = self._gather_prefix(m, metadata, plan, m.layer_id)
+            metadata.packed_started = True
+
+    def take(self, m, metadata, plan, k_nope, k_pe):
+        pending = metadata.packed_pending
+        if pending is None or pending[0] != m.layer_id:
+            pending = self._gather_prefix(m, metadata, plan, m.layer_id)
+        metadata.packed_started = True
+        metadata.packed_pending = None
+        _, out_nope, out_rope, ready = pending
+        compute_stream = torch.npu.current_stream()
+        compute_stream.wait_event(ready)
+        # Slot allocations belong to the side stream. A later resize may drop
+        # the buffer's cached reference while attention still holds its data.
+        out_nope.record_stream(compute_stream)
+        out_rope.record_stream(compute_stream)
+        _write_packed_extend_tail(out_nope, out_rope, k_nope, k_pe, plan)
+
+        if self.prefetch:
+            pool = get_token_to_kv_pool()
+            k_buffer = getattr(pool, "k_buffer", None)
+            next_layer = m.layer_id + 1
+            # Only prefetch through direct pools with a complete local layer
+            # range. Routed or layer-split pools read on demand.
+            if (
+                k_buffer is not None
+                and len(k_buffer) == pool.layer_num
+                and next_layer < pool.start_layer + pool.layer_num
+            ):
+                metadata.packed_pending = self._gather_prefix(
+                    m, metadata, plan, next_layer
+                )
+        return out_nope, out_rope
+
+
+_dcp_gather_prefetcher: Optional[_DcpGatherPrefetcher] = None
+
+
+def _dcp_gather_prefetcher_get() -> _DcpGatherPrefetcher:
+    global _dcp_gather_prefetcher
+    if _dcp_gather_prefetcher is None:
+        _dcp_gather_prefetcher = _DcpGatherPrefetcher()
+    return _dcp_gather_prefetcher
+
+
+def _write_packed_extend_tail(
+    out_nope: torch.Tensor,
+    out_rope: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_pe: torch.Tensor,
+    plan: "DcpPackedReadPlan",
+) -> None:
+    """This chunk's own KV, after the gathered prefix. Not gathered: identical
+    on every rank.
+
+    ``k_nope`` can be WIDER than the request's token count (the batch is padded
+    to a multiple of attn_tp_size), so take only the first plan.extend_len rows.
+    The operator is given true query lengths, so it never reads a padded query
+    row, and a real query's top-k only names positions below prefix+extend.
+    """
+    n = plan.extend_len
+    assert k_nope.shape[0] >= n, (
+        f"DCP packed read: this chunk's KV has {k_nope.shape[0]} rows but the "
+        f"plan expects at least {n}. The plan comes from extend_seq_lens_cpu; "
+        "if the batch is now NARROWER than that, the two no longer describe "
+        "the same forward."
+    )
+    out_nope[plan.gathered_rows :] = k_nope[:n]
+    out_rope[plan.gathered_rows :] = k_pe[:n]
+
+
+def _pad_dcp_packed_send(
+    shards: torch.Tensor, plan: "DcpPackedReadPlan", dcp_rank: int
+) -> torch.Tensor:
+    """Pad this rank's page-interleaved prefix to the collective's send size."""
+    local_len = plan.local_lens[dcp_rank]
+    assert shards.shape[0] == local_len, (
+        f"DCP packed read: rank {dcp_rank} holds {shards.shape[0]} prefix rows "
+        f"but the plan computes {local_len} from prefix_len={plan.prefix_len} "
+        f"over {plan.dcp_size} ranks"
+    )
+    if local_len == plan.send_rows:
+        return shards.contiguous()
+    send = shards.new_zeros((plan.send_rows, *shards.shape[1:]))
+    send[:local_len] = shards[:local_len]
     return send
 
 
@@ -717,13 +892,26 @@ def forward_dsa_core_npu(
     # The backend's sparse operator reads this in place of the paged pool.
     dcp_gathers_kv = _dsa_dcp_extend_gathers_kv(forward_batch)
     dcp_metadata = forward_batch.attn_dcp_metadata
+    attn_topk_indices = topk_indices
     if dcp_gathers_kv:
-        dcp_metadata.extend_kv = _dcp_gather_extend_kv_npu(
-            m, dcp_metadata, k_nope, k_pe
-        )
+        gather_plan = dcp_metadata.extend_gather_plan
+        if isinstance(gather_plan, DcpPackedReadPlan):
+            assert topk_indices is not None
+            cached = dcp_metadata.packed_topk
+            if cached is None or cached[0] is not topk_indices:
+                cached = topk_indices, remap_topk_to_packed(topk_indices, gather_plan)
+                dcp_metadata.packed_topk = cached
+            attn_topk_indices = cached[1]
+            dcp_metadata.extend_kv = _dcp_gather_prefetcher_get().take(
+                m, dcp_metadata, gather_plan, k_nope, k_pe
+            )
+        else:
+            dcp_metadata.extend_kv = _dcp_gather_extend_kv_npu(
+                m, dcp_metadata, k_nope, k_pe
+            )
     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-    # Never set under DCP: the plan refuses it, so a forward never takes both
-    # paths.
+    # Under DCP, set only for an extend that gathers the KV: the plan refuses
+    # the query gather, so a forward never takes both paths.
     dsa_token_shard_plan = get_dsa_token_shard_plan(forward_batch)
     if dsa_token_shard_plan is None:
         attn_output = forward_mla_attention_npu(
@@ -735,12 +923,9 @@ def forward_dsa_core_npu(
             q_pe.contiguous(),
             k_pe.contiguous(),
             save_kv_cache=not mla_preprocess_used,
-            topk_indices=topk_indices,
+            topk_indices=attn_topk_indices,
         )
     else:
-        # Not forward_mla_attention_npu: no DCP partials to merge, and that
-        # helper's closing view assumes per-rank heads, not the full-head
-        # token slice this attention returns.
         if topk_indices is None or m.attn_mqa_for_dsa_token_shard is None:
             raise RuntimeError(
                 "DSA token-shard planned this forward but the layer is not set up for "
@@ -781,10 +966,9 @@ def forward_dsa_core_npu(
                     f"{topk_indices.shape[0]} rows, not the plan's "
                     f"{dsa_token_shard_plan.rows}"
                 )
-            attn_topk_indices = topk_indices
         else:
             attn_topk_indices = dsa_token_shard_slice(
-                topk_indices, dsa_token_shard_plan
+                attn_topk_indices, dsa_token_shard_plan
             )
         attn_output = m.attn_mqa_for_dsa_token_shard(
             q_nope_out.contiguous(),
@@ -807,9 +991,10 @@ def forward_dsa_core_npu(
         # So no later layer or forward reads a stale gather.
         dcp_metadata.extend_kv = None
 
-    attn_bmm_output = batch_matmul_transpose(attn_output, m.w_vc, impl="torch_npu")
-
-    attn_bmm_output = attn_bmm_output.reshape(-1, m.num_local_heads * m.v_head_dim)
+    # DCP may already have projected the partials to the narrower V dimension.
+    if attn_output.shape[-1] == m.kv_lora_rank:
+        attn_output = batch_matmul_transpose(attn_output, m.w_vc, impl="torch_npu")
+    attn_bmm_output = attn_output.reshape(-1, m.num_local_heads * m.v_head_dim)
 
     if gate is not None:
         attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
@@ -829,20 +1014,29 @@ def npu_mla_preprocess(
 ):
     dynamic_scale = None
     if not hasattr(m, "mla_preprocess"):
+        # Prefill bypasses this helper. Padded IDLE attention only reads the
+        # row count, so it can reuse the decode head layout even on first use.
+        replicate = m.w_kc_qrep is not None
+        # Unquantized replicas store only the weight and reuse local layer metadata.
+        q_b_proj = m.q_b_proj_qrep if m.q_b_proj_qrep is not None else m.q_b_proj
         m.mla_preprocess = NPUFusedMLAPreprocess(
             m.fused_qkv_a_proj_with_mqa,
             m.q_a_layernorm,
             m.kv_a_layernorm,
-            m.q_b_proj,
-            m.w_kc,
+            q_b_proj,
+            m.w_kc_qrep if replicate else m.w_kc,
             m.rotary_emb,
             m.layer_id,
-            m.num_local_heads,
+            m.num_local_heads * m.dcp_size if replicate else m.num_local_heads,
             m.qk_nope_head_dim,
             m.qk_rope_head_dim,
             m.v_head_dim,
             m.quant_config,
+            q_b_proj_qrep_weight=m.q_b_proj_qrep_weight,
         )
+        if replicate and m.mla_preprocess.uses_mlaprolog():
+            # MLAProlog now owns the ND replica until it packs the weight.
+            m.q_b_proj_qrep_weight = None
         if (
             get_disagg().disaggregation_mode == "decode"
             and m.mla_preprocess.uses_mlaprolog()

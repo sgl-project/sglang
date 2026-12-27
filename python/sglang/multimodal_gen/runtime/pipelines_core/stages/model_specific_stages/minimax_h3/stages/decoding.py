@@ -23,7 +23,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import use_vae_fast_path
@@ -713,7 +713,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
             encoder_audio = lambda: audio_job.result()[2]  # noqa: E731
         if encoder_audio is not None:
             streamed_output_path = streamed_video_output_path(
-                batch, server_args, batch_size
+                batch, server_args, batch_size, device=visual_latent.device
             )
 
         visual_frames = None

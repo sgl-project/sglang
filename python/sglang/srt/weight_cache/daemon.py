@@ -64,12 +64,12 @@ from sglang.srt.runtime_context import (
     spawn_world_rank,
 )
 
+from .coordinator import RankMessage, sync_ranks
 from .protocol import (
     PROTOCOL_VERSION,
     ProtocolVersionError,
     check_ipc_quant_support,
     check_protocol_version,
-    cleanup_stale_daemon_files,
     compute_global_rank,
     compute_local_gpu_id,
     get_ready_path,
@@ -87,10 +87,12 @@ from .transport import (
     create_daemon_transport_backend,
     resolve_daemon_transport,
 )
+from .utils import cleanup_stale_daemon_files, load_format_identity
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.server_args import ServerArgs
 
 # Per-connection timeout for the serial serve loop. A client exchange is tiny
@@ -187,6 +189,25 @@ class WeightCacheDaemonArgs:
         )
 
 
+def _builds_host_ple_table(model_config: "ModelConfig") -> bool:
+    """Whether the engine would build Qwen4-Exp's PLE table in host memory.
+
+    The weight cache does not carry it. A config without PLE layers builds none.
+    Only the class the model resolves to counts: one built on the native Qwen4-Exp
+    implementation builds the table, under whatever name it is registered; an
+    external class registered under the Qwen4-Exp name does not.
+    """
+    if not get_exec().offload.ple_offload_embedding or not getattr(
+        model_config.hf_text_config, "ple_layer_ids", None
+    ):
+        return False
+    from sglang.srt.model_loader.utils import get_model_architecture
+    from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+    model_cls, _ = get_model_architecture(model_config)
+    return issubclass(model_cls, Qwen4ExpForConditionalGeneration)
+
+
 class WeightCacheDaemon:
     """Persistent GPU weight cache for a single TP rank.
 
@@ -195,6 +216,8 @@ class WeightCacheDaemon:
     transport: CUDA IPC handles (torch_ipc) or CUDA VMM allocations passed as
     file descriptors (vmm_fd).
     """
+
+    publication_id: Optional[str] = None
 
     def __init__(
         self,
@@ -240,6 +263,7 @@ class WeightCacheDaemon:
             world_size = tp_size * pp_size
             rank = tp_size * pp_rank + tp_rank
         """
+        from sglang.srt.distributed.bootstrap import _set_all_reduce_flags
         from sglang.srt.distributed.parallel_state import (
             init_distributed_environment,
             initialize_model_parallel,
@@ -252,6 +276,9 @@ class WeightCacheDaemon:
                 f"Distributed already initialized, skipping"
             )
             return
+
+        # Group construction must use the same collective backends as the client.
+        _set_all_reduce_flags()
 
         # Initialize distributed environment
         import torch.distributed as dist
@@ -295,6 +322,27 @@ class WeightCacheDaemon:
 
     def load(self):
         """Full loading pipeline: disk → TP shard → quantize → export IPC handles."""
+        from .config import check_export_placement
+
+        # A raw loader can run its own collectives. Only the local export is
+        # safe to catch and report to the other owners.
+        spec, memory_before_load = self._load_weights()
+        try:
+            check_export_placement(spec)
+            self._export_weights(memory_before_load, spec.quant_method)
+            message = RankMessage(
+                agree=msgspec.msgpack.encode(
+                    (spec.digest(include_rank=False), self.transport_backend.name)
+                ),
+                payload=os.urandom(16) if self.pp_rank == self.tp_rank == 0 else b"",
+            )
+        except Exception as exc:
+            logger.exception("Weight cache export failed")
+            message = RankMessage(error=repr(exc))
+        # A fresh leader nonce distinguishes successive exports of one spec.
+        self.publication_id = self._sync_publication(message)[0].payload.hex()
+
+    def _load_weights(self):
         # Zero-copy IPC weight sharing requires a platform whose tensors can be
         # exported through multiprocessing reduction: CUDA-alike platforms
         # (CUDA / ROCm) via _share_cuda_, and NPU via native torch_npu reduction.
@@ -345,6 +393,9 @@ class WeightCacheDaemon:
         from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
         from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
         from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
+        from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+            prepare_model_config_for_construction,
+        )
 
         from .config import build_load_spec, path_checkpoint_id
 
@@ -365,7 +416,13 @@ class WeightCacheDaemon:
 
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
-        check_ipc_quant_support(quant_method, quant_config, where="daemon")
+        check_ipc_quant_support(
+            quant_method,
+            quant_config,
+            where="daemon",
+            model_config=model_config,
+            device=current_platform.get_device(self.gpu_id),
+        )
         check_hip_vmm_support(self.transport_name, quant_method)
         # Refuse incompatible launch modes before creating distributed groups.
         if reason := weight_cache_incompatibility(
@@ -383,13 +440,33 @@ class WeightCacheDaemon:
         # hf_config.quantization_config (e.g. via process_weights_after_loading),
         # which would produce a different hash than what the engine computes
         # from the original config.
-        self.config = msgspec.to_builtins(
-            build_load_spec(
+        try:
+            # Write the launch settings into the HF config as the engine does, before
+            # both identify the model.
+            prepare_model_config_for_construction(
+                model_config, is_draft_worker=False, device=current_platform.device_type
+            )
+            if _builds_host_ple_table(model_config):
+                raise ValueError(
+                    "--ple-offload-embedding keeps the PLE table in host memory, "
+                    "which the weight cache does not carry"
+                )
+            spec = build_load_spec(
                 model_config,
                 checkpoint_id=path_checkpoint_id(),
                 device=torch.device(current_platform.device_type, self.gpu_id),
             )
-        )
+            # Two formats can select the same files but use different collectives.
+            settings = (
+                spec.digest(include_rank=False),
+                load_format_identity(self.load_format),
+            )
+            message = RankMessage(agree=msgspec.msgpack.encode(settings))
+        except Exception as exc:
+            self._sync_publication(RankMessage(error=repr(exc)))
+            raise
+        self._sync_publication(message)
+        self.config = msgspec.to_builtins(spec)
 
         current_platform.empty_cache()
         memory_before_load = torch.cuda.memory_reserved(self.gpu_id)
@@ -426,6 +503,9 @@ class WeightCacheDaemon:
             f"Model loaded from disk in {elapsed:.2f}s"
         )
 
+        return spec, memory_before_load
+
+    def _export_weights(self, memory_before_load: int, quant_method: str) -> None:
         # Ensure every post-processing kernel has retired before we export the
         # memory: clients map these tensors (and must treat them as read-only)
         # and would otherwise risk observing half-written weights.
@@ -459,6 +539,27 @@ class WeightCacheDaemon:
             f"(transport={self.transport_name}, "
             f"preloaded_weights_bytes={self.preloaded_weights_bytes})."
         )
+
+    def _sync_publication(self, message: RankMessage) -> list[RankMessage]:
+        timeout = resolving_view(self.server_args).weight_cache_timeout
+        if timeout <= 0:
+            # Gloo reads timedelta(0) as its wait-forever sentinel.
+            raise ValueError(f"--weight-cache-timeout must be positive, got {timeout}")
+        group = get_parallel().world_group if dist.is_initialized() else None
+        try:
+            return sync_ranks(
+                group=group,
+                message=message,
+                timeout=datetime.timedelta(seconds=timeout),
+            )
+        except RuntimeError:
+            if group is None or group.world_size == 1:
+                raise
+            logger.exception(
+                "Weight cache publication failed, exiting without serving."
+            )
+            # Process-group teardown can block after a failed collective.
+            os._exit(1)
 
     @staticmethod
     def _assert_ipc_compatible_allocator() -> None:
@@ -672,6 +773,7 @@ class WeightCacheDaemon:
                         "status": "ok",
                         "protocol_version": PROTOCOL_VERSION,
                         "transport_backend": self.transport_backend.name,
+                        "publication_id": self.publication_id,
                     },
                 )
                 req = recv_msg(conn)
@@ -692,7 +794,14 @@ class WeightCacheDaemon:
 
         if req.get("type") == "query_config":
             # Client asks for config without requesting handles
-            send_msg(conn, {"status": "ok", "config": self.config})
+            send_msg(
+                conn,
+                {
+                    "status": "ok",
+                    "config": self.config,
+                    "publication_id": self.publication_id,
+                },
+            )
 
         elif req.get("type") == "fetch_state":
             # Client requests full state with IPC handles
@@ -781,34 +890,13 @@ def run_weight_cache_daemon(
     )
 
     daemon.load()
-    timeout = resolving_view(server_args).weight_cache_timeout
-    _await_cluster_ready_to_serve(timeout=timeout)
     if dist.get_world_size() > 1:
         # Every rank is past loading: free what only loading used, before an
         # engine on this GPU sizes its KV cache, and publish once all have.
+        # Destruction itself can wait for peers. Exit immediately on failure.
         daemon.release_nccl_communicators()
-        _await_cluster_ready_to_serve(timeout=timeout)
+        daemon._sync_publication(RankMessage())
     daemon.serve()
-
-
-def _await_cluster_ready_to_serve(timeout: int) -> None:
-    if timeout <= 0:
-        # Gloo reads timedelta(0) as its wait-forever sentinel.
-        raise ValueError(f"--weight-cache-timeout must be positive, got {timeout}")
-
-    try:
-        # Gate publication on the full PP×TP daemon world.
-        dist.monitored_barrier(
-            group=get_parallel().world_group.cpu_group,
-            timeout=datetime.timedelta(seconds=timeout),
-            wait_all_ranks=True,
-        )
-    except RuntimeError:
-        logger.exception(
-            "[weight_cache] cluster readiness barrier failed; exiting without serving."
-        )
-        # Process-group teardown can block after a failed collective.
-        os._exit(1)
 
 
 def spawn_weight_cache_daemon(

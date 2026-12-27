@@ -386,3 +386,107 @@ test('a permission error or other API failure still fails the check', async () =
     assert.deepEqual(warnings, []);
   }
 });
+
+test('trusted .ci-prefetch action path never executes PR scripts from GITHUB_WORKSPACE', async () => {
+  const os = require('node:os');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sglang-health-action-'));
+  try {
+    const trustedActionDir = path.join(tmpDir, '.ci-prefetch', '.github', 'actions', 'check-pr-test-health');
+    const trustedScriptsDir = path.join(tmpDir, '.ci-prefetch', '.github', 'scripts');
+    const prScriptsDir = path.join(tmpDir, '.github', 'scripts');
+    fs.mkdirSync(trustedActionDir, { recursive: true });
+    fs.mkdirSync(trustedScriptsDir, { recursive: true });
+    fs.mkdirSync(prScriptsDir, { recursive: true });
+
+    fs.copyFileSync(
+      path.join(WORKSPACE, '.github/scripts/check-pr-test-health.cjs'),
+      path.join(trustedScriptsDir, 'check-pr-test-health.cjs'),
+    );
+    fs.copyFileSync(
+      path.join(WORKSPACE, '.github/scripts/ci-labels.cjs'),
+      path.join(trustedScriptsDir, 'ci-labels.cjs'),
+    );
+    // Poison the PR workspace copies: loading either would immediately fail this test.
+    fs.writeFileSync(
+      path.join(prScriptsDir, 'check-pr-test-health.cjs'),
+      "throw new Error('PR check-pr-test-health.cjs must not execute');\n",
+    );
+    fs.writeFileSync(
+      path.join(prScriptsDir, 'ci-labels.cjs'),
+      "throw new Error('PR ci-labels.cjs must not execute');\n",
+    );
+
+    const runAction = githubScript(yaml, '        ');
+    const prevActionPath = process.env.ACTION_PATH;
+    const prevWorkspace = process.env.GITHUB_WORKSPACE;
+    process.env.ACTION_PATH = trustedActionDir;
+    process.env.GITHUB_WORKSPACE = tmpDir;
+    try {
+      const failures = [];
+      const github = {
+        rest: {
+          checks: {
+            listForRef: async () => ({
+              data: { check_runs: [{ app: { slug: 'github-actions' }, status: 'completed', conclusion: 'success' }] },
+            }),
+          },
+          pulls: { get: async () => ({ data: { labels: [] } }) },
+          actions: { listJobsForWorkflowRun: () => {} },
+        },
+        paginate: async () => [{
+          name: 'base-a-test-1-gpu-small / base-a-test-1-gpu-small (0)',
+          status: 'completed',
+          conclusion: 'failure',
+          steps: [{ name: 'Run test', conclusion: 'failure' }],
+        }],
+      };
+      const context = {
+        eventName: 'pull_request_target',
+        repo: { owner: 'owner', repo: 'repo' },
+        sha: 'base',
+        runId: 7,
+        payload: { pull_request: { number: 42, head: { sha: 'head' }, labels: [] } },
+      };
+      const core = { info: () => {}, warning: () => {}, setFailed: msg => failures.push(msg) };
+      await runAction({ github, context, core });
+      assert.deepEqual(failures, [
+        'Fail-fast: skipping — root cause job(s): base-a-test-1-gpu-small / base-a-test-1-gpu-small (0)',
+      ]);
+    } finally {
+      if (prevActionPath === undefined) delete process.env.ACTION_PATH;
+      else process.env.ACTION_PATH = prevActionPath;
+      if (prevWorkspace === undefined) delete process.env.GITHUB_WORKSPACE;
+      else process.env.GITHUB_WORKSPACE = prevWorkspace;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('.ci-prefetch health cascades are filtered while .ci-prefetch maintenance failures remain roots', async () => {
+  const cascade = await check({
+    jobs: [
+      failed('wait-for-base-b', 'Run ./.github/actions/wait-for-jobs'),
+      failed('base-b-test-1-gpu-large / base-b-test-1-gpu-large (0)', 'Run ./.ci-prefetch/.github/actions/check-pr-test-health'),
+    ],
+  });
+  assert.deepEqual(cascade.failures, []);
+
+  const maint = await check({
+    independentTestJobPrefix: diffusionPrefix,
+    jobs: [diffusionJob('diffusion-1-gpu-h100 (0)', 'Run ./.ci-prefetch/.github/actions/check-maintenance')],
+  });
+  assert.match(maint.failures[0], /diffusion-1-gpu-h100/);
+});
+
+test('early-failure cancel observer meta jobs are never treated as root causes', async () => {
+  const result = await check({
+    failedJobNames: [
+      'cancel-on-base-a-failure',
+      'cancel-on-base-a-cpu-failure',
+      'cancel-on-base-b-failure',
+      'cancel-on-diffusion-cpu-failure',
+    ],
+  });
+  assert.deepEqual(result.failures, []);
+});

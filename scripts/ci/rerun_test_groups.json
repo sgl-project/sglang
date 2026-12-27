@@ -252,7 +252,6 @@
     "registered/unit/lora/test_moe_lora_masked_capacity.py",
     "registered/unit/lora/test_moe_lora_plan_tables.py",
     "registered/unit/lora/test_moe_lora_route_factory.py",
-    "registered/unit/lora/test_moe_lora_stage_dispatch.py",
     "registered/unit/lora/test_moe_lora_stage_slab.py",
     "registered/unit/lora/test_moe_lora_w4a16_selection.py",
     "registered/unit/lora/test_triton_dp_attention_unit.py",
@@ -271,13 +270,18 @@
     "registered/unit/models/test_inkling_per_expert_sync.py",
     "registered/unit/models/test_interns1pro_fope_loader_layout.py",
     "registered/unit/models/test_mimo_fused_qkv_loader_layout.py",
-    "registered/unit/models/test_nano_nemotron_vl.py",
     "registered/unit/models/test_nemotron_h_shared_add.py",
     "registered/unit/server_args/test_server_args.py"
   ],
   "weight-cache-daemon": [
     "registered/model_loading/test_weight_cache_daemon.py",
+    "registered/unit/model_loader/test_load_diff_format.py",
+    "registered/unit/model_loader/test_load_diff_install.py",
+    "registered/unit/model_loader/test_weight_cache_daemon_release.py",
+    "registered/unit/model_loader/test_weight_cache_hip_vmm.py",
     "registered/unit/model_loader/test_weight_cache_protocol.py",
+    "registered/unit/model_loader/test_weight_cache_quant_paths.py",
+    "registered/unit/model_loader/test_weight_cache_snapshot_loader.py",
     "registered/unit/model_loader/test_weight_cache_vmm_fd.py"
   ],
   "vlm": [
@@ -287,7 +291,6 @@
     "registered/asr/test_serving_transcription_qwen3.py",
     "registered/asr/test_serving_transcription_whisper.py",
     "registered/e2e/models/test_inkling.py",
-    "registered/e2e/models/test_inkling_unified.py",
     "registered/observability/test_encoder_server_metrics.py",
     "registered/unit/models/test_pixtral_multi_image.py",
     "registered/unit/models/test_unlimited_ocr_crop_transfer_cuda.py",
@@ -297,7 +300,19 @@
     "registered/basic_perf/test_vlm_serving_flashinfer.py",
     "registered/disaggregation/test_epd_disaggregation.py",
     "registered/e2e/models/test_vlm_models.py",
-    "registered/perf/models/test_vlms_perf.py"
+    "registered/perf/models/test_vlms_perf.py",
+    "registered/unit/entrypoints/openai/test_whisper_adapter.py",
+    "registered/unit/layers/test_bailing_mrope_shape.py",
+    "registered/unit/managers/test_mm_shm_error_consensus.py",
+    "registered/unit/models/test_kimi_k25.py",
+    "registered/unit/models/test_llava.py",
+    "registered/unit/models/test_moss_vl_processor.py",
+    "registered/unit/models/test_nemotron_parse.py",
+    "registered/unit/models/test_nemotron_shortcut_model.py",
+    "registered/unit/models/test_unlimited_ocr_spatial_metadata.py"
+  ],
+  "diffusion": [
+    "registered/unit/diffusion/"
   ],
   "cli": [
     "registered/unit/cli/",

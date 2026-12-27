@@ -7,34 +7,34 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for Qwen3.5-397B-A17B on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [Qwen3.5-397B-A17B Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
 ### Low Latency
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 128k+1k | 20ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8p-in128k-out1k-20ms) |
-| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 16k+1k | 20ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8p-in16k-out1k-20ms) |
-| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 3.5k+1.5k | 22.2ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8p-in3k5-out1k5-22-2ms) |
-| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 64k+1k | 20ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8p-in64k-out1k-20ms) |
+| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 128k+1k | 20ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8cards-in128k-out1k-20ms) |
+| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 16k+1k | 20ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8cards-in16k-out1k-20ms) |
+| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 3.5k+1.5k | 22.2ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8cards-in3k5-out1k5-22-2ms) |
+| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 64k+1k | 20ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8cards-in64k-out1k-20ms) |
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 128k+1k | 50ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8p-in128k-out1k-50ms) |
-| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 128k+1k (90% prefix cache hit rate) | 50ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8p-in128k-out1k-prefix90-50ms) |
-| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 16k+1k | 50ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8p-in16k-out1k-50ms) |
-| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 3.5k+1.5k | 50ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8p-in3k5-out1k5-50ms) |
-| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 64k+1k | 50ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8p-in64k-out1k-50ms) |
-| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 64k+1k (90% prefix cache hit rate) | 50ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8p-in64k-out1k-prefix90-50ms) |
+| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 128k+1k | 50ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8cards-in128k-out1k-50ms) |
+| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 128k+1k (90% prefix cache hit rate) | 50ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8cards-in128k-out1k-prefix90-50ms) |
+| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 16k+1k | 50ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8cards-in16k-out1k-50ms) |
+| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 3.5k+1.5k | 50ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8cards-in3k5-out1k5-50ms) |
+| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 64k+1k | 50ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8cards-in64k-out1k-50ms) |
+| Qwen3.5-397B-A17B | A3 Series Products | 8 | PD Mixed | 64k+1k (90% prefix cache hit rate) | 50ms | W4A8 INT8 | [Optimal Configuration](#qwen3-5-397b-a17b-w4a8-8cards-in64k-out1k-prefix90-50ms) |
 
 ## Optimal Configuration
 
 <a id="single-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
-### Qwen3.5-397B-A17B W4A8 8P IN128K OUT1K 20ms
+### Qwen3.5-397B-A17B W4A8 8Cards IN128K OUT1K 20ms
 
 **Model**: Qwen3.5-397B-A17B
 
@@ -88,7 +88,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -138,7 +138,7 @@ python -m sglang.benchmark.server_traffic \
     --request-rate inf
 ```
 
-### Qwen3.5-397B-A17B W4A8 8P IN128K OUT1K 50ms
+### Qwen3.5-397B-A17B W4A8 8Cards IN128K OUT1K 50ms
 
 **Model**: Qwen3.5-397B-A17B
 
@@ -192,7 +192,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -243,7 +243,7 @@ python -m sglang.benchmark.server_traffic \
     --top-p 0.95
 ```
 
-### Qwen3.5-397B-A17B W4A8 8P IN128K OUT1K PREFIX90 50ms
+### Qwen3.5-397B-A17B W4A8 8Cards IN128K OUT1K PREFIX90 50ms
 
 **Model**: Qwen3.5-397B-A17B
 
@@ -297,7 +297,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -329,7 +329,7 @@ python3 -m sglang.launch_server \
 
 #### Benchmark
 
-We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
+We tested it based on the `generated-shared-prefix` dataset with 90% cache hit:
 `--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
 `--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
@@ -351,7 +351,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### Qwen3.5-397B-A17B W4A8 8P IN16K OUT1K 20ms
+### Qwen3.5-397B-A17B W4A8 8Cards IN16K OUT1K 20ms
 
 **Model**: Qwen3.5-397B-A17B
 
@@ -406,7 +406,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -459,7 +459,7 @@ python -m sglang.benchmark.server_traffic \
     --request-rate inf
 ```
 
-### Qwen3.5-397B-A17B W4A8 8P IN16K OUT1K 50ms
+### Qwen3.5-397B-A17B W4A8 8Cards IN16K OUT1K 50ms
 
 **Model**: Qwen3.5-397B-A17B
 
@@ -514,7 +514,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -567,7 +567,7 @@ python -m sglang.benchmark.server_traffic \
     --request-rate inf
 ```
 
-### Qwen3.5-397B-A17B W4A8 8P IN3K5 OUT1K5 22.2ms
+### Qwen3.5-397B-A17B W4A8 8Cards IN3K5 OUT1K5 22.2ms
 
 **Model**: Qwen3.5-397B-A17B
 
@@ -622,7 +622,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -674,7 +674,7 @@ python -m sglang.benchmark.server_traffic \
     --request-rate inf
 ```
 
-### Qwen3.5-397B-A17B W4A8 8P IN3K5 OUT1K5 50ms
+### Qwen3.5-397B-A17B W4A8 8Cards IN3K5 OUT1K5 50ms
 
 **Model**: Qwen3.5-397B-A17B
 
@@ -730,7 +730,7 @@ export SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -784,7 +784,7 @@ python -m sglang.benchmark.server_traffic \
     --top-p 0.95
 ```
 
-### Qwen3.5-397B-A17B W4A8 8P IN64K OUT1K 20ms
+### Qwen3.5-397B-A17B W4A8 8Cards IN64K OUT1K 20ms
 
 **Model**: Qwen3.5-397B-A17B
 
@@ -838,7 +838,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -893,7 +893,7 @@ python -m sglang.benchmark.server_traffic \
     --top-p 0.95
 ```
 
-### Qwen3.5-397B-A17B W4A8 8P IN64K OUT1K 50ms
+### Qwen3.5-397B-A17B W4A8 8Cards IN64K OUT1K 50ms
 
 **Model**: Qwen3.5-397B-A17B
 
@@ -947,7 +947,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -1002,7 +1002,7 @@ python -m sglang.benchmark.server_traffic \
     --top-p 0.95
 ```
 
-### Qwen3.5-397B-A17B W4A8 8P IN64K OUT1K PREFIX90 50ms
+### Qwen3.5-397B-A17B W4A8 8Cards IN64K OUT1K PREFIX90 50ms
 
 **Model**: Qwen3.5-397B-A17B
 
@@ -1056,7 +1056,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --attention-backend ascend \
@@ -1090,7 +1090,7 @@ python3 -m sglang.launch_server \
 
 #### Benchmark
 
-We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
+We tested it based on the `generated-shared-prefix` dataset with 90% cache hit:
 `--gsp-system-prompt-len 58982` = `int(65536 * 0.9)` is the shared prefix portion.
 `--gsp-question-len 6553` = `int(65536 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
