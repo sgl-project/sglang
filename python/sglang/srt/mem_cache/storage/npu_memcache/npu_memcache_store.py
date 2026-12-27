@@ -237,6 +237,7 @@ class NpuMemcacheStore(HiCacheStorage):
         if storage_config is not None:
             self.is_mla_backend = storage_config.is_mla_model
             self.local_rank = storage_config.tp_rank
+            self.tp_size = storage_config.tp_size
             self.pp_rank = storage_config.pp_rank
             self.pp_size = storage_config.pp_size
             self.attn_cp_rank = storage_config.attn_cp_rank
@@ -245,18 +246,32 @@ class NpuMemcacheStore(HiCacheStorage):
         else:
             self.is_mla_backend = False
             self.local_rank = 0
+            self.tp_size = 1
             self.pp_rank = 0
             self.pp_size = 1
             self.attn_cp_rank = 0
             self.attn_cp_size = 1
 
+        # Use the backend tag and model name as a prefix to isolate tenants
+        # and models sharing one memcache, as MooncakeStore does. The
+        # controller folds the storage format and KV dtype into model_name.
+        prefix_parts = []
+        if self.extra_backend_tag is not None:
+            prefix_parts.append(str(self.extra_backend_tag))
+        if storage_config is not None and storage_config.model_name:
+            prefix_parts.append("-".join(storage_config.model_name.split("/")))
+        self.config_prefix = "_".join(prefix_parts) if prefix_parts else None
+
         self.enable_pp = self.pp_size > 1
         self.enable_cp = self.attn_cp_size > 1
+        # Which KV heads a TP rank holds depends on the TP width: rank 1 of
+        # TP4 and rank 1 of TP8 hold different heads, so MHA keys carry both.
+        mha_shard = f"{self.local_rank}of{self.tp_size}"
         if self.enable_pp or self.enable_cp:
-            self.mha_suffix = f"{self.local_rank}_{self.pp_rank}_{self.attn_cp_rank}"
+            self.mha_suffix = f"{mha_shard}_{self.pp_rank}_{self.attn_cp_rank}"
             self.mla_suffix = f"{self.pp_rank}_{self.attn_cp_rank}"
         else:
-            self.mha_suffix = f"{self.local_rank}"
+            self.mha_suffix = mha_shard
             self.mla_suffix = ""
 
         self.split_factor = 0
@@ -266,13 +281,15 @@ class NpuMemcacheStore(HiCacheStorage):
             )
             base_rank = self.local_rank * self.split_factor
             target_ranks = [base_rank + i for i in range(self.split_factor)]
+            # Split shards are keyed like the ranks of a TP-tp_lcm_size server.
+            lcm_size = self.storage_config.tp_lcm_size
             if self.enable_pp or self.enable_cp:
                 self.mha_suffix = [
-                    f"{rank}_{self.pp_rank}_{self.attn_cp_rank}"
+                    f"{rank}of{lcm_size}_{self.pp_rank}_{self.attn_cp_rank}"
                     for rank in target_ranks
                 ]
             else:
-                self.mha_suffix = [f"{rank}" for rank in target_ranks]
+                self.mha_suffix = [f"{rank}of{lcm_size}" for rank in target_ranks]
 
         self.registered_pools = {}
         self.gb_per_page = None
@@ -386,9 +403,9 @@ class NpuMemcacheStore(HiCacheStorage):
             self.register_buffer(buf)
 
     def _tag_keys(self, keys: List[str]) -> List[str]:
-        if self.extra_backend_tag is None:
+        if self.config_prefix is None:
             return keys
-        return [f"{self.extra_backend_tag}_{key}" for key in keys]
+        return [f"{self.config_prefix}_{key}" for key in keys]
 
     def _mla_uses_kv_split(self) -> bool:
         return (
@@ -669,7 +686,7 @@ class NpuMemcacheStore(HiCacheStorage):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        # Apply extra_backend_tag prefix if available
+        # Apply the backend tag and model-name prefix
         keys = self._tag_keys(keys)
 
         key_strs, buffer_ptrs, buffer_sizes = self._batch_preprocess(keys, host_indices)
@@ -694,7 +711,7 @@ class NpuMemcacheStore(HiCacheStorage):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        # Apply extra_backend_tag prefix if available
+        # Apply the backend tag and model-name prefix
         page_keys = self._tag_keys(keys)
 
         key_strs, buffer_ptrs, buffer_sizes = self._batch_preprocess(
