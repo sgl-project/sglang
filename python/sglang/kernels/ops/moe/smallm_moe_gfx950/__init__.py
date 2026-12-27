@@ -35,10 +35,10 @@ _DIR = os.path.dirname(os.path.abspath(__file__))
 _SRC = os.path.join(_DIR, "smallm_moe.hip")
 DIM = 4096
 MAX_TOK = 64  # kernel list capacity (tokens per expert) and workspace size
-# Dispatch cap per per-rank intermediate: above it aiter's flydsl path is faster
+# Dispatch cap per per-rank intermediate: above it aiter's flydsl path is on par or faster
 # (crossover ~44 tokens at 256 / TP4). At 128 (TP8), on topk_ids captured from a
-# serving run, the crossover lies between 56 and 64 tokens (at most 0.96x of aiter's
-# time at 56, 1.03x at 64 MTP-verify tokens). Intermediate 512 has a lower crossover;
+# serving run, this kernel takes at most 0.96x of aiter's time at 56 tokens on MI355X
+# (1.03x at 64) and 1.00x to 1.02x on MI350X. Intermediate 512 has a lower crossover;
 # its GLM-5.3-Flash TP4 shape (8 or 9 slots) is dispatched up to 16 tokens, and its
 # Qwen3.5 TP2 shape (10 or 11) not at all.
 MAX_TOK_DISPATCH = {256: 40, 512: 16, 128: 56}
