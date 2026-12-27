@@ -29,10 +29,10 @@ pub use self::media::{
 pub(crate) use self::models::deepseek_v4_thinking;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
-    MINIMAX_M3_IMAGE_TOKEN, MiniMaxM3RenderTarget, QWEN38_DEVELOPER_ERROR, deep_sort,
-    encode_tools_to_typescript, is_beam, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
-    preserve_messages, prints_arguments_as_xml, render_beam, render_deepseek_v4, render_glm53,
-    render_kimi_k3, render_minimax_m3, render_qwen38, render_step3p5, takes_content_parts,
+    MINIMAX_M3_IMAGE_TOKEN, QWEN38_DEVELOPER_ERROR, deep_sort, encode_tools_to_typescript, is_beam,
+    is_glm53, is_minimax_m3, is_qwen38, is_step3p5, preserve_messages, render_beam,
+    render_deepseek_v4, render_glm53, render_kimi_k3, render_minimax_m3, render_qwen38,
+    render_step3p5, takes_content_parts,
 };
 #[cfg(feature = "openai")]
 pub(crate) use self::models::{
@@ -122,8 +122,6 @@ pub enum ChatFormatter {
     /// MiniMax-M3's and M3.1's Jinja template, which `render_request` renders as SGLang does.
     MiniMaxM3 {
         formatter: PromptFormatter,
-        /// The template prints tool-call argument scalars through M3's `to_xml`.
-        xml_arguments: bool,
         /// Python's content format; unknown formats decline parts-list requests.
         content_parts: Option<bool>,
         /// Private context key, chosen not to collide with template variables.
@@ -326,17 +324,13 @@ impl ChatFormatter {
             ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
             ChatFormatter::MiniMaxM3 {
                 formatter,
-                xml_arguments,
                 content_parts,
                 message_context,
                 ..
             } => render_minimax_m3(
-                MiniMaxM3RenderTarget {
-                    formatter,
-                    xml_arguments: *xml_arguments,
-                    content_parts: *content_parts,
-                    message_context,
-                },
+                formatter,
+                *content_parts,
+                message_context,
                 &request,
                 default_kwargs,
                 None,
@@ -414,7 +408,6 @@ impl ChatFormatter {
     ) -> Result<MediaPrompt, TemplateError> {
         let ChatFormatter::MiniMaxM3 {
             formatter,
-            xml_arguments,
             content_parts,
             message_context,
             ..
@@ -430,12 +423,9 @@ impl ChatFormatter {
         }
         let mut media = Vec::new();
         let (prompt, prefix) = render_minimax_m3(
-            MiniMaxM3RenderTarget {
-                formatter,
-                xml_arguments: *xml_arguments,
-                content_parts: *content_parts,
-                message_context,
-            },
+            formatter,
+            *content_parts,
+            message_context,
             &request,
             default_kwargs,
             Some(&mut media),
