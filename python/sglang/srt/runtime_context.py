@@ -802,6 +802,12 @@ class ForwardFlags:
         # of the DP shard (True) or the gathered full shard on every rank
         # (False). None means the stage did not declare it.
         "moe_input_attn_tp_sliced": None,
+        # The decoder layer verified boundary and residual eligibility for
+        # the A3 rank-local DSA -> MegaMoE handoff, so the attention core may
+        # keep its output on this rank's token rows. Scoped by the decoder
+        # around the attention call; the core reads it and no other caller
+        # is prepared to receive a rank-local output.
+        "npu_a3_local_projection": False,
     }
 
     # Read/written inside compiled graphs (vocab embedding, layer boundaries,

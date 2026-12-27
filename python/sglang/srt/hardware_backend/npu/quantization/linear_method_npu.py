@@ -339,6 +339,41 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         return output.reshape(output_shape)
 
 
+def get_quant_mm_reduce_scatter():
+    import torch_npu
+
+    return getattr(torch_npu, "npu_quant_mm_reduce_scatter", None) or getattr(
+        torch.ops.npu, "npu_quant_mm_reduce_scatter", None
+    )
+
+
+def npu_mxfp8_mm_reduce_scatter(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    hcom: str,
+    world_size: int,
+) -> torch.Tensor:
+    qx, sx = npu_quant_ops.dynamic_mx_quant(
+        x.contiguous(), dst_type=torch.float8_e4m3fn
+    )
+    # The fused op takes scales in storage order for transposed [K, N] weights.
+    if not weight.is_contiguous():
+        scale = scale.transpose(0, 1)
+    e8m0 = _get_float8_e8m0fnu_dtype()
+    output, _ = get_quant_mm_reduce_scatter()(
+        qx,
+        weight,
+        hcom,
+        world_size,
+        x1_scale=sx.view(e8m0).reshape(x.shape[0], -1, 2),
+        x2_scale=scale.view(e8m0),
+        group_sizes=[1, 1, MXFP8_BLOCK_SIZE],
+        y_dtype=torch.bfloat16,
+    )
+    return output
+
+
 def npu_w8a8_mxfp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
