@@ -2253,14 +2253,9 @@ class AutoencoderKLWan(ParallelTiledVAE):
                         feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
                     ):
                         out = None
-                        last_chunk_meta = None
                         frame_offset = 0
-                        temporal_ratio = int(
-                            getattr(self.config, "scale_factor_temporal", None)
-                            or self.temporal_compression_ratio
-                        )
                         expected_total_frames = (
-                            1 + (iter_ - 1) * temporal_ratio if iter_ > 0 else 0
+                            1 + (iter_ - 1) * self.temporal_compression_ratio
                         )
                         fallback_chunks = None
                         for i in range(iter_):
@@ -2275,20 +2270,15 @@ class AutoencoderKLWan(ParallelTiledVAE):
                             if on_frames is not None:
                                 on_frames(chunk)
                             if stream_only:
-                                last_chunk_meta = (
-                                    chunk.shape[0],
-                                    chunk.shape[1],
-                                    chunk.shape[3],
-                                    chunk.shape[4],
-                                    chunk.device,
-                                    chunk.dtype,
-                                )
+                                if i == iter_ - 1:
+                                    return chunk.new_empty(
+                                        (*chunk.shape[:2], 0, *chunk.shape[3:])
+                                    )
                                 del chunk
                                 continue
-                            chunk_frames = chunk.shape[2]
                             if iter_ == 1:
-                                out = chunk
-                                break
+                                return chunk
+                            chunk_frames = chunk.shape[2]
                             if out is None and fallback_chunks is None:
                                 if chunk_frames == 1 and expected_total_frames > 1:
                                     out = torch.empty(
@@ -2316,16 +2306,10 @@ class AutoencoderKLWan(ParallelTiledVAE):
                             else:
                                 fallback_chunks.append(chunk)
                         if stream_only:
-                            if last_chunk_meta is not None:
-                                b, c, h, w, dev, dt = last_chunk_meta
-                                out = torch.empty((b, c, 0, h, w), device=dev, dtype=dt)
-                            else:
-                                out = torch.empty(
-                                    (z.shape[0], 3, 0, 0, 0),
-                                    device=z.device,
-                                    dtype=torch.float32,
-                                )
-                        elif out is not None and frame_offset != out.shape[2]:
+                            return z.new_empty(
+                                (z.shape[0], 3, 0, 0, 0), dtype=torch.float32
+                            )
+                        if out is not None and frame_offset != out.shape[2]:
                             out = out[:, :, :frame_offset].contiguous()
                         elif fallback_chunks is not None:
                             out = torch.cat(fallback_chunks, dim=2)

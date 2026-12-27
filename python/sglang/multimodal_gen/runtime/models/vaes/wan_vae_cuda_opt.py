@@ -270,10 +270,13 @@ def _patch_resample_conv2d(conv: nn.Conv2d) -> None:
     """Keep 2D upsample Conv2d weights channels_last and fuse NHWC bias via Triton."""
     if getattr(conv, "_sgl_cl_bias_patched", False):
         return
-    if conv.weight.is_cuda and conv.weight.dim() == 4:
+    if conv.weight.is_cuda and not conv.weight.is_contiguous(
+        memory_format=torch.channels_last
+    ):
         try:
             conv.weight.data = conv.weight.data.to(memory_format=torch.channels_last)
-        except Exception:
+        except RuntimeError:
+            # Keep the original weights if the layout conversion is unavailable.
             pass
     if conv.bias is None:
         conv._sgl_cl_bias_patched = True
