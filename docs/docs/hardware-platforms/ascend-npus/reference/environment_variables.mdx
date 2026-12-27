@@ -92,6 +92,11 @@ This document provides a list of commonly used environment variables and aims to
       <td>Under DCP, a DSA extend with more new tokens than this gathers <br/> the prefix KV whatever the byte comparison says, because the <br/> query path's FP32 merge grows with the new tokens.</td>
       <td><code>4096</code></td>
     </tr>
+    <tr>
+      <td><code>SGLANG_NPU_FAST_DCP_REMAP</code></td>
+      <td>Fuses DCP sparse index remapping into an Ascend Triton kernel followed by native descending FP32 <code>torch.sort</code> (<code>aclnnSort</code>), eliminating the multi-op PyTorch <code>argsort</code>/<code>int64</code>/<code>gather</code> chain on Ascend NPUs.</td>
+      <td><code>false</code></td>
+    </tr>
   </tbody>
 </table>
 
