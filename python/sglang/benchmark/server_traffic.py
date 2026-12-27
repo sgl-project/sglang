@@ -513,7 +513,9 @@ async def benchmark(
         "tag": args.tag,
         "backend": args.backend,
         "dataset_name": args.dataset_name,
-        "request_rate": "trace" if args.use_trace_timestamps else args.request_rate,
+        "request_rate": (
+            "trace" if is_mooncake or args.use_trace_timestamps else args.request_rate
+        ),
         "max_concurrency": args.max_concurrency,
         **dataset_specific_args(args),
         # Information
@@ -641,7 +643,9 @@ def print_traffic_result(
         ("Backend:", args.backend, ""),
         (
             "Traffic request rate:",
-            "trace" if args.use_trace_timestamps else args.request_rate,
+            "trace"
+            if args.dataset_name == "mooncake" or args.use_trace_timestamps
+            else args.request_rate,
             "",
         ),
         (
