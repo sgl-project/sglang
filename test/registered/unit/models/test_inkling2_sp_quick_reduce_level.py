@@ -10,6 +10,7 @@ from unittest import mock
 import torch
 
 from sglang.kernels.ops.communication.quick_rs_ag_hip import FP, INT4, INT6, INT8
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.inkling_common import inkling2_moe_aiter, inkling2_sp_hip
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -92,6 +93,40 @@ class TestInkling2SpWanted(CustomTestCase):
         # --nnodes 2: QuickRsAg's HIP IPC handles cannot be opened on the other node
         self.assertFalse(self._wanted([True] * 4 + [False] * 4))
         self.assertFalse(self._wanted(one_node, disable_custom_all_reduce=True))
+
+
+class TestInkling2SpStepRows(CustomTestCase):
+    """applies() at TP8 with a 16384-token chunk: a step runs SP only if its rows per rank give every part of the
+    MoE gather (MX-quantized input, e8m0 scales, FP32 top-k weights, INT32 top-k ids) a multiple of 16 bytes, as
+    the gather kernel requires; any other step keeps the full-row path."""
+
+    def _applies(self, tokens, top_k, hidden=4608):
+        # QuickRsAg needs the GPUs; the step's decision reads only these fields.
+        sp_comms = SimpleNamespace(
+            world=8,
+            max_tokens=16384,
+            rows_multiple=inkling2_sp_hip._moe_rows_multiple(hidden, top_k),
+        )
+        batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        with mock.patch.object(inkling2_sp_hip, "_COMMS", sp_comms):
+            return inkling2_sp_hip.applies(batch, tokens)
+
+    def test_odd_rows_per_rank_at_top_k_2(self):
+        # 8200 tokens: 1025 rows per rank, 8200 bytes of weights and of ids
+        self.assertFalse(self._applies(8200, top_k=2))
+        # 1024 and 1026 rows
+        self.assertTrue(self._applies(8192, top_k=2))
+        self.assertTrue(self._applies(8208, top_k=2))
+
+    def test_scale_rows(self):
+        # hidden 4352 (17 x 256): 136 bytes of scales per row, so top-8 needs an even row count too
+        self.assertFalse(self._applies(8200, top_k=8, hidden=4352))
+        self.assertTrue(self._applies(8208, top_k=8, hidden=4352))
+
+    def test_inkling_2_small_takes_every_step(self):
+        # hidden 4608, top-8: 2304, 144 and 32 bytes per row, so any row count fits
+        for tokens in range(8192, 8192 + 64):
+            self.assertTrue(self._applies(tokens, top_k=8), tokens)
 
 
 if __name__ == "__main__":

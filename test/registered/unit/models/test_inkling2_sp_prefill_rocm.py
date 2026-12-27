@@ -9,7 +9,12 @@ TestInkling2SpPrefillLayers runs the real modules on 8 GPUs: an Inkling2CausalLL
 layer and a second local layer across a block boundary (MXFP8 experts on AITER), SP against the full-row forward,
 eager and replayed from a CUDA graph. At ROCM_QUICK_REDUCE_QUANTIZATION NONE, SP equals bitwise the full-row forward
 whose cross-rank sums are rounded as its reduce-scatter rounds them; at INT8 its error (output and conv states) is
-within twice that of the full-row path's INT8 quick reduce."""
+within twice that of the full-row path's INT8 quick reduce. At top-k 2 a step of 1025 rows per rank (8200 bytes of
+top-k weights and of ids per rank, off the MoE gather's 16-byte atoms) keeps the full-row path and its output, and
+1026 rows run SP.
+
+TestInkling2SpMoeGatherRows checks on 2, 4 and 8 GPUs that applies() admits a step exactly when gather_rows can move
+the MoE parts of its rows per rank."""
 
 import contextlib
 import multiprocessing
@@ -374,7 +379,7 @@ def _init_layers(model, rank, world, dev):
         p.data.copy_(value.to(p.dtype))
 
 
-def _layers_model(rank, world, dev):
+def _layers_model(rank, world, dev, top_k=8):
     """An Inkling2CausalLLM of a local, a global and a second local layer across a block boundary, MXFP8 experts,
     random weights. Not NVFP4: identical calls of AITER's fused MoE for it can differ in a few rows (seen on AITER
     09497204a), and test_inkling2_rocm.py covers its pre-quantized input."""
@@ -389,7 +394,7 @@ def _layers_model(rank, world, dev):
 
     config = Inkling2ModelConfig(
         num_hidden_layers=3, n_layers_per_attn_res_block=2, local_layer_ids=[0, 2], n_routed_experts=_EXPERTS,
-        vocab_size=64, padded_vocab_size=64, unpadded_vocab_size=64,
+        num_experts_per_tok=top_k, vocab_size=64, padded_vocab_size=64, unpadded_vocab_size=64,
     )  # fmt: skip
     groups = [precision_group("mxfp8", names(0, 1, 2))]
     quant = Inkling2QuantConfig({"model": {"parameter_groups": groups}})
@@ -399,7 +404,7 @@ def _layers_model(rank, world, dev):
     return model
 
 
-def _run_layers(rank, world, port):
+def _run_layers(rank, world, port, check=None):
     from sglang.srt.distributed import parallel_state
     from sglang.test.test_utils import publish_build_topology
 
@@ -413,13 +418,13 @@ def _run_layers(rank, world, port):
     parallel_state.initialize_model_parallel(backend="nccl")
     try:
         with torch.no_grad():
-            _check_layers(rank, world)
+            (check or _check_layers)(rank, world)
     finally:
         parallel_state.destroy_model_parallel()
         parallel_state.destroy_distributed_environment()
 
 
-def _layers_setup(rank, world):
+def _layers_setup(rank, world, shard=LAYERS_SHARD, top_k=8):
     """The layers test's model and one extend step of _layout: run() resets the conv states and returns the
     forward's output and the written conv states."""
     from sglang.kernels.ops.mamba.inkling_sconv_triton import (
@@ -433,7 +438,7 @@ def _layers_setup(rank, world):
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
     dev = torch.device("cuda", rank)
-    model = _layers_model(rank, world, dev)
+    model = _layers_model(rank, world, dev, top_k)
     for layer in model.layers:  # as post_load_weights
         layer.mlp.experts.swizzle_nvfp4_scales()
         layer.mlp.experts.prepare_mxfp8_cutlass_scales()
@@ -443,7 +448,7 @@ def _layers_setup(rank, world):
     assert model.sp_prefill, "SP is not wanted on this setup"
     assert all(layer.mlp.experts.aiter_moe is not None for layer in model.layers)
 
-    lens, prefix, track = _layout(world, LAYERS_SHARD)
+    lens, prefix, track = _layout(world, shard)
     tokens, batch = sum(lens), len(lens)
     slots = torch.arange(3, 3 + 2 * batch, 2, device=dev, dtype=torch.int32)
     track_dst = torch.arange(20, 20 + batch, device=dev, dtype=torch.int64)
@@ -517,7 +522,7 @@ def _layers_setup(rank, world):
     )
 
 
-def _check_layers(rank, world):
+def _check_layers(rank, world, shard=LAYERS_SHARD, top_k=8):
     """The SP forward of the model, eager and replayed from a CUDA graph, against a reference full-row forward: output
     and written conv states. The reference takes every cross-rank sum in fp32. At NONE it rounds each sum as SP's
     reduce-scatter does (fp16 of x / 16, so magnitudes below about 1e-4 lose bits) and SP must equal it bitwise; the
@@ -530,7 +535,7 @@ def _check_layers(rank, world):
     from sglang.srt.runtime_context import get_parallel
 
     level = os.environ["ROCM_QUICK_REDUCE_QUANTIZATION"]
-    step = _layers_setup(rank, world)
+    step = _layers_setup(rank, world, shard, top_k)
     model, fb, tokens = step.model, step.fb, step.tokens
     forward, reset, results, run = step.forward, step.reset, step.results, step.run
     dev = torch.device("cuda", rank)
@@ -629,6 +634,84 @@ def _check_layers(rank, world):
     assert not failures, failures
 
 
+def _check_top2_rows(rank, world):
+    """Top-k 2: 1025 rows per rank give 8200 bytes of FP32 top-k weights and of INT32 ids per rank, which the MoE
+    gather cannot move, so that step keeps the full-row path: the forward with SP on equals the one with SP off
+    bitwise (output and written conv states). 1026 rows run SP and pass _check_layers."""
+    step = _layers_setup(rank, world, shard=1025, top_k=2)
+    step.model.sp_prefill = False
+    full = step.run()
+    step.model.sp_prefill = True
+    got = step.run()
+    assert not step.model._sp_applies(step.fb, step.tokens)
+    differ = [i for i, (a, b) in enumerate(zip(got, full)) if not torch.equal(a, b)]
+    assert not differ, f"rank {rank}: results {differ} differ from the full-row path"
+    _check_layers(rank, world, shard=1026, top_k=2)
+
+
+def _run_top2_rows(rank, world, port):
+    _run_layers(rank, world, port, check=_check_top2_rows)
+
+
+def _run_moe_rows(rank, world, port):
+    """sp_moe's gathered parts (MXFP4 input, e8m0 scales, FP32 top-k weights, INT32 top-k ids) at top-k 2 and 8, on
+    an odd and an even row count per rank just above MIN_TOKENS: SpStep.gather_rows moves exactly the steps applies()
+    admits, and refuses the others before launching."""
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.models.inkling_common import inkling2_sp_hip as sp_hip
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world
+    )
+    try:
+        dev = torch.device("cuda", rank)
+        g = torch.Generator(device=dev).manual_seed(300 + rank)
+        odd = sp_hip.MIN_TOKENS // world + 1
+        row_bytes = HIDDEN // 2 + HIDDEN // 32 + 2 * 4 * 8
+        layers = quick_rs_ag_hip.QuickRsAg(
+            dist.new_group(backend="gloo"), world * (odd + 1) * row_bytes
+        )
+        fb = types.SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        for top_k in (2, 8):
+            sp_comms = types.SimpleNamespace(
+                world=world, max_tokens=world * (odd + 1), rows_multiple=sp_hip._moe_rows_multiple(HIDDEN, top_k),
+            )  # fmt: skip
+            for shard in (odd, odd + 1):
+                tokens = world * shard - 1
+                with patch.object(sp_hip, "_COMMS", sp_comms):
+                    admitted = sp_hip.applies(fb, tokens)
+                parts = (
+                    torch.randint(0, 256, (shard, HIDDEN // 2), generator=g, device=dev, dtype=torch.uint8),
+                    torch.randint(0, 256, (shard, HIDDEN // 32), generator=g, device=dev, dtype=torch.uint8),
+                    torch.rand((shard, top_k), generator=g, device=dev),
+                    torch.randint(0, _EXPERTS, (shard, top_k), generator=g, device=dev, dtype=torch.int32),
+                )  # fmt: skip
+                step = sp_hip.SpStep(
+                    comms=types.SimpleNamespace(layers=layers), tokens=tokens, shard=shard, offset=0, block_start=0,
+                    conv={}, query_start_loc=torch.zeros(2, dtype=torch.int32, device=dev),
+                    slots=torch.zeros(1, dtype=torch.int64, device=dev),
+                    owned=torch.ones(1, dtype=torch.bool, device=dev), track_rows=None, staged=[],
+                )  # fmt: skip
+                try:
+                    got = step.gather_rows(*parts)
+                except RuntimeError as e:
+                    assert not admitted and "multiple of 16 bytes" in str(e), (top_k, shard, admitted, e)  # fmt: skip
+                    continue
+                assert admitted, (
+                    f"top-k {top_k}, {shard} rows: moved, but applies() refused"
+                )
+                for part, full in zip(parts, got):
+                    want = part.new_empty((world * shard, *part.shape[1:]))
+                    dist.all_gather_into_tensor(want, part)
+                    assert torch.equal(full, want[:tokens]), (top_k, shard)
+                # the next gather_rows must follow a reduce-scatter
+                layers.reduce_scatter(torch.ones(world * 64, 256, dtype=torch.bfloat16, device=dev))  # fmt: skip
+        layers.close()
+    finally:
+        dist.destroy_process_group()
+
+
 def _spawn(test_case, world, target=_run):
     port = _get_open_port()
     context = multiprocessing.get_context("spawn")
@@ -670,7 +753,7 @@ class TestInkling2SpPrefillConv(CustomTestCase):
 
 
 class TestInkling2SpPrefillLayers(CustomTestCase):
-    def _level(self, level):
+    def _level(self, level, target=_run_layers):
         if not (is_gfx95_supported() and torch.cuda.device_count() >= 8):
             self.skipTest("needs 8 gfx95x GPUs")
         # AITER_FLYDSL_FORCE_REDUCE: AITER's stage 2 sums a token's experts in top-k order (by default atomically, in
@@ -681,13 +764,32 @@ class TestInkling2SpPrefillLayers(CustomTestCase):
             "AITER_FLYDSL_FORCE_REDUCE": "1",
         }
         with patch.dict(os.environ, env):
-            _spawn(self, 8, target=_run_layers)
+            _spawn(self, 8, target=target)
 
     def test_quick_reduce_none(self):
         self._level("NONE")
 
     def test_quick_reduce_int8(self):
         self._level("INT8")
+
+    def test_top_k_2_odd_rows_per_rank(self):
+        self._level("NONE", target=_run_top2_rows)
+
+
+class TestInkling2SpMoeGatherRows(CustomTestCase):
+    def _world(self, world):
+        if not quick_rs_ag_hip.supported(world) or torch.cuda.device_count() < world:
+            self.skipTest(f"needs {world} gfx94x / gfx95x GPUs")
+        _spawn(self, world, target=_run_moe_rows)
+
+    def test_world_size_2(self):
+        self._world(2)
+
+    def test_world_size_4(self):
+        self._world(4)
+
+    def test_world_size_8(self):
+        self._world(8)
 
 
 if __name__ == "__main__":
