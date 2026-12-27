@@ -49,6 +49,28 @@ class TestQwenClassificationScoreHead(CustomTestCase):
         self.bias = torch.tensor([10.0, -5.0, 3.0])
         self.hidden = torch.randn(4, _HIDDEN)
 
+    def _updater(self, model, *, model_path="original", load_format="auto"):
+        return WeightUpdater(
+            tp_rank=0,
+            device="cpu",
+            gpu_id=0,
+            model_config=SimpleNamespace(
+                dtype=torch.float32,
+                model_path=model_path,
+                revision=None,
+                quantization=None,
+                hf_config=model.config,
+                is_lm_only=False,
+            ),
+            custom_weight_loaders={},
+            get_model=lambda: model,
+            update_model_fields=lambda *args, **kwargs: None,
+            recapture_cuda_graph=lambda: None,
+            get_model_runner=lambda: SimpleNamespace(
+                load_config=LoadConfig(load_format=load_format)
+            ),
+        )
+
     def test_checkpoint_without_bias_scores_without_bias(self):
         """A bias-free checkpoint must not pick up a randomly initialized bias."""
         for case in _CASES:
@@ -92,25 +114,7 @@ class TestQwenClassificationScoreHead(CustomTestCase):
                 )
                 fresh.load_weights([("score.weight", self.weight)])
                 bias_param = model.score.bias
-                updater = WeightUpdater(
-                    tp_rank=0,
-                    device="cpu",
-                    gpu_id=0,
-                    model_config=SimpleNamespace(
-                        dtype=torch.float32,
-                        model_path="original",
-                        revision=None,
-                        quantization=None,
-                        hf_config=model.config,
-                    ),
-                    custom_weight_loaders={},
-                    get_model=lambda: model,
-                    update_model_fields=lambda *args, **kwargs: None,
-                    recapture_cuda_graph=lambda: None,
-                    get_model_runner=lambda: SimpleNamespace(
-                        load_config=LoadConfig(load_format="auto")
-                    ),
-                )
+                updater = self._updater(model)
                 with (
                     get_context().override_server_args(),
                     patch(
@@ -284,25 +288,8 @@ class TestQwenClassificationScoreHead(CustomTestCase):
             model.load_weights(
                 [("score.weight", self.weight), ("score.bias", self.bias)]
             )
-            updater = WeightUpdater(
-                tp_rank=0,
-                device="cpu",
-                gpu_id=0,
-                model_config=SimpleNamespace(
-                    dtype=torch.float32,
-                    model_path=directory,
-                    revision=None,
-                    quantization=None,
-                    hf_config=model.config,
-                    is_lm_only=False,
-                ),
-                custom_weight_loaders={},
-                get_model=lambda: model,
-                update_model_fields=lambda *args, **kwargs: None,
-                recapture_cuda_graph=lambda: None,
-                get_model_runner=lambda: SimpleNamespace(
-                    load_config=LoadConfig(load_format="sharded_state")
-                ),
+            updater = self._updater(
+                model, model_path=directory, load_format="sharded_state"
             )
             with (
                 get_context().override_server_args(),

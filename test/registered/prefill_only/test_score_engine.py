@@ -20,7 +20,7 @@ import unittest
 from unittest.mock import patch
 
 import torch
-from huggingface_hub import hf_hub_download
+from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -317,6 +317,23 @@ class TestCausalLMScoring(CustomTestCase):
         )
 
 
+def _load_embedding_row(model_path, revision, key, row_idx):
+    checkpoint_dir = (
+        model_path
+        if os.path.isdir(model_path)
+        else snapshot_download(model_path, revision=revision, local_files_only=True)
+    )
+    index_path = os.path.join(checkpoint_dir, "model.safetensors.index.json")
+    if os.path.exists(index_path):
+        with open(index_path) as f:
+            shard_name = json.load(f)["weight_map"][key]
+    else:
+        shard_name = "model.safetensors"
+    shard = os.path.join(checkpoint_dir, shard_name)
+    with safe_open(shard, framework="pt", device="cpu") as checkpoint:
+        return checkpoint.get_slice(key)[row_idx].clone()
+
+
 class TestQwen35ScoreEmbeddingOverride(CustomTestCase):
     MODEL = _QWEN35_MODEL
     REVISION = (
@@ -351,20 +368,12 @@ class TestQwen35ScoreEmbeddingOverride(CustomTestCase):
         (replacement,) = ids(" Germany")
         (paris,) = ids(" Paris")
         (berlin,) = ids(" Berlin")
-        shard_name = "model.safetensors-00001-of-00001.safetensors"
-        if os.path.isdir(self.MODEL):
-            shard = os.path.join(self.MODEL, shard_name)
-        else:
-            shard = hf_hub_download(
-                self.MODEL,
-                shard_name,
-                revision=self.REVISION,
-                local_files_only=True,
-            )
-        with safe_open(shard, framework="pt", device="cpu") as checkpoint:
-            embedding = checkpoint.get_slice(
-                "model.language_model.embed_tokens.weight"
-            )[replacement].clone()
+        embedding = _load_embedding_row(
+            self.MODEL,
+            self.REVISION,
+            "model.language_model.embed_tokens.weight",
+            replacement,
+        )
 
         prefix = ids("The capital of")
         kwargs = dict(
