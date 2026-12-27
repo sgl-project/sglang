@@ -177,6 +177,10 @@ impl<K: Hash + Eq + Clone, V> Ordered<K, V> {
         }
     }
 
+    fn get(&self, key: &K) -> Option<&V> {
+        self.index.get(key).map(|&i| &self.items[i].1)
+    }
+
     fn get_or_insert_with(&mut self, key: K, value: impl FnOnce() -> V) -> &mut V {
         let i = match self.index.get(&key) {
             Some(&i) => i,
@@ -335,10 +339,16 @@ fn accumulate(name: String, metric: RawMetric) -> Family {
                         .get_or_insert_with(key, || 0.0) += s.value;
                 }
                 "mostrecent" | "livemostrecent" => {
+                    // Python keeps the first sample even at timestamp 0 (an
+                    // initialized gauge that was never set), then replaces it
+                    // only for a strictly newer timestamp.
+                    let seen = samples
+                        .get(&labels)
+                        .is_some_and(|group| group.index.contains_key(&key));
                     let current = timestamps
                         .entry((labels.clone(), s.name.clone()))
                         .or_insert(0.0);
-                    if *current < s.timestamp {
+                    if !seen || *current < s.timestamp {
                         *current = s.timestamp;
                         samples
                             .get_or_insert_with(labels, Ordered::new)
@@ -505,15 +515,48 @@ pub fn float_to_go_string(d: f64) -> String {
         Some(dot) if d > 0.0 && dot > 6 => {
             let mantissa = format!("{}.{}{}", &s[..1], &s[1..dot], &s[dot + 1..]);
             let mantissa = mantissa.trim_end_matches(['0', '.']);
-            format!("{mantissa}e+0{}", dot - 1)
+            format!("{mantissa}e+{:02}", dot - 1)
         }
         _ => s,
     }
 }
 
-/// The files Python's `glob(os.path.join(path, '*.db'))` matches, in
-/// directory order, with their contents. A file that vanishes between listing
-/// and reading (a dead process's live gauge) is skipped, as Python does.
+/// The `gauge` multiprocess modes prometheus_client writes into file names.
+const GAUGE_MODES: [&str; 10] = [
+    "all",
+    "liveall",
+    "min",
+    "livemin",
+    "max",
+    "livemax",
+    "sum",
+    "livesum",
+    "mostrecent",
+    "livemostrecent",
+];
+
+/// Python's `_MULTIPROC_FILE_RE.fullmatch`: a metrics file name written by
+/// prometheus_client (`counter_<pid>.db`, `gauge_<mode>_<pid>.db`, ...), so an
+/// unrelated `.db` in the same directory (for example SQLite) is ignored.
+fn is_metrics_file(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".db") else {
+        return false;
+    };
+    let has_pid = |rest: &str| !rest.is_empty() && !rest.contains('\n');
+    if let Some(rest) = stem.strip_prefix("gauge_") {
+        return rest
+            .split_once('_')
+            .is_some_and(|(mode, pid)| GAUGE_MODES.contains(&mode) && has_pid(pid));
+    }
+    ["counter_", "histogram_", "summary_"]
+        .iter()
+        .any(|prefix| stem.strip_prefix(prefix).is_some_and(has_pid))
+}
+
+/// The files Python's `glob(os.path.join(path, '*.db'))` filtered by
+/// `_MULTIPROC_FILE_RE` matches, in directory order, with their contents. A
+/// file that vanishes between listing and reading (a dead process's live
+/// gauge) is skipped, as Python does.
 pub fn read_dir_files(dir: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
@@ -521,7 +564,7 @@ pub fn read_dir_files(dir: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if name.starts_with('.') || !name.ends_with(".db") {
+        if name.starts_with('.') || !is_metrics_file(&name) {
             continue;
         }
         match std::fs::read(entry.path()) {
@@ -644,7 +687,10 @@ mod tests {
             (1000000.0, "1000000.0", "1e+06"),
             (1100000.0, "1100000.0", "1.1e+06"),
             (12345678.9, "12345678.9", "1.23456789e+07"),
-            (1e15, "1000000000000000.0", "1e+015"),
+            (1e10, "10000000000.0", "1e+10"),
+            (12345678901.0, "12345678901.0", "1.2345678901e+10"),
+            (1e12, "1000000000000.0", "1e+12"),
+            (1e15, "1000000000000000.0", "1e+15"),
             (-1e15, "-1000000000000000.0", "-1000000000000000.0"),
             (1e16, "1e+16", "1e+16"),
             (-1e16, "-1e+16", "-1e+16"),
@@ -663,6 +709,55 @@ mod tests {
         assert_eq!(float_to_go_string(-f64::NAN), "NaN");
     }
 
+    /// A `mostrecent` gauge whose process initialized it but never set it has
+    /// timestamp 0; Python keeps that first sample (0.0), then only replaces it
+    /// for a strictly newer timestamp.
+    #[test]
+    fn unset_mostrecent_gauges_report_zero() {
+        let entry =
+            |metric: &str, help: &str, labels: &[(&str, &str)], value: f64, ts: f64| Entry {
+                key: mmap_key(
+                    metric,
+                    metric,
+                    &labels
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect::<Vec<_>>(),
+                    help,
+                ),
+                value,
+                timestamp: ts,
+            };
+        let first = encode_entries([
+            &entry("sglang:unset_gauge", "Unset.", &[], 0.0, 0.0),
+            // A second timestamp-0 sample does not replace the first.
+            &entry("sglang:unset_gauge", "Unset.", &[], 9.0, 0.0),
+            &entry("sglang:label_gauge", "Label.", &[("rank", "0")], 0.0, 0.0),
+            &entry("sglang:label_gauge", "Label.", &[("rank", "1")], 0.0, 0.0),
+        ]);
+        let second = encode_entries([&entry(
+            "sglang:label_gauge",
+            "Label.",
+            &[("rank", "1")],
+            2.0,
+            2000.0,
+        )]);
+        let families = merge([
+            ("gauge_mostrecent_101.db", first.as_slice()),
+            ("gauge_mostrecent_202.db", second.as_slice()),
+        ]);
+        assert_eq!(
+            render(&families),
+            "# HELP sglang:unset_gauge Unset.\n\
+             # TYPE sglang:unset_gauge gauge\n\
+             sglang:unset_gauge 0.0\n\
+             # HELP sglang:label_gauge Label.\n\
+             # TYPE sglang:label_gauge gauge\n\
+             sglang:label_gauge{rank=\"0\"} 0.0\n\
+             sglang:label_gauge{rank=\"1\"} 2.0\n"
+        );
+    }
+
     #[test]
     fn lists_the_files_python_globs() {
         let dir = std::env::temp_dir().join(format!("prom-test-{}", std::process::id()));
@@ -670,10 +765,29 @@ mod tests {
         let (files, _) = fixture();
         let entries = read_entries(&files[0].1).unwrap();
         write_file(&dir, &files[0].0, &encode_entries(&entries)).unwrap();
-        std::fs::write(dir.join(".hidden.db"), b"").unwrap();
-        std::fs::write(dir.join("counter_1.db.tmp"), b"").unwrap();
+        for skipped in [
+            ".hidden.db",
+            "counter_1.db.tmp",
+            "sqlite.db",
+            "custom_1.db",
+            "gauge_unknown_1.db",
+            "gauge_all.db",
+            "counter_.db",
+        ] {
+            std::fs::write(dir.join(skipped), b"").unwrap();
+        }
         let listed = read_dir_files(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(listed, files[..1]);
+        for name in [
+            "counter_1.db",
+            "counter_rust-123.db",
+            "histogram_1.db",
+            "summary_1.db",
+            "gauge_all_1.db",
+            "gauge_livemostrecent_2.db",
+        ] {
+            assert!(is_metrics_file(name), "{name}");
+        }
     }
 }
