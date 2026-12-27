@@ -5,7 +5,6 @@ from unittest.mock import patch
 import torch
 
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
-    _FORWARD_SUPPORTED_KWARGS,
     _sp_gather_modality_logits,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
@@ -14,9 +13,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 
 
 class TestMiniMaxH3SpLogits(unittest.TestCase):
-    def test_forward_supported_kwargs_includes_local_logits_layout(self):
-        self.assertIn("local_logits_layout", _FORWARD_SUPPORTED_KWARGS)
-
     def test_world_size_one_returns_none(self):
         layout = _build_local_logits_layout(
             seq_len=64,
