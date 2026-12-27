@@ -46,7 +46,7 @@ RESPONSES_WEB_TOOL_TYPES = ("web_search", "web_search_preview", "web_fetch")
 
 MISSING_BACKEND_ERROR = (
     "Built-in web search is not available on this server: set "
-    "SGLANG_WEB_SEARCH_PROVIDER (or a provider API key) to enable it."
+    "SGLANG_WEB_SEARCH_PROVIDER and any required provider key to enable it."
 )
 
 MISSING_TOOL_PARSER_ERROR = (

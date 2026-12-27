@@ -20,6 +20,7 @@ from sglang.srt.entrypoints.search.base import (
     SearchClientError,
     resolve_domain_filters,
 )
+from sglang.srt.entrypoints.search.contextdev_client import ContextDevClient
 from sglang.srt.entrypoints.search.epochal_client import (
     EpochalClient,
     EpochalSearchConfig,
@@ -45,12 +46,15 @@ BOOM_URLS = (
 )
 
 
-def _search_env(*, provider=None, epochal_key=None, exa_key=None) -> ExitStack:
+def _search_env(
+    *, provider=None, epochal_key=None, exa_key=None, contextdev_key=None
+) -> ExitStack:
     """Pin every web search knob, so a developer's own env cannot leak in."""
     stack = ExitStack()
     stack.enter_context(envs.SGLANG_WEB_SEARCH_PROVIDER.override(provider))
     stack.enter_context(envs.EPOCHAL_API_KEY.override(epochal_key))
     stack.enter_context(envs.EXA_API_KEY.override(exa_key))
+    stack.enter_context(envs.CONTEXT_DEV_API_KEY.override(contextdev_key))
     return stack
 
 
@@ -77,6 +81,9 @@ class TestProviderSelection(unittest.TestCase):
             ({"epochal_key": "k"}, EpochalClient),
             ({"exa_key": "k", "epochal_key": "k"}, ExaClient),
             ({"provider": "epochal", "exa_key": "k"}, EpochalClient),
+            ({"contextdev_key": "k"}, None),
+            ({"contextdev_key": "k", "exa_key": "x"}, ExaClient),
+            ({"provider": "contextdev", "contextdev_key": "k"}, ContextDevClient),
         ):
             with self.subTest(**env), _search_env(**env):
                 self.assertIs(native_web_search_enabled(), expected is not None)
@@ -92,6 +99,9 @@ class TestProviderSelection(unittest.TestCase):
                 native_web_search_enabled()
         with _search_env(provider="exa"):
             with self.assertRaisesRegex(ValueError, "EXA_API_KEY is required"):
+                create_web_search_backend()
+        with _search_env(provider="contextdev", exa_key="x", contextdev_key=" "):
+            with self.assertRaisesRegex(ValueError, "CONTEXT_DEV_API_KEY is required"):
                 create_web_search_backend()
 
     def test_the_result_count_is_shared_and_epochal_runs_keyless(self):
@@ -164,6 +174,30 @@ class TestSearchPayloads(unittest.TestCase):
         self.assertEqual(
             placed["location"],
             {"latitude": 37.77, "longitude": -122.42, "country": "US"},
+        )
+
+
+class TestContextDevOverHttp(unittest.IsolatedAsyncioTestCase):
+    async def test_redirects_never_replay_a_keyed_request(self):
+        requests = []
+
+        async def redirect(request):
+            requests.append((request.path, request.headers.get("Authorization")))
+            raise web.HTTPTemporaryRedirect("/replay")
+
+        runner, base_url = await _start_mock_server(
+            {"/search": redirect, "/web/scrape": redirect, "/replay": redirect}
+        )
+        self.addAsyncCleanup(runner.cleanup)
+        client = ContextDevClient("test", base_url=base_url)
+        self.addAsyncCleanup(client.close)
+        with self.assertRaises(SearchClientError) as error:
+            await client.search("sglang")
+        self.assertEqual(error.exception.status_code, 307)
+        pages = await client.contents([TARGET_URL])
+        self.assertEqual(pages["results"][0]["status_code"], 307)
+        self.assertEqual(
+            requests, [("/search", "Bearer test"), ("/web/scrape", "Bearer test")]
         )
 
 
