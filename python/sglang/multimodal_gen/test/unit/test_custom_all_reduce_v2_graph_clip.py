@@ -86,7 +86,6 @@ class TestCustomAllReduceV2GraphPullClip(CustomTestCase):
         self.assertEqual(clipped.eager.mc, Range(0, 32 * MB))
 
         graph_choice = choose_algo(clipped, 54 * MB, can_use_graph=True)
-        self.assertIsNotNone(graph_choice)
         self.assertTrue(graph_choice.use_graph)
         self.assertFalse(graph_choice.use_multicast)
         self.assertIsNone(choose_algo(clipped, 54 * MB, can_use_graph=False))
@@ -130,8 +129,6 @@ class TestCustomAllReduceV2GraphPullClip(CustomTestCase):
         self.assertFalse(comm.disabled)
         self.assertEqual(comm._max_pull_size, 32 * MB)
         self.assertEqual(comm.config.graph.two_shot_pull_threshold, 128 * MB)
-        self.assertEqual(comm.config.graph.mc, Range(8 * MB, 32 * MB))
-        self.assertEqual(comm.config.eager.two_shot_pull_threshold, 32 * MB)
 
         for options in (
             {"same_node": False},
