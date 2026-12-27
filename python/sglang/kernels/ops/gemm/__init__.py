@@ -650,6 +650,8 @@ register_op(
 for _mod, _fn in (
     # BF16 small-M split-K GEMM partials in FP32
     ("bf16_splitk_gemm", "bf16_splitk_gemm_partials"),
+    ("stream_small_m_gemm", "stream_gemm_partials"),
+    ("fp8w_small_m_gemm", "fp8_gemm_partials"),
     # BF16 17..64-row GEMM from a tile-contiguous weight copy
     ("bf16_tiled_small_m_gemm", "tiled_gemm"),
     # bf16 x fp32 router logits GEMV, M <= 64
