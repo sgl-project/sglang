@@ -68,8 +68,8 @@ def shared_memory_cleanup_fn(rank: int, world_size: int) -> None:
     path = Path(f"{prefix}{rank}")
     exists = path.exists()
     path.unlink(missing_ok=True)
-    all_reduce_fn(rank, world_size)
     assert not exists, f"Shared memory still exists: {path}"
+    all_reduce_fn(rank, world_size)
     for fd in Path("/proc/self/fd").iterdir():
         try:
             target = os.readlink(fd)

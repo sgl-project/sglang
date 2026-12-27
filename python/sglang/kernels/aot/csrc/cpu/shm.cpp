@@ -18,7 +18,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <memory>
+#include <chrono>
+#include <cstring>
+#include <thread>
 
 // states for collectives
 enum coll_state {
@@ -70,32 +72,70 @@ struct allreduce_workspace {
   int mapped;
 };
 
-// A missing or undersized peer workspace is still being created.
+// Returns nullptr while a peer workspace is missing or undersized; the caller retries.
 static allreduce_workspace* map_workspace(const char* name, bool create) {
   constexpr size_t nbytes = sizeof(allreduce_workspace);
   const int fd = shm_open(name, create ? O_CREAT | O_RDWR : O_RDWR, S_IRUSR | S_IWUSR);
   if (fd == -1 && !create && errno == ENOENT) {
     return nullptr;
   }
-  TORCH_CHECK(fd != -1, "shm_open failed for ", name, ", errno=", errno);
+  TORCH_CHECK(fd != -1, "shm_open failed for ", name, ": ", std::strerror(errno));
   auto close_fd = c10::make_scope_exit([fd] { close(fd); });
 
+  auto unlink_on_error = c10::make_scope_exit([=] {
+    if (create) shm_unlink(name);
+  });
+
   if (create) {
-    std::unique_ptr<allreduce_workspace> initial(new allreduce_workspace);
-    initial->mapped = 0;
-    const ssize_t written = write(fd, initial.get(), nbytes);
-    TORCH_CHECK(written == static_cast<ssize_t>(nbytes), "Failed to write SHM workspace ", name, ", wrote ", written);
+    int error;
+    do {
+      error = posix_fallocate(fd, 0, static_cast<off_t>(nbytes));
+    } while (error == EINTR);
+    TORCH_CHECK(error == 0, "Failed to allocate SHM workspace ", name, ": ", std::strerror(error));
   } else {
     struct stat status;
-    TORCH_CHECK(fstat(fd, &status) == 0, "fstat failed for ", name, ", errno=", errno);
+    TORCH_CHECK(fstat(fd, &status) == 0, "fstat failed for ", name, ": ", std::strerror(errno));
     if (status.st_size < static_cast<off_t>(nbytes)) {
       return nullptr;
     }
   }
 
   void* bytes = mmap(nullptr, nbytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  TORCH_CHECK(bytes != MAP_FAILED, "mmap failed for ", name, ", errno=", errno);
-  return static_cast<allreduce_workspace*>(bytes);
+  TORCH_CHECK(bytes != MAP_FAILED, "mmap failed for ", name, ": ", std::strerror(errno));
+  auto* workspace = static_cast<allreduce_workspace*>(bytes);
+  if (create) {
+    // A reused object keeps its old contents; peers must not read it as ready.
+    __atomic_store_n(&workspace->mapped, 0, __ATOMIC_RELEASE);
+  }
+  unlink_on_error.release();
+  return workspace;
+}
+
+// Default must match SGLANG_CPU_SHM_INIT_TIMEOUT_S in python/sglang/srt/environ.py.
+static std::chrono::steady_clock::time_point shm_init_deadline() {
+  double seconds = 600.0;
+  const char* value = std::getenv("SGLANG_CPU_SHM_INIT_TIMEOUT_S");
+  if (value != nullptr && *value != '\0') {
+    char* end = nullptr;
+    seconds = std::strtod(value, &end);
+    TORCH_CHECK(
+        *end == '\0' && seconds > 0 && seconds <= 1e9,
+        "SGLANG_CPU_SHM_INIT_TIMEOUT_S must be a number of seconds in (0, 1e9], got ",
+        value);
+  }
+  return std::chrono::steady_clock::now() +
+         std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds));
+}
+
+static void wait_for_peer(std::chrono::steady_clock::time_point deadline, int peer, const char* group) {
+  TORCH_CHECK(
+      std::chrono::steady_clock::now() < deadline,
+      "Timed out waiting for rank ",
+      peer,
+      " of SHM group ",
+      group,
+      "; raise SGLANG_CPU_SHM_INIT_TIMEOUT_S if ranks start slowly");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
 #define BUFFER0_OFFSET(current_buffer) current_buffer* NAIVE_ALLREDUCE_THRESHOLD
@@ -210,7 +250,7 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
   ctx->alltoall_state_idx = 0;
 
   char shm_name_prefix[NAME_BUF_SIZE];
-  char shm_name[NAME_BUF_SIZE];
+  char local_name[NAME_BUF_SIZE];
   snprintf(
       shm_name_prefix,
       NAME_BUF_SIZE,
@@ -220,8 +260,10 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
       addr_string,
       port_string,
       group_name);
-  snprintf(shm_name, NAME_BUF_SIZE, "%.900s_%d", shm_name_prefix, rank);
-  auto* workspace_buf = map_workspace(shm_name, /*create=*/true);
+  snprintf(local_name, NAME_BUF_SIZE, "%.900s_%d", shm_name_prefix, rank);
+  const auto deadline = shm_init_deadline();
+  auto* workspace_buf = map_workspace(local_name, /*create=*/true);
+  auto unlink_local = c10::make_scope_exit([&] { shm_unlink(local_name); });
   workspace_buf->states[STATE_GROUP_SYMMETRIC_ALLREDUCE] =
       coll_alt2_allreduce_naive__copy_in_done;                            // symmetric_naive_all_reduce
   workspace_buf->states[STATE_GROUP_DISTRIBUTED_ALLREDUCE] = coll_begin;  // distributed_naive_reduce
@@ -252,10 +294,11 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
   // map shm of all ranks
   for (int i = 0; i < size; i++) {
     if (i != rank) {
+      char shm_name[NAME_BUF_SIZE];
       snprintf(shm_name, NAME_BUF_SIZE, "%.900s_%d", shm_name_prefix, i);
-      do {
-        ctx->workspace[i] = map_workspace(shm_name, /*create=*/false);
-      } while (ctx->workspace[i] == nullptr);
+      while ((ctx->workspace[i] = map_workspace(shm_name, /*create=*/false)) == nullptr) {
+        wait_for_peer(deadline, i, shm_name_prefix);
+      }
     } else {
       ctx->workspace[i] = workspace_buf;
     }
@@ -282,10 +325,9 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
   __atomic_store_n(&workspace_buf->mapped, 1, __ATOMIC_RELEASE);
   for (int i = 0; i < size; i++) {
     while (!__atomic_load_n(&ctx->workspace[i]->mapped, __ATOMIC_ACQUIRE)) {
+      wait_for_peer(deadline, i, shm_name_prefix);
     }
   }
-  snprintf(shm_name, NAME_BUF_SIZE, "%.900s_%d", shm_name_prefix, rank);
-  shm_unlink(shm_name);
 
   const int64_t handle = static_cast<int64_t>(shm_contexts.size());
   shm_contexts.push_back(ctx);
