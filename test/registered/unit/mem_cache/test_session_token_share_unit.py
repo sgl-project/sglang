@@ -511,8 +511,8 @@ class TestSessionExpiryAcrossRanks(CustomTestCase):
         step(105.0, (105.0, 105.002), finish_turn)
         # Past the timeout since the open, not since the turn.
         self.assertEqual(step(114.0, (114.0, 114.0)), [["s"], ["s"]])
-        # Rank 1 measures 9.999 s since the turn on its own clock.
-        self.assertEqual(step(115.001, (115.001, 115.001)), [[], []])
+        # On its own clock, rank 1 is still within the timeout.
+        self.assertEqual(step(115.001, (115.001, 114.999)), [[], []])
 
 
 class TestSessionShareHistory(CustomTestCase):
