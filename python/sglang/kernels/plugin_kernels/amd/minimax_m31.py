@@ -9,7 +9,6 @@ _REQUIRED = (
     "concat_linear",
     "draft_block",
     "draft_commit",
-    "draft_verify",
     "draft_walk",
     "lm_head",
     "mxfp4_moe",
@@ -27,7 +26,7 @@ _PREFIX = "minimax_m31."
 
 
 def unavailable() -> str | None:
-    """Resolve every factory while the model can still select its stock backend."""
+    """Check the packed layout. The FP8 draft reader has a compatible fallback."""
     from . import operators
 
     for name in _REQUIRED:

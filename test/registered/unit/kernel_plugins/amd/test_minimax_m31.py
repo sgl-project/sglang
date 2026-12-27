@@ -130,6 +130,20 @@ class TestMiniMaxM31TP4(CustomTestCase):
                 self.assertFalse(_kernels_ready())
             self.assertIn("mxfp4_moe: plugin is incomplete", log.output[-1])
 
+    def test_optional_draft_reader_keeps_packed_target(self):
+        from sglang.kernels.plugin_kernels.amd import minimax_m31, operators
+
+        def resolve(name):
+            return "missing reader" if name.endswith(".draft_verify") else self.fail
+
+        minimax_m31.draft_prefix.cache_clear()
+        self.addCleanup(minimax_m31.draft_prefix.cache_clear)
+        with patch.object(operators, "_resolve", side_effect=resolve):
+            self.assertTrue(_kernels_ready())
+            with self.assertLogs(operators.logger, "WARNING") as log:
+                self.assertIsNone(minimax_m31.draft_prefix())
+            self.assertIn("draft_verify declined: missing reader", log.output[-1])
+
     def test_checkpoint_contract(self):
         args, hf = _args(), _checkpoint()
         self.assertFalse(_compatible(args, _checkpoint(head_dim=64), "quark"))
