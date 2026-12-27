@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for SM90 NVLink 3-stage pipelined TP partials and H3 cross-block norm fusion."""
-
 from __future__ import annotations
 
 import pytest
@@ -26,7 +24,6 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
     _modulate_gate,
 )
 
-pytestmark = pytest.mark.usefixtures("single_process_model_parallel")
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required"
 )
@@ -36,13 +33,12 @@ def test_nvlink_push_chunk_bounds():
     assert _nvlink_push_chunk_bounds(0) is None
     assert _nvlink_push_chunk_bounds(575) is None
     assert _nvlink_push_chunk_bounds(576) == ((0, 192), (192, 384), (384, 576))
-    # Production H3 4-GPU TP2xU2 shape: exact 192-row aligned 3-way split
     assert _nvlink_push_chunk_bounds(18880) == (
         (0, 6336),
         (6336, 12672),
         (12672, 18880),
     )
-    for rows in (576, 600, 1024, 3072, 9440, 18880, 18944, 37760):
+    for rows in (600, 1024, 3072, 9440, 18944, 37760):
         bounds = _nvlink_push_chunk_bounds(rows)
         assert bounds is not None and len(bounds) == 3
         assert bounds[0][0] == 0 and bounds[-1][1] == rows
@@ -64,10 +60,8 @@ def test_pipelined_partial_sum_contract():
     assert isinstance(p, PartialSum)
     m, t = p
     assert m is a and t is b
-    # split_partials is pure inspection (does not wait)
     assert split_partials(p) == (a, b)
     assert calls == []
-    # wait_partials / reduce synchronize before reading
     wait_partials(p)
     assert calls == ["rest"]
     out = p.reduce()
@@ -91,61 +85,49 @@ def test_pipelined_epilogue_kernels_bitexact(rows: int, dim: int, split: int):
     scale = torch.randn(8, dim, dtype=torch.bfloat16, device=device) * 0.1
     indices = torch.randint(0, 8, (rows,), dtype=torch.int32, device=device)
 
-    # 1. indexed_gate_rmsnorm_scale_shift_ bit-exactness
     events = []
-    p = PipelinedPartialSum(
-        mine,
-        theirs,
-        split_row=split,
-        wait_first=lambda: events.append("first"),
-        wait_rest=lambda: events.append("rest"),
-    )
+
+    def pipelined():
+        events.clear()
+        return PipelinedPartialSum(
+            mine,
+            theirs,
+            split_row=split,
+            wait_first=lambda: events.append("first"),
+            wait_rest=lambda: events.append("rest"),
+        )
+
+    baseline = PartialSum(mine, theirs)
     x_ref, x_pipe = x.clone(), x.clone()
     y_ref = indexed_gate_rmsnorm_scale_shift_(
-        x_ref, gate, PartialSum(mine, theirs), weight, shift, scale, indices, 1e-6
+        x_ref, gate, baseline, weight, shift, scale, indices, 1e-6
     )
     y_pipe = indexed_gate_rmsnorm_scale_shift_(
-        x_pipe, gate, p, weight, shift, scale, indices, 1e-6
+        x_pipe, gate, pipelined(), weight, shift, scale, indices, 1e-6
     )
     assert events == ["first", "rest"]
     assert torch.equal(x_pipe, x_ref)
     assert torch.equal(y_pipe, y_ref)
 
-    # 2. indexed_gate_bf16_ bit-exactness
-    events.clear()
-    p2 = PipelinedPartialSum(
-        mine,
-        theirs,
-        split_row=split,
-        wait_first=lambda: events.append("first"),
-        wait_rest=lambda: events.append("rest"),
-    )
-    x_ref2, x_pipe2 = x.clone(), x.clone()
-    indexed_gate_bf16_(x_ref2, gate, PartialSum(mine, theirs), indices)
-    indexed_gate_bf16_(x_pipe2, gate, p2, indices)
+    x_ref, x_pipe = x.clone(), x.clone()
+    indexed_gate_bf16_(x_ref, gate, baseline, indices)
+    indexed_gate_bf16_(x_pipe, gate, pipelined(), indices)
     assert events == ["first", "rest"]
-    assert torch.equal(x_pipe2, x_ref2)
+    assert torch.equal(x_pipe, x_ref)
 
-    # 3. _modulate_gate FP32 gate fallback waits safely via reduce()
-    events.clear()
-    p3 = PipelinedPartialSum(
-        mine,
-        theirs,
-        split_row=split,
-        wait_first=lambda: events.append("first"),
-        wait_rest=lambda: events.append("rest"),
+    # FP32 gates take the full reduction path.
+    ref = _modulate_gate(
+        x.clone(), gate.float(), baseline, indices, dtype=torch.bfloat16
     )
-    out_ref3 = _modulate_gate(
-        x.clone(), gate.float(), PartialSum(mine, theirs), indices, dtype=torch.bfloat16
-    )
-    out_pipe3 = _modulate_gate(
-        x.clone(), gate.float(), p3, indices, dtype=torch.bfloat16
+    actual = _modulate_gate(
+        x.clone(), gate.float(), pipelined(), indices, dtype=torch.bfloat16
     )
     assert events == ["rest"]
-    assert torch.equal(out_pipe3, out_ref3)
+    assert torch.equal(actual, ref)
 
 
 @requires_cuda
+@pytest.mark.usefixtures("single_process_model_parallel")
 @torch.no_grad()
 def test_minimax_h3_cross_block_mlp_gate_norm1_bitexact():
     torch.manual_seed(7)
@@ -184,10 +166,8 @@ def test_minimax_h3_cross_block_mlp_gate_norm1_bitexact():
         max_seqlen=tokens,
     )
 
-    # Under quality="exact" (unmounted), _can_accept_deferred_gate_norm1 is False.
     assert not blocks[1]._can_accept_deferred_gate_norm1()
 
-    # Mounted (quality="lossless"): deferred cross-block matches sequential bit-for-bit.
     MINIMAX_H3_NORM_MODULATE.mount(blocks)
     try:
         assert blocks[1]._can_accept_deferred_gate_norm1()
@@ -198,7 +178,6 @@ def test_minimax_h3_cross_block_mlp_gate_norm1_bitexact():
         h_fused = blocks[1](res0, pending_mlp_gate=pending, **common)
         assert torch.equal(h_fused, h_seq)
 
-        # Cache-DiT guard disables deferred acceptance
         blocks[1].preserve_input_for_cache_dit = True
         assert not blocks[1]._can_accept_deferred_gate_norm1()
         blocks[1].preserve_input_for_cache_dit = False
