@@ -2,6 +2,7 @@
 F.linear + aiter biased_grouped_topk (+ fused / striped shared slot), aiter moe_sorting with the EP
 expert mask, aiter's 1x128 fp8 stage1 quant; and aiter fused_moe fed by the front's hand-off."""
 
+import contextlib
 import unittest
 
 import torch
@@ -238,6 +239,129 @@ class TestGlmMoeFrontGfx950(CustomTestCase):
             # same inputs to the same aiter kernels; split-K stage1 accumulates in any order
             err = ((got.float() - ref.float()).norm() / ref.float().norm()).item()
             self.assertLess(err, 1e-2, f"m={m}")
+
+    def test_stock_router_rows_get_striped_shared_slots(self):
+        """Striped shared experts under EP4 when the front does not take the call (front off,
+        or above 128 rows): the experts must get row m's shared id 288 + m % 4 at weight 1,
+        the stock router's routed columns, and zero weights on padded rows."""
+        from transformers import PretrainedConfig
+
+        from sglang.srt.configs.shared_experts import SharedExpertsConfig
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.moe.topk import biased_grouped_topk_gpu
+        from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+        from sglang.srt.model_loader.utils import set_default_torch_dtype
+        from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+        from sglang.srt.runtime_context import (
+            get_context,
+            get_flags,
+            get_model,
+            get_parallel,
+        )
+
+        ep_size, ep_rank = 4, 1
+        config = PretrainedConfig(
+            n_routed_experts=E,
+            num_experts_per_tok=TOPK,
+            n_shared_experts=1,
+            n_group=1,
+            topk_group=1,
+            topk_method="noaux_tc",
+            scoring_func="sigmoid",
+            norm_topk_prob=True,
+            routed_scaling_factor=RSF,
+            hidden_size=D,
+            moe_intermediate_size=256,
+            hidden_act="silu",
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(get_context().override_server_args(model_path="dummy"))
+            stack.enter_context(
+                get_parallel().override(
+                    tp_size=ep_size,
+                    tp_rank=ep_rank,
+                    tp_group=None,
+                    attn_dp_size=1,
+                    attn_dp_rank=0,
+                    attn_cp_size=1,
+                    attn_cp_rank=0,
+                    attn_tp_size=ep_size,
+                    attn_tp_rank=ep_rank,
+                    moe_ep_size=ep_size,
+                    moe_ep_rank=ep_rank,
+                    moe_tp_size=1,
+                    moe_tp_rank=0,
+                )
+            )
+            stack.enter_context(
+                get_flags().moe.override(
+                    runner_backend=MoeRunnerBackend.AITER,
+                    a2a_backend=MoeA2ABackend.NONE,
+                )
+            )
+            stack.enter_context(
+                get_model().override(
+                    shared_experts=SharedExpertsConfig(
+                        num_fused_shared_experts=1, striped_ep_slots=True
+                    )
+                )
+            )
+            with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+                moe = DeepseekV2MoE(config=config, layer_id=0, reduce_results=False)
+            moe.gate.weight.data.copy_(self.gw)
+            moe.gate.e_score_correction_bias.data.copy_(self.bias)
+            for p in moe.experts.parameters():
+                p.data.normal_(std=0.02)
+            seen = []
+            moe.experts.register_forward_pre_hook(
+                lambda _, args: seen.append(
+                    (args[1].topk_ids.clone(), args[1].topk_weights.clone())
+                )
+            )
+            for front, m in ((False, 64), (True, 129)):
+                nv = m - 3
+                x = torch.randn(m, D, device="cuda").bfloat16()
+                nt = torch.tensor([nv], dtype=torch.int32, device="cuda")
+                ctx = ForwardContext(
+                    attn_backend=None, moe_num_token_non_padded=lambda: nt
+                )
+                seen.clear()
+                with (
+                    envs.SGLANG_HIP_GLM5_MOE_FRONT.override(front),
+                    forward_context(ctx),
+                ):
+                    moe.forward_normal(x)
+                tag = f"front={front} m={m}"
+                self.assertEqual(len(seen), 1, tag)
+                ids, w = seen[0]
+                rows = torch.arange(nv, device="cuda")
+                self.assertTrue(
+                    torch.equal(ids[:nv, TOPK].long(), E + rows % ep_size), tag
+                )
+                self.assertTrue(bool((w[:nv, TOPK] == 1.0).all()), tag)
+                self.assertTrue(bool((w[nv:] == 0).all()), tag)
+                w_ref, ids_ref = biased_grouped_topk_gpu(
+                    x, F.linear(x, self.gw), self.bias, TOPK, True, 1, 1, 0, RSF, False
+                )
+                self.assertTrue(
+                    torch.equal(
+                        ids[:nv, :TOPK].long().sort(1).values,
+                        ids_ref[:nv].long().sort(1).values,
+                    ),
+                    tag,
+                )
+                # this rank's experts take the shared slot of its own stripe only
+                mask = moe.experts.dispatcher.expert_mask_gpu
+                self.assertTrue(
+                    torch.equal(
+                        mask[ids[:nv, TOPK].long()].bool(), rows % ep_size == ep_rank
+                    ),
+                    tag,
+                )
 
 
 if __name__ == "__main__":
