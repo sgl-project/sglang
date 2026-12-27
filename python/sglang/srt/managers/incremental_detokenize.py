@@ -12,8 +12,10 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 import msgspec
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.detokenize_byte_tables import decode_utf8
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.detokenize_byte_tables import ByteTables
     from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
@@ -82,6 +84,9 @@ class DetokenizeHeader(
     spaces_between_special_tokens: bool
     no_stop_trim: bool
     http_worker_ipc: Optional[str]
+    # Stop strings or regexes: DetokenizeState.step_bytes then holds the text
+    # of a row that ends inside a character.
+    has_stop_strs: bool = False
 
 
 def build_detokenize_header(
@@ -102,6 +107,9 @@ def build_detokenize_header(
         spaces_between_special_tokens=sampling_params.spaces_between_special_tokens,
         no_stop_trim=sampling_params.no_stop_trim,
         http_worker_ipc=req.http_worker_ipc,
+        has_stop_strs=bool(
+            sampling_params.stop_strs or sampling_params.stop_regex_strs
+        ),
     )
 
 
@@ -142,6 +150,11 @@ class DetokenizeState(msgspec.Struct):
     decoded_text: str = ""
     decoded_text_len: int = 0
     decoded_text_chunks: List[str] = []
+    # step_bytes only: the bytes of a character the last row cut; how many of
+    # the next characters decoded the context's cut bytes stand for; text held.
+    utf8_tail: bytes = b""
+    context_chars: int = 0
+    unsent_texts: List[str] = []
 
     @classmethod
     def from_header(
@@ -244,6 +257,69 @@ class DetokenizeState(msgspec.Struct):
         incremental_output = output_str[self.sent_offset :]
         self.sent_offset = len(output_str)
         return incremental_output
+
+    def step_bytes(
+        self,
+        *,
+        byte_tables: ByteTables,
+        finished_reason: Optional[Dict],
+        trim_matched_stop: Callable,
+    ) -> str:
+        """Advance by one row, decoding only its own ids' bytes; return the text
+        to send. The texts join to a one-shot decode of the output ids."""
+        skip = self.header.skip_special_tokens
+        if self.read_offset:
+            self._carry_context_tail(byte_tables)
+        ids = self.decode_ids[self.read_offset :]
+        finished = finished_reason is not None
+        if finished and ids:
+            ids = trim_matched_stop(ids, finished_reason, self.header.no_stop_trim)
+        text, self.utf8_tail = decode_utf8(
+            self.utf8_tail, byte_tables.join(ids, skip), final=finished
+        )
+        if self.context_chars and text:
+            # The context's cut bytes, as in the window path's surr_text.
+            dropped = min(self.context_chars, len(text))
+            text = text[dropped:]
+            self.context_chars -= dropped
+        # Only a cut character's bytes carry over, so the ids are done with.
+        self.decode_ids.clear()
+        self.surr_offset = self.read_offset = 0
+        self.append_decoded_text(text)
+        if not finished:
+            if text:
+                self.unsent_texts.append(text)
+            if self.header.has_stop_strs and (
+                self.utf8_tail
+                or (self.unsent_texts and self.unsent_texts[-1].endswith("\ufffd"))
+            ):
+                # The scheduler's stop-string prefix check saw U+FFFD here (and it
+                # skips regexes), so this text may begin a stop; only a finished
+                # row trims, as the window path's printable-prefix hold did.
+                return ""
+            text = "".join(self.unsent_texts)
+            self.unsent_texts.clear()
+            self.sent_offset = self.decoded_text_len
+            return text
+
+        self.unsent_texts.clear()
+        output_str = trim_matched_stop(
+            self.get_decoded_text(), finished_reason, self.header.no_stop_trim
+        )
+        incremental_output = output_str[self.sent_offset :]
+        self.sent_offset = len(output_str)
+        return incremental_output
+
+    def _carry_context_tail(self, byte_tables: ByteTables) -> None:
+        """Start from the bytes of a character the context (prompt tail, output
+        prefix) cut; the characters they decode to belong to the context."""
+        context = self.decode_ids[: self.read_offset]
+        _, tail = decode_utf8(
+            b"", byte_tables.join(context, self.header.skip_special_tokens), final=False
+        )
+        self.utf8_tail = tail
+        # Not always one: CPython holds a surrogate prefix (ED A0) that is two.
+        self.context_chars = len(tail.decode("utf-8", "replace"))
 
     def append_decoded_text(self, text: str):
         if text:
