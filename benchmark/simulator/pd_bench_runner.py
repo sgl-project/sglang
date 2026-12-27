@@ -40,6 +40,83 @@ DEFAULT_BOOTSTRAP_PORT = 30500
 _STAT_TIME_KEYS = ("created_time", "queue_start", "queue_end", "last_event_time")
 
 
+def _prepare_workload_requests(
+    dataset: BaseDataset, *, id_prefix: str, role_label: str
+) -> list[GenericRequest]:
+    """Copy workload records and assign collision-free position IDs where absent."""
+    requests = [
+        replace(
+            req,
+            token_ids=None if req.token_ids is None else list(req.token_ids),
+            extra_args=dict(req.extra_args),
+            custom_params=dict(req.custom_params),
+        )
+        for req in dataset
+    ]
+    reserved = set()
+    for req in requests:
+        rid = req.extra_args.get("rid")
+        if rid is None:
+            continue
+        if not isinstance(rid, str) or not rid:
+            raise ValueError(
+                f"{role_label} request id must be a non-empty string: {rid!r}"
+            )
+        if rid in reserved:
+            raise ValueError(f"Duplicate {role_label} request id: {rid!r}")
+        reserved.add(rid)
+
+    spare = count(len(requests))
+    for index, req in enumerate(requests):
+        if req.extra_args.get("rid") is None:
+            rid = f"{id_prefix}-{index}"
+            while rid in reserved:
+                rid = f"{id_prefix}-{next(spare)}"
+            req.extra_args["rid"] = rid
+    return requests
+
+
+def _run_instance_subsets(
+    runners: Sequence,
+    subsets: Sequence[list[GenericRequest]],
+    config: BenchmarkConfig,
+) -> tuple[list[Optional[dict]], dict[str, dict]]:
+    """Run each instance on its routed subset and align timestamps to workload origin."""
+    jobs = [(index, reqs) for index, reqs in enumerate(subsets) if reqs]
+    if not jobs:
+        return [None] * len(runners), {}
+
+    async def run_all():
+        return await _gather_with_cleanup(
+            *(
+                runners[index].async_benchmark(config, SimpleDataset(reqs=reqs))
+                for index, reqs in jobs
+            )
+        )
+
+    if len(jobs) == 1:
+        index, reqs = jobs[0]
+        results = [runners[index].benchmark(config, SimpleDataset(reqs=reqs))]
+    else:
+        # Every engine in this process shares one event loop.
+        results = runners[jobs[0][0]].engine.loop.run_until_complete(run_all())
+
+    metrics: list[Optional[dict]] = [None] * len(runners)
+    stats: dict[str, dict] = {}
+    for (index, reqs), result in zip(jobs, results):
+        metrics[index] = result
+        origin = min(req.custom_params.get("created_time", 0) for req in reqs)
+        for stat in runners[index].get_request_stats():
+            if stat.get("rid") is None:
+                continue
+            for key in _STAT_TIME_KEYS:
+                stat[key] += origin
+            for chunk in stat.get("kv_prefill_chunks", []):
+                chunk["t"] += origin
+            stats[stat["rid"]] = stat
+    return metrics, stats
+
+
 class _InstancePool:
     """Router-local in-flight counts, released by request completion events."""
 
@@ -401,81 +478,14 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         config: BenchmarkConfig,
         dataset: BaseDataset,
     ) -> tuple[list, dict]:
-        """Run each instance on its own requests; return metrics and stats.
-
-        An instance reports times relative to its own first arrival; they are
-        shifted back so that every instance shares the workload's timeline.
-        """
+        """Run each instance on its own requests; return metrics and stats."""
         subsets = [[] for _ in runners]
         for req in dataset:
             subsets[self.routes[req.extra_args["rid"]][role_index]].append(req)
-        jobs = [(index, reqs) for index, reqs in enumerate(subsets) if reqs]
-        if not jobs:
-            return [None] * len(runners), {}
-
-        async def run_all():
-            return await _gather_with_cleanup(
-                *(
-                    runners[index].async_benchmark(config, SimpleDataset(reqs=reqs))
-                    for index, reqs in jobs
-                )
-            )
-
-        if len(jobs) == 1:
-            index, reqs = jobs[0]
-            results = [runners[index].benchmark(config, SimpleDataset(reqs=reqs))]
-        else:
-            # Every engine in this process shares one event loop.
-            results = runners[jobs[0][0]].engine.loop.run_until_complete(run_all())
-
-        metrics = [None] * len(runners)
-        stats = {}
-        for (index, reqs), result in zip(jobs, results):
-            metrics[index] = result
-            origin = min(req.custom_params.get("created_time", 0) for req in reqs)
-            for stat in runners[index].get_request_stats():
-                if stat.get("rid") is None:
-                    continue
-                for key in _STAT_TIME_KEYS:
-                    stat[key] += origin
-                for chunk in stat.get("kv_prefill_chunks", []):
-                    chunk["t"] += origin
-                stats[stat["rid"]] = stat
-        return metrics, stats
+        return _run_instance_subsets(runners, subsets, config)
 
     def benchmark(self, benchmark_config: BenchmarkConfig, dataset: BaseDataset):
-        # A dataset may return the same record twice. Each occurrence owns its
-        # request ID, bootstrap metadata and simulated timestamps for both passes.
-        requests = [
-            replace(
-                req,
-                token_ids=None if req.token_ids is None else list(req.token_ids),
-                extra_args=dict(req.extra_args),
-                custom_params=dict(req.custom_params),
-            )
-            for req in dataset
-        ]
-        reserved = set()
-        for req in requests:
-            rid = req.extra_args.get("rid")
-            if rid is None:
-                continue
-            if not isinstance(rid, str) or not rid:
-                raise ValueError(f"PD request id must be a non-empty string: {rid!r}")
-            if rid in reserved:
-                raise ValueError(f"Duplicate PD request id: {rid!r}")
-            reserved.add(rid)
-
-        # Reserve the usual position-based IDs and use a separate range only
-        # when an explicit caller ID collides with one of them.
-        spare = count(len(requests))
-        for index, req in enumerate(requests):
-            if req.extra_args.get("rid") is None:
-                rid = f"pd-{index}"
-                while rid in reserved:
-                    rid = f"pd-{next(spare)}"
-                req.extra_args["rid"] = rid
-
+        requests = _prepare_workload_requests(dataset, id_prefix="pd", role_label="PD")
         workload = SimpleDataset(reqs=requests)
         self.assign_bootstrap_endpoints(workload)
         return self._benchmark_rounds(benchmark_config, workload)
