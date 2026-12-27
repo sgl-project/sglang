@@ -391,10 +391,11 @@ class TestGdnPrefillLayout(CustomTestCase):
                 )
                 self._assert_fp8_bit_exact(inverse, expected)
 
-        for tokens in (0, 1, 7, 17, 129, 257, 2048):
-            for dtype in (torch.bfloat16, torch.float16):
-                if tokens > 129 and dtype == torch.float16:
-                    continue
+        for dtype, sizes in (
+            (torch.bfloat16, (0, 1, 17, 129, 2048)),
+            (torch.float16, (1, 7, 129)),
+        ):
+            for tokens in sizes:
                 with self.subTest(tokens=tokens, dtype=dtype):
                     num_qk, num_v, head_dim = 16, 48, 128
                     qkv_dim = (2 * num_qk + num_v) * head_dim

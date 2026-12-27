@@ -368,7 +368,7 @@ def _static_fp8_input_scale(
         return None
     if quant_method.use_sm120_fp8 and num_tokens <= 9:
         return None
-    if getattr(linear, "orig_dtype", None) != x.dtype:
+    if linear.orig_dtype != x.dtype:
         return None
     input_scale = getattr(linear, "input_scale", None)
     if (
