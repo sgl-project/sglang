@@ -596,7 +596,6 @@ class TestLocalResult(CustomTestCase):
             mla=False,
             kv_entries=2 * 2,
             layer_ids=[],
-            npu=False,
             kv_sources=None,
         )
 
@@ -634,7 +633,6 @@ class TestLocalResult(CustomTestCase):
             )
             with (
                 envs.SGLANG_ENABLE_PP_PD_LOCAL_RESULT.override(case["env"]),
-                mock.patch.object(scheduler_pp_mixin, "_is_npu", case["npu"]),
                 mock.patch.object(
                     scheduler_pp_mixin,
                     "get_parallel",
@@ -666,7 +664,6 @@ class TestLocalResult(CustomTestCase):
         for override in (
             dict(env=False),
             dict(pp_size=1),
-            dict(npu=True),
             # By position, a decode with draft pointers reads like one that runs PP,
             dict(kv_entries=2 * 2 + 2),
             # and so does one with compressed MLA's buffer groups or a page envelope.

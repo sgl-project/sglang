@@ -123,7 +123,157 @@ _is_consumer_rdna = _arch.startswith(("gfx11", "gfx120"))
 # gfx942 (CDNA3) has no FP4 MoE kernel (FP4 instances are gfx950-only), so it
 # runs the MXFP4 MoE through the same W4A16 upcast path as consumer RDNA.
 _use_triton_w4a16 = _is_consumer_rdna or _arch == "gfx942"
+
+
+def _route_w4a16_experts(arch, topk_ids, topk_weights, num_experts):
+    """Expert-major routing for the W4A16 grouped GEMMs.
+
+    On gfx942, within the fused kernel's slot limit, this is the one-launch Triton
+    routing; otherwise (consumer RDNA, or a batch past the limit) it is the PyTorch
+    stable-argsort fallback. Both return identical
+    ``(combine, gather, gammas, counts)``. Kept as a module-level helper so the
+    production Triton/PyTorch switch is unit-testable without the grouped GEMMs.
+    """
+    import sglang.kernels.ops.moe.w4a16_expert_routing as _routing
+
+    if arch == "gfx942" and _routing.can_use_w4a16_expert_routing(topk_ids):
+        return _routing.w4a16_expert_routing(topk_ids, topk_weights, num_experts)
+    top_k = topk_ids.shape[-1]
+    flat_ids = torch.where(
+        topk_ids.reshape(-1) >= 0, topk_ids.reshape(-1), num_experts
+    ).to(torch.int64)
+    combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
+    gather = torch.div(combine, top_k, rounding_mode="trunc")
+    counts = torch.zeros(num_experts + 1, dtype=torch.int32, device=topk_ids.device)
+    counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
+    gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
+    return combine, gather, gammas, counts
+
+
 _TRITON_W4A16_NUM_WARPS = 8
+
+# gfx942 (MI300X / MI325X) tile overrides for the two W4A16 grouped GEMMs, keyed by
+# (num_experts, hidden_size, per-rank intermediate_size) and then by a token bucket.
+# triton_kernels' default picks num_warps=2 and block_k=128 for small decode batches,
+# which leaves most of the CUs idle on gfx942. Swept on MI325X for
+# MiniMax-M3.1-Flash at TP2 (intermediate 1536) and TP4 (768); each entry matches
+# the default output. Prefill buckets (> 512 tokens) keep block_k <= 128 at the
+# default block_m=128, since block_k=256 there exceeds gfx942's 64 KiB LDS.
+_GFX942_W4A16_OPT_FLAGS = {
+    (128, 6144, 1536): {
+        "w13": {
+            1: dict(block_m=64, block_n=128, block_k=128, num_warps=8, split_k=1),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=128, block_k=256),
+            128: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
+            512: dict(block_k=256, num_warps=8),
+            1024: dict(block_m=64, block_n=128, num_warps=4),
+            2048: dict(block_m=64, block_n=128, block_k=128, num_warps=4),
+            4096: dict(block_m=64, block_n=128, block_k=128, num_warps=4, split_k=1),
+            8192: dict(block_m=64, block_n=128, num_warps=4),
+            16384: dict(block_k=64, num_warps=4, split_k=1),
+        },
+        "w2": {
+            1: {},
+            8: {},
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            128: dict(block_m=16, block_n=128, num_warps=4, split_k=1),
+            512: dict(block_k=256),
+            1024: dict(block_m=64, block_n=128, num_warps=4, split_k=1),
+            2048: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+            16384: dict(block_n=128, block_k=64, num_warps=4),
+        },
+    },
+    (128, 6144, 768): {
+        "w13": {
+            1: dict(block_m=64, block_n=64, block_k=128, num_warps=4),
+            8: dict(block_m=64, block_n=64, block_k=128, num_warps=4),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            128: dict(block_m=16, block_n=128, block_k=256, num_warps=8),
+            512: dict(block_m=32, block_k=256, num_warps=8),
+            1024: dict(block_m=64, block_n=128, num_warps=4),
+            2048: dict(block_n=128, num_warps=4, split_k=1),
+            4096: dict(block_n=128, num_warps=4, split_k=1),
+            8192: dict(block_n=128, block_k=128, num_warps=4, split_k=1),
+            16384: dict(block_m=128, block_k=64, num_warps=8),
+        },
+        "w2": {
+            1: {},
+            8: {},
+            32: {},
+            128: dict(block_m=16, block_n=64, block_k=128, num_warps=4, split_k=1),
+            512: dict(block_m=32, block_n=128, block_k=128, num_warps=4, split_k=1),
+            1024: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
+            2048: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+            4096: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+        },
+    },
+}
+# (largest num_tokens in the bucket, bucket key); larger calls use the 16384 entry.
+_GFX942_W4A16_TOKEN_BUCKETS = (
+    (4, 1),
+    (16, 8),
+    (64, 32),
+    (256, 128),
+    (512, 512),
+    (1536, 1024),
+    (3072, 2048),
+    (6144, 4096),
+    (12288, 8192),
+)
+
+
+def _w4a16_opt_flags_table(
+    num_experts: int, hidden_size: int, intermediate_size: int
+) -> dict | None:
+    if _arch != "gfx942":
+        return None
+    return _GFX942_W4A16_OPT_FLAGS.get((num_experts, hidden_size, intermediate_size))
+
+
+def _w4a16_opt_flags(table: dict | None, gemm: str, num_tokens: int) -> dict:
+    if table is None:
+        return {}
+    for upper, bucket in _GFX942_W4A16_TOKEN_BUCKETS:
+        if num_tokens <= upper:
+            return table[gemm][bucket]
+    return table[gemm][16384]
+
+
+def _w4a16_tuned_matmuls(matmul, table: dict, num_tokens: int):
+    """Return the w13 and w2 matmuls, each scoped to its table entry if it has one."""
+    w13_flags = _w4a16_opt_flags(table, "w13", num_tokens)
+    w2_flags = _w4a16_opt_flags(table, "w2", num_tokens)
+    if not (w13_flags or w2_flags):
+        return matmul, matmul
+    try:
+        from triton_kernels.matmul_details import opt_flags as tk_opt_flags
+
+        scoped_constraints = tk_opt_flags.scoped_opt_flags_constraints
+        outer_flags = tk_opt_flags._opt_flags.get()
+        outer_constraints = tk_opt_flags._get_opt_flags_constraints()
+    except (ImportError, AttributeError):
+        return matmul, matmul
+    # The caller's flags or constraints win: mixing them with an entry can trip a
+    # triton_kernels assert or overflow gfx942's 64 KiB LDS.
+    if outer_flags is not None or outer_constraints:
+        return matmul, matmul
+
+    def tuned(flags):
+        if not flags:
+            return matmul
+
+        def run(*args, **kwargs):
+            with scoped_constraints(flags):
+                return matmul(*args, **kwargs)
+
+        return run
+
+    return tuned(w13_flags), tuned(w2_flags)
 
 
 def _clamped_swiglu_oai(
@@ -1226,7 +1376,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
         if _use_triton_w4a16:
-            return self._apply_triton_w4a16(layer, dispatch_output)
+            return self._apply_triton_w4a16(dispatch_output)
 
         return self.runner.run(dispatch_output, self._aiter_quant_info(layer))
 
@@ -1337,6 +1487,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         )
         self.num_experts = layer.w13_weight.shape[0]
         self.intermediate_size = layer.w13_weight.shape[1] // 2
+        self._w4a16_tile_table = _w4a16_opt_flags_table(
+            self.num_experts, layer.w2_weight.shape[1], self.intermediate_size
+        )
         precision_configs = []
         for name in ("w13", "w2"):
             weight, flex, scale = _swizzle_mxfp4(
@@ -1362,7 +1515,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         torch.cuda.empty_cache()
 
     def _apply_triton_w4a16(
-        self, layer: torch.nn.Module, dispatch_output: StandardDispatchOutput
+        self, dispatch_output: StandardDispatchOutput
     ) -> CombineInput:
         from sgl_kernel import silu_and_mul
         from triton_kernels.matmul import matmul
@@ -1386,17 +1539,20 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # stays on device (no bincount) so this is CUDA-graph capturable.
         # -1 ids (experts on other EP ranks) go to an extra bucket that sorts last,
         # gets no GEMM rows, and is zeroed before the top_k reduction.
-        flat_ids = topk_ids.reshape(-1).to(torch.int64)
-        valid = flat_ids >= 0
-        flat_ids = torch.where(valid, flat_ids, self.num_experts)
-        combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
-        gather = torch.div(combine, top_k, rounding_mode="trunc")
-        counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=x.device)
-        counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
+        valid = topk_ids.reshape(-1) >= 0
+        # The one-kernel routing is validated on gfx942; consumer RDNA keeps torch.
+        combine, gather, gammas, counts = _route_w4a16_experts(
+            _arch, topk_ids, topk_weights, self.num_experts
+        )
         ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
-        gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
 
-        gate_up = matmul(
+        w13_matmul = w2_matmul = matmul
+        if self._w4a16_tile_table is not None:
+            w13_matmul, w2_matmul = _w4a16_tuned_matmuls(
+                matmul, self._w4a16_tile_table, num_tokens
+            )
+
+        gate_up = w13_matmul(
             x,
             self.w13_triton_weight,
             None,
@@ -1418,7 +1574,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 device=x.device,
             )
             silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
-        out = matmul(
+        out = w2_matmul(
             act,
             self.w2_triton_weight,
             None,

@@ -748,6 +748,19 @@ class TestFlashinferBatchInvariantMxfp8Dispatch(CustomTestCase):
         self.assertFalse(takes(torch.bfloat16, "cute-dsl", device_ok=False))
 
 
+def _build_per_tensor_layer(quant_config, n: int, k: int):
+    layer = _make_linear(quant_config, n, k)
+    w = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) / 10
+    scale = (w.float().abs().max() / FP8_MAX).clamp(min=1e-12)
+    w_fp8 = (w.float() / scale).to(torch.float8_e4m3fn)
+    weights = {"weight": w_fp8, "weight_scale": scale}
+    if layer.input_scale is not None:
+        weights["input_scale"] = torch.tensor(1.0 / FP8_MAX, device="cuda")
+    # 0-dim scales exercise weight_loader_v2's scalar reshape branch.
+    load_linear_weights(layer, **weights)
+    return layer, w_fp8.float() * scale
+
+
 @unittest.skipIf(get_device_sm() < 90, "FP8 GEMM backends require SM90+")
 class TestModeloptFp8PerTensorLinear(_LinearBackendCheck):
     """Per-tensor FP8 (ModelOptFp8LinearMethod, static scales) on the auto
@@ -755,25 +768,53 @@ class TestModeloptFp8PerTensorLinear(_LinearBackendCheck):
 
     @staticmethod
     def _build_layer(n: int, k: int):
-        quant_config = ModelOptFp8Config(
-            is_checkpoint_fp8_serialized=True, packed_modules_mapping={}
+        return _build_per_tensor_layer(
+            ModelOptFp8Config(
+                is_checkpoint_fp8_serialized=True, packed_modules_mapping={}
+            ),
+            n,
+            k,
         )
-        layer = _make_linear(quant_config, n, k)
-        w = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) / 10
-        scale = (w.float().abs().max() / FP8_MAX).clamp(min=1e-12)
-        w_fp8 = (w.float() / scale).to(torch.float8_e4m3fn)
-        # 0-dim scales exercise weight_loader_v2's scalar reshape branch.
-        load_linear_weights(
-            layer,
-            weight=w_fp8,
-            weight_scale=scale,
-            input_scale=torch.tensor(1.0 / FP8_MAX, device="cuda"),
-        )
-        w_dequant = w_fp8.float() * scale
-        return layer, w_dequant
 
     def test_auto(self):
         self._check_backend("auto", ["auto"], PER_TENSOR_SHAPES, self._build_layer)
+
+
+@unittest.skipIf(get_device_sm() < 90, "FP8 GEMM backends require SM90+")
+class TestFp8PerTensorLinear(_LinearBackendCheck):
+    """SM120 per-tensor FP8 requires static activations and 16-aligned N, K;
+    otherwise Fp8LinearMethod keeps channelwise scales so 3D dynamic batches
+    avoid the FP32 fallback and unaligned dims keep the Triton fallback."""
+
+    def test_sm120_pertensor_guard(self):
+        torch.manual_seed(7)
+        is_sm120 = get_device_sm() // 10 == 12
+        cases = (
+            ("dynamic", (2, 4), 32, 64, False),
+            ("static", (8,), 32, 64, True),
+            ("static", (8,), 30, 64, False),
+            ("static", (8,), 32, 40, False),
+        )
+        for scheme, batch_shape, n, k, is_pertensor_on_sm120 in cases:
+            with self.subTest(scheme=scheme, n=n, k=k):
+                quant_config = Fp8Config(
+                    is_checkpoint_fp8_serialized=True,
+                    activation_scheme=scheme,
+                )
+                layer, w_dequant = _build_per_tensor_layer(quant_config, n, k)
+                layer.quant_method.process_weights_after_loading(layer)
+                x = (
+                    torch.randn((*batch_shape, k), device="cuda", dtype=torch.bfloat16)
+                    / 10
+                )
+                out, _ = layer(x)
+                assert_output_close(
+                    self, out, x.float() @ w_dequant.T, rtol=5e-2, atol=1e-1
+                )
+                expected_scale_shape = (
+                    () if (is_sm120 and is_pertensor_on_sm120) else (n, 1)
+                )
+                self.assertEqual(tuple(layer.weight_scale.shape), expected_scale_shape)
 
 
 if __name__ == "__main__":

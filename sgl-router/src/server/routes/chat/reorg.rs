@@ -8,6 +8,7 @@ use super::{
     record_prefill_route, X_SGL_TPS_SLO, X_SGL_TTFT_SLO_MS,
 };
 use crate::buckets_reorg::{BucketRequest, BucketResolver, SloPreference};
+use crate::config::DpRankPolicy;
 use crate::discovery::{ModelId, WorkerId};
 use crate::policies_reorg::{PickError, Stage};
 use crate::server::app_context::AppContext;
@@ -58,7 +59,12 @@ pub(super) async fn select_workers(
             None,
         ));
     }
-    let prefix = crate::policies_reorg::cache_aware::PrefixMemo::default();
+    let mut prefix = crate::policies_reorg::cache_aware::PrefixMemo::default();
+    prefix.reserve_cold_guards = true;
+    prefix.allow_cold_dp_striping = ctx.config.model.dp_aware
+        && ctx.config.model.dp_rank_policy == DpRankPolicy::RoundRobin
+        && request.accepts_dp_rank()
+        && !request.fans_out;
     let bucket_request = BucketRequest {
         prefix: Some(&prefix),
         model: &request.model,
@@ -82,6 +88,7 @@ pub(super) async fn select_workers(
         excluded,
     };
     let mut rejections: Option<Vec<_>> = None;
+    let mut rejected_stage = None;
     let mut missing_stage = None;
     for bucket in buckets {
         match bucket.pick_engines(&ctx.registry, &bucket_request).await {
@@ -92,14 +99,33 @@ pub(super) async fn select_workers(
                     &picks.prefill.engine.url,
                 );
                 // Dispatch only after this bucket supplies the entire plain or PD selection.
+                let cold_reservation = prefix
+                    .take_cold_reservation()
+                    .filter(|r| r.worker_id == picks.prefill.engine.id);
                 return Ok(SelectedWorkers {
+                    cold_prefill_dp_rank: cold_reservation
+                        .as_ref()
+                        .and_then(|r| r.rank.as_ref().map(|(rank, _)| *rank as usize)),
+                    cold_reservation,
                     prefill: picks.prefill.engine,
                     decode: picks.decode.map(|pick| pick.engine),
                     track_dispatch_timestamps: false,
                 });
             }
             Err((stage, error)) => {
+                drop(prefix.take_cold_reservation());
                 tracing::debug!(bucket = %bucket.id, ?stage, %error, "bucket selection failed");
+                if matches!(
+                    error,
+                    PickError::NoAdmissibleEngine(_) | PickError::AdmissionRejected(_)
+                ) {
+                    // After the first rejection, None means multiple stages rejected.
+                    if rejections.is_none() {
+                        rejected_stage = Some(stage);
+                    } else if rejected_stage != Some(stage) {
+                        rejected_stage = None;
+                    }
+                }
                 match error {
                     PickError::NoCandidates => missing_stage = Some(stage),
                     PickError::NoAdmissibleEngine(reasons) => {
@@ -115,7 +141,13 @@ pub(super) async fn select_workers(
     }
     // Preserve admission exhaustion even if a later bucket has no candidates.
     let error = match rejections {
-        Some(reasons) => PickError::NoAdmissibleEngine(reasons),
+        Some(reasons) => {
+            ctx.metrics.record_admission_exhausted(
+                rejected_stage,
+                reasons.iter().any(|r| r.reason == "max_waiting_requests"),
+            );
+            PickError::NoAdmissibleEngine(reasons)
+        }
         None => PickError::NoCandidates,
     };
     Err(selection_error(error, &request.model, missing_stage))

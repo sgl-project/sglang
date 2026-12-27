@@ -139,6 +139,23 @@ class TestQwenClassificationScoreHead(CustomTestCase):
                         "checkpoint", "auto"
                     )
                     self.assertTrue(success, message)
+                    with (
+                        get_parallel().override(pp_rank=0, tp_rank=0),
+                        patch(
+                            "sglang.srt.model_executor.model_runner_components.weight_updater.monkey_patch_torch_reductions"
+                        ),
+                    ):
+                        success, message = updater.update_weights_from_tensor(
+                            [("score.bias", self.bias)], load_format="direct"
+                        )
+                    self.assertTrue(success, message)
+                    torch.testing.assert_close(model.score.bias, self.bias)
+
+                    success, message = updater.update_weights_from_disk(
+                        "broken", "auto"
+                    )
+                    self.assertFalse(success)
+                    self.assertIn("Rolled back to original weights", message)
                 self.assertIs(model.score.bias, bias_param)
                 torch.testing.assert_close(
                     model.score(self.hidden), fresh.score(self.hidden)
