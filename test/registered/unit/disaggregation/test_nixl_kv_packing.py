@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+import torch
 
 from sglang.srt.disaggregation.nixl.buffers import (
     BufferKind,
@@ -11,13 +12,25 @@ from sglang.srt.disaggregation.nixl.buffers import (
 )
 from sglang.srt.disaggregation.nixl.packed import (
     PackedKVSender,
+    _gather_is_aligned_16,
     packed_page_indices,
 )
-from sglang.srt.disaggregation.nixl.transport import NixlHandle, NixlTransport
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.srt.disaggregation.nixl.transport import NixlTransport
+from sglang.srt.runtime_context import get_context
+from sglang.test.ci.ci_register import (
+    register_cpu_ci,
+    register_cuda_ci,
+    register_xpu_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
+
+_DEVICE = (
+    "cuda" if torch.cuda.is_available() else "xpu" if torch.xpu.is_available() else None
+)
 
 
 def _gather(src_pools, pages, page_size, src_token_bytes, dst_token_bytes, head_off):
@@ -133,7 +146,7 @@ _BUFFER_KEY = NixlBufferKey(BufferKind.STAGING, 0)
 _DST_KEYS = (NixlBufferKey(BufferKind.KV, 0), NixlBufferKey(BufferKind.KV, 1))
 
 
-def _packer(buffer_bytes, transfer_results, failed_handles=()):
+def _packer(buffer_bytes, transfer_results):
     """A PackedKVSender over a NixlTransport with a fake agent and no GPU: the
     gather is a mock."""
     agent = _PackAgent(transfer_results)
@@ -152,19 +165,16 @@ def _packer(buffer_bytes, transfer_results, failed_handles=()):
     packer.transport = transport
     packer.layout = "kv_pack:0"
     packer.gpu_id = 0
-    packer.inflight = None
     packer.buffer = SimpleNamespace(
-        get_size=lambda: buffer_bytes, get_ptr=lambda: 0x1000
+        nixl_poisoned=False, get_size=lambda: buffer_bytes, get_ptr=lambda: 0x1000
     )
     packer._buffer_key = _BUFFER_KEY
     packer._gather = Mock()
-    packer.await_handles = Mock(
-        side_effect=lambda hs, failure_seen: (True, hs[0].xfer in failed_handles)
-    )
+    agent.check_xfer_state = Mock(return_value="DONE")
     return packer, remote, agent
 
 
-def _send(packer, remote, *, num_pages, handles=None):
+def _send(packer, remote, *, num_pages):
     pages = np.arange(num_pages, dtype=np.int64)
     packer.send(
         remote=remote,
@@ -178,7 +188,6 @@ def _send(packer, remote, *, num_pages, handles=None):
         page_size=4,
         head_offset_bytes=0,
         dst_num_slots=64,
-        handles=[] if handles is None else handles,
     )
 
 
@@ -193,29 +202,90 @@ class TestPackedKVSender(CustomTestCase):
         self.assertEqual(agent.prepped, ["", "decode-0", "decode-0"])
         self.assertEqual(agent.dst_dlists, ["dlist2", "dlist3"])
 
-    def test_a_failed_post_does_not_fail_the_next_room(self):
-        packer, remote, agent = _packer(1024, ["ERR", "DONE"], failed_handles={"h0"})
-        with self.assertRaises(RuntimeError):
+    def test_failed_creation_leaves_scratch_available(self):
+        packer, remote, agent = _packer(1024, ["DONE"])
+        create = agent.make_prepped_xfer
+        agent.make_prepped_xfer = lambda *args: None
+        with self.assertRaisesRegex(RuntimeError, "create"):
             _send(packer, remote, num_pages=2)
-        # The next room on this worker reaches a healthy peer and must succeed.
+        agent.make_prepped_xfer = create
         _send(packer, remote, num_pages=2)
-        self.assertEqual(len(agent.posted), 2)
-        self.assertIsNone(packer.inflight)
+        self.assertEqual(agent.posted, [("h0", 4)])
 
-    def test_a_failed_batch_fails_its_own_room(self):
-        packer, remote, _ = _packer(1024, ["DONE", "DONE"], failed_handles={"h0"})
-        with self.assertRaises(RuntimeError):
-            _send(packer, remote, num_pages=6)
+    def test_uncertain_write_blocks_next_gather(self):
+        for post in ("ERR", "PROC"):
+            with self.subTest(post=post):
+                packer, remote, agent = _packer(1024, [post])
+                agent.check_xfer_state.return_value = "ERR"
+                with self.assertRaises(RuntimeError):
+                    _send(packer, remote, num_pages=6)
+                with self.assertRaisesRegex(RuntimeError, "unsafe"):
+                    _send(packer, remote, num_pages=2)
+                self.assertEqual(packer._gather.call_count, 1)
 
-    def test_an_unsettled_leftover_blocks_reuse_of_the_buffer(self):
-        packer, remote, _ = _packer(1024, ["DONE"])
-        stale = NixlHandle(xfer="stale")
-        packer.inflight = stale
-        packer.await_handles = Mock(return_value=(False, False))
-        with self.assertRaises(RuntimeError):
-            _send(packer, remote, num_pages=2)
-        self.assertIs(packer.inflight, stale)
-        packer._gather.assert_not_called()
+
+@unittest.skipUnless(_DEVICE is not None, "needs a CUDA or XPU device")
+class TestPackedKVSenderGatherOnDevice(CustomTestCase):
+    def test_gather_packs_each_tensors_head_slice_from_device_pointers(self):
+        """The fused gather reads each source pool through a device pointer table;
+        it must pack the same bytes as the numpy reference, including on XPU,
+        whose addresses set bit 63, on both the 16B-aligned and generic kernels."""
+        num_tensors, num_pages, page_size = 3, 8, 4
+        rng = np.random.default_rng(0)
+        for src_token_bytes, dst_token_bytes, aligned in (
+            (64, 32, True),
+            (48, 24, False),
+        ):
+            host_pools = [
+                rng.integers(
+                    0, 256, num_pages * page_size * src_token_bytes, dtype=np.uint8
+                )
+                for _ in range(num_tensors)
+            ]
+            pools = [torch.from_numpy(pool).to(_DEVICE) for pool in host_pools]
+            pages = [5, 1, 6]
+            with get_context().override_server_args(device=_DEVICE):
+                sender = PackedKVSender(
+                    transport=Mock(),
+                    layout="gather",
+                    gpu_id=0,
+                    size_bytes=1 << 20,
+                    register_memory=Mock(return_value="key"),
+                )
+            src_ptrs = [pool.data_ptr() for pool in pools]
+            # Both halves of the source heads: a prefill rank feeding two decode ranks.
+            for head_offset_bytes in (0, dst_token_bytes):
+                with self.subTest(
+                    dst_token_bytes=dst_token_bytes, head_offset_bytes=head_offset_bytes
+                ):
+                    self.assertEqual(
+                        _gather_is_aligned_16(
+                            src_ptrs=src_ptrs,
+                            staging_ptr=sender.buffer.get_ptr(),
+                            src_token_bytes=src_token_bytes,
+                            dst_token_bytes=dst_token_bytes,
+                            head_offset_bytes=head_offset_bytes,
+                        ),
+                        aligned,
+                    )
+                    sender._gather(
+                        src_ptrs=src_ptrs,
+                        pages=pages,
+                        page_size=page_size,
+                        src_token_bytes=src_token_bytes,
+                        dst_token_bytes=dst_token_bytes,
+                        head_offset_bytes=head_offset_bytes,
+                    )
+                    expected = _gather(
+                        host_pools,
+                        pages,
+                        page_size,
+                        src_token_bytes,
+                        dst_token_bytes,
+                        head_offset_bytes,
+                    )
+                    packed = sender.buffer.buffer[: expected.size].cpu().numpy()
+                    np.testing.assert_array_equal(packed, expected)
 
 
 if __name__ == "__main__":
