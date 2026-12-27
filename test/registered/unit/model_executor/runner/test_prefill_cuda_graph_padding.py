@@ -188,6 +188,37 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
                 batch.seq_lens_cpu.fill_(701)
                 self.assertFalse(runner.can_run_graph(batch))
 
+    def test_dp_padding_rejects_idle_dummy_above_context_limit(self):
+        """An idle DP rank is fabricated as one dummy request spanning the
+        padded bucket, so a bucket above the per-request context limit
+        must keep the whole step eager: at forward time the busy rank
+        (real seq_len within the limit) would replay while the idle rank
+        (dummy seq_len = bucket) goes eager, and the mismatched
+        collectives hang. All-busy steps keep replaying, since for them
+        the bucket is a total token count, not a per-request length."""
+        runner = self._make_runner()
+        runner.capture_num_tokens = [512, 1024]
+        runner.max_num_tokens = 1024
+        for limit_attr in ("max_seq_len", "max_context_size"):
+            with self.subTest(limit_attr=limit_attr):
+                runner.max_seq_len = None
+                runner.max_context_size = None
+                setattr(runner, limit_attr, 1000)
+                # The split this prevents: busy replays, idle dummy eager.
+                busy = self._make_forward_batch(990)
+                idle = self._make_forward_batch(1024)
+                for batch in (busy, idle):
+                    batch.global_num_tokens_cpu = [1024, 1024]
+                    batch.can_run_dp_prefill_cuda_graph = True
+                self.assertTrue(runner.can_run_graph(busy))
+                self.assertFalse(runner.can_run_graph(idle))
+                # The padding recheck refuses the bucket with an idle rank,
+                # accepts it at or under the limit, and accepts it when
+                # every rank is busy.
+                self.assertFalse(runner.can_replay_dp_padding([990, 0], 1024))
+                self.assertTrue(runner.can_replay_dp_padding([500, 0], 512))
+                self.assertTrue(runner.can_replay_dp_padding([990, 600], 1024))
+
 
 class TestPrefillGraphRankBarrierBreaks(CustomTestCase):
     """Breaks that capture behind TP-group barriers live only in shapes at or

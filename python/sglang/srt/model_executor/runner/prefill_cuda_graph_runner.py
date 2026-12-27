@@ -1744,6 +1744,20 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return True
 
     def can_replay_dp_padding(self, logical_counts, bucket_tokens) -> bool:
+        # An idle rank votes permissively, then MAX_LEN padding fabricates
+        # it as one dummy request spanning the whole bucket, so the
+        # dummy's seq_len is the bucket itself. A bucket above a
+        # per-request context limit would then fail can_run_graph on the
+        # idle rank alone while busy ranks replay, and the mismatched
+        # collectives hang the step. Recheck the limits here, where every
+        # rank sees the same counts and bucket, so the step falls back to
+        # eager together. All-busy steps are unaffected: for them the
+        # bucket is a total token count, not a per-request length, and
+        # their real seq_lens were already checked by the vote.
+        if any(count == 0 for count in logical_counts):
+            for context_limit in (self.max_context_size, self.max_seq_len):
+                if context_limit is not None and bucket_tokens > context_limit:
+                    return False
         route_matches = self._backend_prefill_graph_replay_matches_eager
         # Request-count checks already passed the local votes. Recheck every
         # rank's reduction route against the shared bucket before DP padding.
