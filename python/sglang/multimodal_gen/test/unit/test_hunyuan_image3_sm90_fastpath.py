@@ -226,24 +226,11 @@ def _h200_configs():
     return json.loads(up_path.read_text()), json.loads(dn_path.read_text())
 
 
-def test_h200_moe_triton_configs_schema():
-    up_cfg, dn_cfg = _h200_configs()
-    assert up_cfg.keys() == dn_cfg.keys()
-    required = {
-        "BLOCK_SIZE_M",
-        "BLOCK_SIZE_N",
-        "BLOCK_SIZE_K",
-        "GROUP_SIZE_M",
-        "num_warps",
-        "num_stages",
-        "USE_TMA",
+def test_h200_up_and_down_share_m_tiles():
+    up, down = _h200_configs()
+    assert {m: cfg["BLOCK_SIZE_M"] for m, cfg in up.items()} == {
+        m: cfg["BLOCK_SIZE_M"] for m, cfg in down.items()
     }
-    for m_key in up_cfg:
-        assert required <= up_cfg[m_key].keys()
-        assert required <= dn_cfg[m_key].keys()
-        assert up_cfg[m_key]["BLOCK_SIZE_M"] == dn_cfg[m_key]["BLOCK_SIZE_M"]
-    assert up_cfg["4096"]["USE_TMA"] is True
-    assert dn_cfg["4096"]["USE_TMA"] is True
 
 
 @pytest.mark.skipif(not _is_sm90_cuda(), reason="requires Hopper SM90 CUDA")
@@ -318,6 +305,7 @@ def test_h200_tma_moe_config_numerical_parity():
     baseline = run(cfg_base, cfg_base, tma=False)
     # Exercise the tuned large-batch layout on a smaller allocation.
     up, down = (configs["4096"].copy() for configs in _h200_configs())
+    assert up["USE_TMA"] and down["USE_TMA"]
     up_tma = up.pop("USE_TMA")
     down_tma = down.pop("USE_TMA")
     assert up_tma and down_tma

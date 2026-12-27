@@ -547,7 +547,7 @@ class HunYuanSparseMoeBlock(nn.Module):
         if shared_out is not None:
             final_hidden_states = final_hidden_states + shared_out
 
-        if getattr(self, "_fuse_tp_allreduce", False):
+        if self._fuse_tp_allreduce:
             final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
 
         # NPU: the Ascend MoE finalize all-gathers the FusedMoE output
@@ -645,8 +645,8 @@ class HunYuanAttention(nn.Module):
             head_dim=self.head_dim,
         )
 
+        self.rms_norm_eps = getattr(config, "rms_norm_eps", 1e-5)
         if self.use_qk_norm:
-            self.rms_norm_eps = getattr(config, "rms_norm_eps", 1e-5)
             self.query_layernorm = RMSNorm(self.head_dim, eps=self.rms_norm_eps)
             self.key_layernorm = RMSNorm(self.head_dim, eps=self.rms_norm_eps)
 
@@ -708,7 +708,7 @@ class HunYuanAttention(nn.Module):
                     k_norm_weight=(
                         self.key_layernorm.weight if self.use_qk_norm else None
                     ),
-                    eps=getattr(self, "rms_norm_eps", 1e-5),
+                    eps=self.rms_norm_eps,
                 )
                 v = qkv[:, self.q_size + self.kv_size :]
                 ori_k = k
