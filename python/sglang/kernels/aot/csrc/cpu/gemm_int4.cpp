@@ -205,7 +205,7 @@ inline void accum_int4_w4a8_C_tile(
 }
 
 template <typename out_t, bool has_bias, bool is_sym, int ROWS>
-inline void tinygemm_kernel_int4_w4a8_small_m(
+inline void tinygemm_kernel_nn(
     const uint8_t* __restrict__ A,
     const uint8_t* __restrict__ B,
     out_t* __restrict__ C,
@@ -254,6 +254,9 @@ inline void tinygemm_kernel_int4_w4a8_small_m(
 
       __m512i vm0_lo, vm0_hi, vm1_lo, vm1_hi;
       load_int4_group_params_vnni4<is_sym>(Bmeta + g * kMetaBytes, vz0, vz1, vm0_lo, vm0_hi, vm1_lo, vm1_hi);
+      if (seg_end < K) {
+        _mm_prefetch(reinterpret_cast<const char*>(Bmeta + (g + 1) * kMetaBytes), _MM_HINT_T0);
+      }
       const bool prefetch_next = (seg_end < K);
 
       auto step_k4 = [&](int64_t k4) {
@@ -340,25 +343,172 @@ inline void tinygemm_kernel_int4_w4a8_small_m(
   });
 }
 
-#define LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(MB_SIZE)                      \
-  tinygemm_kernel_int4_w4a8_small_m<out_t, has_bias, is_sym, MB_SIZE>( \
-      A + mb_start * lda,                                              \
-      B,                                                               \
-      C + mb_start * ldc,                                              \
-      As + mb_start * KB,                                              \
-      Azp + mb_start * KB,                                             \
-      Bs,                                                              \
-      Bcomp,                                                           \
-      Bmeta,                                                           \
-      Bbias,                                                           \
-      K,                                                               \
-      group_size,                                                      \
-      lda,                                                             \
+#define LAUNCH_TINYGEMM_KERNEL_NN(MB_SIZE)              \
+  tinygemm_kernel_nn<out_t, has_bias, is_sym, MB_SIZE>( \
+      A + mb_start * lda,                               \
+      B,                                                \
+      C + mb_start * ldc,                               \
+      As + mb_start * KB,                               \
+      Azp + mb_start * KB,                              \
+      Bs,                                               \
+      Bcomp,                                            \
+      Bmeta,                                            \
+      Bbias,                                            \
+      K,                                                \
+      group_size,                                       \
+      lda,                                              \
       ldc);
+
+// Dual-panel (2 * BLOCK_N = 64 cols) tinygemm kernel: halves A broadcasts and doubles DRAM MLP.
+template <typename out_t, bool has_bias, bool is_sym, int ROWS>
+inline void tinygemm_kernel_nn_2n(
+    const uint8_t* __restrict__ A,
+    const uint8_t* __restrict__ B0,
+    const uint8_t* __restrict__ B1,
+    out_t* __restrict__ C,
+    const float* __restrict__ As,
+    const int32_t* __restrict__ Azp,
+    const float* __restrict__ Bs0,
+    const float* __restrict__ Bs1,
+    const int32_t* __restrict__ Bcomp0,
+    const int32_t* __restrict__ Bcomp1,
+    const int8_t* __restrict__ Bmeta0,
+    const int8_t* __restrict__ Bmeta1,
+    const float* __restrict__ bias,
+    int64_t K,
+    int64_t group_size,
+    int64_t lda,
+    int64_t ldc,
+    bool prefetch_past_end) {
+  static_assert(BLOCK_N == 32 && ROWS >= 1 && ROWS <= 4);
+  constexpr int COLS = 4;
+  constexpr int64_t kMetaBytes = is_sym ? kInt4GroupMetaSymBytes : kInt4GroupMetaAsymBytes;
+
+  const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+  const __m512i vzero = _mm512_setzero_si512();
+  __m512i vz0_a = is_sym ? _mm512_set1_epi8(8) : vzero;
+  __m512i vz1_a = vz0_a;
+  __m512i vz0_b = vz0_a;
+  __m512i vz1_b = vz0_a;
+
+  __m512i vc[ROWS * COLS];
+  alignas(64) float Ctmp[ROWS * 64];
+
+  const int64_t lda4 = lda >> 2;
+  const int32_t* a_ptr = reinterpret_cast<const int32_t*>(A);
+  const int64_t KB = int4_w4a8_num_k_blocks(K);
+
+  for (int64_t kb = 0; kb < KB; ++kb) {
+    Unroll<ROWS * COLS>{}([&](auto i) { vc[i] = _mm512_setzero_si512(); });
+    const int64_t k_start = kb * kInt4W4A8KBlock;
+    const int64_t k_end = std::min(K, k_start + kInt4W4A8KBlock);
+
+    for (int64_t k = k_start; k < k_end;) {
+      const int64_t g = k / group_size;
+      const int64_t seg_end = std::min(k_end, (g + 1) * group_size);
+      const int64_t k4_start = k >> 2;
+      const int64_t k4_end = seg_end >> 2;
+
+      __m512i vm0_lo_a, vm0_hi_a, vm1_lo_a, vm1_hi_a;
+      __m512i vm0_lo_b, vm0_hi_b, vm1_lo_b, vm1_hi_b;
+      load_int4_group_params_vnni4<is_sym>(
+          Bmeta0 + g * kMetaBytes, vz0_a, vz1_a, vm0_lo_a, vm0_hi_a, vm1_lo_a, vm1_hi_a);
+      load_int4_group_params_vnni4<is_sym>(
+          Bmeta1 + g * kMetaBytes, vz0_b, vz1_b, vm0_lo_b, vm0_hi_b, vm1_lo_b, vm1_hi_b);
+      if (seg_end < K) {
+        _mm_prefetch(reinterpret_cast<const char*>(Bmeta0 + (g + 1) * kMetaBytes), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(Bmeta1 + (g + 1) * kMetaBytes), _MM_HINT_T0);
+      }
+      const bool do_pf = prefetch_past_end || (seg_end < K);
+
+      for (int64_t k4 = k4_start; k4 < k4_end; ++k4) {
+        __m512i p0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(B0 + k4 * 64));
+        __m512i p1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(B1 + k4 * 64));
+        if (do_pf) {
+          _mm_prefetch(reinterpret_cast<const char*>(B0 + (k4 + 32) * 64), _MM_HINT_T0);
+          _mm_prefetch(reinterpret_cast<const char*>(B1 + (k4 + 32) * 64), _MM_HINT_T0);
+        }
+        __m512i vb0, vb1, vb2, vb3;
+        cvt_int4_to_int8_vnni4(p0, vz0_a, vz1_a, vm0_lo_a, vm0_hi_a, vm1_lo_a, vm1_hi_a, mask_0f, vzero, vb0, vb1);
+        cvt_int4_to_int8_vnni4(p1, vz0_b, vz1_b, vm0_lo_b, vm0_hi_b, vm1_lo_b, vm1_hi_b, mask_0f, vzero, vb2, vb3);
+        Unroll<ROWS>{}([&](auto row) {
+          __m512i va = _mm512_set1_epi32(a_ptr[row * lda4 + k4]);
+          vc[row * 4 + 0] = _mm512_dpbusd_epi32(vc[row * 4 + 0], va, vb0);
+          vc[row * 4 + 1] = _mm512_dpbusd_epi32(vc[row * 4 + 1], va, vb1);
+          vc[row * 4 + 2] = _mm512_dpbusd_epi32(vc[row * 4 + 2], va, vb2);
+          vc[row * 4 + 3] = _mm512_dpbusd_epi32(vc[row * 4 + 3], va, vb3);
+        });
+      }
+      k = seg_end;
+    }
+
+    const __m512i vcomp[4] = {
+        _mm512_loadu_si512(Bcomp0 + kb * BLOCK_N + 0),
+        _mm512_loadu_si512(Bcomp0 + kb * BLOCK_N + 16),
+        _mm512_loadu_si512(Bcomp1 + kb * BLOCK_N + 0),
+        _mm512_loadu_si512(Bcomp1 + kb * BLOCK_N + 16),
+    };
+    const __m512 vbs[4] = {
+        _mm512_loadu_ps(Bs0 + kb * BLOCK_N + 0),
+        _mm512_loadu_ps(Bs0 + kb * BLOCK_N + 16),
+        _mm512_loadu_ps(Bs1 + kb * BLOCK_N + 0),
+        _mm512_loadu_ps(Bs1 + kb * BLOCK_N + 16),
+    };
+    Unroll<ROWS>{}([&](auto row) {
+      __m512 vd0 = _mm512_set1_ps(As[row * KB + kb]);
+      __m512i vzp = _mm512_set1_epi32(Azp[row * KB + kb]);
+      Unroll<4>{}([&](auto col) {
+        __m512 c = _mm512_cvtepi32_ps(_mm512_sub_epi32(vc[row * 4 + col], _mm512_mullo_epi32(vcomp[col], vzp)));
+        __m512 scale = _mm512_mul_ps(vd0, vbs[col]);
+        if (kb == 0) {
+          _mm512_store_ps(Ctmp + row * 64 + col * 16, _mm512_mul_ps(c, scale));
+        } else {
+          _mm512_store_ps(
+              Ctmp + row * 64 + col * 16, _mm512_fmadd_ps(c, scale, _mm512_load_ps(Ctmp + row * 64 + col * 16)));
+        }
+      });
+    });
+  }
+
+  __m512 vbias[4];
+  if constexpr (has_bias) {
+    Unroll<4>{}([&](auto col) { vbias[col] = _mm512_loadu_ps(bias + col * 16); });
+  }
+  Unroll<ROWS>{}([&](auto row) {
+    __m512 vf[4];
+    Unroll<4>{}([&](auto col) {
+      __m512 acc = _mm512_load_ps(Ctmp + row * 64 + col * 16);
+      vf[col] = has_bias ? _mm512_add_ps(acc, vbias[col]) : acc;
+    });
+    store_int4_w4a8_C_row<out_t>(C + row * ldc + 0, vf[0], vf[1]);
+    store_int4_w4a8_C_row<out_t>(C + row * ldc + 32, vf[2], vf[3]);
+  });
+}
+
+#define LAUNCH_TINYGEMM_KERNEL_NN_2N(MB_SIZE)                    \
+  tinygemm_kernel_nn_2n<out_dtype, has_bias, is_sym, MB_SIZE>(   \
+      input,                                                     \
+      B0,                                                        \
+      B1,                                                        \
+      output + nb * BLOCK_N,                                     \
+      input_scales,                                              \
+      input_zps,                                                 \
+      weight_scales + nb * KB * BLOCK_N,                         \
+      weight_scales + (nb + 1) * KB * BLOCK_N,                   \
+      reinterpret_cast<const int32_t*>(B0 + (K >> 1) * BLOCK_N), \
+      reinterpret_cast<const int32_t*>(B1 + (K >> 1) * BLOCK_N), \
+      weight_meta + nb * num_groups * kMetaBytes,                \
+      weight_meta + (nb + 1) * num_groups * kMetaBytes,          \
+      has_bias ? (bias + nb * BLOCK_N) : nullptr,                \
+      K,                                                         \
+      group_size,                                                \
+      K,                                                         \
+      N,                                                         \
+      nb + 2 < nb1);
 #endif
 
 template <typename out_dtype, bool has_bias, bool is_sym>
-void _da8w4_linear_impl(
+void int4_scaled_mm_kernel_impl(
     const uint8_t* __restrict__ input,
     const float* __restrict__ input_scales,
     const int32_t* __restrict__ input_zps,
@@ -383,6 +533,54 @@ void _da8w4_linear_impl(
   const int64_t dqB_size_per_thread = cache_blocks_nb * BLOCK_N * K;
 
   parallel_2d(MB, NB, /* m_scale */ 1, /* n_scale */ 2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+#if defined(CPU_CAPABILITY_AVX512)
+    if (!use_brgemm) {
+      int64_t nb = nb0;
+      for (; nb + 1 < nb1; nb += 2) {
+        const uint8_t* B0 = weight + nb * packed_nc_bytes;
+        const uint8_t* B1 = weight + (nb + 1) * packed_nc_bytes;
+        switch (M) {
+          case 1:
+            LAUNCH_TINYGEMM_KERNEL_NN_2N(1);
+            break;
+          case 2:
+            LAUNCH_TINYGEMM_KERNEL_NN_2N(2);
+            break;
+          case 3:
+            LAUNCH_TINYGEMM_KERNEL_NN_2N(3);
+            break;
+          case 4:
+            LAUNCH_TINYGEMM_KERNEL_NN_2N(4);
+            break;
+          default:
+            TORCH_CHECK(false, "int4_scaled_mm_kernel_impl: unexpected tinygemm M ", M);
+        }
+      }
+      if (nb < nb1) {
+        tinygemm_kernel_int4_w4a8<out_dtype, has_bias, is_sym>(
+            input,
+            weight + nb * packed_nc_bytes,
+            output + nb * BLOCK_N,
+            nullptr,
+            nullptr,
+            input_scales,
+            input_zps,
+            weight_scales + nb * KB * BLOCK_N,
+            weight_meta + nb * num_groups * kMetaBytes,
+            has_bias ? (bias + nb * BLOCK_N) : nullptr,
+            M,
+            BLOCK_N,
+            K,
+            group_size,
+            K,
+            N,
+            false,
+            false);
+      }
+      return;
+    }
+#endif
+
     int tid = get_thread_num();
     int8_t* dqB_thread = use_brgemm ? (dequant_weight_temp + tid * dqB_size_per_thread) : nullptr;
     alignas(64) int32_t C32[BLOCK_M * BLOCK_N];
@@ -419,6 +617,9 @@ void _da8w4_linear_impl(
     }
   });
 }
+#if defined(CPU_CAPABILITY_AVX512)
+#undef LAUNCH_TINYGEMM_KERNEL_NN_2N
+#endif
 
 }  // anonymous namespace
 
@@ -487,33 +688,34 @@ void tinygemm_kernel_int4_w4a8(
     const int64_t mb_size = std::min(kSmallM, M - mb_start);
     switch (mb_size) {
       case 1:
-        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(1);
+        LAUNCH_TINYGEMM_KERNEL_NN(1);
         break;
       case 2:
-        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(2);
+        LAUNCH_TINYGEMM_KERNEL_NN(2);
         break;
       case 3:
-        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(3);
+        LAUNCH_TINYGEMM_KERNEL_NN(3);
         break;
       case 4:
-        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(4);
+        LAUNCH_TINYGEMM_KERNEL_NN(4);
         break;
       case 5:
-        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(5);
+        LAUNCH_TINYGEMM_KERNEL_NN(5);
         break;
       case 6:
-        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(6);
+        LAUNCH_TINYGEMM_KERNEL_NN(6);
         break;
       case 7:
-        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(7);
+        LAUNCH_TINYGEMM_KERNEL_NN(7);
         break;
       case 8:
-        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(8);
+        LAUNCH_TINYGEMM_KERNEL_NN(8);
         break;
       default:
         TORCH_CHECK(false, "tinygemm_kernel_int4_w4a8: unexpected mb_size ", mb_size);
     }
   }
+#undef LAUNCH_TINYGEMM_KERNEL_NN
 #else
   TORCH_CHECK(false, "tinygemm_kernel_int4_w4a8: scalar path not implemented!");
 #endif
@@ -854,7 +1056,7 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
     });
     AT_DISPATCH_BOOL(bias.has_value(), has_bias, [&] {
       AT_DISPATCH_BOOL(is_sym, is_sym_val, [&] {
-        _da8w4_linear_impl<scalar_t, has_bias, is_sym_val>(
+        int4_scaled_mm_kernel_impl<scalar_t, has_bias, is_sym_val>(
             Aq_data,
             As_data,
             Azp_data,
