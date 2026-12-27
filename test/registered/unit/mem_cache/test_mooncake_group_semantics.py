@@ -815,13 +815,13 @@ class TestMooncakeGroupSemantics(CustomTestCase):
     def test_existing_filter_keeps_group_ids_aligned_with_missing_keys(self):
         store, fake_store = _make_store()
         store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))
-        fake_store.existing_keys.update({"page0_0_k", "page1_0_v"})
+        fake_store.existing_keys.update({"page0_0of1_k", "page1_0of1_v"})
 
         result = store.batch_set_v1(["page0", "page1"], torch.tensor([0, 1]))
 
         self.assertEqual(result, [True, True])
         call = fake_store.batch_put_calls[0]
-        self.assertEqual(call["keys"], ["page0_0_v", "page1_0_k"])
+        self.assertEqual(call["keys"], ["page0_0of1_v", "page1_0of1_k"])
         self.assertEqual(
             call["args"][0].group_ids,
             ["sglang-hicache:page0", "sglang-hicache:page1"],
@@ -980,7 +980,11 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         draft_pool = RecordingKVDraftPool()
         store.register_mem_host_pool_v2(draft_pool, PoolName.DRAFT)
         fake_store.existing_keys.update(
-            {"tag_page0_0_draft_k", "tag_page1_0_draft_k", "tag_page1_0_draft_v"}
+            {
+                "tag_page0_0of1_draft_k",
+                "tag_page1_0of1_draft_k",
+                "tag_page1_0of1_draft_v",
+            }
         )
 
         results = store.batch_set_v2(
@@ -999,7 +1003,11 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         call = fake_store.batch_put_calls[0]
         self.assertEqual(
             call["keys"],
-            ["tag_page0_0_draft_v", "tag_page2_0_draft_k", "tag_page2_0_draft_v"],
+            [
+                "tag_page0_0of1_draft_v",
+                "tag_page2_0of1_draft_k",
+                "tag_page2_0of1_draft_v",
+            ],
         )
         self.assertEqual(call["ptrs"], [5051, 5070, 5071])
         self.assertEqual(
@@ -1026,9 +1034,33 @@ class TestMooncakeGroupSemantics(CustomTestCase):
 
         keys_a = fake_store_a.batch_put_calls[0]["keys"]
         keys_b = fake_store_b.batch_put_calls[0]["keys"]
-        self.assertEqual(keys_a, ["org-model-a_page0_0_k", "org-model-a_page0_0_v"])
-        self.assertEqual(keys_b, ["org-model-b_page0_0_k", "org-model-b_page0_0_v"])
+        self.assertEqual(
+            keys_a, ["org-model-a_page0_0of1_k", "org-model-a_page0_0of1_v"]
+        )
+        self.assertEqual(
+            keys_b, ["org-model-b_page0_0of1_k", "org-model-b_page0_0of1_v"]
+        )
         self.assertTrue(set(keys_a).isdisjoint(keys_b))
+
+    def test_mha_pages_hit_only_for_ranks_of_the_same_tp_width(self):
+        """Rank 1 of TP4 and rank 1 of TP8 hold different KV heads, so neither
+        hits the other's MHA page; a TP2 rank split to tp_lcm_size=4 hits TP4's.
+        """
+        written = set()
+
+        def rank(**parallel):
+            store, fake_store = _make_store(enable_group_semantics=False, **parallel)
+            fake_store.existing_keys = written
+            store.register_mem_pool_host(FakeHostKVCache(objects_per_page=2))
+            return store
+
+        for tp_rank in range(2):
+            tp4 = rank(tp_rank=tp_rank, tp_size=4)
+            self.assertEqual(tp4.batch_set_v1(["page0"], torch.tensor([0])), [True])
+
+        self.assertEqual(rank(tp_rank=1, tp_size=8).batch_exists(["page0"]), 0)
+        split = rank(tp_rank=0, tp_size=2, tp_lcm_size=4, should_split_heads=True)
+        self.assertEqual(split.batch_exists(["page0"]), 1)
 
 
 if __name__ == "__main__":

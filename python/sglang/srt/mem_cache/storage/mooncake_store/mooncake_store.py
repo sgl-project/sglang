@@ -969,11 +969,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self.enable_storage_metrics = storage_config.enable_storage_metrics
 
             self.enable_pp = self.pp_size > 1
+            # Which KV heads a TP rank holds depends on the TP width: rank 1 of
+            # TP4 and rank 1 of TP8 hold different heads, so MHA keys carry both.
+            mha_shard = f"{self.local_rank}of{storage_config.tp_size}"
             if self.enable_pp:
-                self.mha_suffix = f"{self.local_rank}_{self.pp_rank}"
+                self.mha_suffix = f"{mha_shard}_{self.pp_rank}"
                 self.mla_suffix = f"{self.pp_rank}"
             else:
-                self.mha_suffix = f"{self.local_rank}"
+                self.mha_suffix = mha_shard
                 self.mla_suffix = ""
 
             if self.dcp_size > 1:
@@ -993,12 +996,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 )
                 base_rank = self.local_rank * self.split_factor
                 target_ranks = [base_rank + i for i in range(self.split_factor)]
+                # Split shards are keyed like the ranks of a TP-tp_lcm_size server.
+                lcm_size = self.storage_config.tp_lcm_size
                 if self.enable_pp:
                     self.mha_suffix = [
-                        f"{rank}_{self.pp_rank}" for rank in target_ranks
+                        f"{rank}of{lcm_size}_{self.pp_rank}" for rank in target_ranks
                     ]
                 else:
-                    self.mha_suffix = [f"{rank}" for rank in target_ranks]
+                    self.mha_suffix = [f"{rank}of{lcm_size}" for rank in target_ranks]
 
             # Unified keys: one object per grid chunk (K and V together), keyed by
             # its coordinate instead of by this rank.
