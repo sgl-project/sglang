@@ -50,7 +50,7 @@ export const config = (() => {
       modelPath = 'baidu/ERNIE-4.5-21B-A3B-PT';
     }
 
-    let cmd = 'python3 -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model-path ${modelPath}`;
 
     const isXeon = hardware === 'xeon';
