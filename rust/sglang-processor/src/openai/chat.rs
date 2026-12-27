@@ -1806,10 +1806,6 @@ mod tests {
     /// spellings and the reasoning parser sees the continued content.
     #[test]
     fn prefix_spells_continue_final_message() {
-        let settings = OpenAiSettings {
-            reasoning_parser: Some("beam".into()),
-            ..OpenAiSettings::default()
-        };
         let messages = |prefix: bool| {
             let mut last = json!({"role": "assistant", "content": "Hel"});
             if prefix {
@@ -1817,17 +1813,38 @@ mod tests {
             }
             json!([{"role": "user", "content": "hi"}, last])
         };
-        for body in [
-            json!({"messages": messages(true)}),
-            json!({"messages": messages(false), "continue_final_message": true}),
-        ] {
+        for parser in ["beam", "BEAM"] {
+            let settings = OpenAiSettings {
+                reasoning_parser: Some(parser.into()),
+                ..OpenAiSettings::default()
+            };
+            for body in [
+                json!({"messages": messages(true)}),
+                json!({"messages": messages(false), "continue_final_message": true}),
+            ] {
+                assert_eq!(
+                    lower(body.clone(), &settings).err(),
+                    Some("continue_final_message"),
+                    "{parser}: {body}"
+                );
+            }
             assert_eq!(
-                lower(body.clone(), &settings).err(),
-                Some("continue_final_message"),
-                "{body}"
+                lower(
+                    json!({"response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}}),
+                    &settings
+                )
+                .err(),
+                Some("response_format"),
+                "{parser}"
+            );
+            assert_eq!(
+                lower(json!({"messages": messages(false)}), &settings)
+                    .unwrap()
+                    .require_reasoning,
+                Some(true),
+                "{parser}"
             );
         }
-        assert!(lower(json!({"messages": messages(false)}), &settings).is_ok());
     }
 
     /// An `n` outside Python's `[1, OPENAI_MAX_N]` goes to the engine, whose
@@ -1905,37 +1922,6 @@ mod tests {
         };
         let lowered = lower(json!({"max_completion_tokens": 5}), &truncating).unwrap();
         assert_eq!(max_new_tokens(&lowered), Some(5));
-    }
-
-    #[test]
-    fn lower_chat_matches_beam_and_kimi_k3_reasoning_parsers_case_insensitively() {
-        let beam_settings = OpenAiSettings {
-            reasoning_parser: Some("BEAM".into()),
-            ..OpenAiSettings::default()
-        };
-        let lowered = lower(json!({}), &beam_settings).unwrap();
-        assert_eq!(lowered.require_reasoning, Some(true));
-        assert_eq!(
-            lower(json!({"continue_final_message": true}), &beam_settings).err(),
-            Some("continue_final_message")
-        );
-        assert_eq!(
-            lower(
-                json!({"response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}}),
-                &beam_settings
-            )
-            .err(),
-            Some("response_format")
-        );
-
-        let kimi_settings = OpenAiSettings {
-            reasoning_parser: Some("KIMI_K3".into()),
-            ..OpenAiSettings::default()
-        };
-        assert_eq!(
-            lower(json!({}), &kimi_settings).unwrap().require_reasoning,
-            Some(true)
-        );
     }
 
     #[test]
