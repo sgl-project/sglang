@@ -1,10 +1,12 @@
 import os
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components import post_capture_transient
 from sglang.srt.mem_cache import kv_pool_setup
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -14,7 +16,15 @@ from sglang.srt.model_executor.cuda_graph_config import (
     PhaseConfig,
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
+)
 from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+from sglang.srt.speculative.dspark_components.dspark_observability import (
+    DsparkInfoDumper,
+)
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -401,6 +411,71 @@ class TestSpeculativeStepBacking(CustomTestCase):
         self.assertGreaterEqual(
             self._backed(decode_step=False, ahead=0), (self._REQS + 1) * self._PAGE
         )
+
+
+class TestSpeculativeStepRecording(CustomTestCase):
+    """Measuring the speculative step works while per-step recording is on, and what
+    it records can't be taken for a served step, which are counted from 1."""
+
+    def test_dflash_step_recorder_survives_the_measured_step(self):
+        dumper = DsparkInfoDumper(
+            components={"core"},
+            gamma=3,
+            verify_num_draft_tokens=4,
+            attn_tp_rank=0,
+            device=torch.device("cpu"),
+            mode_value="static",
+        )
+        recorder = SimpleNamespace(_verify_planner=None, _info_dumper=dumper)
+
+        def init_new(*, reqs, **_):
+            batch = ScheduleBatch(reqs=reqs, sampling_info=Mock())
+            batch.prepare_for_extend = batch.prepare_for_decode = lambda: None
+            batch.num_prefill_rows = lambda: 0
+            return batch
+
+        def forward(batch):
+            bs = len(batch.reqs)
+            DFlashWorkerV2._observe_decode_step(
+                recorder,
+                batch=batch,
+                layout=None,
+                confidence=None,
+                verify_token_budget=None,
+                prefix_lens=torch.full((bs,), 4),
+                draft_tokens=torch.zeros((bs, 4), dtype=torch.long),
+                num_correct_drafts=torch.zeros(bs, dtype=torch.long),
+                cap_trim_lens=None,
+                bonus_tokens=torch.zeros(bs, dtype=torch.long),
+                accept_lens=torch.ones(bs, dtype=torch.long),
+            )
+            return SimpleNamespace(next_draft_input=None, new_seq_lens=None)
+
+        scheduler = SimpleNamespace(
+            tp_worker=SimpleNamespace(
+                model_runner=Mock(
+                    decode_cuda_graph_runner=Mock(spec=DecodeCudaGraphRunner, max_bs=2)
+                )
+            ),
+            draft_worker=Mock(forward_batch_generation=forward),
+            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+        )
+        module = post_capture_transient
+        with (
+            patch.object(module.ScheduleBatch, "init_new", side_effect=init_new),
+            patch.object(
+                module,
+                "get_schedule",
+                return_value=SimpleNamespace(page_size=4, chunked_prefill_size=None),
+            ),
+            patch.object(module, "require_mlp_sync", return_value=False),
+            patch.object(module, "_backed_slots_ctx", return_value=nullcontext()),
+            patch.object(module, "_peak_growth", side_effect=lambda step: step() and 0),
+        ):
+            module._speculative_step(scheduler)
+
+        records = dumper.dump()["records"]
+        self.assertEqual({(r["forward_ct"], r["bs"]) for r in records}, {(0, 2)})
 
 
 if __name__ == "__main__":
