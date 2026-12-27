@@ -203,15 +203,19 @@ class SchedulerWeightUpdaterManager:
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
-            for role, runner in self._select_runners():
-                success, message = runner.weight_updater.update_weights_from_disk(
-                    recv_req.model_path,
-                    recv_req.load_format,
-                    recapture_cuda_graph=recv_req.recapture_cuda_graph,
-                )
-                if not success:
-                    break
-                target_updated |= role == "target"
+            try:
+                for role, runner in self._select_runners():
+                    success, message = runner.weight_updater.update_weights_from_disk(
+                        recv_req.model_path,
+                        recv_req.load_format,
+                        recapture_cuda_graph=recv_req.recapture_cuda_graph,
+                    )
+                    if not success:
+                        break
+                    target_updated |= role == "target"
+            finally:
+                if recv_req.recapture_cuda_graph:
+                    self.scheduler.emit_graph_memory_usage()
             self._refresh_draft_weight_copies()
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
