@@ -157,7 +157,7 @@ from sglang.srt.mem_cache.kv_cache_configurator import (
     KVCacheConfigurator,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
-from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -177,15 +177,12 @@ from sglang.srt.model_executor.forward_context import (
     has_forward_context,
 )
 from sglang.srt.model_executor.forward_observer import ForwardObserver
-from sglang.srt.model_executor.graph_memory_usage import (
-    replace_graph_memory_usage,
-    replace_graph_time_usage,
-)
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.model_runner_components import misc_utils
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     build_attention_backends,
     configure_aux_hidden_state_capture,
+    configure_dspark_aux_stream,
     get_attention_backend,
     resolve_attention_backend_strs,
 )
@@ -428,6 +425,7 @@ class ModelRunner:
     # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
     prefill_cuda_graph_runner: Optional[BaseRunner] = None
     decode_cuda_graph_runner: Optional[BaseRunner] = None
+    elastic_graph_recapture_hook: Optional[Callable[[], None]] = None
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:
@@ -530,6 +528,7 @@ class ModelRunner:
         # target's.
         self.sampling_params_pool: Optional[SamplingParamsPool] = None
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
+        self.token_to_kv_pool: Optional[KVCache] = None
         self.mtp_draft_device_pools = ()
         self.mtp_draft_mamba_pools = ()
         self.is_hybrid_swa = model_config.is_hybrid_swa
@@ -662,8 +661,6 @@ class ModelRunner:
 
     def init_startup_observability(self) -> None:
         self.weight_load_time = 0.0
-        self.graph_memory_usage: dict[str, float] = {}
-        self.graph_time_usage: dict[str, float] = {}
 
     def _announce_recover_join_width(self) -> None:
         """Publish a recover joiner's width ahead of weight load; grows plan from it."""
@@ -898,6 +895,7 @@ class ModelRunner:
             req_to_token_pool=self.req_to_token_pool,
             sampling_params_pool=self.sampling_params_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+            token_to_kv_pool=self.token_to_kv_pool,
             memory_pool_config=self.memory_pool_config,
             draft_model_idx=self.draft_model_idx,
             extra_mamba_cache_bytes_per_req=(
@@ -970,6 +968,13 @@ class ModelRunner:
         )
         self.maybe_enable_batch_invariant_mode()
         self.configure_kv_cache_dtype()
+        # Select the target's stream before install_megakernel reads it.
+        configure_dspark_aux_stream(
+            model=self.model,
+            dflash_use_aux_hidden_state=self.spec_aux_config.dflash_use_aux_hidden_state,
+            is_dspark=self.spec_aux_config.is_dspark,
+            draft_hf_config=self.spec_aux_config.draft_hf_config,
+        )
         # after every post-load change to the model, before the KV cache is sized
         install_megakernel(
             model=self.model,
@@ -1514,6 +1519,7 @@ class ModelRunner:
         # q_b_proj / w_kc into full-head buffers once here (pre-capture) so the
         # MLA decode path can skip the per-layer Q all-gather.
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.layers.quantization.unquant_hip import a16w16_bmm_uses_gluon
 
         dcp_group = get_parallel().dcp_group
         if dcp_group.world_size <= 1:
@@ -1545,6 +1551,15 @@ class ModelRunner:
             ):
                 return (w.to(torch.bfloat16) * w_scale).contiguous()
             return None
+
+        def gather_absorb_weight(w: torch.Tensor) -> torch.Tensor:
+            if not a16w16_bmm_uses_gluon():
+                return dcp_group.all_gather(w, dim=0)
+            # gfx1250: stored [heads, N, K] row-major (logical [heads, K, N]), the
+            # layout AITER's batched GEMM configs are tuned for.
+            return dcp_group.all_gather(
+                w.transpose(1, 2).contiguous(), dim=0
+            ).transpose(1, 2)
 
         n_prepared = 0
         for m in self.model.modules():
@@ -1586,11 +1601,11 @@ class ModelRunner:
             else:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported q-proj")
                 continue
-            m.w_kc_qrep = dcp_group.all_gather(w_kc, dim=0)
+            m.w_kc_qrep = gather_absorb_weight(w_kc)
             if not _is_npu:
                 w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
                 if w_vc is not None:
-                    m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
+                    m.w_vc_qrep = gather_absorb_weight(w_vc)
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
@@ -1636,15 +1651,13 @@ class ModelRunner:
             defer_distributed_setup=defer_decode_capture,
         )
         self.eager_runner = capture.eager_runner
-        self.prefill_cuda_graph_runner = capture.prefill.runner
-        self.decode_cuda_graph_runner = capture.decode.runner
+        self.prefill_cuda_graph_runner = capture.prefill_runner
+        self.decode_cuda_graph_runner = capture.decode_runner
         # Reuse startup decode graphs on a subsequent PD role switch.
         self.decode_cuda_graph_captured = self.decode_cuda_graph_runner is not None
         self.decode_cuda_graph_capture_bs = list(
             getattr(self.decode_cuda_graph_runner, "capture_bs", []) or []
         )
-        self.graph_memory_usage = capture.memory_usage
-        self.graph_time_usage = capture.time_usage
 
         # Must match the joiner init's predicate exactly: a second post waits forever.
         if self._joiner_ready_is_deferred():
@@ -1997,6 +2010,14 @@ class ModelRunner:
         return capacity
 
     @property
+    def owns_kv_pool(self) -> bool:
+        return self.token_to_kv_pool is not None and not (
+            self.is_draft_worker
+            and self.token_to_kv_pool_allocator is not None
+            and self.token_to_kv_pool is self.token_to_kv_pool_allocator.get_kvcache()
+        )
+
+    @property
     def max_token_pool_size(self):
         """Return the max token pool size considering hybrid swa and hisparse settings."""
         if self.enable_hisparse:
@@ -2132,18 +2153,7 @@ class ModelRunner:
             decode_runner=self.decode_cuda_graph_runner, eager_runner=self.eager_runner
         )
         self.decode_cuda_graph_runner = None
-        capture = capture_decode_graph(model_runner=self)
-        self.decode_cuda_graph_runner = capture.runner
-        self.graph_memory_usage = replace_graph_memory_usage(
-            self.graph_memory_usage,
-            capture.memory_usage,
-            phases=("decode", "target_verify", "draft_decode"),
-        )
-        self.graph_time_usage = replace_graph_time_usage(
-            self.graph_time_usage,
-            capture.time_usage,
-            phases=("decode", "target_verify", "draft_decode"),
-        )
+        self.decode_cuda_graph_runner = capture_decode_graph(model_runner=self)
         # Bookkeeping for the PD role switch: mark the graphs as captured (makes
         # the on-flip capture idempotent) and record the captured bs so it can be
         # queried via /get_server_info.
@@ -2206,21 +2216,10 @@ class ModelRunner:
     @_in_model_scope
     def init_prefill_cuda_graph(self, force_for_draft_worker: bool = False):
         self.prefill_cuda_graph_runner = None
-        capture = capture_prefill_graph(
+        self.prefill_cuda_graph_runner = capture_prefill_graph(
             model_runner=self,
             eager_runner=self.eager_runner,
             force_for_draft_worker=force_for_draft_worker,
-        )
-        self.prefill_cuda_graph_runner = capture.runner
-        self.graph_memory_usage = replace_graph_memory_usage(
-            self.graph_memory_usage,
-            capture.memory_usage,
-            phases=("prefill", "draft_prefill"),
-        )
-        self.graph_time_usage = replace_graph_time_usage(
-            self.graph_time_usage,
-            capture.time_usage,
-            phases=("prefill", "draft_prefill"),
         )
 
     def apply_torch_tp(self):
@@ -2932,19 +2931,13 @@ class ModelRunner:
             eager_runner=self.eager_runner,
         )
         self.decode_cuda_graph_runner = None
-        capture = recapture_elastic_cuda_graph(model_runner=self)
-        self.decode_cuda_graph_runner = capture.runner
-        self.decode_cuda_graph_capture_bs = list(capture.runner.capture_bs)
-        self.graph_memory_usage = replace_graph_memory_usage(
-            self.graph_memory_usage,
-            capture.memory_usage,
-            phases=("decode", "target_verify", "draft_decode"),
-        )
-        self.graph_time_usage = replace_graph_time_usage(
-            self.graph_time_usage,
-            capture.time_usage,
-            phases=("decode", "target_verify", "draft_decode"),
-        )
+        try:
+            runner = recapture_elastic_cuda_graph(model_runner=self)
+            self.decode_cuda_graph_runner = runner
+            self.decode_cuda_graph_capture_bs = list(runner.capture_bs)
+        finally:
+            if self.elastic_graph_recapture_hook is not None:
+                self.elastic_graph_recapture_hook()
         logger.info(
             "[Elastic EP] decode CUDA graphs rebuilt in %.2f s",
             time.perf_counter() - tic,
