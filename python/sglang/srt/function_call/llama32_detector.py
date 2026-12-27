@@ -285,7 +285,14 @@ class Llama32Detector(BaseFormatDetector):
         # conversion is unchanged by repeating it, so the buffer keeps it.
         self._buffer += new_text
         start = self._buffer.find(self.bot_token)
-        if start == -1 and self._buffer.startswith("{"):
+        # After a call, the next one follows the separator untagged.
+        if start == -1 and (
+            self._buffer.startswith("{")
+            or (
+                self.current_tool_id > 0
+                and self._buffer.lstrip().startswith(self.tool_call_separator)
+            )
+        ):
             start = 0
         if start != -1:
             self._buffer = self._buffer[:start] + _python_literals_to_json(

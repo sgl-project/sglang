@@ -316,8 +316,43 @@ class TestLlama32Detector(CustomTestCase):
                 params = "".join(c.parameters for c in calls if c.parameters)
                 self.assertEqual(json.loads(params), expected)
 
+    def test_streaming_python_dict_calls_after_the_separator(self):
+        """The second Python-dict call follows the separator untagged; it must
+        stream as non-streaming parses it."""
+        first = self.tools[0].function.name
+        text = (
+            f"<|python_tag|>{{'name': '{first}', 'arguments': {{'city': 'Paris'}}}};"
+            f"{{'name': '{first}', 'arguments': {{'city': 'Rome'}}}}"
+        )
+        expected = [
+            (c.name, json.loads(c.parameters))
+            for c in self.detector.detect_and_parse(text, self.tools).calls
+        ]
+        self.assertEqual(len(expected), 2)
+        for size in (1, 5, len(text)):
+            with self.subTest(chunk_size=size):
+                detector = Llama32Detector()
+                calls = []
+                for start in range(0, len(text), size):
+                    chunk = text[start : start + size]
+                    calls += detector.parse_streaming_increment(chunk, self.tools).calls
+                # Each step sends out at most one call's name or arguments.
+                for _ in range(4):
+                    calls += detector.parse_streaming_increment("", self.tools).calls
+                streamed = {}
+                for call in calls:
+                    entry = streamed.setdefault(call.tool_index, ["", ""])
+                    entry[0] += call.name or ""
+                    entry[1] += call.parameters or ""
+                got = [(n, json.loads(p)) for n, p in streamed.values()]
+                self.assertEqual(got, expected)
+
     def test_streaming_keeps_python_spellings_in_normal_text(self):
-        for text in ("Here's what I found. ", "The set is {True, 'a'}. "):
+        for text in (
+            "Here's what I found. ",
+            "The set is {True, 'a'}. ",
+            "; {'x': True}",
+        ):
             with self.subTest(text=text):
                 detector = Llama32Detector()
                 result = detector.parse_streaming_increment(text, self.tools)
