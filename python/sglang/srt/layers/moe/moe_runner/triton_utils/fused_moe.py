@@ -24,6 +24,7 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     moe_sum_reduce_triton,
     support_tensor_descriptor,
 )
+from sglang.kernels.ops.quantization.fp8_bytes import fp8_loads_from_bytes
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -647,6 +648,27 @@ def _fused_moe_kernel_sequence(
     E, N, _ = w1.shape
     topk = topk_ids.shape[1]
     compute_type = tl.bfloat16 if hidden_states.dtype == torch.bfloat16 else tl.float16
+    use_fp8_bytes = (
+        use_fp8_w8a8
+        and block_shape is not None
+        and w1.dtype == torch.float8_e4m3fn
+        and fp8_loads_from_bytes()
+    )
+    if use_fp8_bytes:
+        logger.info_once(
+            "pre-SM89 block-FP8 MoE: decoding E4M3 weights to BF16 per K tile"
+        )
+    if use_fp8_bytes and a1_q is not None:
+        # Pre-SM89 block-FP8 experts run W8A16: activations stay BF16, so a
+        # pre-quantized FP8 activation (SGLANG_OPT_MOE_QUANT_ONCE) cannot be
+        # consumed. Fall back to the BF16 activation instead of quantizing on
+        # a GPU where Triton has no fp8e4nv type.
+        logger.warning_once(
+            "pre-SM89 block-FP8 MoE uses BF16 activations; ignoring the "
+            "pre-quantized SGLANG_OPT_MOE_QUANT_ONCE input"
+        )
+        a1_q = None
+        a1_scale = None
 
     # LoRA hooks consume and update route-major intermediate buffers. The TMA
     # down path keeps those buffers in expert-sorted, block-padded order, which
@@ -800,6 +822,7 @@ def _fused_moe_kernel_sequence(
         and not is_batch_invariant_mode_enabled()
         and hidden_states.dtype == torch.bfloat16
         and use_fp8_w8a8
+        and not use_fp8_bytes
         and w2.dtype == torch.float8_e4m3fn
         and down_block_shape is not None
         and tuple(down_block_shape) == (128, 128)
@@ -816,6 +839,7 @@ def _fused_moe_kernel_sequence(
         and _is_cuda
         and hidden_states.dtype in (torch.bfloat16, torch.float16)
         and use_fp8_w8a8
+        and not use_fp8_bytes
         and down_block_shape is not None
         and len(down_block_shape) == 2
         and down_block_shape[1] == 128
@@ -1062,6 +1086,7 @@ def _fused_moe_kernel_sequence(
         _is_cuda
         and down_moe_use_tma
         and use_fp8_w8a8
+        and not use_fp8_bytes
         and down_block_shape is not None
         and a2_scale is None
         and intermediate_cache2.shape[-1] != down_block_shape[1]

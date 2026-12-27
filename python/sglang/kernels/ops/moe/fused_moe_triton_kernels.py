@@ -16,6 +16,10 @@ from sglang.kernels.ops.moe.fused_moe_triton_host_copy import (
     paged_expert_kernel_kwargs,
     spread_missing_expert_blocks,
 )
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    e4m3_bytes_to_bf16,
+    fp8_loads_from_bytes,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     per_token_group_quant_fp8,
     scaled_fp8_quant,
@@ -385,6 +389,8 @@ def fused_moe_kernel(
     SWIGLU_ALPHA: tl.constexpr = 0.0,
     SWIGLU_LIMIT: tl.constexpr = 0.0,
     HAS_SWIGLU_ALPHA: tl.constexpr = False,
+    # Weights are raw E4M3 bytes (SM80-SM88): decode to bf16 before tl.dot.
+    USE_FP8_BYTES: tl.constexpr = False,
     # Paged experts, fused host copy (fused_moe_triton_host_copy.py); off without b_host_ptr.
     HOST_IDS_START: tl.constexpr = 0,
     b_host_ptr=None,
@@ -537,10 +543,11 @@ def fused_moe_kernel(
     if use_fp8_w8a8 or use_int8_w8a8:
         # block-wise
         if group_k > 0 and group_n > 0:
-            if a_desc is not None:
-                a_scale_ptrs = a_scale_ptr + offs_token_id * stride_asm
-            else:
-                a_scale_ptrs = a_scale_ptr + (offs_token // top_k) * stride_asm
+            if not USE_FP8_BYTES:
+                if a_desc is not None:
+                    a_scale_ptrs = a_scale_ptr + offs_token_id * stride_asm
+                else:
+                    a_scale_ptrs = a_scale_ptr + (offs_token // top_k) * stride_asm
             if BLOCK_SIZE_N > group_n:
                 offs_bsn = offs_bn // group_n
             else:
@@ -619,7 +626,10 @@ def fused_moe_kernel(
         elif even_Ks:
             b = tl.load(b_ptrs)
         else:
-            b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k_start, other=0.0)
+            if USE_FP8_BYTES:
+                b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k_start, other=0)
+            else:
+                b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k_start, other=0.0)
 
         # We accumulate along the K dimension.
         if use_int8_w8a16:
@@ -627,23 +637,34 @@ def fused_moe_kernel(
         elif use_fp8_w8a8 or use_int8_w8a8:
             if group_k > 0 and group_n > 0:
                 offs_ks = k_start // group_k
-                a_scale = tl.load(
-                    a_scale_ptrs + offs_ks * stride_ask, mask=token_mask, other=0.0
-                )
                 b_scale = tl.load(b_scale_ptrs + offs_ks * stride_bsk)
                 if use_fp8_w8a8 and b_scale.dtype == tl.uint8:
                     b_scale = ue8m0_to_fp32(b_scale)
-                if swap_ab:
-                    a, b = tl.trans(b, (1, 0)), tl.trans(a, (1, 0))
-                    a_scale, b_scale = b_scale, a_scale
-                if BLOCK_SIZE_N > group_n:
-                    accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]
-                elif swap_ab:
-                    # After the swap, a_scale is the scalar weight block scale
-                    # and b_scale contains per-token scales along the last axis.
-                    accumulator += tl.dot(a, b) * (a_scale * b_scale[None, :])
+                if USE_FP8_BYTES:
+                    b = e4m3_bytes_to_bf16(b)
+                    if BLOCK_SIZE_N > group_n:
+                        accumulator += tl.dot(a, b) * b_scale[None, :]
+                    else:
+                        accumulator += tl.dot(a, b) * b_scale
                 else:
-                    accumulator += tl.dot(a, b) * (a_scale[:, None] * b_scale)
+                    a_scale = tl.load(
+                        a_scale_ptrs + offs_ks * stride_ask,
+                        mask=token_mask,
+                        other=0.0,
+                    )
+                    if swap_ab:
+                        a, b = tl.trans(b, (1, 0)), tl.trans(a, (1, 0))
+                        a_scale, b_scale = b_scale, a_scale
+                    if BLOCK_SIZE_N > group_n:
+                        accumulator += (
+                            tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]
+                        )
+                    elif swap_ab:
+                        # After the swap, a_scale is the scalar weight block scale
+                        # and b_scale contains per-token scales along the last axis.
+                        accumulator += tl.dot(a, b) * (a_scale * b_scale[None, :])
+                    else:
+                        accumulator += tl.dot(a, b) * (a_scale[:, None] * b_scale)
             else:
                 if use_fp8_w8a8:
                     if swap_ab:
@@ -915,6 +936,27 @@ def invoke_fused_moe_kernel(
         a_output_slice_width = B.shape[1] // 2
         a_output_slice_k = B.shape[2]
 
+    use_fp8_bytes = (
+        use_fp8_w8a8
+        and block_shape is not None
+        and B.dtype == torch.float8_e4m3fn
+        and fp8_loads_from_bytes()
+    )
+    if use_fp8_bytes:
+        # One K tile must stay inside one weight scale block.
+        block_k = block_shape[1]
+        if block_k % config["BLOCK_SIZE_K"] != 0:
+            if (
+                config["BLOCK_SIZE_K"] > block_k
+                and block_k & (block_k - 1) == 0
+            ):
+                config = {**config, "BLOCK_SIZE_K": block_k}
+            else:
+                raise ValueError(
+                    "pre-SM89 block-FP8 MoE needs BLOCK_SIZE_K to divide the "
+                    f"weight block K={block_k}, got {config['BLOCK_SIZE_K']}"
+                )
+
     if fuse_swiglu:
         # The epilogue assumes an interleaved-gate/up bf16 up-GEMM writing a
         # plain half-width output; every other output flavor is out of scope.
@@ -928,14 +970,43 @@ def invoke_fused_moe_kernel(
         assert compute_type == tl.bfloat16
 
     if use_fp8_w8a8:
-        swap_ab = should_enable_swap_ab(config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"])
+        swap_ab = not use_fp8_bytes and should_enable_swap_ab(
+            config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
+        )
     else:
         swap_ab = False
 
     padded_size = 0
     if use_fp8_w8a8:
         assert B_scale is not None
-        if block_shape is None:
+        if use_fp8_bytes:
+            # SM80-SM88 have no FP8 tensor-core MMA. Keep the checkpoint's
+            # FP8 weights in memory, decode them to BF16 per K tile in the
+            # kernel, and run the GEMM on BF16 tensor cores. Activations stay
+            # BF16, so there is no FP8 activation quantization.
+            assert A.dtype == torch.bfloat16, (
+                "pre-SM89 block-FP8 MoE requires BF16 activations; "
+                "pre-quantized FP8 activations are not supported "
+                "(disable SGLANG_OPT_MOE_QUANT_ONCE or use a BF16 server dtype)"
+            )
+            assert not (a_use_tma or b_use_tma or swap_ab or c_sorted), (
+                "pre-SM89 block-FP8 MoE does not support TMA, swap_ab or "
+                "sorted output"
+            )
+            assert not (fuse_add_to_output or mask_output or lora_preserve_base), (
+                "pre-SM89 block-FP8 MoE does not support LoRA output paths"
+            )
+            assert paged_expert_info is None and B_zp is None, (
+                "pre-SM89 block-FP8 MoE does not support paged host experts "
+                "or zero points"
+            )
+            block_n, block_k = block_shape
+            assert triton.cdiv(B.shape[-2], block_n) == B_scale.shape[-2]
+            assert triton.cdiv(B.shape[-1], block_k) == B_scale.shape[-1]
+            # Both dtypes are 1 byte, so the view keeps shape and strides.
+            B = B.view(torch.uint8)
+            A_scale = None
+        elif block_shape is None:
             # activation tensor-wise fp8 quantization, dynamic or static
             padded_size = 0 if _use_aiter else padding_size
             # activations apply per-token quantization when weights apply per-channel quantization by default
@@ -1171,6 +1242,7 @@ def invoke_fused_moe_kernel(
             even_Ks=even_Ks,
             c_sorted=c_sorted,
             swap_ab=swap_ab,
+            USE_FP8_BYTES=use_fp8_bytes,
             FUSE_ADD_TO_OUTPUT=fuse_add_to_output,
             A_OUTPUT_SLICES=a_output_slices,
             A_OUTPUT_SLICE_WIDTH=a_output_slice_width,
