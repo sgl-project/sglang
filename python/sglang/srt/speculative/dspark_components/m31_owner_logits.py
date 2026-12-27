@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-from functools import partial
 
 import torch
 
@@ -110,7 +109,16 @@ def maybe_create_owner(worker, parallel):
     ):
         return None
     target = worker.model_runner.model
-    owner = Tp4OwnerLogits(shard.gather.group, target.lm_head.weight.device)
+    device = target.lm_head.weight.device
+    rows = worker._simulated_num_correct_drafts
+    sampler = None
+    if rows is not None:
+        from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
+
+        sampler = mono.optional("sample_rows", device)
+        if sampler is None:
+            return None
+    owner = Tp4OwnerLogits(shard.gather.group, device, rows, sampler)
     target.logits_processor._m31_owner = owner
     target._m31_owner = owner
     worker.draft_model._m31_owner = owner
@@ -120,7 +128,7 @@ def maybe_create_owner(worker, parallel):
 class Tp4OwnerLogits:
     """Each rank gathers just its requests, verifies them, then shares the decisions."""
 
-    def __init__(self, group, device):
+    def __init__(self, group, device, rows, sampler):
         from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
         self.device = device
@@ -141,6 +149,8 @@ class Tp4OwnerLogits:
         self.tokens = torch.empty((MAX_BATCH, STRIDE), dtype=torch.int64, device=device)
         self.lengths = torch.empty(MAX_BATCH, dtype=torch.int32, device=device)
         self.rejected = torch.empty_like(self.lengths)
+        self.bonus_rows = rows
+        self.bonus_sampler = sampler
         self.graphs = None
         self.walk = None
         self.begin_step()
@@ -158,7 +168,9 @@ class Tp4OwnerLogits:
 
     def init_draft(self, sampler):
         self.target.reset_after_capture()
-        self.graphs = LocalVerifyGraphs(self.device)
+        self.graphs = LocalVerifyGraphs(
+            self.device, self.bonus_rows, self.bonus_sampler
+        )
         if sampler is not None and _DraftWalk.supported(sampler):
             # Reserve even when every captured draft uses the cyclic exchange.
             # Fallback restores the rank's contiguous vocabulary shard here.
@@ -295,7 +307,7 @@ class Tp4OwnerLogits:
             )
         accept, final = draw_shared_uniform_samples(self.group, bs, GAMMA, self.device)
         owned = layout.local
-        lengths, bonus = self.graphs.replay(
+        return self.graphs.replay(
             bs,
             ids[owned],
             info.temperatures[owned],
@@ -304,7 +316,6 @@ class Tp4OwnerLogits:
             accept[owned],
             final[owned],
         )
-        return lengths, bonus, self.graphs.target[: n * STRIDE]
 
     def finalize(
         self,
@@ -316,13 +327,16 @@ class Tp4OwnerLogits:
         info,
         prefix_lens,
         draft_tokens,
-        simulate_bonus_sampling_info,
     ):
         from sglang.srt.speculative.dspark_components.dspark_verify import (
             build_block_accept,
         )
 
-        lengths, bonus, target = self.accept(layout, ids, draft, info)
+        if self.bonus_sampler is not None and layout.size:
+            # The shared step seed must give disjoint draws on each owner.
+            seed = executor._simulated_bonus_seed
+            self.graphs.seed.fill_((seed * 1_000_003 + self.rank * 97 + 1) & 0x7FFFFFFF)
+        lengths, bonus = self.accept(layout, ids, draft, info)
         lengths, bonus, trim = self.gather(layout, lengths, bonus)
         return build_block_accept(
             correct_len=lengths,
@@ -335,10 +349,6 @@ class Tp4OwnerLogits:
             tp_sync=executor._tp_sync,
             sync_site=SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
             simulated_num_correct_drafts=executor._simulated_num_correct_drafts,
-            target_logits=target,
-            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
-            simulated_bonus_seed=executor._simulated_bonus_seed,
-            select_target_rows=partial(layout.gather_target_rows, self.group),
         )
 
     def gather(self, layout, lengths, bonus):

@@ -37,22 +37,6 @@ class RequestLayout(msgspec.Struct, frozen=True):
     restore: torch.Tensor
     decisions: torch.Tensor
 
-    def gather_target_rows(self, group, logits, indices):
-        """Gather one row per request in original batch order for the sampler.
-
-        Drawing independently on each TP rank with synchronized RNG states
-        would reuse the same draws across requests. Every rank participates,
-        even those with no local requests.
-        """
-        local = torch.arange(self.size, device=indices.device) * STRIDE
-        rows = local + indices[self.local].remainder(STRIDE)
-        width = logits.shape[-1]
-        send = logits.new_zeros((self.capacity, width))
-        torch.index_select(logits, 0, rows, out=send[: self.size])
-        full = logits.new_empty((WORLD * self.capacity, width))
-        group.all_gather_into_tensor(full, send)
-        return full.index_select(0, self.decisions)
-
     @classmethod
     def build(cls, bs: int, rank: int, *, cyclic: bool, device) -> RequestLayout:
         if not 1 <= bs <= MAX_BATCH or not 0 <= rank < WORLD:

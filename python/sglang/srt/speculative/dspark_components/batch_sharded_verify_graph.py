@@ -32,11 +32,16 @@ def verify_graph_key(bs: int) -> tuple[int, int]:
 class LocalVerifyGraphs:
     """The exchange and Markov walk write directly into the captured inputs."""
 
-    def __init__(self, device):
+    def __init__(self, device, bonus_rows=None, bonus_sampler=None):
         from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
         self.top_p = mono.prepare("top_p", device, temperature_softmax)
         self.top_p.warm_up()
+        self.bonus_rows = bonus_rows
+        self.bonus_sampler = bonus_sampler
+        if bonus_sampler is not None:
+            bonus_sampler.warm_up()
+            self.seed = torch.zeros(1, device=device, dtype=torch.int32)
         self.device = device
         capacity = MAX_BATCH // WORLD
         self.ids = torch.zeros((capacity, STRIDE), device=device, dtype=torch.int64)
@@ -70,9 +75,10 @@ class LocalVerifyGraphs:
             rows_per_request=GAMMA,
             reduction_rows=bs * GAMMA,
         )
+        target_probs = self._target_probs(n)
         lengths, _, indices, predictions = accept_sampling_from_probs(
             candidates=self.ids[:n],
-            target_probs=self._target_probs(n),
+            target_probs=target_probs,
             draft_probs=draft_probs.view(n, GAMMA, VOCAB),
             gamma=GAMMA,
             verify_num_draft_tokens=STRIDE,
@@ -81,11 +87,17 @@ class LocalVerifyGraphs:
             uniform_samples_final=self.final[:n],
         )
         self.lens[:n].copy_(lengths)
-        self.bonus[:n].copy_(
-            gather_two_level_bonus_triton(
+        if self.bonus_sampler is None:
+            bonus = gather_two_level_bonus_triton(
                 accept_index=indices, predicts=predictions, correct_len=lengths
             )
-        )
+        else:
+            # A forced length changes the bonus row, not the verification.
+            # Reuse its distribution here while the graph still owns it.
+            bonus = self.bonus_sampler(
+                target_probs, self.bonus_rows.expand(n), self.seed
+            )
+        self.bonus[:n].copy_(bonus)
 
     def capture(self):
         bounds = {verify_graph_key(bs): bs for bs in range(1, MAX_BATCH + 1)}
