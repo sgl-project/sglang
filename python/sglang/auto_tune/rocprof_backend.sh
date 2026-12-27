@@ -85,7 +85,7 @@ for ((rank = 0; rank < gpus; rank++)); do
     # timeout 0 waits forever; without it a rank whose sibling died waits in its collective for good.
     RANK="${rank}" LOCAL_RANK="${rank}" \
         timeout -k 10 "${run_timeout}" \
-        rocprofv3 --kernel-trace --output-format csv pftrace --output-directory "${trace}" -- \
+        rocprofv3 --runtime-trace --output-format csv pftrace --output-directory "${trace}" -- \
         python3 -m sglang.auto_tune.all_reduce_worker \
         --reduce-backend "${backend}" --mode "${mode}" "${forward[@]}" \
         >"${sweep}/rank${rank}.log" 2>&1 &
