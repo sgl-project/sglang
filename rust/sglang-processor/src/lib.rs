@@ -7,6 +7,8 @@
 
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod beam_format;
+#[cfg(feature = "render")]
+mod chat_protocol;
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
 mod error;
@@ -58,7 +60,7 @@ pub use render::{
     load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
-pub use think::ReasoningOptions;
+pub use think::{ReasoningOptions, continuation_in_reasoning};
 #[cfg(feature = "tokenizer")]
 pub use tokenizer::{DynamoTokenizer, TextTokenizer, TokenizerBackend, load_tokenizer};
 #[cfg(any(feature = "parser", feature = "openai"))]
