@@ -1,4 +1,4 @@
-"""Dense activation/quantization fusion: the block-FP8 DeepGEMM path on CUDA, and
+"""Dense activation/quantization fusion: per-token and block FP8 on CUDA, and
 on gfx95 the aiter bpreshuffle block-FP8 path and per-tensor FP8 down projections."""
 
 from __future__ import annotations
@@ -260,30 +260,22 @@ class DenseSiluAndMulQuant:
         )
 
         method = self.quant_method
-        if (
-            type(down_proj) is RowParallelLinear
-            and type(method) is Fp8LinearMethod
-            and method.weight_block_size is None
-            and method.quant_config.activation_scheme == "dynamic"
-            and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
-            and down_proj.input_is_parallel
-            and down_proj.input_size_per_partition % 8 == 0
-        ):
-            self._cuda_per_token = True
-            self.enabled = True
-            return
-
-        if not get_platform().is_sm100:
-            return
-
         if not (
             type(down_proj) is RowParallelLinear
             and type(method) is Fp8LinearMethod
-            and method.weight_block_size == [128, 128]
             and method.quant_config.activation_scheme == "dynamic"
             and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
-            and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
             and down_proj.input_is_parallel
+        ):
+            return
+        if method.weight_block_size is None:
+            self._cuda_per_token = down_proj.input_size_per_partition % 8 == 0
+            self.enabled = self._cuda_per_token
+            return
+        if not (
+            get_platform().is_sm100
+            and method.weight_block_size == [128, 128]
+            and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
         ):
             return
         backend = method.w8a8_block_fp8_linear
@@ -364,56 +356,6 @@ class DenseSiluAndMulQuant:
         q, scale = silu_and_mul_fp8_per_tensor(x)
         return q, scale, x.dtype
 
-    def _forward_decode_cuda_per_token(
-        self,
-        x: torch.Tensor,
-        act_fn: SiluAndMul,
-        down_proj: RowParallelLinear,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.dtype]:
-        from sglang.kernels.ops.quantization.silu_per_token_fp8 import (
-            silu_and_mul_per_token_quant_fp8,
-        )
-        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-        from sglang.srt.layers.activation import SiluAndMul
-
-        if self._cuda_per_token_ready is None:
-            # Online / dynamic per-token FP8 has input_scale=None and non-compressed-tensors
-            # dynamic per-token quantization path in apply_fp8_linear.
-            self._cuda_per_token_ready = (
-                getattr(down_proj, "input_scale", None) is None
-                and getattr(down_proj, "weight_scale", None) is not None
-                and not hasattr(down_proj, "base_layer")
-            )
-        deterministic = get_exec().deterministic
-        if (
-            not self._cuda_per_token_ready
-            or down_proj is not self.down_proj
-            or down_proj.quant_method is not self.quant_method
-            or hasattr(down_proj, "base_layer")
-            or type(act_fn) is not SiluAndMul
-            or (act_fn._forward_method or act_fn._resolve_forward_method())
-            != act_fn.forward_cuda
-            or act_fn.is_torch_compile
-            or get_fused_op_backend() is not None
-            or deterministic.enable_deterministic_inference
-            or deterministic.rl_on_policy_target is not None
-            or is_batch_invariant_mode_enabled()
-            or get_lora().enable_lora
-            or get_forward().sp_active
-            or x.dtype != torch.bfloat16
-            or not x.is_cuda
-            or x.ndim != 2
-            or x.shape[0] == 0
-            or not x.is_contiguous()
-            or x.data_ptr() % 16 != 0
-            or x.device != down_proj.weight.device
-            or x.shape[1] != 2 * down_proj.input_size_per_partition
-        ):
-            return act_fn(x)
-
-        q, scale = silu_and_mul_per_token_quant_fp8(x)
-        return q, scale, x.dtype
-
     def forward(
         self,
         x: torch.Tensor,
@@ -445,7 +387,14 @@ class DenseSiluAndMulQuant:
         if self._cuda_per_token:
             if not is_decode:
                 return act_fn(x)
-            return self._forward_decode_cuda_per_token(x, act_fn, down_proj)
+            if self._cuda_per_token_ready is None:
+                # The loader installs the quantization scales after construction.
+                self._cuda_per_token_ready = (
+                    getattr(self.down_proj, "input_scale", None) is None
+                    and getattr(self.down_proj, "weight_scale", None) is not None
+                )
+            if not self._cuda_per_token_ready:
+                return act_fn(x)
 
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
         from sglang.srt.layers.activation import SiluAndMul
@@ -454,7 +403,6 @@ class DenseSiluAndMulQuant:
         if (
             down_proj is not self.down_proj
             or down_proj.quant_method is not self.quant_method
-            or down_proj.weight.shape != self.weight_shape
             or type(act_fn) is not SiluAndMul
             or (act_fn._forward_method or act_fn._resolve_forward_method())
             != act_fn.forward_cuda
@@ -469,15 +417,33 @@ class DenseSiluAndMulQuant:
             or not x.is_cuda
             or x.ndim != 2
             or x.shape[0] == 0
+            or not x.is_contiguous()
+            or x.device != down_proj.weight.device
+        ):
+            return act_fn(x)
+
+        if self._cuda_per_token:
+            if (
+                x.data_ptr() % 16
+                or x.shape[1] != 2 * down_proj.input_size_per_partition
+            ):
+                return act_fn(x)
+            from sglang.kernels.ops.quantization.silu_per_token_fp8 import (
+                silu_and_mul_per_token_quant_fp8,
+            )
+
+            q, scale = silu_and_mul_per_token_quant_fp8(x)
+            return q, scale, x.dtype
+
+        if (
+            down_proj.weight.shape != self.weight_shape
             or (
                 getattr(down_proj, "small_m_w8a16", False)
                 and down_proj.bias is None
                 and x.shape[0] <= 16
             )
-            or not x.is_contiguous()
             or x.data_ptr() % 32 != 0
             or x.stride(0) % 16 != 0
-            or x.device != down_proj.weight.device
             or x.shape[1] != 2 * self.weight_shape[1]
         ):
             return act_fn(x)

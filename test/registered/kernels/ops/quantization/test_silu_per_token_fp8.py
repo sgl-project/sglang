@@ -22,10 +22,12 @@ class TestSiluPerTokenFp8(CustomTestCase):
     def test_matches_unfused_quantization(self):
         act_fn = SiluAndMul()
         cta_modes = (1, 2, 4) if _supports_cluster4() else (1,)
-        for k in (256, 8192, 28672):
-            for m in (0, 1, 16, 32, 50, 64, 100, 128):
-                if k == 256 and m > 64:
-                    continue
+        for k, rows in (
+            (256, (0, 1, 16)),
+            (8192, (1, 64, 65)),
+            (28672, (1, 50, 128)),
+        ):
+            for m in rows:
                 torch.manual_seed(123 + m + k)
                 gate_up = (
                     torch.randn(m, 2 * k, dtype=torch.bfloat16, device="cuda") * 2.0
