@@ -30,6 +30,7 @@ from sglang.srt.disaggregation.encoder.wire import (
     decode_embedding_metadata,
     encode_embedding_metadata,
 )
+from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_processor
@@ -2456,6 +2457,23 @@ class MMReceiverBase(ABC):
                 continue
             waiting_req.consume_parts(parts, recv_obj=recv_obj)
 
+    def _process_and_retire_waiting_requests(
+        self, recv_reqs, waiting_cls, **extra_kwargs
+    ):
+        recv_reqs, abort_reqs = self._process_waiting_requests(
+            recv_reqs, waiting_cls, **extra_kwargs
+        )
+        for req, error_msg, error_code in abort_reqs:
+            if error_code is None:
+                status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+            elif isinstance(error_code, HTTPStatus):
+                status_code = error_code
+            else:
+                status_code = HTTPStatus(int(error_code))
+            prepare_abort(req, error_msg, status_code=status_code)
+            self.scheduler.request_retirer.retire_unadmitted(req)
+        return recv_reqs
+
     def _process_waiting_requests(self, recv_reqs, waiting_cls, **extra_kwargs):
         new_recv_reqs = []
         abort_reqs = []
@@ -2834,7 +2852,7 @@ class MMReceiverHTTP(MMReceiverBase):
     # For zmq_to_scheduler and mooncake
     def process_waiting_requests(self, recv_reqs):
         if self.encoder_transfer_backend == "mooncake":
-            return self._process_waiting_requests(
+            return self._process_and_retire_waiting_requests(
                 recv_reqs,
                 WaitingRDMARequest,
                 embeddings_engine=self.embeddings_engine,
@@ -2843,7 +2861,7 @@ class MMReceiverHTTP(MMReceiverBase):
                 gpu_id=self.gpu_id,
                 embedding_pool=self.embedding_pool,
             )
-        return self._process_waiting_requests(
+        return self._process_and_retire_waiting_requests(
             recv_reqs,
             WaitingZmqRequest,
             embedding_pool=self.embedding_pool,
@@ -2974,7 +2992,7 @@ class MMReceiverGrpc(MMReceiverBase):
 
     # For zmq_to_scheduler
     def process_waiting_requests(self, recv_reqs):
-        return self._process_waiting_requests(
+        return self._process_and_retire_waiting_requests(
             recv_reqs,
             WaitingZmqRequestGrpc,
             registration_runner=self.registration_runner,

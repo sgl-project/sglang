@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 import torch
 from torch.distributed import ReduceOp, all_reduce, barrier
 
-from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.managers.io_struct import (
     MMInputsProcessError,
     tokenized_requests,
@@ -19,12 +17,10 @@ from sglang.srt.managers.mm_utils import (
     unwrap_shm_features,
 )
 from sglang.srt.managers.req_types import MultimodalInputs, MultimodalProcessorOutput
-from sglang.srt.runtime_context import get_disagg, get_parallel
+from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.scheduler_components.request_retirer import (
-        RequestRetirer,
-    )
+    from sglang.srt.disaggregation.encoder.receiver import MMReceiverBase
     from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 
 logger = logging.getLogger(__name__)
@@ -45,41 +41,21 @@ def _shm_consensus_groups(parallel) -> List:
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
-class MultimodalRequestIngress:
-    """Multimodal request preparation on scheduler ranks: EPD disaggregation
-    handoff, shared-memory feature materialization, VLM metadata validation,
-    and cross-rank failure consensus."""
-
-    is_multimodal: bool = False
-    mm_receiver: Any = None
-    request_retirer: Optional[RequestRetirer] = None
+class MultimodalRequestProcessor:
+    mm_receiver: Optional[MMReceiverBase] = None
     mm_input_validator: Optional[MultimodalInputValidator] = None
 
-    def process_epd_requests(self, recv_reqs: List) -> List:
-        # Process MM requests under EPD-disaggregation mode
-        if get_parallel().pp_rank != 0:
-            return recv_reqs
-        disagg = get_disagg()
-        if not disagg.language_only or disagg.encoder_transfer_backend not in (
-            "zmq_to_scheduler",
-            "mooncake",
-        ):
-            return recv_reqs
-        recv_reqs, abort_reqs = self.mm_receiver.process_waiting_requests(recv_reqs)
-        for req, error_msg, error_code in abort_reqs:
-            if error_code is None:
-                status_code = HTTPStatus.INTERNAL_SERVER_ERROR
-            elif isinstance(error_code, HTTPStatus):
-                status_code = error_code
-            else:
-                status_code = HTTPStatus(int(error_code))
-            prepare_abort(req, error_msg, status_code=status_code)
-            self.request_retirer.retire_unadmitted(req)
-        return recv_reqs
+    @property
+    def keeps_input_text(self) -> bool:
+        return self.mm_receiver is not None
 
-    def finalize_shm_features(self, recv_reqs: Optional[List]) -> None:
-        """Prepare features and reject malformed inputs before model collectives."""
-        if not recv_reqs or not self.is_multimodal:
+    def process_epd_requests(self, recv_reqs: List) -> List:
+        if self.mm_receiver is None or get_parallel().pp_rank != 0:
+            return recv_reqs
+        return self.mm_receiver.process_waiting_requests(recv_reqs)
+
+    def prepare_features(self, recv_reqs: List) -> None:
+        if not recv_reqs:
             return
 
         tokenized_reqs = [

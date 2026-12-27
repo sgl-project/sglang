@@ -32,7 +32,6 @@ from sglang.srt.managers.io_struct import (
     tokenized_requests,
 )
 from sglang.srt.managers.load_snapshot import IntakeCounter
-from sglang.srt.managers.scheduler_components.mm_ingress import MultimodalRequestIngress
 from sglang.srt.managers.scheduler_components.request_frame import (
     EMPTY_HEADER,
     RequestHeader,
@@ -58,6 +57,9 @@ from sglang.srt.utils import broadcast_pyobj
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import P2PWork
+    from sglang.srt.managers.scheduler_components.mm_request_processor import (
+        MultimodalRequestProcessor,
+    )
     from sglang.srt.rust_server.server import RustServer
     from sglang.test.scripted_runtime.scheduler_hook import ScriptedSchedulerHook
     from sglang.test.scripted_runtime.tokenizer_recv_proxy import (
@@ -75,9 +77,7 @@ class SchedulerRequestReceiver:
     # SGLANG_RUST_SERVER: requests are drained from the embedded Rust
     # listener's ring rather than received over zmq.
     rust_server_mode: bool
-    mm_ingress: MultimodalRequestIngress = field(
-        default_factory=MultimodalRequestIngress
-    )
+    mm_request_processor: Optional[MultimodalRequestProcessor] = None
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
     # The generation requests taken in from a TokenizerManager, for the load
@@ -153,7 +153,8 @@ class SchedulerRequestReceiver:
 
         recv_reqs = self._recv_and_broadcast(local_reqs)
 
-        self.mm_ingress.finalize_shm_features(recv_reqs)
+        if self.mm_request_processor is not None:
+            self.mm_request_processor.prepare_features(recv_reqs)
 
         return recv_reqs
 
@@ -170,7 +171,10 @@ class SchedulerRequestReceiver:
 
         # The encoder-disaggregation receiver rebuilds prompts from the text
         # after the broadcast, so it keeps every request whole.
-        if recv_reqs and self.mm_ingress.mm_receiver is None:
+        if recv_reqs and (
+            self.mm_request_processor is None
+            or not self.mm_request_processor.keeps_input_text
+        ):
             _drop_tokenized_input_text(recv_reqs)
 
         recv_reqs = self._broadcast_reqs_across_ranks(
@@ -180,7 +184,9 @@ class SchedulerRequestReceiver:
         if get_parallel().pp_rank == 0 or self.use_multimodal_ipc:
             _decode_ipc_fields(recv_reqs)
 
-        return self.mm_ingress.process_epd_requests(recv_reqs)
+        if self.mm_request_processor is not None:
+            recv_reqs = self.mm_request_processor.process_epd_requests(recv_reqs)
+        return recv_reqs
 
     def _pull_raw_reqs(self) -> tuple[Optional[List], RequestHeader]:
         parallel = get_parallel()
@@ -306,9 +312,7 @@ def _split_work_and_control_reqs(recv_reqs: List) -> tuple[List, List]:
     return work_reqs, control_reqs
 
 
-def _decode_ipc_fields(recv_reqs: Optional[List]) -> None:
-    if not recv_reqs:
-        return
+def _decode_ipc_fields(recv_reqs: List) -> None:
     for req in recv_reqs:
         for sub_req in tokenized_requests(req):
             sub_req.decode_ipc_fields()

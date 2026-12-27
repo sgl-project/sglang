@@ -60,7 +60,11 @@ class UocrRequestReceiver(SchedulerRequestReceiver):
             recv_reqs = self._recv_and_broadcast(local_reqs)
             materializer.submit(
                 recv_reqs,
-                finalize=self.mm_ingress.finalize_shm_features,
+                finalize=(
+                    self.mm_request_processor.prepare_features
+                    if self.mm_request_processor is not None
+                    else lambda _reqs: None
+                ),
                 has_shm=has_shm_features,
             )
             ready = ready + materializer.pop_ready()

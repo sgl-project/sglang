@@ -353,8 +353,8 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
     _prefill_attention_pairs,
 )
-from sglang.srt.managers.scheduler_components.mm_ingress import (
-    MultimodalRequestIngress,
+from sglang.srt.managers.scheduler_components.mm_request_processor import (
+    MultimodalRequestProcessor,
 )
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
@@ -3517,17 +3517,19 @@ class Scheduler(
                 attn_dp_enabled=self.attn_dp_enabled,
                 mm_feature_transport=get_mm().mm_feature_transport,
             )
-        mm_ingress = MultimodalRequestIngress(
-            is_multimodal=self.model_config.is_multimodal,
-            mm_receiver=self.mm_receiver,
-            request_retirer=self.request_retirer,
-            mm_input_validator=resolve_mm_input_validator(self.model_config),
+        mm_request_processor = (
+            MultimodalRequestProcessor(
+                mm_receiver=self.mm_receiver,
+                mm_input_validator=resolve_mm_input_validator(self.model_config),
+            )
+            if self.model_config.is_multimodal or self.mm_receiver is not None
+            else None
         )
         self.request_receiver = receiver_factory(
             recv_from_tokenizer=self.recv_from_tokenizer,
             recv_skipper=self.recv_skipper,
             input_blocker=self.input_blocker,
-            mm_ingress=mm_ingress,
+            mm_request_processor=mm_request_processor,
             max_recv_per_poll=self.max_recv_per_poll,
             get_last_batch=lambda: self.last_batch,
             rust_server_mode=envs.SGLANG_RUST_SERVER.get(),
