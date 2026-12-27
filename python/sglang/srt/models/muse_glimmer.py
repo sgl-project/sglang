@@ -26,6 +26,7 @@ from transformers.vision_utils import (
     get_vision_window_index,
 )
 
+from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.ops.layernorm.beam_fused import BeamSandwichResidualRMSNormOp
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.activation import SiluAndMul
@@ -52,7 +53,7 @@ from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
 )
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -72,6 +73,7 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.utils import permute_inv
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_lora,
     get_model,
@@ -362,6 +364,51 @@ class MuseGlimmerAttention(nn.Module):
             else None
         )
 
+        exec_cfg = (
+            get_exec() if get_context().is_config_namespace_published("exec") else None
+        )
+        cuda_graph_config = (
+            exec_cfg.graph.cuda_graph_config if exec_cfg is not None else None
+        )
+        use_fused_qk_norm_store = (
+            _is_cuda
+            and self.qk_norm is not None
+            and not self.qk_norm.has_weight
+            and self.head_dim in (64, 128, 256)
+            and not is_batch_invariant_mode_enabled()
+            and exec_cfg is not None
+            and (
+                exec_cfg.kernel.enable_fused_qk_norm_rope is True
+                and not exec_cfg.deterministic.enable_deterministic_inference
+                and exec_cfg.deterministic.rl_on_policy_target is None
+                and (
+                    cuda_graph_config is None
+                    or (
+                        cuda_graph_config.prefill.tc_compiler != "inductor"
+                        and cuda_graph_config.decode.tc_compiler != "inductor"
+                    )
+                )
+            )
+            and (
+                self.rotary_emb is None
+                or (
+                    type(self.rotary_emb) is RotaryEmbedding
+                    and not self.rotary_emb._force_native
+                    and self.rotary_emb.rotary_dim == self.head_dim
+                )
+            )
+        )
+        self._fused_qk_norm = (
+            FusedQKNorm(
+                head_dim=self.head_dim,
+                num_q_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                eps=self.qk_norm.variance_epsilon,
+            )
+            if use_fused_qk_norm_store
+            else None
+        )
+
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
@@ -422,43 +469,85 @@ class MuseGlimmerAttention(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         gate = None
+        packed_qkv = None
         if self.qkvg_proj is not None:
             qkvg, _ = self.qkvg_proj(hidden_states)
-            q, k, v, gate = qkvg.split(
-                [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
-            )
+            gate = qkvg[:, self.q_size + 2 * self.kv_size :]
+            packed_qkv = qkvg
         elif self.unfused_qkv:
             q, _ = self.q_proj(hidden_states)
             k, _ = self.k_proj(hidden_states)
             v, _ = self.v_proj(hidden_states)
         else:
             qkv, _ = self.qkv_proj(hidden_states)
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            packed_qkv = qkv
 
-        if self.qk_norm is not None:
-            q, k = apply_qk_norm(
-                q,
-                k,
-                q_norm=self.qk_norm,
-                k_norm=self.qk_norm,
-                head_dim=self.head_dim,
+        backend = get_attn_backend()
+        save_kv_cache = True
+        if (
+            packed_qkv is not None
+            and packed_qkv.numel() > 0
+            and self._fused_qk_norm is not None
+            and not torch.compiler.is_compiling()
+        ):
+            kv_store = (
+                backend.get_fused_kv_store_target(
+                    self.attn, forward_batch, packed_qkv.dtype
+                )
+                if backend is not None
+                else None
             )
+            if kv_store is not None and kv_store[2].shape[0] < packed_qkv.shape[0]:
+                kv_store = None
+            if self.rotary_emb is not None:
+                q, k = self._fused_qk_norm(
+                    packed_qkv,
+                    positions,
+                    self.rotary_emb.cos_sin_cache,
+                    kv_store=kv_store,
+                    is_neox_style=self.rotary_emb.is_neox_style,
+                )
+            else:
+                q, k = self._fused_qk_norm(packed_qkv, kv_store=kv_store)
+            if kv_store is not None:
+                k = None
+                v = None
+                save_kv_cache = False
+            else:
+                v = packed_qkv[
+                    :, self.q_size + self.kv_size : self.q_size + 2 * self.kv_size
+                ]
+        else:
+            if packed_qkv is not None:
+                q, k, v = packed_qkv[:, : self.q_size + 2 * self.kv_size].split(
+                    [self.q_size, self.kv_size, self.kv_size], dim=-1
+                )
+            if q.numel() > 0:
+                if self.qk_norm is not None:
+                    q, k = apply_qk_norm(
+                        q,
+                        k,
+                        q_norm=self.qk_norm,
+                        k_norm=self.qk_norm,
+                        head_dim=self.head_dim,
+                    )
 
-        if self.rotary_emb is not None:
-            q, k = self.rotary_emb(positions, q, k)
+                if self.rotary_emb is not None:
+                    q, k = self.rotary_emb(positions, q, k)
 
         if self.use_output_gate and gate is None:
             gate, _ = self.output_gate_proj(hidden_states)
 
-        backend = get_attn_backend()
         if (
             gate is not None
             and backend is not None
             and backend.resolve(forward_batch.forward_mode).supports_output_gate
         ):
-            attn_out = self.attn(q, k, v, forward_batch, output_gate=gate)
+            attn_out = self.attn(
+                q, k, v, forward_batch, save_kv_cache=save_kv_cache, output_gate=gate
+            )
         else:
-            attn_out = self.attn(q, k, v, forward_batch)
+            attn_out = self.attn(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
             if gate is not None:
                 if _is_cuda or _is_cpu:
                     attn_out = fused_sigmoid_mul(attn_out, gate, inplace=True)

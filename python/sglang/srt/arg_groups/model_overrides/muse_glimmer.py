@@ -117,6 +117,9 @@ def _muse_glimmer_sm120_overrides(server_args: Any, hf_config: Any) -> dict:
         return {}
 
     overrides: dict[str, Any] = {}
+    if cfg.enable_fused_qk_norm_rope is None:
+        overrides["enable_fused_qk_norm_rope"] = True
+
     if (
         is_attention_backend_not_set(cfg)
         and not cfg.enable_mis

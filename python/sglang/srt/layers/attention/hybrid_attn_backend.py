@@ -118,6 +118,11 @@ class HybridAttnBackend(AttentionBackend):
             forward_batch.forward_mode
         ).get_fused_kv_write_buffers(layer, forward_batch)
 
+    def get_fused_kv_store_target(self, layer, forward_batch, dtype):
+        return self._select_backend(
+            forward_batch.forward_mode
+        ).get_fused_kv_store_target(layer, forward_batch, dtype)
+
     @property
     def supports_full_cuda_graph_chunked_prefix(self) -> bool:
         return self.prefill_backend.supports_full_cuda_graph_chunked_prefix

@@ -26,6 +26,7 @@ from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
 )
+from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
@@ -57,6 +58,9 @@ from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
@@ -1907,17 +1911,23 @@ class FlashAttentionBackend(AttentionBackend):
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def _resolve_fused_kv_buffers(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        dtype: torch.dtype,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         if (
-            self.kv_cache_dtype != torch.bfloat16
+            self.kv_cache_dtype != dtype
             or self.use_mla
             or layer.is_cross_attention
-            or self.runner_ids.is_translating
+            or (self.runner_ids is not None and self.runner_ids.is_translating)
             or self._kv_shard_pool is not None
             or self.fa_skip_kv_cache
             or layer.tp_k_head_num != layer.tp_v_head_num
             or is_cp_active(forward_batch)
             or forward_batch.dcp_kv_mask is not None
+            or self.forward_metadata is None
         ):
             return None
         write_loc = KVWriteLoc.for_layer(
@@ -1927,24 +1937,85 @@ class FlashAttentionBackend(AttentionBackend):
                 self.runner_ids, self.forward_metadata.swa_out_cache_loc
             ),
         )
+        is_swa_layer = (
+            layer.sliding_window_size is not None and layer.sliding_window_size >= 0
+        )
         locations = (
             (write_loc.window_locs or {}).get(
                 self.kv_layers.route(layer.layer_id).sub_pool
             )
-            if self.use_sliding_window_kv_pool and layer.sliding_window_size >= 0
+            if self.use_sliding_window_kv_pool and is_swa_layer
             else write_loc.loc
         )
         if locations is None:
             return None
-        buffers = self.kv_layers.read(layer.layer_id).kv()
+        k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
+        return k_cache, v_cache, locations
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch):
+        resolved = self._resolve_fused_kv_buffers(layer, forward_batch, torch.bfloat16)
+        if resolved is None:
+            return None
+        k_cache, v_cache, locations = resolved
         shapes = (
             (layer.tp_k_head_num, layer.head_dim),
             (layer.tp_v_head_num, layer.v_head_dim),
         )
-        for buffer, shape in zip(buffers, shapes):
+        for buffer, shape in zip((k_cache, v_cache), shapes):
             if buffer.shape[1:] != shape or buffer.stride()[-2:] != (shape[-1], 1):
                 return None
-        return (*buffers, locations)
+        return k_cache, v_cache, locations
+
+    def get_fused_kv_store_target(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        dtype: torch.dtype,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        mode = forward_batch.forward_mode
+        if not (mode.is_decode_or_idle() or mode.is_target_verify()):
+            return None
+        if (
+            get_memory().enable_unified_memory
+            or is_in_prefill_graph_scope()
+            or self.kv_cache_is_mxfp8
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            or layer.head_dim != layer.v_head_dim
+            or forward_batch.out_cache_loc is None
+            or padded_extend_real_tokens(
+                forward_batch.out_cache_loc.shape[0], forward_batch
+            )
+            is not None
+        ):
+            return None
+        resolved = self._resolve_fused_kv_buffers(layer, forward_batch, dtype)
+        if resolved is None:
+            return None
+        k_cache, v_cache, cache_loc = resolved
+        if (
+            not cache_loc.is_contiguous()
+            or k_cache.dtype != dtype
+            or v_cache.dtype != dtype
+            or not k_cache.is_contiguous()
+            or not v_cache.is_contiguous()
+            or k_cache.shape != v_cache.shape
+        ):
+            return None
+        kv_width = layer.tp_k_head_num * layer.head_dim
+        if k_cache.ndim == 3:
+            if k_cache.shape[1:] != (layer.tp_k_head_num, layer.head_dim):
+                return None
+        elif k_cache.ndim == 2:
+            if k_cache.shape[1] != kv_width:
+                return None
+        else:
+            return None
+        return (
+            k_cache.view(k_cache.shape[0], kv_width),
+            v_cache.view(v_cache.shape[0], kv_width),
+            cache_loc,
+        )
 
     def _forward_suffix_attention(
         self, q, key_cache, value_cache, layer, window_size, kwargs, ver

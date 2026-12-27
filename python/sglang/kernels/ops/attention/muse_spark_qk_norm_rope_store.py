@@ -14,17 +14,56 @@ attention softmax scale, so no scale is applied here.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.fused_op import BaseFusedOp
-from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
+if TYPE_CHECKING:
+    from tvm_ffi.module import Module
+
 FP8_E4M3_MAX = 448.0
+
+
+@cache_once
+def _jit_qk_norm_rope_store_module(dtype: torch.dtype, head_dim: int) -> Module:
+    if dtype not in (torch.bfloat16, torch.float16) or head_dim not in (64, 128, 256):
+        raise ValueError(
+            "qk_norm_rope_store JIT requires FP16/BF16 and head_dim in (64, 128, 256)"
+        )
+    args = make_cpp_args(dtype, head_dim, is_arch_support_pdl())
+    return load_jit(
+        "qk_norm_rope_store",
+        *args,
+        cuda_files=["attention/qk_norm_rope_store.cuh"],
+        cuda_wrappers=[
+            ("run_norm", f"QKNormRopeStoreKernel<{args}>::run_norm"),
+            ("run_norm_rope", f"QKNormRopeStoreKernel<{args}>::run_norm_rope"),
+            (
+                "qk_norm_rope_neox_no_store",
+                f"QKNormRopeStoreKernel<{args}>::run_norm_rope_neox",
+            ),
+            ("run_norm_store", f"QKNormRopeStoreKernel<{args}>::run_norm_store"),
+            (
+                "run_norm_rope_store",
+                f"QKNormRopeStoreKernel<{args}>::run_norm_rope_store",
+            ),
+            (
+                "qk_norm_rope_neox_store",
+                f"QKNormRopeStoreKernel<{args}>::run_norm_rope_neox_store",
+            ),
+        ],
+    )
 
 
 @triton.jit
@@ -49,6 +88,7 @@ def _qk_rms_norm_fwd_kernel(
     HAS_ROPE: tl.constexpr,
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
+    IS_NEOX: tl.constexpr = False,
     PAGE: tl.constexpr = 1,  # HND page size; 1 = slot rows
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
@@ -87,13 +127,20 @@ def _qk_rms_norm_fwd_kernel(
     if HAS_ROPE:
         # Rope reads the bf16-rounded row, as the separate rope kernel did.
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
-        partner_cols = cols ^ 1
+        if IS_NEOX:
+            half_d: tl.constexpr = D // 2
+            is_first = cols < half_d
+            partner_cols = tl.where(is_first, cols + half_d, cols - half_d)
+            freq = tl.where(is_first, cols, cols - half_d)
+        else:
+            is_first = cols % 2 == 0
+            partner_cols = cols ^ 1
+            freq = cols // 2
         xp = tl.load(
             QKV + src[:, None] + partner_cols[None, :], mask=mask, other=0.0
         ).to(tl.float32)
         xp = (xp * rstd[:, None]).to(QKV.dtype.element_ty).to(tl.float32)
         pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
-        freq = cols // 2
         cs_mask = row_mask[:, None] & (cols < D)[None, :]
         cos = tl.load(
             COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
@@ -101,8 +148,7 @@ def _qk_rms_norm_fwd_kernel(
         sin = tl.load(
             COS_SIN + pos[:, None] * D + D // 2 + freq[None, :], mask=cs_mask, other=0.0
         )
-        is_even = (cols % 2 == 0)[None, :]
-        x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
+        x = tl.where(is_first[None, :], x * cos - xp * sin, xp * sin + x * cos)
     if FP8_KV_STORE:
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
     if HAS_KV_STORE:
@@ -110,8 +156,8 @@ def _qk_rms_norm_fwd_kernel(
         if FP8_KV_STORE:
             x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
-        # Slot zero is reserved for CUDA-graph padding.
-        kv_mask = mask & (loc != 0)[:, None]
+        # Slot zero is CUDA-graph padding; negative slots are SWA skip sentinels.
+        kv_mask = mask & (loc > 0)[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
         # HND: [page, head, offset, D]; PAGE == 1 is the slot-row layout.
         kv_dst = (
@@ -150,8 +196,9 @@ class FusedQKNorm(BaseFusedOp):
     """Per-head RMS norm of the Q and K slices of a QKV projection output."""
 
     op = "attention.muse_spark_qk_norm_rope_store"
-    priority = (KernelBackend.TRITON, KernelBackend.HELION)
+    priority = (KernelBackend.JIT, KernelBackend.TRITON, KernelBackend.HELION)
     capabilities = {
+        KernelBackend.JIT: {CapabilityRequirement.CUDA},
         KernelBackend.HELION: {CapabilityRequirement.CUDA},
         KernelBackend.TRITON: {
             CapabilityRequirement.CUDA,
@@ -184,13 +231,15 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Per-head norm of q and k, optionally with interleaved rope and a
+        is_neox_style: bool = False,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Per-head norm of q and k, optionally with GPT-J or NeoX rope and a
         KV-cache store of the final k and the raw v at ``cache_loc``.
 
         An FP8 cache also returns FP8 q, matching the TRT-LLM quantization the
         attention backend would otherwise do in its own kernel. Cache scales
-        must be unity.
+        must be unity. Backends may return ``None`` for ``k`` when ``kv_store``
+        is active.
         """
         q, k = self._slices(qkv)
         d = self._head_dim
@@ -201,7 +250,11 @@ class FusedQKNorm(BaseFusedOp):
             for t in (q, k)
         ]
         if positions is not None:
-            normed = list(self._rope_native(normed, positions, cos_sin_cache))
+            normed = list(
+                self._rope_native(
+                    normed, positions, cos_sin_cache, is_neox_style=is_neox_style
+                )
+            )
         if kv_store is not None:
             self._store_kv(qkv, normed, kv_store)
         return normed[0], normed[1]
@@ -214,10 +267,10 @@ class FusedQKNorm(BaseFusedOp):
         k_cache, v_cache, cache_loc = kv_store
         page = k_cache.shape[2] if k_cache.dim() == 4 else 1
         slots = cache_loc[: qkv.shape[0]].long()
-        if torch.any((slots < 0) | (slots >= k_cache.shape[0] * page)):
+        if torch.any(slots >= k_cache.shape[0] * page):
             raise ValueError("KV cache slot out of bounds")
-        # Slot zero is reserved for CUDA-graph padding.
-        live = slots != 0
+        # Slot zero is CUDA-graph padding; negative slots are SWA skip sentinels.
+        live = slots > 0
         fp8 = k_cache.dtype == torch.float8_e4m3fn
 
         def cast(value):
@@ -245,6 +298,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        is_neox_style: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``forward_native`` with the per-head norm on sgl-kernel.
 
@@ -252,7 +306,13 @@ class FusedQKNorm(BaseFusedOp):
         which is where the remaining CPU work for this op is.
         """
         if qkv.dtype not in (torch.bfloat16, torch.float16):
-            return self.forward_native(qkv, positions, cos_sin_cache, kv_store)
+            return self.forward_native(
+                qkv,
+                positions,
+                cos_sin_cache,
+                kv_store,
+                is_neox_style=is_neox_style,
+            )
 
         q, k = self._slices(qkv)
         d = self._head_dim
@@ -263,21 +323,34 @@ class FusedQKNorm(BaseFusedOp):
             for t in (q, k)
         ]
         if positions is not None:
-            normed = list(self._rope_native(normed, positions, cos_sin_cache))
+            normed = list(
+                self._rope_native(
+                    normed, positions, cos_sin_cache, is_neox_style=is_neox_style
+                )
+            )
         if kv_store is not None:
             self._store_kv(qkv, normed, kv_store)
         return normed[0], normed[1]
 
-    def _rope_native(self, normed, positions, cos_sin_cache):
+    def _rope_native(
+        self, normed, positions, cos_sin_cache, is_neox_style: bool = False
+    ):
         d = self._head_dim
         cos, sin = cos_sin_cache[positions].float().chunk(2, dim=-1)  # [T, d/2]
         out = []
         for t in normed:
-            x = t.float().reshape(t.shape[0], -1, d // 2, 2)
-            c = cos[:, None, :, None]
-            s_ = sin[:, None, :, None]
-            x0, x1 = x[..., 0:1], x[..., 1:2]
-            rot = torch.cat([x0 * c - x1 * s_, x0 * s_ + x1 * c], dim=-1)
+            if is_neox_style:
+                x = t.float().reshape(t.shape[0], -1, d)
+                x0, x1 = x.chunk(2, dim=-1)
+                c = cos[:, None, :]
+                s_ = sin[:, None, :]
+                rot = torch.cat([x0 * c - x1 * s_, x1 * c + x0 * s_], dim=-1)
+            else:
+                x = t.float().reshape(t.shape[0], -1, d // 2, 2)
+                c = cos[:, None, :, None]
+                s_ = sin[:, None, :, None]
+                x0, x1 = x[..., 0:1], x[..., 1:2]
+                rot = torch.cat([x0 * c - x1 * s_, x0 * s_ + x1 * c], dim=-1)
             out.append(rot.reshape(t.shape).to(t.dtype))
         return out[0], out[1]
 
@@ -288,11 +361,16 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        is_neox_style: bool = False,
     ) -> bool:
         if not super().backend_eligible(backend, qkv):
             return False
+        if backend is KernelBackend.JIT:
+            return self._jit_eligible(qkv, positions, cos_sin_cache, kv_store)
         if backend is KernelBackend.HELION:
-            return self._helion_eligible(qkv, positions, cos_sin_cache, kv_store)
+            return self._helion_eligible(
+                qkv, positions, cos_sin_cache, kv_store, is_neox_style=is_neox_style
+            )
         if backend is not KernelBackend.TRITON:
             return True
         if not (qkv.dim() == 2 and qkv.numel() > 0 and qkv.stride(-1) == 1):
@@ -318,14 +396,153 @@ class FusedQKNorm(BaseFusedOp):
             and self._head_dim % 2 == 0
         )
 
+    def _jit_eligible(
+        self,
+        qkv: torch.Tensor,
+        positions: Optional[torch.Tensor] = None,
+        cos_sin_cache: Optional[torch.Tensor] = None,
+        kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    ) -> bool:
+        if not (
+            qkv.is_cuda
+            and qkv.dim() == 2
+            and qkv.stride(-1) == 1
+            and qkv.dtype in (torch.bfloat16, torch.float16)
+            and self._head_dim in (64, 128, 256)
+        ):
+            return False
+        align = 8 if self._head_dim == 64 else 16
+        elem_bytes = qkv.element_size()
+        min_cols = (
+            self._num_q_heads + self._num_kv_heads * (2 if kv_store is not None else 1)
+        ) * self._head_dim
+        if qkv.shape[1] < min_cols or qkv.data_ptr() % align != 0:
+            return False
+        if qkv.shape[0] > 1 and (
+            qkv.stride(0) < qkv.shape[1] or (qkv.stride(0) * elem_bytes) % align != 0
+        ):
+            return False
+        if positions is not None:
+            if cos_sin_cache is None or not (
+                positions.is_cuda
+                and positions.device == qkv.device
+                and positions.dim() == 1
+                and positions.shape[0] == qkv.shape[0]
+                and positions.is_contiguous()
+                and positions.dtype in (torch.int32, torch.int64)
+                and cos_sin_cache.is_cuda
+                and cos_sin_cache.device == qkv.device
+                and cos_sin_cache.dtype == torch.float32
+                and cos_sin_cache.dim() == 2
+                and cos_sin_cache.shape[0] > 0
+                and cos_sin_cache.shape[1] == self._head_dim
+                and cos_sin_cache.is_contiguous()
+                and cos_sin_cache.data_ptr() % align == 0
+            ):
+                return False
+        if kv_store is not None:
+            k_cache, v_cache, cache_loc = kv_store
+            kv_width = self._num_kv_heads * self._head_dim
+            if not (
+                k_cache.is_cuda
+                and v_cache.is_cuda
+                and cache_loc.is_cuda
+                and k_cache.device == qkv.device
+                and v_cache.device == qkv.device
+                and cache_loc.device == qkv.device
+                and k_cache.dtype == qkv.dtype
+                and v_cache.dtype == qkv.dtype
+                and k_cache.dim() == 2
+                and v_cache.dim() == 2
+                and k_cache.shape == v_cache.shape
+                and k_cache.shape[1] == kv_width
+                and k_cache.stride(-1) == 1
+                and v_cache.stride(-1) == 1
+                and k_cache.stride(0) == v_cache.stride(0)
+                and k_cache.data_ptr() % align == 0
+                and v_cache.data_ptr() % align == 0
+                and cache_loc.dim() == 1
+                and cache_loc.shape[0] >= qkv.shape[0]
+                and cache_loc.is_contiguous()
+                and cache_loc.dtype in (torch.int32, torch.int64)
+            ):
+                return False
+            if k_cache.shape[0] > 1 and (
+                k_cache.stride(0) < kv_width
+                or (k_cache.stride(0) * elem_bytes) % align != 0
+            ):
+                return False
+        return True
+
+    def forward_jit(
+        self,
+        qkv: torch.Tensor,
+        positions: Optional[torch.Tensor] = None,
+        cos_sin_cache: Optional[torch.Tensor] = None,
+        kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        is_neox_style: bool = False,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        tokens = qkv.shape[0]
+        d = self._head_dim
+        q_out = torch.empty(
+            tokens, self._num_q_heads * d, dtype=qkv.dtype, device=qkv.device
+        )
+        has_kv = kv_store is not None
+        k_out = (
+            None
+            if has_kv
+            else torch.empty(
+                tokens, self._num_kv_heads * d, dtype=qkv.dtype, device=qkv.device
+            )
+        )
+        if tokens == 0:
+            return q_out, k_out
+        module = _jit_qk_norm_rope_store_module(qkv.dtype, d)
+        has_rope = positions is not None
+        if has_kv:
+            k_cache, v_cache, cache_loc = kv_store
+            slots = cache_loc if cache_loc.shape[0] == tokens else cache_loc[:tokens]
+            if has_rope:
+                fn = (
+                    module.qk_norm_rope_neox_store
+                    if is_neox_style
+                    else module.run_norm_rope_store
+                )
+                fn(
+                    qkv,
+                    q_out,
+                    positions,
+                    cos_sin_cache,
+                    k_cache,
+                    v_cache,
+                    slots,
+                    self._eps,
+                )
+            else:
+                module.run_norm_store(qkv, q_out, k_cache, v_cache, slots, self._eps)
+        else:
+            if has_rope:
+                fn = (
+                    module.qk_norm_rope_neox_no_store
+                    if is_neox_style
+                    else module.run_norm_rope
+                )
+                fn(qkv, q_out, k_out, positions, cos_sin_cache, self._eps)
+            else:
+                module.run_norm(qkv, q_out, k_out, self._eps)
+        return q_out, k_out
+
     def forward_triton(
         self,
         qkv: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        is_neox_style: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._forward_triton(qkv, positions, cos_sin_cache, kv_store)
+        return self._forward_triton(
+            qkv, positions, cos_sin_cache, kv_store, is_neox_style=is_neox_style
+        )
 
     def _forward_triton(
         self,
@@ -333,6 +550,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        is_neox_style: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
@@ -382,6 +600,7 @@ class FusedQKNorm(BaseFusedOp):
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            IS_NEOX=is_neox_style,
             PAGE=page if has_kv else 1,
             num_warps=num_warps,
             **pdl,
@@ -394,7 +613,10 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        is_neox_style: bool = False,
     ) -> bool:
+        if is_neox_style:
+            return False
         from sglang.kernels.jit.utils.helion_runtime import helion_supported
 
         return (
@@ -416,6 +638,7 @@ class FusedQKNorm(BaseFusedOp):
                 positions,
                 cos_sin_cache,
                 kv_store,
+                is_neox_style=is_neox_style,
             )
         )
 
@@ -425,8 +648,11 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        is_neox_style: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run Helion behind the existing fused operation boundary."""
+        if is_neox_style:
+            raise ValueError("Helion backend does not support NeoX RoPE")
 
         from sglang.kernels.jit.utils.helion_runtime import (
             run_pinned_helion,
