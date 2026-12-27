@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for SM120 FlashInfer cuDNN-DSL attention routing and MOSS paired varlen."""
 
 from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -28,7 +27,6 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
-from sglang.multimodal_gen.runtime.models.dits.moss_image import MOSSImageTransformer
 
 _IS_SM120 = (
     torch.cuda.is_available()
@@ -37,235 +35,68 @@ _IS_SM120 = (
 )
 
 
+_SM120_SHAPE = dict(
+    num_heads=24,
+    num_kv_heads=24,
+    head_dim=128,
+    value_head_dim=128,
+    dtype=torch.bfloat16,
+    device_type="cuda",
+    causal=False,
+)
+
+
 class TestFlashInferCudnnSM120Guardrails(unittest.TestCase):
     def test_dense_guardrails_aligned_and_large_unaligned(self):
-        # Aligned multiples of 64 at >= 2048 win on SM120.
-        for sq in (2048, 4096, 4160, 4608, 8192, 8704, 15360, 16384, 32640):
+        for length in (2048, 4096, 4160, 4608, 8192, 8704, 15360, 16384, 32640):
             for dtype in (torch.bfloat16, torch.float16):
-                self.assertTrue(
-                    prefers_flashinfer_cudnn_sm120(
-                        sq=sq,
-                        skv=sq,
-                        num_heads=24,
-                        num_kv_heads=24,
-                        head_dim=128,
-                        value_head_dim=128,
-                        dtype=dtype,
-                        device_type="cuda",
-                        causal=False,
-                    ),
-                    (sq, dtype),
-                )
-        # Large unaligned self-attention (>= 16384) and GQA also win.
-        self.assertTrue(
-            prefers_flashinfer_cudnn_sm120(
-                sq=32630,
-                skv=32630,
-                num_heads=32,
-                num_kv_heads=8,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
+                shape = dict(_SM120_SHAPE, sq=length, skv=length, dtype=dtype)
+                self.assertTrue(prefers_flashinfer_cudnn_sm120(**shape), shape)
+
+        for length in (16385, 32630):
+            gqa = dict(
+                _SM120_SHAPE, sq=length, skv=length, num_heads=32, num_kv_heads=8
             )
-        )
+            self.assertTrue(prefers_flashinfer_cudnn_sm120(**gqa), gqa)
 
     def test_dense_guardrails_reject_regressing_shapes(self):
-        # Unaligned short/medium, too short, cross-attention, non-128 head dim,
-        # causal, too few heads, fp32, CPU, and uneven GQA must all stay off.
-        rejected = [
-            dict(
-                sq=1024,
-                skv=1024,
-                num_heads=24,
-                num_kv_heads=24,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
-            ),
-            dict(
-                sq=4120,
-                skv=4120,
-                num_heads=24,
-                num_kv_heads=24,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
-            ),
-            dict(
-                sq=4128,
-                skv=4128,
-                num_heads=30,
-                num_kv_heads=30,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
-            ),
-            dict(
-                sq=8736,
-                skv=8736,
-                num_heads=32,
-                num_kv_heads=32,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
-            ),
-            dict(
-                sq=15360,
-                skv=256,
-                num_heads=32,
-                num_kv_heads=32,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
-            ),
-            dict(
-                sq=4096,
-                skv=4096,
-                num_heads=24,
-                num_kv_heads=24,
-                head_dim=64,
-                value_head_dim=64,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
-            ),
-            dict(
-                sq=4096,
-                skv=4096,
-                num_heads=24,
-                num_kv_heads=24,
-                head_dim=128,
-                value_head_dim=64,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
-            ),
-            dict(
-                sq=4096,
-                skv=4096,
-                num_heads=2,
-                num_kv_heads=2,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
-            ),
-            dict(
-                sq=4096,
-                skv=4096,
-                num_heads=24,
-                num_kv_heads=5,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
-            ),
-            dict(
-                sq=4096,
-                skv=4096,
-                num_heads=24,
-                num_kv_heads=24,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.float32,
-                device_type="cuda",
-                causal=False,
-            ),
-            dict(
-                sq=4096,
-                skv=4096,
-                num_heads=24,
-                num_kv_heads=24,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cpu",
-                causal=False,
-            ),
-            dict(
-                sq=4096,
-                skv=4096,
-                num_heads=24,
-                num_kv_heads=24,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=True,
-            ),
-        ]
-        for kwargs in rejected:
-            self.assertFalse(prefers_flashinfer_cudnn_sm120(**kwargs), kwargs)
+        supported = dict(_SM120_SHAPE, sq=4096, skv=4096)
+        for overrides in (
+            dict(sq=1024, skv=1024),
+            dict(sq=1984, skv=1984),
+            dict(sq=4120, skv=4120),
+            dict(sq=4128, skv=4128, num_heads=30, num_kv_heads=30),
+            dict(sq=8736, skv=8736, num_heads=32, num_kv_heads=32),
+            dict(sq=16383, skv=16383),
+            dict(sq=15360, skv=256, num_heads=32, num_kv_heads=32),
+            dict(head_dim=64, value_head_dim=64),
+            dict(value_head_dim=64),
+            dict(num_heads=2, num_kv_heads=2),
+            dict(num_kv_heads=5),
+            dict(dtype=torch.float32),
+            dict(device_type="cpu"),
+            dict(causal=True),
+        ):
+            self.assertFalse(
+                prefers_flashinfer_cudnn_sm120(**(supported | overrides)), overrides
+            )
 
     def test_varlen_guardrails(self):
-        # Unequal ragged pairs (e.g. MOSS-Image paired CFG) route to SM120 cuDNN DSL.
-        self.assertTrue(
-            prefers_flashinfer_cudnn_sm120_varlen(
-                seg_lens=(4130, 4105),
-                num_heads=24,
-                num_kv_heads=24,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
+        # Equal lengths use batched SDPA even when both segments are long enough.
+        for lengths, expected in (
+            ((4130, 4105), True),
+            ((4130, 512), True),
+            ((4130, 511), False),
+            ((4120, 4120), False),
+            ((4130,), False),
+            ((4130, 128), False),
+        ):
+            route = prefers_flashinfer_cudnn_sm120_varlen(
+                seg_lens=lengths, **_SM120_SHAPE
             )
-        )
-        # Equal-length segments return False so SDPAImpl.forward_varlen batches them.
-        self.assertFalse(
-            prefers_flashinfer_cudnn_sm120_varlen(
-                seg_lens=(4120, 4120),
-                num_heads=24,
-                num_kv_heads=24,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
-            )
-        )
-        # Single segment or tiny segment stays off.
-        self.assertFalse(
-            prefers_flashinfer_cudnn_sm120_varlen(
-                seg_lens=(4130,),
-                num_heads=24,
-                num_kv_heads=24,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
-            )
-        )
-        self.assertFalse(
-            prefers_flashinfer_cudnn_sm120_varlen(
-                seg_lens=(4130, 128),
-                num_heads=24,
-                num_kv_heads=24,
-                head_dim=128,
-                value_head_dim=128,
-                dtype=torch.bfloat16,
-                device_type="cuda",
-                causal=False,
-            )
-        )
+            self.assertEqual(route, expected, lengths)
 
     def test_dynamic_cudnn_sm120_quality_and_fallback_routing(self):
-        fake_sm120_impl = MagicMock()
         with (
             patch("torch.cuda.is_available", return_value=True),
             patch("torch.cuda.get_device_capability", return_value=(12, 0)),
@@ -274,60 +105,46 @@ class TestFlashInferCudnnSM120Guardrails(unittest.TestCase):
             ),
             patch(
                 "sglang.multimodal_gen.runtime.layers.attention.backends.sdpa._build_sm120_flashinfer_cudnn_impl",
-                return_value=fake_sm120_impl,
+                return_value=object(),
             ),
         ):
             impl = DynamicCudnnSDPAImpl(
                 num_heads=24, head_size=128, causal=False, softmax_scale=128**-0.5
             )
+        device = torch.device("cuda")
         q = SimpleNamespace(
-            shape=(1, 4096, 24, 128),
-            dtype=torch.bfloat16,
-            device=SimpleNamespace(type="cuda"),
+            shape=(1, 4096, 24, 128), dtype=torch.bfloat16, device=device
         )
-        # quality="exact" must stay off FlashInfer SM120 cuDNN.
+        shape = dict(
+            batch=1,
+            sq=4096,
+            skv=4096,
+            num_heads=24,
+            num_kv_heads=24,
+            head_dim=128,
+            value_head_dim=128,
+            dtype=q.dtype,
+            device=device,
+        )
         with set_forward_context(0, None, quality="exact"):
             self.assertFalse(impl._use_flashinfer_cudnn_sm120(q, q, q))
-            self.assertEqual(
-                impl.pipeline_routing_decision(
-                    batch=1,
-                    sq=4096,
-                    skv=4096,
-                    num_heads=24,
-                    num_kv_heads=24,
-                    head_dim=128,
-                    value_head_dim=128,
-                    dtype=torch.bfloat16,
-                    device=torch.device("cuda"),
-                ),
-                "cudnn",
-            )
-        # quality="lossless" routes eligible shapes to FlashInfer SM120 cuDNN.
+            self.assertEqual(impl.pipeline_routing_decision(**shape), "cudnn")
+
         with set_forward_context(0, None, quality="lossless"):
             self.assertTrue(impl._use_flashinfer_cudnn_sm120(q, q, q))
             self.assertEqual(
-                impl.pipeline_routing_decision(
-                    batch=1,
-                    sq=4096,
-                    skv=4096,
-                    num_heads=24,
-                    num_kv_heads=24,
-                    head_dim=128,
-                    value_head_dim=128,
-                    dtype=torch.bfloat16,
-                    device=torch.device("cuda"),
-                ),
-                "flashinfer_cudnn_sm120",
+                impl.pipeline_routing_decision(**shape), "flashinfer_cudnn_sm120"
             )
-            # Permanent plan failure disables only the failing plan key.
             impl._handle_flashinfer_error(q, q, q, RuntimeError("unsupported plan"))
             self.assertFalse(impl._use_flashinfer_cudnn_sm120(q, q, q))
-            q_other = SimpleNamespace(
-                shape=(1, 8192, 24, 128),
-                dtype=torch.bfloat16,
-                device=SimpleNamespace(type="cuda"),
+            other = SimpleNamespace(
+                shape=(1, 8192, 24, 128), dtype=q.dtype, device=device
             )
-            self.assertTrue(impl._use_flashinfer_cudnn_sm120(q_other, q_other, q_other))
+            self.assertTrue(impl._use_flashinfer_cudnn_sm120(other, other, other))
+            # Rank-local failures must not change the shared pipeline route.
+            self.assertEqual(
+                impl.pipeline_routing_decision(**shape), "flashinfer_cudnn_sm120"
+            )
 
 
 @pytest.mark.skipif(
@@ -392,27 +209,19 @@ class TestFlashInferCudnnSM120Cuda:
             qkv = torch.randn(total, 3 * h * d, device=dev, dtype=torch.bfloat16)
             v = qkv.chunk(3, -1)[2].unflatten(-1, (h, d))  # strided V
             cu = torch.tensor([0, n_pos, total], device=dev, dtype=torch.int32)
+            layout = dict(
+                cu_seqlens=cu,
+                max_seqlen=max(n_pos, n_neg),
+                cu_seqlens_host=(0, n_pos, total),
+            )
             with set_forward_context(0, None, quality="lossless"):
-                ref_out = impl.forward_varlen(
-                    q,
-                    k,
-                    v,
-                    cu_seqlens=cu,
-                    max_seqlen=max(n_pos, n_neg),
-                    cu_seqlens_host=(0, n_pos, total),
-                ).clone()
+                ref_out = impl.forward_varlen(q, k, v, **layout).clone()
                 torch.cuda.synchronize()
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    cg_out = impl.forward_varlen(
-                        q,
-                        k,
-                        v,
-                        cu_seqlens=cu,
-                        max_seqlen=max(n_pos, n_neg),
-                        cu_seqlens_host=(0, n_pos, total),
-                    )
+                    cg_out = impl.forward_varlen(q, k, v, **layout)
                 torch.cuda.synchronize()
+            # Keep the input storage alive until both graphs have replayed.
             return dict(
                 graph=graph,
                 out=cg_out,
@@ -423,7 +232,6 @@ class TestFlashInferCudnnSM120Cuda:
                 v=v,
                 cu=cu,
                 n_pos=n_pos,
-                total=total,
             )
 
         g1 = capture_pair(640, 576)
@@ -441,39 +249,26 @@ class TestFlashInferCudnnSM120Cuda:
                 cu_seqlens_host=(0, 620, 1200),
             )
 
-        g1["out"].zero_()
-        g2["out"].zero_()
-        g1["graph"].replay()
-        g2["graph"].replay()
+        for pair in (g1, g2):
+            pair["out"].zero_()
+            pair["graph"].replay()
         torch.cuda.synchronize()
-        assert torch.equal(g1["out"], g1["ref"])
-        assert torch.equal(g2["out"], g2["ref"])
+        for pair in (g1, g2):
+            assert torch.equal(pair["out"], pair["ref"])
+            split = pair["n_pos"]
+            refs = []
+            for segment in (slice(None, split), slice(split, None)):
+                q, k, v = (pair[name][segment].unsqueeze(0) for name in ("q", "k", "v"))
+                refs.append(self._fp64_sdpa(q, k, v, scale)[0])
+            error = pair["out"].double() - torch.cat(refs)
+            assert error.square().mean().sqrt().item() < 2e-4
 
-        # Numerical accuracy vs FP64 oracle for ragged pair.
-        n_pos = g1["n_pos"]
-        ref64 = torch.cat(
-            [
-                self._fp64_sdpa(
-                    g1["q"][:n_pos].unsqueeze(0),
-                    g1["k"][:n_pos].unsqueeze(0),
-                    g1["v"][:n_pos].unsqueeze(0),
-                    scale,
-                )[0],
-                self._fp64_sdpa(
-                    g1["q"][n_pos:].unsqueeze(0),
-                    g1["k"][n_pos:].unsqueeze(0),
-                    g1["v"][n_pos:].unsqueeze(0),
-                    scale,
-                )[0],
-            ],
-            dim=0,
+    @staticmethod
+    def _moss_model(dev):
+        from sglang.multimodal_gen.runtime.models.dits.moss_image import (
+            MOSSImageTransformer,
         )
-        rms_fi = (g1["out"].double() - ref64).pow(2).mean().sqrt().item()
-        assert rms_fi < 2e-4
 
-    def test_moss_paired_cfg_1_segment_bcg_and_exact_isolation(self):
-        dev = torch.device("cuda")
-        torch.manual_seed(7)
         cfg = MOSSImageDiTConfig(
             arch_config=MOSSImageArchConfig(
                 dim=512,
@@ -484,7 +279,12 @@ class TestFlashInferCudnnSM120Cuda:
                 latent_channels=16,
             )
         )
-        model = MOSSImageTransformer(cfg).to(device=dev, dtype=torch.bfloat16).eval()
+        return MOSSImageTransformer(cfg).to(device=dev, dtype=torch.bfloat16).eval()
+
+    def test_moss_paired_cfg_1_segment_bcg_and_exact_isolation(self):
+        dev = torch.device("cuda")
+        torch.manual_seed(7)
+        model = self._moss_model(dev)
         # 24x24 = 576 image tokens + text tokens -> >= 512 varlen threshold on SM120.
         lat = torch.randn(1, 16, 24, 24, device=dev, dtype=torch.bfloat16)
         pos_txt = torch.randn(1, 20, 32, device=dev, dtype=torch.bfloat16)
@@ -494,26 +294,18 @@ class TestFlashInferCudnnSM120Cuda:
         with set_forward_context(0, None, quality="lossless"):
             pos_cond = model.prepare_conditioning(pos_txt, None, 24, 24, torch.bfloat16)
             neg_cond = model.prepare_conditioning(neg_txt, None, 24, 24, torch.bfloat16)
-            eager_pos, eager_neg = model(
-                lat,
-                t,
-                pos_txt,
+            kwargs = dict(
+                hidden_states=lat,
+                timestep=t,
+                encoder_hidden_states=pos_txt,
                 prepared_conditioning=pos_cond,
                 fuse_qkv=True,
                 uncond_conditioning=neg_cond,
                 uncond_skip_layers=(1,),
             )
+            eager_pos, eager_neg = model(**kwargs)
             runner = DiffusionBreakableCudaGraphRunner(model, dev)
             try:
-                kwargs = dict(
-                    hidden_states=lat,
-                    timestep=t,
-                    encoder_hidden_states=pos_txt,
-                    prepared_conditioning=pos_cond,
-                    fuse_qkv=True,
-                    uncond_conditioning=neg_cond,
-                    uncond_skip_layers=(1,),
-                )
                 assert runner.capture(**kwargs)
                 assert len(runner.entries) == 1
                 captured = next(iter(runner.entries.values()))
@@ -524,32 +316,18 @@ class TestFlashInferCudnnSM120Cuda:
             finally:
                 runner.reset()
 
-        # Verify quality="exact" stays strictly identical with FlashInfer SM120 disabled.
         with set_forward_context(0, None, quality="exact"):
-            out_exact = model(
-                lat, t, pos_txt, prepared_conditioning=pos_cond, fuse_qkv=False
-            )
+            exact = dict(prepared_conditioning=pos_cond, fuse_qkv=False)
+            out_exact = model(lat, t, pos_txt, **exact)
             for layer in model.layers:
                 layer.attention.attn_impl.flashinfer_cudnn_sm120_impl = None
-            out_ref = model(
-                lat, t, pos_txt, prepared_conditioning=pos_cond, fuse_qkv=False
-            )
+            out_ref = model(lat, t, pos_txt, **exact)
             assert torch.equal(out_exact, out_ref)
 
     def test_moss_equal_length_paired_and_attention_hook_fallback(self):
         dev = torch.device("cuda")
         torch.manual_seed(11)
-        cfg = MOSSImageDiTConfig(
-            arch_config=MOSSImageArchConfig(
-                dim=512,
-                ffn_dim=1024,
-                num_heads=4,
-                num_layers=2,
-                text_dim=32,
-                latent_channels=16,
-            )
-        )
-        model = MOSSImageTransformer(cfg).to(device=dev, dtype=torch.bfloat16).eval()
+        model = self._moss_model(dev)
         lat = torch.randn(1, 16, 24, 24, device=dev, dtype=torch.bfloat16)
         pos_txt = torch.randn(1, 12, 32, device=dev, dtype=torch.bfloat16)
         neg_txt = torch.randn(1, 12, 32, device=dev, dtype=torch.bfloat16)
@@ -558,30 +336,18 @@ class TestFlashInferCudnnSM120Cuda:
         with set_forward_context(0, None, quality="lossless"):
             pos_cond = model.prepare_conditioning(pos_txt, None, 24, 24, torch.bfloat16)
             neg_cond = model.prepare_conditioning(neg_txt, None, 24, 24, torch.bfloat16)
-            p_pos, p_neg = model(
-                lat,
-                t,
-                pos_txt,
+            paired = dict(
                 prepared_conditioning=pos_cond,
                 fuse_qkv=True,
                 uncond_conditioning=neg_cond,
             )
-            # Registering a forward hook on LocalAttention forces the fallback path.
+            p_pos, p_neg = model(lat, t, pos_txt, **paired)
+            # Hooked attention must fall back to one forward per CFG branch.
             hook_calls = []
-            h = model.layers[0].attention.register_forward_hook(
+            with model.layers[0].attention.register_forward_hook(
                 lambda _m, _in, _out: hook_calls.append(1)
-            )
-            try:
-                h_pos, h_neg = model(
-                    lat,
-                    t,
-                    pos_txt,
-                    prepared_conditioning=pos_cond,
-                    fuse_qkv=True,
-                    uncond_conditioning=neg_cond,
-                )
-            finally:
-                h.remove()
+            ):
+                h_pos, h_neg = model(lat, t, pos_txt, **paired)
             assert len(hook_calls) == 2
             torch.testing.assert_close(p_pos, h_pos, atol=1e-2, rtol=1e-2)
             torch.testing.assert_close(p_neg, h_neg, atol=1e-2, rtol=1e-2)
