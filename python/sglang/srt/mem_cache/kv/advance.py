@@ -178,36 +178,33 @@ def retire_window_rows(
 
     if free_segment is None:
         free_segment = token_to_kv_pool_allocator.free_swa_segment
-    if (
-        new_evicted_seqlen > evicted_seqlen
-        and retain_ranges
-        and supports_prefix_sharing
-    ):
-        # Keep only the given windows of the span the cursor passes; the rows
-        # between them go back now. The request owns the kept ranges until the
-        # tree adopts them or the cache frees them (ReqKvInfo.retained_windows).
-        assert not cp_sharded, "retained windows do not support CP-sharded rows"
-        row = req_to_token_pool.req_to_token[req.kv.req_pool_idx]
-        lo = evicted_seqlen
-        for start, end in sorted(retain_ranges):
-            start, end = max(start, lo), min(end, new_evicted_seqlen)
-            if start >= end:
-                continue
-            assert start % page_size == 0 and end % page_size == 0, (
-                f"retained window [{start}, {end}) must be page-aligned"
-            )
-            if lo < start:
-                free_segment(row[lo:start], start_pos=lo)
-            req.kv.add_retained_window(window_sub_pool, start, end)
-            lo = end
-        if lo < new_evicted_seqlen:
-            free_segment(row[lo:new_evicted_seqlen], start_pos=lo)
-        req.kv.set_evicted_seqlen(window_sub_pool, new_evicted_seqlen)
-        return
     if new_evicted_seqlen > evicted_seqlen:
-        free_slots = req_to_token_pool.req_to_token[
-            req.kv.req_pool_idx, evicted_seqlen:new_evicted_seqlen
-        ]
+        from sglang.srt.mem_cache.host_indices import bookkeeping_req_to_token
+
+        table = bookkeeping_req_to_token(req_to_token_pool)
+        if retain_ranges and supports_prefix_sharing:
+            # Keep only the given windows of the span the cursor passes; the rows
+            # between them go back now. The request owns the kept ranges until the
+            # tree adopts them or the cache frees them (ReqKvInfo.retained_windows).
+            assert not cp_sharded, "retained windows do not support CP-sharded rows"
+            row = table[req.kv.req_pool_idx]
+            lo = evicted_seqlen
+            for start, end in sorted(retain_ranges):
+                start, end = max(start, lo), min(end, new_evicted_seqlen)
+                if start >= end:
+                    continue
+                assert start % page_size == 0 and end % page_size == 0, (
+                    f"retained window [{start}, {end}) must be page-aligned"
+                )
+                if lo < start:
+                    free_segment(row[lo:start], start_pos=lo)
+                req.kv.add_retained_window(window_sub_pool, start, end)
+                lo = end
+            if lo < new_evicted_seqlen:
+                free_segment(row[lo:new_evicted_seqlen], start_pos=lo)
+            req.kv.set_evicted_seqlen(window_sub_pool, new_evicted_seqlen)
+            return
+        free_slots = table[req.kv.req_pool_idx, evicted_seqlen:new_evicted_seqlen]
         if cp_sharded:
             from sglang.srt.layers.cp.utils import (
                 get_cp_sharded_padded,

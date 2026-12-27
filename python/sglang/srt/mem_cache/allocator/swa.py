@@ -304,6 +304,69 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def sub_allocators(self) -> tuple:
         return (self.full_attn_allocator, self.swa_attn_allocator)
 
+    _device_full_to_swa: Optional[torch.Tensor] = None
+
+    def supports_host_index_bookkeeping(self) -> bool:
+        return (
+            type(self) is SWATokenToKVPoolAllocator
+            and not self._swa_req_ring
+            and all(a.supports_host_index_bookkeeping() for a in self.sub_allocators)
+        )
+
+    def _enable_host_indices(self) -> None:
+        for allocator in self.sub_allocators:
+            if allocator.available_size() != allocator.num_pages * allocator.page_size:
+                raise RuntimeError("host indices must be enabled on a fresh allocator")
+        for allocator in self.sub_allocators:
+            allocator._enable_host_indices()
+        device_mapping = self.full_to_swa_index_mapping
+        host_mapping = torch.zeros(device_mapping.shape, dtype=device_mapping.dtype)
+        host_mapping[-1] = -1
+        self._device_full_to_swa = device_mapping
+        self.full_to_swa_index_mapping = host_mapping
+        self.host_indices = True
+        self.supports_fused_decode_write = False
+
+    def _write_full_to_swa_host(
+        self, full_indices: torch.Tensor, swa_values: torch.Tensor
+    ) -> None:
+        if full_indices.numel() == 0:
+            return
+        full_indices = full_indices.cpu().to(torch.int64)
+        swa_values = swa_values.cpu().to(self.full_to_swa_index_mapping.dtype)
+        if self._device_full_to_swa is not None:
+            from sglang.srt.utils.device import async_h2d_tensor
+
+            device = self._device_full_to_swa.device
+            device_indices = async_h2d_tensor(full_indices, device)
+            device_values = async_h2d_tensor(swa_values, device)
+            self._device_full_to_swa[device_indices] = device_values
+        self.full_to_swa_index_mapping[full_indices] = swa_values
+
+    def rehome_full_to_swa_mapping(
+        self, kept_indices: torch.Tensor, incoming_indices: torch.Tensor
+    ) -> torch.Tensor:
+        """Rebind ``kept_indices`` onto ``incoming_indices``'s SWA rows and
+        clear ``incoming_indices`` in one mirrored update."""
+        window_ids = self.translate_swa_indices_for_transfer(incoming_indices).to(
+            torch.int64
+        )
+        if kept_indices.numel() == 0 and incoming_indices.numel() == 0:
+            return window_ids
+        if self.host_indices:
+            kept = kept_indices.cpu().to(torch.int64)
+            incoming = incoming_indices.cpu().to(torch.int64)
+            dtype = self.full_to_swa_index_mapping.dtype
+            all_idx = torch.cat([incoming, kept])
+            all_vals = torch.cat(
+                [torch.zeros_like(incoming, dtype=dtype), window_ids.cpu().to(dtype)]
+            )
+            self._write_full_to_swa_host(all_idx, all_vals)
+            return window_ids
+        self.clear_full_to_swa_mapping(incoming_indices)
+        self.set_full_to_swa_mapping(kept_indices, window_ids)
+        return window_ids
+
     def debug_print(self) -> str:
         msg = ""
         msg += f"#swa-available-size: {self.swa_available_size()}, "
@@ -316,6 +379,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return self._kvcache
 
     def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor):
+        if self.host_indices:
+            return self.full_to_swa_index_mapping[kv_indices.cpu().to(torch.int64)]
         assert self._kvcache.full_to_swa_index_mapping is not None
         return self._kvcache.translate_loc_from_full_to_swa(kv_indices)
 
@@ -524,9 +589,25 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         )
 
         if alloc_full_indices is None or alloc_swa_indices is None:
+            new_page_mask = (seq_lens_cpu - 1) % self.page_size == 0
+            if new_page_mask.any():
+                if alloc_full_indices is not None:
+                    self.full_attn_allocator.free(
+                        alloc_full_indices[
+                            new_page_mask.to(alloc_full_indices.device)
+                        ]
+                    )
+                if alloc_swa_indices is not None:
+                    self.swa_attn_allocator.free(
+                        alloc_swa_indices[
+                            new_page_mask.to(alloc_swa_indices.device)
+                        ]
+                    )
             return None
 
-        if _is_npu:
+        if self.host_indices:
+            self.set_full_to_swa_mapping(alloc_full_indices, alloc_swa_indices)
+        elif _is_npu:
             indices_2d = alloc_full_indices.to(torch.int64).unsqueeze(-1)
             scatter_nd_update_(
                 self.full_to_swa_index_mapping,
@@ -554,12 +635,21 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if full_indices.numel() == 0:
             return
         assert full_indices.numel() == swa_indices.numel()
+        if self.host_indices:
+            self._write_full_to_swa_host(full_indices, swa_indices)
+            return
         full_indices = full_indices.to(torch.int64)
         swa_indices = swa_indices.to(self.full_to_swa_index_mapping.dtype)
         self.full_to_swa_index_mapping[full_indices] = swa_indices
 
     def clear_full_to_swa_mapping(self, full_indices: torch.Tensor) -> None:
         if full_indices.numel() == 0:
+            return
+        if self.host_indices:
+            zeros = torch.zeros(
+                full_indices.shape, dtype=self.full_to_swa_index_mapping.dtype
+            )
+            self._write_full_to_swa_host(full_indices, zeros)
             return
         full_indices = full_indices.to(torch.int64)
         if _is_npu:
@@ -776,6 +866,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.full_attn_allocator.clear()
         # Note: the last item is -1, we don't clear it, see the comment in __init__
         self.full_to_swa_index_mapping[:-1].fill_(0)
+        if self._device_full_to_swa is not None:
+            self._device_full_to_swa[:-1].fill_(0)
         self.free_group = None
         self.swa_free_group = []
         self.swa_page_ids_group = []
