@@ -11,7 +11,7 @@ use anyhow::Result;
 use chat_formatter::ChatFormatter;
 use dashmap::DashMap;
 use dynamo_tokenizers::{EncodeSegment, Tokenizer};
-use sglang_processor::openai::{ChatModel, OpenAiTokenizer, ReasoningToggle, TokenPieces};
+use sglang_processor::openai::{ChatModel, OpenAiTokenizer, TokenPieces};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -260,16 +260,10 @@ impl TokenizerRegistry {
                 if let Some(tokenizer) = me.get(&m.id).filter(|_| router_encoder_helps) {
                     formatter = formatter.with_router_tokenizer(&tokenizer);
                 }
-                me.chat_model.always_thinks = formatter.always_thinks();
-                me.chat_model.reasoning_toggle =
-                    formatter
-                        .reasoning_toggle()
-                        .map(|(toggle_param, default_enabled)| ReasoningToggle {
-                            toggle_param: toggle_param.into(),
-                            default_enabled,
-                        });
-                // Kimi-K3's encoding spec, or DeepSeek's with the checkpoint its output is parsed with.
+                // Thinking policy, Kimi-K3's encoding spec, and DeepSeek's output parser.
                 let model = ChatModel::for_formatter(formatter.processor());
+                me.chat_model.always_thinks = model.always_thinks;
+                me.chat_model.reasoning_toggle = model.reasoning_toggle;
                 me.chat_model.chat_encoding_spec = model.chat_encoding_spec;
                 me.chat_model.deepseek = model.deepseek;
                 me.formatters

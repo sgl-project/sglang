@@ -437,9 +437,14 @@ where
         return Ok(Some(dir.to_string_lossy().into_owned()));
     }
     let mut snapshot_dir: Option<String> = None;
-    let mut record_dir = |path: &Path| {
+    let mut record_dir = |name: &str, path: &Path| {
         if snapshot_dir.is_none() {
-            snapshot_dir = path.parent().map(|dir| dir.to_string_lossy().into_owned());
+            let dir = if name.contains('/') {
+                path.parent().and_then(Path::parent)
+            } else {
+                path.parent()
+            };
+            snapshot_dir = dir.map(|dir| dir.to_string_lossy().into_owned());
         }
     };
     if let Some(names) = repo_files {
@@ -452,15 +457,17 @@ where
         ] {
             if names.contains(name) {
                 let path = download(name)?;
-                record_dir(&path);
+                record_dir(name, &path);
             }
         }
         for name in names.iter().filter(|s| {
             s.ends_with(".jinja")
-                && (!s.contains('/') || s.starts_with("additional_chat_templates/"))
+                && (!s.contains('/')
+                    || s.strip_prefix("additional_chat_templates/")
+                        .is_some_and(|rest| !rest.contains('/')))
         }) {
             let path = download(name)?;
-            record_dir(&path);
+            record_dir(name, &path);
         }
     } else {
         // Without a repo listing (e.g. offline warm cache), probe each asset
@@ -475,7 +482,7 @@ where
             "tiktoken.model",
         ] {
             match download(name) {
-                Ok(path) => record_dir(&path),
+                Ok(path) => record_dir(name, &path),
                 Err(error) if is_optional_hub_miss(&error) => {
                     tracing::warn!(
                         file = %name,
@@ -1132,12 +1139,13 @@ mod cache_tests {
         assert_eq!(called, 0);
 
         // With repo listing (`Some`), downloads only known assets + root/additional `.jinja`,
-        // skipping unrelated files and nested non-additional `.jinja`.
+        // skipping unrelated files, deeply nested additional `.jinja`, and nested non-additional `.jinja`.
         let repo_files: HashSet<String> = [
             "tokenizer_config.json",
             "config.json",
             "custom.jinja",
             "additional_chat_templates/tool_use.jinja",
+            "additional_chat_templates/nested/deep.jinja",
             "sub/ignored.jinja",
             "model.safetensors",
         ]
@@ -1155,9 +1163,22 @@ mod cache_tests {
         assert!(downloaded.contains(&"config.json".to_owned()));
         assert!(downloaded.contains(&"custom.jinja".to_owned()));
         assert!(downloaded.contains(&"additional_chat_templates/tool_use.jinja".to_owned()));
+        assert!(!downloaded.contains(&"additional_chat_templates/nested/deep.jinja".to_owned()));
         assert!(!downloaded.contains(&"sub/ignored.jinja".to_owned()));
         assert!(!downloaded.contains(&"model.safetensors".to_owned()));
         assert!(!downloaded.contains(&"tiktoken.model".to_owned()));
+
+        // When only an `additional_chat_templates/*.jinja` file is downloaded, `snapshot_dir`
+        // resolves to the snapshot root rather than the `additional_chat_templates/` subdirectory.
+        let additional_only: HashSet<String> =
+            ["additional_chat_templates/tool_use.jinja".to_owned()]
+                .into_iter()
+                .collect();
+        let dir = resolve_processor_source_with(None, Some(&additional_only), |name| {
+            Ok(Path::new("/cache/snap").join(name))
+        })
+        .unwrap();
+        assert_eq!(dir.as_deref(), Some("/cache/snap"));
 
         // Listing-guided download error propagates directly (even 404, since file was listed).
         let err = resolve_processor_source_with(None, Some(&repo_files), |_| {

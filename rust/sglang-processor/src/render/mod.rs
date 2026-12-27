@@ -81,6 +81,17 @@ pub(crate) enum PromptChunking {
     KimiK3,
 }
 
+/// Forwarding eligibility scope for a loaded [`ChatFormatter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatForwardingScope {
+    /// Never forward router-rendered `input_ids`.
+    Never,
+    /// Forward only ordinary text chats admitted by the guarded Jinja checks.
+    Guarded,
+    /// Verified model renderer: forward every text chat the shared preparation accepts.
+    AllText,
+}
+
 /// Rendering mode for a `ChatFormatter::HuggingFace` formatter.
 #[derive(Clone)]
 pub enum HuggingFaceMode {
@@ -855,7 +866,10 @@ impl ChatFormatter {
     pub fn is_unverified_native(&self) -> bool {
         matches!(
             self,
-            Self::HuggingFace { jinja: None, .. } | Self::KimiK25 { .. }
+            Self::HuggingFace {
+                mode: HuggingFaceMode::CompatJinja | HuggingFaceMode::EncodingSpec,
+                ..
+            } | Self::KimiK25 { .. }
         )
     }
 
@@ -885,13 +899,19 @@ impl ChatFormatter {
     /// Exhaustively matches every variant so new formatters must opt in.
     pub fn forwarding_scope(&self) -> ChatForwardingScope {
         match self {
-            Self::HuggingFace { jinja: None, .. }
+            Self::HuggingFace {
+                mode: HuggingFaceMode::CompatJinja | HuggingFaceMode::EncodingSpec,
+                ..
+            }
             | Self::KimiK25 { .. }
             | Self::Beam { .. }
             | Self::Legacy(_)
             | Self::DeepSeekV4(None)
             | Self::DeepSeekV41(None) => ChatForwardingScope::Never,
-            Self::HuggingFace { jinja: Some(_), .. } => ChatForwardingScope::Guarded,
+            Self::HuggingFace {
+                mode: HuggingFaceMode::Strict(_),
+                ..
+            } => ChatForwardingScope::Guarded,
             Self::DeepSeekV4(Some(_))
             | Self::DeepSeekV41(Some(_))
             | Self::Glm53 { .. }
@@ -1526,9 +1546,7 @@ mod tests {
     use dynamo_renderer::RenderedPrompt;
     use serde_json::json;
 
-    use super::{
-        ChatFormatter, ChatForwardingScope, ChatPrepareOptions, PreparedChat, TemplateError,
-    };
+    use super::{ChatFormatter, ChatPrepareOptions, PreparedChat, TemplateError};
 
     #[test]
     fn validate_metadata_flags_checks_return_meta_info_unconditionally_and_requires_it_for_masks() {
@@ -2039,5 +2057,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn router_host_contract_scope_and_parser_compatibility() {
+        use super::ChatForwardingScope;
+
+        let jinja = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}"
+        }))
+        .unwrap();
+        assert_eq!(jinja.forwarding_scope(), ChatForwardingScope::Guarded);
+        assert!(!jinja.is_unverified_native() && !jinja.owns_tokenizer());
+        assert!(jinja.compatible_with_parsers(Some("qwen3"), Some("qwen25"), true));
+        assert!(!jinja.compatible_with_parsers(None, None, false));
+        for blocked in [
+            "hunyuan",
+            "beam",
+            "response_template",
+            "qwen4",
+            "gemma4",
+            "minimax-m3",
+            "ergo",
+            "ernie55",
+            "inkling",
+            "deepseek-v4",
+            "kimi_k3",
+        ] {
+            assert!(
+                !jinja.compatible_with_parsers(Some(blocked), None, true),
+                "reasoning={blocked}"
+            );
+        }
+        for blocked in [
+            "deepseekv4",
+            "deepseekv41",
+            "kimi_k3",
+            "deepseekv32",
+            "ergo",
+            "ernie55",
+        ] {
+            assert!(
+                !jinja.compatible_with_parsers(None, Some(blocked), true),
+                "tool={blocked}"
+            );
+        }
+
+        let legacy = super::load_chat_formatter(None, None, None, Some("llama-2")).unwrap();
+        assert_eq!(legacy.forwarding_scope(), ChatForwardingScope::Never);
+        assert!(legacy.compatible_with_parsers(None, None, true));
+        assert!(!legacy.compatible_with_parsers(Some("qwen3"), None, true));
+
+        let m3 = ChatFormatter::from_tokenizer_config_with_type(
+            &json!({"chat_template": "{% if thinking_mode %}<mm:think>{% endif %}{{ messages[0].content }}"}),
+            Some("minimax_m3_vl"),
+        )
+        .unwrap();
+        let m31 = ChatFormatter::from_tokenizer_config_with_type(
+            &json!({"chat_template": "<mm:think>{{ messages[0].content }}"}),
+            Some("minimax_m3_vl"),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                m3.forwarding_scope(),
+                m3.is_minimax_m31(),
+                m31.is_minimax_m31()
+            ),
+            (ChatForwardingScope::AllText, false, true)
+        );
+
+        assert!(ChatFormatter::KimiK3.is_kimi_k3() && ChatFormatter::KimiK31.is_kimi_k3());
+        assert_eq!(
+            ChatFormatter::KimiK3.forwarding_scope(),
+            ChatForwardingScope::AllText
+        );
+        assert!(ChatFormatter::KimiK31.compatible_with_parsers(
+            Some("kimi_k3"),
+            Some("KIMI_K3"),
+            true
+        ));
+        assert!(!ChatFormatter::KimiK31.compatible_with_parsers(
+            Some("kimi_k3"),
+            Some("KIMI_K3"),
+            false
+        ));
+        assert!(!ChatFormatter::KimiK3.compatible_with_parsers(Some("deepseek-v4"), None, true));
+        assert_eq!(
+            ChatFormatter::DeepSeekV4(None).forwarding_scope(),
+            ChatForwardingScope::Never
+        );
+        assert!(!ChatFormatter::DeepSeekV4(None).compatible_with_parsers(None, None, true));
     }
 }

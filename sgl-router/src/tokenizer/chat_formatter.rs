@@ -371,11 +371,9 @@ impl ChatFormatter {
                 return Ok(ids);
             }
         }
-        let (prompt, prefix) = self.render_parts(request, mistral_common)?;
-        let mut ids = match prompt.encode_segments() {
-            Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
-            Some(segments) => tokenizer.encode_segments(&segments)?.into_token_ids(),
-            None => super::adapter::encode(tokenizer, prompt.as_str())?,
+        let encoder = RouterTokenizer {
+            tokenizer,
+            formatter: self,
         };
         let ids = self
             .processor
@@ -429,7 +427,7 @@ impl TextTokenizer for RouterTokenizer<'_> {
         } else {
             self.tokenizer
                 .encode_segments(segments)
-                .map(|enc| enc.token_ids().to_vec())
+                .map(|enc| enc.into_token_ids())
         }
         .map_err(|error| ProcessorError::Tokenize(error.to_string()))?;
         if let Some(affixes) = self
