@@ -29,11 +29,7 @@ pub fn requested_effort(request: &Value) -> Option<&Value> {
 /// fields are coerced here; template kwargs retain their original types.
 pub(crate) fn normalized_request_effort(request: &Value) -> Result<Option<Value>, String> {
     let reasoning = &request["reasoning"];
-    let nested = |value: &Value| {
-        (!value.is_null())
-            .then(|| parse_effort(value, true))
-            .transpose()
-    };
+    let nested = |value: &Value| (!value.is_null()).then(|| parse_effort(value)).transpose();
     let from_reasoning = nested(if reasoning["effort"].is_null() {
         &reasoning["reasoning_effort"]
     } else {
@@ -43,7 +39,7 @@ pub(crate) fn normalized_request_effort(request: &Value) -> Result<Option<Value>
     let effort = match from_thinking.or(from_reasoning) {
         Some(effort) => effort,
         None if request["reasoning_effort"].is_null() => return Ok(None),
-        None => parse_effort(&request["reasoning_effort"], false)?,
+        None => parse_effort(&request["reasoning_effort"])?,
     };
     validate_effort(effort).map(Some)
 }
@@ -54,7 +50,7 @@ pub(crate) fn tokenize_effort(value: &Value) -> Result<Value, String> {
     if let Some(boolean) = value.as_bool() {
         validate_effort(Effort::Number(u8::from(boolean).into()))
     } else {
-        validate_effort(parse_effort(value, false)?)
+        validate_effort(parse_effort(value)?)
     }
 }
 
@@ -73,15 +69,12 @@ enum Effort {
     Number(f64),
 }
 
-fn parse_effort(value: &Value, nested: bool) -> Result<Effort, String> {
+fn parse_effort(value: &Value) -> Result<Effort, String> {
     let number = match value {
         // `protocol.py::_alias_off_effort`: Qwen4's documented alias for `"none"`.
         Value::String(tier) if tier == "off" => return Ok(Effort::Tier("none".into())),
         Value::String(tier) if EFFORT_TIERS.contains(&tier.as_str()) => {
             return Ok(Effort::Tier(tier.clone()));
-        }
-        Value::String(number) if nested && !number.is_ascii() => {
-            parse_ascii_float(&ascii_decimal_digits(number.trim()))
         }
         Value::String(number) => parse_ascii_float(number.trim()),
         Value::Number(number) => number.as_f64(),
@@ -90,27 +83,6 @@ fn parse_effort(value: &Value, nested: bool) -> Result<Effort, String> {
     number
         .map(Effort::Number)
         .ok_or_else(|| format!("invalid reasoning effort: {value}"))
-}
-
-/// Python float() translates Unicode decimal digits before parsing. Each
-/// consecutive Nd run contains one or more sets of ten digits in value order.
-fn ascii_decimal_digits(text: &str) -> String {
-    use unicode_general_category::{GeneralCategory::DecimalNumber, get_general_category};
-
-    text.chars()
-        .map(|character| {
-            if character.is_ascii() || get_general_category(character) != DecimalNumber {
-                return character;
-            }
-            let codepoint = u32::from(character);
-            let preceding = (0..codepoint)
-                .rev()
-                .map_while(char::from_u32)
-                .take_while(|c| get_general_category(*c) == DecimalNumber)
-                .count();
-            char::from(b'0' + (preceding % 10) as u8)
-        })
-        .collect()
 }
 
 /// The thinking toggle implied by `thinking`, effort, or `reasoning.enabled`
@@ -158,47 +130,6 @@ mod tests {
         }
         #[cfg(feature = "render")]
         assert_eq!(tokenize_effort(&json!("off")), Ok(json!("none")));
-    }
-
-    #[test]
-    fn ascii_decimal_digits_translates_unicode_nd_and_keeps_other_chars() {
-        assert_eq!(ascii_decimal_digits("٠.٥"), "0.5");
-        assert_eq!(ascii_decimal_digits("०.२५"), "0.25");
-        assert_eq!(ascii_decimal_digits("０.７５"), "0.75");
-        // Multi-decade contiguous Nd run (Mathematical Sans-Serif Digits, offset >= 20)
-        // exercises `preceding % 10`.
-        assert_eq!(ascii_decimal_digits("\u{1d7e2}.\u{1d7e7}"), "0.5");
-        // Non-Nd Unicode numbers (vulgar fraction, superscript) stay untouched.
-        assert_eq!(ascii_decimal_digits("½"), "½");
-        assert_eq!(ascii_decimal_digits("²"), "²");
-        assert_eq!(ascii_decimal_digits("0.5_0"), "0.5_0");
-
-        // Nested fields use Python `float()`, so Unicode Nd digits parse; top-level
-        // `reasoning_effort` uses Pydantic's ASCII float parser and rejects them.
-        assert_eq!(
-            normalized_request_effort(&json!({"reasoning": {"effort": " ٠.٥ "}})),
-            Ok(Some(json!(0.5)))
-        );
-        assert_eq!(
-            normalized_request_effort(&json!({"reasoning": {"effort": "\u{1d7e2}.\u{1d7e7}"}})),
-            Ok(Some(json!(0.5)))
-        );
-        assert_eq!(
-            normalized_request_effort(&json!({"thinking": {"effort": "०.२५"}})),
-            Ok(Some(json!(0.25)))
-        );
-        assert_eq!(
-            normalized_request_effort(&json!({"reasoning": {"reasoning_effort": "０.７５"}})),
-            Ok(Some(json!(0.75)))
-        );
-        let non_nd = normalized_request_effort(&json!({"reasoning": {"effort": "½"}})).unwrap_err();
-        assert!(non_nd.contains("invalid reasoning effort"), "{non_nd}");
-        let top_level_nd =
-            normalized_request_effort(&json!({"reasoning_effort": "٠.٥"})).unwrap_err();
-        assert!(
-            top_level_nd.contains("invalid reasoning effort"),
-            "{top_level_nd}"
-        );
     }
 
     #[test]
@@ -278,6 +209,7 @@ mod tests {
             json!({}),
             json!("_0.5"),
             json!("0._5"),
+            json!("٠.٥"),
         ] {
             let err =
                 normalized_request_effort(&json!({"reasoning_effort": malformed})).unwrap_err();
