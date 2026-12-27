@@ -86,9 +86,17 @@ class _GrowableArray(msgspec.Struct):
         self.size = 0
 
     def _grow(self, end: int) -> np.ndarray:
+        # Check refcount through attribute access before clearing self.spare:
+        # LOAD_ATTR holds a strong temporary reference across CPython 3.11-3.14
+        # (unlike local LOAD_FAST_BORROW on 3.14), so 2 means no live view exists.
+        can_reuse = (
+            self.spare is not None
+            and len(self.spare) >= end
+            and sys.getrefcount(self.spare) == 2
+        )
         spare, self.spare = self.spare, None
-        # Two references, the local and the argument, mean no view is alive.
-        if spare is not None and len(spare) >= end and sys.getrefcount(spare) == 2:
+        if can_reuse:
+            assert spare is not None
             grown = spare
         else:
             grown = np.empty(max(end, 2 * len(self.buffer)), dtype=self.buffer.dtype)
