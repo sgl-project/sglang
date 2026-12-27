@@ -361,10 +361,18 @@ class TestBatchInvariantOps(CustomTestCase):
             batch_invariant_ops._can_use_flashinfer_mm_bf16(a, b, torch.bfloat16)
         )
 
+    def _assert_bf16_bits(self, actual, expected):
+        self.assertTrue(
+            torch.equal(actual.view(torch.uint16), expected.view(torch.uint16))
+        )
+
+    @staticmethod
+    def _single_rows(x, weight, bias):
+        return torch.cat(
+            [torch.nn.functional.linear(row, weight, bias) for row in x.split(1)]
+        )
+
     def test_small_k_bf16_strided_fused_bias_batch_invariance(self):
-        """Small-K BF16 biased GEMMs read strided inputs directly with zero
-        packing copy, fuse post-rounding BF16 bias add, stay batch-invariant
-        across M, and match the FlashInfer/DeepGEMM post-add baseline bitwise."""
         if not torch.cuda.is_available() or batch_invariant_ops._is_hip:
             self.skipTest("NVIDIA CUDA required")
 
@@ -395,34 +403,17 @@ class TestBatchInvariantOps(CustomTestCase):
                             a, weight.t(), torch.bfloat16, bias
                         )
                     )
-                    ref1 = torch.nn.functional.linear(a[:1], weight, bias)
+                    singles = self._single_rows(a[:8], weight, bias)
                     for m in (1, 2, 4, 8, 16, 17, 64, 256):
                         out = torch.nn.functional.linear(a[:m], weight, bias)
-                        self.assertTrue(
-                            torch.equal(
-                                out[:1].view(torch.uint16), ref1.view(torch.uint16)
-                            )
-                        )
-                        if m in (2, 4, 8):
-                            for r in range(m):
-                                single = torch.nn.functional.linear(
-                                    a[r : r + 1], weight, bias
-                                )
-                                self.assertTrue(
-                                    torch.equal(
-                                        out[r : r + 1].view(torch.uint16),
-                                        single.view(torch.uint16),
-                                    )
-                                )
+                        if m > 1:
+                            rows = min(m, len(singles))
+                            self._assert_bf16_bits(out[:rows], singles[:rows])
                         if fi_supported and K % 8 == 0 and N % 8 == 0:
                             fi_ref = batch_invariant_ops._matmul_persistent_flashinfer(
                                 a[:m], weight.t(), bias
                             )
-                            self.assertTrue(
-                                torch.equal(
-                                    out.view(torch.uint16), fi_ref.view(torch.uint16)
-                                )
-                            )
+                            self._assert_bf16_bits(out, fi_ref)
                         if (
                             batch_invariant_ops.ENABLE_JIT_DEEPGEMM
                             and K % 8 == 0
@@ -436,19 +427,13 @@ class TestBatchInvariantOps(CustomTestCase):
                                 torch.bfloat16,
                                 bias,
                             )
-                            self.assertTrue(
-                                torch.equal(
-                                    out.view(torch.uint16), dg_ref.view(torch.uint16)
-                                )
-                            )
+                            self._assert_bf16_bits(out, dg_ref)
 
-            # Edge values: zeros, -0.0, negatives, subnormals, cancellation, strided bias, M=0.
             K, N, stride = 48, 1536, 80
             weight = torch.randn(N, K, dtype=torch.bfloat16, generator=generator)
             bias_buf = torch.randn(2 * N, dtype=torch.bfloat16, generator=generator)
             bias_strided = bias_buf[::2]
             edge_buf = torch.zeros(8, stride, dtype=torch.bfloat16)
-            edge_buf[0, :K] = 0.0
             edge_buf[1, :K] = -0.0
             edge_buf[2, :K] = -3.5
             edge_buf[3, :K] = torch.tensor(1e-39, dtype=torch.bfloat16)
@@ -463,28 +448,18 @@ class TestBatchInvariantOps(CustomTestCase):
             edge_buf[7, :K] = torch.randn(K, dtype=torch.bfloat16, generator=generator)
             edge_a = edge_buf[:, :K]
             out_edge = torch.nn.functional.linear(edge_a, weight, bias_strided)
-            for r in range(8):
-                single = torch.nn.functional.linear(
-                    edge_a[r : r + 1], weight, bias_strided
-                )
-                self.assertTrue(
-                    torch.equal(
-                        out_edge[r : r + 1].view(torch.uint16),
-                        single.view(torch.uint16),
-                    )
-                )
+            self._assert_bf16_bits(
+                out_edge, self._single_rows(edge_a, weight, bias_strided)
+            )
             if fi_supported:
                 fi_edge = batch_invariant_ops._matmul_persistent_flashinfer(
                     edge_a, weight.t(), bias_strided
                 )
-                self.assertTrue(
-                    torch.equal(out_edge.view(torch.uint16), fi_edge.view(torch.uint16))
-                )
+                self._assert_bf16_bits(out_edge, fi_edge)
             empty_out = torch.nn.functional.linear(edge_a[:0], weight, bias_strided)
             self.assertEqual(tuple(empty_out.shape), (0, N))
             self.assertEqual(empty_out.dtype, torch.bfloat16)
 
-            # Single fused kernel launch, zero copy kernels, zero separate bias add.
             bias_contig = bias_strided.contiguous()
             for stride in (80, 82):
                 for m in (1, 2, 4, 8):
@@ -498,8 +473,6 @@ class TestBatchInvariantOps(CustomTestCase):
                     self.assertIn("_matmul_small_k_bf16_kernel", names[0])
 
     def test_small_k_bf16_strided_fallbacks_and_deepgemm_stride_guard(self):
-        """Verify fallback predicates and consistent M=1 vs M>1 strided routing
-        when FlashInfer batch-invariant BF16 GEMM is opted out."""
         if not torch.cuda.is_available() or batch_invariant_ops._is_hip:
             self.skipTest("NVIDIA CUDA required")
 
@@ -508,47 +481,30 @@ class TestBatchInvariantOps(CustomTestCase):
         b_bf16 = torch.randn(1536, 48, dtype=torch.bfloat16, generator=generator).t()
         bias_bf16 = torch.randn(1536, dtype=torch.bfloat16, generator=generator)
 
-        # Fallback predicate checks.
-        self.assertFalse(
-            batch_invariant_ops._can_use_small_k_bf16_triton(
-                a_bf16, b_bf16, torch.bfloat16, None
-            )
-        )
-        self.assertFalse(
-            batch_invariant_ops._can_use_small_k_bf16_triton(
-                a_bf16, b_bf16, torch.float32, bias_bf16
-            )
-        )
-        self.assertFalse(
-            batch_invariant_ops._can_use_small_k_bf16_triton(
-                a_bf16.float(), b_bf16.float(), torch.float32, bias_bf16.float()
-            )
-        )
-        self.assertFalse(
-            batch_invariant_ops._can_use_small_k_bf16_triton(
-                a_bf16, b_bf16, torch.bfloat16, bias_bf16.unsqueeze(0)
-            )
-        )
-        self.assertFalse(
-            batch_invariant_ops._can_use_small_k_bf16_triton(
-                a_bf16, b_bf16, torch.bfloat16, bias_bf16[:1]
-            )
-        )
-        a_large_k = torch.randn(4, 544, dtype=torch.bfloat16, generator=generator)[
-            :, :512
-        ]
-        b_large_k = torch.randn(
-            1536, 512, dtype=torch.bfloat16, generator=generator
-        ).t()
-        self.assertFalse(
-            batch_invariant_ops._can_use_small_k_bf16_triton(
-                a_large_k, b_large_k, torch.bfloat16, bias_bf16
-            )
-        )
+        for a, b, dtype, bias in (
+            (a_bf16, b_bf16, torch.bfloat16, None),
+            (a_bf16, b_bf16, torch.float32, bias_bf16),
+            (a_bf16.float(), b_bf16.float(), torch.float32, bias_bf16.float()),
+            (a_bf16, b_bf16, torch.bfloat16, bias_bf16.unsqueeze(0)),
+            (a_bf16, b_bf16, torch.bfloat16, bias_bf16[:1]),
+            (
+                a_bf16.new_empty(4, 544)[:, :512],
+                b_bf16.new_empty(1536, 512).t(),
+                torch.bfloat16,
+                bias_bf16,
+            ),
+        ):
+            with self.subTest(
+                k=a.shape[1],
+                dtype=dtype,
+                input_dtype=a.dtype,
+                bias=None if bias is None else bias.shape,
+            ):
+                self.assertFalse(
+                    batch_invariant_ops._can_use_small_k_bf16_triton(a, b, dtype, bias)
+                )
 
-        # With FlashInfer BI opted out, strided M=1 and M>1 stay bitwise identical
-        # across both K <= 256 (fused small-K Triton) and K > 256 (persistent Triton),
-        # including non-16B-aligned row strides.
+        # With FlashInfer disabled, both small and large K must stay invariant.
         with (
             envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(False),
             set_batch_invariant_mode(True),
@@ -568,11 +524,7 @@ class TestBatchInvariantOps(CustomTestCase):
                     ref1 = torch.nn.functional.linear(a_s[:1], w_s, bias_s)
                     for m in (2, 4, 8):
                         out_m = torch.nn.functional.linear(a_s[:m], w_s, bias_s)
-                        self.assertTrue(
-                            torch.equal(
-                                out_m[:1].view(torch.uint16), ref1.view(torch.uint16)
-                            )
-                        )
+                        self._assert_bf16_bits(out_m[:1], ref1)
                     if batch_invariant_ops.ENABLE_JIT_DEEPGEMM:
                         dg_ref = batch_invariant_ops._matmul_persistent_deepgemm(
                             a_s.clone(memory_format=torch.contiguous_format),
@@ -580,11 +532,7 @@ class TestBatchInvariantOps(CustomTestCase):
                             torch.bfloat16,
                             bias_s,
                         )
-                        self.assertTrue(
-                            torch.equal(
-                                out_m.view(torch.uint16), dg_ref.view(torch.uint16)
-                            )
-                        )
+                        self._assert_bf16_bits(out_m, dg_ref)
 
     def test_small_matrices(self):
         """Test batch invariance with small matrix sizes"""
