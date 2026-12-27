@@ -3,7 +3,6 @@ from __future__ import annotations
 import gc
 import hashlib
 import logging
-import time
 from collections import defaultdict
 from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Any, Iterable, Optional, Protocol, runtime_checkable
@@ -31,10 +30,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.model_executor.graph_memory_usage import (
-    merge_graph_memory_usage,
-    merge_graph_time_usage,
-)
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.hook_manager import register_forward_hooks
 from sglang.srt.model_executor.runner import (
@@ -189,39 +185,10 @@ def index_attention_layers_by_global_id(
     return indexed_attention, indexed_companions
 
 
-class GraphCapture(msgspec.Struct, frozen=True, kw_only=True):
-    runner: Optional[BaseRunner]
-    memory_phase: str
-    memory_usage_gb: float
-    capture_time: float
-
-    @property
-    def memory_usage(self) -> dict[str, float]:
-        return {self.memory_phase: self.memory_usage_gb}
-
-    @property
-    def time_usage(self) -> dict[str, float]:
-        return {self.memory_phase: self.capture_time}
-
-
 class CudaGraphsCapture(msgspec.Struct, frozen=True, kw_only=True):
     eager_runner: EagerRunner
-    prefill: GraphCapture
-    decode: GraphCapture
-
-    @property
-    def memory_usage(self) -> dict[str, float]:
-        return merge_graph_memory_usage(
-            self.prefill.memory_usage,
-            self.decode.memory_usage,
-        )
-
-    @property
-    def time_usage(self) -> dict[str, float]:
-        return merge_graph_time_usage(
-            self.prefill.time_usage,
-            self.decode.time_usage,
-        )
+    prefill_runner: Optional[BaseRunner]
+    decode_runner: Optional[BaseRunner]
 
 
 class ElasticCudaGraphConfig(msgspec.Struct, frozen=True, kw_only=True):
@@ -416,17 +383,17 @@ def refresh_deep_gemm_layout_memory_budget(
 def recapture_elastic_cuda_graph(
     *,
     model_runner: ModelRunner,
-) -> GraphCapture:
+) -> BaseRunner:
     refresh_deep_gemm_layout_memory_budget(model_runner, joined=True)
     # Warmup may communicate, so every rank repeats it after the rendezvous.
     model_runner._kernel_warmed_up = False
-    capture = capture_decode_graph(model_runner=model_runner)
-    if capture.runner is None:
+    runner = capture_decode_graph(model_runner=model_runner)
+    if runner is None:
         raise RuntimeError(
             "Elastic EP CUDA graph recapture did not create a decode graph runner."
         )
     current_platform.synchronize()
-    return capture
+    return runner
 
 
 def release_decode_cuda_graph(
@@ -516,35 +483,28 @@ def capture_cuda_graphs(
     # cuda-graph capture: prefill before decode, so both coalesce onto the
     # eager buffer allocated above. (capture_prefill_graph routes prefill
     # to the eager runner when the prefill graph is disabled.)
-    prefill = capture_prefill_graph(
+    prefill_runner = capture_prefill_graph(
         model_runner=model_runner, eager_runner=eager_runner
     )
 
-    decode_phase = "draft_decode" if model_runner.is_draft_worker else "decode"
-    decode = GraphCapture(
-        runner=None,
-        memory_phase=decode_phase,
-        memory_usage_gb=0,
-        capture_time=0,
-    )
+    decode_runner: Optional[BaseRunner] = None
     if capture_decode_cuda_graph:
         model_runner.maybe_init_uocr_greedy_graph()
         if current_platform.capabilities.graph_capture:
-            decode = capture_decode_graph(
-                model_runner=model_runner, prefill_runner=prefill.runner
+            decode_runner = capture_decode_graph(
+                model_runner=model_runner, prefill_runner=prefill_runner
             )
     else:
-        decode = GraphCapture(
-            runner=eager_runner,
-            memory_phase=decode_phase,
-            memory_usage_gb=0,
-            capture_time=0,
-        )
+        decode_runner = eager_runner
 
     if finalize:
         finalize_cuda_graph_capture(model_runner)
 
-    return CudaGraphsCapture(eager_runner=eager_runner, prefill=prefill, decode=decode)
+    return CudaGraphsCapture(
+        eager_runner=eager_runner,
+        prefill_runner=prefill_runner,
+        decode_runner=decode_runner,
+    )
 
 
 def finalize_cuda_graph_capture(model_runner: ModelRunner) -> None:
@@ -572,45 +532,33 @@ def capture_prefill_graph(
     model_runner: ModelRunner,
     eager_runner: EagerRunner,
     force_for_draft_worker: bool = False,
-) -> GraphCapture:
-    """Initialize a prefill graph and return its startup resource usage."""
+) -> Optional[BaseRunner]:
+    """Initialize a prefill graph runner and attach its capture usage."""
 
     memory_phase = "draft_prefill" if model_runner.is_draft_worker else "prefill"
     role = "draft" if model_runner.is_draft_worker else "target"
-
-    def result(
-        runner: Optional[BaseRunner],
-        memory_usage_gb: float = 0,
-        capture_time: float = 0,
-    ) -> GraphCapture:
-        return GraphCapture(
-            runner=runner,
-            memory_phase=memory_phase,
-            memory_usage_gb=memory_usage_gb,
-            capture_time=capture_time,
-        )
 
     # CPU prefill graph capture is owned by CPUGraphRunner; keep the shared
     # setup path eager for unsupported CPU configurations.
     if getattr(model_runner, "device", None) == "cpu":
         if not get_flags().capture.enable_torch_compile:
-            return result(None)
+            return None
         if model_runner.is_draft_worker and not force_for_draft_worker:
-            return result(None)
+            return None
         if (
             not hasattr(model_runner, "_uses_cpu_graph_attention_backend")
             or not model_runner._uses_cpu_graph_attention_backend()
         ):
-            return result(None)
+            return None
         if check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED):
-            return result(None)
+            return None
         prefill_backend = get_exec().graph.cuda_graph_config.prefill.backend
         if prefill_backend is not None and prefill_backend != Backend.FULL:
             raise ValueError(
                 f"Unsupported CPU prefill graph backend: {prefill_backend!r}; "
                 "only 'full' is supported on CPU."
             )
-        return result(CPUGraphRunner(model_runner))
+        return CPUGraphRunner(model_runner)
 
     if check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED):
         logger.info(
@@ -622,14 +570,14 @@ def capture_prefill_graph(
         # EagerRunner (its can_run_graph returns False, so _forward_raw's
         # extend branch falls through to the eager path).
         if not model_runner.is_draft_worker:
-            return result(eager_runner)
-        return result(None)
+            return eager_runner
+        return None
 
     # Draft models skip here during __init__; the eagle worker calls
     # this method explicitly (force_for_draft_worker=True) after
     # init_lm_head so graphs capture the final embedding weights.
     if model_runner.is_draft_worker and not force_for_draft_worker:
-        return result(None)
+        return None
 
     if model_runner.is_draft_worker and get_parallel().enable_prefill_cp:
         from sglang.srt.layers.cp.base import is_interleave
@@ -638,7 +586,7 @@ def capture_prefill_graph(
             # EagleWorkerV2 requests capture again with force_for_draft_worker=True
             # after init_lm_head, bypassing the guard above. The interleave adapter
             # supports only target prefill; draft CP must stay eager on that call too.
-            return result(None)
+            return None
 
     # Skip prefill CG for EAGLE target on tc_piecewise when the fixed server
     # capture ceiling is below FULL. EAGLE target prefill requests FULL, so a
@@ -656,7 +604,7 @@ def capture_prefill_graph(
             "Disable prefill CUDA graph for EAGLE target on tc_piecewise "
             "to avoid FP4/MoE decode-replay corruption (#28386)."
         )
-        return result(eager_runner)
+        return eager_runner
 
     if (
         model_runner.lora_manager is not None
@@ -667,7 +615,7 @@ def capture_prefill_graph(
             "configuration does not support it (unsupported LoRA backend, "
             "MoE LoRA without full or breakable capture, or DP attention)."
         )
-        return result(eager_runner)
+        return eager_runner
 
     # Resolve the decoder once. Some VLM wrappers (for example Kimi-VL)
     # expose it as ``language_model`` rather than ``model``.
@@ -677,12 +625,12 @@ def capture_prefill_graph(
         logger.warning(
             "Disable prefill CUDA graph because the model is not a language model"
         )
-        return result(None)
+        return None
 
     # Disable prefill CUDA graph for non capture size
     if not get_exec().graph.cuda_graph_config.prefill.bs:
         logger.warning("Disable prefill CUDA graph because the capture size is not set")
-        return result(None)
+        return None
 
     prefill_config = get_exec().graph.cuda_graph_config.prefill
     prefill_backend = prefill_config.backend
@@ -699,7 +647,7 @@ def capture_prefill_graph(
             "Disable prefill CUDA graph because pipeline parallelism combined "
             "with prefill context parallelism is not validated."
         )
-        return result(eager_runner)
+        return eager_runner
     context_length = model_runner.model_config.context_len
     if prefill_backend == Backend.FULL:
         max_capture_requests = prefill_config.full_prefill_max_req
@@ -743,7 +691,7 @@ def capture_prefill_graph(
             context_length,
             model_runner.req_to_token_pool.size,
         )
-        return result(eager_runner)
+        return eager_runner
 
     # Collect attention layers and moe layers from the model. Keep a VLM
     # wrapper that exposes ``language_model`` unchanged: assigning it to
@@ -767,7 +715,7 @@ def capture_prefill_graph(
             f"Disable {role} prefill CUDA graph because the {role} model does "
             "not have a 'layers' attribute",
         )
-        return result(None)
+        return None
 
     (
         model_runner.attention_layers,
@@ -820,33 +768,32 @@ def capture_prefill_graph(
             logger,
             "Disable prefill CUDA graph because some layers do not apply Standard GQA",
         )
-        return result(None)
+        return None
 
-    tic = time.perf_counter()
-    before_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     capture_name = f"{role} prefill"
-    logger.info(
-        f"Capture {capture_name} CUDA graph begin. "
-        f"backend={prefill_backend}, num_tokens={capture_num_tokens}, "
-        f"avail mem={before_mem:.2f} GB"
-    )
+    with measure_graph_capture(
+        memory_phase, model_runner.device, model_runner.gpu_id
+    ) as capture:
+        logger.info(
+            f"Capture {capture_name} CUDA graph begin. "
+            f"backend={prefill_backend}, num_tokens={capture_num_tokens}, "
+            f"avail mem={capture.before_mem_gb:.2f} GB"
+        )
+        prefill_runner = PrefillCudaGraphRunner(model_runner)
 
-    prefill_runner = PrefillCudaGraphRunner(model_runner)
-
-    after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
-    mem_usage = before_mem - after_mem
-    capture_time = time.perf_counter() - tic
+    prefill_runner.capture_usage = capture.usage
     logger.info(
         f"Capture {capture_name} CUDA graph end. "
-        f"elapsed={capture_time:.2f} s, "
-        f"mem usage={mem_usage:.2f} GB, avail mem={after_mem:.2f} GB."
+        f"elapsed={capture.usage.time_s:.2f} s, "
+        f"mem usage={capture.usage.memory_gb:.2f} GB, "
+        f"avail mem={capture.after_mem_gb:.2f} GB."
     )
-    return result(prefill_runner, mem_usage, capture_time)
+    return prefill_runner
 
 
 def capture_decode_graph(
     *, model_runner: ModelRunner, prefill_runner: Optional[BaseRunner] = None
-) -> GraphCapture:
+) -> Optional[BaseRunner]:
     """Capture device graphs."""
     if get_exec().moe.enable_paged_experts and not model_runner.is_draft_worker:
         from sglang.srt.layers.moe.paged_experts.precopy import install
@@ -860,12 +807,6 @@ def capture_decode_graph(
         memory_phase = "target_verify"
     else:
         memory_phase = "decode"
-    no_capture = GraphCapture(
-        runner=None,
-        memory_phase=memory_phase,
-        memory_usage_gb=0,
-        capture_time=0,
-    )
 
     # A PD prefill server never replays the target-verify graph, and its pool
     # is built without the spec-verify scratch the capture would need.
@@ -874,24 +815,24 @@ def capture_decode_graph(
         and not model_runner.is_draft_worker
         and get_disagg().disaggregation_mode == "prefill"
     ):
-        return no_capture
+        return None
     if not model_runner.is_generation:
         # TODO: Currently, cuda graph only captures decode steps, which only exists for generation models
-        return no_capture
+        return None
 
     if get_model().model_impl.lower() == ModelImpl.MINDSPORE:
-        return no_capture
+        return None
     if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
-        return no_capture
+        return None
 
     if getattr(model_runner, "device", None) == "cpu":
         if not get_flags().capture.enable_torch_compile:
-            return no_capture
+            return None
         if (
             not hasattr(model_runner, "_uses_cpu_graph_attention_backend")
             or not model_runner._uses_cpu_graph_attention_backend()
         ):
-            return no_capture
+            return None
         decode_backend = get_exec().graph.cuda_graph_config.decode.backend
         if decode_backend != Backend.FULL:
             raise ValueError(
@@ -903,15 +844,8 @@ def capture_decode_graph(
             if isinstance(prefill_runner, CPUGraphRunner)
             else CPUGraphRunner(model_runner)
         )
-        return GraphCapture(
-            runner=runner,
-            memory_phase=memory_phase,
-            memory_usage_gb=0,
-            capture_time=0,
-        )
+        return runner
 
-    tic = time.perf_counter()
-    before_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     graph_backend = defaultdict(
         lambda: f"{current_platform.device_name} graph",
         {
@@ -929,42 +863,39 @@ def capture_decode_graph(
         capture_name = f"{role} decode"
         num_tokens_per_req = 1
     decode_backend = get_exec().graph.cuda_graph_config.decode.backend
-    logger.info(
-        f"Capture {capture_name} {graph_backend[model_runner.device]} begin. "
-        f"backend={decode_backend}, num_tokens_per_req={num_tokens_per_req}, "
-        f"avail mem={before_mem:.2f} GB"
-    )
-
-    GraphRunnerCls = current_platform.get_graph_runner_cls()
-    if GraphRunnerCls is None:
-        require_out_of_tree_impl(
-            current_platform,
-            hook="get_graph_runner_cls()",
-            subsystem="CUDA graph runner",
+    with measure_graph_capture(
+        memory_phase, model_runner.device, model_runner.gpu_id
+    ) as capture:
+        logger.info(
+            f"Capture {capture_name} {graph_backend[model_runner.device]} begin. "
+            f"backend={decode_backend}, num_tokens_per_req={num_tokens_per_req}, "
+            f"avail mem={capture.before_mem_gb:.2f} GB"
         )
-        graph_runners = defaultdict(
-            model_runner._decode_cuda_graph_runner_cls,
-            {
-                "xpu": XPUGraphRunner,
-            },
-        )
-        GraphRunnerCls = graph_runners[model_runner.device]
-    runner = GraphRunnerCls(model_runner)
 
-    after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
-    memory_usage_gb = before_mem - after_mem
-    capture_time = time.perf_counter() - tic
+        GraphRunnerCls = current_platform.get_graph_runner_cls()
+        if GraphRunnerCls is None:
+            require_out_of_tree_impl(
+                current_platform,
+                hook="get_graph_runner_cls()",
+                subsystem="CUDA graph runner",
+            )
+            graph_runners = defaultdict(
+                model_runner._decode_cuda_graph_runner_cls,
+                {
+                    "xpu": XPUGraphRunner,
+                },
+            )
+            GraphRunnerCls = graph_runners[model_runner.device]
+        runner = GraphRunnerCls(model_runner)
+
+    runner.capture_usage = capture.usage
     # The runner owns the bucket list: a dp-local draft aligns by its local
     # batch, which a global re-derivation here would reject as empty.
     logger.info(
         f"Capture {capture_name} {graph_backend[model_runner.device]} end. "
         f"bs={runner.capture_bs}, "
-        f"elapsed={capture_time:.2f} s, "
-        f"mem usage={memory_usage_gb:.2f} GB, avail mem={after_mem:.2f} GB."
+        f"elapsed={capture.usage.time_s:.2f} s, "
+        f"mem usage={capture.usage.memory_gb:.2f} GB, "
+        f"avail mem={capture.after_mem_gb:.2f} GB."
     )
-    return GraphCapture(
-        runner=runner,
-        memory_phase=memory_phase,
-        memory_usage_gb=memory_usage_gb,
-        capture_time=capture_time,
-    )
+    return runner
