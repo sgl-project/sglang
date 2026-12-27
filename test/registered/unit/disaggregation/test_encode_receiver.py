@@ -6,6 +6,7 @@ import gc
 import threading
 import time
 import unittest
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -47,6 +48,10 @@ class TestWaitingRequestTimeout(CustomTestCase):
         receiver.tp_group = SimpleNamespace(cpu_group=None)
         receiver._drain_scheduler_embeddings = Mock()
         receiver.create_req = Mock()
+        retire_unadmitted = Mock()
+        receiver.scheduler = SimpleNamespace(
+            request_retirer=SimpleNamespace(retire_unadmitted=retire_unadmitted)
+        )
         waiting_req = SimpleNamespace(
             rid="r",
             recv_req=SimpleNamespace(rid="r"),
@@ -63,10 +68,10 @@ class TestWaitingRequestTimeout(CustomTestCase):
         receiver.waiting_list = [waiting_req]
 
         with patch("torch.distributed.all_reduce"):
-            new_recv_reqs, abort_reqs = receiver._process_waiting_requests([], None)
+            new_recv_reqs = receiver._process_waiting_requests([], None)
 
         self.assertEqual(new_recv_reqs, [waiting_req.recv_req])
-        self.assertEqual(abort_reqs, [])
+        retire_unadmitted.assert_not_called()
         waiting_req.release_resources.assert_not_called()
 
     def test_an_abort_in_the_completion_tick_stops_the_waiting_request(self):
@@ -80,12 +85,15 @@ class TestWaitingRequestTimeout(CustomTestCase):
         abort = AbortReq(rid="r")
 
         with patch("torch.distributed.all_reduce"):
-            new_recv_reqs, abort_reqs = receiver._process_waiting_requests(
-                [abort], None
-            )
+            new_recv_reqs = receiver._process_waiting_requests([abort], None)
 
         self.assertEqual(new_recv_reqs, [abort])
-        self.assertEqual(abort_reqs, [(waiting_req.recv_req, "Aborted by user", 400)])
+        self.assertEqual(len(receiver.aborted), 1)
+        self.assertIs(receiver.aborted[0].recv_req, waiting_req.recv_req)
+        self.assertEqual(receiver.aborted[0].finished_reason.message, "Aborted by user")
+        self.assertEqual(
+            receiver.aborted[0].finished_reason.status_code, HTTPStatus.BAD_REQUEST
+        )
         self.assertEqual(receiver.waiting_list, [])
         self.assertEqual(receiver.waiting_by_rid, {})
 
@@ -111,13 +119,18 @@ class TestWaitingRequestTimeout(CustomTestCase):
         abort = AbortReq(rid="r")
 
         with patch("torch.distributed.all_reduce"):
-            new_recv_reqs, abort_reqs = receiver._process_waiting_requests(
+            new_recv_reqs = receiver._process_waiting_requests(
                 [recv_req, abort], waiting_cls
             )
 
         self.assertEqual(len(started), 1)
         self.assertEqual(new_recv_reqs, [abort])
-        self.assertEqual(abort_reqs, [(recv_req, "Aborted by user", 400)])
+        self.assertEqual(len(receiver.aborted), 1)
+        self.assertIs(receiver.aborted[0].recv_req, recv_req)
+        self.assertEqual(receiver.aborted[0].finished_reason.message, "Aborted by user")
+        self.assertEqual(
+            receiver.aborted[0].finished_reason.status_code, HTTPStatus.BAD_REQUEST
+        )
         self.assertEqual(receiver.waiting_list, [])
         self.assertEqual(receiver.waiting_by_rid, {})
 
@@ -143,7 +156,7 @@ class TestWaitingRequestTimeout(CustomTestCase):
         abort = AbortReq(abort_all=True)
 
         with patch("torch.distributed.all_reduce"):
-            new_recv_reqs, abort_reqs = receiver._process_waiting_requests(
+            new_recv_reqs = receiver._process_waiting_requests(
                 [abort, recv_req], waiting_cls
             )
         scheduler = SimpleNamespace(
@@ -155,7 +168,7 @@ class TestWaitingRequestTimeout(CustomTestCase):
             Scheduler.abort_request(scheduler, req)
 
         self.assertEqual(new_recv_reqs, [abort])
-        self.assertEqual(abort_reqs, [])
+        self.assertEqual(receiver.aborted, [])
         self.assertEqual(len(receiver.waiting_list), 1)
         self.assertEqual(
             receiver.waiting_list[0].status, WaitingMMRequestStatus.PENDING
@@ -168,7 +181,19 @@ def _abort_test_receiver():
     receiver.tp_size = 1
     receiver.tp_group = SimpleNamespace(cpu_group=None)
     receiver._drain_scheduler_embeddings = Mock()
-    receiver.create_req = lambda recv_req: recv_req
+    receiver.aborted = []
+
+    def create_req(recv_req):
+        req = SimpleNamespace(
+            recv_req=recv_req, return_logprob=False, finished_reason=None
+        )
+        req.finish_outside_step = lambda reason: setattr(req, "finished_reason", reason)
+        return req
+
+    receiver.create_req = create_req
+    receiver.scheduler = SimpleNamespace(
+        request_retirer=SimpleNamespace(retire_unadmitted=receiver.aborted.append)
+    )
     return receiver
 
 

@@ -184,7 +184,8 @@ def prepare_hicache_staging(
                 )
 
     runner = tp_worker.model_runner
-    prepare(runner.token_to_kv_pool, runner.mtp_draft_device_pools)
+    packed_drafts = () if draft_plan is None else draft_plan.packed_device_pools
+    prepare(runner.token_to_kv_pool, packed_drafts)
     if draft_plan is not None and draft_plan.mode == HiCacheDraftMode.SIDECAR:
         for pool in draft_plan.device_pools:
             # A hybrid draft gets one sidecar per component: SWA, plus FULL
@@ -289,17 +290,10 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
             if tp_worker.is_hybrid_swa
             else None
         )
-        draft_pools = tp_worker.model_runner.mtp_draft_device_pools
-        unified_draft_host_pool_supported = (
-            not memory.enable_unified_memory
-            or not draft_pools
-            or tp_worker.model_runner.spec_algorithm.is_dspark()
-        )
         # Host-pool retraction has no recurrent-state sidecar, so a model with
         # recurrent state stays on cpu_tensor.
         supports_host_pool = (
-            unified_draft_host_pool_supported
-            and not unified_hybrid_swa
+            not unified_hybrid_swa
             and not uses_ssm_state(tp_worker.model_runner.model_config)
             and (
                 isinstance(kv_cache, MHATokenToKVPool)
@@ -355,6 +349,31 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
     source = "kv_cache_builder.decode_retraction"
     get_context().override(source, **fields)
     return backend
+
+
+def register_cpu_retraction_draft_pools(
+    *, allocator, draft_runners, exclude_pools: tuple[object, ...] = ()
+) -> None:
+    from sglang.srt.mem_cache.common import retraction_needs_rebootstrap
+
+    disagg = get_disagg()
+    # Only PD decode with cpu_tensor backup copies KV to CPU; a rebootstrap
+    # pool recomputes it instead.
+    if not (
+        disagg.disaggregation_mode == "decode"
+        and disagg.disaggregation_decode_retraction_backup == "cpu_tensor"
+        and not get_memory().enable_unified_memory
+        and not retraction_needs_rebootstrap(allocator)
+    ):
+        return
+    excluded = {id(pool) for pool in exclude_pools}
+    draft_pools = tuple(
+        runner.token_to_kv_pool
+        for runner in draft_runners
+        if runner.owns_kv_pool and id(runner.token_to_kv_pool) not in excluded
+    )
+    if draft_pools:
+        allocator.register_cpu_retraction_draft_pools(draft_pools)
 
 
 def swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool) -> bool:
@@ -489,7 +508,12 @@ def build_kv_cache(
     kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).bind_window_retention(
         sliding_window_size, draft_window_reaches
     )
-    mtp_draft_device_pools = tp_worker.model_runner.mtp_draft_device_pools
+    mtp_draft_device_pools = (
+        () if hicache_draft_plan is None else hicache_draft_plan.packed_device_pools
+    )
+    mtp_draft_mamba_pools = (
+        () if hicache_draft_plan is None else hicache_draft_plan.mamba_pools
+    )
     swa_gates_prefix_match = swa_gates_tree_prefix_match(
         token_to_kv_pool_allocator, token_to_kv_pool
     )
@@ -559,7 +583,7 @@ def build_kv_cache(
         sliding_window_size=sliding_window_size,
         swa_gates_prefix_match=swa_gates_prefix_match,
         mtp_draft_device_pools=mtp_draft_device_pools,
-        mtp_draft_mamba_pools=tp_worker.model_runner.mtp_draft_mamba_pools,
+        mtp_draft_mamba_pools=mtp_draft_mamba_pools,
         sidecar_draft_device_pools=(
             hicache_draft_plan.device_pools
             if hicache_draft_plan is not None
