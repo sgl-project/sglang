@@ -40,6 +40,7 @@ from typing import (
     Union,
 )
 
+from sglang.srt.fault_tolerance.utils import is_fault_tolerance_enabled
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -197,6 +198,7 @@ from sglang.srt.managers.io_struct import (
     ExpertDistributionReq,
     ExpertDistributionReqOutput,
     ExpertDistributionReqType,
+    FaultToleranceCommandReqInput,
     FinishReasonDict,
     FlushCacheReqInput,
     FreezeGCReq,
@@ -400,6 +402,7 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
     RPC_METHODS,
     SchedulerWeightUpdaterManager,
 )
+from sglang.srt.managers.scheduler_ft_mixin import SchedulerFaultToleranceMixin
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.utils import (
@@ -616,6 +619,7 @@ class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
     SchedulerPPMixin,
+    SchedulerFaultToleranceMixin,
     SchedulerDllmMixin,
     SchedulerMlxOverlapMixin,
 ):
@@ -1668,6 +1672,7 @@ class Scheduler(
 
     def init_pause_state(self):
         self.pause_state = PauseState()
+        self.init_fault_tolerance()
 
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
@@ -2401,6 +2406,7 @@ class Scheduler(
                 (UnloadLoRAAdapterReqInput, self.unload_lora_adapter),
                 (PauseGenerationReqInput, self.pause_generation),
                 (ContinueGenerationReqInput, self.continue_generation),
+                (FaultToleranceCommandReqInput, self.handle_fault_tolerance_command),
                 (ConfigureLoggingReq, self.configure_logging),
                 (ScaleElasticEPReqInput, self.handle_scale_elastic_ep),
                 (DumperControlReqInput, self.handle_dumper_control),
@@ -2513,7 +2519,10 @@ class Scheduler(
         freeze_env_reads()
         with self.device_module.StreamContext(self.schedule_stream):
             self.metrics_reporter.start_scheduler_time_accounting()
-            dispatch_event_loop(self)
+            if is_fault_tolerance_enabled():
+                self._run_event_loop_fault_tolerance(dispatch_event_loop)
+            else:
+                dispatch_event_loop(self)
 
     def _next_copy_done_event(self):
         events = self._copy_done_events
@@ -2561,6 +2570,7 @@ class Scheduler(
             # Receive requests
             self.ingest_requests()
             if self.pause_state.paused:
+                self._check_ft_pause_deadline()
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
@@ -2610,6 +2620,7 @@ class Scheduler(
             # Receive requests
             self.ingest_requests()
             if self.pause_state.paused:
+                self._check_ft_pause_deadline()
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
@@ -3488,6 +3499,7 @@ class Scheduler(
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
+            **self._ft_pause_vote_callbacks(),
             **self.gc_controller.full_gc_vote_callbacks(),
             **self.profiler_manager.dp_decode_hold_callbacks(),
             **self._dp_drain_column_callbacks(),
@@ -8358,6 +8370,8 @@ class Scheduler(
         self.kv_events_publisher.publish_kv_events()
 
     def continue_generation(self, recv_req: ContinueGenerationReqInput):
+        if self._ft_pause_deadline is not None:
+            return
         if recv_req.torch_empty_cache:
             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
             current_platform.empty_cache()

@@ -133,6 +133,7 @@ from sglang.srt.managers.io_struct import (
     ElasticScaleUpdateReq,
     EmbeddingReqInput,
     EncoderDispatchErrorReq,
+    FaultToleranceWatchdogHeartbeatOutput,
     FreezeGCReq,
     GenerateReqInput,
     HealthCheckOutput,
@@ -178,6 +179,9 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.scheduler_input_blocker import input_blocker_guard_region
 from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
+from sglang.srt.managers.tokenizer_manager_ft_mixin import (
+    TokenizerManagerFaultToleranceMixin,
+)
 from sglang.srt.managers.tokenizer_manager_score_mixin import TokenizerManagerScoreMixin
 from sglang.srt.managers.utils import (
     compute_num_reserved_tokens,
@@ -803,7 +807,11 @@ _DUMP_WRITER = concurrent.futures.ThreadPoolExecutor(
 )
 
 
-class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+class TokenizerManager(
+    TokenizerControlMixin,
+    TokenizerManagerScoreMixin,
+    TokenizerManagerFaultToleranceMixin,
+):
     """TokenizerManager is a process that tokenizes the text."""
 
     tokenized_generate_req_type = TokenizedGenerateReqInput
@@ -925,6 +933,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Init running status
         self.init_running_status()
+
+        # Init fault tolerance state. Disabled FT keeps this as None.
+        self.init_fault_tolerance()
 
         # Init logging and dumping
         self.init_request_logging_and_dumping()
@@ -1411,6 +1422,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 (PauseContinueBroadcastReq, self._handle_pause_continue_broadcast),
             ]
         )
+        if self.fault_tolerance is not None:
+            self._result_dispatcher += self.fault_tolerance.init_request_dispatcher()
         self.init_communicators()
 
         self.sampling_params_class = SamplingParams
@@ -1467,7 +1480,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "disaggregation; send n separate requests instead."
             )
 
-        self._validate_routed_dp_rank(obj)
+        self._validate_request_routing(obj)
 
         self._init_req_state(obj, request)
         request_states = {
@@ -1498,7 +1511,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             await self._await_elastic_shrink_gate(obj)
             # Again: a shrink may have narrowed the width while this request waited.
-            self._validate_routed_dp_rank(obj)
+            self._validate_request_routing(obj)
 
             async with self.model_update_lock.reader_lock:
                 await self._validate_and_resolve_lora(obj)
@@ -3627,6 +3640,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             tokenized_obj.mm_inputs for tokenized_obj in tokenized_objs
         )
 
+    def _validate_request_routing(self, obj) -> None:
+        self._validate_routed_dp_rank(obj)
+        if self.fault_tolerance is not None:
+            self._validate_ft_admission(obj)
+
     def _validate_routed_dp_rank(self, obj) -> None:
         """Check an explicit DP pin against the width that is live right now."""
         if not isinstance(obj, GenerateReqInput) or obj.routed_dp_rank is None:
@@ -4492,6 +4510,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await asyncio.sleep(1.0)
 
     async def continue_generation(self, obj: ContinueGenerationReqInput):
+        ft = self.fault_tolerance
+        if ft is not None and ft.is_paused_or_recovering():
+            raise fastapi.HTTPException(
+                status_code=409, detail="Fault tolerance recovery is required."
+            )
         await self._refuse_continue_during_checkpoint()
         if self.tokenizer_ipc_name is not None:
             await self._pause_continue_through_router(obj)
@@ -4664,6 +4687,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self, obj: UpdateWeightFromDiskReqInput
     ) -> Tuple[bool, str]:
         expected_workers = self.elastic_worker_count
+        if self.fault_tolerance is not None:
+            expected_workers = len(self.fault_tolerance.routed_dp_ranks())
         self.model_update_expected_workers = expected_workers
         self.model_update_tmp = []
         self.model_update_result = asyncio.Future()
@@ -4778,6 +4803,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 (BatchStrOutput, BatchEmbeddingOutput, BatchTokenIDOutput),
             ):
                 await self._handle_batch_output(recv_obj)
+            elif isinstance(recv_obj, FaultToleranceWatchdogHeartbeatOutput):
+                # Watchdog reachability does not indicate inference progress.
+                self.fault_tolerance.state.observe_watchdog_heartbeat(
+                    recv_obj.first_global_rank, recv_obj.dp_ranks
+                )
+                continue
             else:
                 self._result_dispatcher(recv_obj)
             self.last_receive_tstamp = real_time()
@@ -6054,7 +6085,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         state.event.set()
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
-        self._dispatch_to_scheduler(ranks)
+        if self.fault_tolerance is not None:
+            self.fault_tolerance.observe_active_ranks(ranks)
+        else:
+            self._dispatch_to_scheduler(ranks)
 
     def forward_elastic_scale_update(self, msg: ElasticScaleUpdateReq):
         if not msg.success:
@@ -6094,6 +6128,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._open_elastic_shrink_gate()
             return
 
+        if self.fault_tolerance is not None:
+            self.fault_tolerance.observe_elastic_scale(msg)
         self._dispatch_to_scheduler(msg)
         self.elastic_worker_count = physical_ep_size_to_dp_size(
             msg.effective_ep_size, self.attn_replica_size

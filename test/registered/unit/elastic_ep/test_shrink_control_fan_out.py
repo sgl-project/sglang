@@ -19,12 +19,9 @@ LAUNCH_WORKERS = 4
 SURVIVORS = 2
 
 
-class _Tokenizer:
+class _Tokenizer(mixin.TokenizerControlMixin):
     _close_elastic_shrink_gate = TokenizerManager._close_elastic_shrink_gate
     _open_elastic_shrink_gate = TokenizerManager._open_elastic_shrink_gate
-    update_control_communicator_fan_out = (
-        TokenizerManager.update_control_communicator_fan_out
-    )
 
     def __init__(self):
         self.elastic_worker_count = LAUNCH_WORKERS

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-from typing import Callable, Generic, List, Optional, TypeVar
+from typing import Callable, Collection, Generic, List, Optional, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +39,7 @@ class FanOutCommunicator(Generic[T]):
         # DP rank of each reply, None when the sender did not stamp one.
         self._result_senders: Optional[List[Optional[int]]] = None
         self._result_fan_out: Optional[int] = None
-        # Replies from DP ranks at or above this are from retired ranks.
-        self._live_senders: Optional[int] = None
+        self._live_senders: Optional[Collection[int]] = None
         self._queueing_lock = asyncio.Lock()
 
         assert mode in ["queueing", "watching"]
@@ -103,7 +102,7 @@ class FanOutCommunicator(Generic[T]):
         else:
             return await self.watching_call(obj)
 
-    def set_fan_out(self, fan_out: int, live_senders: Optional[int] = None):
+    def set_fan_out(self, fan_out: int, live_senders: Optional[Collection[int]] = None):
         # Shrink mid-call: lower in-flight expected replies (retirees already exited).
         self._fan_out = fan_out
         self._live_senders = live_senders
@@ -114,7 +113,7 @@ class FanOutCommunicator(Generic[T]):
                 kept = [
                     (value, sender)
                     for value, sender in zip(self._result_values, self._result_senders)
-                    if sender is None or sender < live_senders
+                    if sender is None or sender in live_senders
                 ]
                 self._result_values[:] = [value for value, _ in kept]
                 self._result_senders[:] = [sender for _, sender in kept]
@@ -135,7 +134,7 @@ class FanOutCommunicator(Generic[T]):
         if (
             sender is not None
             and self._live_senders is not None
-            and sender >= self._live_senders
+            and sender not in self._live_senders
         ):
             logger.debug("Dropping a reply from retired DP rank %d", sender)
             return

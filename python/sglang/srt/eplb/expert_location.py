@@ -162,6 +162,7 @@ class ExpertLocationMetadata:
         model_config: ModelConfig,
         physical_to_logical_map,
         moe_ep_rank: int = None,
+        inactive_ranks: tuple[int, ...] = (),
     ):
         if not isinstance(physical_to_logical_map, torch.Tensor):
             physical_to_logical_map = torch.tensor(physical_to_logical_map)
@@ -187,6 +188,7 @@ class ExpertLocationMetadata:
             num_logical_experts=model_config_for_expert_location.num_logical_experts,
             ep_size=common["ep_size"],
             moe_ep_rank=moe_ep_rank,
+            inactive_ranks=inactive_ranks,
         )
 
         return ExpertLocationMetadata._init_raw(
@@ -665,11 +667,13 @@ def _compute_logical_to_all_physical_map(
     num_logical_experts: int,
     ep_size: int,
     moe_ep_rank: int,
+    inactive_ranks: tuple[int, ...] = (),
 ):
 
     # This is rarely called, so we use for loops for maximum clarity
 
     num_layers, num_physical_experts = physical_to_logical_map.shape
+    num_local_gpu_physical_experts = num_physical_experts // ep_size
 
     logical_to_all_physical_map = [
         [[] for _ in range(num_logical_experts)] for _ in range(num_layers)
@@ -678,6 +682,13 @@ def _compute_logical_to_all_physical_map(
     # Find out the candidate physical experts for each logical expert on each layer
     for layer_id in range(num_layers):
         for physical_expert_id in range(num_physical_experts):
+            # Inactive slots are zero-filled, but do not host logical expert 0.
+            if (
+                inactive_ranks
+                and physical_expert_id // num_local_gpu_physical_experts
+                in inactive_ranks
+            ):
+                continue
             logical_expert_id = physical_to_logical_map[
                 layer_id, physical_expert_id
             ].item()
@@ -695,7 +706,6 @@ def _compute_logical_to_all_physical_map(
     # collapse is per-rank, and the full candidate list is what lets the dispatch
     # spread a hot expert over its replicas. See ExpertLocationDispatchInfo.
     if moe_ep_rank is not None and get_exec().moe.moe_a2a_backend != "none":
-        num_local_gpu_physical_experts = num_physical_experts // ep_size
         prefer_same_node = _prefer_same_node_experts()
         num_gpus_per_node = (
             get_parallel().ep_size // get_parallel().nnodes

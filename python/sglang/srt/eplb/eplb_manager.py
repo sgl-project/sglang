@@ -404,6 +404,7 @@ class EPLBManager:
             self._model_config,
             physical_to_logical_map,
             moe_ep_rank=self._elastic_global_rank(),
+            inactive_ranks=ElasticEPStateManager.get_inactive_ranks(),
         )
 
     def _elastic_global_rank(self) -> int:

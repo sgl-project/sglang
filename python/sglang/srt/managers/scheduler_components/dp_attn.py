@@ -144,6 +144,15 @@ def _resolve_elastic_world_num_dp_ranks(
             f"local_forward_mode={local_forward_mode}"
         )
     if effective_ep_size > world_size:
+        # FT keeps the graph layout when WORLD drops an already masked suffix.
+        state = ElasticEPStateManager.instance()
+        if (
+            get_exec().features.enable_fault_tolerance
+            and state.has_scaled
+            and not ElasticEPStateManager.is_scale_pending()
+            and not state.active_ranks_cpu[world_size:effective_ep_size].any()
+        ):
+            return live_num_dp_ranks
         raise RuntimeError(
             "[Elastic EP] WORLD MLP sync EP size exceeds WORLD size: "
             f"rank={torch.distributed.get_rank(group)} "

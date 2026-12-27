@@ -928,6 +928,13 @@ class PortArgs:
     instance_id: str = ""
 
     @staticmethod
+    def dp_attention_port_base(dist_init_port: int, num_derived_ports: int) -> int:
+        """Use the same primary port range on the launcher and its joiners."""
+        if dist_init_port + num_derived_ports > 65535:
+            return dist_init_port - num_derived_ports - 1
+        return dist_init_port + 1
+
+    @staticmethod
     def init_new(
         server_args: ServerArgs,
         dp_rank: int | None = None,
@@ -1010,10 +1017,10 @@ class PortArgs:
                 port_base = server_args.port + ZMQ_TCP_PORT_DELTA
                 if port_base + NUM_DERIVED_PORTS > 65535:
                     port_base = server_args.port - ZMQ_TCP_PORT_DELTA
-            elif dist_init_port + NUM_DERIVED_PORTS > 65535:
-                port_base = dist_init_port - NUM_DERIVED_PORTS - 1
             else:
-                port_base = dist_init_port + 1
+                port_base = PortArgs.dp_attention_port_base(
+                    dist_init_port, NUM_DERIVED_PORTS
+                )
 
             detokenizer_port = port_base + 1
             # port_base + 2 is unused; the slot stays so the ports below keep their offsets.
