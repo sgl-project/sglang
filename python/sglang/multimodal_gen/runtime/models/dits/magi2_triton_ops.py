@@ -502,6 +502,20 @@ if _HAS_TRITON:
         )
 
 
+def _select_modality(
+    ids: torch.Tensor | None, has_mod: bool, n_tokens: int
+) -> tuple[torch.Tensor | None, bool, int] | None:
+    if not has_mod:
+        return None, False, 0
+    if ids is None or not ids.is_cuda:
+        return None
+    if ids.numel() == 1:
+        return None, True, int(ids.item())
+    if ids.shape[0] != n_tokens:
+        return None
+    return ids.contiguous(), False, 0
+
+
 def fused_modality_rmsnorm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -521,20 +535,11 @@ def fused_modality_rmsnorm(
     if n_rows == 0:
         return None
     has_mod = num_modality > 1
-    single_mod = False
-    single_mod_id = 0
-    rows_per_token = 1
-    if has_mod:
-        if modality_ids is None or not modality_ids.is_cuda:
-            return None
-        if modality_ids.numel() == 1:
-            single_mod = True
-            single_mod_id = int(modality_ids.item())
-        else:
-            if modality_ids.shape[0] != x.shape[0]:
-                return None
-            rows_per_token = n_rows // x.shape[0]
-            modality_ids = modality_ids.contiguous()
+    selection = _select_modality(modality_ids, has_mod, x.shape[0])
+    if selection is None:
+        return None
+    modality_ids, single_mod, single_mod_id = selection
+    rows_per_token = n_rows // x.shape[0] if has_mod and not single_mod else 1
     out = torch.empty(x.shape, device=x.device, dtype=dtype)
     block_c = min(4096, triton.next_power_of_2(width))
     num_warps = 8 if block_c >= 2048 else 4
@@ -583,18 +588,10 @@ def fused_mhc_norm_project(
     n_tokens = streams.shape[0]
     width = streams.shape[1] * streams.shape[2]
     has_mod = num_modality > 1
-    single_mod = False
-    single_mod_id = 0
-    if has_mod:
-        if modality_ids is None or not modality_ids.is_cuda:
-            return None
-        if modality_ids.numel() == 1:
-            single_mod = True
-            single_mod_id = int(modality_ids.item())
-        else:
-            if modality_ids.shape[0] != n_tokens:
-                return None
-            modality_ids = modality_ids.contiguous()
+    selection = _select_modality(modality_ids, has_mod, n_tokens)
+    if selection is None:
+        return None
+    modality_ids, single_mod, single_mod_id = selection
     fused = torch.empty((n_tokens, out_dim), device=streams.device, dtype=torch.float32)
     out_pad = triton.next_power_of_2(out_dim)
     block_t = 128
@@ -742,18 +739,10 @@ def fused_qkv_qk_norm_partial_rope(
         return None
     n_tokens = qkv.shape[0]
     has_mod = num_modality > 1
-    single_mod = False
-    single_mod_id = 0
-    if has_mod:
-        if modality_ids is None or not modality_ids.is_cuda:
-            return None
-        if modality_ids.numel() == 1:
-            single_mod = True
-            single_mod_id = int(modality_ids.item())
-        else:
-            if modality_ids.shape[0] != n_tokens:
-                return None
-            modality_ids = modality_ids.contiguous()
+    selection = _select_modality(modality_ids, has_mod, n_tokens)
+    if selection is None:
+        return None
+    modality_ids, single_mod, single_mod_id = selection
     rope_c = rope if rope.stride(-1) == 1 else rope.contiguous()
     q_out = torch.empty(
         (n_tokens, num_heads, head_dim), device=qkv.device, dtype=qkv.dtype
