@@ -142,12 +142,12 @@ class TestFp8DraftLmHead(CustomTestCase):
 
     def test_refresh_is_a_no_op_for_other_draft_workers(self):
         from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import (
-            FrozenKVMTPDraftWorker,
+            FrozenKVMTPWorkerV2,
         )
         from sglang.srt.speculative.standalone_worker_v2 import StandaloneDraftWorker
 
         self.assertFalse(StandaloneDraftWorker.draft_lm_head_fp8)
-        FrozenKVMTPDraftWorker.refresh_weight_copies(SimpleNamespace())
+        FrozenKVMTPWorkerV2.refresh_weight_copies(SimpleNamespace())
         eagle_worker_v2.EAGLEWorkerV2.refresh_weight_copies(
             SimpleNamespace(_draft_worker=None)
         )
