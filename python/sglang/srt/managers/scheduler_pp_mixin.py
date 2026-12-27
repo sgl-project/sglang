@@ -24,8 +24,12 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.distributed.pp_copy_engine import (
+    PPCopyEngineBuffers,
     PPCopyEngineTransport,
-    create_pp_copy_engine_transport,
+    agree_on_copy_engine,
+    allocate_pp_copy_engine_buffers,
+    copy_engine_refusal,
+    proxy_message_bytes,
 )
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
@@ -58,7 +62,13 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_schedule,
+    get_spec,
+)
 from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
@@ -218,8 +228,10 @@ class SchedulerPPMixin:
     disagg_metadata_buffers: Optional[MetadataBuffers] = None
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
-    # --pp-transport-backend copy_engine (`_pp_init_copy_engine`): the transport, and
-    # the staging-done event of the proxy message sent since the last commit.
+    # The copy-engine PP transport, when chosen: its staging (made before KV sizing),
+    # the transport over it (kept across loop re-entry), and the staging-done event
+    # of the proxy message sent since the last commit.
+    pp_copy_engine_buffers: Optional[PPCopyEngineBuffers] = None
     pp_copy_engine: Optional[PPCopyEngineTransport] = None
     _pp_copy_engine_proxy_staged: Optional[torch.Event] = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -1325,39 +1337,97 @@ class SchedulerPPMixin:
         event.record(self.pp_comm_stream)
         return event
 
-    def _pp_init_copy_engine(self: Scheduler) -> None:
-        """Set up the copy-engine PP transport when it is selected; collective over
-        the PP group, so every rank must take the same branch."""
-        self.pp_copy_engine = None
-        self._pp_copy_engine_proxy_staged = None
+    def maybe_init_pp_copy_engine_buffers(self: Scheduler) -> None:
+        """Choose the PP transport and allocate the copy engine's staging, before KV
+        sizing measures free memory; collective over the PP group."""
         parallel = get_parallel()
-        if parallel.pp_transport_backend != "copy_engine":
+        if parallel.pp_size == 1:
             return
-        on_cuda = is_cuda() and str(self.device).startswith("cuda")
-        if not on_cuda or parallel.attn_tp_size > 1:
-            # A message is sliced and all-gathered over attention TP on the NCCL path.
-            logger.warning(
-                "--pp-transport-backend copy_engine needs CUDA and attention TP "
-                "size 1; using nccl"
+        model_runner = self.tp_worker.model_runner
+        backend = parallel.pp_transport_backend
+        disaggregation_mode = get_disagg().disaggregation_mode
+        refusal = copy_engine_refusal(
+            backend=backend,
+            disaggregation_mode=disaggregation_mode,
+            on_cuda=is_cuda() and str(model_runner.device).startswith("cuda"),
+            attn_tp_size=parallel.attn_tp_size,
+        )
+        if refusal is None:
+            refusal, slot_bytes = agree_on_copy_engine(
+                cpu_group=parallel.pp_group.cpu_group,
+                device=torch.device(model_runner.device, model_runner.gpu_id),
+                slot_bytes=self._pp_copy_engine_slot_bytes(model_runner),
             )
-            return
-        self.pp_copy_engine = create_pp_copy_engine_transport(
-            group=self.pp_group.device_group,
-            rank=self.pp_group.rank_in_group,
-            world_size=self.pp_group.world_size,
-            slot_bytes=parallel.pp_copy_engine_slot_mb << 20,
-            device=self.device,
-            device_module=self.device_module,
-            avoid_streams=tuple(
-                stream
-                for stream in (
-                    self.schedule_stream,
-                    self.forward_stream,
-                    self.copy_stream,
-                    self.pp_comm_stream,
-                )
-                if stream is not None
+        if refusal is None:
+            self.pp_copy_engine_buffers = allocate_pp_copy_engine_buffers(
+                group=parallel.pp_group.device_group,
+                rank=parallel.pp_group.rank_in_group,
+                world_size=parallel.pp_group.world_size,
+                slot_bytes=slot_bytes,
+                device=model_runner.device,
+            )
+            logger.info(
+                "PP transport: copy_engine, %d staging slots of %.1f MiB",
+                self.pp_copy_engine_buffers.num_slots,
+                slot_bytes / (1 << 20),
+            )
+        elif backend == "copy_engine":
+            logger.warning(
+                "--pp-transport-backend copy_engine cannot run (%s); using nccl",
+                refusal,
+            )
+        elif backend == "auto" and disaggregation_mode == "prefill":
+            logger.info("PP transport: nccl (%s)", refusal)
+        else:
+            logger.info("PP transport: nccl")
+
+    def _pp_copy_engine_slot_bytes(self: Scheduler, model_runner) -> int:
+        """Bytes of the largest proxy this stage receives: one prefill forward of
+        the chunk size, or of the prefill token budget without chunking."""
+        chunk = get_schedule().chunked_prefill_size
+        num_tokens = (
+            chunk
+            if chunk is not None and chunk > 0
+            else get_schedule().max_prefill_tokens
+        )
+        return proxy_message_bytes(
+            num_tokens=num_tokens,
+            hidden_size=model_runner.model_config.hidden_size,
+            dtype=model_runner.dtype,
+            hc_hidden_size=model_runner.model_config.hc_hidden_size,
+            pp_proxy_topk_size=model_runner.get_pp_proxy_topk_size(),
+            pp_proxy_residual_num_blocks=(
+                model_runner.get_pp_proxy_residual_num_blocks()
             ),
+            pp_proxy_dspark_hidden_size=(
+                model_runner.get_pp_proxy_dspark_hidden_size()
+            ),
+        )
+
+    def _pp_init_copy_engine(self: Scheduler) -> None:
+        """Build the copy-engine transport over its staging once; a re-entered loop
+        keeps it and its sequence numbers, which the peers' transports continue."""
+        self._pp_copy_engine_proxy_staged = None
+        if self.pp_copy_engine_buffers is None or self.pp_copy_engine is not None:
+            return
+        avoid_streams = tuple(
+            stream
+            for stream in (
+                self.schedule_stream,
+                self.forward_stream,
+                self.copy_stream,
+                self.pp_comm_stream,
+            )
+            if stream is not None
+        )
+        send_stream = allocate_distinct_stream(self.device_module, avoid_streams)
+        self.pp_copy_engine = PPCopyEngineTransport(
+            buffers=self.pp_copy_engine_buffers,
+            send_stream=send_stream,
+            recv_stream=allocate_distinct_stream(
+                self.device_module, (*avoid_streams, send_stream)
+            ),
+            device_module=self.device_module,
         )
 
     def _pp_send_dict_by_copy_engine(
@@ -1386,7 +1456,7 @@ class SchedulerPPMixin:
         if staged is None:
             logger.warning_once(
                 "A PP %s message exceeds a copy-engine staging slot; sending it over "
-                "NCCL. Raise --pp-copy-engine-slot-mb to keep it on copy engines.",
+                "NCCL.",
                 msg_type,
             )
             return None

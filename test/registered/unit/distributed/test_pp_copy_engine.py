@@ -1,19 +1,23 @@
 import ctypes
+import os
 import pickle
 import sys
+import tempfile
 import unittest
 from collections import defaultdict, deque
 from contextlib import contextmanager, nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
+import torch.distributed as dist
 
 from sglang.srt.distributed import pp_copy_engine as ce
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -42,6 +46,10 @@ class _Event:
 
 class _DeviceModule:
     Event = _Event
+
+    @staticmethod
+    def Stream(priority):
+        return _Stream("side")
 
     @staticmethod
     @contextmanager
@@ -92,31 +100,38 @@ def _run(streams):
     return [(s.name, s.ops[0]) for s in streams if s.ops]
 
 
-def _ring(world_size, slot_bytes=4096, num_slots=2):
+def _ring_buffers(world_size, slot_bytes=4096, num_slots=2):
     staging = [
         torch.zeros(num_slots * slot_bytes, dtype=torch.uint8)
         for _ in range(world_size)
     ]
     flags = [torch.zeros(2, dtype=torch.int32) for _ in range(world_size)]
-    ranks = []
-    for rank in range(world_size):
-        ranks.append(
-            ce.PPCopyEngineTransport(
-                staging=staging[rank],
-                flags=flags[rank],
-                peer_staging_ptrs=[t.data_ptr() for t in staging],
-                peer_flag_ptrs=[t.data_ptr() for t in flags],
-                rank=rank,
-                world_size=world_size,
-                slot_bytes=slot_bytes,
-                num_slots=num_slots,
-                send_stream=_Stream(f"send{rank}"),
-                recv_stream=_Stream(f"recv{rank}"),
-                device_module=_DeviceModule,
-                driver=_Driver(),
-            )
+    return [
+        ce.PPCopyEngineBuffers(
+            staging=staging[rank],
+            flags=flags[rank],
+            peer_staging_ptrs=tuple(t.data_ptr() for t in staging),
+            peer_flag_ptrs=tuple(t.data_ptr() for t in flags),
+            rank=rank,
+            world_size=world_size,
+            slot_bytes=slot_bytes,
+            num_slots=num_slots,
         )
-    return ranks
+        for rank in range(world_size)
+    ]
+
+
+def _ring(world_size):
+    return [
+        ce.PPCopyEngineTransport(
+            buffers=buffers,
+            send_stream=_Stream(f"send{buffers.rank}"),
+            recv_stream=_Stream(f"recv{buffers.rank}"),
+            device_module=_DeviceModule,
+            driver=_Driver(),
+        )
+        for buffers in _ring_buffers(world_size)
+    ]
 
 
 def _message(i):
@@ -331,43 +346,117 @@ class TestCopyEngineScheduling(CustomTestCase):
         self.assertNotIn(pp_mod._COPY_ENGINE_KEY, got)
         self.assertIn("hidden_states", stashed)
 
-    def test_only_the_copy_engine_backend_sets_up_the_transport(self):
-        """'auto' selects NCCL for now, so only an explicit 'copy_engine' allocates
-        the staging slots."""
-        for backend, selected in (
-            ("auto", False),
-            ("nccl", False),
-            ("copy_engine", True),
-        ):
-            with self.subTest(backend=backend):
-                scheduler = SchedulerPPMixin()
-                scheduler.__dict__.update(
-                    device="cuda",
-                    device_module=None,
-                    pp_group=SimpleNamespace(
-                        device_group=None, rank_in_group=0, world_size=2
-                    ),
-                    schedule_stream=None,
-                    forward_stream=None,
-                    copy_stream=None,
-                    pp_comm_stream=None,
+    def test_reentered_loop_keeps_the_transport_and_its_sequence(self):
+        """The peers' transports outlive a loop re-entry (PD role switch), so this
+        rank's must too: a rebuilt one restarts at message 1 while the next rank
+        expects the next number."""
+        scheduler = SchedulerPPMixin()
+        scheduler.__dict__.update(
+            pp_copy_engine_buffers=_ring_buffers(2)[0],
+            device_module=_DeviceModule,
+            schedule_stream=None,
+            forward_stream=None,
+            copy_stream=None,
+            pp_comm_stream=None,
+        )
+        with mock.patch.object(ce, "_Driver", _Driver):
+            scheduler._pp_init_copy_engine()
+            transport = scheduler.pp_copy_engine
+            first, _ = transport.send(_message(0), ready_event=None)
+            scheduler._pp_init_copy_engine()
+        self.assertIs(scheduler.pp_copy_engine, transport)
+        second, _ = scheduler.pp_copy_engine.send(_message(1), ready_event=None)
+        self.assertEqual((first.seq, second.seq), (1, 2))
+
+
+class TestCopyEngineSelection(CustomTestCase):
+    def test_auto_picks_the_copy_engine_only_on_a_pd_prefill_server(self):
+        cases = (
+            (dict(backend="auto", disaggregation_mode="prefill"), True),
+            (dict(backend="auto", disaggregation_mode="null"), False),
+            (dict(backend="auto", disaggregation_mode="decode"), False),
+            (dict(backend="auto", disaggregation_mode="prefill", on_cuda=False), False),
+            (
+                dict(backend="auto", disaggregation_mode="prefill", attn_tp_size=2),
+                False,
+            ),
+            (dict(backend="copy_engine", disaggregation_mode="null"), True),
+            (
+                dict(backend="copy_engine", disaggregation_mode="null", attn_tp_size=2),
+                False,
+            ),
+            (dict(backend="nccl", disaggregation_mode="prefill"), False),
+        )
+        for overrides, allowed in cases:
+            args = dict(on_cuda=True, attn_tp_size=1, **overrides)
+            with self.subTest(**args):
+                refusal = ce.copy_engine_refusal(**args)
+                self.assertEqual(refusal is None, allowed, refusal)
+
+    def test_one_rank_without_the_copy_engine_keeps_every_rank_on_nccl(self):
+        """A rank alone on NCCL would leave its peers waiting on staging flags that
+        are never written; every rank also sizes its slot for the largest peer."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fork_ranks(_vote_worker, args=(os.path.join(tmp, "store"),), nprocs=2)
+
+    def test_slot_holds_the_largest_prefill_proxy_exactly(self):
+        """A plain model sends hidden states and residual; a DSA stage that skips
+        the indexer also receives top-k indices. One more token must not fit."""
+        hidden, topk = 7, 5
+        for topk_size in (None, topk):
+            with self.subTest(topk_size=topk_size):
+                slot = ce.proxy_message_bytes(
+                    num_tokens=33,
+                    hidden_size=hidden,
+                    dtype=torch.bfloat16,
+                    hc_hidden_size=None,
+                    pp_proxy_topk_size=topk_size,
+                    pp_proxy_residual_num_blocks=None,
+                    pp_proxy_dspark_hidden_size=0,
                 )
-                parallel = SimpleNamespace(
-                    pp_transport_backend=backend,
-                    attn_tp_size=1,
-                    pp_copy_engine_slot_mb=1,
-                )
-                create = mock.Mock(return_value=_Transport())
-                with (
-                    mock.patch.object(pp_mod, "get_parallel", return_value=parallel),
-                    mock.patch.object(pp_mod, "is_cuda", return_value=True),
-                    mock.patch.object(
-                        pp_mod, "create_pp_copy_engine_transport", create
-                    ),
-                ):
-                    scheduler._pp_init_copy_engine()
-                self.assertEqual(create.called, selected)
-                self.assertEqual(scheduler.pp_copy_engine is not None, selected)
+
+                def message(tokens):
+                    tensors = [
+                        (
+                            "hidden_states",
+                            torch.zeros(tokens, hidden, dtype=torch.bfloat16),
+                        ),
+                        ("residual", torch.zeros(tokens, hidden, dtype=torch.bfloat16)),
+                    ]
+                    if topk_size is not None:
+                        tensors.append(
+                            (
+                                "topk_indices",
+                                torch.zeros(tokens, topk, dtype=torch.int32),
+                            )
+                        )
+                    return tensors
+
+                self.assertIsNotNone(ce.plan_layout(message(33), slot))
+                self.assertIsNone(ce.plan_layout(message(34), slot))
+
+
+def _vote_worker(rank, store_path):
+    store = dist.FileStore(store_path, 2)
+    dist.init_process_group(
+        "gloo", store=store, rank=rank, world_size=2, timeout=timedelta(seconds=60)
+    )
+    with (
+        mock.patch(
+            "sglang.srt.distributed.device_communicators.custom_all_reduce_utils."
+            "in_one_nvlink_domain",
+            return_value=True,
+        ),
+        mock.patch.object(ce, "_has_driver_bindings", return_value=rank == 0),
+    ):
+        refusal, slot_bytes = ce.agree_on_copy_engine(
+            cpu_group=dist.group.WORLD,
+            device=torch.device("cpu"),
+            slot_bytes=100 * (rank + 1),
+        )
+    assert refusal is not None, rank
+    assert slot_bytes == 200, slot_bytes
+    dist.destroy_process_group()
 
 
 if __name__ == "__main__":

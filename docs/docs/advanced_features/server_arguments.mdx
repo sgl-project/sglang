@@ -877,15 +877,9 @@ The Python frontend keeps its legacy behavior for now: `--ssl-certfile` and `--s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--pp-transport-backend`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Transport for the tensor messages between pipeline stages. <code>nccl</code>: NCCL send/recv. <code>copy_engine</code>: copy engines through symmetric-memory staging slots, signalled with stream memory operations, so a receive posted early holds no SM while the stage's forward runs, which makes <code>--pp-async-batch-depth 1</code> pay off; needs CUDA and every pipeline rank in one NVLink domain, falls back to <code>nccl</code> with a warning when attention TP size &gt; 1, and costs two slots of <code>--pp-copy-engine-slot-mb</code> GPU memory per rank. <code>auto</code> currently selects <code>nccl</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Transport for the tensor messages between pipeline stages. <code>nccl</code>: NCCL send/recv. <code>copy_engine</code>: copy engines through symmetric-memory staging slots, signalled with stream memory operations, so a receive posted early holds no SM while the stage's forward runs, which makes <code>--pp-async-batch-depth 1</code> pay off; it costs two slots per rank, each the size of the largest prefill chunk's stage message, and falls back to <code>nccl</code> with a warning when it cannot run. <code>auto</code> selects <code>copy_engine</code> on a PD prefill server on NVIDIA CUDA with attention TP size 1 when every pipeline rank reaches the others over NVLink, and <code>nccl</code> otherwise.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>nccl</code>, <code>copy_engine</code></td>
-    </tr>
-        <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--pp-copy-engine-slot-mb`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Size of each of the two copy-engine staging slots per pipeline rank, in MiB (<code>--pp-transport-backend copy_engine</code>). A message larger than a slot, such as a prefill chunk's hidden states and residual at a large <code>--chunked-prefill-size</code>, falls back to NCCL.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`512`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--stream-interval`</td>

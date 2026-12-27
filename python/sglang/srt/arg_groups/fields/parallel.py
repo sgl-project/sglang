@@ -82,21 +82,15 @@ class Parallel(msgspec.Struct):
             "'nccl': NCCL send/recv. 'copy_engine': copy engines through "
             "symmetric-memory staging slots, signalled with stream memory "
             "operations, so a receive posted early holds no SM while the stage's "
-            "forward runs, which makes --pp-async-batch-depth 1 pay off; needs "
-            "CUDA and every pipeline rank in one NVLink domain, falls back to "
-            "'nccl' with a warning when attention TP size > 1, and costs two "
-            "slots of --pp-copy-engine-slot-mb GPU memory per rank. 'auto' "
-            "currently selects 'nccl'.",
+            "forward runs, which makes --pp-async-batch-depth 1 pay off; it costs "
+            "two slots per rank, each the size of the largest prefill chunk's "
+            "stage message, and falls back to 'nccl' with a warning when it "
+            "cannot run. 'auto' selects 'copy_engine' on a PD prefill server on "
+            "NVIDIA CUDA with attention TP size 1 when every pipeline rank "
+            "reaches the others over NVLink, and 'nccl' otherwise.",
             choices=["auto", "nccl", "copy_engine"],
         ),
     ] = "auto"
-    pp_copy_engine_slot_mb: A[
-        int,
-        "Size of each of the two copy-engine staging slots per pipeline rank, in "
-        "MiB (--pp-transport-backend copy_engine). A message larger than a slot, "
-        "such as a prefill chunk's hidden states and residual at a large "
-        "--chunked-prefill-size, falls back to NCCL.",
-    ] = 512
     dp_size: A[
         int,
         Arg(

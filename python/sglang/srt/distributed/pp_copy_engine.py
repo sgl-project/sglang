@@ -97,10 +97,10 @@ class _Driver:
         self._check(status, "flag wait")
 
 
-def plan_layout(
-    tensors: Sequence[Tuple[str, torch.Tensor]], slot_bytes: int
-) -> Optional[Tuple[CopyEngineEntry, ...]]:
-    """Aligned offsets of each tensor in one staging slot; None when they do not fit."""
+def _layout(
+    tensors: Sequence[Tuple[str, torch.Tensor]],
+) -> Tuple[Tuple[CopyEngineEntry, ...], int]:
+    """Aligned offset of each tensor in a staging slot, and the bytes they span."""
     entries: List[CopyEngineEntry] = []
     offset = 0
     for key, tensor in tensors:
@@ -114,7 +114,110 @@ def plan_layout(
             )
         )
         offset += tensor.numel() * tensor.element_size()
-    return tuple(entries) if offset <= slot_bytes else None
+    return tuple(entries), offset
+
+
+def plan_layout(
+    tensors: Sequence[Tuple[str, torch.Tensor]], slot_bytes: int
+) -> Optional[Tuple[CopyEngineEntry, ...]]:
+    """Aligned offsets of each tensor in one staging slot; None when they do not fit."""
+    entries, end = _layout(tensors)
+    return entries if end <= slot_bytes else None
+
+
+def proxy_message_bytes(
+    *,
+    num_tokens: int,
+    hidden_size: int,
+    dtype: torch.dtype,
+    hc_hidden_size: Optional[int],
+    pp_proxy_topk_size: Optional[int],
+    pp_proxy_residual_num_blocks: Optional[int],
+    pp_proxy_dspark_hidden_size: int,
+) -> int:
+    """Staging bytes of the proxy a stage receives after a `num_tokens` forward."""
+    from sglang.srt.model_executor.runner_utils.buffers import (
+        allocate_pp_proxy_tensors,
+    )
+
+    with torch.device("meta"):
+        tensors = allocate_pp_proxy_tensors(
+            max_num_tokens=num_tokens,
+            max_hidden_tokens=num_tokens,
+            hidden_size=hidden_size,
+            dtype=dtype,
+            hc_hidden_size=hc_hidden_size,
+            pp_proxy_topk_size=pp_proxy_topk_size,
+            pp_proxy_residual_num_blocks=pp_proxy_residual_num_blocks,
+            pp_proxy_dspark_hidden_size=pp_proxy_dspark_hidden_size,
+        )
+    return _layout(list(tensors.items()))[1]
+
+
+def copy_engine_refusal(
+    *, backend: str, disaggregation_mode: str, on_cuda: bool, attn_tp_size: int
+) -> Optional[str]:
+    """Why the configuration keeps the PP transport on NCCL, the same on every
+    rank; None when the copy engine may run if every rank can."""
+    if backend == "nccl":
+        return "--pp-transport-backend nccl"
+    if backend == "auto" and disaggregation_mode != "prefill":
+        return "not a PD prefill server"
+    if not on_cuda:
+        return "not on NVIDIA CUDA"
+    if attn_tp_size > 1:
+        # The NCCL path slices a message and all-gathers it over attention TP.
+        return "attention TP size > 1"
+    return None
+
+
+def _has_driver_bindings() -> bool:
+    try:
+        import cuda.bindings.driver  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def agree_on_copy_engine(
+    *, cpu_group, device: torch.device, slot_bytes: int
+) -> Tuple[Optional[str], int]:
+    """Collective over the PP group's CPU group, which every rank must enter: why
+    the ranks keep NCCL (None: they all can run the copy engine), and the largest
+    slot any rank needs for its incoming messages."""
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
+        in_one_nvlink_domain,
+    )
+
+    try:
+        reachable = in_one_nvlink_domain(cpu_group, device)
+    except Exception:
+        # The NVML link query runs after the probe's last collective.
+        logger.exception("PP copy-engine NVLink probe failed")
+        reachable = False
+    votes = [None] * torch.distributed.get_world_size(group=cpu_group)
+    torch.distributed.all_gather_object(
+        votes, (reachable, _has_driver_bindings(), slot_bytes), group=cpu_group
+    )
+    refusal = None
+    if not all(vote[0] for vote in votes):
+        refusal = "not every PP rank reaches the others over NVLink"
+    elif not all(vote[1] for vote in votes):
+        refusal = "cuda.bindings.driver is missing on a PP rank"
+    return refusal, max(vote[2] for vote in votes)
+
+
+class PPCopyEngineBuffers(msgspec.Struct, frozen=True, kw_only=True):
+    """This rank's staging slots and flags, and every PP rank's, mapped here."""
+
+    staging: torch.Tensor
+    flags: torch.Tensor
+    peer_staging_ptrs: Tuple[int, ...]
+    peer_flag_ptrs: Tuple[int, ...]
+    rank: int
+    world_size: int
+    slot_bytes: int
+    num_slots: int
 
 
 class PPCopyEngineTransport:
@@ -123,35 +226,28 @@ class PPCopyEngineTransport:
     def __init__(
         self,
         *,
-        staging: torch.Tensor,
-        flags: torch.Tensor,
-        peer_staging_ptrs: Sequence[int],
-        peer_flag_ptrs: Sequence[int],
-        rank: int,
-        world_size: int,
-        slot_bytes: int,
-        num_slots: int,
+        buffers: PPCopyEngineBuffers,
         send_stream: torch.cuda.Stream,
         recv_stream: torch.cuda.Stream,
         device_module,
         driver=None,
     ):
-        self._staging = staging
-        self._flags = flags
-        self._slot_bytes = slot_bytes
-        self._num_slots = num_slots
+        self._staging = buffers.staging
+        self._flags = buffers.flags
+        self._slot_bytes = buffers.slot_bytes
+        self._num_slots = buffers.num_slots
         self._send_stream = send_stream
         self._recv_stream = recv_stream
         self._device_module = device_module
         self._driver = driver if driver is not None else _Driver()
-        next_rank = (rank + 1) % world_size
-        prev_rank = (rank - 1) % world_size
-        flag_bytes = flags.element_size()
-        self._own_full = flags.data_ptr() + _FULL * flag_bytes
-        self._own_empty = flags.data_ptr() + _EMPTY * flag_bytes
-        self._next_full = peer_flag_ptrs[next_rank] + _FULL * flag_bytes
-        self._prev_empty = peer_flag_ptrs[prev_rank] + _EMPTY * flag_bytes
-        self._prev_staging = peer_staging_ptrs[prev_rank]
+        next_rank = (buffers.rank + 1) % buffers.world_size
+        prev_rank = (buffers.rank - 1) % buffers.world_size
+        flag_bytes = self._flags.element_size()
+        self._own_full = self._flags.data_ptr() + _FULL * flag_bytes
+        self._own_empty = self._flags.data_ptr() + _EMPTY * flag_bytes
+        self._next_full = buffers.peer_flag_ptrs[next_rank] + _FULL * flag_bytes
+        self._prev_empty = buffers.peer_flag_ptrs[prev_rank] + _EMPTY * flag_bytes
+        self._prev_staging = buffers.peer_staging_ptrs[prev_rank]
         self._send_seq = 0
         self._recv_seq = 0
 
@@ -248,23 +344,19 @@ def _connect_nccl_neighbours(group, rank: int, world_size: int, device) -> None:
             )
 
 
-def create_pp_copy_engine_transport(
+def allocate_pp_copy_engine_buffers(
     *,
     group,
     rank: int,
     world_size: int,
     slot_bytes: int,
     device,
-    device_module,
-    avoid_streams: Sequence[torch.cuda.Stream],
     num_slots: int = NUM_SLOTS,
-) -> PPCopyEngineTransport:
-    """Collective over the PP group: allocate and map every rank's staging slots and flags."""
+) -> PPCopyEngineBuffers:
+    """Collective over the PP group: allocate and map every rank's staging slots and
+    flags, and connect the NCCL neighbours a message larger than a slot takes."""
     import torch.distributed._symmetric_memory as symm_mem
 
-    from sglang.srt.managers.utils import allocate_distinct_stream
-
-    _Driver()  # fail here, on every rank, if the driver bindings are missing
     staging = symm_mem.empty(
         (num_slots * slot_bytes,), dtype=torch.uint8, device=device
     )
@@ -273,25 +365,15 @@ def create_pp_copy_engine_transport(
     staging_handle = symm_mem.rendezvous(staging, group)
     flag_handle = symm_mem.rendezvous(flags, group)
     _connect_nccl_neighbours(group, rank, world_size, device)
-    send_stream = allocate_distinct_stream(device_module, tuple(avoid_streams))
-    recv_stream = allocate_distinct_stream(device_module, (*avoid_streams, send_stream))
-    device_module.synchronize()
+    torch.cuda.synchronize()
     flag_handle.barrier(channel=0)
-    logger.info(
-        "PP copy-engine transport: %d slots of %d MiB",
-        num_slots,
-        slot_bytes >> 20,
-    )
-    return PPCopyEngineTransport(
+    return PPCopyEngineBuffers(
         staging=staging,
         flags=flags,
-        peer_staging_ptrs=list(staging_handle.buffer_ptrs),
-        peer_flag_ptrs=list(flag_handle.buffer_ptrs),
+        peer_staging_ptrs=tuple(staging_handle.buffer_ptrs),
+        peer_flag_ptrs=tuple(flag_handle.buffer_ptrs),
         rank=rank,
         world_size=world_size,
         slot_bytes=slot_bytes,
         num_slots=num_slots,
-        send_stream=send_stream,
-        recv_stream=recv_stream,
-        device_module=device_module,
     )
