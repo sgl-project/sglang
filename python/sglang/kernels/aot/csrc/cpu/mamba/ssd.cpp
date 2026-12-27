@@ -148,6 +148,40 @@ inline void transpose_pad_B(
 #endif
 }
 
+// C [M, N] = (add_C ? C : 0) + A [M, K] @ B, with B in vnni [K/2, N, 2]
+template <typename scalar_t>
+inline void brgemm_vnni(
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t lda,
+    int64_t ldb,
+    int64_t ldc,
+    bool add_C,
+    const scalar_t* __restrict__ A,
+    const scalar_t* __restrict__ B,
+    float* __restrict__ C) {
+#if defined(CPU_CAPABILITY_AVX512)
+  at::native::cpublas::brgemm(M, N, K, lda, ldb, ldc, add_C, A, B, C);
+#else
+  // PyTorch only accepts vnni input on x86; its fp32 brgemm falls back to BLAS sgemm elsewhere.
+  cpu::Workspace ws;
+  float* __restrict__ A_f = ws.alloc<float>((M + N) * K);
+  float* __restrict__ B_f = A_f + M * K;
+  for (int64_t m = 0; m < M; ++m) {
+    copy_stub<scalar_t>(A_f + m * K, A + m * lda, K);
+  }
+  for (int64_t k = 0; k < K; k += 2) {
+    const scalar_t* __restrict__ b = B + k * ldb;
+    for (int64_t n = 0; n < N; ++n) {
+      B_f[k * N + n] = static_cast<float>(b[n * 2]);
+      B_f[(k + 1) * N + n] = static_cast<float>(b[n * 2 + 1]);
+    }
+  }
+  at::native::cpublas::brgemm(M, N, K, /* lda */ K, /* ldb */ N, ldc, add_C, A_f, B_f, C);
+#endif
+}
+
 // compute chunk state: dst [N, P] = (add_C ? dst : 0) + Bt [N, Kp] @ (x [K, P] * dt * exp(cum_last - cum))
 template <typename scalar_t, bool add_C = false>
 inline void compute_chunk_state(
@@ -178,7 +212,7 @@ inline void compute_chunk_state(
   }
   scale_rows_to_buf(xw_tmp, x_src, w_buf, K, P, x_strideT);
   pack_rows_vnni(xw_packed, xw_tmp, K, Kp, P, P);
-  at::native::cpublas::brgemm(
+  brgemm_vnni(
       /*     M */ N,
       /*     N */ P,
       /*     K */ Kp,
@@ -558,7 +592,7 @@ void mamba_chunk_scan_fused_impl(
         if (p.N < Np) {
           std::fill(B_packed + (p.N / 2) * Lc * 2, B_packed + (Np / 2) * Lc * 2, scalar_t(0));
         }
-        at::native::cpublas::brgemm(
+        brgemm_vnni(
             /* M */ Lc,
             /* N */ Lc,
             /* K */ Np,
@@ -594,7 +628,7 @@ void mamba_chunk_scan_fused_impl(
           convert_state_to_buf<scalar_t, true>(tmp_mat, run, chunk_decay, state_elems);
           pack_rows_vnni(s_packed, tmp_mat, p.N, Np, p.P, p.P);
 
-          at::native::cpublas::brgemm(
+          brgemm_vnni(
               /* M */ Lc,
               /* N */ p.P,
               /* K */ Np,
@@ -614,7 +648,7 @@ void mamba_chunk_scan_fused_impl(
           }
           const scalar_t* __restrict__ x_head = x + t0 * p.x_strideT + h * p.P;
           pack_rows_vnni(x_packed, x_head, Lc, Kp, p.P, p.x_strideT);
-          at::native::cpublas::brgemm(
+          brgemm_vnni(
               /* M */ Lc,
               /* N */ p.P,
               /* K */ Kp,
@@ -813,7 +847,7 @@ void mamba_chunk_scan_3stage_impl(
       if (p.N < Np) {
         std::fill(B_packed + (p.N / 2) * Lc * 2, B_packed + (Np / 2) * Lc * 2, scalar_t(0));
       }
-      at::native::cpublas::brgemm(
+      brgemm_vnni(
           /* M */ Lc,
           /* N */ Lc,
           /* K */ Np,
@@ -838,7 +872,7 @@ void mamba_chunk_scan_3stage_impl(
         convert_state_to_buf<scalar_t, false>(tmp_mat, st, 1.f, state_elems);
         pack_rows_vnni(s_packed, tmp_mat, p.N, Np, p.P, p.P);
 
-        at::native::cpublas::brgemm(
+        brgemm_vnni(
             /* M */ Lc,
             /* N */ p.P,
             /* K */ Np,
@@ -853,7 +887,7 @@ void mamba_chunk_scan_3stage_impl(
           scale_row(acc + l * p.P, std::exp(cum_row[l]), p.P);
         }
 
-        at::native::cpublas::brgemm(
+        brgemm_vnni(
             /* M */ Lc,
             /* N */ p.P,
             /* K */ Kp,
