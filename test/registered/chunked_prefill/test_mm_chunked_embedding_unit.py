@@ -17,7 +17,7 @@ import torch
 
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
@@ -1546,6 +1546,26 @@ def test_item_vision_patches_supports_grid_keys_and_fallback(
     assert mm_schedule._item_vision_patches(item, expected_token_count=1000) == (
         expected_patches
     )
+
+
+def test_image_patch_budget_with_scalar_grid():
+    """Admission and chunking must agree at the exact raw patch limit."""
+    items = [
+        MultimodalDataItem(
+            modality=Modality.IMAGE,
+            model_specific_data={"n_vit_h": h, "n_vit_w": w},
+        )
+        for h, w in [(48, 72), (72, 48)]
+    ]
+    # A 3x3 merge leaves one newline per row and two image delimiters.
+    tokens = [16 * (24 + 1) + 2, 24 * (16 + 1) + 2]
+    budget = 2 * 48 * 72
+    assert mm_schedule._partition_image_miss_chunks(items, tokens, budget) == [(0, 2)]
+    assert mm_schedule._partition_image_miss_chunks(items, tokens, budget - 1) == [
+        (0, 1),
+        (1, 2),
+    ]
+    assert MultimodalInputs(mm_items=items).vit_patch_tokens() == budget
 
 
 def test_numpy_image_grid_hws_chunks_without_error():

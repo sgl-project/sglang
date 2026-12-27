@@ -665,8 +665,10 @@ def _item_vision_patches(
             count = _grid_patch_count(grid)
             if count is not None:
                 return count
-    # Non-grid vision models (e.g. InternVL, Gemma, DeepSeek-V4.1, MuseSpark):
-    # assume standard 2x2 spatial merge when only placeholder count is known.
+        count = item.image_patch_count_from_hw()
+        if count is not None:
+            return count
+    # Assume a 2x2 spatial merge only when the processor provides no grid.
     return max(1, expected_token_count * 4)
 
 
