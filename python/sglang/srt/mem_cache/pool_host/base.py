@@ -446,6 +446,23 @@ class HostToDeviceLayerLoader(Protocol):
     ) -> None: ...
 
 
+_MAX_RELEASE_CHUNKS = 256
+
+
+def _compact_release_slots(release_slots: list[torch.Tensor]) -> None:
+    """Bound pending host release chunks with O(1) amortized copies."""
+    if len(release_slots) < _MAX_RELEASE_CHUNKS:
+        return
+    tail_sum = 0
+    split = len(release_slots)
+    while split > 0 and (
+        split > len(release_slots) - 2 or release_slots[split - 1].numel() <= tail_sum
+    ):
+        split -= 1
+        tail_sum += release_slots[split].numel()
+    release_slots[split:] = [torch.cat(release_slots[split:])]
+
+
 class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
@@ -964,4 +981,5 @@ class HostKVCache(abc.ABC):
         self.slot_used[indices_cpu] = False
         self.release_slots.append(indices_cpu)
         self.num_release_slots += len(indices_cpu)
+        _compact_release_slots(self.release_slots)
         return len(indices)

@@ -1837,19 +1837,88 @@ class HiCacheController:
                 "HiCache backup failed after %d tokens", operation.completed_tokens
             )
 
+    @staticmethod
+    def _can_coalesce_backup_op(operation: Optional[StorageOperation]) -> bool:
+        return (
+            operation is not None
+            and operation.prefix_keys is None
+            and operation.host_indices is not None
+            and 0 < len(operation.hash_value) < STORAGE_BATCH_SIZE
+        )
+
+    def _page_backup_coalesced(self, ops: List[StorageOperation]) -> None:
+        if self.storage_stop_event.is_set():
+            return
+        merged_hashes = [h for op in ops for h in op.hash_value]
+        merged_indices = torch.cat(
+            [op.host_indices[: len(op.hash_value) * self.page_size] for op in ops]
+        )
+        extra_info = HiCacheStorageExtraInfo(prefix_keys=None)
+        try:
+            success = self.page_set_func(merged_hashes, merged_indices, extra_info)
+        except Exception:
+            logger.exception(
+                "Coalesced HiCache backup failed for %d ops (%d pages); falling back per op",
+                len(ops),
+                len(merged_hashes),
+            )
+            success = False
+
+        if success:
+            for op in ops:
+                op.completed_tokens += self.page_size * len(op.hash_value)
+            return
+
+        # Isolate failures by retrying each operation individually in FIFO order.
+        for op in ops:
+            if self.storage_stop_event.is_set():
+                break
+            self._page_backup_or_log(op)
+
     def backup_thread_func(self):
         """
         Manage backup operations from host memory to storage backend.
         """
+        pending_op: Optional[StorageOperation] = None
         while not self.storage_stop_event.is_set():
             try:
-                operation = self.backup_queue.get(block=True, timeout=1)
+                if pending_op is not None:
+                    operation, pending_op = pending_op, None
+                else:
+                    operation = self.backup_queue.get(block=True, timeout=1)
                 if operation is None:
                     continue
 
-                if not self.backup_skip:
+                if self.backup_skip:
+                    self.ack_backup_queue.put(operation)
+                    continue
+
+                batch = [operation]
+                if self._can_coalesce_backup_op(operation):
+                    total_pages = len(operation.hash_value)
+                    while total_pages < STORAGE_BATCH_SIZE:
+                        try:
+                            nxt = self.backup_queue.get_nowait()
+                        except Empty:
+                            break
+                        if (
+                            self._can_coalesce_backup_op(nxt)
+                            and total_pages + len(nxt.hash_value) <= STORAGE_BATCH_SIZE
+                        ):
+                            batch.append(nxt)
+                            total_pages += len(nxt.hash_value)
+                        else:
+                            if nxt is not None:
+                                pending_op = nxt
+                            break
+
+                if len(batch) > 1:
+                    self._page_backup_coalesced(batch)
+                else:
                     self._page_backup_or_log(operation)
-                self.ack_backup_queue.put(operation)
+
+                for op in batch:
+                    self.ack_backup_queue.put(op)
 
             except Empty:
                 continue
