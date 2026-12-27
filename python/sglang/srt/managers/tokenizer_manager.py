@@ -4251,39 +4251,45 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
             # Cache the common prefix for parallel sampling
-            for i in range(batch_size):
-                tmp_obj = copy.copy(objs[i])
-                # Warmup borrows the samples' LoRA references; only samples release
-                # them. Keep LoRA on tokenized_obj for the correct prefix-cache key.
-                tmp_obj.lora_path = None
-                tmp_obj.lora_id = None
-                tokenized_obj = copy.copy(tokenized_objs[i])
-                # Ensure independent mm_items so wrap_shm_features won't mutate the original
-                if hasattr(tokenized_obj, "mm_inputs") and tokenized_obj.mm_inputs:
-                    tokenized_obj.mm_inputs = copy.copy(tokenized_obj.mm_inputs)
-                    tokenized_obj.mm_inputs.mm_items = [
-                        copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
-                    ]
-                tokenized_obj.rid = tmp_obj.regenerate_rid()
-                tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
-                tokenized_obj.sampling_params.max_new_tokens = 0
-                tokenized_obj.stream = False
-                self._init_req_state(tmp_obj)
-                state = self.rid_to_state[tmp_obj.rid]
-                request_states[tmp_obj.rid] = state
-                # The prompt goes out first as this warmup: its first initial
-                # request's unsent count moves to the warmup and ends when the
-                # warmup is sent.
-                initial_state = request_states[objs[i].rid]
-                state.mm_shm_cache_gen = initial_state.mm_shm_cache_gen
-                state.unsent_dp_rank = initial_state.unsent_dp_rank
-                state.unsent_tokens = initial_state.unsent_tokens
-                initial_state.unsent_dp_rank = None
-                initial_state.unsent_tokens = 0
-                await self._send_with_disconnect_monitor(
-                    self._send_one_request(tokenized_obj), tmp_obj, request
-                )
-                await self._wait_one_response(tmp_obj, request, state=state).__anext__()
+            if not get_memory().disable_radix_cache:
+                for i in range(batch_size):
+                    tmp_obj = copy.copy(objs[i])
+                    # Warmup borrows the samples' LoRA references; only samples release
+                    # them. Keep LoRA on tokenized_obj for the correct prefix-cache key.
+                    tmp_obj.lora_path = None
+                    tmp_obj.lora_id = None
+                    tokenized_obj = copy.copy(tokenized_objs[i])
+                    # Ensure independent mm_items so wrap_shm_features won't mutate the
+                    # original
+                    if hasattr(tokenized_obj, "mm_inputs") and tokenized_obj.mm_inputs:
+                        tokenized_obj.mm_inputs = copy.copy(tokenized_obj.mm_inputs)
+                        tokenized_obj.mm_inputs.mm_items = [
+                            copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
+                        ]
+                    tokenized_obj.rid = tmp_obj.regenerate_rid()
+                    tokenized_obj.sampling_params = copy.copy(
+                        tokenized_obj.sampling_params
+                    )
+                    tokenized_obj.sampling_params.max_new_tokens = 0
+                    tokenized_obj.stream = False
+                    self._init_req_state(tmp_obj)
+                    state = self.rid_to_state[tmp_obj.rid]
+                    request_states[tmp_obj.rid] = state
+                    # The prompt goes out first as this warmup: its first initial
+                    # request's unsent count moves to the warmup and ends when the
+                    # warmup is sent.
+                    initial_state = request_states[objs[i].rid]
+                    state.mm_shm_cache_gen = initial_state.mm_shm_cache_gen
+                    state.unsent_dp_rank = initial_state.unsent_dp_rank
+                    state.unsent_tokens = initial_state.unsent_tokens
+                    initial_state.unsent_dp_rank = None
+                    initial_state.unsent_tokens = 0
+                    await self._send_with_disconnect_monitor(
+                        self._send_one_request(tokenized_obj), tmp_obj, request
+                    )
+                    await self._wait_one_response(
+                        tmp_obj, request, state=state
+                    ).__anext__()
 
             initial_req_states = {}
             for initial_rid in obj.rid if isinstance(obj.rid, list) else [obj.rid]:

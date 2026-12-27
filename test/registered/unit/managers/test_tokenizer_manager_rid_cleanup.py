@@ -1630,6 +1630,60 @@ class TestGenerateRequestCleanupOnDispatchFailure(CustomTestCase):
         self.assertEqual(unsent_at_send, [(3, 7), (2, 5)] + [(0, 0)] * 4)
         self.assertEqual(tm.unsent_to_ranks.totals()[0], (0, 0))
 
+    @patch(
+        "sglang.srt.managers.tokenizer_manager.wrap_shm_features",
+        side_effect=lambda obj, **kwargs: obj,
+    )
+    def test_parallel_sampling_skips_warmup_when_radix_cache_disabled(self, _wrap_shm):
+        """With --disable-radix-cache, n > 1 must dispatch samples directly
+        without sending a zero-output prefix-warming request."""
+        for disable_radix_cache, expected_max_new_tokens in [
+            (True, [4, 4]),
+            (False, [0, 4, 4]),
+        ]:
+            with self.subTest(disable_radix_cache=disable_radix_cache):
+                tm = _make_tm_for_generate(self)
+                tm.cuda_vmm_feature_transport = Mock()
+                tm.cuda_vmm_feature_transport.prepare_for_dispatch_async = AsyncMock(
+                    return_value=[]
+                )
+                tm.positional_embeds_transport = Mock()
+                tm.unsent_to_ranks = UnsentToRanks(num_dp_ranks=1)
+                obj = GenerateReqInput(
+                    input_ids=[1, 2, 3],
+                    sampling_params={"n": 2, "max_new_tokens": 4},
+                )
+                tokenized = MagicMock()
+                tokenized.mm_inputs = None
+                tokenized.sampling_params = SamplingParams(max_new_tokens=4, n=2)
+                tm._tokenize_one_request = AsyncMock(return_value=tokenized)
+                dispatched = []
+                tm._dispatch_to_scheduler = dispatched.append
+
+                async def wait(req_obj, request=None, *, state=None):
+                    yield {"meta_info": {"id": req_obj.rid}}
+
+                tm._wait_one_response = wait
+
+                async def drive():
+                    return [out async for out in tm.generate_request(obj)]
+
+                with patch(
+                    "sglang.srt.managers.tokenizer_manager.get_memory",
+                    return_value=SimpleNamespace(
+                        disable_radix_cache=disable_radix_cache
+                    ),
+                ):
+                    outputs = asyncio.run(drive())
+
+                self.assertEqual(
+                    [req.sampling_params.max_new_tokens for req in dispatched],
+                    expected_max_new_tokens,
+                )
+                self.assertEqual(len(outputs), 1)
+                self.assertEqual(len(outputs[0]), 2)
+                self.assertEqual(tm.unsent_to_ranks.totals()[0], (0, 0))
+
     def test_a_failure_while_counting_a_batch_releases_what_was_counted(self):
         tm = _make_tm_for_generate(self)
         tm.unsent_to_ranks = UnsentToRanks(num_dp_ranks=1)
