@@ -44,7 +44,7 @@ class TestEagerSwaDecode(CustomTestCase):
                     hf_config=SimpleNamespace(architectures=["Step3p5ForCausalLM"]),
                     sliding_window_size=window,
                 ),
-                kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+                modelslim_cache_layout=None,
                 req_to_token_pool=SimpleNamespace(
                     req_to_token=None, row_width=max(map(max, cases))
                 ),

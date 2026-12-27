@@ -6,7 +6,6 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_gfx95_supported, is_xpu
 
@@ -982,11 +981,7 @@ def _topk_index_merge_kernel(
 
 
 def decode_topk_uses_jit(num_score_blocks: int, topk: int) -> bool:
-    return (
-        envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.get()
-        and num_score_blocks <= _JIT_TOPK_MAX_NUM_BLOCKS
-        and topk <= 32
-    )
+    return num_score_blocks <= _JIT_TOPK_MAX_NUM_BLOCKS and topk <= 32
 
 
 def select_decode_topk(

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import math
+import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
@@ -27,6 +28,7 @@ from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
     can_use_silu_mul_mxfp8,
     silu_mul_mxfp8,
 )
+from sglang.kernels.ops.activation.swiglu_nvfp4 import try_silu_mul_nvfp4
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_SWIGLU,
     MINIMAX_H3_NORM_MODULATE,
@@ -101,6 +103,16 @@ from sglang.multimodal_gen.runtime.layers.attention.layer import (
     reconcile_transient_verification_mismatch,
     supports_pipelined_attention,
 )
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _ring_attention_varlen,
+    _usp_all_gather,
+    _usp_exchange_prepacked_qkv,
+    _usp_input_all_to_all_packed_qkv,
+    _usp_output_all_to_all,
+    ulysses_head_group_pipelined_attention,
+    ulysses_head_group_pipelined_prepacked_attention,
+    uncached_a2a_staging,
+)
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     ComponentAttentionBackendNotAppliedError,
     claim_deferred_component_attn_backend,
@@ -126,16 +138,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
-)
-from sglang.multimodal_gen.runtime.layers.usp import (
-    _ring_attention_varlen,
-    _usp_all_gather,
-    _usp_exchange_prepacked_qkv,
-    _usp_input_all_to_all_packed_qkv,
-    _usp_output_all_to_all,
-    ulysses_head_group_pipelined_attention,
-    ulysses_head_group_pipelined_prepacked_attention,
-    uncached_a2a_staging,
 )
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.managers.forward_context import (
@@ -520,6 +522,24 @@ def _modulate_rmsnorm_scale_shift(
                 x, norm.weight, shift, scale, indices, norm.eps
             )
     return _modulate_scale_shift(norm(x), shift, scale, indices, dtype=dtype, runs=runs)
+
+
+def _accepts_nvfp4_swiglu(linear: nn.Module) -> bool:
+    if not isinstance(linear, RowParallelLinear) or isinstance(
+        linear.quant_method, UnquantizedLinearMethod
+    ):
+        return False
+    from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
+        NVFP4PerTokenLinearMethod,
+    )
+
+    # The fused producer implements FlashInfer's standard fast-math recipe.
+    return (
+        isinstance(linear.quant_method, NVFP4PerTokenLinearMethod)
+        and linear.nvfp4_online_quantized
+        and os.environ.get("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH") != "1"
+        and os.environ.get("FLASHINFER_NVFP4_4OVER6") != "1"
+    )
 
 
 def _accepts_mxfp8_input(linear: nn.Module) -> bool:
@@ -1913,7 +1933,6 @@ class MiniMaxH3Attention(nn.Module):
         rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
         cu_seqlens: torch.Tensor,
         cu_seqlens_host: tuple[int, ...] | None,
-        max_seqlen: int,
     ) -> torch.Tensor:
         """Run MPS attention without materializing the full QKV activation.
 
@@ -2155,7 +2174,6 @@ class MiniMaxH3Attention(nn.Module):
                 rope_cache=rope_cache,
                 cu_seqlens=cu_seqlens,
                 cu_seqlens_host=cu_seqlens_host,
-                max_seqlen=max_seqlen,
             )
 
         total = x.shape[0]
@@ -2392,7 +2410,7 @@ class MiniMaxH3Attention(nn.Module):
             branch = live_packed_prompt.get()
             if cu_seqlens_host == () and branch is not None and branch.capture_varlen:
                 # The normal two capture-stream warmups initialize the same backend and workspace.
-                out = self._attention_impl.forward_varlen(
+                out = self._attention_impl.forward_padded_single_sequence(
                     q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
                 )
             else:
@@ -2480,6 +2498,13 @@ class MiniMaxH3MLP(nn.Module):
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))
             return out
+        if _accepts_nvfp4_swiglu(self.fc2):
+            quantized = try_silu_mul_nvfp4(
+                hidden, self.fc2.input_global_scale_inv, self.fc2.weight_scale_2
+            )
+            if quantized is not None:
+                out, _ = self.fc2(quantized)
+                return out
         out, _ = self.fc2(self._activate(hidden))
         return out
 
