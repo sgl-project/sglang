@@ -180,7 +180,10 @@ from sglang.srt.utils.network import (
 )
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.watchdog import SubprocessWatchdog
-from sglang.srt.weight_cache.daemon import spawn_weight_cache_daemon
+from sglang.srt.weight_cache.daemon import (
+    DAEMON_READY_POLL_INTERVAL_S,
+    spawn_weight_cache_daemon,
+)
 from sglang.srt.weight_cache.protocol import compute_local_gpu_id, get_ready_path
 from sglang.srt.weight_cache.utils import cleanup_stale_daemon_files
 from sglang.version import __version__
@@ -839,7 +842,6 @@ class Engine(EngineScoreMixin, EngineBase):
         # we already spawned before propagating, so a partial launch does not
         # leak GPU-resident daemons.
         timeout = get_model().weight_cache_timeout
-        check_interval = 2
         start_time = time.time()
         try:
             for pp_rank in pp_rank_range:
@@ -856,7 +858,7 @@ class Engine(EngineScoreMixin, EngineBase):
                         current_platform.get_device_uuid(gpu_id)
                     )
                     while not os.path.exists(ready_path):
-                        time.sleep(check_interval)
+                        time.sleep(DAEMON_READY_POLL_INTERVAL_S)
                         if time.time() - start_time > timeout:
                             raise TimeoutError(
                                 f"Weight cache daemon for pp_rank={pp_rank} "
