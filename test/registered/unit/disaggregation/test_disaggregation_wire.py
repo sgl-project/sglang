@@ -100,6 +100,7 @@ from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     pp_sync_polls,
+    setup_state_kv_args,
     should_send_replicated_state,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
@@ -4925,7 +4926,9 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
         # Mori prefill never reads gpu_id; tv1 omits it from MoriExport.
         self.assertEqual(infos[0].gpu_id, 3)
         self.assertIsNone(infos[1].gpu_id)
-        self.assertEqual(dataclasses.replace(infos[0], gpu_id=None), infos[1])
+        self.assertEqual(
+            dataclasses.replace(infos[0], gpu_id=None, transport_ver=1), infos[1]
+        )
         # An hv1 TRANSFER from this rank resolves to its engine key once
         # _add_remote_peer accepts the registration.
         self.assertEqual(manager._peer_engines, {("10.0.0.2", 7000): "decode-engine"})
@@ -4939,64 +4942,135 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
         self.assertEqual((info.decode_tp_size, info.decode_tp_rank), (2, 1))
         self.assertEqual((info.dst_dcp_size, info.dst_dcp_rank), (2, 1))
 
-    def _land_kv(self, peer):
-        # Two ranks send one two-token page to decode rank 1. Only the
-        # transport is faked: copy exactly the byte ranges MoRI submitted.
+    def _versions(self, manager, mode, layout):
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        pool = Mock(spec=MHATokenToKVPool, kv_cache_layout=layout)
+        storage = SimpleNamespace(
+            owner="full", view=lambda _: pool, wire_entries=lambda: ()
+        )
+        setup_state_kv_args(manager.kv_args, storage)
+        manager._configure_wire(mode, manager.kv_args)
+        return manager.supported_versions
+
+    def _land_kv(self, peer, layout="nhd"):
+        # TP4 -> TP2, decode rank 1 owns heads 2 and 3. Only the transport
+        # is faked: copy exactly the byte ranges MoRI submitted for K and V.
         sender = self._manager()
+        self._versions(sender, DisaggregationMode.PREFILL, layout)
         sender.is_mla_backend = False
         sender.attn_tp_size = 4
         sender.kv_args.total_kv_head_num = 4
-        sender.kv_args.kv_item_lens = [32, 32]
-        sender.kv_args.page_size = 2
+        sender.kv_args.kv_item_lens = [1024, 1024]
+        sender.kv_args.page_size = 64
         sender._submission_local = SimpleNamespace(statuses=None)
         sender._peers = {
             peer.engine_key: SimpleNamespace(remote=None, keys=sender._local_keys)
         }
-        buffers = {key: bytearray(64) for key in sender._local_keys.kv}
+        key, value = sender._local_keys.kv
+        buffers = {key: bytearray(2048), value: bytearray(2048)}
 
         def write(*, remote, src, dst, ranges):
             for local, offset, size in ranges.tolist():
-                buffers[dst][offset : offset + size] = source[local : local + size]
+                buffers[dst][offset : offset + size] = source[src][local : local + size]
 
         sender.transport.write = write
         pages = np.array([0], dtype=np.int32)
+        t, h, d = np.indices((64, 4, 16))
+        expected = {
+            key: (t + 64 * h + d).astype(np.uint8),
+            value: (3 * t + 23 * h + 5 * d).astype(np.uint8),
+        }
         for rank in (2, 3):
             sender.kv_args.engine_rank = sender.attn_tp_rank = rank
-            source = bytes([rank] * 16 + [rank + 2] * 16)
+            source = {k: page[:, rank].tobytes() for k, page in expected.items()}
             sender.send_kvcache(peer, pages, pages)
         return [
-            np.frombuffer(buf, np.uint8).reshape(2, 2, 16) for buf in buffers.values()
+            (np.frombuffer(buf, np.uint8).reshape(64, 2, 16), expected[k][:, 2:])
+            for k, buf in buffers.items()
         ]
 
-    def test_whole_page_registration_and_landing(self):
-        """A legacy or tv1 prefill writes final-order KV even if decode opts in.
-        Reordering it, or reordering a tv2 page twice, corrupts the next token.
-        """
+    def test_whole_page_requires_nhd_on_both_peers(self):
+        """Head-major pages must never reach the token-major transfer or transpose."""
+        prefill = self._manager()
+        decode = _construct_common_kv_manager(
+            self, manager_cls=self.mori_conn.MoriKVManager, transfer_backend="mori"
+        )
+        decode.attn_tp_size = 2
+        with envs.SGLANG_DISAGG_DECODE_PAGE_HEAD_GROUPS.override(True):
+            for src, dst in (
+                ("nhd", "vectorized_5d"),
+                ("vectorized_5d", "nhd"),
+                ("vectorized_5d", "vectorized_5d"),
+                ("nhd", "hnd"),
+                ("nhd", "page_major"),
+                (None, "nhd"),
+                ("tv2", "nhd"),
+            ):
+                with self.subTest(src=src, dst=dst):
+                    if src == "tv2":
+                        remote = {1: (1, 2)}
+                    elif src is None:
+                        remote = None
+                    else:
+                        remote = self._versions(
+                            prefill, DisaggregationMode.PREFILL, src
+                        )
+                    local = self._versions(decode, DisaggregationMode.DECODE, dst)
+                    version = negotiate_versions(local=local, remote=remote)
+                    self.assertLess(version.transport_ver, 3)
+                    receiver = self.mori_conn.MoriKVReceiver(decode, "prefill:8998", 1)
+                    receiver.prefill_info = SimpleNamespace(
+                        attn_tp_size=4,
+                        header_ver=version.header_ver,
+                        transport_ver=version.transport_ver,
+                    )
+                    receiver._setup_bootstrap_infos()
+                    self.assertEqual(receiver.poll(), KVPoll.Failed)
+                    self.assertIn("NHD", decode.failure_records[1])
+                    receiver.clear()
+
+    def test_prefill_rejects_unverified_tp_down(self):
+        """An old decoder may request tv2, or fall back to slices against head-major KV."""
         manager = self._manager()
+        manager.kv_args.kv_item_lens = [2048, 2048]
+        for layout, version in (
+            ("nhd", WireVersion(1, 2)),
+            ("vectorized_5d", self.HV1_TV1),
+        ):
+            with self.subTest(layout=layout, version=version):
+                frames = manager.build_registration_frames(version=version)
+                peer = manager._parse_prefill_inbound(frames)
+                with self.assertRaisesRegex(RuntimeError, "MoRI TP-down"):
+                    self._land_kv(peer, layout)
+
+    def test_whole_page_registration_and_landing(self):
+        """K and V must both be token-major after the first and every subsequent poll."""
+        manager = self._manager()
+        manager.kv_args.kv_item_lens = [2048, 2048]
         decode = _construct_common_kv_manager(
             self, manager_cls=self.mori_conn.MoriKVManager, transfer_backend="mori"
         )
         decode.kv_args.gpu_id = 0
         decode.attn_tp_size = manager.attn_tp_size
-        current = manager._local_versions(DisaggregationMode.PREFILL)
+        current = self._versions(self._manager(), DisaggregationMode.PREFILL, "nhd")
         for enabled, remote, expected in (
-            (True, None, LEGACY_WIRE),
-            (True, {1: (1, 1)}, self.HV1_TV1),
+            (False, None, LEGACY_WIRE),
             (False, current, self.HV1_TV1),
-            (True, current, WireVersion(1, 2)),
+            (True, current, WireVersion(1, 3)),
         ):
             with (
                 self.subTest(enabled=enabled, remote=remote),
                 envs.SGLANG_DISAGG_DECODE_PAGE_HEAD_GROUPS.override(enabled),
             ):
                 version = negotiate_versions(
-                    local=manager._local_versions(DisaggregationMode.DECODE),
+                    local=self._versions(decode, DisaggregationMode.DECODE, "nhd"),
                     remote=remote,
                 )
                 self.assertEqual(version, expected)
                 frames = manager.build_registration_frames(version=version)
                 peer = manager._parse_prefill_inbound(frames)
-                self.assertEqual(peer.dst_page_head_groups, expected.transport_ver == 2)
+                self.assertEqual(peer.transport_ver, expected.transport_ver)
                 self.assertEqual(peer.dst_aux_item_lens, [64])
 
                 receiver = self.mori_conn.MoriKVReceiver(decode, "prefill:8998", 1)
@@ -5014,22 +5088,20 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
                 def transpose(args, groups, indices, state, device):
                     self.assertEqual(groups, 2)
                     np.testing.assert_array_equal(indices, [0])
-                    for page in pages:
-                        page[:] = page.swapaxes(0, 1).copy()
+                    for page, _ in pages:
+                        page[:] = page.reshape(2, 64, 16).swapaxes(0, 1).copy()
 
                 with patch.object(self.mori_conn, "reorder_landed_pages", transpose):
                     for _ in range(2):
                         self.assertEqual(receiver.poll(), KVPoll.Success)
-                        for page in pages:
-                            np.testing.assert_array_equal(
-                                page, np.repeat([[2, 3], [4, 5]], 16).reshape(2, 2, 16)
-                            )
+                        for page, reference in pages:
+                            np.testing.assert_array_equal(page, reference)
 
     def test_whole_page_rejects_incompatible_lengths(self):
         peer = self._manager()._registration()
-        peer.dst_page_head_groups = True
-        # The two 32-byte source pages do not fit the decode page.
-        peer.dst_kv_item_len = 32
+        peer.transport_ver = 3
+        # The two 1024-byte source pages do not fit the decode page.
+        peer.dst_kv_item_len = 1024
         with self.assertRaisesRegex(RuntimeError, "Cannot transfer whole pages"):
             self._land_kv(peer)
 
@@ -5351,6 +5423,8 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
                 (MsgType.AUX_DATA, 1): WireAuxData,
                 **common_v1.shared_bodies(2),
                 (MsgType.AUX_DATA, 2): WireAuxData,
+                **common_v1.shared_bodies(3),
+                (MsgType.AUX_DATA, 3): WireAuxData,
             },
         )
         self.assertEqual(

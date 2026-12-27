@@ -2063,6 +2063,15 @@ def _wire_state_type(state_type) -> Enum:
     return state_type if isinstance(state_type, Enum) else StateType(state_type)
 
 
+def _mha_page_layout(pool) -> Optional[str]:
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+    if isinstance(pool, SWAKVPool):
+        pool = pool.full_kv_pool
+    return pool.kv_cache_layout if isinstance(pool, MHATokenToKVPool) else None
+
+
 def _nixl_kv_packable(owner_view, draft_token_to_kv_pool) -> bool:
     """NIXL KV packing gathers [tokens, heads, head_dim] pages; validated only on
     SWA hybrids whose full and SWA pools are plain NHD MHA pools. Each pool is
@@ -2131,6 +2140,9 @@ def setup_state_kv_args(
         else None
     )
     kv_args.kv_packable = _nixl_kv_packable(owner_view, draft_token_to_kv_pool)
+    kv_args.mha_page_layouts = (_mha_page_layout(owner_view),)
+    if draft_token_to_kv_pool is not None:
+        kv_args.mha_page_layouts += (_mha_page_layout(draft_token_to_kv_pool),)
     for entry in storage.wire_entries():
         region = storage.regions(entry.sub_pool, part=entry.part)
         state_type = _wire_state_type(entry.state_type)
@@ -2149,6 +2161,7 @@ def setup_state_kv_args(
         )
         if state_type == StateType.SWA:
             kv_args.swa_kv_cache_layout = region.kv_layout
+            kv_args.mha_page_layouts += (region.kv_layout,)
     if isinstance(storage, StaticKVStorage):
         storage.reject_untransferred_kv_scales(
             draft_token_to_kv_pool=draft_token_to_kv_pool

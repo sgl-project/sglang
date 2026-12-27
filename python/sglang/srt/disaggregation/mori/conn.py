@@ -203,16 +203,25 @@ class MoriKVManager(CommonKVManager):
     supported_versions = {0: (0, 0), 1: (1, mori_v1.PAGE_HEAD_GROUPS_VER)}
     wire_bodies = mori_v1.BODIES
 
-    @classmethod
-    def _local_versions(cls, mode: DisaggregationMode):
-        # Prefill advertises tv2 unconditionally. A decode opts into whole pages
-        # by negotiating tv2. An old prefill therefore keeps both ends on slices.
-        if (
+    def _configure_wire(self, mode: DisaggregationMode, args: KVArgs) -> None:
+        # Only NHD peers can negotiate tv3. A head-major page has no contiguous
+        # token rows for either the whole-page transpose or the slice fallback.
+        self.require_page_head_groups = (
             mode == DisaggregationMode.DECODE
-            and not envs.SGLANG_DISAGG_DECODE_PAGE_HEAD_GROUPS.get()
+            and envs.SGLANG_DISAGG_DECODE_PAGE_HEAD_GROUPS.get()
+        )
+        self.head_major_kv = any(
+            layout in ("hnd", "vectorized_5d") for layout in args.mha_page_layouts
+        )
+        nhd = bool(args.mha_page_layouts) and all(
+            layout == "nhd" for layout in args.mha_page_layouts
+        )
+        if nhd and (
+            mode == DisaggregationMode.PREFILL or self.require_page_head_groups
         ):
-            return {0: (0, 0), 1: (1, 1)}
-        return cls.supported_versions
+            self.supported_versions = MoriKVManager.supported_versions
+        else:
+            self.supported_versions = {0: (0, 0), 1: (1, 1)}
 
     def __init__(
         self,
@@ -221,7 +230,7 @@ class MoriKVManager(CommonKVManager):
         server_args: ServerArgs,
         is_mla_backend: Optional[bool] = False,
     ):
-        self.supported_versions = self._local_versions(disaggregation_mode)
+        self._configure_wire(disaggregation_mode, args)
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
         self._local_keys = BufferKeys.for_buffers(
@@ -1251,8 +1260,15 @@ class MoriKVManager(CommonKVManager):
 
         if peer_info.decode_tp_size == self.attn_tp_size:
             layer_plan = self._build_contiguous_transfer_plan(grouped_plan, kv_item_len)
+        elif self.attn_tp_size > peer_info.decode_tp_size and (
+            self.head_major_kv
+            or peer_info.transport_ver == mori_v1.UNVERIFIED_PAGE_HEAD_GROUPS_VER
+        ):
+            raise RuntimeError(
+                "MoRI TP-down requires token-major KV and cannot use unverified tv2 pages"
+            )
         elif (
-            peer_info.dst_page_head_groups
+            peer_info.transport_ver == mori_v1.PAGE_HEAD_GROUPS_VER
             and self.attn_tp_size > peer_info.decode_tp_size
         ):
             if any(size != kv_item_len for size in self.kv_args.kv_item_lens):
@@ -1685,10 +1701,10 @@ class MoriKVManager(CommonKVManager):
         page_grouped = (
             state_type == StateType.SWA
             and not (self.is_mla_backend or self.is_hybrid_mla_backend)
-            and peer_info.dst_page_head_groups
+            and peer_info.transport_ver == mori_v1.PAGE_HEAD_GROUPS_VER
             and self.attn_tp_size > peer_info.decode_tp_size
         )
-        if page_grouped and self.kv_args.swa_kv_cache_layout not in (None, "nhd"):
+        if page_grouped and self.kv_args.swa_kv_cache_layout != "nhd":
             raise RuntimeError("Whole-page MoRI requires token-major SWA pages")
         # TP mismatch check for non-MLA SWA
         if (
@@ -2052,6 +2068,28 @@ class MoriKVSender(CommonKVSender):
 
 
 class MoriKVReceiver(CommonKVReceiver):
+    def _setup_bootstrap_infos(self):
+        if (
+            not (self.kv_mgr.is_mla_backend or self.kv_mgr.is_hybrid_mla_backend)
+            and self.prefill_info.attn_tp_size > self.kv_mgr.attn_tp_size
+            and (
+                self.kv_mgr.head_major_kv
+                or (
+                    self.kv_mgr.require_page_head_groups
+                    and self.wire_version.transport_ver != mori_v1.PAGE_HEAD_GROUPS_VER
+                )
+            )
+        ):
+            self.kv_mgr.record_failure(
+                self.bootstrap_room,
+                "MoRI TP-down requires NHD KV on both peers and whole pages require transport version 3",
+            )
+            self.conclude_state = KVPoll.Failed
+            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+            self.bootstrap_infos = None
+            return
+        super()._setup_bootstrap_infos()
+
     def _poll(self) -> KVPoll:
         # CommonKVReceiver caches the terminal status under its lifecycle lock.
         # Only the first successful poll may transpose these pages in place.

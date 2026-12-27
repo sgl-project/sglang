@@ -110,6 +110,8 @@ class KVArgs:
     # Physical layout of the SWA sub-pool ("nhd", "hnd" or "vectorized_5d");
     # None when the SWA state is not held in an MHA sub-pool.
     swa_kv_cache_layout: Optional[str]
+    # Physical layouts of registered KV pages (full, draft and each window).
+    mha_page_layouts: Tuple[Optional[str], ...] = ()
     # NIXL KV packing: an SWA hybrid of NHD MHA pools (see setup_state_kv_args).
     kv_packable: bool = False
     # PD sends a full copy of this Index-K state to each Decode DCP rank.
