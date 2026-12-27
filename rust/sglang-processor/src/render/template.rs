@@ -231,7 +231,7 @@ impl JinjaTemplate {
             _ => None,
         };
         kwargs.entry("documents".into()).or_insert(Value::Null);
-        let continue_in_template = validate_jinja_kwargs(
+        validate_jinja_kwargs(
             body,
             defaults,
             &mut kwargs,
@@ -264,7 +264,9 @@ impl JinjaTemplate {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let continuation = split_jinja_continuation(&mut messages, continuing, format);
-        let final_text = mark_jinja_continuation(&mut messages, continue_in_template)?;
+        if messages.is_empty() {
+            return Err(error("no messages to render"));
+        }
         if messages
             .iter()
             .chain(tools.iter().flatten())
@@ -291,7 +293,7 @@ impl JinjaTemplate {
             args: &kwargs,
             add_generation_prompt,
         };
-        let mut prompt = match render_oai(formatter, &request) {
+        let prompt = match render_oai(formatter, &request) {
             Ok(rendered) => rendered.into_text(),
             Err(first_err) => {
                 // Mirror `serving_chat.py`: retry once with flat function-only tools
@@ -317,7 +319,6 @@ impl JinjaTemplate {
                 }
             }
         };
-        finish_jinja_continuation(&mut prompt, final_text)?;
         Ok((RenderedPrompt::text(prompt), continuation))
     }
 }
@@ -402,70 +403,6 @@ fn prepare_jinja_message(
     Ok(message)
 }
 
-fn mark_final_content(content: &mut Value, marker: &str) -> Result<String, TemplateError> {
-    let text = if let Some(parts) = content.as_array_mut() {
-        parts.iter_mut().rev().find_map(|part| part.get_mut("text"))
-    } else {
-        Some(content)
-    };
-    let text = text
-        .filter(|text| text.is_string())
-        .ok_or_else(|| TemplateError::Renderer {
-            message: "continue_final_message requires text in the last message".into(),
-        })?;
-    let original = text.as_str().unwrap_or_default().to_owned();
-    *text = format!("{original}{marker}").into();
-    Ok(original)
-}
-
-const END_MARKER: &str = "CONTINUE_FINAL_MESSAGE_TAG ";
-
-fn mark_jinja_continuation(
-    messages: &mut [Value],
-    continuing: bool,
-) -> Result<Option<String>, TemplateError> {
-    let last = messages.last_mut().ok_or_else(|| TemplateError::Renderer {
-        message: "no messages to render".into(),
-    })?;
-    continuing
-        .then(|| mark_final_content(&mut last["content"], END_MARKER))
-        .transpose()
-}
-
-/// Apply the Transformers `continue_final_message` marker in explicit Jinja mode
-/// after `validate_jinja_kwargs` checked kwarg compatibility.
-pub(in crate::render) fn explicit_jinja_continuation(
-    format: Option<bool>,
-    continuing: bool,
-    messages: &mut [Value],
-) -> Result<Option<String>, RenderError> {
-    if format.is_none() {
-        return Ok(None);
-    }
-    mark_jinja_continuation(messages, continuing).map_err(RenderError::from)
-}
-
-pub(in crate::render) fn finish_jinja_continuation(
-    prompt: &mut String,
-    final_text: Option<String>,
-) -> Result<(), RenderError> {
-    let Some(final_text) = final_text else {
-        return Ok(());
-    };
-    // Transformers' render_jinja_template removes the suffix after the marker.
-    let pos = prompt
-        .rfind(END_MARKER.trim_end())
-        .filter(|&pos| prompt[..pos].contains(final_text.trim()))
-        .ok_or("final message does not appear in the rendered chat")?;
-    let end = if prompt[pos..].starts_with(END_MARKER) {
-        pos
-    } else {
-        prompt[..pos].trim_end().len()
-    };
-    prompt.truncate(end);
-    Ok(())
-}
-
 impl ChatFormatter {
     pub(super) fn render_legacy_request(
         &self,
@@ -488,7 +425,7 @@ impl ChatFormatter {
                 message: message.into(),
             });
         }
-        let (kwargs, effort) = template_reasoning_args(body, defaults, self.effective_hooks())?;
+        let (kwargs, _effort) = template_reasoning_args(body, defaults, self.effective_hooks())?;
         let continuing =
             continues_final_message(body).map_err(|message| TemplateError::Renderer { message })?;
         let last_is_assistant = body["messages"]
@@ -497,7 +434,7 @@ impl ChatFormatter {
             .and_then(|message| message["role"].as_str())
             .is_some_and(|role| role.eq_ignore_ascii_case("assistant"));
         let continuing_assistant = continuing && last_is_assistant;
-        if !continuing_assistant && legacy.may_append_reasoning_prefix(&kwargs, effort.as_ref()) {
+        if !continuing_assistant && legacy.may_append_reasoning_prefix(&kwargs) {
             return Err(TemplateError::NeedsRenderFallback {
                 message: "the Python legacy reasoning prefix".into(),
             });
@@ -584,7 +521,7 @@ impl ChatFormatter {
                 } else {
                     TokenizationKwargMode::Strip
                 };
-            let continue_in_template = validate_jinja_kwargs(
+            validate_jinja_kwargs(
                 body,
                 defaults,
                 &mut kwargs,
@@ -592,11 +529,6 @@ impl ChatFormatter {
                 tokenization_mode,
                 false,
             )?;
-            if continue_in_template {
-                return Err(TemplateError::NeedsRenderFallback {
-                    message: "chat_template_kwargs.continue_final_message".into(),
-                });
-            }
         }
         let continuing =
             continues_final_message(body).map_err(|message| TemplateError::Renderer { message })?;
@@ -700,9 +632,7 @@ impl ChatFormatter {
                     request.messages.last(),
                     Some(ChatCompletionRequestMessage::Assistant(_))
                 );
-            if !continuing_assistant
-                && formatter.may_append_reasoning_prefix(&kwargs, effort.as_ref())
-            {
+            if !continuing_assistant && formatter.may_append_reasoning_prefix(&kwargs) {
                 return Err(TemplateError::NeedsRenderFallback {
                     message: "the Python legacy reasoning prefix".into(),
                 });
@@ -1303,14 +1233,7 @@ mod tests {
         );
         let disabled_body = json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "disabled"}});
         let enabled_default = HashMap::from([("thinking_mode".to_owned(), json!("enabled"))]);
-        assert_eq!(
-            render(&m3_legacy, disabled_body.clone(), &enabled_default).0,
-            m3_legacy
-                .render_request(disabled_body, &enabled_default)
-                .unwrap()
-                .0
-                .into_text()
-        );
+        assert_fallback_both(&m3_legacy, &disabled_body, &enabled_default);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1704,65 +1627,8 @@ mod tests {
     }
 
     #[test]
-    fn explicit_jinja_continuation_handles_parts_trim_missing_model_jinja_and_compat_decline() {
+    fn explicit_jinja_continuation_declines_across_strict_model_and_compat_paths() {
         let none = HashMap::new();
-
-        // OpenAI-parts template: marks trailing text part and truncates closing tag.
-        let parts_fmt = jinja(
-            "{% for m in messages %}<{{ m.role }}>{% for p in m.content %}{{ p.text }}{% endfor %}</{{ m.role }}>{% endfor %}",
-        );
-        let parts_req = json!({
-            "messages": [
-                {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
-                {"role": "assistant", "content": [{"type": "text", "text": "Hel"}]},
-            ],
-            "chat_template_kwargs": {"continue_final_message": true},
-        });
-        let prepared = parts_fmt
-            .prepare_chat_format(&parts_req, &none, false, false, Default::default())
-            .unwrap();
-        assert_eq!(prepared.prompt.as_str(), "<user>Hi</user><assistant>Hel");
-        assert!(prepared.continuation.is_empty());
-
-        // Empty content parts array -> 400.
-        let empty_parts = json!({
-            "messages": [
-                {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
-                {"role": "assistant", "content": []},
-            ],
-            "chat_template_kwargs": {"continue_final_message": true},
-        });
-        assert!(matches!(
-            parts_fmt.prepare_chat_format(&empty_parts, &none, false, false, Default::default()),
-            Err(TemplateError::Renderer { ref message })
-                if message == "continue_final_message requires text in the last message"
-        ));
-
-        // `| trim` strips END_MARKER's trailing space; `finish_jinja_continuation` trims trailing
-        // whitespace before `pos`, whereas a non-trimming template preserves trailing space.
-        let trim_fmt = jinja(
-            "{% for m in messages %}<{{ m.role }}>{{ m.content | trim }}</{{ m.role }}>{% endfor %}",
-        );
-        let plain_fmt = jinja(
-            "{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% endfor %}",
-        );
-        let trailing_space_req = json!({
-            "model": "m",
-            "messages": [
-                {"role": "user", "content": "Hi"},
-                {"role": "assistant", "content": "Hel "},
-            ],
-            "chat_template_kwargs": {"continue_final_message": true},
-        });
-        let trimmed = trim_fmt
-            .prepare_chat_format(&trailing_space_req, &none, false, false, Default::default())
-            .unwrap();
-        assert_eq!(trimmed.prompt.as_str(), "<user>Hi</user><assistant>Hel");
-        let untrimmed = plain_fmt
-            .prepare_chat_format(&trailing_space_req, &none, false, false, Default::default())
-            .unwrap();
-        assert_eq!(untrimmed.prompt.as_str(), "<user>Hi</user><assistant>Hel ");
-
         let str_req = json!({
             "model": "m",
             "messages": [
@@ -1771,36 +1637,26 @@ mod tests {
             ],
             "chat_template_kwargs": {"continue_final_message": true},
         });
-
-        // Static message-dropping template -> 400 "final message does not appear".
-        let dropping = jinja("STATIC_ONLY");
-        assert!(matches!(
-            dropping.prepare_chat_format(&str_req, &none, false, false, Default::default()),
-            Err(TemplateError::Renderer { ref message })
-                if message == "final message does not appear in the rendered chat"
-        ));
-
-        // Model-Jinja (`Glm53`) explicit continuation truncates after the final message.
+        let plain_fmt = jinja(
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% endfor %}",
+        );
         let glm53 = ChatFormatter::from_tokenizer_config(&json!({
             "chat_template": "{#- [gMASK]<sop> Reasoning Effort: <tool_call> <arg_key> <arg_value> -#}{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% endfor %}"
         }))
         .unwrap();
         assert!(matches!(glm53, ChatFormatter::Glm53 { .. }));
-        let glm_prepared = glm53
-            .prepare_chat_format(&str_req, &none, false, false, Default::default())
-            .unwrap();
-        assert_eq!(
-            glm_prepared.prompt.as_str(),
-            "<user>Hi</user><assistant>Hel"
-        );
-
-        // `prepare_chat_format_compat` declines `chat_template_kwargs.continue_final_message`.
         let typed: CreateChatCompletionRequest = serde_json::from_value(str_req.clone()).unwrap();
-        assert!(matches!(
-            trim_fmt.prepare_chat_format_compat(&typed, &str_req, &none, false, false),
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message == "chat_template_kwargs.continue_final_message"
-        ));
+        for res in [
+            plain_fmt.prepare_chat_format(&str_req, &none, false, false, Default::default()),
+            glm53.prepare_chat_format(&str_req, &none, false, false, Default::default()),
+            plain_fmt.prepare_chat_format_compat(&typed, &str_req, &none, false, false),
+        ] {
+            assert!(matches!(
+                res,
+                Err(TemplateError::NeedsRenderFallback { ref message })
+                    if message == "chat_template_kwargs.continue_final_message"
+            ));
+        }
     }
 
     #[test]
