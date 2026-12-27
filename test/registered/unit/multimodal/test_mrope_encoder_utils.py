@@ -17,7 +17,10 @@ from sglang.srt.multimodal.mm_utils import (
     run_dp_sharded_vision_model_on_items,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.mrope_rope_index import get_rope_index
+from sglang.srt.multimodal.mrope_rope_index import (
+    get_image_mrope_positions,
+    get_rope_index,
+)
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
     DP_ENCODER_RANK_KEY,
@@ -265,6 +268,30 @@ class TestDpEncoderRankIsNotTakenFromInput(CustomTestCase):
             MultimodalProcessorOutput(input_ids=[1], mm_items=[item])
         )
         self.assertNotIn(DP_ENCODER_RANK_KEY, mm_inputs.mm_items[0].model_specific_data)
+
+
+class TestImageMropePositions(CustomTestCase):
+    def test_non_square_grids_match_get_rope_index(self):
+        start, video, image, end = 10, 11, 12, 13
+        grids = [[1, 4, 6], [1, 6, 2]]  # 2x3 and 3x1 after merging
+        ids = [1, start] + [image] * 6 + [end, 2, start] + [image] * 3 + [end, 3]
+        input_ids = torch.tensor([ids])
+        spans = [(2, 8), (11, 14)]
+
+        positions, delta = get_image_mrope_positions(
+            len(ids), spans, grids, 2, input_ids.dtype, input_ids.device
+        )
+        expected_positions, expected_delta = get_rope_index(
+            spatial_merge_size=2,
+            image_token_id=image,
+            video_token_id=video,
+            vision_start_token_id=start,
+            model_type="qwen3_vl",
+            input_ids=input_ids,
+            image_grid_thw=torch.tensor(grids),
+        )
+        self.assertTrue(torch.equal(positions, expected_positions))
+        self.assertTrue(torch.equal(delta, expected_delta))
 
 
 class TestPerFrameVideoGrid(CustomTestCase):

@@ -15,7 +15,9 @@ from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
+    MetadataBuffers,
     all_reduce_flags,
+    defers_decode_allocation,
     is_aborted,
     poll_and_all_reduce_attn_cp_tp_group,
 )
@@ -206,6 +208,9 @@ class SchedulerPPMixin:
     _pp_layout_launch_seq: int = 0
     # SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H engaged (`init_pp_loop_state`).
     _pp_prefill_result_async_d2h: bool = False
+    # Copy PP prefill EAGLE draft rows to host (`init_pp_loop_state`).
+    _pp_prefill_draft_async_d2h: bool = False
+    disagg_metadata_buffers: Optional[MetadataBuffers] = None
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -220,6 +225,9 @@ class SchedulerPPMixin:
     # The KV-sharing sources the model splits its PP stages along; set by the PD
     # prefill loop.
     _pp_kv_source_layers: Optional[List[int]] = None
+    pp_comm_stream = None
+    pp_comm_stream_ctx = nullcontext()
+    _pp_stage_capacity_initialized: bool = False
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -360,8 +368,7 @@ class SchedulerPPMixin:
             and isinstance(self.tree_cache, UnifiedRadixCache)
             and not kv_mgr.is_hybrid_mla_backend
             and set(kv_mgr.kv_args.state_types) <= _PP_PD_EARLY_SEND_STATE_TYPES
-            and get_disagg().disaggregation_decode_allocation_policy
-            != "prefill_complete"
+            and not defers_decode_allocation()
             and self.kv_checksum_computer is None
             and not self.enable_staging
             and not self.enable_unified_cache_external_linker
@@ -658,6 +665,7 @@ class SchedulerPPMixin:
                     prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
                     self.running_batch = prefill_plan.running_batch
+                    self.signal_prefill_start_decode_readiness(batch)
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
@@ -1082,6 +1090,14 @@ class SchedulerPPMixin:
             and get_parallel().pp_size > 1
             and str(self.device).startswith("cuda")
         )
+        self._pp_prefill_draft_async_d2h = (
+            self._pp_prefill_result_async_d2h
+            and self.spec_algorithm.is_eagle()
+            and not (
+                isinstance(self.disagg_metadata_buffers, MetadataBuffers)
+                and self.disagg_metadata_buffers.on_device
+            )
+        )
 
         self.send_req_work = []
         self.send_proxy_work = []
@@ -1093,10 +1109,9 @@ class SchedulerPPMixin:
         # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
         # stream so async sends do not fence the next forward through the
         # scheduler stream. Otherwise they stay on the current stream.
-        self.pp_comm_stream = None
-        self.pp_comm_stream_ctx = nullcontext()
         if (
-            envs.SGLANG_PP_COMM_OVERLAP.get()
+            self.pp_comm_stream is None
+            and envs.SGLANG_PP_COMM_OVERLAP.get()
             and torch.cuda.is_available()
             and str(self.device).startswith("cuda")
         ):
@@ -1117,7 +1132,9 @@ class SchedulerPPMixin:
         # Like the bootstrap poll forwards, the transfer-queue release decision
         # forwards stay un-waited for the PP loop's depth.
         self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
-        self._pp_init_stage_capacity()
+        if not self._pp_stage_capacity_initialized:
+            self._pp_init_stage_capacity()
+            self._pp_stage_capacity_initialized = True
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:
         """Under unified memory, share the stages' geometry (sized after capture) so
@@ -1177,10 +1194,8 @@ class SchedulerPPMixin:
 
     def process_bootstrapped_queue(self: Scheduler):
         # Local-result eligibility shares the bootstrap poll with parked requests.
-        if (
-            self._pp_pd_local_result_on
-            or get_disagg().disaggregation_decode_allocation_policy
-            == "prefill_complete"
+        if self._pp_pd_local_result_on or defers_decode_allocation(
+            get_disagg().disaggregation_decode_allocation_policy
         ):
             self.move_bootstrapped_and_resolve_parked_pp(self.waiting_queue)
         else:
@@ -1296,8 +1311,8 @@ class SchedulerPPMixin:
         return next_pp_outputs, next_batch_result, d2h_event
 
     def _pp_send_reqs_to_next_stage(self: Scheduler, recv_reqs: List) -> List[P2PWork]:
-        work = self._pp_send_pyobj_to_next_stage(
-            strip_mm_features_for_pp_relay(recv_reqs), async_send=True
+        work = self.request_receiver.send_pp_reqs(
+            strip_mm_features_for_pp_relay(recv_reqs)
         )
         # The next stage receives a verdict only once it has these requests.
         work += self._pp_verdict_send_work
@@ -1305,7 +1320,10 @@ class SchedulerPPMixin:
         return work
 
     def _pp_send_pyobj_to_next_stage(
-        self: Scheduler, data, async_send: bool = False, tag: int = 0
+        self: Scheduler,
+        data,
+        async_send: bool = False,
+        tag: int = 0,
     ):
         p2p_work = []
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
@@ -2233,7 +2251,11 @@ class SchedulerPPMixin:
                 )
                 if self._pp_prefill_result_async_d2h:
                     # Before the result event, so its synchronize covers the copies.
-                    copy_pp_prefill_result_to_host(batch_result)
+                    copy_pp_prefill_result_to_host(
+                        batch_result,
+                        copy_draft=self._pp_prefill_draft_async_d2h
+                        and any(req is not target.chunked_req for req in target.reqs),
+                    )
                 d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
                 if (
                     batch_result.logits_output is not None

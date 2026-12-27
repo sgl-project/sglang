@@ -4,7 +4,7 @@
 import json
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from tokenizers import Tokenizer as BackendTokenizer
@@ -112,6 +112,13 @@ class TestWebToolContract(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("not in allowed_domains", redirected.error)
         self.assertEqual(redirected.results, [])
+
+        for pages in ([], [{"text": ""}]):
+            backend.contents = AsyncMock(return_value={"results": pages})
+            (empty,) = await web_tools.execute_web_tool_calls(
+                backend, [("c4", "web_fetch", json.dumps({"url": DOC_URL}))], config
+            )
+            self.assertEqual(empty.error_code, "url_not_accessible")
 
     def test_what_the_loop_reports_and_replays_survives_the_next_render(self):
         """A pair of parentheses balanced inside a URL belongs to it: cutting
@@ -350,6 +357,14 @@ class TestChatWebSearch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((usage["prompt_tokens"], usage["completion_tokens"]), (30, 21))
         # The streamed id is the engine rid every turn ran under.
         self.assertEqual({payload["id"] for payload in payloads}, {adapted[0].rid})
+
+    async def test_disabling_parallel_calls_runs_only_the_first_search_per_turn(self):
+        backend = FakeBackend()
+        chat = self._make_chat_serving(backend)
+        a, b, c = [_CALL.format("web_search", json.dumps({"query": q})) for q in "abc"]
+        self._stub_engine(chat, [a + "\n" + b, c, "done"])
+        await chat.handle_request(self._web_request(parallel_tool_calls=False), None)
+        self.assertEqual(backend.calls, [("search", "a"), ("search", "c")])
 
     async def test_a_request_the_loop_cannot_run_is_rejected_upfront(self):
         """No query may leave the server for a request the loop cannot serve,
