@@ -8,6 +8,12 @@
 * ``SGLANG_OPT_H124_EMBED``: a replicated (tp 1) embedding lookup of at most 64 rows is one Triton
   row gather that reads the int32/int64 ids directly (stock: an int64 cast + torch's
   indexSelectSmallIndex at <<<32, 128>>>, ~7 us for 6 rows at 6K hidden). Rows are copied bitwise.
+* ``SGLANG_OPT_H124_L2_PIN=<MiB>``: pin the first <MiB> of the (target = draft, shared) lm_head shard in
+  the L2 persisting set-aside. The target verify, the draft extend and the four draft steps read the same
+  shard every cycle (6 GEMVs, ~147 us/cycle at 6.5 TB/s); persisting lines are not evicted by the normal
+  streaming of the other weights. A side stream carries the access-policy window and re-reads the region
+  at most every SGLANG_OPT_H124_L2_PIN_PERIOD seconds (default 0.25); no other kernel or graph changes, so
+  every result is bit-identical (only where the bytes come from changes).
 """
 
 from __future__ import annotations
@@ -170,6 +176,92 @@ def embed(weight: torch.Tensor, ids: torch.Tensor, out_alloc):
     stats["embed"] += 1
     _log_once("embed", "embed: %d-row replicated lookup as one Triton row gather (hidden %d)", n, H)
     return out
+
+
+
+# ---- L2 pin of the shared lm_head shard ----
+import ctypes
+import time
+
+
+class _APW(ctypes.Structure):
+    _fields_ = [("base_ptr", ctypes.c_void_p), ("num_bytes", ctypes.c_size_t), ("hitRatio", ctypes.c_float),
+                ("hitProp", ctypes.c_int), ("missProp", ctypes.c_int)]
+
+
+class _AttrVal(ctypes.Union):
+    _fields_ = [("apw", _APW), ("pad", ctypes.c_char * 64)]
+
+
+def _pin_mib() -> int:
+    try:
+        return int(os.environ.get("SGLANG_OPT_H124_L2_PIN", "0") or 0)
+    except ValueError:
+        return 0
+
+
+L2_PIN_MIB = _pin_mib()
+_pin = {"state": None, "last": 0.0, "period": float(os.environ.get("SGLANG_OPT_H124_L2_PIN_PERIOD", "0.25") or 0.25)}
+
+
+def _pin_setup(weight: torch.Tensor):
+    cu = ctypes.CDLL("libcuda.so.1")
+    dev = weight.device.index if weight.device.index is not None else torch.cuda.current_device()
+    v = ctypes.c_int()
+    cu.cuDeviceGetAttribute(ctypes.byref(v), 108, ctypes.c_int(dev))  # CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE
+    max_persist = v.value
+    cu.cuDeviceGetAttribute(ctypes.byref(v), 109, ctypes.c_int(dev))  # CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE
+    max_window = v.value
+    nbytes = min(L2_PIN_MIB << 20, max_persist, max_window, weight.numel() * weight.element_size())
+    nbytes -= nbytes % 4096
+    if nbytes <= 0:
+        return None
+    torch.cuda.set_device(weight.device)
+    rc = cu.cuCtxSetLimit(6, ctypes.c_size_t(nbytes))  # CU_LIMIT_PERSISTING_L2_CACHE_SIZE
+    got = ctypes.c_size_t()
+    cu.cuCtxGetLimit(ctypes.byref(got), 6)
+    stream = torch.cuda.Stream(device=weight.device)
+    val = _AttrVal()
+    val.apw.base_ptr = weight.data_ptr()
+    val.apw.num_bytes = nbytes
+    val.apw.hitRatio = 1.0
+    val.apw.hitProp = 2  # persisting
+    val.apw.missProp = 1  # streaming
+    rc2 = cu.cuStreamSetAttribute(ctypes.c_void_p(stream.cuda_stream), 1, ctypes.byref(val))  # ACCESS_POLICY_WINDOW
+    flat = weight.reshape(-1).view(torch.uint8)[:nbytes].view(torch.int32)
+    logger.info(
+        "H124 L2 pin: %d MiB of the lm_head shard (%d MiB) in the persisting set-aside (limit rc %s got %d MiB, "
+        "max %d MiB, window rc %s)", nbytes >> 20, (weight.numel() * weight.element_size()) >> 20, rc,
+        got.value >> 20, max_persist >> 20, rc2)
+    if rc != 0 or rc2 != 0:
+        return None
+    return {"stream": stream, "region": flat, "nbytes": nbytes}
+
+
+def maybe_pin(weight_getter) -> None:
+    """Call once per decode step on the host. Re-reads the pinned region on the side stream at most every
+    period seconds (the first call sets the limit and the window)."""
+    if L2_PIN_MIB <= 0:
+        return
+    st = _pin["state"]
+    if st is None:
+        try:
+            w = weight_getter()
+            st = _pin_setup(w) if w is not None else None
+        except Exception as e:  # never break serving for a cache hint
+            logger.warning("H124 L2 pin disabled: %r", e)
+            st = None
+        _pin["state"] = st if st is not None else False
+        if not st:
+            return
+    elif st is False:
+        return
+    now = time.monotonic()
+    if now - _pin["last"] < _pin["period"]:
+        return
+    _pin["last"] = now
+    with torch.cuda.stream(st["stream"]):
+        st["region"].sum(dtype=torch.int64)
 
 
 install()
