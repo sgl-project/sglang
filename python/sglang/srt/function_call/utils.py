@@ -97,6 +97,10 @@ def _normalize_single_type(raw: Any) -> Any:
         return raw
     if raw in _STANDARD_JSON_SCHEMA_TYPES:
         return raw
+    # DB/ORM array spellings carry a trailing ``[]`` (`integer[]`, `text[]`,
+    # `varchar(255)[]`); match them before the `(` split below drops the suffix.
+    if raw.strip().endswith("[]"):
+        return "array"
     # ``split("(", 1)[0]`` strips parenthesized params like ``varchar(255)``
     # or ``decimal(10,2)`` without the overhead of a regex per call.
     base = raw.split("(", 1)[0].strip().lower()

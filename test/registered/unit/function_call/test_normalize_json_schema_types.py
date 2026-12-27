@@ -319,6 +319,24 @@ class TestNormalizeJsonSchemaTypes(CustomTestCase):
             except SchemaError as e:
                 self.fail(f"type {t!r} -> {schema['properties']['x']['type']!r}: {e}")
 
+    def test_db_array_type_names_become_array(self):
+        """PostgreSQL-style array type names map to array, not a scalar alias."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "ids": {"type": "integer[]"},
+                "tags": {"type": "text[]"},
+                "names": {"type": "varchar(255)[]"},
+                "scores": {"type": "float64[]"},
+                "matrix": {"type": "int[][]"},
+            },
+        }
+        normalize_json_schema_types(schema)
+        props = schema["properties"]
+        for key in ("ids", "tags", "names", "scores", "matrix"):
+            self.assertEqual(props[key]["type"], "array")
+        self._assert_accepts(schema)
+
     def test_pre_existing_400_schema_now_accepted(self):
         schema = {
             "type": "object",
