@@ -83,6 +83,7 @@ def chunk_gated_delta_rule_fwd(
         and initial_state_indices is not None
         and cu_seqlens is not None
         and q.shape[1] >= CHUNK_SIZE
+        and k.shape[-1] <= 128
     )
     if use_init_h0:
         h = None

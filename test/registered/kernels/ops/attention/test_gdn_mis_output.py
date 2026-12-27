@@ -678,24 +678,27 @@ class TestGDNMISOutput(CustomTestCase):
     def test_readonly_single_chunk_and_peeled_multichunk_match_reference(self):
         torch.manual_seed(17)
         cases = (
-            ([18, 64, 1, 32], True, 4, 4, False),
-            ([65, 90, 128, 177], False, 4, 4, False),
-            ([12, 20], True, 4, 4, False),  # total_tokens < 64 fallback
-            ([18, 64, 32], True, 2, 4, True),  # grouped heads + -1 sentinel
-            ([65, 90], False, 2, 4, True),  # multi-chunk grouped + -1 sentinel
+            ([18, 64, 1, 32], True, 4, 4, False, torch.bfloat16),
+            ([65, 90, 128, 177], False, 4, 4, False, torch.bfloat16),
+            ([18, 64, 32], True, 4, 4, False, torch.float16),
+            ([65, 90], False, 4, 4, False, torch.float16),
+            ([12, 20], True, 4, 4, False, torch.bfloat16),  # total_tokens < 64 fallback
+            ([18, 64, 32], True, 2, 4, True, torch.bfloat16),  # grouped heads + -1 sentinel
+            ([65, 90], False, 2, 4, True, torch.bfloat16),  # multi-chunk grouped + -1 sentinel
         )
-        for lengths, single_chunk_only, k_heads, v_heads, include_invalid in cases:
+        for lengths, single_chunk_only, k_heads, v_heads, include_invalid, dtype in cases:
             with self.subTest(
                 lengths=lengths,
                 single_chunk_only=single_chunk_only,
                 k_heads=k_heads,
                 v_heads=v_heads,
                 include_invalid=include_invalid,
+                dtype=dtype,
             ):
                 total_tokens = sum(lengths)
                 dim = 128
                 q = torch.randn(
-                    1, total_tokens, k_heads, dim, device="cuda", dtype=torch.bfloat16
+                    1, total_tokens, k_heads, dim, device="cuda", dtype=dtype
                 )
                 k = l2norm_fwd(
                     torch.randn(
@@ -704,11 +707,11 @@ class TestGDNMISOutput(CustomTestCase):
                         k_heads,
                         dim,
                         device="cuda",
-                        dtype=torch.bfloat16,
+                        dtype=dtype,
                     )
                 )
                 v = torch.randn(
-                    1, total_tokens, v_heads, dim, device="cuda", dtype=torch.bfloat16
+                    1, total_tokens, v_heads, dim, device="cuda", dtype=dtype
                 )
                 g = -torch.rand(
                     1, total_tokens, v_heads, device="cuda", dtype=torch.float32
