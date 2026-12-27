@@ -7687,6 +7687,17 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
+    # H151: the CUDA Sanitizer can only report kernel code addresses for contexts created after it subscribed, so
+    # the mega top-k code prefetch (SGLANG_NVIDIA_MEGA_H151_CODEPF=1) subscribes here, before this rank's CUDA
+    # init. Mega reads the range at its first eager DSA layer and unsubscribes before any decode graph capture.
+    if os.environ.get("SGLANG_NVIDIA_MEGA_H151_CODEPF", "0").strip() not in ("", "0"):
+        try:
+            from sgl_nvidia_mega.common import codepf as _h151_codepf
+
+            _h151_rc = _h151_codepf.init("topk_small_batch_cluster_kernel")
+            logger.info(f"H151 sanitizer subscribed before CUDA init (rc={_h151_rc})")
+        except Exception as _h151_e:  # the prefetch then stays off (mega logs it)
+            logger.warning(f"H151 early sanitizer subscription failed: {_h151_e!r}")
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.
