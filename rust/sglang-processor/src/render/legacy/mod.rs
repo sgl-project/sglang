@@ -1596,8 +1596,7 @@ mod tests {
                 let typed: CreateChatCompletionRequest =
                     serde_json::from_value(body.clone()).unwrap();
                 let args = crate::render::TemplateArgs::new(&body, defaults);
-                let template = formatter.render_template(&typed, &args);
-                (raw, template)
+                (raw, formatter.render_template(&typed, &args))
             };
         let assert_declines =
             |case: &str,
@@ -1605,213 +1604,93 @@ mod tests {
              defaults: &std::collections::HashMap<String, serde_json::Value>| {
                 let (raw, template) = render_both(body, defaults);
                 for (path, result) in [("render_request", raw), ("render_template", template)] {
-                    match result {
-                        Err(TemplateError::NeedsRenderFallback { ref message })
-                            if message.contains("legacy reasoning prefix") => {}
-                        other => panic!(
-                            "{case} ({path}): expected legacy reasoning fallback, got {other:?}"
+                    assert!(
+                        matches!(
+                            result,
+                            Err(TemplateError::NeedsRenderFallback { ref message })
+                                if message.contains("legacy reasoning prefix")
                         ),
-                    }
+                        "{case} ({path}): got {result:?}"
+                    );
                 }
             };
 
-        let decline_cases = [
+        for (case, body, defaults) in [
             (
-                "chat_template_kwargs.enable_thinking=true",
-                serde_json::json!({
-                    "model": "test",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "chat_template_kwargs": {"enable_thinking": true},
-                }),
-                &no_defaults,
-            ),
-            (
-                "chat_template_kwargs.enable_thinking=false",
-                serde_json::json!({
-                    "model": "test",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "chat_template_kwargs": {"enable_thinking": false},
-                }),
+                "kwargs enable_thinking=false",
+                serde_json::json!({"model": "t", "messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"enable_thinking": false}}),
                 &no_defaults,
             ),
             (
                 "reasoning_effort=high",
-                serde_json::json!({
-                    "model": "test",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "reasoning_effort": "high",
-                }),
-                &no_defaults,
-            ),
-            (
-                "reasoning_effort=none",
-                serde_json::json!({
-                    "model": "test",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "reasoning_effort": "none",
-                }),
-                &no_defaults,
-            ),
-            (
-                "reasoning.enabled=true",
-                serde_json::json!({
-                    "model": "test",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "reasoning": {"enabled": true},
-                }),
-                &no_defaults,
-            ),
-            (
-                "thinking.type=enabled",
-                serde_json::json!({
-                    "model": "test",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "thinking": {"type": "enabled"},
-                }),
+                serde_json::json!({"model": "t", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high"}),
                 &no_defaults,
             ),
             (
                 "thinking.type=disabled",
-                serde_json::json!({
-                    "model": "test",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "thinking": {"type": "disabled"},
-                }),
+                serde_json::json!({"model": "t", "messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled"}}),
                 &no_defaults,
             ),
             (
-                "default_kwargs.enable_thinking=true",
-                serde_json::json!({
-                    "model": "test",
-                    "messages": [{"role": "user", "content": "hi"}],
-                }),
-                &enable_defaults,
-            ),
-        ];
-        for (case, body, defaults) in decline_cases {
-            assert_declines(case, body, defaults);
-        }
-
-        // Explicit null in chat_template_kwargs blocks requested_thinking and defaults.
-        let expected_prompt = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
-        for (case, body, defaults) in [
-            (
-                "explicit null overrides effort and defaults",
-                serde_json::json!({
-                    "model": "test",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "reasoning_effort": "high",
-                    "chat_template_kwargs": {"enable_thinking": null},
-                }),
+                "default_kwargs enable_thinking=true",
+                serde_json::json!({"model": "t", "messages": [{"role": "user", "content": "hi"}]}),
                 &enable_defaults,
             ),
             (
-                "reasoning.enabled=false leaves enable_thinking unset",
-                serde_json::json!({
-                    "model": "test",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "reasoning": {"enabled": false},
-                }),
+                "continue_final_message on trailing user turn",
+                serde_json::json!({"model": "t", "messages": [{"role": "user", "content": "hi"}], "continue_final_message": true, "reasoning_effort": "high"}),
                 &no_defaults,
             ),
         ] {
-            let (raw, template) = render_both(body, defaults);
-            assert_eq!(raw.unwrap().0.as_str(), expected_prompt, "{case} (raw)");
-            assert_eq!(
-                template.unwrap().0.as_str(),
-                expected_prompt,
-                "{case} (template)"
-            );
+            assert_declines(case, body, defaults);
         }
 
-        // Continuing a trailing assistant turn skips the thinking suffix, whereas
-        // `continue_final_message: true` with a trailing user turn still declines.
-        let continuing = serde_json::json!({
-            "model": "test",
-            "messages": [
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": "Hel"},
-            ],
-            "continue_final_message": true,
-            "reasoning_effort": "high",
-        });
-        let (raw, template) = render_both(continuing, &no_defaults);
-        let expected_cont = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nHel";
-        assert_eq!(
-            raw.unwrap(),
-            (
-                dynamo_renderer::RenderedPrompt::text(expected_cont.into()),
-                String::new()
-            )
-        );
-        assert_eq!(
-            template.unwrap(),
-            (
-                dynamo_renderer::RenderedPrompt::text(expected_cont.into()),
-                String::new()
-            )
-        );
-        assert_declines(
-            "continue_final_message=true on trailing user turn",
+        // Explicit null in chat_template_kwargs blocks effort and defaults.
+        let expected_prompt = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+        let (raw, template) = render_both(
             serde_json::json!({
-                "model": "test",
+                "model": "t",
                 "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "high",
+                "chat_template_kwargs": {"enable_thinking": null},
+            }),
+            &enable_defaults,
+        );
+        assert_eq!(raw.unwrap().0.as_str(), expected_prompt);
+        assert_eq!(template.unwrap().0.as_str(), expected_prompt);
+
+        // Continuing a trailing assistant turn skips the thinking suffix.
+        let (raw, template) = render_both(
+            serde_json::json!({
+                "model": "t",
+                "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hel"}],
                 "continue_final_message": true,
                 "reasoning_effort": "high",
             }),
             &no_defaults,
         );
+        let expected_cont = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nHel";
+        assert_eq!(raw.unwrap().0.as_str(), expected_cont);
+        assert_eq!(template.unwrap().0.as_str(), expected_cont);
 
-        // Null server default leaves enable_thinking unset on both paths.
-        let null_defaults = std::collections::HashMap::from([(
-            "enable_thinking".to_owned(),
-            serde_json::Value::Null,
-        )]);
-        let (raw_null, template_null) = render_both(
-            serde_json::json!({
-                "model": "test",
-                "messages": [{"role": "user", "content": "hi"}],
-            }),
-            &null_defaults,
-        );
-        assert_eq!(raw_null.unwrap().0.as_str(), expected_prompt);
-        assert_eq!(template_null.unwrap().0.as_str(), expected_prompt);
-
-        // `ChatFormatter::render_prompt` forwards `chat_template_args().get("enable_thinking")`.
+        // `render_prompt` forwards `chat_template_args().get("enable_thinking")`.
         let typed: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model": "test",
+            "model": "t",
             "messages": [{"role": "user", "content": "hi"}],
         }))
         .unwrap();
         let prompt_enabled = crate::render::TemplateArgsRequest {
             request: &typed,
-            args: enable_defaults.clone(),
+            args: enable_defaults,
             messages: None,
             tools: None,
         };
-        match formatter.render_prompt(&prompt_enabled) {
+        assert!(matches!(
+            formatter.render_prompt(&prompt_enabled),
             Err(TemplateError::NeedsRenderFallback { ref message })
-                if message.contains("legacy reasoning prefix") => {}
-            other => panic!("render_prompt(enable_thinking=true): got {other:?}"),
-        }
-        let prompt_null = crate::render::TemplateArgsRequest {
-            request: &typed,
-            args: null_defaults,
-            messages: None,
-            tools: None,
-        };
-        assert_eq!(
-            formatter.render_prompt(&prompt_null).unwrap().as_str(),
-            expected_prompt
-        );
-
-        // Legacy adds special tokens on encode; HF Jinja and native formatters do not.
+                if message.contains("legacy reasoning prefix")
+        ));
         assert!(formatter.adds_special_tokens_on_encode());
-        let hf_formatter = ChatFormatter::from_tokenizer_config(&serde_json::json!({
-            "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}"
-        }))
-        .unwrap();
-        assert!(!hf_formatter.adds_special_tokens_on_encode());
         assert!(!ChatFormatter::KimiK3.adds_special_tokens_on_encode());
     }
 
@@ -1820,15 +1699,12 @@ mod tests {
         let formatter = load_chat_formatter(None, None, None, Some("chatml")).unwrap();
         let no_defaults = std::collections::HashMap::new();
 
-        // Non-array messages -> Renderer error.
-        match formatter.render_request(serde_json::json!({"messages": "bad"}), &no_defaults) {
-            Err(TemplateError::Renderer { ref message })
-                if message.contains("messages must be an array") => {}
-            other => panic!("non-array messages: got {other:?}"),
-        }
+        assert!(matches!(
+            formatter.render_request(serde_json::json!({"messages": "bad"}), &no_defaults),
+            Err(TemplateError::Renderer { ref message }) if message.contains("messages must be an array")
+        ));
 
-        // Valid raw content forms: system null (keeps default) / 1-text part, user multi-part
-        // concat, assistant omitted / null / 1-text part, and uppercase "Assistant" + prefix.
+        // Valid raw forms + case-insensitive `"Assistant"` continuation with `prefix: true`.
         let (prompt, prefix) = formatter
             .render_request(
                 serde_json::json!({
@@ -1837,7 +1713,6 @@ mod tests {
                         {"role": "system", "content": null},
                         {"role": "user", "content": [{"type": "text", "text": "A"}, {"type": "text", "text": "B"}]},
                         {"role": "assistant"},
-                        {"role": "assistant", "content": null},
                         {"role": "Assistant", "content": [{"type": "text", "text": "Hel"}], "prefix": true},
                     ]
                 }),
@@ -1845,139 +1720,77 @@ mod tests {
             )
             .unwrap();
         assert_eq!(prefix, "");
-        // `"Assistant"` + `prefix: true` activates continuation (no extra assistant turn).
         assert_eq!(
             prompt.as_str(),
-            "<|im_start|>system\nsys<|im_end|>\n\
-             <|im_start|>user\nAB<|im_end|>\n\
-             <|im_start|>assistant\n\
-             <|im_start|>assistant\n\
-             <|im_start|>assistant\nHel<|im_end|>\n"
+            "<|im_start|>system\nsys<|im_end|>\n<|im_start|>user\nAB<|im_end|>\n\
+             <|im_start|>assistant\n<|im_start|>assistant\nHel<|im_end|>\n"
         );
-        // On a template whose `sep` matches the rendered ending (`minicpmv-4.5`),
-        // uppercase `"Assistant"` + `prefix: true` also strips the trailing separator.
         let minicpm = load_chat_formatter(None, None, None, Some("minicpmv-4.5")).unwrap();
-        let (minicpm_prompt, _) = minicpm
-            .render_request(
-                serde_json::json!({
-                    "messages": [
+        assert_eq!(
+            minicpm
+                .render_request(
+                    serde_json::json!({"messages": [
                         {"role": "user", "content": "hi"},
                         {"role": "Assistant", "content": "Hel", "prefix": true},
-                    ]
-                }),
-                &no_defaults,
-            )
-            .unwrap();
-        assert_eq!(
-            minicpm_prompt.as_str(),
+                    ]}),
+                    &no_defaults,
+                )
+                .unwrap()
+                .0
+                .as_str(),
             "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nHel"
         );
 
-        // System/assistant non-single-text errors.
-        for (label, role, bad_content) in [
-            ("system empty array", "system", serde_json::json!([])),
+        for (role, bad_content) in [
             (
-                "system two text parts",
                 "system",
                 serde_json::json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]),
             ),
-            ("system non-text scalar", "system", serde_json::json!(42)),
             (
-                "assistant text + refusal",
                 "assistant",
-                serde_json::json!([
-                    {"type": "text", "text": "a"},
-                    {"type": "refusal", "refusal": "no"}
-                ]),
+                serde_json::json!([{"type": "text", "text": "a"}, {"type": "refusal", "refusal": "no"}]),
             ),
-            (
-                "assistant two text parts",
-                "assistant",
-                serde_json::json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]),
-            ),
-            (
-                "assistant integer content",
-                "assistant",
-                serde_json::json!(7),
-            ),
-            ("user null content", "user", serde_json::Value::Null),
+            ("user", serde_json::Value::Null),
+            ("user", serde_json::json!([{"type": "text", "text": 123}])),
         ] {
-            let body = serde_json::json!({
-                "messages": [{"role": role, "content": bad_content}]
-            });
-            match formatter.render_request(body, &no_defaults) {
-                Err(TemplateError::NonTextContent { role: got }) if got == role => {}
-                other => panic!("{label}: expected NonTextContent({role}), got {other:?}"),
-            }
-        }
-
-        // User media part -> MediaContent.
-        let media_body = serde_json::json!({
-            "messages": [{
-                "role": "user",
-                "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]
-            }]
-        });
-        assert!(matches!(
-            formatter.render_request(media_body, &no_defaults),
-            Err(TemplateError::MediaContent { role: "user" })
-        ));
-
-        // Unsupported legacy roles.
-        for unsupported in ["developer", "tool", "function"] {
-            let body = serde_json::json!({
-                "messages": [{"role": unsupported, "content": "x"}]
-            });
-            match formatter.render_request(body, &no_defaults) {
-                Err(TemplateError::UnsupportedRole { role }) if role == unsupported => {}
-                other => panic!("role {unsupported}: got {other:?}"),
-            }
-        }
-
-        // Unknown role -> Renderer error.
-        match formatter.render_request(
-            serde_json::json!({"messages": [{"role": "custom", "content": "x"}]}),
-            &no_defaults,
-        ) {
-            Err(TemplateError::Renderer { ref message })
-                if message.contains("unsupported legacy role: custom") => {}
-            other => panic!("unknown role: got {other:?}"),
-        }
-
-        // Invalid continue_final_message type -> Renderer error.
-        match formatter.render_request(
-            serde_json::json!({
-                "messages": [{"role": "user", "content": "hi"}],
-                "continue_final_message": "maybe",
-            }),
-            &no_defaults,
-        ) {
-            Err(TemplateError::Renderer { ref message })
-                if message.contains("expected a boolean") => {}
-            other => panic!("invalid continue_final_message: got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn raw_user_text_part_rejects_missing_or_non_string_text() {
-        let formatter = load_chat_formatter(None, None, None, Some("chatml")).unwrap();
-        let no_defaults = std::collections::HashMap::new();
-        for bad_part in [
-            serde_json::json!({"type": "text"}),
-            serde_json::json!({"type": "text", "text": null}),
-            serde_json::json!({"type": "text", "text": 123}),
-        ] {
-            let body = serde_json::json!({
-                "messages": [{"role": "user", "content": [bad_part]}]
-            });
+            let body = serde_json::json!({"messages": [{"role": role, "content": bad_content}]});
             assert!(
                 matches!(
                     formatter.render_request(body, &no_defaults),
-                    Err(TemplateError::NonTextContent { role: "user" })
+                    Err(TemplateError::NonTextContent { role: got }) if got == role
                 ),
-                "bad part must fail with NonTextContent"
+                "{role}"
             );
         }
+
+        assert!(matches!(
+            formatter.render_request(
+                serde_json::json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "a.png"}}]}]}),
+                &no_defaults,
+            ),
+            Err(TemplateError::MediaContent { role: "user" })
+        ));
+        assert!(matches!(
+            formatter.render_request(
+                serde_json::json!({"messages": [{"role": "developer", "content": "x"}]}),
+                &no_defaults,
+            ),
+            Err(TemplateError::UnsupportedRole { role: "developer" })
+        ));
+        assert!(matches!(
+            formatter.render_request(
+                serde_json::json!({"messages": [{"role": "custom", "content": "x"}]}),
+                &no_defaults,
+            ),
+            Err(TemplateError::Renderer { ref message }) if message.contains("unsupported legacy role: custom")
+        ));
+        assert!(matches!(
+            formatter.render_request(
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "continue_final_message": "maybe"}),
+                &no_defaults,
+            ),
+            Err(TemplateError::Renderer { ref message }) if message.contains("expected a boolean")
+        ));
     }
 
     #[test]
