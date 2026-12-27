@@ -227,6 +227,8 @@ def _fuse_tensors(
     outlives anonymous memory) and says whether an earlier run already filled
     it -- then the pieces are not even read.
     """
+    if any(t.ndim == 0 for t in tensors):
+        tensors = [t.reshape(1) if t.ndim == 0 else t for t in tensors]
     if fused_tensor_factory is None or any(t.device.type != "cpu" for t in tensors):
         return torch.cat(tensors, dim=0)
     if (
