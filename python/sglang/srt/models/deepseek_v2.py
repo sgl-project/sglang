@@ -2717,7 +2717,6 @@ class DeepseekV2AttentionMLA(
         self.q_b_stream_full_scale = None
         self.w_kc_stream_shard = None
         self.w_kc_stream_transposed = False
-        self._next_qb_wkc_layer = None
 
         self.w_scale_k = None
         self.w_scale_v = None

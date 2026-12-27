@@ -176,7 +176,6 @@ def prepare_qb_wkc_stream_shards(model: torch.nn.Module) -> None:
         m.q_b_stream_shard = None
         m.q_b_stream_full_scale = None
         m.w_kc_stream_shard = None
-        m._next_qb_wkc_layer = None
         if not getattr(m, "has_q_b_proj", False) or getattr(m, "w_kc", None) is None:
             continue
         extracted = _extract_q_b_shard(m)
@@ -195,9 +194,25 @@ def prepare_qb_wkc_stream_shards(model: torch.nn.Module) -> None:
         total_bytes += q_b_shard.numel() * q_b_shard.element_size()
         total_bytes += w_kc_shard.numel() * w_kc_shard.element_size()
 
+    # Scheduling links live on the prefetcher, not on the modules: an
+    # nn.Module attribute would register the next layer as a child and
+    # pollute state_dict()/named_modules() with chained nested names.
+    # Slots are indexed by position in this list, so consecutive eligible
+    # layers always alternate parity even when full-attention layers sit
+    # between them (hybrid Kimi/Ling-style stacks); the adjacency-gated
+    # chain this replaces could not link across those gaps at all.
+    layers.sort(key=lambda m: m.layer_id)
+    prefetcher = get_qb_wkc_prefetcher()
+    prefetcher.next_layer.clear()
+    prefetcher.layer_slot.clear()
+    for pos, m in enumerate(layers):
+        # Slot, not position: precomputed once so the hot path (schedule /
+        # take / release) is a plain lookup. Position parity keeps
+        # consecutive eligible layers on opposite slots even across
+        # full-attention gaps.
+        prefetcher.layer_slot[m.layer_id] = pos % 2
     for cur, nxt in zip(layers, layers[1:]):
-        if nxt.layer_id == cur.layer_id + 1:
-            cur._next_qb_wkc_layer = nxt
+        prefetcher.next_layer[cur.layer_id] = nxt
 
     if layers:
         logger.info(
@@ -218,7 +233,15 @@ class _PairSlot:
 
 
 class _QbWkcPairPrefetcher:
-    """Two parity slots on a side stream: layer l+1 gathers while l computes."""
+    """Two parity slots on a side stream: the next eligible layer gathers
+    while the current one computes.
+
+    Slots are indexed by position in the eligible-layer list, not layer_id,
+    so consecutive eligible DSA layers alternate parity even when
+    full-attention layers sit between them (hybrid stacks); the previous
+    occupant of the target slot is then always two eligible layers back,
+    whose consumers provably finished.
+    """
 
     def __init__(self) -> None:
         self.stream = get_dsa_gather_stream()
@@ -232,6 +255,11 @@ class _QbWkcPairPrefetcher:
             and not is_tbo_enabled()
         )
         self.slots: dict[int, _PairSlot] = {}
+        # Scheduling links to the next streaming-eligible layer and each
+        # layer's parity slot, keyed by layer_id. Owned here (not on the
+        # modules) so the model tree stays clean.
+        self.next_layer: dict[int, DeepseekV2AttentionMLA] = {}
+        self.layer_slot: dict[int, int] = {}
 
     @staticmethod
     def _gather_q_b(
@@ -255,7 +283,7 @@ class _QbWkcPairPrefetcher:
         is_mxfp8 = getattr(m, "q_b_stream_full_scale", None) is not None
 
         group = get_parallel().attn_tp_group
-        slot = m.layer_id % 2
+        slot = self.layer_slot[m.layer_id]
         state = self.slots.get(slot)
         world_size = group.world_size
         q_b_shape = (shard_qb.shape[0] * world_size, *shard_qb.shape[1:])
@@ -293,7 +321,7 @@ class _QbWkcPairPrefetcher:
         """Return (q_b weight, optional pre-gathered MXFP8 scale, w_kc weight)."""
         scale_full = getattr(m, "q_b_stream_full_scale", None)
         is_mxfp8 = scale_full is not None
-        state = self.slots.get(m.layer_id % 2)
+        state = self.slots.get(self.layer_slot[m.layer_id])
         if (
             state is not None
             and state.layer_id == m.layer_id
@@ -312,9 +340,10 @@ class _QbWkcPairPrefetcher:
             self._gather_q_b(group, q_b_buf, shard_qb, is_mxfp8)
             w_kc_buf = group.all_gather(m.w_kc_stream_shard, dim=0)
 
-        # Schedule layer l+1 immediately: its shard is static, and its parity
-        # slot was freed by layer l-1's consumers.
-        self._schedule(getattr(m, "_next_qb_wkc_layer", None))
+        # Schedule the next eligible layer immediately: its shard is static,
+        # and its parity slot was freed by the previous eligible layer's
+        # consumers.
+        self._schedule(self.next_layer.get(m.layer_id))
         # Restore the [K, N] strided view quant_matmul expects for MXFP8.
         q_b_full = q_b_buf.transpose(0, 1) if is_mxfp8 else q_b_buf
         w_kc_full = w_kc_buf.transpose(1, 2) if m.w_kc_stream_transposed else w_kc_buf
@@ -322,7 +351,7 @@ class _QbWkcPairPrefetcher:
 
     def release(self, m: DeepseekV2AttentionMLA) -> None:
         """Record that layer m's Q/KC consumers finished reading its slot."""
-        state = self.slots.get(m.layer_id % 2)
+        state = self.slots.get(self.layer_slot[m.layer_id])
         if state is not None and state.layer_id == m.layer_id:
             state.free_event = torch.npu.current_stream().record_event()
 
