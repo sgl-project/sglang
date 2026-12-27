@@ -180,13 +180,12 @@ def _snapshot_pil(
     except OSError as e:
         raise ValueError(f"Could not decode image: {e}") from e
     orientation = _pil_exif_orientation(image) if apply_exif_orientation else 1
-    # preserve in-memory getexif() mutations dropped by PIL Image.copy()
-    if (
-        apply_exif_orientation
-        and orientation != 1
-        and _pil_exif_orientation(snapshot) != orientation
-    ):
-        snapshot.info["exif"] = image.getexif().tobytes()
+    # keep snapshot's live getexif() and serialized info["exif"] aligned with
+    # in-memory orientation edits (including resets back to 1)
+    if apply_exif_orientation and _pil_exif_orientation(snapshot) != orientation:
+        snapshot_exif = snapshot.getexif()
+        snapshot_exif[ExifTags.Base.Orientation] = orientation
+        snapshot.info["exif"] = snapshot_exif.tobytes()
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (

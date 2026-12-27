@@ -475,6 +475,23 @@ class TestArtifactProcessorsSkipRedundantTensorHashing(CustomTestCase):
         prompt = "describe <|vision_start|><|image_pad|><|vision_end|>"
         ori1 = _asymmetric_pil_with_exif(1)
         ori3 = _asymmetric_pil_with_exif(3)
+        ori3_in_memory = _asymmetric_pil_with_exif(3, in_memory_exif=True)
+        ori3_reset_to_1 = _asymmetric_pil_with_exif(3)
+        ori3_reset_to_1.getexif()[ExifTags.Base.Orientation] = 1
+
+        # verify decoded pixels match across serialized/in-memory orientation 3 and reset-to-1
+        dec1 = qwen.decode_media_snapshot(snapshot_media(ori1), Modality.IMAGE)
+        dec3 = qwen.decode_media_snapshot(snapshot_media(ori3), Modality.IMAGE)
+        dec3_mem = qwen.decode_media_snapshot(
+            snapshot_media(ori3_in_memory), Modality.IMAGE
+        )
+        dec_reset1 = qwen.decode_media_snapshot(
+            snapshot_media(ori3_reset_to_1), Modality.IMAGE
+        )
+        self.assertEqual(dec3.tobytes(), dec3_mem.tobytes())
+        self.assertEqual(dec1.tobytes(), dec_reset1.tobytes())
+        self.assertNotEqual(dec1.tobytes(), dec3.tobytes())
+
         recorder = _RecordingDigests()
         with recorder.patch():
             out1 = asyncio.run(
@@ -482,6 +499,16 @@ class TestArtifactProcessorsSkipRedundantTensorHashing(CustomTestCase):
             )
             out3 = asyncio.run(
                 qwen.process_mm_data_async([ori3], prompt, GenerateReqInput())
+            )
+            # fresh cache so ori3_in_memory genuinely preprocesses independently
+            qwen.clear_preprocess_cache()
+            out3_mem = asyncio.run(
+                qwen.process_mm_data_async([ori3_in_memory], prompt, GenerateReqInput())
+            )
+            out_reset1 = asyncio.run(
+                qwen.process_mm_data_async(
+                    [ori3_reset_to_1], prompt, GenerateReqInput()
+                )
             )
             out3_repeat = asyncio.run(
                 qwen.process_mm_data_async([ori3], prompt, GenerateReqInput())
@@ -492,9 +519,17 @@ class TestArtifactProcessorsSkipRedundantTensorHashing(CustomTestCase):
             torch.equal(out1.mm_items[0].feature, out3.mm_items[0].feature)
         )
         self.assertNotEqual(out1.mm_items[0].identity, out3.mm_items[0].identity)
+        self.assertTrue(
+            torch.equal(out3.mm_items[0].feature, out3_mem.mm_items[0].feature)
+        )
+        self.assertEqual(out3.mm_items[0].identity, out3_mem.mm_items[0].identity)
+        self.assertTrue(
+            torch.equal(out1.mm_items[0].feature, out_reset1.mm_items[0].feature)
+        )
+        self.assertEqual(out1.mm_items[0].identity, out_reset1.mm_items[0].identity)
         self.assertEqual(out3.mm_items[0].identity, out3_repeat.mm_items[0].identity)
 
-        # Muse-Spark under reuse admission
+        # Muse-Spark under reuse admission (serialized, in-memory, and reset-to-1)
         muse = self._make_muse_spark(args)
         muse_recorder = _RecordingDigests()
         with muse_recorder.patch():
@@ -512,10 +547,31 @@ class TestArtifactProcessorsSkipRedundantTensorHashing(CustomTestCase):
                     request_obj=GenerateReqInput(),
                 )
             )
+            muse.clear_preprocess_cache()
+            m3_mem = asyncio.run(
+                muse.process_mm_data_async(
+                    image_data=[ori3_in_memory],
+                    input_text="look <image>",
+                    request_obj=GenerateReqInput(),
+                )
+            )
+            m_reset1 = asyncio.run(
+                muse.process_mm_data_async(
+                    image_data=[ori3_reset_to_1],
+                    input_text="look <image>",
+                    request_obj=GenerateReqInput(),
+                )
+            )
         self.assertEqual(muse_recorder.large_tensor_count, 0)
         self.assertEqual(m1.mm_items[0].feature.shape, m3.mm_items[0].feature.shape)
         self.assertFalse(torch.equal(m1.mm_items[0].feature, m3.mm_items[0].feature))
         self.assertNotEqual(m1.mm_items[0].identity, m3.mm_items[0].identity)
+        self.assertTrue(torch.equal(m3.mm_items[0].feature, m3_mem.mm_items[0].feature))
+        self.assertEqual(m3.mm_items[0].identity, m3_mem.mm_items[0].identity)
+        self.assertTrue(
+            torch.equal(m1.mm_items[0].feature, m_reset1.mm_items[0].feature)
+        )
+        self.assertEqual(m1.mm_items[0].identity, m_reset1.mm_items[0].identity)
 
         # Processors with apply_exif_orientation=False (e.g. Kimi-K3) keep ignoring EXIF
         kimi = self._make_kimi_k3(args)
