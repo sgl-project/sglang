@@ -47,11 +47,11 @@ from sglang.multimodal_gen.runtime.platforms import (
 )
 
 VDN_MODEL_ID = "OpenVDN/vdn-minimax-h3"
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-# admission resolves hybrid_window_attn_h3, which only the CUDA platform registers
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+# admission resolves hybrid_window_attn_h3, registered on CUDA and ROCm
 requires_cuda_backend = pytest.mark.skipif(
-    not current_platform.is_cuda(),
-    reason="hybrid_window_attn_h3 admission needs NVIDIA CUDA",
+    not (current_platform.is_cuda() or current_platform.is_rocm()),
+    reason="hybrid_window_attn_h3 admission needs CUDA or ROCm",
 )
 
 
@@ -87,12 +87,115 @@ def test_vdn_h3_sampling_defaults_and_rejections() -> None:
         target={"short_edge": 768, "aspect_ratio": "auto", "duration_seconds": 5.0},
     )
     assert fl2va.task == "fl2va"
-    with pytest.raises(ValueError, match="ref2va was not trained"):
+    target = {"short_edge": 768, "aspect_ratio": "auto", "duration_seconds": 5.0}
+    ref2va = VDNH3SamplingParams(
+        prompt="<Picture 1> walks into <Picture 2>.",
+        task="ref2va",
+        conditions=[
+            {"type": "image", "uri": "a.png", "role": "reference"},
+            {"type": "image", "uri": "b.png", "role": "reference"},
+        ],
+        target=target,
+    )
+    assert ref2va.task == "ref2va"
+    assert ref2va.reference_resize_mode == "canvas"
+    with pytest.raises(ValueError, match="image references only"):
         VDNH3SamplingParams(
             prompt="p",
             task="ref2va",
-            conditions=[{"type": "image", "uri": "x.png", "role": "reference"}],
-            target={"short_edge": 768, "aspect_ratio": "auto", "duration_seconds": 5.0},
+            conditions=[{"type": "audio", "uri": "x.wav", "role": "reference"}],
+            target=target,
+        )
+    from collections import UserDict
+
+    with pytest.raises(ValueError, match="image references only"):
+        VDNH3SamplingParams(
+            prompt="p",
+            task="ref2va",
+            conditions=[UserDict(type="video", uri="x.mp4", role="reference")],
+            target=target,
+        )
+    with pytest.raises(ValueError, match="image references only"):
+        VDNH3SamplingParams(
+            prompt="p",
+            task="ref2va",
+            conditions=[
+                {"type": "image", "uri": "x.png", "role": "reference"},
+                {"type": "image", "uri": "k.png", "role": "keyframe", "frame_index": 0},
+            ],
+            target=target,
+        )
+
+
+@pytest.mark.parametrize(
+    "pipeline_config, admits_ref2va",
+    [(VDNH3PipelineConfig(), True), (MiniMaxH3PipelineConfig(), False)],
+)
+def test_fl2va_partition_admits_ref2va_like_only_for_vdn(
+    pipeline_config, admits_ref2va
+) -> None:
+    from unittest.mock import patch
+
+    from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
+        MiniMaxH3Pipeline,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+        ComposedPipelineBase,
+    )
+
+    model_index = {
+        "_minimax_h3": {
+            "schema_version": 1,
+            "partition": "fl2va",
+            "tasks": ["t2va", "fl2va"],
+            "sigma_shift_scales": {"video": 12.0, "audio": 3.0},
+        }
+    }
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.server_args = SimpleNamespace(
+        model_variant=None,
+        model_subfolder=None,
+        component_weights_paths={},
+        transformer_weights_path=None,
+        pipeline_config=pipeline_config,
+    )
+    with patch.object(ComposedPipelineBase, "_load_config", return_value=model_index):
+        pipeline._load_config()
+
+    metadata = pipeline.release_metadata
+    assert [metadata.canonical_task(t) for t in ("t2va", "fl2va")] == ["t2va", "fl2va"]
+    if admits_ref2va:
+        assert metadata.canonical_task("ref2va") == "ref2va"
+    else:
+        with pytest.raises(ValueError, match="not served"):
+            metadata.canonical_task("ref2va")
+
+
+def test_explicit_vdn_pipeline_selection_resolves_the_vdn_contract() -> None:
+    from sglang.multimodal_gen.registry import get_pipeline_config_classes
+
+    pipeline_config_cls, sampling_params_cls = get_pipeline_config_classes(
+        "VDNH3Pipeline"
+    )
+    assert pipeline_config_cls is VDNH3PipelineConfig
+    assert sampling_params_cls is VDNH3SamplingParams
+    defaults = sampling_params_cls()
+    assert defaults.num_inference_steps == 8
+    assert defaults.reference_resize_mode == "canvas"
+    target = {"short_edge": 768, "aspect_ratio": "auto", "duration_seconds": 5.0}
+    image = sampling_params_cls(
+        prompt="<Picture 1> waves.",
+        task="ref2va",
+        conditions=[{"type": "image", "uri": "a.png", "role": "reference"}],
+        target=target,
+    )
+    assert image.task == "ref2va"
+    with pytest.raises(ValueError, match="image references only"):
+        sampling_params_cls(
+            prompt="p",
+            task="ref2va",
+            conditions=[{"type": "audio", "uri": "x.wav", "role": "reference"}],
+            target=target,
         )
 
 
@@ -141,6 +244,33 @@ def test_vdn_h3_pipeline_config_rejections() -> None:
     args = _server_args()
     config.validate_server_args(args)
     assert args.attention_backend == "hybrid_window_attn_h3"
+
+
+def test_rocm_vdn_h3_backend_path_resolves(monkeypatch) -> None:
+    """ROCm hybrid_window_attn_h3 resolution must point to the relocated h3 module."""
+    import pkgutil
+    import sys
+    import types
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window import (
+        HybridWindowAttentionH3Backend,
+    )
+    from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
+
+    fake_aiter = types.ModuleType("aiter")
+    fake_aiter.flash_attn_varlen_func = object()
+    monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
+
+    backend_path = RocmPlatform.get_attn_backend_cls_str(
+        AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    assert (
+        backend_path
+        == "sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window.HybridWindowAttentionH3Backend"
+    )
+    assert pkgutil.resolve_name(backend_path) is HybridWindowAttentionH3Backend
 
 
 @requires_cuda_backend

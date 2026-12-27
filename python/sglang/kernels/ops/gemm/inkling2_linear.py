@@ -1,12 +1,23 @@
+import functools
+
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.gemm.sm12x_bf16_gemv import b12x_bf16_gemv
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_hip
 
 _is_hip = is_hip()
+# gfx950's 160 KB LDS fits every stage count the router reaches, so when every
+# visible GPU is gfx950 the launch keeps its stages without reading device metadata.
+_all_gfx95 = _is_hip and all(
+    "gfx95" in torch.cuda.get_device_properties(i).gcnArchName
+    for i in range(torch.cuda.device_count())
+)
 
 
 @triton.jit
@@ -151,6 +162,48 @@ def _k_group_blocks(m, n):
     )
 
 
+@functools.cache
+def lds_layout(device: int) -> tuple[int, bool]:
+    """(LDS bytes, whether Triton's stream pipeliner stages global loads through
+    registers rather than async copies straight into LDS)."""
+    props = triton.runtime.driver.active.utils.get_device_properties(device)
+    return props["max_shared_mem"], props["arch"].startswith("gfx94")
+
+
+def fit_num_stages(num_stages: int, stage_bytes: int, device: torch.device) -> int:
+    """num_stages, lowered on ROCm until the pipelined operand tiles (stage_bytes per
+    stage) fit in device's LDS. gfx942 keeps num_stages - 1 copies in its 64 KB (at
+    least one: a single stage still holds a tile); gfx950 keeps num_stages copies in
+    its 160 KB. The stage count does not change the accumulation order, so results
+    stay bitwise identical. Raises if even one stage does not fit."""
+    if not _is_hip:
+        return num_stages
+    limit, via_registers = lds_layout(device.index)
+
+    def lds_bytes(stages):
+        return max(1, stages - via_registers) * stage_bytes
+
+    while num_stages > 1 and lds_bytes(num_stages) > limit:
+        num_stages -= 1
+    if lds_bytes(num_stages) > limit:
+        raise ValueError(
+            f"A {stage_bytes}-byte operand stage does not fit the {limit}-byte LDS "
+            f"of {device}; use a smaller tile"
+        )
+    return num_stages
+
+
+@functools.cache
+def _k_group_partials_stages(
+    block_m, block_n, block_k, element_size, device, num_stages=3
+):
+    return fit_num_stages(
+        min(num_stages, 2) if block_n == 128 else num_stages,
+        (block_m + block_n) * block_k * element_size,
+        device,
+    )
+
+
 def _launch_k_group_partials(
     x, weight, partials, grid_groups, x2=None, weight2=None, block_k=256, num_stages=3
 ):
@@ -174,7 +227,15 @@ def _launch_k_group_partials(
         x2,
         weight2,
         num_warps=8 if wide else 4,
-        num_stages=min(num_stages, 2) if wide else num_stages,
+        num_stages=(
+            _k_group_partials_stages(
+                block_m, block_n, block_k, x.element_size(), x.device, num_stages
+            )
+            if _is_hip and not _all_gfx95
+            else min(num_stages, 2)
+            if wide
+            else num_stages
+        ),
         enable_fp_fusion=False,
         **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
     )
@@ -232,18 +293,41 @@ def uses_k_groups(
     x: torch.Tensor, weight: torch.Tensor, *, partials: bool = False
 ) -> bool:
     # gfx950's 160 KB LDS fits the split-K partials path only up to 128 rows; with
-    # partials (the caller sums them) ROCm also takes the 1-, 2- and 4-output weights
+    # partials (the caller sums them) ROCm also takes the 1-, 2- and 4-output weights.
+    # The row limit ties a row's sum to its batch: off under deterministic inference.
     return (
         x.is_cuda
         and torch.cuda.get_device_capability(x.device)[0] in (9, 10)
         and (
             not _is_hip
-            or (x.numel() <= 128 * x.shape[-1] and _k_group_tiles(x, weight) < 256)
+            or (
+                x.numel() <= 128 * x.shape[-1]
+                and _k_group_tiles(x, weight) < 256
+                and not is_batch_invariant_mode_enabled()
+            )
         )
         and x.dtype == weight.dtype == torch.bfloat16
         and x.stride(-1) == weight.stride(-1) == 1
         and weight.shape[1] >= 2560
         and (weight.shape[0] not in (1, 2, 4) or (partials and _is_hip))
+    )
+
+
+def _uses_sm120_gemv(x, weight, bias, out_dtype) -> bool:
+    # cuBLAS on SM120 leaves its GEMV for a 16x16 WMMA tile kernel at 2+ rows
+    # (2304->32 BF16: 15 us on RTX PRO 6000); b12x's SIMT GEMV stays under 5.5 us
+    # up to 16 rows. At 17-32 rows it takes 0.54-0.66x cuBLAS's time on 2304->32
+    # but 0.89-1.60x on 2304->128 (RTX PRO 6000, RTX 5090).
+    max_rows = 32 if weight.shape[0] <= 32 else 16
+    return (
+        bias is None
+        and x.is_cuda
+        and x.dtype == weight.dtype == torch.bfloat16
+        and out_dtype in (torch.bfloat16, torch.float32)
+        and weight.shape[0] <= 1024 <= weight.shape[1] == x.shape[-1]
+        and 0 < x.numel() // x.shape[-1] <= max_rows
+        and current_arch().is_sm(12)
+        and not is_batch_invariant_mode_enabled()
     )
 
 
@@ -255,6 +339,13 @@ def linear(
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     out_dtype = out_dtype or x.dtype
+    if _uses_sm120_gemv(x, weight, bias, out_dtype):
+        flat = x.reshape(-1, x.shape[-1])
+        out = torch.empty(
+            (flat.shape[0], weight.shape[0]), device=x.device, dtype=out_dtype
+        )
+        b12x_bf16_gemv(x=flat, weight=weight, out=out)
+        return out.view(*x.shape[:-1], weight.shape[0])
     if uses_k_groups(x, weight):
         flat = x.reshape(-1, x.shape[-1])
         out = torch.empty(

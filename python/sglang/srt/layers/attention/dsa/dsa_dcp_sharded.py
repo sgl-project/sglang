@@ -208,10 +208,17 @@ class DcpTopKMerge:
 
     @classmethod
     def create(
-        cls, group, max_rows: int, topk: int, dcp_rank: int
+        cls,
+        group,
+        max_rows: int,
+        topk: int,
+        dcp_rank: int,
+        cand_k: Optional[int] = None,
     ) -> Optional[DcpTopKMerge]:
         """Collective over ``group``. None unless it has 8 ranks (16 with the
-        megakernel), top-k is 2048, and its GPUs share NVLink multicast."""
+        megakernel), top-k is 2048, and its GPUs share NVLink multicast.
+        ``cand_k``: candidates per rank the buffer holds; None picks the per-world
+        default (the K3.1 megakernel's split merge passes its own)."""
         import torch.distributed._symmetric_memory as symm_mem
 
         # the certificate counts rank q's keys as positions p % world == q
@@ -234,7 +241,8 @@ class DcpTopKMerge:
         ):
             print_info_once("DSA DCP top-k merge off: ranks span NVLink domains")
             return None
-        cand_k = _DCP_MERGE_CAND_K_BY_WORLD.get(world, _DCP_MERGE_CAND_K)
+        if cand_k is None:
+            cand_k = _DCP_MERGE_CAND_K_BY_WORLD.get(world, _DCP_MERGE_CAND_K)
         buffer = symm_mem.empty(
             dcp_topk_merge_buffer_numel(world, max_rows, topk, cand_k),
             dtype=torch.int64,
@@ -666,7 +674,7 @@ _FUSED_TOPK_CREATED = False
 
 
 def init_dcp_fused_topk(
-    max_rows: int, topk: int, page_size: int, max_context_len: int
+    max_rows: int, topk: int, page_size: int, max_kv_len: int
 ) -> bool:
     """Collective over the DCP group; call on every rank before CUDA graph
     capture. Returns whether decode rows select and merge in one kernel."""
@@ -676,8 +684,8 @@ def init_dcp_fused_topk(
 
         _FUSED_TOPK = DcpTopKHip(page_size)
         return True
-    if max_context_len > DCP_FUSED_TOPK_MAX_CONTEXT:
-        print_info_once("DSA DCP fused top-k off: it needs context length <= 1M")
+    if max_kv_len > DCP_FUSED_TOPK_MAX_CONTEXT:
+        print_info_once("DSA DCP fused top-k off: it needs KV length <= 1M")
         return False
     if not _FUSED_TOPK_CREATED:  # one buffer per process, also when create declined
         _FUSED_TOPK_CREATED = True

@@ -14,6 +14,7 @@ from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
@@ -56,7 +57,7 @@ def _make_eagle_draft_runner(
     runner.raw_bs = raw_bs
     runner.bs = bs
     runner.model_runner = SimpleNamespace(
-        kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+        modelslim_cache_layout=None,
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
                 architectures=architectures, index_topk=index_topk
@@ -75,7 +76,7 @@ def _make_decode_runner(raw_bs=2, bs=2):
     runner.bs = bs
     runner.captured_req_width = 1
     runner.model_runner = SimpleNamespace(
-        kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+        modelslim_cache_layout=None,
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"])
         ),
@@ -90,7 +91,7 @@ def _make_decode_runner(raw_bs=2, bs=2):
     return runner
 
 
-class TestNPUCudaGraphBackend(unittest.TestCase):
+class TestNPUCudaGraphBackend(CustomTestCase):
     def test_replay_update_converts_legacy_sequence_lengths_to_int32_tensor(self):
         backend, runner = _make_backend()
         graph = mock.Mock()
@@ -181,7 +182,8 @@ class TestNPUCudaGraphBackend(unittest.TestCase):
             shape_key,
             SimpleNamespace(
                 forward_mode=SimpleNamespace(
-                    is_target_verify=mock.Mock(return_value=False)
+                    is_target_verify=mock.Mock(return_value=False),
+                    is_idle=mock.Mock(return_value=False),
                 ),
                 seq_lens_cpu=torch.tensor([5, 3]),
             ),
