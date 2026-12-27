@@ -24,6 +24,9 @@ from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
     _split_native_spatial_padding,
 )
 
+# ROCm keeps the spatial padding in F.pad even with the fast path enabled.
+_ENABLED_PADDING = (0, 1, 1) if torch.version.hip is None else (0, 0, 0)
+
 
 def _make_cl3d_conv(
     cin: int,
@@ -65,7 +68,8 @@ def test_split_native_spatial_padding_guardrails():
     assert _split_native_spatial_padding(conv) is None
 
     gate.enabled = True
-    assert _split_native_spatial_padding(conv) == ((0, 0, 0, 0, 2, 0), (0, 1, 1))
+    expected = ((0, 0, 0, 0, 2, 0), (0, 1, 1)) if torch.version.hip is None else None
+    assert _split_native_spatial_padding(conv) == expected
 
     # Asymmetric spatial padding must not split.
     conv._padding = (1, 1, 1, 0, 2, 0)
@@ -119,7 +123,7 @@ def test_cached_spatial_padding_preserves_frames_and_history(
     assert torch.equal(cache_exact, cache_ref)
 
     gate.enabled = True
-    outs_fast, cache_fast = run((0, 1, 1))
+    outs_fast, cache_fast = run(_ENABLED_PADDING)
     assert torch.equal(cache_fast, cache_ref)
     for fast, ref in zip(outs_fast, outs_ref, strict=True):
         if dtype == torch.bfloat16:
@@ -156,7 +160,7 @@ def test_cached_causal_conv_fp32_strict_oracle_parity(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("pad_t", [0, 1])
-def test_uncached_forward_delegates_spatial_padding(pad_t: int, paddings):
+def test_uncached_forward_spatial_padding(pad_t: int, paddings):
     torch.manual_seed(11)
     gate = VaeFastPathGate()
     conv = _make_cl3d_conv(
@@ -179,7 +183,7 @@ def test_uncached_forward_delegates_spatial_padding(pad_t: int, paddings):
         paddings.clear()
         gate.enabled = True
         out = conv(x)
-        assert paddings == [(0, 1, 1)]
+        assert paddings == [_ENABLED_PADDING]
         assert torch.equal(out, ref)
 
 
