@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from threading import Barrier
@@ -327,6 +328,58 @@ def _write_pipeline(root: Path) -> None:
     )
 
 
+def _write_modular_pipeline(root: Path):
+    _write_pipeline(root)
+    standard = root / "model_index.json"
+    index = json.loads(standard.read_text())
+    standard.unlink()
+    index.update(
+        _class_name="AnimaModularPipeline", _blocks_class_name="AnimaAutoBlocks"
+    )
+    for name, spec in index.items():
+        if isinstance(spec, list):
+            index[name] = [
+                *spec,
+                {
+                    "pretrained_model_name_or_path": "org/model",
+                    "subfolder": name,
+                    "revision": None,
+                    "variant": None,
+                    "type_hint": spec,
+                },
+            ]
+    path = root / "modular_model_index.json"
+    path.write_text(json.dumps(index))
+    return path
+
+
+@contextmanager
+def _cold_hub(repo):
+    info = SimpleNamespace(
+        sha="pinned",
+        siblings=[
+            SimpleNamespace(rfilename=p.relative_to(repo).as_posix())
+            for p in repo.rglob("*")
+            if p.is_file()
+        ],
+    )
+    with (
+        patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("cold")),
+        patch(f"{_LOADER_UTILS}.model_info", return_value=info),
+        patch(
+            f"{_LOADER_UTILS}.hf_hub_download",
+            side_effect=lambda repo_id, filename, *, revision: str(repo / filename),
+        ),
+        patch(
+            f"{_LOADER_UTILS}.parse_safetensors_file_metadata",
+            side_effect=lambda *, repo_id, filename, revision: (
+                parse_local_safetensors_file_metadata(repo / filename)
+            ),
+        ),
+    ):
+        yield
+
+
 def _write_nested_vae_partition(root: Path) -> None:
     """MiniMax-H3's FL2VA layout: video_vae holds code at its top level and its
     weights in source/, where the pipeline's VAE selector points the loader."""
@@ -553,25 +606,7 @@ class TestCheckpointComponentSizes(CustomTestCase):
                 for hub_call in (hub_listing, hub_json, headers):
                     hub_call.assert_not_called()
 
-            info = SimpleNamespace(
-                sha="pinned", siblings=[SimpleNamespace(rfilename=f) for f in listing]
-            )
-            with (
-                patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("cold")),
-                patch(f"{_LOADER_UTILS}.model_info", return_value=info),
-                patch(
-                    f"{_LOADER_UTILS}.hf_hub_download",
-                    side_effect=lambda repo_id, filename, *, revision: str(
-                        repo / filename
-                    ),
-                ),
-                patch(
-                    f"{_LOADER_UTILS}.parse_safetensors_file_metadata",
-                    side_effect=lambda *, repo_id, filename, revision: (
-                        parse_local_safetensors_file_metadata(repo / filename)
-                    ),
-                ),
-            ):
+            with _cold_hub(repo):
                 self.assertEqual(size("org/model"), sizes)
 
     def test_missing_numbered_shard_without_an_index_is_not_a_size(self):
@@ -615,104 +650,29 @@ class TestCheckpointComponentSizes(CustomTestCase):
                 checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
             )
 
-    def test_modular_model_index_local_cached_and_hub_are_sized(self):
+    def test_modular_index_sizes_match_across_local_cache_and_hub(self):
+        def size(path):
+            return checkpoint_component_sizes(path, subfolder=None, revision=None)
+
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            _write_pipeline(root)
-            standard_index = json.loads((root / "model_index.json").read_text())
-            (root / "model_index.json").unlink()
-            modular_index = {
-                "_class_name": "AnimaModularPipeline",
-                "_blocks_class_name": "AnimaAutoBlocks",
-            }
-            for name, spec in standard_index.items():
-                if isinstance(spec, list):
-                    modular_index[name] = [
-                        spec[0],
-                        spec[1],
-                        {
-                            "pretrained_model_name_or_path": "org/modular-model",
-                            "subfolder": name,
-                            "revision": None,
-                            "variant": None,
-                            "type_hint": spec,
-                        },
-                    ]
-                else:
-                    modular_index[name] = spec
-            (root / "modular_model_index.json").write_text(json.dumps(modular_index))
-
-            # Local directory
+            _write_modular_pipeline(root)
+            self.assertEqual(size(tmpdir), self.SIZES)
+            with patch(_SNAPSHOT_DOWNLOAD, return_value=tmpdir) as snapshot:
+                self.assertEqual(size("org/model"), self.SIZES)
             self.assertEqual(
-                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None),
-                self.SIZES,
-            )
-
-            # Cached HF hub snapshot
-            with patch(_SNAPSHOT_DOWNLOAD, return_value=tmpdir) as snapshot_download:
-                self.assertEqual(
-                    checkpoint_component_sizes(
-                        "org/modular-model", subfolder=None, revision="abc"
-                    ),
-                    self.SIZES,
-                )
-            self.assertEqual(
-                snapshot_download.call_args.kwargs["allow_patterns"],
+                snapshot.call_args.kwargs["allow_patterns"],
                 ["model_index.json", "modular_model_index.json"],
             )
-
-            # Cold HF hub listing
-            info = SimpleNamespace(
-                sha="pinned",
-                siblings=[
-                    SimpleNamespace(rfilename=f.relative_to(root).as_posix())
-                    for f in root.rglob("*")
-                    if f.is_file()
-                ],
-            )
-            with (
-                patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("cold")),
-                patch(f"{_LOADER_UTILS}.model_info", return_value=info),
-                patch(
-                    f"{_LOADER_UTILS}.hf_hub_download",
-                    side_effect=lambda repo_id, filename, *, revision: str(
-                        root / filename
-                    ),
-                ),
-                patch(
-                    f"{_LOADER_UTILS}.parse_safetensors_file_metadata",
-                    side_effect=lambda *, repo_id, filename, revision: (
-                        parse_local_safetensors_file_metadata(root / filename)
-                    ),
-                ),
-            ):
-                self.assertEqual(
-                    checkpoint_component_sizes(
-                        "org/modular-model", subfolder=None, revision=None
-                    ),
-                    self.SIZES,
-                )
+            with _cold_hub(root):
+                self.assertEqual(size("org/model"), self.SIZES)
 
     def test_modular_component_with_mismatched_subfolder_is_unsized(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            _write_pipeline(root)
-            (root / "model_index.json").unlink()
-            (root / "modular_model_index.json").write_text(
-                json.dumps(
-                    {
-                        "_class_name": "ModularPipe",
-                        "transformer": [
-                            "diffusers",
-                            "T",
-                            {
-                                "pretrained_model_name_or_path": "org/other",
-                                "subfolder": "alt_transformer",
-                            },
-                        ],
-                    }
-                )
-            )
+            path = _write_modular_pipeline(Path(tmpdir))
+            index = json.loads(path.read_text())
+            index["transformer"][2]["subfolder"] = "alt_transformer"
+            path.write_text(json.dumps(index))
             self.assertIsNone(
                 checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
             )

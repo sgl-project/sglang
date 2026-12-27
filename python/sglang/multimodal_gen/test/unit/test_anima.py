@@ -325,46 +325,21 @@ def test_warmup_resolution_aligns_to_the_patch_grid():
     assert [(r.width, r.height) for r in reqs] == [(1920, 1072)]
 
 
-def test_gelu_erf_lookup_accepts_sm100_blackwell(monkeypatch):
-    from types import SimpleNamespace
+@pytest.mark.parametrize("major", [9, 10])
+def test_gelu_erf_lookup_requires_blackwell(monkeypatch, major):
+    from torch._subclasses.fake_tensor import FakeTensorMode
 
     from sglang.kernels.ops.diffusion.activation import gelu_erf_lookup_triton as mod
 
-    called = {}
-    monkeypatch.setattr(
-        mod, "current_arch", lambda: SimpleNamespace(is_sm_at_least=lambda m: m <= 10)
-    )
-    monkeypatch.setattr(mod, "_table", lambda device: torch.empty(1))
-
-    def fake_lookup(x, table):
-        called["shape"] = tuple(x.shape)
-        return x
-
-    monkeypatch.setattr(mod, "_lookup", fake_lookup)
-
-    class _FakeCudaTensor:
-        dtype = torch.bfloat16
-        is_cuda = True
-        device = torch.device("cuda", 0)
-        shape = (1, 4096, 8192)
-
-        def numel(self):
-            return 4096 * 8192
-
-        def is_contiguous(self):
-            return True
-
-        def is_neg(self):
-            return False
-
-    out = mod.try_gelu_erf_lookup(_FakeCudaTensor())
-    assert out is not None
-    assert called["shape"] == (1, 4096, 8192)
-
-    monkeypatch.setattr(
-        mod, "current_arch", lambda: SimpleNamespace(is_sm_at_least=lambda m: m <= 9)
-    )
-    assert mod.try_gelu_erf_lookup(_FakeCudaTensor()) is None
+    with FakeTensorMode():
+        x = torch.empty(1, 4096, 8192, device="cuda", dtype=torch.bfloat16)
+    arch = SimpleNamespace(is_sm_at_least=lambda minimum: major >= minimum)
+    result = object()
+    monkeypatch.setattr(mod, "current_arch", lambda: arch)
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setattr(mod, "_table", lambda device: object())
+    monkeypatch.setattr(mod, "_lookup", lambda x, table: result)
+    assert mod.try_gelu_erf_lookup(x) is (result if major == 10 else None)
 
 
 @pytest.mark.skipif(
@@ -384,14 +359,12 @@ def test_anima_sm100_bitexact_fusions_and_cross_block_resnorm():
     dtype = torch.bfloat16
     torch.manual_seed(0)
 
-    # 1. Bit-exact GELU erf lookup on SM100+
     x_gelu = torch.randn(1, 4096, 8192, device=device, dtype=dtype)
     out_lut = try_gelu_erf_lookup(x_gelu)
     assert out_lut is not None
     ref_gelu = torch.nn.functional.gelu(x_gelu)
     assert torch.equal(out_lut.view(torch.int16), ref_gelu.view(torch.int16))
 
-    # 2. Bit-exact gated resnorm for both gated block norm and ungated norm_out
     with torch.no_grad():
         res = torch.randn(1, 256, 2048, device=device, dtype=dtype)
         upd = torch.randn(1, 256, 2048, device=device, dtype=dtype)
@@ -400,6 +373,7 @@ def test_anima_sm100_bitexact_fusions_and_cross_block_resnorm():
         temb = torch.randn(1, 6144, device=device, dtype=dtype)
         silu_et = torch.nn.functional.silu(et)
 
+        ref_res = res + gate * upd
         for gated in (True, False):
             norm = AnimaAdaLayerNorm(2048, 256, gated=gated).to(
                 device=device, dtype=dtype
@@ -407,7 +381,6 @@ def test_anima_sm100_bitexact_fusions_and_cross_block_resnorm():
             norm.linear_1.weight.data.normal_(0, 0.02)
             norm.linear_2.weight.data.normal_(0, 0.02)
             norm.eval()
-            ref_res = res + gate * upd
             ref_out = norm(ref_res, et, temb)
             fus_x, fus_res, fus_gate = _residual_then_norm(
                 norm,
