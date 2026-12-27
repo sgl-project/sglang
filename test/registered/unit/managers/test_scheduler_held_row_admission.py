@@ -76,10 +76,14 @@ class _Adder(PrefillAdder):
         self.counted_reqs = []
         self.preempt_list = []
         self.new_chunked_req = None
+        self.remaining_mm_patches = None
         self.rem_chunk_tokens = 0
         self.chunked_req_waits = False
+        self._chunked_hold = None
 
-    def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):
+    def add_chunked_req(
+        self, req, chunk_tokens, truncation_align_size=None, *, expandable=False
+    ):
         self._admit(req)
         return None
 
@@ -114,7 +118,8 @@ class TestHeldRowAdmission(CustomTestCase):
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
         )
-        s.schedule_planner.next_chunk_tokens.return_value = 8192
+        s.schedule_planner.plan_chunked_req.return_value = (8192, None)
+        s.schedule_planner.needs_consensus_clock = False
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None
@@ -225,7 +230,9 @@ class TestHeldRowAdmission(CustomTestCase):
             with self.subTest(unschedulable=unschedulable):
 
                 class _Waits(_Adder):
-                    def add_chunked_req(self, req, chunk_tokens, align=None):
+                    def add_chunked_req(
+                        self, req, chunk_tokens, align=None, *, expandable=False
+                    ):
                         self.chunked_req_waits = True
                         self.chunked_req_unschedulable = unschedulable
                         return req

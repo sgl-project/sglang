@@ -14,7 +14,12 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo, RetractionAction
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
+    FINISH_LENGTH,
+    MultimodalDataItem,
+    MultimodalInputs,
+)
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
@@ -51,6 +56,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.window_retirement import retire_batch_windows
 from sglang.srt.model_executor import encoder_swa_replay
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -238,6 +244,103 @@ class TestPrefillAdder(CustomTestCase):
         defaults["token_to_kv_pool_allocator"].page_size = defaults["page_size"]
         return PrefillAdder(**defaults)
 
+    def _image_request(self, rid=0):
+        req = self.create_mock_req(rid, 0, 1)
+        req.origin_input_ids = req.full_untruncated_fill_ids = list(range(32))
+        image = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(0, 15)],
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 8, 8]])},
+        )
+        req.multimodal_inputs = MultimodalInputs(mm_items=[image])
+        return req
+
+    def _patch_budget_error(self, mm, *, request=None, batch=None):
+        from sglang.srt.managers.scheduler import Scheduler
+
+        scheduler = SimpleNamespace(_reject_bad_request=MagicMock())
+        with get_context().override_server_args(
+            max_mm_patch_tokens_per_request=request, max_prefill_mm_patch_tokens=batch
+        ):
+            rejected = Scheduler._reject_over_mm_patch_budget(
+                scheduler, SimpleNamespace(multimodal_inputs=mm)
+            )
+        return scheduler._reject_bad_request.call_args.args[1] if rejected else None
+
+    def test_mm_patch_budget_defers_request_until_next_batch(self):
+        self.mock_token_allocator.available_size.return_value = 8192
+        self.mock_tree_cache.supports_mamba.return_value = False
+        requests = [self._image_request(i) for i in range(3)]
+        adder = self.create_adder(max_prefill_mm_patch_tokens=128)
+        for req in requests[:2]:
+            _add_req(adder, req)
+        self.assertEqual(_add_req(adder, requests[2]), AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, requests[:2])
+        self.assertFalse(adder.preempt_to_schedule(requests[2], MagicMock()))
+        adder.running_batch.filter_batch.assert_not_called()
+
+        next_adder = self.create_adder(max_prefill_mm_patch_tokens=64)
+        # A continuation past its image spans leaves the entire budget available.
+        continuation = self._image_request()
+        continuation.prefix_len, continuation.extend_end = 16, 32
+        next_adder._admit(continuation)
+        _add_req(next_adder, requests[2])
+        self.assertEqual(next_adder.can_run_list, [continuation, requests[2]])
+
+    def test_patch_budget_on_assembled_session_and_unknown_grid(self):
+        mm = self._image_request().multimodal_inputs
+        self.assertIsNone(self._patch_budget_error(mm, request=64))
+        mm.merge(self._image_request().multimodal_inputs)
+        self.assertIn("128 raw ViT", self._patch_budget_error(mm, request=100))
+        self.assertIn(
+            "prefill batch limit of 100", self._patch_budget_error(mm, batch=100)
+        )
+        unknown = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE)]
+        )
+        self.assertIsNone(self._patch_budget_error(unknown))
+        self.assertIn(
+            "requires a patch grid", self._patch_budget_error(unknown, request=64)
+        )
+
+    def test_video_and_precomputed_embedding_patch_cost(self):
+        mm = MultimodalInputs(
+            mm_items=[
+                MultimodalDataItem(
+                    modality=Modality.VIDEO,
+                    offsets=[(4, 7)],
+                    model_specific_data={"video_grid_thw": [[4, 8, 16]]},
+                ),
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    offsets=[(8, 11)],
+                    precomputed_embeddings=torch.empty(4, 16),
+                    model_specific_data={"image_grid_thw": [[1, 64, 64]]},
+                ),
+            ]
+        )
+        self.assertEqual(mm.vit_patch_tokens(), 512)
+        self.assertEqual(mm.vit_patch_tokens(0, 4), 0)
+        self.assertEqual(mm.vit_patch_tokens(7, 8), 512)
+        self.assertEqual(mm.vit_patch_tokens(8, 12), 0)
+        self.assertIsNone(self._patch_budget_error(mm, request=512, batch=512))
+
+    def test_disaggregated_encoder_patch_budget_rejected(self):
+        from sglang.srt.arg_groups.serving_hook import handle_multimodal
+
+        for encoder_only in (False, True):
+            args = SimpleNamespace(
+                encoder_only=encoder_only,
+                language_only=not encoder_only,
+                max_mm_patch_tokens_per_request=None,
+                max_prefill_mm_patch_tokens=1024,
+            )
+            with (
+                self.subTest(encoder_only=encoder_only),
+                self.assertRaisesRegex(ValueError, "colocated vision encoder"),
+            ):
+                handle_multimodal(args)
+
     def test_max_requests_trace_does_not_change_admission(self):
         for tracing_enable in (False, True):
             with self.subTest(tracing_enable=tracing_enable):
@@ -395,6 +498,74 @@ class TestPrefillAdder(CustomTestCase):
                 if chunk_tokens == 512 and admitted == ["long"]:
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
+    def test_hold_and_expand_shares_pass_when_waiter_fits_and_reclaims_when_refused(
+        self,
+    ):
+        self.create_shortest_prefill_adder()
+        # The continuing chunk holds 5185 and the 256-token waiter needs 321.
+        for available, fits, expected_chunk in (
+            (5400, False, 1024),
+            (5505, False, 1024),
+            (5507, True, 768),
+        ):
+            with self.subTest(available=available):
+                self.mock_token_allocator.available_size.return_value = available
+                long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+                long_req.full_untruncated_fill_ids = list(range(6100))
+                long_req.prefix_len = 1024
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                short.origin_input_ids = list(range(256))
+                short.full_untruncated_fill_ids = list(range(256))
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
+                )
+                self.assertIs(
+                    adder.add_chunked_req(long_req, 512, expandable=True), long_req
+                )
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertFalse(adder.expand_chunked_req())
+                self.assertEqual(short in adder.can_run_list, fits)
+                self.assertEqual(adder.can_run_list[0], long_req)
+                self.assertEqual(
+                    long_req.extend_end - long_req.prefix_len, expected_chunk
+                )
+
+    def test_hold_and_expand_on_swa_pool_uses_real_window_budget(self):
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        for swa_available, fits in ((4000, True), (1500, False), (1000, False)):
+            with self.subTest(swa_available=swa_available):
+                allocator = self.mock_token_allocator
+                allocator.swa_available_size.return_value = swa_available
+                allocator.full_available_size.return_value = 1_000_000
+                allocator.available_size.return_value = 1_000_000
+                self.mock_tree_cache.sliding_window_size = 128
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=1, rem_chunk_tokens=1024
+                )
+                adder.memory_budget = SWAPrefillBudget(allocator, self.mock_tree_cache)
+                long_req = self.create_mock_req("chunked", priority=0, max_new_tokens=1)
+                long_req.prefix_len = 0
+                long_req.full_untruncated_fill_ids = list(range(20000))
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                short.origin_input_ids = list(range(100))
+                short.full_untruncated_fill_ids = list(range(100))
+                self.assertIs(
+                    adder.add_chunked_req(long_req, 512, expandable=True), long_req
+                )
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertFalse(adder.expand_chunked_req())
+                self.assertEqual(short in adder.can_run_list, fits)
+                if fits:
+                    self.assertEqual(long_req.extend_end, 924)
+                else:
+                    self.assertEqual(long_req.extend_end, min(1024, swa_available - 1))
+
     def test_skipped_chunked_prefill_holds_its_rest_from_later_requests(self):
         self.create_shortest_prefill_adder()
         # The skipped rest holds 5185 tokens and the short request needs 321 more.
@@ -451,18 +622,22 @@ class TestPrefillAdder(CustomTestCase):
                         req.origin_input_ids = list(range(length))
                         req.full_untruncated_fill_ids = list(range(length))
                         req.num_matched_prefix_tokens = 0
-                chunk_tokens = planner.next_chunk_tokens(
+                floor_tokens, allows = planner.plan_chunked_req(
                     continuation,
                     waiting,
                     adder.chunk_budget(continuation),
                     adder.page_size,
                     processed_tokens=0,
                 )
+                self.assertIsNotNone(allows)
                 self.assertIs(
-                    adder.add_chunked_req(continuation, chunk_tokens), continuation
+                    adder.add_chunked_req(continuation, floor_tokens, expandable=True),
+                    continuation,
                 )
                 for req in waiting:
-                    _add_req(adder, req, has_chunked_req=True)
+                    if allows(req, adder.rem_chunk_tokens):
+                        _add_req(adder, req, has_chunked_req=True)
+                self.assertFalse(adder.expand_chunked_req())
                 self.assertEqual(adder.can_run_list, [continuation, *waiting])
                 self.assertIsNone(adder.new_chunked_req)
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
