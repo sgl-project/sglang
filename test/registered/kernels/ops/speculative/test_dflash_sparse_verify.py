@@ -293,7 +293,9 @@ def test_mixed_top_k_and_greedy_rows_match_the_dense_verify():
         ([64, 20, 1, 64], [0.9, 0.8, 0.5, 0.05], 1.0),
     ],
 )
-def test_top_p_matches_the_dense_verify(monkeypatch, world, top_ks, top_ps, temperature):
+def test_top_p_matches_the_dense_verify(
+    monkeypatch, world, top_ks, top_ps, temperature
+):
     """The support's probabilities are the dense verify's, on the same tokens, except
     where the nucleus ends within rounding of top_p."""
     from sglang.srt.layers import sampling_renorm
@@ -363,7 +365,9 @@ def test_top_p_matches_the_dense_verify(monkeypatch, world, top_ks, top_ps, temp
             sampling_info=info,
             max_top_k=k,
         )
-        accepts += int(torch.equal(dense[0], sparse[0]) and torch.equal(dense[1], sparse[1]))
+        accepts += int(
+            torch.equal(dense[0], sparse[0]) and torch.equal(dense[1], sparse[1])
+        )
     if min(top_ks) > 1:
         assert cut > 0
     # Rounding at the edge of a nucleus or of the CDF may change a rare draw.
@@ -419,6 +423,48 @@ def test_verify_defers_the_vocab_shard_in_the_lm_head_dtype(dtype):
     assert torch.equal(refilled, want)
     if dtype != torch.float32:
         assert refilled.data_ptr() == buffer.data_ptr()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_greedy_argmax_on_the_shards_matches_the_gathered_logits(dtype):
+    """A greedy batch reads only the argmax of the deferred shards; ties, frequent in
+    bf16 and past the softcap, go to the lowest token as in the gathered row."""
+    from sglang.srt.layers.logits_processor import LogitsProcessor
+    from sglang.test.test_utils import published_topology
+
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    raw = (torch.randn(64, 256, device="cuda", generator=gen) * 8).round()
+    raw[::4] *= 100.0
+    shards = [shard.contiguous() for shard in raw.to(dtype).chunk(2, dim=1)]
+    softcapped = torch.tanh(raw.to(dtype).float() / SOFTCAP) * SOFTCAP
+    ties = (softcapped == softcapped.amax(dim=1, keepdim=True)).sum(dim=1)
+    assert int((ties > 1).sum()) > 8
+
+    with published_topology():
+        lp = LogitsProcessor(SimpleNamespace(vocab_size=256))
+        lp.final_logit_softcapping = SOFTCAP
+        lp.use_row_gather = False
+        rows = []
+        for rank in range(2):
+            group = SimpleNamespace(rank_in_group=rank)
+            with mock.patch(
+                "sglang.srt.layers.logits_processor.get_parallel",
+                return_value=SimpleNamespace(tp_group=group),
+            ):
+                rows.append(lp.deferred_local_argmax(shards[rank]))
+        group = SimpleNamespace(
+            world_size=2,
+            rank_in_group=0,
+            all_gather_into_tensor=lambda output, input: output.copy_(torch.cat(rows)),
+        )
+        with mock.patch(
+            "sglang.srt.layers.logits_processor.get_parallel",
+            return_value=SimpleNamespace(tp_group=group),
+        ):
+            got = lp.deferred_argmax(shards[0])
+    # torch.argmax does not promise the first of equal values on CUDA.
+    lowest = (softcapped == softcapped.amax(dim=1, keepdim=True)).int().cpu().argmax(1)
+    assert torch.equal(got.cpu(), lowest)
 
 
 if __name__ == "__main__":
