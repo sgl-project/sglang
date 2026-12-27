@@ -1,5 +1,6 @@
 import functools
 import json
+import time
 import unittest
 import warnings
 from unittest.mock import patch
@@ -5439,6 +5440,23 @@ class TestGemma4Detector(CustomTestCase):
                 self.assertEqual(len(result.calls), 1)
                 self.assertEqual(result.calls[0].name, expected_name)
                 self.assertEqual(json.loads(result.calls[0].parameters), expected_args)
+
+    def test_long_streamed_arguments_are_not_rescanned_on_every_chunk(self):
+        """Parsing runs on the serving event loop, so its cost per chunk must
+        not grow with the arguments generated so far."""
+        items = [{"id": i, "v": "a}b"} for i in range(1500)]
+        body = ",".join(f'{{id:{i},v:<|"|>a}}b<|"|>}}' for i in range(1500))
+        text = f"<|tool_call>call:get_weather{{items:[{body}]}}<tool_call|>"
+        parameters = ""
+        start = time.process_time()
+        for pos in range(0, len(text), 3):
+            result = self.detector.parse_streaming_increment(
+                text[pos : pos + 3], self.tools
+            )
+            parameters += "".join(call.parameters for call in result.calls)
+        # About 0.1 s; rescanning the arguments per chunk takes over 10 s.
+        self.assertLess(time.process_time() - start, 2)
+        self.assertEqual(json.loads(parameters), {"items": items})
 
     def test_parse_gemma4_args_empty(self):
         self.assertEqual(_parse_gemma4_args(""), {})

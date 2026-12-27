@@ -19,15 +19,21 @@ TOOL_CALL_START = "<|tool_call>"
 TOOL_CALL_END = "<tool_call|>"
 STRING_DELIM = '<|"|>'
 _VALUE_BOUNDARY = re.compile(r":|" + re.escape(STRING_DELIM))
+_BRACE_OR_DELIM = re.compile(r"[{}]|" + re.escape(STRING_DELIM))
+
+
+def _opens_string(text: str, pos: int) -> bool:
+    """Whether the delimiter at `pos` opens a string, not closes a bare value."""
+    previous = pos - 1
+    while previous >= 0 and text[previous].isspace():
+        previous -= 1
+    return previous < 0 or text[previous] in ":[,{"
 
 
 def _skip_delimited_string(text: str, pos: int) -> int:
     """Skip a quoted string or a lone closing delimiter after a bare value."""
-    previous = pos - 1
-    while previous >= 0 and text[previous].isspace():
-        previous -= 1
     start = pos + len(STRING_DELIM)
-    if previous >= 0 and text[previous] not in ":[,{":
+    if not _opens_string(text, pos):
         return start
     end = text.find(STRING_DELIM, start)
     return len(text) if end == -1 else end + len(STRING_DELIM)
@@ -229,30 +235,54 @@ def _parse_gemma4_args(args_str: str) -> dict:
     return result
 
 
-def _find_matching_brace(text: str) -> int:
-    """Find index of matching '}' in text, respecting STRING_DELIM and nesting.
+class _ArgumentsScanner:
+    """Finds where the arguments of one call end, given the text after its '{'.
 
-    Assumes text starts just after the opening '{'.
-    Returns index of closing brace, or -1 if not found (incomplete).
+    Each search resumes where the last one stopped, so `text` may only grow.
     """
-    depth = 1
-    i = 0
-    n = len(text)
-    while i < n and depth > 0:
-        if text.startswith(STRING_DELIM, i):
-            i = _skip_delimited_string(text, i)
-            continue
-        if text[i] == "{":
-            depth += 1
-        elif text[i] == "}":
-            depth -= 1
-        i += 1
-    return (i - 1) if depth == 0 else -1
+
+    def __init__(self):
+        self._block_end_pos = 0
+        self._pos = 0
+        self._depth = 1
+        self._in_string = False
+
+    def find_block_end(self, text: str) -> int:
+        end = text.find(TOOL_CALL_END, self._block_end_pos)
+        if end == -1:
+            self._block_end_pos = max(0, len(text) - len(TOOL_CALL_END) + 1)
+        return end
+
+    def find_closing_brace(self, text: str) -> int:
+        while True:
+            if self._in_string:
+                delim = text.find(STRING_DELIM, self._pos)
+                if delim == -1:
+                    break
+                self._pos = delim + len(STRING_DELIM)
+                self._in_string = False
+            match = _BRACE_OR_DELIM.search(text, self._pos)
+            if match is None:
+                break
+            self._pos = match.end()
+            if match.group() == STRING_DELIM:
+                self._in_string = _opens_string(text, match.start())
+            elif match.group() == "{":
+                self._depth += 1
+            else:
+                self._depth -= 1
+                if self._depth == 0:
+                    return match.start()
+        # The text may end inside a delimiter.
+        self._pos = max(self._pos, len(text) - len(STRING_DELIM) + 1)
+        return -1
 
 
-def _extract_arguments(text: str, *, block_closed: bool) -> Optional[tuple[str, int]]:
+def _extract_arguments(
+    text: str, *, scanner: _ArgumentsScanner, block_closed: bool
+) -> Optional[tuple[str, int]]:
     """Return the arguments and consumed length within the current tool block."""
-    match_idx = _find_matching_brace(text)
+    match_idx = scanner.find_closing_brace(text)
     if match_idx != -1:
         return text[:match_idx], match_idx + 1
     if block_closed:
@@ -270,6 +300,7 @@ class Gemma4Detector(BaseFormatDetector):
         self.parsed_pos: int = 0
         self.is_inside_tool_call: bool = False
         self.current_func_name: Optional[str] = None
+        self._args_scanner = _ArgumentsScanner()
         # Before a call is parsed, a non-"call:" body makes the marker literal.
         self.call_parsed_in_block: bool = False
 
@@ -303,7 +334,11 @@ class Gemma4Detector(BaseFormatDetector):
                 if brace != -1:
                     func_name = inner[5:brace]
                     args_content = inner[brace + 1 :]
-                    parsed = _extract_arguments(args_content, block_closed=end != -1)
+                    parsed = _extract_arguments(
+                        args_content,
+                        scanner=_ArgumentsScanner(),
+                        block_closed=end != -1,
+                    )
                     if parsed is not None:
                         args_str, _ = parsed
                         results.append((func_name, args_str))
@@ -418,6 +453,7 @@ class Gemma4Detector(BaseFormatDetector):
                             func_name = body[5:brace_pos]
                             self.current_tool_id += 1
                             self.current_func_name = func_name
+                            self._args_scanner = _ArgumentsScanner()
                             self.current_tool_name_sent = True
                             calls.append(
                                 ToolCallItem(
@@ -449,6 +485,7 @@ class Gemma4Detector(BaseFormatDetector):
                                 func_name = current_slice[5:brace_pos]
                                 self.current_tool_id += 1
                                 self.current_func_name = func_name
+                                self._args_scanner = _ArgumentsScanner()
                                 self.current_tool_name_sent = True
 
                                 calls.append(
@@ -474,13 +511,15 @@ class Gemma4Detector(BaseFormatDetector):
                             self.parsed_pos += 1
                             continue
                     else:
-                        end = current_slice.find(self.tool_call_end_token)
+                        end = self._args_scanner.find_block_end(current_slice)
                         block_closed = end != -1
                         args_content = (
                             current_slice[:end] if block_closed else current_slice
                         )
                         parsed = _extract_arguments(
-                            args_content, block_closed=block_closed
+                            args_content,
+                            scanner=self._args_scanner,
+                            block_closed=block_closed,
                         )
                         if parsed is None:
                             break
