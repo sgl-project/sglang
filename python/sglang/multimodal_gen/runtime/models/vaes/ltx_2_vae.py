@@ -40,7 +40,8 @@ from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
-if current_platform.is_cuda():
+_has_cuda_kernels = current_platform.is_cuda()
+if _has_cuda_kernels:
     try:
         from sglang.kernels.ops.diffusion import (
             bias_unpatchify_ndhwc_to_ncdhw,
@@ -55,23 +56,15 @@ if current_platform.is_cuda():
             pixel_norm_silu_pad3d_ndhwc,
             upsample3d_residual_ndhwc,
         )
-    except ImportError:  # pragma: no cover
-        conv_bias_epilogue = None
-        can_use_conv_bias_epilogue = None
-        pixel_norm_silu = None
-        can_use_pixel_norm_silu = None
-        bias_unpatchify_ndhwc_to_ncdhw = None
-        pad3d_ndhwc_replicate_reflect = None
-        can_use_pad3d_ndhwc = None
-        pixel_norm_silu_pad3d_ndhwc = None
-        can_use_pixel_norm_silu_pad3d_ndhwc = None
-        upsample3d_residual_ndhwc = None
-        can_use_upsample3d_residual_ndhwc = None
-else:
+    except ImportError:
+        _has_cuda_kernels = False
+
+if not _has_cuda_kernels:
     conv_bias_epilogue = None
     can_use_conv_bias_epilogue = None
     pixel_norm_silu = None
     can_use_pixel_norm_silu = None
+    bias_unpatchify_ndhwc_to_ncdhw = None
     pad3d_ndhwc_replicate_reflect = None
     can_use_pad3d_ndhwc = None
     pixel_norm_silu_pad3d_ndhwc = None
