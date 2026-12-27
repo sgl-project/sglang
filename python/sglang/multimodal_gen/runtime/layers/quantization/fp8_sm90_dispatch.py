@@ -41,8 +41,7 @@ _BACKEND_CACHE: dict[tuple, str] = {}
 def is_hopper_sm90(device_index: int) -> bool:
     if torch.version.hip is not None or not torch.cuda.is_available():
         return False
-    major, minor = torch.cuda.get_device_capability(device_index)
-    return major == 9 and minor == 0
+    return torch.cuda.get_device_capability(device_index) == (9, 0)
 
 
 @lru_cache(maxsize=1)
@@ -51,7 +50,7 @@ def _get_sgl_fp8_scaled_mm():
         from sglang.kernels.ops.gemm import fp8_scaled_mm
 
         return fp8_scaled_mm
-    except Exception:
+    except (ImportError, OSError, RuntimeError):
         return None
 
 

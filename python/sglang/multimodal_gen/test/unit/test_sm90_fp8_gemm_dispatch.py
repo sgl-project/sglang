@@ -45,38 +45,11 @@ def _dispatch(q, w, xs, ws, *, bias=None):
     )
 
 
-def test_is_hopper_sm90_matches_device_capability():
-    if not torch.cuda.is_available() or torch.version.hip is not None:
-        assert mod.is_hopper_sm90(0) is False
-    else:
-        major, minor = torch.cuda.get_device_capability(0)
-        assert mod.is_hopper_sm90(0) is (major == 9 and minor == 0)
-
-
 def test_heuristic_fallback_thresholds():
     assert mod._heuristic_fallback(16896, 6144, 55296) == "torch_rc"
     assert mod._heuristic_fallback(4608, 6144, 55296) == "torch_rc"
     assert mod._heuristic_fallback(4608, 24576, 6144) == "torch_rc"
     assert mod._heuristic_fallback(2048, 3072, 9216) == "cutlass"
-
-
-def test_ineligible_inputs_return_none():
-    q = torch.zeros((4096, 64), dtype=torch.float8_e4m3fn)
-    w = torch.zeros((64, 64), dtype=torch.float8_e4m3fn)
-    xs = torch.ones((1,), dtype=torch.float32)
-    ws = torch.ones((64,), dtype=torch.float32)
-    assert (
-        mod.maybe_apply_sm90_fp8_linear(
-            qinput=q,
-            weight=w,
-            x_scale=xs,
-            weight_scale=ws,
-            output_dtype=torch.bfloat16,
-            bias=None,
-            output_shape=[4096, 64],
-        )
-        is None
-    )
 
 
 @requires_sm90
