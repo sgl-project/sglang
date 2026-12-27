@@ -143,6 +143,7 @@ class Schedule(msgspec.Struct):
                 "dfs-weight",
                 "lof",
                 "routing-key",
+                "latency-tiers",
                 "hrrn",
                 "shortest-prefill-first",
                 "uniboost",

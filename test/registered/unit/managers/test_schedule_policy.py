@@ -125,6 +125,36 @@ class TestPolicyOrder(_ServerArgsTestCase):
                             priorities, sorted(priorities, reverse=not low_first)
                         )
 
+    def test_latency_tiers_do_not_refill_a_group_after_a_cancellation(self):
+        """Refilling the group on every pass lets arrivals bypass an older request indefinitely."""
+        planner = _make_planner("latency-tiers")
+        old = _make_req("old", "", [1])
+        urgent = SamplingParams(custom_params={"ttft_tier": "ultra_fast"})
+        first, cancelled, late = [
+            _make_req(rid, "", [1], urgent) for rid in ("first", "cancelled", "late")
+        ]
+        self.assertEqual(
+            planner.calc_priority([old, first, cancelled]), [first, cancelled, old]
+        )
+        self.assertEqual(planner.calc_priority([old, late]), [old, late])
+
+    def test_latency_tiers_rerank_survivors_and_restore_arrival_order(self):
+        """A fixed pressure or sticky scores ignore changes in the running batch."""
+        planner = _make_planner("latency-tiers")
+        long = _make_req("long", "", [1] * 16, SamplingParams(max_new_tokens=1))
+        short = _make_req("short", "", [2], SamplingParams(max_new_tokens=16))
+        urgent = SamplingParams(custom_params={"tpot_tier": "ultra_fast"})
+        stream = _make_req("stream", "", [3], urgent)
+        order = planner.calc_priority(
+            [long, short, stream], running_reqs=[_make_req("normal", "", [4])]
+        )
+        self.assertIs(order[0], long)
+        order = planner.calc_priority(
+            order, running_reqs=[_make_req("fast", "", [5], urgent)]
+        )
+        self.assertEqual(order, [stream, short, long])
+        self.assertEqual(planner.calc_priority(order[1:]), [long, short])
+
     def test_cache_agnostic_policies_follow_their_defining_order(self):
         queue = _mixed_queue(8)
         with self.subTest("fcfs keeps arrival order"):
