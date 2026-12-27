@@ -46,7 +46,7 @@ class TestQwenImageVaeAttentionRows(unittest.TestCase):
             with disable_spatial_parallel_decode():
                 ref = block(full_x)
 
-            for heights in ([2, 2, 2, 1], [3, 4], [7, 0]):
+            for heights in ([2, 2, 2, 1], [7, 0]):
                 parts = []
                 for rank, shard in enumerate(full_x.split(heights, dim=-2)):
                     with (

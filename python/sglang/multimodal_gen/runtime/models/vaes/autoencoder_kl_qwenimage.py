@@ -443,16 +443,13 @@ class QwenImageAttentionBlock(nn.Module):
             self.spatial_parallel
             and rows is None
             and not spatial_parallel_decode_disabled()
+            and get_decode_parallel_world_size() > 1
         )
         if spatial_parallel:
-            world_size = get_decode_parallel_world_size()
-            if world_size > 1:
-                x, heights = gather_variable_height(x)
-                x = x.contiguous()
-                rank = get_decode_parallel_rank()
-                rows = (sum(heights[:rank]), heights[rank])
-            else:
-                spatial_parallel = False
+            x, heights = gather_variable_height(x)
+            x = x.contiguous()
+            rank = get_decode_parallel_rank()
+            rows = (sum(heights[:rank]), heights[rank])
 
         identity = x
         batch_size, channels, time, height, width = x.size()
@@ -461,7 +458,7 @@ class QwenImageAttentionBlock(nn.Module):
             if out_height == 0:
                 mem_fmt = (
                     torch.channels_last_3d
-                    if identity.dim() == 5 and identity.stride(1) == 1
+                    if identity.stride(1) == 1
                     else torch.contiguous_format
                 )
                 return identity[..., first:first, :].contiguous(memory_format=mem_fmt)
@@ -525,7 +522,7 @@ class QwenImageAttentionBlock(nn.Module):
         if spatial_parallel:
             mem_fmt = (
                 torch.channels_last_3d
-                if identity.dim() == 5 and identity.stride(1) == 1
+                if identity.stride(1) == 1
                 else torch.contiguous_format
             )
             x = x.contiguous(memory_format=mem_fmt)
