@@ -164,7 +164,7 @@ def build_prefill(
     context_window = features.watermark_context_window
     histories = [
         (
-            _retracted_context_hashes(req, features)
+            _committed_context_hashes(req, features)
             if seed and req.retracted_stain
             else None
         )
@@ -188,10 +188,9 @@ def build_prefill(
     )
 
 
-def _retracted_context_hashes(req: Req, features: ExecFeatures) -> list[int]:
-    """The distinct contexts the retracted request watermarked, in order, at most
-    ``MAX_WATERMARKED_CONTEXTS_PER_REQUEST``; ``init_from_prompt`` keeps as many
-    as the state holds."""
+def _committed_context_hashes(
+    req: Req, features: ExecFeatures, *, first_token_watermarked: bool = True
+) -> list[int]:
     request_config = req.sampling_params.watermark
     _, context_window, request_enabled = resolve_watermark_request(
         request_config,
@@ -204,10 +203,12 @@ def _retracted_context_hashes(req: Req, features: ExecFeatures) -> list[int]:
     if not request_enabled or req.sampling_params.top_k <= 1:
         return []
 
-    token_ids = list(req.origin_input_ids) + list(req.output_ids)
+    prompt_tail = list(req.origin_input_ids[-context_window:])
+    token_ids = prompt_tail + list(req.output_ids)
     seen = set()
     history = []
-    for position in range(len(req.origin_input_ids), len(token_ids)):
+    start = len(prompt_tail) + (0 if first_token_watermarked else 1)
+    for position in range(start, len(token_ids)):
         context = token_ids[max(0, position - context_window) : position]
         if not context:
             continue
@@ -257,6 +258,39 @@ def make_engine(
 class GumbelEngine:
     def __init__(self, state: WatermarkState) -> None:
         self.state = state
+
+    def handoff_settings(self, features: ExecFeatures) -> dict[str, object]:
+        key = features.watermark_key
+        return {
+            "key": parse_watermark_key(key) if key is not None else None,
+            "key_b": self.state.default_key_b,
+            "context_window": self.state.context_window,
+            "mixing_threshold": self.state.mixing_threshold,
+            "max_probability": float(self.state.max_probability),
+        }
+
+    def seed_disagg_decode(self, reqs: Sequence[Req], features: ExecFeatures) -> None:
+        from sglang.srt.disaggregation.utils import _is_fake_transfer
+
+        width = self.state.context_window
+        slots = async_h2d(
+            [req.kv.req_pool_idx for req in reqs],
+            dtype=torch.int64,
+            device=self.state.token_ids.device,
+        )
+        tails = [
+            (list(req.origin_input_ids[-width:]) + list(req.output_ids[-width:]))[
+                -width:
+            ]
+            for req in reqs
+        ]
+        histories = [
+            _committed_context_hashes(
+                req, features, first_token_watermarked=not _is_fake_transfer(req)
+            )
+            for req in reqs
+        ]
+        self.state.init_from_prompt(slots, tails, histories)
 
     def bind_sample(self, forward_batch: ForwardBatch) -> Optional[GumbelSample]:
         rows = forward_batch.sampling_info.watermark
@@ -328,11 +362,17 @@ class GumbelVerify(VerifyWatermark):
         verify_rows: VerifyRows,
         keep_logits: bool,
     ) -> torch.Tensor:
-        if keep_logits:
-            logits = logits.clone()
+        gated_chain = verify_rows.is_block and self.state.max_probability < 1.0
+        original = logits
+        if keep_logits or gated_chain:
+            logits = logits.clone(memory_format=torch.contiguous_format)
+        else:
+            logits = logits.contiguous()
         draft_token_num = verify_rows.width
         draft_tokens = verify_rows.draft_tokens.reshape(-1)
-        positions = verify_rows.positions.reshape(-1)
+        positions = (
+            None if verify_rows.positions is None else verify_rows.positions.reshape(-1)
+        )
         custom_mask = verify_rows.custom_mask
         if verify_rows.is_block:
             batch_size = verify_rows.draft_tokens.shape[0]
@@ -352,6 +392,7 @@ class GumbelVerify(VerifyWatermark):
                 keys=self.rows.keys,
                 context_windows=self.rows.context_windows,
                 watermark_enabled=self.rows.enabled,
+                linear=verify_rows.is_block,
             )
         else:
             contexts, context_lengths = self.state.speculative_contexts(
@@ -372,7 +413,13 @@ class GumbelVerify(VerifyWatermark):
                 draft_token_num=draft_token_num,
                 keys=self.rows.keys,
                 watermark_enabled=self.rows.enabled,
+                linear=verify_rows.is_block,
             )
+        if gated_chain:
+            selected = self.state.admit_gated_chain(
+                req_pool_indices, context_hashes, selected, draft_token_num
+            )
+            torch.where(selected[:, None], logits, original, out=logits)
         self._forced = (req_pool_indices, context_hashes, selected)
         return logits
 

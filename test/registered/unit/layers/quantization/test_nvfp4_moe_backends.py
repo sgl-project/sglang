@@ -25,7 +25,7 @@ from sglang.test.quant_ref_utils import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=15, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=32, stage="base-b", runner_config="4-gpu-b200")
 
 E, H, I, TOPK, M = 8, 1024, 1024, 2, 32
 
@@ -46,6 +46,7 @@ class TestNvFp4MoeBackends(CustomTestCase):
         top_k: int = TOPK,
         is_w4a16: bool = False,
         apply_router_weight_on_input: bool = False,
+        w3_magnitude: float = 1.0,
         check_magnitude: bool = False,
         check_halves: bool = False,
     ):
@@ -108,19 +109,16 @@ class TestNvFp4MoeBackends(CustomTestCase):
                         if shard_id in ("w1", "w3")
                         else (H, intermediate_size)
                     )
-                    ws[shard_id] = (
-                        torch.randn(rows, cols, dtype=torch.bfloat16, device="cuda")
-                        / 10
-                    )
+                    # A w3 of another magnitude gets its own global scale.
+                    magnitude = w3_magnitude if shard_id == "w3" else 1.0
+                    ws[shard_id] = torch.randn(
+                        rows, cols, dtype=torch.bfloat16, device="cuda"
+                    ) * (magnitude / 10)
                 # Marlin applies w1's global scale to both halves (and refuses
-                # differing ones on a shard it pads), and auto runs
-                # flashinfer_cutlass on SM110/SM120, which refuses them unless it
-                # was passed, so those cases quantize w1 and w3 with one scale
-                # that fits either.
+                # differing ones on a shard it pads), so Marlin quantizes w1 and
+                # w3 with one scale that fits either.
                 gs13 = None
-                if backend == "marlin" or (
-                    backend == "auto" and get_device_sm() // 10 != 10
-                ):
+                if backend == "marlin":
                     amax = torch.maximum(ws["w1"].abs().max(), ws["w3"].abs().max())
                     gs13 = FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / amax.to(torch.float32)
                 for shard_id, w in ws.items():
@@ -224,9 +222,8 @@ class TestNvFp4MoeBackends(CustomTestCase):
             assert_output_close(self, out, ref)
             if check_magnitude:
                 # The cosine check cannot see a scale error, such as a router
-                # weight applied twice or not at all, or a wrong global scale
-                # (with separate w1 and w3 scales, as every backend but Marlin
-                # gets here, a wrong one of the two).
+                # weight applied twice or not at all, or a w3 dequantized with
+                # w1's global scale.
                 norm_ratio = (out.float().norm() / ref.norm()).item()
                 self.assertLess(abs(norm_ratio - 1), 0.1)
             if check_halves:
@@ -290,6 +287,17 @@ class TestNvFp4MoeBackends(CustomTestCase):
 
     def test_flashinfer_cutlass(self):
         self._run_backend("flashinfer_cutlass")
+
+    def test_flashinfer_cutlass_w3_global_scale(self):
+        """CUTLASS takes one GEMM1 scale for w1 and w3: where the two global
+        scales differ, either way, w3 must still dequantize with its own."""
+        for w3_magnitude in (3.0, 1 / 3):
+            with self.subTest(w3_magnitude=w3_magnitude):
+                self._run_backend(
+                    "flashinfer_cutlass",
+                    w3_magnitude=w3_magnitude,
+                    check_magnitude=True,
+                )
 
     def test_marlin(self):
         """Gated widths no Marlin tile fits (96, Qwen3-30B-A3B's 768 at TP8)
@@ -369,6 +377,17 @@ class TestNvFp4MoeBackends(CustomTestCase):
     def test_flashinfer_cutedsl_swiglu_limit(self):
         """The limit sits inside the GEMM1 outputs' spread (std ~0.3), so the clamp binds."""
         self._run_backend("flashinfer_cutedsl", swiglu_limit=0.1)
+
+    def test_flashinfer_cutedsl_w3_global_scale(self):
+        """CuTe DSL takes one GEMM1 scale for w1 and w3: where the two global
+        scales differ, either way, w3 must still dequantize with its own."""
+        for w3_magnitude in (3.0, 1 / 3):
+            with self.subTest(w3_magnitude=w3_magnitude):
+                self._run_backend(
+                    "flashinfer_cutedsl",
+                    w3_magnitude=w3_magnitude,
+                    check_magnitude=True,
+                )
 
 
 if __name__ == "__main__":

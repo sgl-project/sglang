@@ -1,3 +1,4 @@
+import importlib
 import os
 
 from sglang.multimodal_gen.apps.webui.minimax_h3 import (
@@ -6,16 +7,43 @@ from sglang.multimodal_gen.apps.webui.minimax_h3 import (
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    sync_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     post_process_sample,
     prepare_request,
 )
-from sglang.multimodal_gen.runtime.scheduler_client import sync_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.environ import envs
+from sglang.srt.utils.json_response import orjson_import_is_safe
 
 logger = init_logger(__name__)
+
+WEBUI_INSTALL_COMMAND = "pip install gradio==6.1.0 'meteorjson[orjson]>=3.13.0,<4'"
+
+
+def require_gradio_json_redirect() -> None:
+    """Refuse to serve the WebUI unless Gradio imports and renders with meteorjson.
+
+    Gradio imports orjson itself, so SGLang's own switch to meteorjson does not
+    cover it; the ``meteorjson[orjson]`` extra redirects that import. Gradio is
+    imported here so a missing or broken install fails before anything starts.
+    """
+    try:
+        importlib.import_module("gradio")
+    except Exception as error:
+        raise RuntimeError(
+            f"--webui could not import Gradio ({error!r}). Run "
+            f"{WEBUI_INSTALL_COMMAND} and start the server again."
+        ) from error
+    if not orjson_import_is_safe():
+        raise RuntimeError(
+            "--webui needs the meteorjson[orjson] extra: Gradio renders its JSON "
+            "responses with orjson, which has unpatched code-execution bugs. Run "
+            f"{WEBUI_INSTALL_COMMAND} and start the server again."
+        )
 
 
 def run_sgl_diffusion_webui(server_args: ServerArgs):

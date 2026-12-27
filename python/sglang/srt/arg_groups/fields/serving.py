@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from typing import (
     Any,
@@ -19,6 +20,12 @@ from sglang.srt.arg_groups.arg_utils import (
 )
 
 
+def _parse_strict_thinking(value: str) -> bool:
+    if value.lower() not in ("true", "false"):
+        raise argparse.ArgumentTypeError(f"Expected true or false, got {value!r}")
+    return value.lower() == "true"
+
+
 class Serving(msgspec.Struct):
     """Namespace ``serving``."""
 
@@ -34,8 +41,10 @@ class Serving(msgspec.Struct):
         str,
         Arg(
             help="Tokenizer mode. 'auto' will use the fast tokenizer if available, "
-            "and 'slow' will always use the slow tokenizer.",
-            choices=["auto", "slow"],
+            "'slow' will always use the slow tokenizer, and 'mistral' will always "
+            "use the mistral-common tokenizer (tekken.json). 'auto' also selects "
+            "mistral-common when a checkpoint ships tekken.json without tokenizer.json.",
+            choices=["auto", "slow", "mistral"],
         ),
     ] = "auto"
     tokenizer_backend: A[
@@ -114,6 +123,12 @@ class Serving(msgspec.Struct):
         Optional[str],
         "Specify custom warmup functions (csv) to run before server starts eg. --warmups=warmup_name1,warmup_name2 will run the functions `warmup_name1` and `warmup_name2` specified in warmup.py before the server starts listening for requests",
     ] = None
+    checkpoint_prepare_on_startup: A[
+        bool,
+        "After warmup and before serving, prepare for an external process "
+        "checkpoint as /checkpoint/prepare does. The server serves only after "
+        "/checkpoint/restore. Requires --enable-memory-saver and --admin-api-key.",
+    ] = False
     enable_http2: A[
         bool,
         "Serve HTTP/2 alongside HTTP/1.1 on the same port: clients may use h2c (cleartext HTTP/2) or plain HTTP/1.1. The Python frontend switches from Uvicorn to Granian and requires 'pip install sglang[http2]'; the Rust frontend (SGLANG_RUST_SERVER=1) serves it natively.",
@@ -149,6 +164,51 @@ class Serving(msgspec.Struct):
         bool,
         "Enable automatic SSL certificate hot-reloading when cert/key files change on disk. Requires --ssl-certfile and --ssl-keyfile.",
     ] = False
+    ssl_port: A[
+        Optional[int],
+        "Serve every route over TLS on this port, beside --port, which stays "
+        "plaintext. Every --ssl-* flag configures this listener: --ssl-certfile "
+        "and --ssl-keyfile (which may name one PEM holding both), "
+        "--enable-ssl-refresh, and --ssl-client-auth with --ssl-ca-certs and "
+        "--ssl-allowed-client-identities. Like --port, a DP rank's listener adds "
+        "its port offset. Rust frontend (SGLANG_RUST_SERVER=1) only for now: the "
+        "Python frontend keeps its legacy TLS on --port from --ssl-certfile and "
+        "--ssl-keyfile, and the Rust frontend refuses those without --ssl-port.",
+    ] = None
+    ssl_client_auth: A[
+        str,
+        Arg(
+            help="The client certificate --ssl-port asks for. 'none': plain "
+            "HTTPS, no client certificate requested. 'required': every client "
+            "must present a certificate that chains to --ssl-ca-certs and "
+            "carries one of --ssl-allowed-client-identities. Rust frontend "
+            "only for now.",
+            choices=["none", "required"],
+        ),
+    ] = "none"
+    ssl_allowed_client_identities: A[
+        Optional[List[str]],
+        "The client identities --ssl-client-auth required accepts, compared "
+        "exactly, and needs. By default a client certificate's identities are "
+        "its URI SANs without their query; a model package may read them its "
+        "own way. Engines that call each other's TLS listeners present their "
+        "own --ssl-certfile, so list their identities too. The single value "
+        "'*' accepts any client certificate that chains to --ssl-ca-certs: use "
+        "it only with a private CA that signs nothing but your serving fleet, "
+        "since with a company-wide CA it admits any holder of a certificate.",
+    ] = None
+    plaintext_listener_routes: A[
+        str,
+        Arg(
+            help="What the plaintext --port listener serves to peers on other "
+            "hosts. 'all': every route. 'probe' (requires --ssl-port with "
+            "--ssl-client-auth required, refuses --grpc-port): only health "
+            "probes, /metrics, the PD bootstrap registry and the DP relay; "
+            "every other route answers 403 and is served on --ssl-port. Peers "
+            "on this host (loopback) get every route either way.",
+            choices=["all", "probe"],
+        ),
+    ] = "all"
 
     # -------------------------------------------------------------------------
     # API related
@@ -175,7 +235,7 @@ class Serving(msgspec.Struct):
     ] = None
     trust_request_chat_template: A[
         bool,
-        "Allow a request to override the server chat template via its chat_template_kwargs. Off by default for safety.",
+        "Allow a request to replace the server chat template via its chat_template_kwargs, on every route that renders one. The server then renders any Jinja template a client sends, so enable it only when every client is trusted. Off by default for safety.",
     ] = False
     hf_chat_template_name: A[
         Optional[str],
@@ -210,6 +270,7 @@ class Serving(msgspec.Struct):
             "expects (e.g. enable_thinking, thinking, reasoning_effort). Per-request "
             "chat_template_kwargs takes precedence.",
             type_parser=json.loads,
+            resolvable=True,
         ),
     ] = None
     strip_thinking_cache: A[
@@ -217,9 +278,15 @@ class Serving(msgspec.Struct):
         "Skip caching reasoning-model output (thinking + answer) in the radix tree on finish; keep only the prompt prefix. Opt-in: changes cache contents.",
     ] = False
     enable_strict_thinking: A[
-        bool,
-        "Enable strict token filtering during the thinking phase. Blocks model-specific excluded tokens (e.g., tool call markers) during reasoning. Requires a grammar backend that supports token filtering.",
-    ] = False
+        Optional[bool],
+        Arg(
+            help="Enable strict token filtering during the thinking phase. Blocks model-specific excluded tokens (e.g., tool call markers) during reasoning. Requires a grammar backend that supports token filtering. Enabled by default for Ergo tokenizers with CONTROL tokens; pass false to disable.",
+            action="store",
+            action_kwargs={"nargs": "?", "const": True, "type": _parse_strict_thinking},
+            resolvable=True,
+            fallback=False,
+        ),
+    ] = None
     tool_call_parser: A[Optional[str], Arg(no_cli=True, resolvable=True)] = None
     tool_server: A[
         Optional[str],
@@ -249,7 +316,7 @@ class Serving(msgspec.Struct):
     ] = None
     allow_auto_truncate: A[
         bool,
-        "Allow automatically truncating requests that exceed the maximum input length instead of returning an error.",
+        "Allow automatically truncating requests that exceed the maximum input length instead of returning an error. Not supported with PD disaggregation.",
     ] = False
 
     # -------------------------------------------------------------------------

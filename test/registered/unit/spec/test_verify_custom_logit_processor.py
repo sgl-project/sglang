@@ -3,7 +3,7 @@
 import itertools
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -11,14 +11,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.sampling.custom_logit_processor import (
-    UNCOMMITTED_OUTPUT_IDS_KEY,
-    CustomLogitProcessor,
-)
-from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import (
-    ProcessorRows,
-    SamplingBatchInfo,
     SamplingFacts,
 )
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
@@ -27,114 +20,28 @@ from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
-from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.scheduler_test_utils import make_inflight_steps
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
+from sglang.test.verify_custom_logit_utils import (
+    _batch,
+    _chain,
+    _CountUp,
+    _CountUpWithoutUncommitted,
+    _host_tree,
+    _logits,
+    _Req,
+    _sampling_info,
+    _tree,
+    _verify,
+    _verify_input,
+)
 
 VOCAB = 32
 ROOT = 1
-
-
-class _Req:
-    """A request stub, hashable like Req: the barrier's tokens key on it."""
-
-    def __init__(self, **fields):
-        self.__dict__.update(fields)
-
-
-class _CountUp(CustomLogitProcessor):
-    """Forces the token after the last one the row sees, its uncommitted output
-    ids included."""
-
-    supports_uncommitted_output_ids = True
-
-    def __call__(self, logits, custom_param_list):
-        for i, params in enumerate(custom_param_list):
-            req = params["__req__"]
-            last = [*req.output_ids, *params.get(UNCOMMITTED_OUTPUT_IDS_KEY, ())][-1]
-            logits[i, :] = -float("inf")
-            logits[i, last + 1] = 0.0
-        return logits
-
-
-class _CountUpWithoutUncommitted(_CountUp):
-    supports_uncommitted_output_ids = False
-
-
-def _chain():
-    # root -> 2 -> 3; the target logits favor 2, 3, then the bonus 4
-    return dict(
-        tokens=[ROOT, 2, 3],
-        next_token=[1, 2, -1],
-        next_sibling=[-1, -1, -1],
-        argmax=[2, 3, 4],
-    )
-
-
-def _tree():
-    # root -> {2 -> 3, 5}; the target logits favor 2, 3, then the bonus 4
-    return dict(
-        tokens=[ROOT, 2, 5, 3],
-        next_token=[1, 3, -1, -1],
-        next_sibling=[-1, 2, -1, -1],
-        argmax=[2, 3, 9, 4],
-    )
-
-
-def _host_tree(layout, bs):
-    return HostVerifyTree.from_host(
-        torch.tensor([layout["next_token"]] * bs),
-        torch.tensor([layout["next_sibling"]] * bs),
-        torch.tensor([layout["tokens"]] * bs),
-    )
-
-
-def _sampling_info(processor, *, greedy, device):
-    # Request 0 runs the processor after its committed output; request 1 has none.
-    req = _Req(output_ids=[5, ROOT])
-    return SamplingBatchInfo(
-        temperatures=torch.ones((2, 1), device=device),
-        top_ps=torch.ones(2, device=device),
-        top_ks=torch.full((2,), VOCAB, dtype=torch.int32, device=device),
-        min_ps=torch.zeros(2, device=device),
-        vocab_size=VOCAB,
-        facts=SamplingFacts(
-            all_greedy=greedy, any_greedy=greedy, custom_logit_processor=True
-        ),
-        custom_params=[{"__req__": req}, None],
-        custom_logit_processors=[
-            ProcessorRows(
-                processor=processor,
-                rows_host=[0],
-                rows=torch.tensor([0], device=device),
-            )
-        ],
-        device=device,
-    )
-
-
-def _batch(processor, *, greedy, device):
-    info = _sampling_info(processor, greedy=greedy, device=device)
-    return SimpleNamespace(
-        reqs=[info.custom_params[0]["__req__"], _Req()],
-        device=device,
-        forward_mode=SimpleNamespace(is_idle=lambda: False),
-        seq_lens=torch.tensor([7, 11], device=device),
-        sampling_info=info,
-        req_pool_indices=torch.tensor([3, 5], device=device),
-        return_logprob=False,
-    )
-
-
-def _verify(batch, verify_input):
-    return VerifyStep(
-        batch=batch,
-        rows=VerifyRows.tree(verify_input, full_mask=False),
-        watermark=None,
-    )
 
 
 class TestPendingOutputIdsLeadDraftPath(CustomTestCase):
@@ -192,7 +99,7 @@ class TestSamplingBarrier(CustomTestCase):
             )
             return batch, output_ids
 
-        queue = [
+        queue = make_inflight_steps(
             queued(ForwardMode.DECODE, [processor_req, left], [[1, 2], [5]]),
             queued(ForwardMode.DECODE, [plain], [[7]], has_grammar=True),
             queued(ForwardMode.EXTEND, [plain, processor_req], [[3], [9]]),
@@ -203,11 +110,12 @@ class TestSamplingBarrier(CustomTestCase):
                 has_grammar=True,
                 is_prefill_only=True,
             ),
-        ]
+        )
         computed = []
         scheduler = SimpleNamespace(
-            result_queue=queue,
+            inflight_steps=queue,
             still_in_batch=lambda req: req is not left,
+            _emits_output_at_grammar_barrier=lambda: False,
             batch_result_processor=SimpleNamespace(
                 resolve_output_ids=lambda output_ids, batch: (
                     computed.append(output_ids) or output_ids
@@ -226,8 +134,6 @@ class TestCustomLogitProcessorSync(CustomTestCase):
             (None, _CountUpWithoutUncommitted(), False, True),
             (None, _CountUp(), True, False),
             ("DFLY", _CountUp(), False, False),
-            ("EAGLE", _CountUpWithoutUncommitted(), False, True),
-            ("EAGLE", _CountUp(), True, True),
             ("NGRAM", _CountUp(), False, True),
         ]:
             batch = SimpleNamespace(
@@ -267,6 +173,8 @@ class TestFirstRowOnlyAccept(CustomTestCase):
         self.assertEqual(accept.accept_lens.tolist(), [3, 1, 3])
         self.assertEqual(accept.bonus_tokens.tolist(), [23, 31, 43])
         self.assertEqual(accept.new_seq_lens.tolist(), [13, 21, 33])
+        self.assertEqual(cut.num_correct_drafts.tolist(), [2, 0, 2])
+        self.assertEqual(cut.cap_trim_lens.tolist(), [1, 0, 0])
         block_accept_lens = DSparkWorkerV2._block_accept_lens(
             SimpleNamespace(_verify_epilogue=None),
             accept=cut,
@@ -274,6 +182,19 @@ class TestFirstRowOnlyAccept(CustomTestCase):
             bs=3,
         )
         self.assertEqual(block_accept_lens.tolist(), [4, 1, 3])
+        estimator = Mock()
+        features = torch.zeros(3, 1)
+        DSparkWorkerV2._observe_acceptance(
+            SimpleNamespace(_acceptance_estimator=estimator, gamma=3),
+            features=features,
+            accept=cut,
+            layout=None,
+        )
+        estimator.observe.assert_called_once()
+        observed = estimator.observe.call_args.kwargs
+        self.assertIs(observed["features"], features)
+        self.assertEqual(observed["num_correct_drafts"].tolist(), [3, 0, 2])
+        self.assertEqual(observed["num_graded_drafts"].tolist(), [3, 3, 3])
 
     def test_first_row_only_tree_returns_a_new_accept_and_leaves_the_input(self):
         accept = TreeAccept(
@@ -289,38 +210,6 @@ class TestFirstRowOnlyAccept(CustomTestCase):
         self.assertEqual(accept.accept_index.tolist(), [[0, 1, 2], [3, 4, -1]])
 
 
-def _verify_input(layout, *, kind, bs):
-    n = len(layout["tokens"])
-    tensors = dict(
-        draft_token=torch.tensor(layout["tokens"] * bs, device="cuda"),
-        retrieve_index=torch.arange(bs * n, device="cuda").view(bs, n),
-        retrieve_next_token=torch.tensor([layout["next_token"]] * bs, device="cuda"),
-        retrieve_next_sibling=torch.tensor(
-            [layout["next_sibling"]] * bs, device="cuda"
-        ),
-        custom_mask=torch.ones(bs * n * n, dtype=torch.bool, device="cuda"),
-        positions=None,
-    )
-    if kind == "ngram":
-        return NgramVerifyInput(draft_token_num=n, **tensors)
-    return SimpleNamespace(
-        draft_token_num=n,
-        max_tree_depth=3,
-        tree_topk=1 if kind == "eagle-chain" else 2,
-        draft_probs=None,
-        **tensors,
-    )
-
-
-def _logits(layout, bs, *, peak):
-    n = len(layout["tokens"])
-    logits = torch.zeros((bs * n, VOCAB), device="cuda")
-    for b in range(bs):
-        for i, token in enumerate(layout["argmax"]):
-            logits[b * n + i, token] = peak
-    return logits
-
-
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
 class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
     def test_processor_sees_each_rows_uncommitted_ids_or_commits_one_token(self):
@@ -333,8 +222,6 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
             speculative_accept_threshold_acc=1.0,
         )
         cases = [
-            ("eagle-chain", _chain()),
-            ("eagle-tree", _tree()),
             ("ngram", _tree()),
         ]
         # A processor reading uncommitted output ids accepts the whole path;

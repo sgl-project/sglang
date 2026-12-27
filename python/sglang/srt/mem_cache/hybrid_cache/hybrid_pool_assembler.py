@@ -52,6 +52,7 @@ from sglang.srt.mem_cache.pool_host.page_interleave import (
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_cache.component_type import (
     ComponentType,
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4PagedBufferInfo
     from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
+    from sglang.srt.mem_cache.hicache_key_scheme import UnifiedPoolPlan
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -177,6 +179,7 @@ def build_kv_host_pool(
         use_mla=use_mla,
         draft_layer_num=len(mtp_draft_device_pools),
         override_kv_cache_dim=override_kv_cache_dim,
+        buffer_info=host_input,
     )
     kwargs = {}
     if geometry.page_unified_layout is not None:
@@ -215,6 +218,7 @@ def build_kv_host_pool(
         get_memory().hicache_mem_layout,
         allocator_type=_get_allocator_type(),
         pool_label=pool_label,
+        io_backend=get_memory().hicache_io_backend,
         **kwargs,
     )
     if isinstance(kv_pool, PageInterleaveKVPoolMixin):
@@ -437,6 +441,7 @@ def _draft_swa_entry(
         page_size=page_size,
         layout=get_memory().hicache_mem_layout,
         allocator_type=_get_allocator_type(),
+        io_backend=get_memory().hicache_io_backend,
         **host_kwargs,
         pool_label="draft_swa",
     )
@@ -589,6 +594,270 @@ def _dsv4_region_page_aligned_only(region: DSV4PagedBufferInfo) -> bool:
 
 def _dsv4_pool_infos(kvcache: Any) -> dict[PoolName, DevicePoolInfo]:
     return {info.pool_name: info for info in kvcache.get_device_pool_infos()}
+
+
+def _require_unified_native_entries(host_group: HostPoolGroup, label: str) -> None:
+    memory = get_memory()
+    for name in ("hicache_storage_head_partition", "hicache_storage_layer_partition"):
+        if getattr(memory, name, None) not in (None, 1):
+            raise NotImplementedError(
+                f"Unified {label} storage requires whole heads and single layers "
+                f"({name} must be unset or 1)."
+            )
+    for entry in host_group.entries:
+        if entry.packed_draft_device_pools:
+            raise NotImplementedError(
+                f"Unified {label} storage does not support drafts."
+            )
+        if entry.host_pool.layout != "page_unified":
+            raise ValueError(f"Unified {label} storage requires page_unified pools.")
+
+
+def _unified_digest(identity: tuple) -> str:
+    import hashlib
+
+    import msgspec
+
+    return hashlib.sha256(msgspec.msgpack.encode(identity)).hexdigest()[:16]
+
+
+def _unified_layer_plan(
+    tag: str, identity: tuple, layer_ids, geometries, layer_bytes: int, host_layers
+) -> UnifiedPoolPlan:
+    """One object per global layer, keyed by that layer's native page format."""
+    from sglang.srt.mem_cache.hicache_key_scheme import UnifiedPoolPlan
+
+    if len(layer_ids) != host_layers:
+        raise ValueError(f"Unified storage layer counts differ for {identity[2]}.")
+    suffixes = tuple(
+        f"{tag}-{_unified_digest((*identity, layer_bytes, geometry))}"
+        f"_L{layer}-{layer + 1}"
+        for layer, geometry in zip(layer_ids, geometries, strict=True)
+    )
+    return UnifiedPoolPlan(
+        suffixes, tuple((i * layer_bytes, layer_bytes) for i in range(len(suffixes)))
+    )
+
+
+def _dsa_indexer_preshuffle_tile() -> int:
+    from sglang.srt.layers.attention.dsa import utils
+
+    return (
+        utils.INDEXER_K_CACHE_PRESHUFFLE_TILE
+        if utils.aiter_can_use_preshuffle_paged_mqa()
+        else 0
+    )
+
+
+def build_dsa_unified_pool_plans(
+    model_id: str, kvcache: Any, host_group: HostPoolGroup, page_size: int
+) -> dict[str, UnifiedPoolPlan]:
+    """Name ordinary MLA KV and native FP8 index pages by their owner layers."""
+    from sglang.srt.mem_cache.device_pool_info import IndexKeyBufferInfo, MLABufferInfo
+    from sglang.srt.mem_cache.hicache_key_scheme import normalize_dtype
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+    if type(kvcache) is not DSATokenToKVPool:
+        raise NotImplementedError(
+            "Unified DSA storage requires ordinary DSATokenToKVPool."
+        )
+    if not model_id or page_size <= 0 or page_size != kvcache.page_size:
+        raise ValueError("Unified DSA storage requires a model ID and complete pages.")
+    if kvcache.layer_shard_enabled or kvcache.dcp_replicated:
+        raise NotImplementedError("Unified DSA storage requires unsharded pages.")
+    if kvcache.index_kpool != 1 or kvcache.index_kpool_compress:
+        raise NotImplementedError(
+            "Unified DSA storage does not support pooled index keys."
+        )
+    _require_unified_native_entries(host_group, "DSA")
+    infos = _dsv4_pool_infos(kvcache)
+    if {name for name, info in infos.items() if info.layer_ids} != {
+        entry.name for entry in host_group.entries
+    }:
+        raise ValueError("Unified DSA storage requires every native host pool.")
+    plans = {}
+    for entry in host_group.entries:
+        host, info = entry.host_pool, infos[entry.name]
+        region = info.buffer_info
+        if host.page_size != page_size or info.indices_from_pool != PoolName.KV:
+            raise ValueError("Unified DSA storage requires complete KV-indexed pages.")
+        region.validate(layer_ids=info.layer_ids)
+        if entry.name == PoolName.KV and isinstance(region, MLABufferInfo):
+            layout = host.page_unified_layout
+            if (
+                not isinstance(region.buffers, tuple)
+                or region.scales is not None
+                or layout is None
+                or not layout.is_mla
+                or layout.layer_num != len(info.layer_ids)
+                or host.kv_cache_dim != region.kv_cache_dim
+                or host.dtype != region.dtype
+                or info.layer_ids != kvcache.model_layer_ids
+            ):
+                raise NotImplementedError(
+                    "Unified DSA storage requires native MLA rows matching the host."
+                )
+            layer_bytes = layout.layer_bytes
+            # Packed rows hold FN values, FP32 block scales and BF16 RoPE as uint8.
+            geometry = (
+                "mla-packed-fn-scales-f32-rope-bf16"
+                if region.packed_fp8
+                else "mla-raw",
+                region.kv_lora_rank,
+                region.qk_rope_head_dim,
+                region.kv_cache_dim,
+                kvcache.quant_block_size,
+            )
+        elif entry.name == PoolName.INDEXER and isinstance(region, IndexKeyBufferInfo):
+            if (
+                region.key_layout is not IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES
+                or region.compress_ratio != 1
+                or region.page_size != page_size
+                or region.kernel_page_bytes != region.page_bytes
+                or host.indexer_page_stride_size != region.page_bytes
+            ):
+                raise NotImplementedError(
+                    "Unified DSA storage requires unpooled FP8 index pages."
+                )
+            from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
+            layer_bytes = region.page_bytes
+            geometry = (
+                region.key_layout.value,
+                region.kernel_page_size or region.page_size,
+                kvcache.index_head_dim,
+                kvcache.quant_block_size,
+                str(fp8_dtype),
+                _dsa_indexer_preshuffle_tile(),
+            )
+        else:
+            raise NotImplementedError(f"Unsupported unified DSA pool: {entry.name}.")
+        identity = (
+            "dsa-page-unified-v1",
+            model_id,
+            entry.name.value,
+            normalize_dtype(kvcache.dtype),
+            page_size,
+            geometry,
+        )
+        plans[entry.name.value] = _unified_layer_plan(
+            "udsav1",
+            identity,
+            info.layer_ids,
+            [(str(b.dtype), tuple(b.shape[1:])) for b in region.buffers],
+            layer_bytes,
+            host.layer_num,
+        )
+    return plans
+
+
+def build_dsv4_unified_pool_plans(
+    model_id: str, kvcache: Any, host_group: HostPoolGroup, page_size: int
+) -> dict[str, UnifiedPoolPlan]:
+    """Name complete native DSV4 layer pages independently of TP and PP."""
+    from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
+        DSV4CheckpointBufferInfo,
+        DSV4PagedBufferInfo,
+    )
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import _DSV4_REGION_NAMES
+    from sglang.srt.mem_cache.hicache_key_scheme import UnifiedPoolPlan
+
+    if not model_id or page_size <= 0 or page_size != kvcache.page_size:
+        raise ValueError("Unified DSV4 storage requires a model ID and complete pages.")
+    _require_unified_native_entries(host_group, "DSV4")
+    infos = _dsv4_pool_infos(kvcache)
+    missing = {name for name, info in infos.items() if info.layer_ids} - {
+        entry.name for entry in host_group.entries
+    }
+    if missing:
+        raise ValueError(
+            "Unified DSV4 storage is missing host pools: "
+            + ", ".join(sorted(name.value for name in missing))
+        )
+    index_ratios = {
+        name: ratio
+        for ratio, names in _DSV4_REGION_NAMES.items()
+        for name in names[2:]
+        if name is not None
+    }
+    plans = {}
+    for entry in host_group.entries:
+        name, host = entry.name, entry.host_pool
+        identity = (
+            "dsv4-page-unified-v1",
+            model_id,
+            name.value,
+            page_size,
+            host.page_size,
+        )
+        if name == PoolName.KV:
+            # Every PP stage writes this zero-byte anchor; side pools carry data.
+            plans[name.value] = UnifiedPoolPlan(
+                (f"udsv4v1-{_unified_digest(identity)}_marker",), ((0, 0),)
+            )
+            continue
+        info = infos.get(name)
+        if info is None:
+            raise ValueError(f"Unified DSV4 storage has no native region for {name}.")
+        region = info.buffer_info
+        index_pool = (
+            kvcache.index_pools[index_ratios[name]] if name in index_ratios else None
+        )
+        if isinstance(region, DSV4PagedBufferInfo):
+            layer_bytes = host.item_bytes
+            fp8_indexer = region.layout == "index_fused" and not getattr(
+                index_pool, "use_fp4_indexer", False
+            )
+            encoding = ()
+            if (
+                region.layout
+                in ("v4", "v41", "v41_fp4", "v41_new", "v41_fp4_new", "uniform_fp8")
+                or fp8_indexer
+                or (
+                    region.layout == "unified"
+                    and kvcache._unified_kv_fp8
+                    and name in (PoolName.DEEPSEEK_V4_C4, PoolName.DEEPSEEK_V4_C128)
+                )
+            ):
+                # uint8 views still hold FN (CUDA/gfx95) or FNUZ (gfx94) bytes.
+                from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
+                encoding = (("fp8", str(fp8_dtype)),)
+            if fp8_indexer:
+                encoding += (("indexer_preshuffle", _dsa_indexer_preshuffle_tile()),)
+            if index_pool is not None:
+                encoding += tuple(
+                    bool(getattr(index_pool, flag, False))
+                    for flag in (
+                        "use_fp4_indexer",
+                        "index_k_page8",
+                        "index_k_rne",
+                        "uses_aiter_fp4_layout",
+                    )
+                )
+            geometries = [
+                (
+                    region.layout,
+                    str(buffer.dtype),
+                    tuple(buffer.shape[1:]),
+                    region.page_slots,
+                    region.page_bytes,
+                    *encoding,
+                )
+                for buffer in region.buffers
+            ]
+        elif isinstance(region, DSV4CheckpointBufferInfo):
+            layer_bytes = host.state_page_bytes
+            geometries = [
+                ("checkpoint", str(s.dtype), tuple(s.pages.shape[1:]), s.ring_size)
+                for s in region.states
+            ]
+        else:
+            raise TypeError(f"Unsupported unified DSV4 region: {type(region).__name__}")
+        plans[name.value] = _unified_layer_plan(
+            "udsv4v1", identity, info.layer_ids, geometries, layer_bytes, host.layer_num
+        )
+    return plans
 
 
 def _check_dsv4_indexer_page_size(key: DSV4PagedBufferInfo, page_size: int) -> None:
@@ -1514,6 +1783,7 @@ def build_unified_host_stack(
             pool_label=name,
             dcp_size=parallel.attn_dcp_size if parallel.dcp_enabled else 1,
             dcp_rank=parallel.attn_dcp_rank if parallel.dcp_enabled else 0,
+            io_backend=memory.hicache_io_backend,
         )
         return layout.build(
             options,
@@ -1651,11 +1921,15 @@ def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
 
 def _build_sidecar_host_pool(
     *, config: HostPoolConfig, root: Any, root_host_pool: Any
-) -> DSAIndexerPoolHost | QSAIndexerPoolHost:
+) -> DSAIndexerPoolHost | QSAIndexerPoolHost | SdsaIndexerPoolHost:
     if config.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS:
-        return _build_qsa_indexer_host_pool(
-            config=config, root_host_pool=root_host_pool
+        # One key per token is SDSA's; compressed keys are QSA's.
+        build = (
+            _build_sdsa_indexer_host_pool
+            if config.buffer_info.compress_ratio == 1
+            else _build_qsa_indexer_host_pool
         )
+        return build(config=config, root_host_pool=root_host_pool)
     host = DSAIndexerPoolHost(
         config.buffer_info,
         layer_mapping=config.device_to_host_layer,
@@ -1679,6 +1953,7 @@ def _build_sidecar_host_pool(
         # mirror spends one page per rank, a replicated one spends dcp_size.
         storage_pages_per_key=(1 if dsa_shards_index_k() else root_host_pool.dcp_size),
         allocator_type=_get_allocator_type(),
+        io_backend=root_host_pool.io_backend,
     )
     host.start_layer, host.end_layer = root.start_layer, root.end_layer
     return host
@@ -1702,6 +1977,28 @@ def _build_qsa_indexer_host_pool(
             f"device_to_host_layer={config.device_to_host_layer}"
         )
     return QSAIndexerPoolHost(
+        info,
+        num_host_pages=root_host_pool.page_num,
+        layout=root_host_pool.layout,
+        device=root_host_pool.device,
+        pin_memory=root_host_pool.pin_memory,
+        allocator_type=_get_allocator_type(),
+    )
+
+
+def _build_sdsa_indexer_host_pool(
+    *, config: HostPoolConfig, root_host_pool: Any
+) -> SdsaIndexerPoolHost:
+    info = config.buffer_info
+    if info.page_size != root_host_pool.page_size or any(
+        host != device for device, host in config.device_to_host_layer.items()
+    ):
+        raise ValueError(
+            f"{config.pool_name}: SDSA index host requires {root_host_pool.page_size}-token "
+            f"pages with every device layer, got page_size={info.page_size}, "
+            f"device_to_host_layer={config.device_to_host_layer}"
+        )
+    return SdsaIndexerPoolHost(
         info,
         num_host_pages=root_host_pool.page_num,
         layout=root_host_pool.layout,
@@ -1789,6 +2086,7 @@ def _build_mha_mla_host_pool(
         allocator_type=allocator_type,
         pool_label=pool_label,
         host_token_capacity=host_token_capacity,
+        io_backend=get_memory().hicache_io_backend,
     )
     if is_mha:
         host_cls, host_kwargs = _mha_host_inputs(pool, buffer_info)
@@ -1798,7 +2096,7 @@ def _build_mha_mla_host_pool(
         device_capacity_tokens=_device_capacity_tokens(pool),
         start_layer=pool.start_layer,
         end_layer=pool.end_layer,
-        target_layer_num=pool.layer_num,
+        target_layer_num=len(buffer_info.layer_indices),
         override_kv_cache_dim=pool.kv_cache_dim,
         dcp_size=dcp_size,
         dcp_rank=dcp_rank,
@@ -2320,6 +2618,13 @@ class _SwaStrategy(StackStrategy):
             IdSpaceKind.SLIDING_WINDOW
         ) is not None and components == {ComponentType.FULL, ComponentType.SWA}
 
+    def build_direct_linker_pool_group(self, *, kvcache, params, page_size):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _build_swa_device_pool_group,
+        )
+
+        return _build_swa_device_pool_group(kvcache, params, page_size)
+
     def build(
         self,
         *,
@@ -2779,6 +3084,7 @@ def build_minimax_sparse_hicache_stack(
         MiniMaxM3Nvfp4IndexKPoolHost,
         MiniMaxM3Nvfp4MainKVPoolHost,
     )
+    from sglang.srt.utils import is_hip
 
     # PP>1 stays gated pending end-to-end validation of the sparse host path.
     if params.pp_size > 1:
@@ -2801,6 +3107,12 @@ def build_minimax_sparse_hicache_stack(
     transfer_layer_id_max = main_pool.layer_num
 
     if isinstance(main_info.buffer_info, PageRowBufferInfo):
+        # The page-row pools' direct copies are CUDA-only; page_first_direct implies direct.
+        if is_hip() and memory.hicache_io_backend == "direct":
+            raise ValueError(
+                "MiniMax NVFP4 HiCache on ROCm requires --hicache-io-backend kernel "
+                "and a layer_first or page_first --hicache-mem-layout."
+            )
         kv_host_pool = MiniMaxM3Nvfp4MainKVPoolHost(
             main_info.buffer_info,
             memory.hicache_ratio,
@@ -2844,6 +3156,7 @@ def build_minimax_sparse_hicache_stack(
                 anchor_host=kv_host_pool,
                 layout=memory.hicache_mem_layout,
                 allocator_type=_get_allocator_type(),
+                io_backend=memory.hicache_io_backend,
             )
         entries.append(
             build_pool_entry(

@@ -24,7 +24,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
-from sglang.multimodal_gen.runtime.vla.pi05_quantization import (
+from sglang.multimodal_gen.runtime.vla.pi05.quantization import (
     DEFAULT_COMPONENTS,
     replace_projections,
 )
