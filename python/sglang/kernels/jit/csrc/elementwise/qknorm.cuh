@@ -47,22 +47,41 @@ __global__ void fused_qknorm_warp(const QKNormParams __grid_constant__ params) {
   const auto start_worker_id = blockIdx.x * kWarpsPerBlock + threadIdx.x / kWarpThreads;
   const auto gmem = tile::Memory<Storage>::warp();
 
-  PDLWaitPrimary<kUsePDL>();  // wait for primary kernel
-
-  for (auto idx = start_worker_id; idx < num_works; idx += num_workers) {
-    const int64_t token_id = idx / num_q_and_k_heads;
-    const int64_t head_id = idx % num_q_and_k_heads;
-    const auto load_q = head_id < num_qo_heads;
-    const auto input = load_q ? pointer::offset(q, 2 * (token_id * q_stride + head_id * kHeadDim))
-                              : pointer::offset(k, 2 * (token_id * k_stride + head_id * kHeadDim));
-    const auto weight = load_q ? q_weight : k_weight;
-    const auto input_vec = gmem.load(input);
-    const auto weight_vec = gmem.load(weight);
-    const auto output_vec = norm::apply_norm_warp<kHeadDim>(input_vec, weight_vec, eps);
-    gmem.store(input, output_vec);
+  // Prefetch the static first-iteration weight before PDLWaitPrimary so it overlaps
+  // with the upstream kernel's epilogue (q_weight/k_weight do not depend on producer writes).
+  int64_t token_id0 = 0;
+  uint32_t head_id0 = 0;
+  bool load_q0 = false;
+  Storage weight_vec0;
+  if (start_worker_id < num_works) {
+    token_id0 = start_worker_id / num_q_and_k_heads;
+    head_id0 = start_worker_id % num_q_and_k_heads;
+    load_q0 = head_id0 < num_qo_heads;
+    weight_vec0 = gmem.load(load_q0 ? q_weight : k_weight);
   }
 
-  PDLTriggerSecondary<kUsePDL>();  // launch secondary kernel
+  PDLWaitPrimary<kUsePDL>();  // wait for primary kernel
+
+  if (start_worker_id >= num_works) {
+    PDLTriggerSecondary<kUsePDL>();
+    return;
+  }
+
+  for (auto idx = start_worker_id; idx < num_works; idx += num_workers) {
+    const bool is_first = (idx == start_worker_id);
+    const int64_t token_id = is_first ? token_id0 : static_cast<int64_t>(idx / num_q_and_k_heads);
+    const uint32_t head_id = is_first ? head_id0 : static_cast<uint32_t>(idx % num_q_and_k_heads);
+    const bool load_q = is_first ? load_q0 : (head_id < num_qo_heads);
+    const auto input = load_q ? pointer::offset(q, 2 * (token_id * q_stride + head_id * kHeadDim))
+                              : pointer::offset(k, 2 * (token_id * k_stride + head_id * kHeadDim));
+    const auto input_vec = gmem.load(input);
+    const auto weight_vec = is_first ? weight_vec0 : gmem.load(load_q ? q_weight : k_weight);
+    const auto output_vec = norm::apply_norm_warp<kHeadDim>(input_vec, weight_vec, eps);
+    if (idx + num_workers >= num_works) {
+      PDLTriggerSecondary<kUsePDL>();  // launch secondary kernel ahead of final store
+    }
+    gmem.store(input, output_vec);
+  }
 }
 
 // Head_dim-128 variant of fused_qknorm_warp: two rows per warp, 16 lanes x 16 B per row.
@@ -88,26 +107,58 @@ __global__ void fused_qknorm_half_warp(const QKNormParams __grid_constant__ para
   const auto num_pairs = (num_rows + 1) / 2;
   const auto start_worker_id = blockIdx.x * kWarpsPerBlock + threadIdx.x / kWarpThreads;
 
+  // Prefetch the static first-pair weight before PDLWaitPrimary to overlap with producer tail.
+  uint32_t wanted_row0 = 0;
+  int64_t token_id0 = 0;
+  uint32_t head_id0 = 0;
+  bool load_q0 = false;
+  Storage weight_vec0;
+  if (start_worker_id < num_pairs) {
+    wanted_row0 = 2 * start_worker_id + lane_id / kRowLanes;
+    const auto row0 = wanted_row0 < num_rows ? wanted_row0 : num_rows - 1;
+    token_id0 = row0 / num_q_and_k_heads;
+    head_id0 = row0 % num_q_and_k_heads;
+    load_q0 = head_id0 < num_qo_heads;
+    weight_vec0 = load_as<Storage>(load_q0 ? q_weight : k_weight, row_lane);
+  }
+
   PDLWaitPrimary<kUsePDL>();  // wait for primary kernel
+
+  if (start_worker_id >= num_pairs) {
+    PDLTriggerSecondary<kUsePDL>();
+    return;
+  }
+
+  // Single-pass decode fast path: one row pair per warp, no loop-carried recomputation.
+  if (start_worker_id + num_workers >= num_pairs) {
+    const auto input = load_q0 ? pointer::offset(q, 2 * (token_id0 * q_stride + head_id0 * kHeadDim))
+                               : pointer::offset(k, 2 * (token_id0 * k_stride + head_id0 * kHeadDim));
+    auto vec = load_as<Storage>(input, row_lane);
+    vec = norm::apply_norm_half_warp(vec, weight_vec0, eps);
+    PDLTriggerSecondary<kUsePDL>();
+    if (wanted_row0 < num_rows) store_as<Storage>(input, vec, row_lane);
+    return;
+  }
 
   for (auto pair = start_worker_id; pair < num_pairs; pair += num_workers) {
     // a missing second row recomputes the last one and skips the store
-    const auto wanted_row = 2 * pair + lane_id / kRowLanes;
+    const bool is_first = (pair == start_worker_id);
+    const auto wanted_row = is_first ? wanted_row0 : (2 * pair + lane_id / kRowLanes);
     const auto row = wanted_row < num_rows ? wanted_row : num_rows - 1;
-    const int64_t token_id = row / num_q_and_k_heads;
-    const int64_t head_id = row % num_q_and_k_heads;
-    const auto load_q = head_id < num_qo_heads;
+    const int64_t token_id = is_first ? token_id0 : static_cast<int64_t>(row / num_q_and_k_heads);
+    const uint32_t head_id = is_first ? head_id0 : static_cast<uint32_t>(row % num_q_and_k_heads);
+    const bool load_q = is_first ? load_q0 : (head_id < num_qo_heads);
     const auto input = load_q ? pointer::offset(q, 2 * (token_id * q_stride + head_id * kHeadDim))
                               : pointer::offset(k, 2 * (token_id * k_stride + head_id * kHeadDim));
-    const auto weight = load_q ? q_weight : k_weight;
     auto vec = load_as<Storage>(input, row_lane);
-    const auto weight_vec = load_as<Storage>(weight, row_lane);
+    const auto weight_vec = is_first ? weight_vec0 : load_as<Storage>(load_q ? q_weight : k_weight, row_lane);
 
     vec = norm::apply_norm_half_warp(vec, weight_vec, eps);
+    if (pair + num_workers >= num_pairs) {
+      PDLTriggerSecondary<kUsePDL>();
+    }
     if (wanted_row < num_rows) store_as<Storage>(input, vec, row_lane);
   }
-
-  PDLTriggerSecondary<kUsePDL>();  // launch secondary kernel
 }
 
 // For CTA level, used for head_dim > 256 (512,1024)
@@ -127,22 +178,39 @@ __global__ void fused_qknorm_cta(const QKNormParams __grid_constant__ params) {
   const auto gmem = tile::Memory<Storage>::cta(kNumThreads);
   __shared__ float smem[norm::kSmemBufferSize];
 
-  PDLWaitPrimary<kUsePDL>();  // wait for primary kernel
-
-  for (auto idx = blockIdx.x; idx < num_works; idx += gridDim.x) {
-    const int64_t token_id = idx / num_q_and_k_heads;
-    const int64_t head_id = idx % num_q_and_k_heads;
-    const auto load_q = head_id < num_qo_heads;
-    const auto input = load_q ? pointer::offset(q, 2 * (token_id * q_stride + head_id * kHeadDim))
-                              : pointer::offset(k, 2 * (token_id * k_stride + head_id * kHeadDim));
-    const auto weight = load_q ? q_weight : k_weight;
-    const auto input_vec = gmem.load(input);
-    const auto weight_vec = gmem.load(weight);
-    const auto output_vec = norm::apply_norm_cta<kHeadDim>(input_vec, weight_vec, eps, smem, kNumWarps);
-    gmem.store(input, output_vec);
+  int64_t token_id0 = 0;
+  uint32_t head_id0 = 0;
+  bool load_q0 = false;
+  Storage weight_vec0;
+  if (blockIdx.x < num_works) {
+    token_id0 = blockIdx.x / num_q_and_k_heads;
+    head_id0 = blockIdx.x % num_q_and_k_heads;
+    load_q0 = head_id0 < num_qo_heads;
+    weight_vec0 = gmem.load(load_q0 ? q_weight : k_weight);
   }
 
-  PDLTriggerSecondary<kUsePDL>();  // launch secondary kernel
+  PDLWaitPrimary<kUsePDL>();  // wait for primary kernel
+
+  if (blockIdx.x >= num_works) {
+    PDLTriggerSecondary<kUsePDL>();
+    return;
+  }
+
+  for (auto idx = blockIdx.x; idx < num_works; idx += gridDim.x) {
+    const bool is_first = (idx == blockIdx.x);
+    const int64_t token_id = is_first ? token_id0 : static_cast<int64_t>(idx / num_q_and_k_heads);
+    const uint32_t head_id = is_first ? head_id0 : static_cast<uint32_t>(idx % num_q_and_k_heads);
+    const bool load_q = is_first ? load_q0 : (head_id < num_qo_heads);
+    const auto input = load_q ? pointer::offset(q, 2 * (token_id * q_stride + head_id * kHeadDim))
+                              : pointer::offset(k, 2 * (token_id * k_stride + head_id * kHeadDim));
+    const auto input_vec = gmem.load(input);
+    const auto weight_vec = is_first ? weight_vec0 : gmem.load(load_q ? q_weight : k_weight);
+    const auto output_vec = norm::apply_norm_cta<kHeadDim>(input_vec, weight_vec, eps, smem, kNumWarps);
+    if (idx + gridDim.x >= num_works) {
+      PDLTriggerSecondary<kUsePDL>();
+    }
+    gmem.store(input, output_vec);
+  }
 }
 
 // Head_dims that fused_qknorm_half_warp covers
