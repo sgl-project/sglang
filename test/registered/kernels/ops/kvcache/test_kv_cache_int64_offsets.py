@@ -18,6 +18,7 @@ from sglang.kernels.ops.kvcache.cache_move import (
     set_kv_buffer_prefix_valid_tiled_fp8,
 )
 from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_scale_buffer_triton
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -172,6 +173,44 @@ def test_copy_all_layer_kv_cache_past_int32(raw_pool):
     torch.cuda.synchronize()
 
     torch.testing.assert_close(pool[tgt.long()], expected)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="CUDA required",
+)
+def test_chunked_move_takes_no_memory():
+    """A pool move larger than one launch takes no GPU memory, since the KV pool may
+    have left none, and reads every source row before a later chunk overwrites it."""
+    pool = MHATokenToKVPool(
+        size=1024,
+        page_size=1,
+        dtype=torch.bfloat16,
+        head_num=2,
+        head_dim=64,
+        layer_num=2,
+        device="cuda",
+        enable_memory_saver=False,
+        enable_alt_stream=False,
+        enable_kv_cache_copy=True,
+    )
+    buffers = [*pool.k_buffer, *pool.v_buffer]
+    for buf in buffers:
+        buf.copy_(torch.randn_like(buf))
+    # Rows 201-300 are both read and written, always in different chunks.
+    tgt = torch.arange(1, 301, device="cuda")
+    src = tgt + 200
+    expected = [buf[src] for buf in buffers]
+
+    torch.cuda.synchronize()
+    free_before = torch.cuda.mem_get_info()[0]
+    pool.move_kv_cache(tgt, src)
+    torch.cuda.synchronize()
+    taken = free_before - torch.cuda.mem_get_info()[0]
+
+    assert taken < 64 << 20, f"the move took {taken >> 20} MiB of GPU memory"
+    for buf, rows in zip(buffers, expected):
+        torch.testing.assert_close(buf[tgt], rows, rtol=0, atol=0)
 
 
 def test_set_mla_kv_scale_buffer_past_int32(raw_pool):

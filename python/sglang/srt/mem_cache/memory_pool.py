@@ -2928,8 +2928,9 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         else:
             bytes_per_tile = _KV_COPY_TILE_SIZE_SMALL
 
-        # Calculate num_locs_upper to avoid large Triton specialization (e.g. 8192)
-        chunk_upper = 128 if bytes_per_tile >= _KV_COPY_TILE_SIZE_LARGE else 256
+        # Bound the tile area (slots * bytes_per_tile) as #40734 does on SM90: larger areas spill
+        # to local memory that is taken on first use, after serving starts (350-884 MiB).
+        chunk_upper = 16384 // bytes_per_tile
 
         self._kv_copy_config = {
             "bytes_per_tile": bytes_per_tile,
