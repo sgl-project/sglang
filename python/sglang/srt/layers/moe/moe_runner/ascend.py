@@ -254,6 +254,22 @@ class AscendRunnerCore(MoeRunnerCore):
                 self.activation = AllGatherActivationWrapper(inner, dim=-1)
             else:
                 self.activation = inner
+        elif (
+            isinstance(kernel, (_NPUBlockFp8MoEKernel, NPUUnquantMoEMethod))
+            and config.activation == "silu"
+            and config.is_gated
+            and config.gemm1_alpha is None
+            and config.gemm1_beta is None
+            and config.gemm1_clamp_limit is not None
+            and config.gemm1_clamp_limit > 0
+        ):
+            # gemm1_clamp_limit without alpha/beta (e.g. BailingMoeV3 / Ling-3.1-flash
+            # layers 65..71) clamps after SiLU, distinct from swiglu_limit which clamps before.
+            inner = NPUSwigluStepAndMul(clamp_limit=config.gemm1_clamp_limit)
+            if getattr(config, "use_tp_all_gather_activation", False):
+                self.activation = AllGatherActivationWrapper(inner, dim=-1)
+            else:
+                self.activation = inner
         elif get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_ascend_ops():
             # DeepEP / Ascend Ops path: the dispatcher hands over tokens grouped
             # by expert, so use a unified kernel that decides quantisation.
