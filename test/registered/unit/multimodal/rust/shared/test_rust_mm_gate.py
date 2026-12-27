@@ -1,18 +1,14 @@
-"""The Rust-MM launch gate's family selection.
-
-``RUST_MM_FAMILIES`` decides which models the Rust pipeline serves;
-for everything else ``rust_mm_family_for`` must return ``None``, which
-``RustServer.launch`` turns into a hard launch error. Pins that non-Qwen
-multimodal models — Inkling being the in-tree case — keep their Python
-processor and never match a Rust family, so growing the registry cannot
-silently reroute them.
-"""
+"""The Rust server falls back to Python when it cannot reproduce a processor."""
 
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from transformers import Qwen2VLImageProcessor, Qwen3VLVideoProcessor
+from transformers import (
+    Qwen2VLImageProcessor,
+    Qwen2VLImageProcessorPil,
+    Qwen3VLVideoProcessor,
+)
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -30,6 +26,7 @@ from sglang.srt.rust_server.multimodal import (  # noqa: E402
     RustMmProcessor,
     rust_mm_family_for,
 )
+from sglang.srt.rust_server.server import RustServer
 from sglang.srt.server_args import ServerArgs
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
@@ -57,13 +54,11 @@ class TestRustMmGate(CustomTestCase):
         impostor = type("QwenVLImageProcessor", (), {})
         self.assertIsNone(rust_mm_family_for(impostor, "qwen2_5_vl"))
 
-    def test_qwen3_vl_defaults_launch_with_video(self):
-        """Qwen3-VL with HF's default processors and no `--mm-process-config`
-        must keep video on; the gate otherwise drops to image-only with only a
-        warning when it cannot read the video settings."""
-        publish(ServerArgs(model_path="dummy", model_impl="sglang"), role="tokenizer")
-        host = RustMmProcessor.__new__(RustMmProcessor)
-        host.model_config = SimpleNamespace(
+    def test_qwen3_vl_native_resize_requires_matching_pass_order(self):
+        """Preserve video on native paths and use Python for incompatible PIL versions."""
+        args = ServerArgs(model_path="dummy", model_impl="sglang")
+        publish(args, role="tokenizer")
+        model_config = SimpleNamespace(
             hf_config=SimpleNamespace(
                 architectures=["Qwen3VLForConditionalGeneration"],
                 model_type="qwen3_vl",
@@ -73,16 +68,34 @@ class TestRustMmGate(CustomTestCase):
                 vision_end_token_id=4,
             )
         )
-        host._processor = SimpleNamespace(
-            image_processor=Qwen2VLImageProcessor(patch_size=16),
-            video_processor=Qwen3VLVideoProcessor(),
-        )
-        spec = host.resolve_spec()
-        self.assertIsNotNone(spec)
-        self.assertIsNotNone(spec.video)
+        for image_cls, version, expected in (
+            (Qwen2VLImageProcessor, (13, 0), "aten_u8"),
+            (Qwen2VLImageProcessorPil, (12, 1), None),
+            (Qwen2VLImageProcessorPil, (12, 2), "pil"),
+            (Qwen2VLImageProcessorPil, (12, 3), "pil"),
+            (Qwen2VLImageProcessorPil, (13, 0), None),
+        ):
+            with (
+                self.subTest(processor=image_cls.__name__, pillow=version),
+                patch("sglang.srt.rust_server.server.PILLOW_VERSION", version),
+            ):
+                scheduler = SimpleNamespace(
+                    server_args=args,
+                    model_config=model_config,
+                    processor=SimpleNamespace(
+                        image_processor=image_cls(patch_size=16),
+                        video_processor=Qwen3VLVideoProcessor(),
+                    ),
+                )
+                spec = RustServer._resolve_multimodal(scheduler)
+                if expected is None:
+                    self.assertIsNone(spec)
+                else:
+                    self.assertIsNotNone(spec)
+                    self.assertEqual(spec.resample, expected)
+                    self.assertIsNotNone(spec.video)
 
     def test_qwen3_asr_native_launch_requires_the_resolved_audio_contract(self):
-        host = RustMmProcessor.__new__(RustMmProcessor)
         tokens = ["<|audio_pad|>", "<|audio_start|>", "<|audio_end|>"]
         token_by_id = dict(zip((32, 31, 33), tokens))
         tokenizer = SimpleNamespace(
@@ -100,20 +113,23 @@ class TestRustMmGate(CustomTestCase):
             padding_side="right",
             dither=0.0,
         )
-        host._processor = SimpleNamespace(
-            feature_extractor=extractor, tokenizer=tokenizer
-        )
         thinker = SimpleNamespace(
             audio_token_id=32, audio_start_token_id=31, audio_end_token_id=33
         )
-        host.model_config = SimpleNamespace(
+        model_config = SimpleNamespace(
             hf_config=SimpleNamespace(
                 architectures=["Qwen3ASRForConditionalGeneration"],
                 model_type="qwen3_asr",
                 thinker_config=thinker,
             )
         )
-        publish(ServerArgs(model_path="dummy", model_impl="sglang"), role="tokenizer")
+        args = ServerArgs(model_path="dummy", model_impl="sglang")
+        publish(args, role="tokenizer")
+        host = RustMmProcessor(
+            server_args=args,
+            model_config=model_config,
+            processor=SimpleNamespace(feature_extractor=extractor, tokenizer=tokenizer),
+        )
         parallel = SimpleNamespace(nnodes=1, tp_size=1, pp_size=1, num_dp_ranks=1)
         disagg = SimpleNamespace(disaggregation_mode="null")
         mm = SimpleNamespace(mm_process_config={})

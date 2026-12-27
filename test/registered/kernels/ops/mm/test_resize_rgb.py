@@ -27,7 +27,7 @@ _PILLOW_FILTERS = {
 }
 
 # Odd sizes, up- and downscaling, one unchanged axis, single rows/columns,
-# and a source taller than 100x its width (Pillow 12.2+ resizes those vertically first).
+# and the tall-image shortcut in Pillow 12.2 and 12.3.
 _SHAPES = [
     ((704, 1280), (480, 832)),
     ((480, 832), (704, 1280)),
@@ -43,6 +43,12 @@ _SHAPES = [
     ((64, 64), (64, 100)),
     ((50, 64), (80, 64)),
     ((4000, 30), (3976, 28)),
+    # Pillow 13 uses vertical first when the height reduction exceeds twice
+    # the width reduction. Equality keeps the horizontal pass first.
+    ((64, 64), (32, 48)),
+    ((65, 64), (32, 48)),
+    # A tall image can still go horizontal first on Pillow 13.
+    ((4000, 30), (3999, 28)),
 ]
 
 
@@ -234,8 +240,8 @@ class TestResizeRGB(CustomTestCase):
         """Crop uses full-resize coordinates; normalization is channel-specific."""
         rng = np.random.default_rng(139)
         mean, std = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
-        # On Pillow 12.2+, the second source takes the vertical-first path. Crop and
-        # normalization then run in the horizontal pass.
+        # Pillow 12.2 and 12.3 resize only the second image vertically first.
+        # On Pillow 13 both cases fuse crop and normalization into the horizontal pass.
         for source, target, crop in (
             ((61, 93), (47, 101), (3, 5, 37, 71)),
             ((707, 6), (300, 5), (7, 1, 280, 3)),

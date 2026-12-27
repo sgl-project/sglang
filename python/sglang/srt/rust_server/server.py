@@ -29,6 +29,7 @@ import msgspec
 import numpy as np
 import psutil
 
+from sglang.media_input.pillow_resize import PILLOW_VERSION
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import AbortReq, GenerateReqInput, ShutdownReq
@@ -71,6 +72,7 @@ from sglang.srt.rust_server.multimodal import (
     RustMmAudioSpec,
     RustMmModelSpec,
     RustMmProcessor,
+    RustMmSpec,
     RustMmVideoSpec,
     settle_shm_buffers,
 )
@@ -423,6 +425,19 @@ class RustServer:
                 "rust server: no Rust MM pipeline for model_type=%r; "
                 "the Rust MM workers run SGLang's Python multimodal processor",
                 scheduler.model_config.hf_config.model_type,
+            )
+        elif isinstance(mm_spec, RustMmSpec):
+            # Dynamo 0.2.27 implements Pillow 12.2-12.3 pass order. The
+            # standalone sglang-mm extension handles other versions itself.
+            if mm_spec.resample == "pil" and PILLOW_VERSION not in ((12, 2), (12, 3)):
+                logger.info(
+                    "rust server: using Python multimodal processing for Pillow %d.%d "
+                    "because Dynamo uses a different resize order",
+                    *PILLOW_VERSION,
+                )
+                return None
+            logger.info(
+                "rust server: Rust MM pipeline enabled (family=%s)", mm_spec.family
             )
         return mm_spec
 

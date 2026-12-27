@@ -1,5 +1,7 @@
 use super::par;
 
+pub(super) static PILLOW_VERSION: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
 /// PIL's `PRECISION_BITS` for 8-bit images: weights quantized to i32.
 const PIL_PRECISION_BITS: u32 = 32 - 8 - 2;
 
@@ -12,8 +14,7 @@ pub enum Filter {
     Bicubic,
 }
 
-/// A resampler reproduced bit-exactly. Both share PIL's geometry, kernels and
-/// per-pass u8 rounding, and differ only in how the weights are quantized.
+/// Both resamplers round to u8 after each pass. Weight precision and pass order differ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resample {
     /// PIL `Image.resize`, i32 weights.
@@ -21,6 +22,24 @@ pub enum Resample {
     /// ATen's uint8 antialias bicubic — torchvision `resize(antialias=True)` on
     /// a uint8 tensor. i16 weights, so it rounds unlike `Pil(Bicubic)`.
     AtenU8,
+}
+
+/// Mirror sglang.media_input.pillow_resize without unsigned underflow on upscales.
+fn pillow_vertical_first(
+    version: (u32, u32),
+    h: usize,
+    w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> bool {
+    if out_h >= h {
+        return false;
+    }
+    match version {
+        (13.., _) => h - out_h > w.saturating_sub(out_w).saturating_mul(2),
+        (12, 2..) => h > w.saturating_mul(100),
+        _ => false,
+    }
 }
 
 impl Resample {
@@ -236,6 +255,15 @@ fn resize_passes(
     // Per-axis coefficients — and, under `AtenU8`, a per-axis precision.
     let coeffs = |in_size, out_size| precompute_coeffs(in_size, out_size, resample);
     match (out_w != w, out_h != h) {
+        (true, true)
+            if matches!(resample, Resample::Pil(_))
+                && PILLOW_VERSION
+                    .get()
+                    .is_some_and(|&v| pillow_vertical_first(v, h, w, out_h, out_w)) =>
+        {
+            let tmp = resample_vertical(src, w, out_h, &coeffs(h, out_h));
+            resample_horizontal(&tmp, out_h, w, out_w, &coeffs(w, out_w))
+        }
         (true, true) => {
             let tmp = resample_horizontal(src, h, w, out_w, &coeffs(w, out_w));
             resample_vertical(&tmp, out_w, out_h, &coeffs(h, out_h))

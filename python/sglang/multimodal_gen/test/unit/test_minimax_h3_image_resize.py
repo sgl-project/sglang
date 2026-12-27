@@ -7,7 +7,6 @@ checks run on the CPU and on an NVIDIA GPU when one is present.
 """
 
 import numpy as np
-import PIL
 import pytest
 import torch
 from PIL import Image
@@ -20,13 +19,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-# mm.resize_rgb runs on NVIDIA CUDA only (it rejects HIP) and reproduces Pillow 12,
-# which python/pyproject.toml pins.
-requires_pillow12_nvidia = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.version.hip is not None
-    or not PIL.__version__.startswith("12."),
-    reason="needs NVIDIA CUDA and Pillow 12",
+requires_nvidia = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="needs NVIDIA CUDA",
 )
 
 # (input h, input w, output h, output w): the production tier (2.02x down), an
@@ -38,6 +33,7 @@ GEOMETRIES = [
     (96, 160, 150, 240),
     (128, 192, 128, 97),
     (97, 131, 61, 53),
+    (128, 128, 64, 96),  # Pillow 13 changes order if split into strips.
 ]
 
 
@@ -112,7 +108,7 @@ def test_tap_matrices_reproduce_pillow_with_integer_math(geometry):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("geometry", GEOMETRIES)
+@pytest.mark.parametrize("geometry", GEOMETRIES + [(128, 128, 64, 97)])
 @pytest.mark.parametrize("kind", ["noise", "natural"])
 def test_matmul_resize_equals_pillow(device, geometry, kind):
     # The ROCm path, run directly on whatever device is here.
@@ -169,8 +165,8 @@ def test_hip_resize_output_runs_the_matmul_path_on_device(monkeypatch, out_hw):
     assert calls == ["cuda"] * (1 + pixels.shape[0])
 
 
-@requires_pillow12_nvidia
-@pytest.mark.parametrize("geometry", GEOMETRIES)
+@requires_nvidia
+@pytest.mark.parametrize("geometry", GEOMETRIES + [(128, 128, 64, 97)])
 @pytest.mark.parametrize("kind", ["noise", "natural"])
 def test_device_resize_equals_pillow(geometry, kind):
     in_h, in_w, out_h, out_w = geometry
@@ -184,7 +180,7 @@ def test_device_resize_equals_pillow(geometry, kind):
     )
 
 
-@requires_pillow12_nvidia
+@requires_nvidia
 @pytest.mark.parametrize("geometry", GEOMETRIES[:3])
 def test_self_check_accepts_exact_resize_and_caches_verdict(geometry):
     in_h, in_w, out_h, out_w = geometry

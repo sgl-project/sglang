@@ -91,29 +91,23 @@ class TestDeepseekV41ImageResize(CustomTestCase):
                     (pil_patches[:, 0] == 1).sum().item(),
                     max(plan["resize_h"], plan["resize_w"]),
                 )
-                # CPU and CUDA normalization can differ by one BF16 step
-                # at the gray padding value.
                 torch.testing.assert_close(
-                    materialize_image_gpu(pixels, plan),
-                    pil_patches,
-                    rtol=0,
-                    atol=2**-15,
+                    materialize_image_gpu(pixels, plan), pil_patches, rtol=0, atol=0
                 )
 
-    def test_one_pixel_wide_image_resize_preserves_pixel_values(self):
-        """Resize a varying column to detect errors hidden by constant colors."""
-        rng = torch.Generator().manual_seed(2026)
-        for height in (20_000, 50_000):
-            with self.subTest(height=height):
+    def test_resize_preserves_pixel_values(self):
+        """CPU materialization matches Pillow through padding and BF16 normalization."""
+        for height, width in ((20_000, 1), (50_000, 1), (2700, 900), (900, 2700)):
+            with self.subTest(height=height, width=width):
+                rng = torch.Generator().manual_seed(2026)
                 rgb = torch.randint(
-                    256, (height, 1, 3), generator=rng, dtype=torch.uint8
+                    256, (height, width, 3), generator=rng, dtype=torch.uint8
                 )
                 image = Image.fromarray(rgb.numpy())
                 pixels, plan, _, _ = prepare_image_gpu(image, self.config)
                 expected, *_ = patchify_image(image, self.config)
-                # Allow one uint8 level after interpolation and BF16 rounding.
                 torch.testing.assert_close(
-                    materialize_image_gpu(pixels, plan), expected, rtol=0, atol=3 / 256
+                    materialize_image_gpu(pixels, plan), expected, rtol=0, atol=0
                 )
 
 

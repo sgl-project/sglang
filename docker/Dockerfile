@@ -223,7 +223,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY python/pyproject.toml /tmp/sglang_deps/python/pyproject.toml
 COPY rust/sglang-mm        /tmp/sglang_deps/rust/sglang-mm
 
-# Install sglang dependencies (torch, transformers, etc.).
+# Resolve Pillow (CVE-2026-25990) with SGLang so the frozen version satisfies both bounds.
 # Generate constraints.txt to prevent reinstalling these deps in later stages.
 # cryptography<51: msal (needed by runai-model-streamer[azure]) requires
 # cryptography<51. Drop once msal allows 51.
@@ -241,7 +241,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && touch README.md \
     && touch LICENSE \
     && uv pip install --extra-index-url https://download.pytorch.org/whl/cu${CUINDEX} \
-        --index-strategy unsafe-best-match ".[${BUILD_TYPE}]" "cryptography<51" \
+        --index-strategy unsafe-best-match ".[${BUILD_TYPE}]" "cryptography<51" "pillow>=12.1.1,<14" \
     && cd /sgl-workspace \
     && rm -rf /tmp/sglang_deps \
     && uv pip freeze | grep -vE "^sglang( |==|@)" > /sgl-workspace/constraints.txt
@@ -583,7 +583,7 @@ COPY docker/configs/opt/.gitconfig /opt/sglang/.gitconfig
 COPY docker/configs/.zshrc /root/.zshrc
 
 # Fix Trivy-reported CVEs
-# pip:             urllib3 (CVE-2025-43859), pillow (CVE-2026-25990)
+# pip:             urllib3 (CVE-2025-43859)
 # binutils family: CVE-2025-{1147,1148,3198,5244,5245,7545,7546,8225,11082,11083,11412,11413,11414,11494,11839,11840}
 # libgnutls30t64:  CVE-2025-{9820,14831}
 # libpam:          CVE-2024-10963
@@ -591,7 +591,7 @@ COPY docker/configs/.zshrc /root/.zshrc
 # libtasn1-6:      CVE-2025-13151
 # dpkg:            CVE-2025-6297
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --upgrade "urllib3>=2.6.3" "pillow>=12.1.1"
+    uv pip install --upgrade "urllib3>=2.6.3"
 RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
     apt-get update && apt-get install -y --only-upgrade \
     binutils binutils-common binutils-x86-64-linux-gnu libbinutils \
@@ -749,6 +749,27 @@ assert any(e.name == 'msa' for e in entry_points(group='sglang.srt.plugins')), '
             echo "MSA ${MSA_COMMIT} has no SGLang monokernel plugin; --enable-megakernel has no MSA plugin" >&2; \
         fi; \
     fi
+
+# The editable --no-deps install can select a different revision than the dependency solve.
+RUN python3 - <<'PY'
+from importlib.metadata import requires, version
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+
+pillow = version("Pillow")
+bounds = SpecifierSet(">=12.1.1,<14")
+if pillow not in bounds:
+    raise SystemExit(f"Installed Pillow {pillow} violates the Docker requirement {bounds}")
+requirements = [
+    req for req in map(Requirement, requires("sglang") or [])
+    if req.name.lower() == "pillow" and (not req.marker or req.marker.evaluate())
+]
+if not requirements:
+    raise SystemExit("Missing Pillow requirement in the installed SGLang metadata")
+for req in requirements:
+    if pillow not in req.specifier:
+        raise SystemExit(f"Installed Pillow {pillow} conflicts with SGLang's {req}")
+PY
 
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang

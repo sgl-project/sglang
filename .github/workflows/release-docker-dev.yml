@@ -146,13 +146,17 @@ jobs:
         run: |
           docker run --rm "$IMAGE" python3 -c '
           import importlib
+          import io
+
+          import imageio.v3 as iio
+          from PIL import Image
+
           modules = (
               "av",
               "cache_dit",
               "cv2",
               "diffusers",
               "imageio_ffmpeg",
-              "moviepy",
               "msgpack",
               "sglang.multimodal_gen",
               "soundfile",
@@ -160,6 +164,12 @@ jobs:
           )
           for module in modules:
               importlib.import_module(module)
+          image = Image.new("RGB", (2, 3), (10, 120, 200))
+          buffer = io.BytesIO()
+          image.save(buffer, format="PNG")
+          decoded = iio.imread(buffer.getvalue(), extension=".png")
+          if decoded.shape != (3, 2, 3) or decoded.tobytes() != image.tobytes():
+              raise SystemExit("Pillow and imageio PNG round trip failed")
           print("diffusion dependency smoke check passed")
           '
 

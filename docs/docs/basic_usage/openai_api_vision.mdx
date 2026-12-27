@@ -43,6 +43,8 @@ These options control different stages; CPU feature transport alone does **not**
 | `--mm-preprocessing-device` | Shared HF visual preprocessing: `auto` preserves platform defaults; `cpu` also disables GPU JPEG and video decode; `cuda` selects the serving GPU. |
 | `--mm-feature-transport` | How prepared features reach the scheduler: CPU memory, CUDA IPC, or CUDA VMM. |
 
+When you serve Qwen-VL with the Rust server and the `pil` backend, native preprocessing matches the resize order in Pillow 12.2 and 12.3. With other Pillow versions, including Pillow 13, the server uses Python for both image and video preprocessing to preserve pixel values. This can affect throughput. The `torchvision` backend is unaffected.
+
 For example, on NVIDIA CUDA, keep torchvision but move Qwen2.5-VL preprocessing to CPU to leave more GPU memory for serving:
 
 ```bash

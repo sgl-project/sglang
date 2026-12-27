@@ -564,7 +564,6 @@ class RustMmProcessor:
             )
         except (AttributeError, TypeError):  # missing/odd processor attrs
             return None
-        logger.info("rust server: Rust MM pipeline enabled (family=%s)", family.name)
         return spec
 
     def _resolve_video_spec(self, hf_config) -> Optional[RustMmVideoSpec]:

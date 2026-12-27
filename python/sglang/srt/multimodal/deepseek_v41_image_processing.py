@@ -16,6 +16,9 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
+from sglang.kernels import get_kernel
+from sglang.media_input.pillow_resize import pillow_vertical_first
+
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
 
@@ -43,6 +46,8 @@ def unpack_patches(
     if lut is None:
         lut = _PACKED_PATCH_LUT_CPU.to(device=packed.device, dtype=dtype)
         _PACKED_PATCH_LUT_CACHE[key] = lut
+    if packed.device.type == "cpu":
+        return lut.index_select(0, packed.reshape(-1).int()).view(packed.shape)
     return lut[packed.int()]
 
 
@@ -202,13 +207,34 @@ def prepare_image_gpu(image, args):
     return torch.from_numpy(pixels).permute(2, 0, 1).contiguous(), plan, lh, lw
 
 
-def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:
-    """Resize, pad, normalize and patchify on the input tensor's device."""
-    x = pixels.unsqueeze(0).float()
-    target = (plan["resize_h"], plan["resize_w"])
-    # PIL resizes separably, rounding and clamping to uint8 after each pass;
-    # fusing the two passes into one float resize diverges on high-contrast images.
-    for size in ((x.shape[-2], target[1]), target):
+def _resize_bicubic(pixels: torch.Tensor, out_h: int, out_w: int) -> torch.Tensor:
+    in_h, in_w = pixels.shape[-2:]
+    if (in_h, in_w) == (out_h, out_w):
+        return pixels
+    if pixels.device.type == "cpu":
+        # Merge the contiguous CHW planes without staging the source in float64.
+        image = Image.merge("RGB", tuple(Image.fromarray(c) for c in pixels.numpy()))
+        resized = image.resize((out_w, out_h), Image.Resampling.BICUBIC)
+        return torch.from_numpy(np.array(resized)).permute(2, 0, 1)
+    if pixels.is_cuda and torch.version.hip is None:
+        resized = get_kernel("mm.resize_rgb")(
+            pixels.permute(1, 2, 0),
+            out_h,
+            out_w,
+            filter="bicubic",
+            reference="pillow",
+        )
+        return resized.permute(2, 0, 1)
+
+    vertical_first = pillow_vertical_first(
+        in_h=in_h, in_w=in_w, out_h=out_h, out_w=out_w
+    )
+    intermediate = (out_h, in_w) if vertical_first else (in_h, out_w)
+    # The second pass can amplify float32 coordinate error in the first pass
+    # to two pixel levels. Only the first of two passes needs double precision.
+    dtype = torch.float64 if in_h != out_h and in_w != out_w else torch.float32
+    x = pixels.unsqueeze(0).to(dtype)
+    for size in (intermediate, (out_h, out_w)):
         if x.shape[-2:] != size:
             # The contiguous antialiased resize can read incorrect values
             # when resizing a single column. Use the channels-last path there.
@@ -220,14 +246,25 @@ def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:
                 )
                 .round()
                 .clamp_(0, 255)
+                .float()
             )
+    return x.squeeze(0)
+
+
+def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:
+    """Resize, pad, normalize and patchify on the input tensor's device."""
+    out_h, out_w = plan["resize_h"], plan["resize_w"]
+    x = _resize_bicubic(pixels, out_h=out_h, out_w=out_w)
     top, left = plan["top"], plan["left"]
     x = F.pad(
         x,
-        (left, plan["width"] - target[1] - left, top, plan["height"] - target[0] - top),
+        (left, plan["width"] - out_w - left, top, plan["height"] - out_h - top),
         value=127,
     )
-    x = ((x / 255 - 0.5) / 0.5).to(torch.bfloat16)
+    if x.dtype == torch.uint8:
+        x = unpack_patches(x)
+    else:
+        x = ((x / 255 - 0.5) / 0.5).to(torch.bfloat16)
     p = plan["patch_size"]
     h, w = plan["height"] // p, plan["width"] // p
     return x.reshape(3, h, p, w, p).permute(1, 3, 0, 2, 4).reshape(h * w, 3, p, p)
