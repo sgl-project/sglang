@@ -922,6 +922,17 @@ class ModelConfig:
                 **config_kwargs,
             )
         )
+        # Overrides are applied inside get_config(); validate only afterwards so
+        # --json-model-override-args can supply architectures for checkpoints
+        # whose config.json omits them. Do not infer the architecture from
+        # model_type.
+        architectures = getattr(self.hf_config, "architectures", None)
+        if not architectures:
+            raise ValueError(
+                f"Model config for {self.model_path!r} is missing a non-empty "
+                "'architectures' field. Specify the architecture with "
+                '--json-model-override-args \'{"architectures": ["..."]}\'.'
+            )
         if (
             get_platform().is_npu
             and self.hf_config.model_type == "longcat_flash"

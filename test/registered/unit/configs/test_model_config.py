@@ -330,6 +330,52 @@ class TestDefaultContextLength(CustomTestCase):
             self.assertGreaterEqual(ask, window * 8000, window)
 
 
+class TestMissingArchitectures(CustomTestCase):
+    """A checkpoint with no usable architectures list must fail with a
+    ValueError that names the checkpoint and --json-model-override-args."""
+
+    def _write_checkpoint(self, directory, architectures="__missing__"):
+        payload = {
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 2,
+            "num_hidden_layers": 2,
+            "vocab_size": 128,
+            "max_position_embeddings": 128,
+        }
+        if architectures != "__missing__":
+            payload["architectures"] = architectures
+        with open(os.path.join(directory, "config.json"), "w") as f:
+            json.dump(payload, f)
+
+    def test_missing_null_or_empty_architectures_raise_value_error(self):
+        cases = {
+            "missing": "__missing__",
+            "null": None,
+            "empty": [],
+        }
+        for name, architectures in cases.items():
+            with self.subTest(name=name), TemporaryDirectory() as checkpoint:
+                self._write_checkpoint(checkpoint, architectures)
+                with self.assertRaises(ValueError) as raised:
+                    ModelConfig(model_path=checkpoint, trust_remote_code=False)
+                message = str(raised.exception)
+                self.assertIn(checkpoint, message)
+                self.assertIn("architectures", message)
+                self.assertIn("--json-model-override-args", message)
+
+    def test_override_supplies_missing_architectures(self):
+        with TemporaryDirectory() as checkpoint:
+            self._write_checkpoint(checkpoint)
+            config = ModelConfig(
+                model_path=checkpoint,
+                trust_remote_code=False,
+                model_override_args='{"architectures": ["LlamaForCausalLM"]}',
+            )
+            self.assertEqual(config.hf_config.architectures, ["LlamaForCausalLM"])
+
+
 class TestNemotronLabsDiffusionConfig(CustomTestCase):
     def test_native_config_does_not_execute_checkpoint_code(self):
         with TemporaryDirectory() as directory:
