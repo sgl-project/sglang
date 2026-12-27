@@ -148,6 +148,52 @@ def _hunyuan_qkv_rope_pack_kernel(
     tl.store(output_ptr + 2 * plane_stride + output_row + odd[None, :], v1, mask=mask)
 
 
+def _qkv_pack_shape(
+    tensors: tuple[torch.Tensor, ...],
+) -> tuple[int, int, int, int, int]:
+    img_q, img_k, img_v, txt_q, txt_k, txt_v = tensors
+    if img_q.ndim != 4 or txt_q.ndim != 4:
+        raise ValueError("QKV tensors must have shape [B, S, H, D]")
+    batch, img_tokens, num_heads, head_dim = img_q.shape
+    txt_tokens = txt_q.shape[1]
+    if not (img_q.shape == img_k.shape == img_v.shape):
+        raise ValueError("image QKV shapes must match")
+    if not (
+        txt_q.shape
+        == txt_k.shape
+        == txt_v.shape
+        == (batch, txt_tokens, num_heads, head_dim)
+    ):
+        raise ValueError("text QKV shapes must match")
+    if not 0 < head_dim <= 128 or head_dim % 2:
+        raise ValueError("head_dim must be positive, even, and <= 128")
+    device = img_q.device
+    if not img_q.is_cuda:
+        raise ValueError("QKV tensors must be CUDA bfloat16 tensors")
+    for x in tensors:
+        if x.dtype != torch.bfloat16 or x.device != device or x.stride(-1) != 1:
+            raise ValueError(
+                "QKV must be BF16 on the same CUDA device with contiguous last dimensions"
+            )
+    return batch, img_tokens, txt_tokens, num_heads, head_dim
+
+
+def _check_image_rope(
+    cos: torch.Tensor, sin: torch.Tensor, img_q: torch.Tensor
+) -> None:
+    if cos.ndim != 2 or cos.shape != sin.shape:
+        raise ValueError("cos and sin must have matching [S, D/2] shapes")
+    if cos.shape[0] < img_q.shape[1] or cos.shape[1] != img_q.shape[-1] // 2:
+        raise ValueError("cos/sin shape does not cover image tokens and head_dim")
+    if not (
+        cos.device == sin.device == img_q.device
+        and cos.stride(-1) == sin.stride(-1) == 1
+    ):
+        raise ValueError(
+            "cos and sin must be last-dim contiguous CUDA tensors on the QKV device"
+        )
+
+
 def hunyuan_qkv_rope_pack(
     img_q: torch.Tensor,
     img_k: torch.Tensor,
@@ -159,32 +205,8 @@ def hunyuan_qkv_rope_pack(
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     tensors = (img_q, img_k, img_v, txt_q, txt_k, txt_v)
-    if any(x.ndim != 4 for x in tensors):
-        raise ValueError("QKV tensors must have shape [B, S, H, D]")
-    if any(not x.is_cuda or x.dtype != torch.bfloat16 for x in tensors):
-        raise ValueError("QKV tensors must be CUDA bfloat16 tensors")
-    if any(x.device != img_q.device for x in tensors):
-        raise ValueError("QKV tensors must be on the same CUDA device")
-    batch, img_tokens, num_heads, head_dim = img_q.shape
-    txt_tokens = txt_q.shape[1]
-    expected_img = (batch, img_tokens, num_heads, head_dim)
-    expected_txt = (batch, txt_tokens, num_heads, head_dim)
-    if any(tuple(x.shape) != expected_img for x in (img_q, img_k, img_v)):
-        raise ValueError("image QKV shapes must match")
-    if any(tuple(x.shape) != expected_txt for x in (txt_q, txt_k, txt_v)):
-        raise ValueError("text QKV shapes must match")
-    if any(x.stride(-1) != 1 for x in tensors):
-        raise ValueError("QKV last dimensions must be contiguous")
-    if head_dim <= 0 or head_dim > 128 or head_dim % 2:
-        raise ValueError("head_dim must be positive, even, and <= 128")
-    if cos.ndim != 2 or sin.ndim != 2 or cos.shape != sin.shape:
-        raise ValueError("cos and sin must have matching [S, D/2] shapes")
-    if cos.shape[0] < img_tokens or cos.shape[1] != head_dim // 2:
-        raise ValueError("cos/sin shape does not cover image tokens and head_dim")
-    if not cos.is_cuda or not sin.is_cuda or cos.stride(-1) != 1 or sin.stride(-1) != 1:
-        raise ValueError("cos and sin must be CUDA and last-dim contiguous")
-    if cos.device != img_q.device or sin.device != img_q.device:
-        raise ValueError("QKV and cos/sin tensors must be on the same CUDA device")
+    batch, img_tokens, txt_tokens, num_heads, head_dim = _qkv_pack_shape(tensors)
+    _check_image_rope(cos, sin, img_q)
 
     total_tokens = img_tokens + txt_tokens
     storage = torch.empty(
@@ -405,29 +427,10 @@ def hunyuan_qkv_qknorm_rope_pack(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse per-head Q/K RMSNorm, image RoPE, and image/text QKV pack in one pass."""
     tensors = (img_q, img_k, img_v, txt_q, txt_k, txt_v)
-    if any(x.ndim != 4 for x in tensors):
-        raise ValueError("QKV tensors must have shape [B, S, H, D]")
-    if any(not x.is_cuda or x.dtype != torch.bfloat16 for x in tensors):
-        raise ValueError("QKV tensors must be CUDA bfloat16 tensors")
-    if any(x.device != img_q.device for x in tensors):
-        raise ValueError("QKV tensors must be on the same CUDA device")
-    batch, img_tokens, num_heads, head_dim = img_q.shape
-    txt_tokens = txt_q.shape[1]
-    expected_img = (batch, img_tokens, num_heads, head_dim)
-    expected_txt = (batch, txt_tokens, num_heads, head_dim)
-    if any(tuple(x.shape) != expected_img for x in (img_q, img_k, img_v)):
-        raise ValueError("image QKV shapes must match")
-    if any(tuple(x.shape) != expected_txt for x in (txt_q, txt_k, txt_v)):
-        raise ValueError("text QKV shapes must match")
-    if any(x.stride(-1) != 1 for x in tensors):
-        raise ValueError("QKV last dimensions must be contiguous")
-    if head_dim <= 0 or head_dim > 128 or head_dim % 2:
-        raise ValueError("head_dim must be positive, even, and <= 128")
+    batch, img_tokens, txt_tokens, num_heads, head_dim = _qkv_pack_shape(tensors)
     weights = (img_q_weight, img_k_weight, txt_q_weight, txt_k_weight)
     if any(
-        w.ndim != 1
-        or w.shape[0] != head_dim
-        or not w.is_cuda
+        w.shape != (head_dim,)
         or w.device != img_q.device
         or w.dtype not in (torch.bfloat16, torch.float32)
         or w.stride(0) != 1
@@ -437,21 +440,7 @@ def hunyuan_qkv_qknorm_rope_pack(
             "QK norm weights must be contiguous 1D CUDA bf16/fp32 tensors of length head_dim"
         )
     if img_tokens > 0:
-        if cos.ndim != 2 or sin.ndim != 2 or cos.shape != sin.shape:
-            raise ValueError("cos and sin must have matching [S, D/2] shapes")
-        if cos.shape[0] < img_tokens or cos.shape[1] != head_dim // 2:
-            raise ValueError("cos/sin shape does not cover image tokens and head_dim")
-        if (
-            not cos.is_cuda
-            or not sin.is_cuda
-            or cos.stride(-1) != 1
-            or sin.stride(-1) != 1
-            or cos.device != img_q.device
-            or sin.device != img_q.device
-        ):
-            raise ValueError(
-                "cos and sin must be last-dim contiguous CUDA tensors on the QKV device"
-            )
+        _check_image_rope(cos, sin, img_q)
 
     total_tokens = img_tokens + txt_tokens
     out_q = torch.empty(

@@ -138,9 +138,10 @@ def _try_hunyuan_qknorm_rope_pack(
         and img_k_norm.variance_epsilon == eps
         and txt_q_norm.variance_epsilon == eps
         and txt_k_norm.variance_epsilon == eps
+        and img_q.stride(-1) == 1
         and all(
             t.is_cuda and t.dtype == torch.bfloat16 and t.stride(-1) == 1
-            for t in (img_q, img_k, img_v, txt_q, txt_k, txt_v)
+            for t in (img_k, img_v, txt_q, txt_k, txt_v)
         )
         and all(
             w.is_cuda
