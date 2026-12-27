@@ -1080,6 +1080,24 @@ class TestPrepareServerArgs(CustomTestCase):
                 ["--model-path", "dummy", "--sampling-mask-max-tokens", "0"]
             ).resolve_once()
 
+    def test_mem_fraction_static_bounds(self):
+        """A user-supplied --mem-fraction-static outside (0, 1] must fail at
+        argument resolution: > 1 silently inflates the KV cache budget past the
+        free GPU memory (negative slack) and OOMs after model load; <= 0 and
+        non-finite values must not wait for weight loading to fail either."""
+        for good in (0.5, 1.0):
+            with self.subTest(good=good):
+                ServerArgs(model_path="dummy", mem_fraction_static=good).resolve_once()
+
+        for bad in (0, -0.5, 1.5, 90, float("nan"), float("inf")):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(
+                    ValueError, r"--mem-fraction-static must be a fraction in \(0, 1\]"
+                ):
+                    ServerArgs(
+                        model_path="dummy", mem_fraction_static=bad
+                    ).resolve_once()
+
     def test_removed_options_name_their_replacement(self):
         """An environment variable that no longer works stops startup with a
         message naming what to use instead; so does a legacy `SGL_` prefix of a
