@@ -18,10 +18,6 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_fwd_interface_triton_ck,
 )
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
-from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-    UnquantizedKVCacheMethod,
-)
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -147,13 +143,22 @@ class TestQSAFlashInferPrefillGating(CustomTestCase):
             indexer_budget=2048,
             indexer_compress_ratio=4,
         )
-        st = MHATokenToKVPool.__new__(MHATokenToKVPool)
-        st.dtype, st.quant_method = BF16, UnquantizedKVCacheMethod()
-        st.head_dim, st.head_num, st.page_size, st.use_hnd = 256, 1, 64, False
-        pool = QSATokenToKVPool.__new__(QSATokenToKVPool)
-        pool.full_kv_pool, pool.page_size = st, 64
-        pool.qsa_compress_ratio, pool.qsa_block_topk = 4, 512
-        pool.qsa_compressed_page_size = 16
+        pool = QSATokenToKVPool(
+            size=64,
+            dtype=BF16,
+            page_size=64,
+            head_num=1,
+            head_dim=256,
+            full_attention_layer_ids=[0],
+            device="cuda" if torch.cuda.is_available() else "cpu",
+            mamba_pool=None,
+            qsa_index_kv_heads=1,
+            qsa_index_head_dim=128,
+            qsa_compress_ratio=4,
+            qsa_token_topk=2048,
+            num_request_slots=2,
+        )
+        st = pool.full_kv_pool
         mc = NS(
             hf_config=NS(text_config=tc),
             num_attention_heads=32,

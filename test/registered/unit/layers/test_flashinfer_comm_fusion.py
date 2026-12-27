@@ -1229,10 +1229,12 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
         class _Stub(BaseRunner):
             can_run_graph = execute = load_batch = lambda self, *a, **k: None
 
-        runner = object.__new__(_Stub)
+            def __init__(self, model_runner):
+                self.model_runner = model_runner
+
         cfg = MagicMock(hidden_size=2560)
-        runner.model_runner = MagicMock(
-            is_draft_worker=True, dtype=torch.bfloat16, model_config=cfg
+        runner = _Stub(
+            MagicMock(is_draft_worker=True, dtype=torch.bfloat16, model_config=cfg)
         )
         sargs = dict(
             flashinfer_allreduce_fusion_backend="mnnvl",
