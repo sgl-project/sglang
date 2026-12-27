@@ -562,6 +562,7 @@ def test_deterministic(args):
                         f"  ✗ Found {len(mismatches)} mismatches out of {len(responses)} samples"
                     )
                     logprob_results.append(0)
+                    results[prompt_idx] = max(results[prompt_idx], 1 + len(mismatches))
 
             print(f"\n{'=' * 60}")
             if all(r == 1 for r in logprob_results):

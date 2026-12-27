@@ -1,6 +1,7 @@
 # Adapted from https://github.com/thinking-machines-lab/batch_invariant_ops/blob/main/batch_invariant_ops/batch_invariant_ops.py
 
 import contextlib
+import threading
 from collections import namedtuple
 from collections.abc import Callable
 from typing import Any, Dict, Optional, Tuple
@@ -215,6 +216,12 @@ def _matmul_persistent_configs() -> dict:
     return configs
 
 
+def _max_strided_offset(t: torch.Tensor) -> int:
+    if t.numel() == 0:
+        return 0
+    return sum((s - 1) * abs(st) for s, st in zip(t.shape, t.stride()))
+
+
 def _matmul_persistent_triton(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -260,9 +267,9 @@ def _matmul_persistent_triton(
         c.stride(0),
         c.stride(1),  #
         NUM_SMS=NUM_SMS,  #
-        A_LARGE=a.numel() > 2**31,
-        B_LARGE=b.numel() > 2**31,
-        C_LARGE=c.numel() > 2**31,
+        A_LARGE=_max_strided_offset(a) >= 2**31,
+        B_LARGE=_max_strided_offset(b) >= 2**31,
+        C_LARGE=_max_strided_offset(c) >= 2**31,
         HAS_BIAS=bias is not None,
         **configs[a.dtype],
     )
@@ -523,6 +530,7 @@ def _can_use_flashinfer_mm_bf16(
     K, N = b.shape
     return (
         a.is_cuda
+        and a.shape[0] > 0
         and a.dtype == torch.bfloat16
         and b.dtype == torch.bfloat16
         and out_dtype == torch.bfloat16
@@ -563,23 +571,39 @@ def matmul_persistent(
     bias: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ):
-    K, N = b.shape
+    M, K = a.shape
+    K_b, N = b.shape
+    assert K == K_b, "Incompatible dimensions"
+    assert a.dtype == b.dtype, "Incompatible dtypes"
     out_dtype = out_dtype or a.dtype
+
+    if M == 0 or N == 0:
+        return torch.empty((M, N), device=a.device, dtype=out_dtype)
+    if K == 0:
+        out = torch.zeros((M, N), device=a.device, dtype=out_dtype)
+        if bias is not None:
+            out += bias
+        return out
 
     if _can_use_flashinfer_mm_bf16(a, b, out_dtype):
         return _matmul_persistent_flashinfer(a=a, b=b, bias=bias)
 
-    # DeepGEMM has minimum dimension requirements for TMA descriptors
+    # DeepGEMM has minimum dimension requirements for TMA descriptors.
+    # Check explicit row-major strides instead of a.is_contiguous(): PyTorch
+    # ignores stride(0) when M == 1, which would otherwise send a padded (1, K)
+    # view to DeepGEMM while (M, K) falls back to Triton.
     MIN_DEEPGEMM_DIM = 16
     element_size = a.element_size()
     deepgemm_tma_aligned = (N * element_size) % 16 == 0 and (K * element_size) % 16 == 0
+    a_row_major = a.stride(1) == 1 and a.stride(0) == K
 
     if (
         _ENABLE_MM_DEEPGEMM
         and ENABLE_JIT_DEEPGEMM
         and (a.dtype == torch.bfloat16)
         and (b.dtype == torch.bfloat16)
-        and a.is_contiguous()
+        and (out_dtype == torch.bfloat16)
+        and a_row_major
         and b.transpose(0, 1).is_contiguous()
         and N >= MIN_DEEPGEMM_DIM
         and deepgemm_tma_aligned
@@ -889,14 +913,167 @@ def mm_batch_invariant(a, b):
     return matmul_persistent(a, b)
 
 
+_SUPPORTED_GEMM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _validate_matmul_out_dtype(
+    in_dtype: torch.dtype, out_dtype: torch.dtype, op_name: str
+) -> None:
+    if in_dtype not in _SUPPORTED_GEMM_DTYPES:
+        raise RuntimeError(f"{op_name}: unsupported input dtype {in_dtype}")
+    if out_dtype == in_dtype:
+        return
+    if in_dtype in (torch.bfloat16, torch.float16) and out_dtype == torch.float32:
+        return
+    raise RuntimeError(
+        f"{op_name}: unsupported out_dtype {out_dtype} for input dtype {in_dtype}"
+    )
+
+
+def _validate_2d_matmul_inputs(a: torch.Tensor, b: torch.Tensor, op_name: str) -> None:
+    if a.ndim != 2 or b.ndim != 2:
+        raise RuntimeError(
+            f"{op_name}: expected 2D tensors, got shapes {tuple(a.shape)} and {tuple(b.shape)}"
+        )
+    if a.shape[1] != b.shape[0]:
+        raise RuntimeError(
+            f"{op_name}: incompatible matrix shapes {tuple(a.shape)} and {tuple(b.shape)}"
+        )
+    if a.dtype != b.dtype:
+        raise RuntimeError(
+            f"{op_name}: mismatched input dtypes {a.dtype} and {b.dtype}"
+        )
+    if a.device != b.device:
+        raise RuntimeError(
+            f"{op_name}: mismatched input devices {a.device} and {b.device}"
+        )
+
+
+def _validate_out_tensor(
+    out: torch.Tensor,
+    expected_dtype: torch.dtype,
+    expected_device: torch.device,
+    expected_shape: tuple[int, ...],
+) -> None:
+    if out.dtype != expected_dtype:
+        raise RuntimeError(
+            f"Expected out tensor dtype {expected_dtype}, got {out.dtype}"
+        )
+    if out.device != expected_device:
+        raise RuntimeError(
+            f"Expected out tensor device {expected_device}, got {out.device}"
+        )
+    if out.shape != expected_shape and out.numel() != 0:
+        raise RuntimeError(
+            f"Expected out tensor shape {expected_shape}, got {tuple(out.shape)}"
+        )
+
+
+def _validate_3d_bmm_inputs(a: torch.Tensor, b: torch.Tensor, op_name: str) -> None:
+    if a.ndim != 3 or b.ndim != 3:
+        raise RuntimeError(
+            f"{op_name}: expected 3D tensors, got shapes {tuple(a.shape)} and {tuple(b.shape)}"
+        )
+    if a.shape[0] != b.shape[0] or a.shape[2] != b.shape[1]:
+        raise RuntimeError(
+            f"{op_name}: incompatible shapes {tuple(a.shape)} and {tuple(b.shape)}"
+        )
+    if a.dtype != b.dtype:
+        raise RuntimeError(
+            f"{op_name}: mismatched input dtypes {a.dtype} and {b.dtype}"
+        )
+    if a.device != b.device:
+        raise RuntimeError(
+            f"{op_name}: mismatched input devices {a.device} and {b.device}"
+        )
+
+
+def _copy_to_out(result: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    _validate_out_tensor(out, result.dtype, result.device, tuple(result.shape))
+    if out.shape != result.shape:
+        out.resize_(result.shape)
+    return out.copy_(result)
+
+
 def mm_out_batch_invariant(
     a: torch.Tensor, b: torch.Tensor, *, out: torch.Tensor
 ) -> torch.Tensor:
-    return out.copy_(matmul_persistent(a, b))
+    _validate_2d_matmul_inputs(a, b, "mm.out")
+    _validate_out_tensor(out, a.dtype, a.device, (a.shape[0], b.shape[1]))
+    return _copy_to_out(matmul_persistent(a, b), out)
 
 
 def addmm_batch_invariant(bias, a, b):
     return matmul_persistent(a, b, bias=bias)
+
+
+# TorchInductor lowers mm/addmm/bmm/mm.dtype to extern_kernels.<op>(..., out=buf),
+# which dispatches the .out / .dtype_out overload rather than the default one.
+def addmm_out_batch_invariant(bias, a, b, *, beta=1, alpha=1, out):
+    _validate_2d_matmul_inputs(a, b, "addmm.out")
+    if bias.dtype != a.dtype:
+        raise RuntimeError(
+            f"addmm_out_batch_invariant: expected bias dtype {a.dtype}, got {bias.dtype}"
+        )
+    if bias.device != a.device:
+        raise RuntimeError(
+            f"addmm_out_batch_invariant: expected bias device {a.device}, got {bias.device}"
+        )
+    M, K = a.shape
+    N = b.shape[1]
+    _validate_out_tensor(out, a.dtype, a.device, (M, N))
+    bias_exp = bias.expand(M, N)
+    if M == 0 or N == 0:
+        return _copy_to_out(torch.empty((M, N), device=a.device, dtype=a.dtype), out)
+    if K == 0:
+        if beta == 0:
+            result = torch.zeros((M, N), device=a.device, dtype=a.dtype)
+        elif beta == 1:
+            result = bias_exp.contiguous()
+        else:
+            # Match native CUDA Blas.cpp empty-reduction scalar conversion.
+            result = torch.mul(
+                bias_exp, torch.scalar_tensor(beta, dtype=a.dtype, device=a.device)
+            )
+        return _copy_to_out(result, out)
+    if (
+        beta == 1
+        and alpha == 1
+        and bias.dim() == 1
+        and bias.shape[0] == N
+        and (N <= 1 or bias.stride(0) == 1)
+    ):
+        result = matmul_persistent(a, b, bias=bias)
+    else:
+        # Accumulate in FP32 before applying scaling or unfused bias so FP16
+        # intermediates (e.g. 65536 - 32 or 65536 * 0.5) do not overflow before
+        # final rounding, and keep GEMM backend selection independent of M.
+        accum_dtype = (
+            torch.float32 if a.dtype in (torch.float16, torch.bfloat16) else a.dtype
+        )
+        result = matmul_persistent(a, b, out_dtype=accum_dtype)
+        if alpha != 1:
+            result = result * alpha
+        if beta != 0:
+            bias_acc = (
+                bias_exp.to(accum_dtype) if bias_exp.dtype != accum_dtype else bias_exp
+            )
+            result = result + (bias_acc if beta == 1 else bias_acc * beta)
+        if result.dtype != a.dtype:
+            result = result.to(a.dtype)
+    return _copy_to_out(result, out)
+
+
+def bmm_out_batch_invariant(a, b, *, out, out_dtype=None):
+    # Compute into a fresh contiguous buffer before resizing/copying into out so
+    # aliasing (out is a or b), empty-out aliasing, and large-stride output views
+    # never race or exceed 32-bit strided kernel indexing.
+    _validate_3d_bmm_inputs(a, b, "bmm.out")
+    res_dtype = out_dtype or a.dtype
+    _validate_matmul_out_dtype(a.dtype, res_dtype, "bmm.out")
+    _validate_out_tensor(out, res_dtype, a.device, (a.shape[0], a.shape[1], b.shape[2]))
+    result = _bmm_batch_invariant_impl(a, b, out_dtype=out_dtype)
+    return _copy_to_out(result, out)
 
 
 def _log_softmax_batch_invariant(input, dim, _half_to_float):
@@ -984,7 +1161,7 @@ def bmm_kernel_persistent(
         offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
 
         # Add batch offset
-        if A_LARGE or B_LARGE:
+        if A_LARGE or B_LARGE or C_LARGE:
             batch_idx_typed = batch_idx.to(tl.int64)
         else:
             batch_idx_typed = batch_idx
@@ -1039,101 +1216,101 @@ def bmm_kernel_persistent(
         tl.store(c_ptrs, c, mask=c_mask)
 
 
-def bmm_batch_invariant(a, b, *, out=None):
+def _bmm_batch_invariant_impl(a, b, out_dtype: torch.dtype | None = None):
     # Batched matrix multiply: (B, M, K) x (B, K, N) -> (B, M, N)
     # Process batches in parallel with our persistent kernel
-    if a.ndim == 3 and b.ndim == 3:
-        # Check constraints
-        assert a.shape[0] == b.shape[0], "Batch sizes must match"
-        assert a.shape[2] == b.shape[1], "Incompatible dimensions"
-        assert a.dtype == b.dtype, "Incompatible dtypes"
+    _validate_3d_bmm_inputs(a, b, "bmm_batch_invariant")
 
-        B = a.shape[0]
-        M = a.shape[1]
-        K = a.shape[2]
-        N = b.shape[2]
-        dtype = a.dtype
+    B = a.shape[0]
+    M = a.shape[1]
+    K = a.shape[2]
+    N = b.shape[2]
+    dtype = a.dtype
+    res_dtype = out_dtype or dtype
+    _validate_matmul_out_dtype(dtype, res_dtype, "bmm_batch_invariant")
 
-        # Allocate output
-        if out is None:
-            c = torch.empty((B, M, N), device=a.device, dtype=dtype)
-        else:
-            c = out
-
-        NUM_SMS = get_device_core_count()
-
-        # Use fixed kernel configuration for determinism
-        configs = {
-            torch.bfloat16: {
-                "BLOCK_SIZE_M": 128,
-                "BLOCK_SIZE_N": 128,
-                "BLOCK_SIZE_K": 64,
-                "GROUP_SIZE_M": 8,
-                "num_stages": 3,
-                "num_warps": 8,
-            },
-            torch.float16: {
-                "BLOCK_SIZE_M": 128,
-                "BLOCK_SIZE_N": 256,
-                "BLOCK_SIZE_K": 64,
-                "GROUP_SIZE_M": 8,
-                "num_stages": 3,
-                "num_warps": 8,
-            },
-            torch.float32: {
-                "BLOCK_SIZE_M": 128,
-                "BLOCK_SIZE_N": 128,
-                "BLOCK_SIZE_K": 32,
-                "GROUP_SIZE_M": 8,
-                "num_stages": 3,
-                "num_warps": 8,
-            },
-        }
-
-        config = configs.get(dtype)
-        if config is None:
-            raise ValueError(
-                f"Unsupported dtype {dtype} for bmm_batch_invariant. "
-                f"Supported dtypes are: {list(configs.keys())}"
-            )
-
-        # Grid: limit by NUM_SMS for persistent kernel approach
-        num_tiles_per_batch = triton.cdiv(M, config["BLOCK_SIZE_M"]) * triton.cdiv(
-            N, config["BLOCK_SIZE_N"]
-        )
-        num_tiles_total = B * num_tiles_per_batch
-        grid = (min(NUM_SMS, num_tiles_total),)
-
-        bmm_kernel_persistent[grid](
-            a,
-            b,
-            c,  #
-            B,
-            M,
-            N,
-            K,  #
-            a.stride(0),
-            a.stride(1),
-            a.stride(2),  #
-            b.stride(0),
-            b.stride(1),
-            b.stride(2),  #
-            c.stride(0),
-            c.stride(1),
-            c.stride(2),  #
-            NUM_SMS=NUM_SMS,  #
-            A_LARGE=a.numel() > 2**31,
-            B_LARGE=b.numel() > 2**31,
-            C_LARGE=c.numel() > 2**31,
-            **config,
-        )
-
+    c = torch.empty((B, M, N), device=a.device, dtype=res_dtype)
+    if B == 0 or M == 0 or N == 0:
         return c
-    else:
+    if K == 0:
+        c.zero_()
+        return c
+
+    NUM_SMS = get_device_core_count()
+
+    # Use fixed kernel configuration for determinism
+    configs = {
+        torch.bfloat16: {
+            "BLOCK_SIZE_M": 128,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 8,
+            "num_stages": 3,
+            "num_warps": 8,
+        },
+        torch.float16: {
+            "BLOCK_SIZE_M": 128,
+            "BLOCK_SIZE_N": 256,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 8,
+            "num_stages": 3,
+            "num_warps": 8,
+        },
+        torch.float32: {
+            "BLOCK_SIZE_M": 128,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": 8,
+            "num_stages": 3,
+            "num_warps": 8,
+        },
+    }
+
+    config = configs.get(dtype)
+    if config is None:
         raise ValueError(
-            f"bmm_batch_invariant expects 3D tensors, "
-            f"got shapes {a.shape} and {b.shape}"
+            f"Unsupported dtype {dtype} for bmm_batch_invariant. "
+            f"Supported dtypes are: {list(configs.keys())}"
         )
+
+    # Grid: limit by NUM_SMS for persistent kernel approach
+    num_tiles_per_batch = triton.cdiv(M, config["BLOCK_SIZE_M"]) * triton.cdiv(
+        N, config["BLOCK_SIZE_N"]
+    )
+    num_tiles_total = B * num_tiles_per_batch
+    grid = (min(NUM_SMS, num_tiles_total),)
+
+    bmm_kernel_persistent[grid](
+        a,
+        b,
+        c,  #
+        B,
+        M,
+        N,
+        K,  #
+        a.stride(0),
+        a.stride(1),
+        a.stride(2),  #
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),  #
+        c.stride(0),
+        c.stride(1),
+        c.stride(2),  #
+        NUM_SMS=NUM_SMS,  #
+        A_LARGE=_max_strided_offset(a) >= 2**31,
+        B_LARGE=_max_strided_offset(b) >= 2**31,
+        C_LARGE=_max_strided_offset(c) >= 2**31,
+        **config,
+    )
+
+    return c
+
+
+def bmm_batch_invariant(a, b, out_dtype=None, *, out=None):
+    if out is not None:
+        return bmm_out_batch_invariant(a, b, out=out, out_dtype=out_dtype)
+    return _bmm_batch_invariant_impl(a, b, out_dtype=out_dtype)
 
 
 @triton.jit
@@ -1423,12 +1600,33 @@ def _rms_norm_aten_compat(input, normalized_shape, weight=None, eps=None):
 
 
 def _mm_dtype_compat(self, mat2, out_dtype):
+    _validate_2d_matmul_inputs(self, mat2, "mm.dtype")
+    _validate_matmul_out_dtype(self.dtype, out_dtype, "mm.dtype")
     return matmul_persistent(self.contiguous(), mat2.contiguous(), out_dtype=out_dtype)
 
 
+def _mm_dtype_out_compat(self, mat2, out_dtype, *, out):
+    _validate_2d_matmul_inputs(self, mat2, "mm.dtype_out")
+    _validate_matmul_out_dtype(self.dtype, out_dtype, "mm.dtype_out")
+    _validate_out_tensor(out, out_dtype, self.device, (self.shape[0], mat2.shape[1]))
+    return _copy_to_out(
+        matmul_persistent(self.contiguous(), mat2.contiguous(), out_dtype=out_dtype),
+        out,
+    )
+
+
+def _bmm_dtype_compat(self, mat2, out_dtype):
+    return _bmm_batch_invariant_impl(self, mat2, out_dtype=out_dtype)
+
+
+def _bmm_dtype_out_compat(self, mat2, out_dtype, *, out):
+    return bmm_out_batch_invariant(self, mat2, out=out, out_dtype=out_dtype)
+
+
+_batch_invariant_LOCK = threading.RLock()
 _batch_invariant_MODE = False
 _batch_invariant_LIB = None
-_original_torch_bmm = None
+_batch_invariant_BMM_ENABLED = False
 
 
 def is_batch_invariant_mode_enabled():
@@ -1436,80 +1634,90 @@ def is_batch_invariant_mode_enabled():
 
 
 def enable_batch_invariant_mode(enable_bmm: bool = True):
-    global _batch_invariant_MODE, _batch_invariant_LIB, _original_torch_bmm
-    if _batch_invariant_MODE:
-        return
+    global _batch_invariant_MODE, _batch_invariant_LIB, _batch_invariant_BMM_ENABLED
+    with _batch_invariant_LOCK:
+        if _batch_invariant_MODE:
+            return
 
-    dispatch_key = get_dispatch_device_backend()
+        dispatch_key = get_dispatch_device_backend()
+        lib = torch.library.Library("aten", "IMPL")
+        bmm_registered = False
+        try:
+            if not _is_npu:
+                # Register for detected device
+                lib.impl("aten::mm", mm_batch_invariant, dispatch_key)
+                lib.impl("aten::mm.out", mm_out_batch_invariant, dispatch_key)
+                lib.impl("aten::addmm", addmm_batch_invariant, dispatch_key)
+                lib.impl("aten::addmm.out", addmm_out_batch_invariant, dispatch_key)
+                lib.impl(
+                    "aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key
+                )
+                lib.impl("aten::mean.dim", mean_batch_invariant, dispatch_key)
+                lib.impl("aten::rms_norm", _rms_norm_aten_compat, dispatch_key)
+                lib.impl("aten::mm.dtype", _mm_dtype_compat, dispatch_key)
+                lib.impl("aten::mm.dtype_out", _mm_dtype_out_compat, dispatch_key)
 
-    _batch_invariant_MODE = True
-    _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
+                if enable_bmm:
+                    lib.impl("aten::bmm", bmm_batch_invariant, dispatch_key)
+                    lib.impl("aten::bmm.out", bmm_out_batch_invariant, dispatch_key)
+                    bmm_overloads = torch.ops.aten.bmm.overloads()
+                    if "dtype" in bmm_overloads:
+                        lib.impl("aten::bmm.dtype", _bmm_dtype_compat, dispatch_key)
+                    if "dtype_out" in bmm_overloads:
+                        lib.impl(
+                            "aten::bmm.dtype_out", _bmm_dtype_out_compat, dispatch_key
+                        )
+                    bmm_registered = True
+            else:
+                from sglang.srt.hardware_backend.npu.batch_invariant_ops.npu_batch_invariant_ops import (
+                    npu_add_rms_norm_batch_invariant,
+                    npu_fia_batch_invariant_get_max_workspace,
+                    npu_fused_infer_attention_score_batch_invariant,
+                    npu_log_softmax_batch_invariant,
+                    npu_matmul_batch_invariant,
+                    npu_mean_batch_invariant,
+                    npu_mm_batch_invariant,
+                )
 
-    if not _is_npu:
-        # Register for detected device
-        _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl("aten::mm.out", mm_out_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl(
-            "aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key
-        )
-        _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl("aten::rms_norm", _rms_norm_aten_compat, dispatch_key)
-        _batch_invariant_LIB.impl("aten::mm.dtype", _mm_dtype_compat, dispatch_key)
+                lib.impl("aten::mm", npu_mm_batch_invariant, dispatch_key)
+                lib.impl("aten::matmul", npu_matmul_batch_invariant, dispatch_key)
+                lib.impl("aten::mean.dim", npu_mean_batch_invariant, dispatch_key)
+                lib.impl(
+                    "aten::_log_softmax", npu_log_softmax_batch_invariant, dispatch_key
+                )
+                torch.ops.npu.npu_fused_infer_attention_score = (
+                    npu_fused_infer_attention_score_batch_invariant
+                )
+                torch_npu.npu_fused_infer_attention_score = (
+                    npu_fused_infer_attention_score_batch_invariant
+                )
+                torch_npu._npu_fused_infer_attention_score_get_max_workspace = (
+                    npu_fia_batch_invariant_get_max_workspace
+                )
+                torch_npu.npu_add_rms_norm = npu_add_rms_norm_batch_invariant
+        except Exception:
+            lib._destroy()
+            raise
 
-        if enable_bmm:
-            _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, dispatch_key)
-            # Also monkeypatch torch.bmm directly as a fallback
-            _original_torch_bmm = torch.bmm
-            torch.bmm = bmm_batch_invariant
-    else:
-        from sglang.srt.hardware_backend.npu.batch_invariant_ops.npu_batch_invariant_ops import (
-            npu_add_rms_norm_batch_invariant,
-            npu_fia_batch_invariant_get_max_workspace,
-            npu_fused_infer_attention_score_batch_invariant,
-            npu_log_softmax_batch_invariant,
-            npu_matmul_batch_invariant,
-            npu_mean_batch_invariant,
-            npu_mm_batch_invariant,
-        )
-
-        _batch_invariant_LIB.impl("aten::mm", npu_mm_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl(
-            "aten::matmul", npu_matmul_batch_invariant, dispatch_key
-        )
-        _batch_invariant_LIB.impl(
-            "aten::mean.dim", npu_mean_batch_invariant, dispatch_key
-        )
-        _batch_invariant_LIB.impl(
-            "aten::_log_softmax", npu_log_softmax_batch_invariant, dispatch_key
-        )
-        torch.ops.npu.npu_fused_infer_attention_score = (
-            npu_fused_infer_attention_score_batch_invariant
-        )
-        torch_npu.npu_fused_infer_attention_score = (
-            npu_fused_infer_attention_score_batch_invariant
-        )
-        torch_npu._npu_fused_infer_attention_score_get_max_workspace = (
-            npu_fia_batch_invariant_get_max_workspace
-        )
-        torch_npu.npu_add_rms_norm = npu_add_rms_norm_batch_invariant
+        _batch_invariant_LIB = lib
+        _batch_invariant_BMM_ENABLED = bmm_registered
+        _batch_invariant_MODE = True
 
 
 def disable_batch_invariant_mode():
-    global _batch_invariant_MODE, _batch_invariant_LIB, _original_torch_bmm
-    if _batch_invariant_LIB is not None:
-        _batch_invariant_LIB._destroy()
-    if _original_torch_bmm is not None:
-        torch.bmm = _original_torch_bmm
-        _original_torch_bmm = None
-    _batch_invariant_MODE = False
-    _batch_invariant_LIB = None
+    global _batch_invariant_MODE, _batch_invariant_LIB, _batch_invariant_BMM_ENABLED
+    with _batch_invariant_LOCK:
+        if _batch_invariant_LIB is not None:
+            _batch_invariant_LIB._destroy()
+        _batch_invariant_BMM_ENABLED = False
+        _batch_invariant_MODE = False
+        _batch_invariant_LIB = None
 
 
 @contextlib.contextmanager
 def set_batch_invariant_mode(enabled: bool = True):
     previous_mode = _batch_invariant_MODE
-    previous_bmm_enabled = _original_torch_bmm is not None
+    previous_bmm_enabled = _batch_invariant_BMM_ENABLED
     try:
         if enabled:
             enable_batch_invariant_mode()
@@ -1517,7 +1725,7 @@ def set_batch_invariant_mode(enabled: bool = True):
             disable_batch_invariant_mode()
         yield
     finally:
-        if (_batch_invariant_MODE, _original_torch_bmm is not None) != (
+        if (_batch_invariant_MODE, _batch_invariant_BMM_ENABLED) != (
             previous_mode,
             previous_bmm_enabled,
         ):

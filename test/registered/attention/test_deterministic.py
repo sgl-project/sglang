@@ -24,7 +24,7 @@ from sglang.test.test_utils import (
     is_in_amd_ci,
 )
 
-register_cuda_ci(est_time=348, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=650, stage="extra-a", runner_config="1-gpu-large")
 register_amd_ci(est_time=278, suite="extra-a-test-1-gpu-large-amd")
 register_amd_ci(est_time=278, suite="nightly-test-1-gpu-amd-mi35x", nightly=True)
 register_xpu_ci(est_time=207, suite="extra-test-1-gpu-xpu")
@@ -69,11 +69,30 @@ class TestTritonDeterministic(TestDeterministicBase):
     # Test with triton attention backend
     @classmethod
     def get_server_args(cls):
-        args = COMMON_SERVER_ARGS
+        args = list(COMMON_SERVER_ARGS)
         args.extend(
             [
                 "--attention-backend",
                 "triton",
+            ]
+        )
+        return args
+
+
+@unittest.skipIf(_is_xpu, "CUDA runner only")
+@unittest.skipIf(is_in_amd_ci(), "Skip for AMD CI.")
+class TestTritonCompiledDeterministic(TestDeterministicBase):
+    # Regression guard for #59009: deterministic inference + torch.compile
+    # (radix cache disabled so every trial exercises the compiled decode path).
+    @classmethod
+    def get_server_args(cls):
+        args = list(COMMON_SERVER_ARGS)
+        args.extend(
+            [
+                "--attention-backend",
+                "triton",
+                "--enable-torch-compile",
+                "--disable-radix-cache",
             ]
         )
         return args
