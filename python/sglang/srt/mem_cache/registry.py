@@ -6,6 +6,8 @@ chain is used to pick a cache implementation.
 To plug in a custom backend, register it under a string name via
 `register_radix_cache_backend(name, factory)`, then select it with
 `--radix-cache-backend <name>` (the flag accepts only registered names).
+Pass `prepare_worker` when the backend needs worker resources in place
+before graph initialization. The factory still builds the tree cache later.
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ import functools
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Optional
+
+import msgspec
 
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
@@ -28,6 +32,7 @@ from sglang.srt.runtime_context import (
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from sglang.srt.server_args import ServerArgs
 
@@ -55,15 +60,39 @@ class TreeCacheBuildContext:
 
 RadixCacheFactory = Callable[[TreeCacheBuildContext], BasePrefixCache]
 
-_RADIX_CACHE_REGISTRY: dict[str, RadixCacheFactory] = {}
+
+class _RadixCacheBackend(msgspec.Struct, frozen=True):
+    factory: RadixCacheFactory
+    prepare_worker: Callable[[TpModelWorker, bool], None] | None
 
 
-def register_radix_cache_backend(name: str, factory: RadixCacheFactory) -> None:
-    """Register a radix-cache factory under `name`.
+_RADIX_CACHE_REGISTRY: dict[str, _RadixCacheBackend] = {}
 
-    Raises ValueError if `name` is empty/whitespace-only or already
-    registered.
+
+def register_radix_cache_backend(
+    name: str,
+    factory: RadixCacheFactory,
+    *,
+    prepare_worker: Callable[[TpModelWorker, bool], None] | None = None,
+) -> None:
+    """Register a factory and an optional worker preparation callback.
+
+    Registration works before runtime configuration is published. For the
+    selected backend, `prepare_worker(worker, capture_decode_cuda_graph)` runs
+    once at the start of each `TpModelWorker.init_cuda_graphs` call, including
+    when the capture argument is False. An exception stops this call before
+    any runner initializes graphs.
+
+    The backend owns any resources it installs and must tolerate repeated
+    preparation of the same worker. Direct runner recapture and
+    `ensure_decode_cuda_graphs` do not invoke this callback.
+
+    Raises ValueError for a blank or duplicate name and TypeError for a
+    non-string name, non-callable factory, or non-callable callback other
+    than None.
     """
+    if not isinstance(name, str):
+        raise TypeError("radix cache backend name must be a string")
     if not name.strip():
         raise ValueError(
             f"register_radix_cache_backend: name must be non-empty, got {name!r}"
@@ -72,15 +101,45 @@ def register_radix_cache_backend(name: str, factory: RadixCacheFactory) -> None:
         raise ValueError(
             f"register_radix_cache_backend: {name!r} is already registered"
         )
-    _RADIX_CACHE_REGISTRY[name] = factory
+    if not callable(factory):
+        raise TypeError("radix cache backend factory must be callable")
+    if prepare_worker is not None and not callable(prepare_worker):
+        raise TypeError("prepare_worker must be callable or None")
+    _RADIX_CACHE_REGISTRY[name] = _RadixCacheBackend(
+        factory=factory, prepare_worker=prepare_worker
+    )
 
 
 def get_radix_cache_factory(name: str) -> Optional[RadixCacheFactory]:
-    return _RADIX_CACHE_REGISTRY.get(name)
+    backend = _RADIX_CACHE_REGISTRY.get(name)
+    return backend.factory if backend is not None else None
 
 
 def registered_radix_cache_backends() -> list[str]:
     return list(_RADIX_CACHE_REGISTRY.keys())
+
+
+def _resolve_radix_cache_backend(name: str) -> _RadixCacheBackend:
+    backend = _RADIX_CACHE_REGISTRY.get(name)
+    if backend is None:
+        raise ValueError(
+            f"--radix-cache-backend={name!r} is not registered. "
+            f"Registered backends: {registered_radix_cache_backends()}. "
+            "External backends must call register_radix_cache_backend(...) at import time."
+        )
+    return backend
+
+
+def prepare_radix_cache_worker(
+    worker: TpModelWorker, *, capture_decode_cuda_graph: bool
+) -> None:
+    """Dispatch preparation for the backend selected by the runtime."""
+    name = get_memory().radix_cache_backend
+    if not name:
+        return
+    backend = _resolve_radix_cache_backend(name)
+    if backend.prepare_worker is not None:
+        backend.prepare_worker(worker, capture_decode_cuda_graph)
 
 
 def default_radix_cache_factory(ctx: TreeCacheBuildContext) -> BasePrefixCache:
@@ -284,14 +343,7 @@ def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
     """Route to the matching factory to construct Radix Cache."""
     name = get_memory().radix_cache_backend
     if name:
-        factory = get_radix_cache_factory(name)
-        if factory is None:
-            raise ValueError(
-                f"--radix-cache-backend={name!r} is not registered. "
-                f"Registered backends: {registered_radix_cache_backends()}. "
-                "External backends must call register_radix_cache_backend(...) at import time."
-            )
-        cache = factory(ctx)
+        cache = _resolve_radix_cache_backend(name).factory(ctx)
         source = f"registered({name!r})"
     else:
         cache = default_radix_cache_factory(ctx)
