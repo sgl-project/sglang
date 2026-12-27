@@ -48,10 +48,9 @@ from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftMode
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
-from sglang.srt.mem_cache.kv_pool_setup import (
+from sglang.srt.mem_cache.kv_cache_configurator import (
     allocate_runner_memory_pool,
     build_kv_cache_configurator,
-    compute_post_capture_kv_resize,
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import (
@@ -63,6 +62,7 @@ from sglang.srt.mem_cache.pool_host.mha import (
     prepare_mha_write_back_staging,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
+from sglang.srt.mem_cache.post_capture_kv_resize import compute_post_capture_kv_resize
 from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
 from sglang.srt.mem_cache.static_kv_storage import (
     has_per_token_kv_scales,
