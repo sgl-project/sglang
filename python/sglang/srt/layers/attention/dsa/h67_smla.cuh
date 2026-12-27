@@ -61,10 +61,34 @@ struct Smem {
   int32_t slot[T];
   float max[W][NH];
   float sum[W][NH];
+  uint64_t bar[16];  // H121 B1 (flag 512): one mbarrier per (warp, 16-row m-tile) for the bulk KV row gather
 };
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+// H121 B1: bulk (TMA-unit) copies of whole 512 B KV rows into SMEM, completion counted on an mbarrier.
+__device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t count) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(count) : "memory");
+}
+__device__ __forceinline__ void mbar_init_fence() {
+  asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+}
+__device__ __forceinline__ void mbar_expect_tx(uint64_t* b, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_addr(b)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void mbar_wait0(uint64_t* b) {
+  asm volatile(
+      "{\n.reg .pred P;\nH121_WAIT:\n"
+      "mbarrier.try_wait.parity.shared::cta.b64 P, [%0], 0;\n"
+      "@!P bra H121_WAIT;\n}" ::"r"(smem_addr(b))
+      : "memory");
+}
+__device__ __forceinline__ void bulk_row(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
+  asm volatile(
+      "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(smem_addr(dst)),
+      "l"(src), "r"(bytes), "r"(smem_addr(b))
+      : "memory");
 }
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src) : "memory");
@@ -152,6 +176,10 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
   const bool f_own = p.flags & 32, f_fold = p.flags & 64;
   unsigned long long* dbg = p.dbg ? p.dbg + 8 * (static_cast<int64_t>(row) * p.splits + split) : nullptr;
   if (dbg && tid == 0) dbg[0] = gtimer();
+  const bool f_bulk = p.flags & 512;
+  static_assert(W * kMt <= 16, "B1: at most 16 m-tile barriers");
+  if (f_bulk && tid < W * kMt) mbar_init(&s.bar[tid], 1);
+  if (f_bulk && tid == 0) mbar_init_fence();
 
   pdl_trigger();
   if (p.pf_bytes[0] > 0 || p.pf_bytes[1] > 0) {
@@ -190,6 +218,24 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
     cp_async16(&s.q[c / (kDim / 16)][(c % (kDim / 16)) * 16], q + c * 16);
   }
   __syncthreads();
+  if (f_bulk) {
+    cp_async_commit();  // the Q group
+#pragma unroll
+    for (int mt = 0; mt < kMt; ++mt) {
+      const int r0 = warp * kTw + mt * 16;
+      const int slot = lane < 16 ? s.slot[r0 + lane] : -1;
+      const unsigned vm = __ballot_sync(0xffffffffu, slot >= 0);
+      if (lane == 0) mbar_expect_tx(&s.bar[warp * kMt + mt], 512u * __popc(vm));
+      __syncwarp();
+      if (slot >= 0) bulk_row(&s.kv[r0 + lane][0], p.kv + static_cast<int64_t>(slot) * kDim, 512u, &s.bar[warp * kMt + mt]);
+      // rows without a slot: zero (generic stores, ordered by the __syncthreads below)
+#pragma unroll
+      for (int i = 0; i < 16 * (kDim / 16) / 32; ++i) {
+        const int c = lane + 32 * i, r = c / (kDim / 16), col = (c % (kDim / 16)) * 16;
+        if (!((vm >> r) & 1u)) *reinterpret_cast<uint4*>(&s.kv[r0 + r][col]) = make_uint4(0, 0, 0, 0);
+      }
+    }
+  } else {
 #pragma unroll
   for (int mt = 0; mt < kMt; ++mt) {
     const int r0 = warp * kTw + mt * 16;
@@ -205,6 +251,7 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
     }
     cp_async_commit();
   }
+  }
 
   // S^T = K Q^T per m-tile: A = 16 KV rows x 32 bytes, B = Q^T (n-tile 0: heads 0-7, n-tile 1: heads 8-15).
   float acc[kMt][2][4];
@@ -215,7 +262,27 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
   cp_async_wait<0>();
   __syncthreads();
   if (dbg && tid == 0) dbg[2] = gtimer();
-  {
+  if (f_bulk) {
+    // H121 B1: m-tile outer, each waits for its own 16 rows only; per accumulator the ks order is unchanged
+#pragma unroll
+    for (int mt = 0; mt < kMt; ++mt) {
+      mbar_wait0(&s.bar[warp * kMt + mt]);
+      const uint8_t* a_row = &s.kv[warp * kTw + mt * 16 + (lane % 8) + 8 * ((lane / 8) & 1)][16 * (lane / 16)];
+#pragma unroll
+      for (int ks = 0; ks < kDim / 32; ++ks) {
+        uint32_t qb[2][2];
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+          qb[nt][0] = *reinterpret_cast<const uint32_t*>(&s.q[8 * nt + g][32 * ks + 4 * t]);
+          qb[nt][1] = *reinterpret_cast<const uint32_t*>(&s.q[8 * nt + g][32 * ks + 16 + 4 * t]);
+        }
+        uint32_t a[4];
+        ldsm_x4(a, a_row + 32 * ks);
+        mma_e4m3(acc[mt][0], a, qb[0][0], qb[0][1]);
+        if constexpr (kNt > 1) mma_e4m3(acc[mt][1], a, qb[1][0], qb[1][1]);
+      }
+    }
+  } else {
     uint32_t qb[2][2];
 #pragma unroll
     for (int ks = 0; ks < kDim / 32; ++ks) {
@@ -354,6 +421,10 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
         for (int nt = 0; nt < kNt; ++nt)
 #pragma unroll
           for (int e = 0; e < 4; ++e) o[tl][j][hb][nt][e] = 0.f;
+  if (f_bulk) {
+#pragma unroll
+    for (int b = 0; b < W * kMt; ++b) mbar_wait0(&s.bar[b]);
+  }
   const uint8_t* v_row = &s.kv[(lane % 8) + 8 * ((lane / 8) & 1)][kDw * warp + 16 * (lane / 16)];
 #pragma unroll
   for (int kk = 0; kk < T / 16; ++kk) {
