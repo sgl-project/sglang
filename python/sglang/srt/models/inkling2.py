@@ -64,6 +64,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_memory,
     get_mm,
     get_model,
     get_parallel,
@@ -544,13 +545,11 @@ class Inkling2CausalLLM(nn.Module):
     @staticmethod
     def _takes_ua_prefill(attention) -> bool:
         """Whether a layer can take the gfx950 UA prefill fork under this server's settings
-        (deterministic mode off, a bf16 KV cache, the layer's geometry and page size, and a
-        Gluon that compiles the fork); other layers need no transposed projection, and
-        direct weight updates stay allowed for them."""
-        from sglang.srt.layers.attention.triton_backend_hip import (
-            ua_available,
-            ua_supports,
-        )
+        (the forward's ua_eligible: deterministic mode off, no unified-memory id translation,
+        a bf16 KV cache, the layer's geometry and page size, and a Gluon that compiles the
+        fork); other layers need no transposed projection, and direct weight updates stay
+        allowed for them."""
+        from sglang.srt.models.inkling_common.inkling2_attn_hip import ua_eligible
 
         radix = attention.attn
         if isinstance(radix, nn.ModuleList):
@@ -566,19 +565,15 @@ class Inkling2CausalLLM(nn.Module):
             is_dflash=False,
             speculative_draft_attention_backend=None,
         )
-        return (
-            not get_exec().deterministic.enable_deterministic_inference
-            and ua_supports(
-                is_local=attention.is_local,
-                q_heads=attention.num_tp_heads,
-                kv_heads=attention.num_tp_kv_heads,
-                head_dim=attention.head_dim,
-                d_rel=attention.d_rel,
-                window=radix.sliding_window_size,
-                page_size=get_schedule().page_size,
-                kv_dtype=kv_dtype,
-            )
-            and ua_available()
+        return ua_eligible(
+            attention,
+            window=radix.sliding_window_size,
+            deterministic=get_exec().deterministic.enable_deterministic_inference,
+            # A target model's runner translates its KV ids (RunnerIds.is_translating)
+            # exactly when its pool is unified.
+            translates_ids=get_memory().enable_unified_memory,
+            page_size=get_schedule().page_size,
+            kv_dtype=kv_dtype,
         )
 
     def prepare_loop(self) -> None:

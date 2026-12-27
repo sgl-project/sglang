@@ -89,16 +89,14 @@ def forward(
 
 
 def takes_ua(attention, attn, mode, rel_bias):
-    """Whether a layer's prefill takes the UA-Gluon fork (gfx950, at the geometry ua_supports
-    accepts): plain or mixed extends longer than the split-KV verify kernel's limit (it stays
-    the choice for short extends), outside deterministic mode and unified-memory id
-    translation, when the fork's kernel compiles, and only where the relative-bias extend
-    kernel would take the layer (the backend sends the others to another kernel)."""
+    """Whether a layer's prefill takes the UA-Gluon fork (gfx950): plain or mixed extends
+    longer than the split-KV verify kernel's limit (it stays the choice for short extends),
+    only where the relative-bias extend kernel would take the layer (the backend sends the
+    others to another kernel), and where ua_eligible accepts the layer under the backend's
+    settings."""
     from sglang.srt.layers.attention.triton_backend_hip import (
         rel_verify_max_extend,
         takes_rel_extend,
-        ua_available,
-        ua_supports,
     )
 
     if not (
@@ -113,21 +111,43 @@ def takes_ua(attention, attn, mode, rel_bias):
         # custom mask, block boundaries, dllm, k_scale and window_anchor_at_start go to other
         # kernels, which the UA call would reject in check_extend (no sinks reach the backend)
         takes_rel_extend(backend, rel_bias, None, attn)
-        # deterministic mode routes extends to the unified kernel, which reads a compact bias
-        and not backend.enable_deterministic
         and backend.forward_metadata.max_extend_len > rel_verify_max_extend()
+        and ua_eligible(
+            attention,
+            # the window the kernel gets (the backend reads it off the same layer)
+            window=attn.sliding_window_size,
+            deterministic=backend.enable_deterministic,
+            translates_ids=backend.runner_ids.is_translating,
+            page_size=backend.page_size,
+            kv_dtype=backend.token_to_kv_pool.dtype,
+        )
+    )
+
+
+def ua_eligible(
+    attention, *, window, deterministic, translates_ids, page_size, kv_dtype
+):
+    """Whether a layer can take the UA-Gluon fork under a server's settings: deterministic
+    mode off, no KV id translation, the geometry ua_supports accepts, and a fork kernel that
+    compiles. The forward (takes_ua) reads the settings off its backend, and
+    Inkling2CausalLLM._takes_ua_prefill, while the weights load, off the server args; both
+    ask here, so loading prepares no layer that the forward refuses under the same settings."""
+    from sglang.srt.layers.attention.triton_backend_hip import ua_available, ua_supports
+
+    return (
+        # deterministic mode routes extends to the unified kernel, which reads a compact bias
+        not deterministic
         # the global layers' block table comes from req_to_token, which holds untranslated ids
-        and not backend.runner_ids.is_translating
+        and not translates_ids
         and ua_supports(
             is_local=attention.is_local,
             q_heads=attention.num_tp_heads,
             kv_heads=attention.num_tp_kv_heads,
             head_dim=attention.head_dim,
             d_rel=attention.d_rel,
-            # the window the kernel gets (the backend reads it off the same layer)
-            window=attn.sliding_window_size,
-            page_size=backend.page_size,
-            kv_dtype=backend.token_to_kv_pool.dtype,
+            window=window,
+            page_size=page_size,
+            kv_dtype=kv_dtype,
         )
         and ua_available()
     )

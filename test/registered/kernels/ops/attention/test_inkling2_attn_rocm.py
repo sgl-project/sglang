@@ -966,6 +966,7 @@ def test_prepare_loop_refills_ua_proj_t_in_place(monkeypatch, eligible):
     assert torch.equal(attn.ua_proj_t, proj.data.t())
 
 
+@pytest.mark.parametrize("unified_memory", [False, True])
 @pytest.mark.parametrize(
     "kv_cache_dtype, model_dtype, takes",
     [
@@ -977,11 +978,13 @@ def test_prepare_loop_refills_ua_proj_t_in_place(monkeypatch, eligible):
     ],
 )
 def test_ua_eligibility_follows_the_resolved_kv_dtype(
-    monkeypatch, kv_cache_dtype, model_dtype, takes
+    monkeypatch, kv_cache_dtype, model_dtype, takes, unified_memory
 ):
     """At load, --kv-cache-dtype counts as the runner will resolve it: bf16 is bfloat16 and
     auto is the model's dtype. Only a layer on a bf16 KV cache gets the transposed
-    projection, and with it the refusal of direct weight updates."""
+    projection, and with it the refusal of direct weight updates. Under
+    --enable-unified-memory the runner translates its KV ids, so the forward never takes
+    the fork, and no layer gets either."""
     from types import SimpleNamespace
 
     from sglang.srt.layers.attention import triton_backend_hip
@@ -989,16 +992,8 @@ def test_ua_eligibility_follows_the_resolved_kv_dtype(
         _direct_weight_update_error,
     )
     from sglang.srt.models import inkling2
+    from sglang.srt.runtime_context import get_context
 
-    no_det = SimpleNamespace(enable_deterministic_inference=False)
-    args = SimpleNamespace(kv_cache_dtype=kv_cache_dtype)
-    monkeypatch.setattr(inkling2, "get_model", lambda: args)
-    monkeypatch.setattr(
-        inkling2, "get_exec", lambda: SimpleNamespace(deterministic=no_det)
-    )
-    monkeypatch.setattr(
-        inkling2, "get_schedule", lambda: SimpleNamespace(page_size=128)
-    )
     monkeypatch.setattr(inkling2, "is_gfx95_supported", lambda: True)
     monkeypatch.setattr(triton_backend_hip, "ua_available", lambda: True)
     # a global layer at Inkling2-Small's TP8 geometry
@@ -1018,10 +1013,17 @@ def test_ua_eligibility_follows_the_resolved_kv_dtype(
     model = torch.nn.Module()
     model.layers = torch.nn.ModuleList([layer])
     model.config = SimpleNamespace(loop_config=None)
-    assert inkling2.Inkling2CausalLLM._takes_ua_prefill(attn) is takes
-    inkling2.Inkling2CausalLLM.prepare_loop(model)
-    assert (attn.ua_proj_t is not None) is takes
-    assert (_direct_weight_update_error(model) is not None) is takes
+    eligible = takes and not unified_memory
+    # published as the server does at startup; the loader reads them from there
+    with get_context().override_server_args(
+        kv_cache_dtype=kv_cache_dtype,
+        page_size=128,
+        enable_unified_memory=unified_memory,
+    ):
+        assert inkling2.Inkling2CausalLLM._takes_ua_prefill(attn) is eligible
+        inkling2.Inkling2CausalLLM.prepare_loop(model)
+    assert (attn.ua_proj_t is not None) is eligible
+    assert (_direct_weight_update_error(model) is not None) is eligible
 
 
 def test_ua_available_falls_back_when_the_fork_fails_to_compile(monkeypatch):
