@@ -245,11 +245,7 @@ class WeightUpdater:
         weight_name_filter: Optional[Callable[[str], bool]] = None,
         recapture_cuda_graph: bool = False,
     ) -> tuple[bool, str]:
-        """Update engine weights in-place from the disk.
-
-        A failed full reload restores the previous disk checkpoint, not a
-        snapshot of live weights modified by online updates.
-        """
+        """Update engine weights in-place from the disk."""
         assert_weight_cache_inactive("update_weights_from_disk")
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
