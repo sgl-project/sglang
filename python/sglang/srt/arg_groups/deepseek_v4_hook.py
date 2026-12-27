@@ -141,6 +141,15 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
     """Apply DeepSeek V4 environment defaults, request limits, and validation."""
     cfg = resolving_view(server_args)
 
+    # Must run before hisparse / V4.1 validation reads the unified-KV gate.
+    from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+        maybe_enable_gfx1250_v4_unified_kv,
+    )
+
+    maybe_enable_gfx1250_v4_unified_kv(
+        model_config_of(server_args).hf_config.model_type
+    )
+
     # The kv-cache dtype default moved to the resolution pipeline
     # (arg_groups/overrides.py: _deepseek_v4_kv_cache_dtype), invoked here at
     # its legacy slot.
