@@ -100,7 +100,6 @@ if TYPE_CHECKING:
 # healthy client, yet guarantees one hung/dead peer can't stall the other
 # engine ranks indefinitely.
 CLIENT_CONNECTION_TIMEOUT = 30.0
-DAEMON_READY_POLL_INTERVAL_S = 0.1
 
 
 def destroy_nccl_communicators() -> List[str]:
@@ -264,12 +263,13 @@ class WeightCacheDaemon:
             world_size = tp_size * pp_size
             rank = tp_size * pp_rank + tp_rank
         """
-        from sglang.srt.distributed.bootstrap import configure_collective_backends
+        from sglang.srt.distributed.bootstrap import _set_all_reduce_flags
         from sglang.srt.distributed.parallel_state import (
             init_distributed_environment,
             initialize_model_parallel,
             model_parallel_is_initialized,
         )
+        from sglang.srt.utils import monkey_patch_p2p_access_check
 
         if model_parallel_is_initialized():
             logger.info(
@@ -279,7 +279,9 @@ class WeightCacheDaemon:
             return
 
         # Group construction must use the same collective backends as the client.
-        configure_collective_backends()
+        if not get_parallel().enable_p2p_check:
+            monkey_patch_p2p_access_check()
+        _set_all_reduce_flags()
 
         # Initialize distributed environment
         import torch.distributed as dist
@@ -1026,6 +1028,7 @@ def launch_weight_cache_daemons(
 
     # Wait for all daemons on this node to become ready
     num_daemons = len(procs)
+    check_interval = 2
     start_time = time.time()
     for pp_rank in pp_rank_range:
         for tp_rank in tp_rank_range:
@@ -1039,7 +1042,7 @@ def launch_weight_cache_daemons(
             )
             ready_path = get_ready_path(current_platform.get_device_uuid(gpu_id))
             while not os.path.exists(ready_path):
-                time.sleep(DAEMON_READY_POLL_INTERVAL_S)
+                time.sleep(check_interval)
                 if time.time() - start_time > timeout:
                     logger.error(
                         f"Weight cache daemon pp_rank={pp_rank} tp_rank={tp_rank} "

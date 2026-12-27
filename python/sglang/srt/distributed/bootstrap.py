@@ -127,8 +127,11 @@ def init_parallel_runtime(
         init_npu_backend()
 
     backend = _resolve_backend(device=device)
+    if not get_parallel().enable_p2p_check:
+        monkey_patch_p2p_access_check()
+
     dist_init_method = _resolve_dist_init_method(dist_port=dist_port)
-    configure_collective_backends()
+    _set_all_reduce_flags()
 
     local_omp_cpuid = _bind_threads_if_cpu(device=device)
     # Select the local device before communicator allocation and warmup.
@@ -269,12 +272,6 @@ def _resolve_dist_init_method(*, dist_port: int) -> str:
             get_serving().host or "127.0.0.1", dist_port
         ).to_tcp()
     return dist_init_method
-
-
-def configure_collective_backends() -> None:
-    if not get_parallel().enable_p2p_check:
-        monkey_patch_p2p_access_check()
-    _set_all_reduce_flags()
 
 
 def _set_all_reduce_flags() -> None:
