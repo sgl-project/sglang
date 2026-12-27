@@ -1,256 +1,25 @@
-import os
 import unittest
-from types import SimpleNamespace
 
-from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.server_fixtures.disaggregation_fixture import (
-    PDDisaggregationServerBase,
+    HeterogeneousTPServerBase,
 )
 from sglang.test.test_utils import (
     DEFAULT_HYBRID_GDN_SMALL_MODEL_NAME_FOR_TEST,
     DEFAULT_MODEL_NAME_FOR_TEST,
-    DEFAULT_MODEL_NAME_FOR_TEST_MLA,
-    DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-    popen_launch_pd_server,
-    try_cached_model,
 )
 
-register_cuda_ci(est_time=1171, stage="base-c", runner_config="8-gpu-h20")
+register_cuda_ci(est_time=550, stage="extra-b", runner_config="8-gpu-h20")
 
 
-class TestDisaggregationMooncakePrefillLargerTP(PDDisaggregationServerBase):
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        # Temporarily disable JIT DeepGEMM
-        envs.SGLANG_ENABLE_JIT_DEEPGEMM.set(False)
-
-        cls.model = try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST_MLA)
-
-        # Non blocking start servers
-        cls.start_prefill()
-        cls.start_decode()
-
-        # Block until both
-        cls.wait_server_ready(cls.prefill_url + "/health", process=cls.process_prefill)
-        cls.wait_server_ready(cls.decode_url + "/health", process=cls.process_decode)
-
-        cls.launch_lb()
-
-    @classmethod
-    def start_prefill(cls):
-        prefill_args = [
-            "--trust-remote-code",
-            "--disaggregation-mode",
-            "prefill",
-            "--disaggregation-bootstrap-port",
-            cls.bootstrap_port,
-            "--tp",
-            "4",
-            "--enable-metrics",
-            "--enable-request-time-stats-logging",
-        ]
-        prefill_args += cls.transfer_backend + cls.rdma_devices_for(range(4))
-        cls.process_prefill = popen_launch_pd_server(
-            cls.model,
-            cls.prefill_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=prefill_args,
-        )
-
-    @classmethod
-    def start_decode(cls):
-        decode_args = [
-            "--trust-remote-code",
-            "--disaggregation-mode",
-            "decode",
-            "--disaggregation-bootstrap-port",
-            cls.bootstrap_port,
-            "--tp",
-            "2",
-            "--base-gpu-id",
-            "4",
-            "--enable-metrics",
-            "--enable-request-time-stats-logging",
-        ]
-        decode_args += cls.transfer_backend + cls.rdma_devices_for(range(4, 6))
-        cls.process_decode = popen_launch_pd_server(
-            cls.model,
-            cls.decode_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=decode_args,
-        )
+class TestDisaggregationMooncakeMHAPrefillLargerTP(HeterogeneousTPServerBase):
+    model_path = DEFAULT_MODEL_NAME_FOR_TEST
+    prefill_tp_size = 4
+    decode_tp_size = 2
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
-        metrics = run_eval(args)
-        print(f"Evaluation metrics: {metrics}")
-
-        self.assertGreater(metrics["score"], 0.60)
-
-
-class TestDisaggregationMooncakeDecodeLargerTP(PDDisaggregationServerBase):
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        # Temporarily disable JIT DeepGEMM
-        envs.SGLANG_ENABLE_JIT_DEEPGEMM.set(False)
-
-        cls.model = try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST_MLA)
-
-        # Non blocking start servers
-        cls.start_prefill()
-        cls.start_decode()
-
-        # Block until both
-        cls.wait_server_ready(cls.prefill_url + "/health", process=cls.process_prefill)
-        cls.wait_server_ready(cls.decode_url + "/health", process=cls.process_decode)
-
-        cls.launch_lb()
-
-    @classmethod
-    def start_prefill(cls):
-        prefill_args = [
-            "--trust-remote-code",
-            "--disaggregation-mode",
-            "prefill",
-            "--disaggregation-bootstrap-port",
-            cls.bootstrap_port,
-            "--tp",
-            "2",
-            "--enable-metrics",
-            "--enable-request-time-stats-logging",
-        ]
-        prefill_args += cls.transfer_backend + cls.rdma_devices_for(range(2))
-        cls.process_prefill = popen_launch_pd_server(
-            cls.model,
-            cls.prefill_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=prefill_args,
-        )
-
-    @classmethod
-    def start_decode(cls):
-        decode_args = [
-            "--trust-remote-code",
-            "--disaggregation-mode",
-            "decode",
-            "--disaggregation-bootstrap-port",
-            cls.bootstrap_port,
-            "--tp",
-            "4",
-            "--base-gpu-id",
-            "4",
-            "--enable-metrics",
-            "--enable-request-time-stats-logging",
-        ]
-        decode_args += cls.transfer_backend + cls.rdma_devices_for(range(4, 8))
-        cls.process_decode = popen_launch_pd_server(
-            cls.model,
-            cls.decode_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=decode_args,
-        )
-
-    def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
-        metrics = run_eval(args)
-        print(f"Evaluation metrics: {metrics}")
-
-        self.assertGreater(metrics["score"], 0.60)
-
-
-class TestDisaggregationMooncakeMHAPrefillLargerTP(PDDisaggregationServerBase):
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        # Temporarily disable JIT DeepGEMM
-        envs.SGLANG_ENABLE_JIT_DEEPGEMM.set(False)
-
-        cls.model = try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST)
-
-        # Non blocking start servers
-        cls.start_prefill()
-        cls.start_decode()
-
-        # Block until both
-        cls.wait_server_ready(cls.prefill_url + "/health", process=cls.process_prefill)
-        cls.wait_server_ready(cls.decode_url + "/health", process=cls.process_decode)
-
-        cls.launch_lb()
-
-    @classmethod
-    def start_prefill(cls):
-        prefill_args = [
-            "--trust-remote-code",
-            "--disaggregation-mode",
-            "prefill",
-            "--disaggregation-bootstrap-port",
-            cls.bootstrap_port,
-            "--tp",
-            "4",
-            "--enable-metrics",
-            "--enable-request-time-stats-logging",
-        ]
-        prefill_args += cls.transfer_backend + cls.rdma_devices_for(range(4))
-        cls.process_prefill = popen_launch_pd_server(
-            cls.model,
-            cls.prefill_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=prefill_args,
-        )
-
-    @classmethod
-    def start_decode(cls):
-        decode_args = [
-            "--trust-remote-code",
-            "--disaggregation-mode",
-            "decode",
-            "--disaggregation-bootstrap-port",
-            cls.bootstrap_port,
-            "--tp",
-            "2",
-            "--base-gpu-id",
-            "4",
-            "--enable-metrics",
-            "--enable-request-time-stats-logging",
-        ]
-        decode_args += cls.transfer_backend + cls.rdma_devices_for(range(4, 6))
-        cls.process_decode = popen_launch_pd_server(
-            cls.model,
-            cls.decode_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=decode_args,
-        )
-
-    def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(f"Evaluation metrics: {metrics}")
 
@@ -265,88 +34,22 @@ STAGING_ENV = {
 }
 
 
-class TestDisaggregationStagingDecodeLargerTP(PDDisaggregationServerBase):
+class TestDisaggregationStagingDecodeLargerTP(HeterogeneousTPServerBase):
     """Prefill TP=2 -> Decode TP=4 with staging buffer enabled (MHA model)."""
 
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        envs.SGLANG_ENABLE_JIT_DEEPGEMM.set(False)
-
-        cls.model = try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST)
-
-        cls.start_prefill()
-        cls.start_decode()
-
-        cls.wait_server_ready(cls.prefill_url + "/health", process=cls.process_prefill)
-        cls.wait_server_ready(cls.decode_url + "/health", process=cls.process_decode)
-
-        cls.launch_lb()
-
-    @classmethod
-    def start_prefill(cls):
-        prefill_args = [
-            "--trust-remote-code",
-            "--disaggregation-mode",
-            "prefill",
-            "--disaggregation-bootstrap-port",
-            cls.bootstrap_port,
-            "--tp",
-            "2",
-            "--enable-metrics",
-            "--enable-request-time-stats-logging",
-        ]
-        prefill_args += cls.transfer_backend + cls.rdma_devices_for(range(2))
-        env = {**os.environ, **STAGING_ENV}
-        cls.process_prefill = popen_launch_pd_server(
-            cls.model,
-            cls.prefill_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=prefill_args,
-            env=env,
-        )
-
-    @classmethod
-    def start_decode(cls):
-        decode_args = [
-            "--trust-remote-code",
-            "--disaggregation-mode",
-            "decode",
-            "--disaggregation-bootstrap-port",
-            cls.bootstrap_port,
-            "--tp",
-            "4",
-            "--base-gpu-id",
-            "4",
-            "--enable-metrics",
-            "--enable-request-time-stats-logging",
-        ]
-        decode_args += cls.transfer_backend + cls.rdma_devices_for(range(4, 8))
-        env = {**os.environ, **STAGING_ENV}
-        cls.process_decode = popen_launch_pd_server(
-            cls.model,
-            cls.decode_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=decode_args,
-            env=env,
-        )
+    model_path = DEFAULT_MODEL_NAME_FOR_TEST
+    prefill_tp_size = 2
+    decode_tp_size = 4
+    staging_env = STAGING_ENV
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(f"[Staging DecodeLargerTP] Evaluation metrics: {metrics}")
         self.assertGreater(metrics["score"], 0.60)
 
 
-class TestDisaggregationGDNHybridHeteroTP(PDDisaggregationServerBase):
+class TestDisaggregationGDNHybridHeteroTP(HeterogeneousTPServerBase):
     """Prefill TP=1 -> Decode TP=4 on a GDN-hybrid (gated-delta-net) model.
 
     Exercises the heterogeneous attn-TP *scatter* path (prefill attn_tp <
@@ -361,81 +64,18 @@ class TestDisaggregationGDNHybridHeteroTP(PDDisaggregationServerBase):
     Without the fix gsm8k collapses (~0.4); with it, it recovers to agg level.
     """
 
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        envs.SGLANG_ENABLE_JIT_DEEPGEMM.set(False)
-
-        cls.model = try_cached_model(DEFAULT_HYBRID_GDN_SMALL_MODEL_NAME_FOR_TEST)
-
-        cls.start_prefill()
-        cls.start_decode()
-
-        cls.wait_server_ready(cls.prefill_url + "/health", process=cls.process_prefill)
-        cls.wait_server_ready(cls.decode_url + "/health", process=cls.process_decode)
-
-        cls.launch_lb()
-
-    @classmethod
-    def start_prefill(cls):
-        prefill_args = [
-            "--trust-remote-code",
-            "--disaggregation-mode",
-            "prefill",
-            "--disaggregation-bootstrap-port",
-            cls.bootstrap_port,
-            "--tp",
-            "1",
-            "--enable-metrics",
-            "--enable-request-time-stats-logging",
-        ]
-        prefill_args += cls.transfer_backend + cls.rdma_devices_for(range(1))
-        cls.process_prefill = popen_launch_pd_server(
-            cls.model,
-            cls.prefill_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=prefill_args,
-        )
-
-    @classmethod
-    def start_decode(cls):
-        decode_args = [
-            "--trust-remote-code",
-            "--disaggregation-mode",
-            "decode",
-            "--disaggregation-bootstrap-port",
-            cls.bootstrap_port,
-            "--tp",
-            "4",
-            "--base-gpu-id",
-            "4",
-            "--enable-metrics",
-            "--enable-request-time-stats-logging",
-        ]
-        decode_args += cls.transfer_backend + cls.rdma_devices_for(range(4, 8))
-        cls.process_decode = popen_launch_pd_server(
-            cls.model,
-            cls.decode_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=decode_args,
-        )
+    model_path = DEFAULT_HYBRID_GDN_SMALL_MODEL_NAME_FOR_TEST
+    prefill_tp_size = 1
+    decode_tp_size = 4
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(f"[GDNHybridHeteroTP] Evaluation metrics: {metrics}")
         self.assertGreater(metrics["score"], 0.60)
 
 
-class TestDisaggregationStagingRadixPrefillLargerTP(PDDisaggregationServerBase):
+class TestDisaggregationStagingRadixPrefillLargerTP(HeterogeneousTPServerBase):
     """Prefill TP=4 -> Decode TP=2, staging + radix cache on both sides.
 
     The gsm8k few-shot preamble is a prefix shared by every request. With a
@@ -451,84 +91,18 @@ class TestDisaggregationStagingRadixPrefillLargerTP(PDDisaggregationServerBase):
     # several staging grid slots, so a radix hit exercises the grid-split path.
     CHUNKED_PREFILL_SIZE = "256"
 
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        envs.SGLANG_ENABLE_JIT_DEEPGEMM.set(False)
-
-        cls.model = try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST)
-
-        cls.start_prefill()
-        cls.start_decode()
-
-        cls.wait_server_ready(cls.prefill_url + "/health", process=cls.process_prefill)
-        cls.wait_server_ready(cls.decode_url + "/health", process=cls.process_decode)
-
-        cls.launch_lb()
-
-    @classmethod
-    def start_prefill(cls):
-        prefill_args = [
-            "--trust-remote-code",
-            "--disaggregation-mode",
-            "prefill",
-            "--disaggregation-bootstrap-port",
-            cls.bootstrap_port,
-            "--tp",
-            "4",
-            "--chunked-prefill-size",
-            cls.CHUNKED_PREFILL_SIZE,
-            "--enable-metrics",
-            "--enable-request-time-stats-logging",
-        ]
-        prefill_args += cls.transfer_backend + cls.rdma_devices_for(range(4))
-        env = {**os.environ, **STAGING_ENV}
-        cls.process_prefill = popen_launch_pd_server(
-            cls.model,
-            cls.prefill_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=prefill_args,
-            env=env,
-        )
-
-    @classmethod
-    def start_decode(cls):
-        decode_args = [
-            "--trust-remote-code",
-            "--disaggregation-mode",
-            "decode",
-            "--disaggregation-bootstrap-port",
-            cls.bootstrap_port,
-            "--tp",
-            "2",
-            "--base-gpu-id",
-            "4",
-            "--chunked-prefill-size",
-            cls.CHUNKED_PREFILL_SIZE,
-            "--disaggregation-decode-enable-radix-cache",
-            "--enable-metrics",
-            "--enable-request-time-stats-logging",
-        ]
-        decode_args += cls.transfer_backend + cls.rdma_devices_for(range(4, 6))
-        env = {**os.environ, **STAGING_ENV}
-        cls.process_decode = popen_launch_pd_server(
-            cls.model,
-            cls.decode_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=decode_args,
-            env=env,
-        )
+    model_path = DEFAULT_MODEL_NAME_FOR_TEST
+    prefill_tp_size = 4
+    decode_tp_size = 2
+    staging_env = STAGING_ENV
+    extra_prefill_args = ["--chunked-prefill-size", CHUNKED_PREFILL_SIZE]
+    extra_decode_args = [
+        *extra_prefill_args,
+        "--disaggregation-decode-enable-radix-cache",
+    ]
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(f"[Staging Radix PrefillLargerTP] Evaluation metrics: {metrics}")
         self.assertGreater(metrics["score"], 0.60)

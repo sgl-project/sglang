@@ -6,12 +6,13 @@ import unittest
 
 import torch
 
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=25, stage="stage-b", runner_config="1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=25, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 
 def _extend_batch(
@@ -141,6 +142,9 @@ class TestHipBreakableGraphCaptureReplay(CustomTestCase):
             device=device,
         )
         capture_batch.max_seq_len_override = max_context_size
+        # capture and replay build at this context length: the explicit size, else the
+        # backend's default limit (DeepSeek-V4.1's captured indexer width)
+        context_limit = backend._graph_metadata_max_seq_len(capture_batch)
         # static view of the live batch: out_cache_loc padded to the bucket with the dummy slot
         static = copy.copy(live)
         static.max_seq_len_override = max_context_size
@@ -152,9 +156,9 @@ class TestHipBreakableGraphCaptureReplay(CustomTestCase):
             backend.init_forward_metadata(live)
             eager = backend.forward_metadata
             eager_out = attention(live)
-            if max_context_size is not None:
+            if context_limit is not None:
                 eager = backend._prefill_metadata_for_batch(
-                    live, max_seq_len_override=max_context_size
+                    live, max_seq_len_override=context_limit
                 )
                 backend.forward_metadata = eager
                 backend.init_forward_metadata_in_graph(live)
@@ -165,10 +169,11 @@ class TestHipBreakableGraphCaptureReplay(CustomTestCase):
             self.assertIs(backend.forward_metadata, captured)
             pinned = captured.core_attn_metadata.swa_out_cache_loc
             self.assertEqual(tuple(pinned.shape), (self.BUCKET,))
+            # the page table never outgrows req_to_token
+            table_len = min(context_limit or self.BUCKET, backend.req_to_token.shape[1])
             self.assertEqual(
                 captured.core_attn_metadata.page_table.shape[1],
-                ((max_context_size or self.BUCKET) + DSV4_PAGE_SIZE - 1)
-                // DSV4_PAGE_SIZE,
+                (table_len + DSV4_PAGE_SIZE - 1) // DSV4_PAGE_SIZE,
             )
 
             # A segment's store reads the target by address.
@@ -185,8 +190,12 @@ class TestHipBreakableGraphCaptureReplay(CustomTestCase):
             backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
                 captured, live, static_forward_batch=static
             )
-            self.assertIs(backend.forward_metadata, captured)
+            # The bucket keeps its capture-time metadata; the replay runs on a
+            # live build that shares only the pinned store target.
+            replayed = backend.forward_metadata
+            self.assertIsNot(replayed, captured)
             self.assertIs(captured.core_attn_metadata.swa_out_cache_loc, pinned)
+            self.assertIs(replayed.core_attn_metadata.swa_out_cache_loc, pinned)
             graph.replay()
             torch.cuda.synchronize()
             expected_target = pool.translate_loc_from_full_to_swa(
@@ -204,7 +213,7 @@ class TestHipBreakableGraphCaptureReplay(CustomTestCase):
                 if name == "swa_out_cache_loc":
                     continue
                 with self.subTest(field=name):
-                    rebound = getattr(captured.core_attn_metadata, name)
+                    rebound = getattr(replayed.core_attn_metadata, name)
                     if name in _UNINITIALIZED_SCRATCH_FIELDS:
                         self.assertEqual(rebound.shape, value.shape)
                         self.assertEqual(rebound.dtype, value.dtype)
@@ -217,12 +226,12 @@ class TestHipBreakableGraphCaptureReplay(CustomTestCase):
                         self.assertTrue(
                             torch.equal(
                                 getattr(
-                                    captured.low_ratio_indexer_metadata(ratio), name
+                                    replayed.low_ratio_indexer_metadata(ratio), name
                                 ),
                                 getattr(eager.low_ratio_indexer_metadata(ratio), name),
                             )
                         )
-            self.assertEqual(set(captured.fp4_low_ratio_prefill_workspaces), {1, 2})
+            self.assertEqual(set(replayed.fp4_low_ratio_prefill_workspaces), {1, 2})
 
             # The attention break on the refreshed metadata is the eager attention.
             replay_out = attention(live)
@@ -244,6 +253,8 @@ class TestHipBreakableGraphCaptureReplay(CustomTestCase):
             backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
                 captured, live2, static_forward_batch=static2
             )
+            replayed2 = backend.forward_metadata
+            self.assertIs(replayed2.core_attn_metadata.swa_out_cache_loc, pinned)
             graph.replay()
             torch.cuda.synchronize()
             self.assertTrue(
@@ -258,19 +269,10 @@ class TestHipBreakableGraphCaptureReplay(CustomTestCase):
             eager2 = backend.forward_metadata
             self.assertTrue(
                 torch.equal(
-                    captured.core_attn_metadata.seq_lens_casual,
+                    replayed2.core_attn_metadata.seq_lens_casual,
                     eager2.core_attn_metadata.seq_lens_casual,
                 )
             )
-            if max_context_size is not None:
-                overflow = copy.copy(live2)
-                overflow.seq_lens_cpu = torch.tensor([max_context_size + 1, 40])
-                with self.assertRaisesRegex(
-                    ValueError, "smaller than the live context"
-                ):
-                    backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
-                        captured, overflow, static_forward_batch=static2
-                    )
 
 
 if __name__ == "__main__":

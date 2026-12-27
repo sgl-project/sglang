@@ -33,9 +33,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
     MINIMAX_H3_CANONICAL_REQUEST_EXTRA_KEY,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
-    MiniMaxH3DenoisingStage,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.timestep_preparation import (
     MiniMaxH3TimestepPreparationStage,
 )
@@ -44,9 +41,12 @@ from sglang.multimodal_gen.tools import (
     build_minimax_h3_adaln_cache,
     fuse_minimax_h3_pdd_heads,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(
+    est_time=15, stage="base-b-diffusion-unit", runner_config="1-gpu-large"
+)
+register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 @pytest.fixture(autouse=True)
@@ -98,8 +98,6 @@ def test_admission_schedule_loop_and_workload_agree(admission, steps):
     for schedule in sigmas.values():
         assert len(schedule) == steps + 1
         assert schedule[0] == 1.0 and schedule[-1] == 0.0
-    stage = MiniMaxH3DenoisingStage.__new__(MiniMaxH3DenoisingStage)
-    assert stage.default_workload_iterations(request, steps) == steps
     packed = minimax_h3_packed_sequence(
         text_len=3,
         latent_t=2,
@@ -152,14 +150,13 @@ def test_admission_schedule_loop_and_workload_agree(admission, steps):
     )
 
 
-def test_online_adaln_admission_capacity_boundary(admission):
+def test_online_adaln_admission_allows_steps_exceeding_slab_capacity(admission):
     server_args = SimpleNamespace(minimax_h3_adaln_online=True)
     with patch.dict(os.environ, {"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS": "8"}):
-        for steps in (1, 8):
+        # Longer schedules chunk AdaLN plan preparation into <= max_plans windows.
+        for steps in (1, 8, 9):
             request = _request(steps)
             assert admission.forward(request, server_args) is request
-        with pytest.raises(ValueError, match="9 AdaLN plans.*slab holds 8"):
-            admission.forward(_request(9), server_args)
 
 
 @pytest.mark.parametrize(

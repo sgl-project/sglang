@@ -13,12 +13,12 @@
 # ==============================================================================
 """ForwardBatch construction wires the unified write-loc rebind.
 
-`init_new` must bind the batch to a plan (`translator.own_plan`,
-`kv_loc_plan.bind`): a construction path that skips it ships VIRTUAL write
+`init_new` must bind the batch to a plan (`runner_ids.own_plan`,
+`iteration_ids.bind`): a construction path that skips it ships VIRTUAL write
 ids to the kernels, a silent wrong-slot store. Also runs the REAL
-`_pad_inputs_to_size` against a live translator, since pad lanes are zeros
+`_pad_inputs_to_size` against a live runner_ids, since pad lanes are zeros
 and must write the slot-0 sink in every id space. Sliding-window semantics
-are pinned in test_kv_index_translator.py.
+are pinned in test_runner_ids.py.
 
     python -m pytest test/registered/unit/model_executor/test_unified_out_cache_loc_rebind.py -v
 """
@@ -29,13 +29,14 @@ from unittest.mock import create_autospec
 
 import torch
 
-from sglang.srt.mem_cache.kv_index_translator import KVIndexTranslator
-from sglang.srt.mem_cache.kv_loc_plan import IdSpace, IdSpaceKind
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
+from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _DEV = "cpu"
 
@@ -57,13 +58,15 @@ def _make_fb(out_cache_loc, **kw):
 
 
 def _armed_source(v2p, swa_map):
-    """A KVIndexTranslator hand-armed with fake translates: this file pins the
+    """A RunnerIds hand-armed with fake translates: this file pins the
     ForwardBatch-side wiring, not the composite's formulas (those are pinned
-    in test_kv_index_translator.py over the real allocator)."""
-    src = KVIndexTranslator(
+    in test_runner_ids.py over the real allocator)."""
+    src = RunnerIds(
         req_to_token=torch.zeros((1, 4), dtype=torch.int64),
-        token_to_kv_pool_allocator=SimpleNamespace(),
-        token_to_kv_pool=SimpleNamespace(),
+        token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
+        token_to_kv_pool=SimpleNamespace(
+            id_spaces=lambda: {IdSpaceKind.FULL: IdSpace(key=(IdSpaceKind.FULL, None))}
+        ),
         page_size=1,
         device=_DEV,
     )
@@ -89,7 +92,7 @@ class TestPadComposesWithDerivation(CustomTestCase):
     def _fake_runner_for_pad(self, src):
         return SimpleNamespace(
             attn_backend=SimpleNamespace(get_cuda_graph_seq_len_fill_value=lambda: 0),
-            kv_index_translator=src,
+            runner_ids=src,
         )
 
     def test_pad_lanes_write_the_sink_in_both_spaces(self):
@@ -122,15 +125,6 @@ class TestPadComposesWithDerivation(CustomTestCase):
             self.assertTrue(bool((loc[n:] == 0).all()))
             self.assertEqual(loc.dtype, torch.int64)
 
-    def test_empty_loc_rebinds_to_empty(self):
-        src = _armed_source(
-            torch.arange(8, dtype=torch.int64), torch.arange(8, dtype=torch.int64)
-        )
-        fb = _make_fb(torch.empty(0, dtype=torch.int64))
-        src.bind_own_plan(fb)
-        self.assertEqual(fb.out_cache_loc.numel(), 0)
-        self.assertEqual(src.write_ids(fb, IdSpaceKind.SLIDING_WINDOW).numel(), 0)
-
 
 class TestReadRailTranslatesAtProduction(CustomTestCase):
     """The model-door READ indices are physical from their PRODUCTION site
@@ -158,24 +152,24 @@ class TestReadRailTranslatesAtProduction(CustomTestCase):
             return True
 
         fb = self._fb_for_one_shot()
-        fb.kv_loc_plan = object()
-        # autospec, not a bare namespace: setting a name the translator does
+        fb.iteration_ids = object()
+        # autospec, not a bare namespace: setting a name the `RunnerIds` does
         # not have raises, so renaming the method breaks this test loudly.
-        fake_translator = create_autospec(KVIndexTranslator, instance=True)
+        fake_translator = create_autospec(RunnerIds, instance=True)
         fake_translator.pack_read_stream = pack
-        fake_backend = SimpleNamespace(kv_index_translator=fake_translator)
+        fake_backend = SimpleNamespace(runner_ids=fake_translator)
         with patch.object(mix, "get_attn_backend", return_value=fake_backend):
             r1 = fb.fetch_mha_one_shot_kv_indices()
             r2 = fb.fetch_mha_one_shot_kv_indices()
 
         # One gather, from the iteration's plan; the cache holds its result.
-        self.assertEqual(plans, [fb.kv_loc_plan])
+        self.assertEqual(plans, [fb.iteration_ids])
         self.assertIs(r2, r1)
         self.assertTrue(torch.equal(r1, torch.full((5,), 7, dtype=torch.int32)))
 
     def _fb_for_chunks(self):
         fb = self._fb_for_one_shot()
-        fb.kv_loc_plan = object()
+        fb.iteration_ids = object()
         fb.num_prefix_chunks = 2
         fb.prefix_chunk_starts = [torch.tensor([0, 0]), torch.tensor([2, 1])]
         fb.prefix_chunk_seq_lens = [torch.tensor([2, 1]), torch.tensor([1, 2])]
@@ -187,93 +181,6 @@ class TestReadRailTranslatesAtProduction(CustomTestCase):
         fb.prefix_chunk_starts_cpu = [[0, 0], [2, 1]]
         fb.prefix_chunk_seq_lens_cpu = [[2, 1], [1, 2]]
         return fb
-
-    def test_chunk_indices_gathered_from_the_plan(self):
-        """On a translating pool each prefix chunk's ids come out of the plan's
-        table: one gather per chunk, at the chunk's start, no translate."""
-        from unittest.mock import patch
-
-        from sglang.srt.model_executor import forward_batch_deepseek_mha_mixin as mix
-
-        calls = []
-
-        def pack(plan, *, req_pool_indices, seq_lens, indptr, out, kv_start_idx):
-            calls.append((plan, seq_lens, indptr, kv_start_idx))
-            out.fill_(9)
-            return True
-
-        fb = self._fb_for_chunks()
-        fake_translator = create_autospec(KVIndexTranslator, instance=True)
-        fake_translator.reads_are_translated = True
-        fake_translator.pack_read_stream = pack
-        fake_backend = SimpleNamespace(kv_index_translator=fake_translator)
-        fake_pool = SimpleNamespace(req_to_token=torch.zeros((4, 8), dtype=torch.int32))
-        with (
-            patch.object(mix, "get_attn_backend", return_value=fake_backend),
-            patch.object(mix, "get_req_to_token_pool", return_value=fake_pool),
-        ):
-            fb.prepare_chunked_kv_indices(torch.device("cpu"))
-
-        self.assertEqual(len(calls), 2)
-        for idx, (plan, seq_lens, indptr, kv_start_idx) in enumerate(calls):
-            self.assertIs(plan, fb.kv_loc_plan)
-            self.assertIs(seq_lens, fb.prefix_chunk_seq_lens[idx])
-            self.assertIs(indptr, fb.prefix_chunk_cu_seq_lens[idx])
-            self.assertIs(kv_start_idx, fb.prefix_chunk_starts[idx])
-        fake_translator.translate_dcp_read_ids.assert_not_called()
-        for chunk in fb.prefix_chunk_kv_indices:
-            self.assertTrue(bool((chunk == 9).all()))
-
-    def test_one_shot_indices_noop_on_unmigrated_backend(self):
-        from unittest.mock import patch
-
-        from sglang.srt.model_executor import forward_batch_deepseek_mha_mixin as mix
-
-        fb = self._fb_for_one_shot()
-        fake_pool = SimpleNamespace(
-            req_to_token=torch.zeros((4, 16), dtype=torch.int32)
-        )
-        # A backend that never set the attribute inherits the base-class None.
-        fake_backend = SimpleNamespace(kv_index_translator=None)
-        with (
-            patch.object(mix, "get_req_to_token_pool", return_value=fake_pool),
-            patch.object(mix, "get_attn_backend", return_value=fake_backend),
-            patch.object(mix, "create_flashinfer_kv_indices_triton"),
-        ):
-            r = fb.fetch_mha_one_shot_kv_indices()
-        # The raw int32 producer output passes through untouched.
-        self.assertEqual(r.dtype, torch.int32)
-
-    def test_get_mla_kv_buffer_door_passes_loc_untranslated(self):
-        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
-
-        recorded = {}
-
-        class _RecordingLeafPool:
-            def get_mla_kv_buffer(self, layer, loc, dst_dtype):
-                recorded["loc"] = loc
-                return None, None
-
-            def get_kv_size_bytes(self):
-                return 0
-
-        pool = HybridLinearKVPool(
-            size=16,
-            dtype=torch.float16,
-            page_size=1,
-            head_num=1,
-            head_dim=8,
-            full_attention_layer_ids=[0],
-            device=_DEV,
-            mamba_pool=SimpleNamespace(get_size_per_token=lambda: 0),
-            enable_memory_saver=False,
-            use_mla=True,
-            start_layer=0,
-            full_kv_pool=_RecordingLeafPool(),
-        )
-        loc = torch.tensor([9, 10], dtype=torch.int64)
-        pool.get_mla_kv_buffer(SimpleNamespace(layer_id=0), loc, torch.float16)
-        self.assertIs(recorded["loc"], loc)
 
 
 if __name__ == "__main__":

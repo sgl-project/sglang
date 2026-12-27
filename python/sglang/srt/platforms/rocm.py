@@ -28,4 +28,16 @@ class RocmSRTPlatform(RocmDeviceMixin, SRTPlatform):
         graph_capture=True,
         piecewise_graph=True,
         hicache_device_kernels=True,
+        supports_pynccl=True,
+        supported_speculative_algorithms=frozenset(
+            {
+                "EAGLE",
+                "EAGLE3",
+                "STANDALONE",
+                "FROZEN_KV_MTP",
+                "NGRAM",
+                "DFLASH",
+                "DSPARK",
+            }
+        ),
     )

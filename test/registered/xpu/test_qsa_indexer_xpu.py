@@ -15,7 +15,7 @@ import torch
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.test.ci.ci_register import register_xpu_ci
 
-register_xpu_ci(est_time=20, suite="stage-b-test-1-gpu-xpu")
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 
 
 class _ForwardMode:
@@ -45,11 +45,11 @@ class _DispatchIndexer:
         rows = hidden_states.shape[0]
         return torch.zeros(rows, 4, 128), torch.zeros(rows, 1, 128), False
 
-    def select_prefill_tokens(self, *args):
+    def select_prefill_tokens(self, *args, **kwargs):
         self.selected = "prefill"
         return torch.tensor([1])
 
-    def select_decode_tokens(self, *args, defer_expansion=False):
+    def select_decode_tokens(self, *args, defer_expansion=False, rows_per_request=1):
         self.selected = "decode"
         return torch.tensor([2])
 
@@ -60,11 +60,12 @@ class _DispatchIndexer:
 
 
 class _DispatchMetadata:
-    token_to_kv_pool = None
+    token_to_kv_pool = SimpleNamespace(qsa_ring_size=4)
     out_cache_loc = None
     compress_member_rows = None
     decode_logical_positions = None
     pending_ring_slots = None
+    prefill_tp_layout = None
     # Consumed by the real _pending_ring_slots helper the dispatch indexer
     # borrows: one token row owned by request slot 1.
     token_to_batch_idx = torch.zeros(2, dtype=torch.int32)
@@ -81,7 +82,11 @@ class _DispatchMetadata:
         )
 
     @staticmethod
-    def get_prefill_mqa_inputs(layer_id, positions):
+    def prefill_max_row_keys(*_):
+        return None
+
+    @staticmethod
+    def get_prefill_mqa_inputs(layer_id, positions, query_sequence_ids=None):
         return (
             torch.zeros(1, 1, 128),
             torch.zeros(1, dtype=torch.int32),

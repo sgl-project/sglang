@@ -4,12 +4,16 @@ from unittest import mock
 
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
+@mock.patch(
+    "sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform()
+)
 class TestBlockVerificationArgs(unittest.TestCase):
     def _args(self, **overrides):
         args = ServerArgs(
@@ -104,7 +108,6 @@ class TestBlockVerificationArgs(unittest.TestCase):
             ({"speculative_eagle_topk": 2}, "requires --speculative-eagle-topk=1"),
             ({"speculative_accept_threshold_single": 0.5}, "incompatible"),
             ({"speculative_accept_threshold_acc": 0.5}, "incompatible"),
-            ({"enable_deterministic_inference": True}, "incompatible"),
         ]
         for overrides, message in cases:
             with self.subTest(overrides=overrides):

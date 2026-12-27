@@ -1,136 +1,237 @@
-//! Thread-group machinery: CPU-core partitioning and the pinned-thread
+//! Thread-group machinery: the frontend's CPU set and the pinned-thread
 //! spawners (for [`Runnable`] stages) used by `runtime::start`.
 //!
 //! Adding a new thread group (encoder, weight loader, KV-cache offloader, …) is
-//! three small steps and no spawn boilerplate:
+//! two small steps and no spawn boilerplate:
 //!   1. a struct implementing [`Runnable`];
-//!   2. a core set for it (a field on [`CorePlan`] + a slice in [`plan_cores`]);
-//!   3. one [`spawn_pool`] (N pinned workers) or [`spawn_stage`] (singleton) call.
+//!   2. one [`spawn_pool`] call (N workers, or 1 for a singleton stage).
 
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use core_affinity::CoreId;
+use rustix::thread::{CpuSet, sched_setaffinity};
 
 use super::runtime::Runnable;
-use crate::message::config::RuntimeConfig;
+use crate::api_server::core::ExtensionCounter;
+use crate::message::config::{MetricsConfig, RuntimeConfig};
 
-/// Cores reserved for the two TokenizerManager router threads (`to-scheduler`,
-/// `from-scheduler`) — light, latency-sensitive channel routers, so one core each.
+/// Panics in the threads [`spawn_pool`] started, by pool and by kind
+/// ([`PanicKind`]).
+static THREAD_PANICS: LazyLock<&'static ExtensionCounter> = LazyLock::new(|| {
+    ExtensionCounter::register(
+        "sglang:frontend_thread_panics_total",
+        "Number of panics in frontend runtime threads.",
+    )
+});
+
+/// What a counted panic did: the counter's `kind` label.
+#[derive(Clone, Copy)]
+enum PanicKind {
+    /// It ended a stage thread.
+    ThreadDeath,
+    /// A pool worker caught it around one request and kept serving.
+    Request,
+}
+
+impl PanicKind {
+    const ALL: [Self; 2] = [Self::ThreadDeath, Self::Request];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ThreadDeath => "thread_death",
+            Self::Request => "request",
+        }
+    }
+}
+
+/// The panics of the threads [`spawn_pool`] started.
 ///
-/// TODO(tm-scaling): both TM threads are single-consumer serialization points,
-/// each with its own ceiling. `to-scheduler` runs validate + `normalize_sampling_params`
-/// for *every* request before fanning out to the (pooled) tokenizer workers, so a
-/// high request-arrival / short-request workload is bounded by that one thread's
-/// per-request cost (kept O(fields), see `sampling::normalize_sampling_params`).
-/// Sharding to-scheduler by rid — like the tokenizer/detok pools — lifts that ceiling.
-const TM_CORES: usize = 2;
-
-/// Partition the machine's cores into four disjoint sets: the I/O-bound API
-/// pool, the CPU-bound tokenizer and detokenizer pools, and the two TM router
-/// threads. Falls back to no pinning if affinity isn't available or there aren't
-/// enough cores for the (CPU-bound) pools. A new thread group adds a field here
-/// and a slice in [`plan_cores`].
-pub(super) struct CorePlan {
-    pub(super) api: Vec<CoreId>,
-    pub(super) tok: Vec<CoreId>,
-    pub(super) detok: Vec<CoreId>,
-    pub(super) tm: Vec<CoreId>,
+/// A stage that dies of a panic is not restarted (every request routed to a
+/// dead detokenizer shard fails, say), so health answers 503 from then on,
+/// for the orchestrator to take the server out of rotation and replace it.
+/// A stage the server cannot serve without ([`Runnable::FATAL_ON_PANIC`]) is
+/// also reported as a fatal failure, for the launching process to take the
+/// server down at once. A panic a pool worker catches around one request
+/// fails only that request: the worker keeps serving, and health is not
+/// affected.
+#[derive(Default)]
+pub(crate) struct ThreadPanics {
+    /// The frontend metric labels (`tokenizer_metric_labels()`) on the
+    /// counter's series.
+    labels: Vec<(String, String)>,
+    thread_died: AtomicBool,
+    /// Where a fatal panic is reported (see `Runtime::wait_fatal_failure`).
+    fatal_failure: Option<flume::Sender<String>>,
 }
 
-pub(super) fn plan_cores(cfg: &RuntimeConfig) -> Option<CorePlan> {
-    // `cores` carries the pinning decision: `None`/empty → run unpinned. The
-    // caller (Python `_partition_cores`) passes this rank's NUMA-local cores
-    // minus the scheduler's reserved launch cores.
-    let cores: Vec<CoreId> = match &cfg.rust_server_args.cores {
-        Some(ids) if !ids.is_empty() => ids.iter().map(|&id| CoreId { id }).collect(),
-        _ => return None,
-    };
-    if cores.len()
-        < cfg.rust_server_args.http_api_worker_num
-            + cfg.server_args.tokenizer_worker_num
-            + cfg.server_args.detokenizer_worker_num
-    {
-        tracing::warn!(
-            available = cores.len(),
-            "not enough cores to pin all pools; running unpinned"
+impl ThreadPanics {
+    pub(crate) fn new(
+        metrics: Option<&MetricsConfig>,
+        fatal_failure: Option<flume::Sender<String>>,
+    ) -> Self {
+        let labels = metrics.map(|config| config.labels.clone().into_iter().collect());
+        Self {
+            labels: labels.unwrap_or_default(),
+            thread_died: AtomicBool::new(false),
+            fatal_failure,
+        }
+    }
+
+    /// Whether a stage thread died of a panic.
+    pub(crate) fn thread_died(&self) -> bool {
+        self.thread_died.load(Ordering::SeqCst)
+    }
+
+    fn series_labels<'a>(&'a self, pool: &'a str, kind: PanicKind) -> Vec<(&'a str, &'a str)> {
+        self.labels
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .chain([("thread_pool", pool), ("kind", kind.label())])
+            .collect()
+    }
+
+    /// A stage thread of pool `pool` died of a panic with `payload`. Nothing
+    /// restarts it, so health fails from here on.
+    pub(crate) fn record_thread_death(&self, pool: &str, payload: &(dyn Any + Send)) {
+        // Latched first: once the panic is counted, health already fails.
+        self.thread_died.store(true, Ordering::SeqCst);
+        tracing::error!(
+            thread = current_thread_name(),
+            panic = panic_message(payload),
+            "frontend thread died of a panic; health now answers 503"
         );
-        return None;
+        THREAD_PANICS.inc(&self.series_labels(pool, PanicKind::ThreadDeath));
     }
-    let mut it = cores.into_iter();
-    let api: Vec<CoreId> = it
-        .by_ref()
-        .take(cfg.rust_server_args.http_api_worker_num)
-        .collect();
-    let tok = it
-        .by_ref()
-        .take(cfg.server_args.tokenizer_worker_num)
-        .collect();
-    let detok = it
-        .by_ref()
-        .take(cfg.server_args.detokenizer_worker_num)
-        .collect();
-    // The two TM router threads get up to `TM_CORES` leftover cores; when none
-    // are spare they fall back to the API set so they never float onto the
-    // CPU-bound tokenizer/detok cores.
-    let mut tm: Vec<CoreId> = it.by_ref().take(TM_CORES).collect();
-    if tm.is_empty() {
-        tm = api.clone();
-    }
-    Some(CorePlan {
-        api,
-        tok,
-        detok,
-        tm,
-    })
-}
 
-/// Pin the calling thread to `core` if one was assigned (no-op otherwise).
-fn pin_current(core: Option<CoreId>) {
-    if let Some(c) = core {
-        core_affinity::set_for_current(c);
+    /// A stage the server cannot serve without died of a panic: recorded as
+    /// by [`Self::record_thread_death`], and reported as a fatal failure.
+    pub(crate) fn record_fatal_thread_death(&self, pool: &str, payload: &(dyn Any + Send)) {
+        self.record_thread_death(pool, payload);
+        if let Some(failure) = &self.fatal_failure {
+            let thread = current_thread_name();
+            let message = panic_message(payload);
+            // Never blocks: a failure already reported takes the server down.
+            let _ = failure.try_send(format!("frontend thread {thread} panicked: {message}"));
+        }
+    }
+
+    /// A worker of pool `pool` caught a panic with `payload` around one
+    /// request, which fails; the worker keeps serving, and health is not
+    /// affected.
+    pub(crate) fn record_request_panic(&self, pool: &str, payload: &(dyn Any + Send)) {
+        tracing::error!(
+            thread = current_thread_name(),
+            panic = panic_message(payload),
+            "frontend thread panicked on a request; the request failed and the thread goes on"
+        );
+        THREAD_PANICS.inc(&self.series_labels(pool, PanicKind::Request));
     }
 }
 
-/// Pick the pinned core for worker `i` from an optional pool core set.
-pub(super) fn pool_core(cores: &Option<Vec<CoreId>>, i: usize) -> Option<CoreId> {
-    cores.as_ref().and_then(|c| c.get(i).copied())
+fn current_thread_name() -> String {
+    std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_owned()
 }
 
-/// Spawn a single [`Runnable`] stage on a named thread, optionally pinned.
-/// Used by [`spawn_pool`]; every group goes through the pool spawner now.
-fn spawn_stage(
-    name: &str,
-    core: Option<CoreId>,
-    stage: impl Runnable,
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
+/// The CPU set every frontend thread runs on, from `cores` (`None`/empty →
+/// run unpinned). The caller (Python `_partition_cores`) passes this rank's
+/// NUMA-local cores minus the scheduler's reserved launch cores, so the set
+/// keeps the frontend off the scheduler.
+///
+/// All thread groups share the set instead of owning one core each. A thread
+/// pinned to a single core can't migrate: when anything else runs there (the
+/// MM workers' decoder threads, which float over this set, or another
+/// process), it waits in that core's run queue while the rest of the set
+/// idles, and every stream it serves stalls with it. On a shared set the
+/// kernel wakes it on any idle core.
+pub(super) fn frontend_cpu_set(cfg: &RuntimeConfig) -> Option<CpuSet> {
+    let cores = cfg.rust_server_args.cores.as_deref().unwrap_or_default();
+    let mut set = CpuSet::new();
+    for &core in cores {
+        if core < CpuSet::MAX_CPU {
+            set.set(core);
+        } else {
+            tracing::warn!(core, "frontend core id out of range; ignored");
+        }
+    }
+    (set.count() > 0).then_some(set)
+}
+
+/// Pin the calling thread to `cpus` if a set was given (no-op otherwise).
+pub(super) fn pin_current(cpus: Option<&CpuSet>) {
+    if let Some(set) = cpus
+        && let Err(error) = sched_setaffinity(None, set)
+    {
+        tracing::warn!(%error, "could not pin a frontend thread to the frontend cores");
+    }
+}
+
+/// Spawn a single [`Runnable`] stage of pool `pool` on thread `thread`,
+/// optionally pinned; a panic ending it is recorded in `panics`. Used by
+/// [`spawn_pool`]; every group goes through the pool spawner now.
+fn spawn_stage<R: Runnable>(
+    pool: &str,
+    thread: String,
+    cpus: Option<CpuSet>,
+    stage: R,
+    panics: Arc<ThreadPanics>,
     threads: &mut Vec<JoinHandle<()>>,
 ) {
+    let pool = pool.to_string();
     let handle = std::thread::Builder::new()
-        .name(name.to_string())
+        .name(thread)
         .spawn(move || {
-            pin_current(core);
-            stage.run();
+            pin_current(cpus.as_ref());
+            // Nothing observes the stage after a panic, so the state it
+            // leaves half-updated is never read.
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(move || stage.run())) {
+                if R::FATAL_ON_PANIC {
+                    panics.record_fatal_thread_death(&pool, &*payload);
+                } else {
+                    panics.record_thread_death(&pool, &*payload);
+                }
+            }
         })
         .expect("spawn stage");
     threads.push(handle);
 }
 
-/// Spawn a pool of `count` [`Runnable`] workers, each pinned to `cores[i]` (when
-/// available) and named `{name}-{i}`. `build(i)` constructs worker `i` — cloning
-/// shared handles, or moving a per-worker resource out of a captured iterator.
+/// Spawn a pool of `count` [`Runnable`] workers, each pinned to `cpus` (when
+/// given) and named `{name}-{i}`, their panics recorded in `panics`.
+/// `build(i)` constructs worker `i` — cloning shared handles, or moving a
+/// per-worker resource out of a captured iterator.
 pub(super) fn spawn_pool<R, F>(
     name: &str,
-    cores: Option<Vec<CoreId>>,
+    cpus: Option<CpuSet>,
     count: usize,
+    panics: &Arc<ThreadPanics>,
     threads: &mut Vec<JoinHandle<()>>,
     mut build: F,
 ) where
     R: Runnable,
     F: FnMut(usize) -> R,
 {
+    // A rate over the counter starts from a zero series, not a missing one.
+    for kind in PanicKind::ALL {
+        THREAD_PANICS.init_series(&panics.series_labels(name, kind));
+    }
     for i in 0..count {
-        let core = pool_core(&cores, i);
-        spawn_stage(&format!("{name}-{i}"), core, build(i), threads);
+        let thread = format!("{name}-{i}");
+        spawn_stage(name, thread, cpus, build(i), panics.clone(), threads);
     }
 }
 
@@ -147,4 +248,45 @@ pub(super) fn join_all_with_timeout(handles: Vec<JoinHandle<()>>, timeout: Durat
         let _ = done_tx.send(());
     });
     done_rx.recv_timeout(timeout).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stage that dies of a panic fails health and counts once, in its
+    /// pool's `thread_death` series; its `request` series starts at zero.
+    #[test]
+    fn a_stage_dying_of_a_panic_is_recorded() {
+        struct Dies;
+        impl Runnable for Dies {
+            fn run(self) {
+                panic!("injected stage panic")
+            }
+        }
+        let pool = "test-dying-stage";
+        let panics = Arc::new(ThreadPanics::default());
+        let mut threads = Vec::new();
+        spawn_pool(pool, None, 1, &panics, &mut threads, |_| Dies);
+        for thread in threads {
+            thread.join().expect("the panic is caught");
+        }
+        assert!(panics.thread_died(), "health fails");
+        let series = |kind| THREAD_PANICS.value(&panics.series_labels(pool, kind));
+        assert_eq!(series(PanicKind::ThreadDeath), Some(1));
+        assert_eq!(series(PanicKind::Request), Some(0));
+    }
+
+    /// A panic caught around a request counts in the `request` series and
+    /// leaves health alone.
+    #[test]
+    fn a_request_panic_counts_without_failing_health() {
+        let pool = "test-request-panic";
+        let panics = ThreadPanics::default();
+        panics.record_request_panic(pool, &"injected request panic");
+        assert!(!panics.thread_died(), "health is not affected");
+        let series = |kind| THREAD_PANICS.value(&panics.series_labels(pool, kind));
+        assert_eq!(series(PanicKind::Request), Some(1));
+        assert_eq!(series(PanicKind::ThreadDeath), None);
+    }
 }

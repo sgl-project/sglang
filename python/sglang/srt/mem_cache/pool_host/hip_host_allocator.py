@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import ctypes
 import logging
-import math
-import os
-import weakref
 from functools import lru_cache
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.pool_host.common import alloc_owned_host_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -72,49 +70,10 @@ def _log_hip_owned_host_pool() -> None:
         )
 
 
-def _uses_hip_owned_host_memory(
-    *, pin_memory: bool, is_default_allocator: bool
-) -> bool:
-    # hipHostRegister memory is USERPTR even with HSA_USERPTR_FOR_PAGED_MEM=0; any page
-    # migration in it stalls every GPU queue while KFD revalidates. GTT never migrates.
-    return (
-        pin_memory
-        # Storage allocators own their backing (shm fds, registered transfer buffers).
-        and is_default_allocator
-        and os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
-    )
-
-
-def _alloc_hip_host_tensor(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
-    # Not torch pin_memory: its host allocator rounds each block up to a power of
-    # two, so a 180 GB pool would pin 256 GiB of GTT.
-    numel = math.prod(dims)
-    nbytes = numel * dtype.itemsize
-    ptr = _hip_host_malloc(nbytes)
-    try:
-        array = (ctypes.c_uint8 * nbytes).from_address(ptr)
-        buffer = torch.frombuffer(array, dtype=dtype, count=numel).reshape(dims)
-    except BaseException:
-        _hip_host_free(ptr)
-        raise
-    # Freed with the tensor's last view; at interpreter exit the driver reclaims it.
-    weakref.finalize(array, _hip_host_free, ptr).atexit = False
-    return buffer
-
-
-def maybe_alloc_hip_owned_host_tensor(
-    dims: tuple,
-    dtype: torch.dtype,
-    device: str,
-    *,
-    pin_memory: bool,
-    is_default_allocator: bool,
-) -> torch.Tensor | None:
-    if not _uses_hip_owned_host_memory(
-        pin_memory=pin_memory, is_default_allocator=is_default_allocator
-    ):
-        return None
-
+def alloc_hip_host_tensor(dims: tuple, dtype: torch.dtype, device: str) -> torch.Tensor:
     assert device == "cpu", f"HiCache host pools are CPU memory; got {device!r}"
     _log_hip_owned_host_pool()
-    return _alloc_hip_host_tensor(dims=dims, dtype=dtype)
+    # Not torch pin_memory: a 180 GB pool would pin 256 GiB of GTT.
+    return alloc_owned_host_tensor(
+        dims=dims, dtype=dtype, alloc=_hip_host_malloc, free=_hip_host_free
+    )

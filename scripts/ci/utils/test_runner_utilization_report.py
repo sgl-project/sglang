@@ -11,10 +11,14 @@ the old code required a runner_name and a completed_at, so multi-hour
 8-gpu waits never showed up in max/avg queue time.
 """
 
+import io
 import os
+import subprocess
 import sys
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import runner_utilization_report as rur  # noqa: E402
@@ -41,6 +45,153 @@ def _job(**kw):
 
 def _iso(dt):
     return dt.isoformat().replace("+00:00", "Z")
+
+
+class TestGitHubRequestBudget(unittest.TestCase):
+    def test_success_uses_finite_request_timeout(self):
+        result = subprocess.CompletedProcess([], 0, stdout='{"jobs": []}')
+        with patch.object(rur.subprocess, "run", return_value=result) as run:
+            self.assertEqual(
+                rur.run_gh_command(["repos/o/r/actions/runs"]), {"jobs": []}
+            )
+        self.assertGreater(run.call_args.kwargs["timeout"], 0)
+        self.assertLessEqual(run.call_args.kwargs["timeout"], 30)
+
+    def test_permanent_error_is_not_retried(self):
+        result = subprocess.CompletedProcess([], 1, stderr="gh: Not Found (HTTP 404)")
+        with (
+            patch.object(rur.subprocess, "run", return_value=result) as run,
+            patch.object(rur.time, "sleep") as sleep,
+            self.assertRaisesRegex(RuntimeError, "after 1 attempts.*404"),
+        ):
+            rur.run_gh_command(["repos/o/r/actions/runs"])
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_transient_error_recovers_and_logs_endpoint(self):
+        results = [
+            subprocess.CompletedProcess([], 1, stderr="gh: Server Error (HTTP 502)"),
+            subprocess.CompletedProcess([], 0, stdout='{"jobs": [1]}'),
+        ]
+        output = io.StringIO()
+        with (
+            patch.object(rur.subprocess, "run", side_effect=results) as run,
+            patch.object(rur.time, "sleep") as sleep,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(
+                rur.run_gh_command(["repos/o/r/actions/runs"]), {"jobs": [1]}
+            )
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once()
+        self.assertIn(
+            "Retrying repos/o/r/actions/runs after attempt 1", output.getvalue()
+        )
+        self.assertIn("HTTP 502", output.getvalue())
+
+    def test_final_failed_attempt_does_not_sleep(self):
+        result = subprocess.CompletedProcess(
+            [], 1, stderr="gh: Server Error (HTTP 502)"
+        )
+        with (
+            patch.object(rur.subprocess, "run", return_value=result),
+            patch.object(rur.time, "sleep") as sleep,
+            self.assertRaisesRegex(RuntimeError, "after 1 attempts"),
+        ):
+            rur.run_gh_command(["repos/o/r/actions/runs"], max_retries=1)
+        sleep.assert_not_called()
+
+    def test_hung_requests_share_a_finite_retry_budget(self):
+        clock = [0.0]
+        timeouts = []
+
+        def hung_request(args, **kwargs):
+            timeout = kwargs["timeout"]
+            timeouts.append(timeout)
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired(args, timeout)
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with (
+            patch.object(rur.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(rur.time, "sleep", side_effect=sleep),
+            patch.object(rur.random, "uniform", return_value=0),
+            patch.object(rur.subprocess, "run", side_effect=hung_request),
+            redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "after 4 attempts.*request timeout"),
+        ):
+            rur.run_gh_command(["repos/o/r/actions/runs"])
+        self.assertEqual(timeouts, [30, 30, 30, 23])
+        self.assertEqual(clock[0], 120)
+
+    def test_backoff_cannot_extend_retry_budget(self):
+        clock = [0.0]
+        waits = []
+
+        def fail_request(args, **kwargs):
+            return subprocess.CompletedProcess(
+                args, 1, stderr="gh: rate limit exceeded"
+            )
+
+        def sleep(seconds):
+            waits.append(seconds)
+            clock[0] += seconds
+
+        with (
+            patch.object(rur.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(rur.time, "sleep", side_effect=sleep),
+            patch.object(rur.random, "uniform", return_value=0),
+            patch.object(rur.subprocess, "run", side_effect=fail_request) as run,
+            redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "after 7 attempts.*rate limit"),
+        ):
+            rur.run_gh_command(["repos/o/r/actions/runs"])
+        self.assertEqual(run.call_count, 7)
+        self.assertEqual(waits, [1, 2, 4, 8, 16, 32, 57])
+        self.assertEqual(clock[0], 120)
+
+
+class TestHostedOnlyWorkflows(unittest.TestCase):
+    def test_collection_skips_metadata_paths_but_keeps_gpu_title_collisions(self):
+        runs = [
+            {
+                "id": 1,
+                "path": ".github/workflows/pr-check-comment.yml",
+                "name": "PR Check Comment",
+                "event": "workflow_run",
+            },
+            {
+                "id": 2,
+                "path": ".github/workflows/pr-title.yml",
+                "name": "PR Title",
+                "event": "pull_request_target",
+            },
+            {
+                "id": 3,
+                "path": ".github/workflows/pr-test.yml",
+                "name": "PR #42 - Fix PR Title and PR Check Comment",
+                "event": "pull_request",
+            },
+            {
+                "id": 4,
+                "path": ".github/workflows/new-gpu-test.yml",
+                "name": "PR Title",
+                "event": "workflow_dispatch",
+            },
+            {"id": 5, "name": "PR Check Comment", "event": "workflow_dispatch"},
+        ]
+        with (
+            patch.object(rur, "get_workflow_runs", return_value=(runs, False)),
+            patch.object(rur, "get_runners", return_value=[]),
+            patch.object(rur, "get_jobs_for_run", return_value=[]) as fetch,
+            redirect_stdout(io.StringIO()),
+        ):
+            rur.calculate_utilization("o/r")
+        self.assertCountEqual(
+            [call.args[1] for call in fetch.call_args_list], [3, 4, 5]
+        )
 
 
 class TestClassifyJob(unittest.TestCase):
@@ -411,6 +562,155 @@ class TestCoverageWarning(unittest.TestCase):
         self.assertNotIn("Coverage warning", report)
         report = rur.format_report([], 24, 0.0)  # default: full coverage
         self.assertNotIn("Coverage warning", report)
+
+
+class TestQuotaReserve(unittest.TestCase):
+    """The scan leaves part of the shared installation quota to CI jobs."""
+
+    RESET = 10_000  # epoch seconds the fake quota resets at
+
+    def _guard(self, quotas, max_wait=900, check_every=1):
+        guard = rur.QuotaReserve(0.4, max_wait, check_every=check_every)
+        clock = [self.RESET - 600.0]  # 10 minutes before the reset
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        self.enterContext(patch.object(rur, "read_core_quota", side_effect=quotas))
+        self.enterContext(patch.object(rur.time, "time", side_effect=lambda: clock[0]))
+        self.enterContext(patch.object(rur.time, "sleep", side_effect=sleep))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        return guard, sleeps
+
+    def test_quota_above_reserve_is_only_read_every_n_requests(self):
+        guard, sleeps = self._guard([(15000, 9000, self.RESET)] * 3, check_every=50)
+        for _ in range(101):
+            guard.before_request()
+        self.assertEqual(rur.read_core_quota.call_count, 3)  # requests 1, 51, 101
+        self.assertEqual(sleeps, [])
+
+    def test_low_quota_pauses_until_reset_then_continues(self):
+        guard, sleeps = self._guard(
+            [(15000, 5000, self.RESET), (15000, 15000, self.RESET + 3600)]
+        )
+        guard.before_request()
+        self.assertEqual(sleeps, [605.0])
+        self.assertFalse(guard.stopped)
+        self.assertEqual(guard.wait_budget, 900 - 605.0)
+
+    def test_reset_past_wait_budget_stops_the_scan(self):
+        guard, sleeps = self._guard([(15000, 5000, self.RESET)], max_wait=300)
+        with self.assertRaises(rur.QuotaReserveReached):
+            guard.before_request()
+        # Later requests fail without reading the quota again.
+        with self.assertRaises(rur.QuotaReserveReached):
+            guard.before_request()
+        self.assertEqual(rur.read_core_quota.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_unreadable_quota_does_not_block_the_scan(self):
+        guard, sleeps = self._guard([None])
+        guard.before_request()
+        self.assertEqual(sleeps, [])
+        self.assertFalse(guard.stopped)
+
+    def test_stopped_scan_makes_no_api_request(self):
+        guard, _ = self._guard([(15000, 5000, self.RESET)], max_wait=0)
+        with (
+            patch.object(rur, "_quota_reserve", guard),
+            patch.object(rur.subprocess, "run") as run,
+            self.assertRaises(rur.QuotaReserveReached),
+        ):
+            rur.run_gh_command(["repos/o/r/actions/runs/1/jobs"])
+        run.assert_not_called()
+
+    def test_retry_attempt_is_checked_against_the_reserve(self):
+        guard, _ = self._guard(
+            [(15000, 9000, self.RESET), (15000, 5000, self.RESET)], max_wait=0
+        )
+        result = subprocess.CompletedProcess([], 1, stderr="gh: (HTTP 503)")
+        with (
+            patch.object(rur, "_quota_reserve", guard),
+            patch.object(rur.subprocess, "run", return_value=result) as run,
+            patch.object(rur.random, "uniform", return_value=0),
+            self.assertRaises(rur.QuotaReserveReached),
+        ):
+            rur.run_gh_command(["repos/o/r/actions/runs/1/jobs"])
+        self.assertEqual(run.call_count, 1)
+
+    def test_quota_pause_does_not_use_up_the_retry_budget(self):
+        guard, sleeps = self._guard(
+            [(15000, 5000, self.RESET), (15000, 15000, self.RESET + 3600)]
+        )
+        monotonic = [0.0]
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            monotonic[0] += seconds
+
+        ok = subprocess.CompletedProcess([], 0, stdout='{"jobs": []}')
+        with (
+            patch.object(rur, "_quota_reserve", guard),
+            patch.object(rur.time, "monotonic", side_effect=lambda: monotonic[0]),
+            patch.object(rur.time, "sleep", side_effect=sleep),
+            patch.object(rur.subprocess, "run", return_value=ok) as run,
+        ):
+            rur.run_gh_command(["repos/o/r/actions/runs/1/jobs"])
+        self.assertEqual(sleeps, [605.0])  # longer than the 120s retry budget
+        self.assertEqual(run.call_args.kwargs["timeout"], 30)
+
+    def test_stop_on_first_request_reports_a_quota_warning(self):
+        # Quota already below the reserve when the scan starts, with the
+        # reset past the wait budget: nothing is fetched, and the report
+        # must say why instead of showing a clean, empty table.
+        output = io.StringIO()
+        with (
+            patch.object(
+                rur,
+                "read_core_quota",
+                return_value=(15000, 5000, rur.time.time() + 3000),
+            ),
+            patch.object(rur.subprocess, "run") as run,
+            patch.object(rur, "_quota_reserve", None),
+            patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}),
+            patch.object(
+                sys,
+                "argv",
+                ["rur", "--repo", "o/r", "--quota-max-wait-minutes", "15"],
+            ),
+            redirect_stdout(output),
+        ):
+            rur.main()
+        run.assert_not_called()
+        self.assertIn("Quota warning", output.getvalue())
+
+    def test_no_quota_warning_when_the_scan_was_not_stopped(self):
+        report = rur.format_report([], 24, 0.0)
+        self.assertNotIn("Quota warning", report)
+
+    def test_run_listing_keeps_newest_runs_when_stopped(self):
+        page = {
+            "total_count": 500,
+            "workflow_runs": [
+                {"id": i, "created_at": _iso(NOW - timedelta(minutes=i + 1))}
+                for i in range(100)
+            ],
+        }
+        with (
+            patch.object(
+                rur,
+                "run_gh_command",
+                side_effect=[page, rur.QuotaReserveReached("stop")],
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            runs, truncated = rur.get_workflow_runs(
+                "o/r", since=NOW - timedelta(hours=24)
+            )
+        self.assertEqual(len(runs), 100)
+        self.assertTrue(truncated)
 
 
 if __name__ == "__main__":

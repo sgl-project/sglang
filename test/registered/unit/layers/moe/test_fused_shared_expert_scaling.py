@@ -1,31 +1,22 @@
-"""Unit tests for fused shared-expert weight scaling.
+"""Routed and shared contributions must each receive their scale exactly once."""
 
-These tests pin the fused shared expert's topk weight contract on three paths:
-
-  * aiter (HIP) per-rank-slot path: routed_scaling_factor is folded into the
-    routed weights and the post-MoE multiply is skipped, so the shared weight
-    must be 1.0 for a net 1.0x contribution.
-  * post-MoE scaling per-rank-slot path (default): the whole MoE output is
-    multiplied by routed_scaling_factor afterward, so the shared weight must
-    be 1/rsf.
-  * standard EP path (no per-rank slots): every rank computes the fused shared
-    expert and the outputs are all-reduced, so the model-supplied 1/ep_size
-    factor must be applied to the shared weight.
-"""
-
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=62, suite="base-a-test-cpu")
 
 import unittest
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from sglang.srt.batch_overlap.operations import _StateDict
 from sglang.srt.layers.moe import topk as topk_module
-from sglang.srt.layers.moe.topk import TopK, TopKConfig
+from sglang.srt.layers.moe.topk import TopKConfig
+from sglang.srt.layers.moe.utils import MoeA2ABackend
+from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -36,158 +27,113 @@ class TestFusedSharedExpertScaling(CustomTestCase):
     EP_RANK = 0
     ROUTED_SCALING_FACTOR = 2.5
 
-    def _run_remap(self, *, use_aiter):
-        # Layout: [routed, routed, routed, shared]; the trailing column is the
-        # fused shared expert. The shared weight starts at a sentinel to prove
-        # the function overwrites it.
-        topk_ids = torch.tensor([[5, 40, 100, 999]], dtype=torch.int32)
-        routed_weights = torch.tensor([1.0, 0.5, 0.25], dtype=torch.float32)
-        topk_weights = torch.tensor([[1.0, 0.5, 0.25, -123.0]], dtype=torch.float32)
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(torch._dynamo.config, "disable", True))
 
+    def test_two_batch_overlap_epilogue_applies_factor_once(self):
+        """The overlap epilogue must apply the routed scale exactly once."""
+        torch.manual_seed(0)
+        routed = torch.randn(4, 6)
+        shared = torch.randn(4, 6)
+        for folded_in_topk in (False, True):
+            for has_shared in (False, True):
+                with self.subTest(folded_in_topk=folded_in_topk, has_shared=has_shared):
+                    moe = SimpleNamespace(
+                        routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
+                        routed_scaling_factor_fused_in_topk=folded_in_topk,
+                        moe_a2a_backend=MoeA2ABackend.DEEPEP,
+                    )
+                    state = _StateDict()
+                    state.hidden_states_after_combine = routed.clone()
+                    state.shared_output = shared.clone() if has_shared else None
+                    DeepseekV2MoE.op_output(moe, state)
+
+                    expected = routed * (
+                        1.0 if folded_in_topk else self.ROUTED_SCALING_FACTOR
+                    )
+                    if has_shared:
+                        expected = expected + shared
+                    torch.testing.assert_close(state.hidden_states_mlp_output, expected)
+
+    def test_per_token_bias_keeps_the_shared_coefficient_independent(self):
+        """Dynamic routing must not scale shared output by the selected-score sum."""
+        logits = torch.zeros(2, 16)
+        rsf = self.ROUTED_SCALING_FACTOR
+        for renormalize in (False, True):
+            for folded in (False, True):
+                with self.subTest(renormalize=renormalize, folded=folded):
+                    weights, _ = topk_module.biased_grouped_topk_impl(
+                        logits,
+                        logits,
+                        torch.zeros_like(logits),
+                        topk=5,
+                        renormalize=renormalize,
+                        num_expert_group=4,
+                        topk_group=2,
+                        num_fused_shared_experts=1,
+                        routed_scaling_factor=rsf,
+                        apply_routed_scaling_factor_on_output=folded,
+                    )
+                    shared = weights[:, -1] * (1.0 if folded else rsf)
+                    torch.testing.assert_close(shared, torch.ones_like(shared))
+
+    def _route_with_per_rank_slots(self, *, num_fused_shared_experts, logits, bias):
         topk_config = TopKConfig(
-            top_k=4,
-            num_fused_shared_experts=1,
-            routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
-        )
-
-        with (
-            patch.object(topk_module, "_use_aiter", use_aiter),
-            patch.object(
-                topk_module,
-                "get_parallel",
-                return_value=SimpleNamespace(
-                    moe_ep_size=self.EP_SIZE, moe_ep_rank=self.EP_RANK
-                ),
+            top_k=8 + num_fused_shared_experts,
+            shared_experts=SharedExpertsConfig(
+                num_fused_shared_experts=num_fused_shared_experts
             ),
-        ):
-            _out_ids, out_weights = topk_module.remap_topk_for_per_rank_shared_slots(
-                topk_ids.clone(),
-                topk_weights.clone(),
-                num_fused_shared_experts=1,
-                num_physical_routed_experts=self.NUM_PHYSICAL_ROUTED,
-                topk_config=topk_config,
-            )
-
-        # Routed weights must never be touched by the shared-weight override.
-        self.assertTrue(torch.equal(out_weights[0, :-1], routed_weights))
-        return out_weights[0, -1].item()
-
-    def test_aiter_path_uses_unit_shared_weight(self):
-        # routed_scaling_factor is folded into the routed weights and the
-        # post-MoE multiply is skipped -> shared weight must be 1.0, NOT 1/rsf.
-        shared_weight = self._run_remap(use_aiter=True)
-        self.assertAlmostEqual(shared_weight, 1.0)
-
-    def test_post_moe_scaling_path_compensates_with_inverse_rsf(self):
-        # Default path: the whole MoE output is multiplied by rsf afterward, so
-        # the shared weight must be 1/rsf to net out to 1.0.
-        shared_weight = self._run_remap(use_aiter=False)
-        self.assertAlmostEqual(shared_weight, 1.0 / self.ROUTED_SCALING_FACTOR)
-
-    def _run_post_process_standard_path(self, *, scaling_factor):
-        topk_ids = torch.tensor([[5, 40, 100, 256]], dtype=torch.int32)
-        topk_weights = torch.tensor([[1.0, 0.5, 0.25, 1.0]], dtype=torch.float32)
-        topk_config = TopKConfig(
-            top_k=4,
-            num_fused_shared_experts=1,
-            fused_shared_experts_scaling_factor=scaling_factor,
+            renormalize=True,
+            correction_bias=bias,
+            torch_native=True,
+            scoring_func="sigmoid",
+            routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
             allow_routed_experts_capture=False,
         )
-        router_logits = torch.zeros((1, 256), dtype=torch.float32)
         with (
-            patch.object(topk_module, "_is_cuda", False),
-            patch.object(topk_module, "_is_hip", False),
             patch.object(topk_module, "_use_aiter", False),
             patch.object(
-                topk_module, "has_per_rank_fused_shared_slots", return_value=False
+                topk_module,
+                "has_per_rank_fused_shared_slots",
+                side_effect=lambda num_fused: num_fused > 0,
             ),
+            get_parallel().override(moe_ep_size=self.EP_SIZE, moe_ep_rank=self.EP_RANK),
         ):
-            _out_ids, out_weights, _recorder_ids = topk_module._post_process_topk_ids(
-                topk_ids.clone(),
-                topk_weights.clone(),
-                topk_config,
-                router_logits,
-                layer_id=0,
+            out = topk_module.select_experts(
+                torch.empty(logits.shape[0], 1), logits, topk_config
             )
-        self.assertTrue(torch.equal(out_weights[0, :-1], topk_weights[0, :-1]))
-        return out_weights[0, -1].item()
+        return out.topk_ids, out.topk_weights
 
-    def test_standard_ep_path_applies_shared_scaling_factor(self):
-        # Regression: models pass 1/ep_size under standard EP (every rank
-        # computes the fused shared expert and outputs are all-reduced), but
-        # the standard CUDA post-process dropped the factor, so the shared
-        # contribution was summed ep_size times (corrupt EP4 output on
-        # BailingMoeV3, BF16 and FP8 alike).
-        shared_weight = self._run_post_process_standard_path(scaling_factor=0.25)
-        self.assertAlmostEqual(shared_weight, 0.25)
-
-    def test_standard_path_without_factor_keeps_shared_weight(self):
-        # TP mode passes no factor; the shared weight must pass through
-        # unscaled (guards the predicate against degrading to always-scale).
-        shared_weight = self._run_post_process_standard_path(scaling_factor=None)
-        self.assertAlmostEqual(shared_weight, 1.0)
-
-    def test_shared_expert_ids_route_to_home_rank(self):
-        # Sanity: the shared slot id is placed at this rank's interleaved
-        # position (ep_rank * num_local_experts + num_local_routed).
-        topk_ids = torch.tensor([[5, 40, 100, 999]], dtype=torch.int32)
-        topk_weights = torch.tensor([[1.0, 0.5, 0.25, 0.0]], dtype=torch.float32)
-        topk_config = TopKConfig(
-            top_k=4,
-            num_fused_shared_experts=1,
-            routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
+    def test_per_rank_slot_routes_like_no_fusion(self):
+        """With per-rank shared slots the router must pick and renormalize the
+        routed experts alone. Asked for top_k with the shared slot counted, it
+        renormalized over one routed expert too many, which the shared column
+        then overwrote, so the kept routed weights summed to about 0.9."""
+        torch.manual_seed(0)
+        logits = torch.randn(16, self.NUM_PHYSICAL_ROUTED)
+        bias = 0.1 * torch.randn(self.NUM_PHYSICAL_ROUTED)
+        ref_ids, ref_weights = self._route_with_per_rank_slots(
+            num_fused_shared_experts=0, logits=logits, bias=bias
         )
-        with (
-            patch.object(topk_module, "_use_aiter", True),
-            patch.object(
-                topk_module,
-                "get_parallel",
-                return_value=SimpleNamespace(
-                    moe_ep_size=self.EP_SIZE, moe_ep_rank=self.EP_RANK
-                ),
-            ),
-        ):
-            out_ids, _ = topk_module.remap_topk_for_per_rank_shared_slots(
-                topk_ids.clone(),
-                topk_weights.clone(),
-                num_fused_shared_experts=1,
-                num_physical_routed_experts=self.NUM_PHYSICAL_ROUTED,
-                topk_config=topk_config,
+        ids, weights = self._route_with_per_rank_slots(
+            num_fused_shared_experts=1, logits=logits, bias=bias
+        )
+
+        self.assertEqual(ids.shape, (16, 9))
+        torch.testing.assert_close(weights[:, :8].sum(-1), torch.ones(16))
+        # Rank r's routed block starts at r * (num_local_routed + 1).
+        num_local_routed = self.NUM_PHYSICAL_ROUTED // self.EP_SIZE
+        expected_ids = ref_ids + ref_ids // num_local_routed
+        order, ref_order = ids[:, :8].argsort(-1), expected_ids.argsort(-1)
+        self.assertTrue(
+            torch.equal(
+                ids[:, :8].gather(-1, order), expected_ids.gather(-1, ref_order)
             )
-        num_local_routed = self.NUM_PHYSICAL_ROUTED // self.EP_SIZE  # 32
-        num_local_experts = num_local_routed + 1  # 33
-        expected_shared_id = self.EP_RANK * num_local_experts + num_local_routed
-        self.assertEqual(out_ids[0, -1].item(), expected_shared_id)
-
-    def test_glm53_idle_rank_preserves_routed_topk_contract(self):
-        """An idle rank must return the pre-append top-8 shape; returning top-9
-        here would make the AITER postprocessor append shared ID 288 twice."""
-        topk = TopK.__new__(TopK)
-        torch.nn.Module.__init__(topk)
-        topk.topk_config = TopKConfig(top_k=9, num_fused_shared_experts=1)
-        topk.enable_waterfill = False
-        topk.waterfill_balancer = None
-
-        with (
-            patch.object(
-                topk_module,
-                "get_parallel",
-                return_value=SimpleNamespace(tp_group=None),
-            ),
-            patch.object(topk_module, "is_allocation_symmetric", return_value=False),
-            patch.object(
-                topk_module,
-                "use_symmetric_memory",
-                side_effect=lambda *_args, **_kwargs: nullcontext(),
-            ),
-            patch.object(
-                topk_module, "has_per_rank_fused_shared_slots", return_value=False
-            ),
-        ):
-            output = topk.empty_topk_output(torch.device("cpu"))
-
-        self.assertEqual(output.topk_ids.shape, (0, 8))
-        self.assertEqual(output.topk_weights.shape, (0, 8))
+        )
+        torch.testing.assert_close(
+            weights[:, :8].gather(-1, order), ref_weights.gather(-1, ref_order)
+        )
 
 
 if __name__ == "__main__":
