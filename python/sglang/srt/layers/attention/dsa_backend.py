@@ -602,6 +602,45 @@ _DSA_NOPE_PT_FUSED = os.environ.get("SGLANG_OPT_DSA_NOPE_PT_FUSED", "0").strip()
 
 
 _H26_PT_LOGGED = [False]
+
+# H124 (SGLANG_OPT_H124_PAD_REUSE=1): inside one MTP draft-decode round (IndexTopKShareState.mtp_iteration) every step
+# reads the same seeded top-k tensor, so pad_trtllm_nope_sparse_page_table's output (a pure function of that tensor) is
+# the same at every step: the first step's (table, lengths) are reused by the later steps. Keyed by the input's storage,
+# version, shape and strides and by the round, so any change (another tensor, an in-place write) recomputes.
+_H124_PAD_REUSE = os.environ.get("SGLANG_OPT_H124_PAD_REUSE", "0").strip() not in ("", "0")
+_H124_PAD = {"round": None, "key": None, "val": None, "hits": 0, "logged": False}
+
+
+def h124_pad_round(token) -> None:
+    """Open (token) or close (None) an MTP draft-decode round for the pad reuse."""
+    _H124_PAD["round"] = token
+    _H124_PAD["key"] = None
+    _H124_PAD["val"] = None
+
+
+def _h124_padded_page_table(page_table_1: torch.Tensor, sparse_mla_top_k: int, forward_batch):
+    rnd = _H124_PAD["round"]
+    if rnd is None or not forward_batch.forward_mode.is_decode():
+        return pad_trtllm_nope_sparse_page_table(page_table_1, sparse_mla_top_k)
+    key = (
+        rnd,
+        page_table_1.untyped_storage().data_ptr(),
+        page_table_1.storage_offset(),
+        page_table_1._version,
+        tuple(page_table_1.shape),
+        tuple(page_table_1.stride()),
+        sparse_mla_top_k,
+    )
+    if _H124_PAD["key"] == key:
+        _H124_PAD["hits"] += 1
+        if not _H124_PAD["logged"]:
+            _H124_PAD["logged"] = True
+            logger.info("H124 pad reuse: a draft-decode step reuses the round's padded top-k table")
+        return _H124_PAD["val"]
+    val = pad_trtllm_nope_sparse_page_table(page_table_1, sparse_mla_top_k)
+    _H124_PAD["key"] = key
+    _H124_PAD["val"] = val
+    return val
 _H26_FMHA_ONE_ROW_SMS = int(os.environ.get("SGLANG_OPT_H26_FMHA_ONE_ROW_SMS", "0") or 0)
 
 
@@ -5203,9 +5242,14 @@ class DeepseekSparseAttnBackend(
             # SGLANG_OPT_DSA_NOPE_PT_FUSED: pad + nope sparse metadata in one launch
             # (replaces Fill + Cat + prepare_trtllm_nope_sparse_metadata).
             sparse_mla_top_k = _padded_sparse_top_k(page_table_1.shape[1])
-            page_table_1, sparse_mla_top_k_lens = pad_trtllm_nope_sparse_page_table(
-                page_table_1, sparse_mla_top_k
-            )
+            if _H124_PAD_REUSE:
+                page_table_1, sparse_mla_top_k_lens = _h124_padded_page_table(
+                    page_table_1, sparse_mla_top_k, forward_batch
+                )
+            else:
+                page_table_1, sparse_mla_top_k_lens = pad_trtllm_nope_sparse_page_table(
+                    page_table_1, sparse_mla_top_k
+                )
         else:
             page_table_1, sparse_mla_top_k = self._pad_trtllm_sparse_page_table(
                 page_table_1
