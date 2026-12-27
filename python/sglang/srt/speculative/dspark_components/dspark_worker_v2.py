@@ -208,8 +208,8 @@ def _target_graph_pool_scope(
     device: str,
     capture_decode_cuda_graph: bool,
     verify_mode: str,
-    draft_model_runner: "ModelRunner",
-    target_model_runner: "ModelRunner",
+    draft_model_runner: ModelRunner,
+    target_model_runner: ModelRunner,
 ):
     if (
         device == "npu"
