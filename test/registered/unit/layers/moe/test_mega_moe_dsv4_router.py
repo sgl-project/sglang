@@ -21,7 +21,8 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-EXPERTS, TOPK, HIDDEN = 384, 6, 64
+# DeepSeek-V4-Pro's hidden width: the split-K gate tiles it at decode row counts
+EXPERTS, TOPK, HIDDEN = 384, 6, 7168
 LARGE, DECODE = 16384, 512
 
 

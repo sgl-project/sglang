@@ -596,11 +596,21 @@ def _gate_partials_config(num_tokens: int):
     )
 
 
+def gate_partials_supported(*, num_tokens: int, hidden: int) -> bool:
+    """Whether the split-K gate takes num_tokens rows of a hidden-wide input: a bucket covers
+    the rows and its split_k * BK tiles the hidden width."""
+    if not 0 < num_tokens <= DSV4_GATE_PARTIALS_MAX_TOKENS:
+        return False
+    split_k, _, _, bk, _, _ = _gate_partials_config(num_tokens)
+    return hidden % (split_k * bk) == 0
+
+
 def _gate_partials(x: torch.Tensor, w: torch.Tensor):
     num_tokens, hidden = x.shape
     n_out = w.shape[0]
     split_k, bm, bn, bk, num_warps, num_stages = _gate_partials_config(num_tokens)
-    assert hidden % (split_k * bk) == 0 and n_out % bn == 0
+    assert gate_partials_supported(num_tokens=num_tokens, hidden=hidden)
+    assert n_out % bn == 0
     ws = torch.empty((split_k, num_tokens, n_out), dtype=torch.float32, device=x.device)
     _gate_partials_kernel[(n_out // bn, split_k, triton.cdiv(num_tokens, bm))](
         x,

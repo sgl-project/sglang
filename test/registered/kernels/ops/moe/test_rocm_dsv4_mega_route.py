@@ -200,6 +200,61 @@ class TestRocmDsv4MegaRoute(CustomTestCase):
                 if rec is not None:
                     self.assertTrue(torch.equal(rec, rec_ref))
 
+    def test_hidden_width_the_split_k_gate_cannot_tile_takes_the_layer_gate(self):
+        """At decode row counts, a hidden width that no split-K bucket tiles (4096) must route
+        on the layer's own gate logits instead of failing inside the launch."""
+        from types import SimpleNamespace
+
+        from transformers import PretrainedConfig
+
+        from sglang.srt.configs.shared_experts import SharedExpertsConfig
+        from sglang.srt.layers.moe.mega_moe_dsv4_router import dsv4_mega_route
+        from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
+        from sglang.srt.model_loader.utils import set_default_torch_dtype
+        from sglang.srt.models.deepseek_v2 import MoEGate
+        from sglang.srt.runtime_context import get_context
+
+        hidden = 4096
+        config = PretrainedConfig(
+            n_routed_experts=EXPERTS, hidden_size=hidden, topk_method="noaux_tc"
+        )
+        _, bias = self._logits(2, seed=3000)
+        with get_context().override_server_args(model_path="dummy"):
+            with self.dev, set_default_torch_dtype(torch.bfloat16):
+                gate = MoEGate(config, quant_config=None, is_deepseek_v4=True)
+            gate.weight.data.normal_(std=0.02, generator=self._gen(3001))
+            topk = TopK(
+                top_k=TOPK,
+                layer_id=3,
+                renormalize=True,
+                scoring_func="sqrtsoftplus",
+                correction_bias=bias,
+                routed_scaling_factor=RSF,
+                output_format=TopKOutputFormat.STANDARD,
+                allow_routed_experts_capture=False,
+                shared_experts=SharedExpertsConfig(),
+            )
+            moe = SimpleNamespace(
+                gate=gate,
+                topk=topk,
+                is_hash=False,
+                num_fused_shared_experts=0,
+                experts=SimpleNamespace(num_experts=EXPERTS),
+            )
+            for m in (4, 60, 100):
+                with self.subTest(m=m):
+                    x = torch.randn(
+                        m, hidden, device=self.dev, generator=self._gen(3002 + m)
+                    ).bfloat16()
+                    route = dsv4_mega_route(moe, x, None, quantize=False)
+                    self.assertIsNotNone(route)
+                    self.assertTrue(torch.equal(route.router_logits, gate(x)))
+                    w_ref, ids_ref, _ = self._stock_routed(
+                        route.router_logits, bias, None, None, None
+                    )
+                    self.assertTrue(torch.equal(route.topk_ids, ids_ref))
+                    self.assertTrue(torch.equal(route.topk_weights, w_ref))
+
 
 if __name__ == "__main__":
     unittest.main()

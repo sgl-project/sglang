@@ -15,10 +15,10 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.moe.rocm_dsv4_mega_route import (
-    DSV4_GATE_PARTIALS_MAX_TOKENS,
     DSV4_NUM_ROUTED_EXPERTS,
     dsv4_mega_hash_route_quant,
     dsv4_mega_route_quant,
+    gate_partials_supported,
 )
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import (
@@ -207,7 +207,9 @@ def _use_gate_partials(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
     # The split-K gate pays off only for small batches; the stock gate keeps
     # deterministic inference on its fp32 GEMM.
     return (
-        hidden_states.shape[0] <= DSV4_GATE_PARTIALS_MAX_TOKENS
+        gate_partials_supported(
+            num_tokens=hidden_states.shape[0], hidden=hidden_states.shape[1]
+        )
         and hidden_states.shape[0] > moe.gate.tiny_router_gemm_max_tokens
         and hidden_states.is_contiguous()
         and moe.gate.weight.is_contiguous()
