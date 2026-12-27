@@ -213,19 +213,21 @@ pub(super) fn has_negative_zero(value: &Value) -> bool {
     }
 }
 
-/// Decline when normalized `messages` or `tools` contain `-0` or an `f64`
-/// outside `i64::MIN..=u64::MAX` (`serde_json` coerces >64-bit JSON integers to
-/// floats, while Python keeps exact `int`). Run after message normalization and
-/// continuation splitting so ignored fields never trigger false declines.
-pub(super) fn decline_unrepresentable_numbers(
-    messages: &[Value],
-    tools: Option<&[Value]>,
-) -> Result<(), RenderError> {
-    if messages
+/// Whether messages or tools contain `-0` or `>64-bit` JSON numbers that
+/// `serde_json` cannot match with Python.
+pub(super) fn has_unrepresentable_raw_numbers(messages: &[Value], tools: Option<&[Value]>) -> bool {
+    messages
         .iter()
         .chain(tools.into_iter().flatten())
         .any(has_negative_zero_or_huge_int_float)
-    {
+}
+
+/// Decline when raw numbers or parsed tool-argument `-0` values cannot match Python.
+pub(super) fn decline_unrepresentable_numbers(
+    had_raw: bool,
+    messages: &[Value],
+) -> Result<(), RenderError> {
+    if had_raw || messages.iter().any(has_negative_zero) {
         return Err(RenderError::Declined("-0 or >64-bit integer".into()));
     }
     Ok(())
@@ -358,6 +360,47 @@ impl OAIChatLikeRequest for BorrowedTemplateRequest<'_> {
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
         Some(self.args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::{has_negative_zero, has_negative_zero_or_huge_int_float};
+
+    #[test]
+    fn huge_int_float_guard_catches_out_of_64bit_range_without_rejecting_normal_floats() {
+        for declined in [
+            "-0",
+            "-0.0",
+            r#"{"default": 18446744073709551616}"#,
+            r#"{"default": -9223372036854775809}"#,
+            "-9223372036854775808.0",
+            "18446744073709551615.0",
+            "1e20",
+        ] {
+            let value: Value = serde_json::from_str(declined).unwrap();
+            assert!(
+                has_negative_zero_or_huge_int_float(&value),
+                "expected decline for {declined}"
+            );
+        }
+        for accepted in [
+            "0",
+            "0.0",
+            "1e-06",
+            "1e+16",
+            "-9223372036854775808",
+            "18446744073709551615",
+        ] {
+            let value: Value = serde_json::from_str(accepted).unwrap();
+            assert!(
+                !has_negative_zero_or_huge_int_float(&value),
+                "expected accept for {accepted}"
+            );
+            assert!(!has_negative_zero(&value));
+        }
     }
 }
 

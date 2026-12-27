@@ -888,16 +888,6 @@ async def health_generate(request: Request) -> Response:
     return Response(status_code=503)
 
 
-@app.get("/get_model_info")
-async def get_model_info():
-    """Get the model information (deprecated - use /model_info instead)."""
-    logger.warning(
-        "Endpoint '/get_model_info' is deprecated and will be removed in a future version. "
-        "Please use '/model_info' instead."
-    )
-    return await model_info()
-
-
 @app.get("/model_info")
 async def model_info():
     """Get the model information."""
@@ -928,16 +918,6 @@ async def model_info():
         ),
     }
     return msgspec_to_builtins(result)
-
-
-@app.get("/get_server_info")
-async def get_server_info(request: Request):
-    """Get the server information (deprecated - use /server_info instead)."""
-    logger.warning(
-        "Endpoint '/get_server_info' is deprecated and will be removed in a future version. "
-        "Please use '/server_info' instead."
-    )
-    return await server_info(request)
 
 
 @app.get("/server_info")
@@ -1450,16 +1430,6 @@ async def send_weights_to_remote_instance(
         return ORJSONResponse(content, status_code=200)
     else:
         return ORJSONResponse(content, status_code=HTTPStatus.BAD_REQUEST)
-
-
-@app.get("/get_remote_instance_transfer_engine_info")
-async def get_remote_instance_transfer_engine_info(rank: int = None):
-    """Get the server information (deprecated - use /remote_instance_transfer_engine_info instead)."""
-    logger.warning(
-        "Endpoint '/get_remote_instance_transfer_engine_info' is deprecated and will be removed in a future version. "
-        "Please use '/remote_instance_transfer_engine_info' instead."
-    )
-    return await remote_instance_transfer_engine_info(rank=rank)
 
 
 @app.get("/remote_instance_transfer_engine_info")

@@ -233,12 +233,14 @@ class Memory(msgspec.Struct):
                 "'unified': keys carry topology-free grid coordinates (a "
                 "namespace digest plus absolute layer and head-group indices), "
                 "so any topology whose shards tile the same grid shares one "
-                "cache. Implies --hicache-mem-layout page_unified and "
-                "--hicache-io-backend kernel. For dense MHA/MLA, the file and "
-                "mooncake backends store one object per head/layer chunk. "
+                "cache. HiCache uses page_unified and kernel I/O. For dense "
+                "MHA/MLA, the file and Mooncake backends store one object per "
+                "head/layer chunk. "
                 "Ordinary DSA KV + indexer and DeepSeek V4/V4.1 native pools "
                 "require the file backend and store complete pages per global "
-                "owner layer. These pools require CP=1, DCP=1 and no draft sidecars."
+                "owner layer. These pools require CP=1, DCP=1 and no draft sidecars. "
+                "The Mooncake and Mori direct linkers support dense MHA/MLA. "
+                "Only Mooncake supports multiple MHA head groups per rank."
             ),
             choices=["rank-suffix", "unified"],
         ),

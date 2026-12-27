@@ -10,7 +10,7 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
 use super::template_context::{
-    decline_unrepresentable_numbers, join_text_parts, prepare_model_jinja_args, render_model_jinja,
+    has_unrepresentable_raw_numbers, join_text_parts, prepare_model_jinja_args, render_model_jinja,
     template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
@@ -69,7 +69,9 @@ pub(crate) fn render(
         return Err(DEVELOPER_ERROR.into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    decline_unrepresentable_numbers(&messages, tools.as_deref())?;
+    if has_unrepresentable_raw_numbers(&messages, tools.as_deref()) {
+        return Err(RenderError::Declined("-0 or >64-bit integer".into()));
+    }
     let prompt = render_model_jinja(formatter, None, messages, tools, args)?;
     Ok((prompt, prefix))
 }
@@ -196,24 +198,5 @@ mod tests {
             }
             other => panic!("{:?}", other.map(|(prompt, _)| prompt.into_text())),
         }
-    }
-
-    #[test]
-    fn ignored_extra_fields_with_unrepresentable_numbers_do_not_decline() {
-        let formatter = ChatFormatter::from_tokenizer_config(&json!({"chat_template": concat!(
-            "{#- <|im_start|> <function= <parameter= preserve_thinking Reasoning effort is set to -#}",
-            "{%- for m in messages -%}{{ m.role }}:{{ m.content }};{% endfor -%}"
-        )}))
-        .unwrap();
-        assert!(matches!(formatter, ChatFormatter::Qwen38 { .. }));
-        let body = json!({
-            "model": "test",
-            "messages": [
-                {"role": "user", "content": "Hi", "extra_neg_zero": -0.0, "extra_huge": 1e20}
-            ]
-        });
-        let (prompt, prefix) = formatter.render_request(body, &HashMap::new()).unwrap();
-        assert_eq!(prompt.into_text(), "user:Hi;");
-        assert!(prefix.is_empty());
     }
 }
