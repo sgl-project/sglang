@@ -172,8 +172,8 @@ def _check_page_size_1_graph_compat(*, use_mla: bool, graphs_disabled: bool) -> 
     if not use_mla and not graphs_disabled:
         raise ValueError(
             "page_size 1 on the intel_xpu attention backend requires CUDA graph "
-            "disabled (it is off by default on XPU): the page_size 1 kernel path "
-            "cannot be captured."
+            "disabled; pass --disable-decode-cuda-graph and disable prefill graph "
+            "if enabled. The page_size 1 kernel path cannot be captured."
         )
 
 
@@ -435,7 +435,7 @@ class XPUAttentionBackend(AttentionBackend):
             self.use_mla or self._tree_expand_width <= TREE_EXPAND_MAX_DRAFT_TOKENS
         )
         self._tree_sliding_windows = tuple(
-            sorted({window for _, window in self._decode_layer_shapes if window >= 0})
+            sorted({shape[1] for shape in self._decode_layer_shapes if shape[1] >= 0})
         )
         self._tree_expand_scratch_width, self._tree_expand_scratch_page = (
             _tree_expand_scratch_layout(
@@ -491,13 +491,13 @@ class XPUAttentionBackend(AttentionBackend):
 
             # Encoder-decoder cross-/self-attention below uses a dynamic-shape
             # varlen KV gather (page_size=1 semantics) that cannot be captured.
-            # XPU disables CUDA graph by default, so this holds; the guard fails
-            # loudly if a future XPU graph path is force-enabled instead of
-            # silently mis-indexing through the paged graph-metadata path.
+            # The guard fails loudly if a graph is explicitly enabled instead
+            # of silently mis-indexing through the paged graph-metadata path.
             assert cuda_graph_fully_disabled(), (
                 "Encoder-decoder models (e.g. Whisper) on the intel_xpu attention "
-                "backend require CUDA graph disabled (off by default on XPU); the "
-                "graph decode path cannot run the varlen KV gather."
+                "backend require CUDA graph disabled; pass "
+                "--disable-decode-cuda-graph and disable prefill graph if enabled. "
+                "The graph decode path cannot run the varlen KV gather."
             )
         if self.page_size == 1:
             from sglang.srt.model_executor.cuda_graph_config import (
@@ -591,8 +591,8 @@ class XPUAttentionBackend(AttentionBackend):
 
         if not cuda_graph_fully_disabled():
             raise ValueError(
-                "DCP on intel_xpu requires CUDA graph disabled (it is off by "
-                "default on XPU)."
+                "DCP on intel_xpu requires CUDA graph disabled; pass "
+                "--disable-decode-cuda-graph and disable prefill graph if enabled."
             )
 
     def _set_kv_buffer_mha(

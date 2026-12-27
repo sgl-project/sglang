@@ -91,6 +91,46 @@ def _produce_pooled_tensor(proxy_queue, consumer_done, result_queue):
     result_queue.put(("ok", None))
 
 
+def _produce_two_pooled_tensors(proxy_queue, consumer_done, result_queue):
+    """Wrap two tensors in a spawned producer pool so the consumer opens IPC cross-process."""
+    pool = first = second = p1 = p2 = None
+    try:
+        torch.cuda.set_device(0)
+        pool = MmItemMemoryPool(
+            memory_size=1 << 20,
+            recycle_interval=0.01,
+            base_gpu_id=0,
+            consumer_count=1,
+        )
+        first = torch.arange(64, dtype=torch.float32, device="cuda").reshape(8, 8)
+        second = (first + 100).contiguous()
+        p1 = pool.wrap_tensor(first, use_pool_handle_cache=True)
+        p2 = pool.wrap_tensor(second, use_pool_handle_cache=True)
+        if p1 is None or p2 is None:
+            raise RuntimeError("test tensors did not fit in the CUDA IPC pool")
+        proxy_queue.put((p1, first.cpu().tolist(), p2, second.cpu().tolist()))
+        if not consumer_done.wait(timeout=60):
+            raise TimeoutError("consumer did not release the CUDA IPC tensors")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if pool.active_lease_count == 0:
+                break
+            time.sleep(0.01)
+        else:
+            raise TimeoutError("pool did not observe both consumer acks")
+    except Exception as exc:  # pragma: no cover - returned to the parent
+        result_queue.put(("error", repr(exc)))
+        return
+    finally:
+        del p1, p2, first, second
+        if pool is not None:
+            pool.shutdown()
+            del pool
+        gc.collect()
+        torch.cuda.ipc_collect()
+    result_queue.put(("ok", None))
+
+
 def _produce_pooled_uint8_patches(proxy_queue, consumer_done, result_queue, count=1):
     """Wrap ``count`` real uint8 packed pixel tensors in a spawned CUDA IPC pool."""
     pool = sources = proxies = None
@@ -457,6 +497,116 @@ class TestCudaIpcTransport(CustomTestCase):
                     producer.terminate()
                     producer.join(timeout=10)
             self.assertEqual(producer.exitcode, 0)
+
+    def _run_with_spawned_producer(self, target, consumer_fn):
+        ctx = mp.get_context("spawn")
+        proxy_queue = ctx.Queue()
+        producer_results = ctx.Queue()
+        consumer_done = ctx.Event()
+        producer = ctx.Process(
+            target=target,
+            args=(proxy_queue, consumer_done, producer_results),
+        )
+        producer.start()
+        payload_item = None
+        producer_result = None
+        try:
+            try:
+                payload_item = proxy_queue.get(timeout=60)
+            except queue.Empty:
+                producer_result = producer_results.get(timeout=5)
+                _status, payload = producer_result
+                self.fail(
+                    f"CUDA IPC producer failed before sending its proxy: {payload}"
+                )
+            consumer_fn(payload_item)
+        finally:
+            del payload_item
+            _pool_handle_cache_clear()
+            gc.collect()
+            torch.cuda.ipc_collect()
+            consumer_done.set()
+            producer.join(timeout=60)
+            try:
+                if producer_result is None:
+                    producer_result = producer_results.get(timeout=5)
+                status, payload = producer_result
+                self.assertEqual(status, "ok", payload)
+            finally:
+                if producer.is_alive():
+                    producer.terminate()
+                    producer.join(timeout=10)
+            self.assertEqual(producer.exitcode, 0)
+
+    def test_pooled_tensor_stages_to_pinned_host_and_releases_lease(self):
+        def consume(payload_item):
+            proxy, expected = payload_item
+            view = proxy.mapped_view(0)
+            self.assertTrue(view.is_cuda)
+            self.assertEqual(view.cpu().tolist(), expected)
+            self.assertEqual(proxy.data_nbytes, view.numel() * view.element_size())
+
+            staged = proxy.reconstruct_on_target_device(0, to_host=True)
+            torch.cuda.synchronize()
+            self.assertEqual(staged.device.type, "cpu")
+            self.assertTrue(staged.is_pinned())
+            self.assertEqual(staged.tolist(), expected)
+            self.assertTrue(proxy._consumer_acknowledged)
+
+        self._run_with_spawned_producer(_produce_pooled_tensor, consume)
+
+    def test_receive_budget_stages_cuda_ipc_overflow_to_pinned_host(self):
+        from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
+
+        def consume(payload_item):
+            first_proxy, first_expected, second_proxy, second_expected = payload_item
+            # Budget fits one tensor on GPU; the second overflows to pinned host.
+            budget = ReceiveFeatureBudget(
+                device_index=0, gpu_budget_bytes=first_proxy.data_nbytes
+            )
+            first_out = MultimodalProcessorOutput(
+                input_ids=[1],
+                mm_items=[
+                    MultimodalDataItem(
+                        modality=Modality.IMAGE,
+                        hash=101,
+                        pad_value=101,
+                        feature=first_proxy,
+                    )
+                ],
+            )
+            second_out = MultimodalProcessorOutput(
+                input_ids=[2],
+                mm_items=[
+                    MultimodalDataItem(
+                        modality=Modality.IMAGE,
+                        hash=102,
+                        pad_value=102,
+                        feature=second_proxy,
+                    )
+                ],
+            )
+
+            first_inputs = budget.materialize(
+                first_out, requires_mm_token_modalities=False
+            )
+            first_feat = first_inputs.mm_items[0].feature
+            self.assertTrue(first_feat.is_cuda)
+            self.assertEqual(first_feat.cpu().tolist(), first_expected)
+            gpu_bytes_after_first = budget.live_gpu_bytes
+            self.assertGreaterEqual(gpu_bytes_after_first, first_proxy.data_nbytes)
+
+            second_inputs = budget.materialize(
+                second_out, requires_mm_token_modalities=False
+            )
+            staged = second_inputs.mm_items[0].feature
+            self.assertEqual(staged.device.type, "cpu")
+            self.assertTrue(staged.is_pinned())
+            self.assertEqual(staged.tolist(), second_expected)
+            self.assertEqual(budget.live_gpu_bytes, gpu_bytes_after_first)
+            torch.cuda.synchronize()
+
+        self._run_with_spawned_producer(_produce_two_pooled_tensors, consume)
 
     @staticmethod
     def _make_packed_spec():

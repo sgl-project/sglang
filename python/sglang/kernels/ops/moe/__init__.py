@@ -50,6 +50,18 @@ for _op in ("moe.moe_align_block_size", "moe.moe_align_single_cta"):
     register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="moe_align")
 del _op
 register_op(
+    "moe.moe_align_block_size",
+    KernelBackend.TORCH,
+    frozenset({CapabilityRequirement.MLU}),
+    target="sglang.kernels.ops.moe.moe_align_mlu:moe_align_block_size_mlu",
+)
+register_op(
+    "moe.simulate_round_robin_routing",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    module="round_robin_mlu",
+)
+register_op(
     "moe.topk_softmax",
     KernelBackend.AOT,
     spec.HIP_ONLY,
