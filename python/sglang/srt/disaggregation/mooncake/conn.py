@@ -3390,6 +3390,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_tp_rank_in_group = dst_tp_rank % dst_attn_tp_size
 
         copies = []
+        ranges_by_geometry: dict[tuple, np.ndarray] = {}
         pairs = build_transfer_entry_pairs(
             src_layer_ids or [],
             dst_layer_ids or [],
@@ -3414,28 +3415,42 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 and i < len(src_state_slice_outer_counts)
                 else 1
             )
-            src_slot = src_item_len * int(prefill_mamba_index[0])
-            dst_slot = dst_item_len * int(dst_mamba_index[0])
-            blocks = compute_mamba_state_slice_byte_blocks(
-                src_item_len=src_item_len,
-                dst_item_len=dst_item_len,
-                src_dim=src_dim,
-                dst_dim=dst_dim,
-                outer_count=outer_count,
-                src_attn_tp_size=self.state_tp_size,
-                dst_attn_tp_size=dst_attn_tp_size,
-                dst_tp_rank_in_group=dst_tp_rank_in_group,
-                local_tp_rank_in_group=local_tp_rank_in_group,
-                conv_shard_groups=conv_shard_groups,
+            # Slot indices and TP ranks are fixed for this send. Layers with
+            # identical state geometry differ only in their registered buffers.
+            geometry = (
+                src_item_len,
+                dst_item_len,
+                src_dim,
+                dst_dim,
+                outer_count,
+                None if conv_shard_groups is None else tuple(conv_shard_groups),
             )
+            ranges = ranges_by_geometry.get(geometry)
+            if ranges is None:
+                src_slot = src_item_len * int(prefill_mamba_index[0])
+                dst_slot = dst_item_len * int(dst_mamba_index[0])
+                blocks = compute_mamba_state_slice_byte_blocks(
+                    src_item_len=src_item_len,
+                    dst_item_len=dst_item_len,
+                    src_dim=src_dim,
+                    dst_dim=dst_dim,
+                    outer_count=outer_count,
+                    src_attn_tp_size=self.state_tp_size,
+                    dst_attn_tp_size=dst_attn_tp_size,
+                    dst_tp_rank_in_group=dst_tp_rank_in_group,
+                    local_tp_rank_in_group=local_tp_rank_in_group,
+                    conv_shard_groups=conv_shard_groups,
+                )
+                ranges = copy_ranges(
+                    (src_slot + src_offset, dst_slot + dst_offset, length)
+                    for src_offset, dst_offset, length in blocks
+                )
+                ranges_by_geometry[geometry] = ranges
             copies.append(
                 Copy(
                     src=src_keys[i],
                     dst=dst_keys[j],
-                    ranges=copy_ranges(
-                        (src_slot + src_offset, dst_slot + dst_offset, length)
-                        for src_offset, dst_offset, length in blocks
-                    ),
+                    ranges=ranges,
                 )
             )
 
