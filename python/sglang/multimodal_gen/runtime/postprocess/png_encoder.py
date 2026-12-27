@@ -69,40 +69,276 @@ def _stored_blocks(payload: bytes, size: int) -> tuple[tuple[bytes, int], ...]:
     return ()
 
 
-def _parallel_stored_payload(frame: np.ndarray, rows: np.ndarray, blocks, count: int):
-    height = len(rows)
+def _write_png_stored_header(
+    buf: bytearray,
+    mv: memoryview,
+    width: int,
+    height: int,
+    channels: int,
+    idat_len: int,
+) -> None:
+    mv[:8] = _PNG_SIGNATURE
+    struct.pack_into(
+        ">I4sIIBBBBB",
+        buf,
+        8,
+        13,
+        b"IHDR",
+        width,
+        height,
+        8,
+        _PNG_COLOR_TYPES[channels],
+        0,
+        0,
+        0,
+    )
+    struct.pack_into(">I", buf, 29, zlib.crc32(mv[12:29]))
+    struct.pack_into(">I4sBB", buf, 33, idat_len, b"IDAT", 0x78, 0x01)
 
-    def pack(index):
-        start, stop = index * height // count, (index + 1) * height // count
-        strip = rows[start:stop]
-        strip[:, 0] = 0
-        strip[:, 1:] = frame[start:stop].reshape(len(strip), -1)
-        return zlib.adler32(strip), strip.nbytes
 
-    adler = 1
-    for checksum, length in png_encoder_executor().map(pack, range(count)):
-        adler = _adler32_combine(adler1=adler, adler2=checksum, len2=length)
+def _encode_png_stored_wide(
+    src: np.ndarray, width: int, height: int, channels: int
+) -> bytes:
+    """Fallback for ultra-wide rows (>65535 bytes/row) using a single-row buffer."""
+    row_bytes = 1 + width * channels
+    raw_len = height * row_bytes
+    n_blocks = (raw_len + 65534) // 65535
+    idat_len = 2 + raw_len + 5 * n_blocks + 4
+    buf = bytearray(8 + 25 + 12 + idat_len + 12)
+    mv = memoryview(buf)
+    row_buf = np.empty(row_bytes, dtype=np.uint8)
+    row_buf[0] = 0
+    row_mv = memoryview(row_buf)
+    try:
+        _write_png_stored_header(buf, mv, width, height, channels, idat_len)
+        pos = 43
+        adler = 1
+        written = 0
+        rem_in_block = 0
+        for r in range(height):
+            row_buf[1:] = src[r]
+            adler = zlib.adler32(row_mv, adler)
+            off = 0
+            while off < row_bytes:
+                if rem_in_block == 0:
+                    cnt = min(65535, raw_len - written)
+                    struct.pack_into(
+                        "<BHH",
+                        buf,
+                        pos,
+                        int(written + cnt == raw_len),
+                        cnt,
+                        cnt ^ 0xFFFF,
+                    )
+                    pos += 5
+                    rem_in_block = cnt
+                take = min(rem_in_block, row_bytes - off)
+                mv[pos : pos + take] = row_mv[off : off + take]
+                pos += take
+                off += take
+                written += take
+                rem_in_block -= take
+
+        struct.pack_into(">I", buf, pos, adler)
+        struct.pack_into(
+            ">II4sI",
+            buf,
+            pos + 4,
+            zlib.crc32(mv[37 : pos + 4]),
+            0,
+            b"IEND",
+            zlib.crc32(b"IEND"),
+        )
+    finally:
+        row_mv.release()
+        mv.release()
+    return bytes(buf)
+
+
+def _encode_png_stored_single(
+    frame: np.ndarray, width: int, height: int, channels: int
+) -> bytes:
+    """Write a stored PNG directly into a single pre-sized buffer."""
+    row_data_bytes = width * channels
+    row_bytes = 1 + row_data_bytes
+    if frame.ndim == 2:
+        src = frame if frame.flags.c_contiguous else np.ascontiguousarray(frame)
+    elif frame.flags.c_contiguous:
+        src = frame.reshape(height, row_data_bytes)
+    else:
+        src = np.ascontiguousarray(frame).reshape(height, row_data_bytes)
+
+    if row_bytes > 65535:
+        return _encode_png_stored_wide(src, width, height, channels)
+
+    rows_per_block = 65535 // row_bytes
+    n_full, rem_rows = divmod(height, rows_per_block)
+    n_blocks = n_full + (1 if rem_rows else 0)
+    raw_len = height * row_bytes
+    idat_len = 2 + raw_len + 5 * n_blocks + 4
+    buf = bytearray(8 + 25 + 12 + idat_len + 12)
+    mv = memoryview(buf)
+    try:
+        _write_png_stored_header(buf, mv, width, height, channels, idat_len)
+        pos = 43
+        adler = 1
+        if n_full:
+            block_payload = rows_per_block * row_bytes
+            block_stride = 5 + block_payload
+            blocks = np.frombuffer(
+                buf, dtype=np.uint8, count=n_full * block_stride, offset=pos
+            ).reshape(n_full, block_stride)
+            hdr = np.frombuffer(
+                struct.pack("<BHH", 0, block_payload, block_payload ^ 0xFFFF),
+                dtype=np.uint8,
+            )
+            blocks[:, :5] = hdr
+            if rem_rows == 0:
+                blocks[-1, 0] = 1
+            payload_3d = blocks[:, 5:].reshape(n_full, rows_per_block, row_bytes)
+            payload_3d[:, :, 0] = 0
+            payload_3d[:, :, 1:] = src[: n_full * rows_per_block].reshape(
+                n_full, rows_per_block, row_data_bytes
+            )
+            for i in range(n_full):
+                b0 = pos + i * block_stride + 5
+                adler = zlib.adler32(mv[b0 : b0 + block_payload], adler)
+            pos += n_full * block_stride
+
+        if rem_rows:
+            rem_payload = rem_rows * row_bytes
+            struct.pack_into("<BHH", buf, pos, 1, rem_payload, rem_payload ^ 0xFFFF)
+            rem_2d = np.frombuffer(
+                buf, dtype=np.uint8, count=rem_payload, offset=pos + 5
+            ).reshape(rem_rows, row_bytes)
+            rem_2d[:, 0] = 0
+            rem_2d[:, 1:] = src[n_full * rows_per_block :]
+            adler = zlib.adler32(mv[pos + 5 : pos + 5 + rem_payload], adler)
+            pos += 5 + rem_payload
+
+        struct.pack_into(">I", buf, pos, adler)
+        struct.pack_into(
+            ">II4sI",
+            buf,
+            pos + 4,
+            zlib.crc32(mv[37 : pos + 4]),
+            0,
+            b"IEND",
+            zlib.crc32(b"IEND"),
+        )
+    finally:
+        mv.release()
+    return bytes(buf)
+
+
+def _encode_png_stored_parallel(
+    frame: np.ndarray,
+    width: int,
+    height: int,
+    channels: int,
+    blocks: tuple[tuple[bytes, int], ...],
+    count: int,
+) -> bytes:
+    """Pack rows, Adler-32, and IDAT CRC-32 in one parallel pass and join PNG once."""
+    row_bytes = 1 + width * channels
+    raw_len = height * row_bytes
+    rows = np.empty((height, row_bytes), np.uint8)
+    n_blocks = len(blocks)
+    workers = min(count, n_blocks)
+
+    # Assign strictly disjoint interior rows to each worker; fill the <= (workers - 1)
+    # rows straddling block boundaries up front so workers never write overlapping rows.
+    ranges: list[tuple[int, int, int, int, int, int]] = []
+    prev_stop = 0
+    for i in range(workers):
+        b0 = i * n_blocks // workers
+        b1 = (i + 1) * n_blocks // workers
+        raw0 = 0 if b0 == 0 else blocks[b0 - 1][1]
+        raw1 = blocks[b1 - 1][1]
+        r_start = (raw0 + row_bytes - 1) // row_bytes
+        r_stop = raw1 // row_bytes
+        if r_start < r_stop:
+            if prev_stop < r_start:
+                rows[prev_stop:r_start, 0] = 0
+                rows[prev_stop:r_start, 1:] = frame[prev_stop:r_start].reshape(
+                    r_start - prev_stop, -1
+                )
+            prev_stop = r_stop
+            ranges.append((b0, b1, raw0, raw1, r_start, r_stop))
+        else:
+            ranges.append((b0, b1, raw0, raw1, 0, 0))
+    if prev_stop < height:
+        rows[prev_stop:height, 0] = 0
+        rows[prev_stop:height, 1:] = frame[prev_stop:height].reshape(
+            height - prev_stop, -1
+        )
 
     raw = memoryview(rows).cast("B")
-    parts = [b"\x78\x01"]
-    start = 0
-    for header, end in blocks:
-        parts.extend((header, raw[start:end]))
-        start = end
-    parts.append(struct.pack(">I", adler))
-    return b"".join(parts)
+    try:
+
+        def pack_and_hash(index: int) -> tuple[int, int, int, int]:
+            b0, b1, raw0, raw1, r_start, r_stop = ranges[index]
+            if r_start < r_stop:
+                strip = rows[r_start:r_stop]
+                strip[:, 0] = 0
+                strip[:, 1:] = frame[r_start:r_stop].reshape(r_stop - r_start, -1)
+            chunk_adler = zlib.adler32(raw[raw0:raw1])
+            chunk_crc = 0
+            cur = raw0
+            for block_hdr, end in blocks[b0:b1]:
+                chunk_crc = zlib.crc32(block_hdr, chunk_crc)
+                chunk_crc = zlib.crc32(raw[cur:end], chunk_crc)
+                cur = end
+            return (
+                chunk_adler,
+                raw1 - raw0,
+                chunk_crc,
+                (raw1 - raw0) + 5 * (b1 - b0),
+            )
+
+        adler = 1
+        crc = zlib.crc32(b"IDAT\x78\x01")
+        for s_adler, s_raw_len, s_crc, s_out_len in png_encoder_executor().map(
+            pack_and_hash, range(workers)
+        ):
+            adler = _adler32_combine(adler1=adler, adler2=s_adler, len2=s_raw_len)
+            crc = _crc32_combine(crc1=crc, crc2=s_crc, len2=s_out_len)
+
+        adler_bytes = struct.pack(">I", adler)
+        crc = zlib.crc32(adler_bytes, crc)
+        idat_len = 2 + raw_len + 5 * n_blocks + 4
+        header = struct.pack(
+            ">IIBBBBB", width, height, 8, _PNG_COLOR_TYPES[channels], 0, 0, 0
+        )
+        parts: list[bytes | memoryview] = [
+            _PNG_SIGNATURE,
+            _png_chunk(b"IHDR", header),
+            struct.pack(">I4sBB", idat_len, b"IDAT", 0x78, 0x01),
+        ]
+        start = 0
+        for block_hdr, end in blocks:
+            parts.append(block_hdr)
+            parts.append(raw[start:end])
+            start = end
+        parts.append(adler_bytes)
+        parts.append(struct.pack(">I", crc))
+        parts.append(_png_chunk(b"IEND", b""))
+        return b"".join(parts)
+    finally:
+        raw.release()
 
 
 def _encode_png_stored(frame: np.ndarray) -> bytes:
-    """an 8-bit PNG of frame with unfiltered rows in stored (uncompressed) deflate blocks
+    """An 8-bit PNG of frame with unfiltered rows in stored (uncompressed) deflate blocks.
 
     PIL still filters every row at compress_level 0, which cannot shrink stored
-    blocks; skipping the filter writes the same pixels over ten times faster
+    blocks; skipping the filter and avoiding full-frame intermediate payload copies
+    writes the same pixels faster with lower peak memory.
     """
     height, width = frame.shape[:2]
     channels = 1 if frame.ndim == 2 else frame.shape[2]
+    raw_len = height * (1 + width * channels)
     global _stored_layout
-    rows = np.empty((height, 1 + width * channels), np.uint8)
     workers = 1
     if (
         16 << 20 <= frame.nbytes <= 64 << 20
@@ -110,28 +346,32 @@ def _encode_png_stored(frame: np.ndarray) -> bytes:
     ):
         workers = min(8, parallel_png_strip_count(frame))
     size, blocks = _stored_layout
-    if workers > 1 and size == rows.nbytes and blocks:
-        payload = _parallel_stored_payload(frame, rows, blocks, workers)
-    else:
+    if workers > 1 and size == raw_len and blocks:
+        return _encode_png_stored_parallel(
+            frame, width, height, channels, blocks, workers
+        )
+    if workers > 1 and size != raw_len:
+        rows = np.empty((height, 1 + width * channels), np.uint8)
         rows[:, 0] = 0
         rows[:, 1:] = frame.reshape(height, width * channels)
         payload = zlib.compress(rows, 0)
-        if workers > 1 and size != rows.nbytes:
-            _stored_layout = (rows.nbytes, _stored_blocks(payload, rows.nbytes))
-    crc = zlib.crc32(payload, zlib.crc32(b"IDAT"))
-    header = struct.pack(
-        ">IIBBBBB", width, height, 8, _PNG_COLOR_TYPES[channels], 0, 0, 0
-    )
-    return b"".join(
-        (
-            b"\x89PNG\r\n\x1a\n",
-            _png_chunk(b"IHDR", header),
-            struct.pack(">I4s", len(payload), b"IDAT"),
-            payload,
-            struct.pack(">I", crc),
-            _png_chunk(b"IEND", b""),
+        del rows
+        _stored_layout = (raw_len, _stored_blocks(payload, raw_len))
+        crc = zlib.crc32(payload, zlib.crc32(b"IDAT"))
+        header = struct.pack(
+            ">IIBBBBB", width, height, 8, _PNG_COLOR_TYPES[channels], 0, 0, 0
         )
-    )
+        return b"".join(
+            (
+                _PNG_SIGNATURE,
+                _png_chunk(b"IHDR", header),
+                struct.pack(">I4s", len(payload), b"IDAT"),
+                payload,
+                struct.pack(">I", crc),
+                _png_chunk(b"IEND", b""),
+            )
+        )
+    return _encode_png_stored_single(frame, width, height, channels)
 
 
 def encode_png(frame: np.ndarray, output_compression: int | None) -> bytes:
@@ -282,6 +522,49 @@ def _adler32_combine(*, adler1: int, adler2: int, len2: int) -> int:
     sum1 = (sum1 + (adler2 & 0xFFFF) + _ADLER_BASE - 1) % _ADLER_BASE
     sum2 = (sum2 + (adler1 >> 16) + (adler2 >> 16) + _ADLER_BASE - rem) % _ADLER_BASE
     return sum2 << 16 | sum1
+
+
+def _gf2_matrix_times(mat: list[int], vec: int) -> int:
+    acc = 0
+    idx = 0
+    while vec:
+        if vec & 1:
+            acc ^= mat[idx]
+        vec >>= 1
+        idx += 1
+    return acc
+
+
+def _gf2_matrix_square(square: list[int], mat: list[int]) -> None:
+    for i in range(32):
+        square[i] = _gf2_matrix_times(mat, mat[i])
+
+
+def _crc32_combine(*, crc1: int, crc2: int, len2: int) -> int:
+    # Port of zlib's crc32_combine, which Python's zlib module does not expose.
+    if len2 <= 0:
+        return crc1 & 0xFFFFFFFF
+    odd = [0] * 32
+    even = [0] * 32
+    odd[0] = 0xEDB88320
+    row = 1
+    for i in range(1, 32):
+        odd[i] = row
+        row <<= 1
+    _gf2_matrix_square(even, odd)
+    _gf2_matrix_square(odd, even)
+    while len2:
+        _gf2_matrix_square(even, odd)
+        if len2 & 1:
+            crc1 = _gf2_matrix_times(even, crc1)
+        len2 >>= 1
+        if len2 == 0:
+            break
+        _gf2_matrix_square(odd, even)
+        if len2 & 1:
+            crc1 = _gf2_matrix_times(odd, crc1)
+        len2 >>= 1
+    return (crc1 ^ crc2) & 0xFFFFFFFF
 
 
 def _ihdr(*, width: int, height: int, channels: int) -> bytes:
