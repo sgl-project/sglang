@@ -18,11 +18,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, List, Literal, Optional, Union, get_args, get_type_hints
 
+import msgspec
 import torch
 import torch.distributed as dist
 import zmq
 
-from sglang.srt.managers.io_struct import sock_recv, sock_send, wrap_as_pickle
 from sglang.srt.runtime_context import (
     get_parallel,
     get_server_args,
@@ -1376,7 +1376,7 @@ class _DumperHttpManager:
     # ------------------------------- public ---------------------------------
 
     def handle_request(self, *, method: str, body: dict[str, Any]) -> list[dict]:
-        return self._rpc_broadcast._handle_request_inner(method=method, body=body)
+        return self._rpc_broadcast.call(method=method, body=body)
 
     # ------------------------------- private ---------------------------------
 
@@ -1435,10 +1435,20 @@ def _make_http_handler(*, prefix: str, target):
 # -------------------------------------- zmq rpc ------------------------------------------
 
 
+class _DumperRequest(msgspec.Struct, forbid_unknown_fields=True):
+    method: Literal["get_state", "configure", "reset"]
+    body: dict[str, Any]
+
+
+class _DumperReply(msgspec.Struct, forbid_unknown_fields=True):
+    result: dict[str, Any]
+    error: Optional[str] = None
+
+
 def _create_zmq_rpc_broadcast(
     handler, timeout_seconds: int = 60
 ) -> Optional["_ZmqRpcBroadcast"]:
-    """A general-purpose minimal RPC to support broadcasting executions to multi processes"""
+    """Broadcast dumper control requests to all ranks."""
     rank = _get_rank()
     world_size = dist.get_world_size() if dist.is_initialized() else 1
 
@@ -1451,13 +1461,13 @@ def _create_zmq_rpc_broadcast(
     def serve_loop():
         while True:
             try:
-                req = sock_recv(sock)
-                result = getattr(handler, req["method"])(*req["args"], **req["kwargs"])
-                resp = {"result": result, "error": None}
+                req = msgspec.msgpack.decode(sock.recv(), type=_DumperRequest)
+                result = handler._handle_request_inner(method=req.method, body=req.body)
+                resp = _DumperReply(result)
             except Exception as e:
                 _log(f"[ZmqRpc] error inside handler: {e}")
-                resp = {"result": None, "error": str(e)}
-            sock_send(sock, wrap_as_pickle(resp))
+                resp = _DumperReply({}, error=str(e))
+            sock.send(msgspec.msgpack.encode(resp))
 
     thread = threading.Thread(target=serve_loop, daemon=True)
     thread.start()
@@ -1492,55 +1502,23 @@ class _ZmqRpcHandle:
         self._socket = socket
         self._debug_name = debug_name
 
-    def __getattr__(self, method_name: str):
-        def call(*args, **kwargs):
-            sock_send(
-                self._socket,
-                wrap_as_pickle(
-                    {
-                        "method": method_name,
-                        "args": args,
-                        "kwargs": kwargs,
-                    }
-                ),
-            )
-            response = sock_recv(self._socket)
-            if response["error"]:
-                raise RuntimeError(
-                    f"RPC error on {self._debug_name}: {response['error']}"
-                )
-            return response["result"]
-
-        return call
+    def call(self, payload: bytes) -> dict:
+        self._socket.send(payload)
+        response = msgspec.msgpack.decode(self._socket.recv(), type=_DumperReply)
+        if response.error is not None:
+            raise RuntimeError(f"RPC error on {self._debug_name}: {response.error}")
+        return response.result
 
 
-class _RpcBroadcastBase:
-    """Base for broadcasting method calls to dumper instance(s)."""
-
-    def __getattr__(self, method_name: str):
-        raise NotImplementedError
+class _ZmqRpcBroadcast:
+    """Return one response per rank, in rank order."""
 
     def __init__(self, handles: List[_ZmqRpcHandle]):
         self._handles = handles
 
-
-class _ZmqRpcBroadcast(_RpcBroadcastBase):
-    """Broadcasts method calls to all ZMQ RPC handles.
-
-    Returns a list of results, one per rank (ordered by rank).
-    """
-
-    def __init__(self, handles: List[_ZmqRpcHandle]):
-        self._handles = handles
-
-    def __getattr__(self, method_name: str):
-        def call(*args, **kwargs):
-            return [
-                getattr(handle, method_name)(*args, **kwargs)
-                for handle in self._handles
-            ]
-
-        return call
+    def call(self, *, method: str, body: dict) -> list[dict]:
+        payload = msgspec.msgpack.encode(_DumperRequest(method, body))
+        return [handle.call(payload) for handle in self._handles]
 
 
 # --------------------------------- copied code (avoid dependency) --------------------------------------

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import inspect
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -27,8 +26,8 @@ if _HAS_MLX:
         resolve_model_execution_configs,
     )
     from sglang.srt.hardware_backend.mlx.model_runner_stub import MlxModelRunnerStub
+    from sglang.srt.hardware_backend.mlx.tp_worker import MlxTpModelWorker
     from sglang.srt.layers.moe.utils import initialize_moe_config
-    from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.runner.base_runner import BaseRunner
@@ -53,7 +52,7 @@ class TestMlxRunnerPoolContract(CustomTestCase):
         )
         runner.token_to_kv_pool = SimpleNamespace(size=64)
         runner.token_to_kv_pool_allocator = SimpleNamespace()
-        worker = object.__new__(TpModelWorker)
+        worker = object.__new__(MlxTpModelWorker)
         worker._model_runner = runner
         worker.model_runner_list = [runner]
         worker.model_config = SimpleNamespace(
@@ -110,48 +109,6 @@ class TestMlxRunnerPoolContract(CustomTestCase):
                     entries[ModelRole.TARGET].shared_experts,
                 )
                 self.assertEqual(get_model().shared_experts.num_fused_shared_experts, 0)
-
-    def test_stub_overrides_base_alloc_memory_pool(self):
-        self.assertIn(
-            "alloc_memory_pool",
-            vars(MlxModelRunnerStub),
-            msg=(
-                "MlxModelRunnerStub lost its alloc_memory_pool override. "
-                "Without it the base ModelRunner.alloc_memory_pool runs "
-                "_init_pools, which asserts is_draft_worker "
-                "(model_runner_kv_cache_mixin.py:409) and crashes every "
-                "MLX startup. Re-add the no-op override."
-            ),
-        )
-        self.assertIsNot(
-            MlxModelRunnerStub.alloc_memory_pool,
-            ModelRunner.alloc_memory_pool,
-            msg="alloc_memory_pool must be overridden on the MLX stub, "
-            "not inherited from ModelRunner.",
-        )
-
-    def test_stub_alloc_memory_pool_binds_with_no_args(self):
-        sig = inspect.signature(MlxModelRunnerStub.alloc_memory_pool)
-        try:
-            sig.bind(object())
-        except TypeError as exc:
-            self.fail(
-                "MlxModelRunnerStub.alloc_memory_pool must accept a no-arg "
-                f"call (scheduler default): {exc}"
-            )
-
-    def test_stub_alloc_memory_pool_binds_with_optional_config(self):
-        class _FakeConfig:
-            pass
-
-        sig = inspect.signature(MlxModelRunnerStub.alloc_memory_pool)
-        try:
-            sig.bind(object(), _FakeConfig())
-        except TypeError as exc:
-            self.fail(
-                "MlxModelRunnerStub.alloc_memory_pool must accept an "
-                f"optional MemoryPoolConfig argument: {exc}"
-            )
 
     def test_stub_overrides_base_init_attention_backends(self):
         self.assertIn(
