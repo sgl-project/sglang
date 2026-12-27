@@ -24,7 +24,9 @@ else:
 
 @triton.jit
 def safe_exp(x):
-    return exp(tl.where(x <= 0, x, float("-inf")))
+    # x is a difference of cumulative log decays, so it is <= 0 up to the
+    # rounding of the cumsum: the tolerance keeps those terms. NaN still maps to 0.
+    return exp(tl.where(x <= 1e-3, x, float("-inf")))
 
 
 if not is_gather_supported:

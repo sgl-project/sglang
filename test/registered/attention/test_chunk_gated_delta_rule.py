@@ -225,6 +225,32 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
             f"{(ref_slots.float() - new_slots.float()).abs().max().item():.2e}",
         )
 
+    def test_zero_log_decay_between_nonzero_decays(self):
+        """Chunk prefill where many tokens do not decay (g == 0), so the cumulative
+        log decay between two of them is zero only up to FP32 cumsum rounding."""
+        device = get_device()
+        T, H, K, V = 192, 16, 128, 128
+        torch.manual_seed(0)
+        q = torch.randn(1, T, H, K, dtype=torch.bfloat16, device=device)
+        k = torch.randn(1, T, H, K, dtype=torch.bfloat16, device=device)
+        v = torch.randn(1, T, H, V, dtype=torch.bfloat16, device=device)
+        # Every third token decays; this is how an n=3 Gated DeltaProduct prefill
+        # expands its gates.
+        g = torch.zeros(1, T, H, dtype=torch.float32, device=device)
+        g[:, ::3] = -torch.rand(1, len(range(0, T, 3)), H, device=device)
+        beta = torch.rand(1, T, H, dtype=torch.bfloat16, device=device)
+        idx = torch.zeros(1, dtype=torch.int32, device=device)
+        cu_seqlens = torch.tensor([0, T], dtype=torch.long, device=device)
+        pool_init = torch.randn(1, H, V, K, dtype=torch.float32, device=device) * 0.1
+
+        o_ref, pool_ref = self._run_reference(pool_init, idx, q, k, v, g, beta)
+        o, pool = self._run_chunk(pool_init, idx, q, k, v, g, beta, cu_seqlens)
+
+        torch.testing.assert_close(
+            o.float(), o_ref.float(), atol=self.ATOL, rtol=self.RTOL
+        )
+        torch.testing.assert_close(pool, pool_ref, atol=self.ATOL, rtol=self.RTOL)
+
     # ------------------------------------------------------------------
     # Production-style configs (Qwen3-Next)
     # ------------------------------------------------------------------
