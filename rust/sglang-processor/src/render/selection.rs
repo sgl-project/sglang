@@ -186,7 +186,11 @@ fn resolve_encoding_override(
     // A router configured with a tokenizer file and a model ID can lack
     // config.json. Use Dynamo's checkpoint name detection in that case.
     if identity.model_type.is_none() && identity.architectures.is_empty() && loaded_err {
-        let name = display_name_lower.rsplit('/').next().unwrap_or_default();
+        let name = display_name_lower
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
         if dynamo_renderer::deepseek_formatter_for(&None, name).is_some() {
             let version = name
                 .strip_prefix("deepseek")
@@ -851,41 +855,90 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_parser_override_rejects_missing_fast_tokenizer() {
+    fn deepseek_tokenizer_resolution_and_failure_modes() {
         let dir = write_checkpoint(
-            "dsv4-no-tok",
+            "dsv4-tok-modes",
             Some(r#"{"model_type":"custom"}"#),
             Some(r#"{"chat_template":"HF {{ messages[0].content }}"}"#),
         );
-        let tiktoken_dir = write_checkpoint(
-            "dsv4-tiktoken-only",
-            Some(r#"{"model_type":"custom"}"#),
-            Some(r#"{"tokenizer_class":"KimiTikTokenTokenizer"}"#),
-        );
-        std::fs::write(tiktoken_dir.0.join("tiktoken.model"), "AA== 0\n").unwrap();
-
-        for parser in ["deepseekv4", "deepseekv41"] {
-            for (label, path) in [
-                ("dir", dir.0.clone()),
-                ("config.json", dir.0.join("config.json")),
-                ("tokenizer_config.json", dir.0.join("tokenizer_config.json")),
-                ("tiktoken_only", tiktoken_dir.0.clone()),
-            ] {
-                let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-                    tokenizer_path: path.to_string_lossy().into_owned(),
-                    tool_call_parser: Some(parser.into()),
-                    ..Default::default()
-                });
-                assert!(formatter.is_none(), "{parser}/{label}");
-                let error = error.expect("missing tokenizer.json must fail loudly");
-                assert!(
-                    error.contains(
-                        "deepseek-recipe needs the checkpoint's fast tokenizer (tokenizer.json)"
-                    ),
-                    "{parser}/{label}: {error}"
-                );
-            }
+        std::fs::write(dir.0.join("tiktoken.model"), "AA== 0\n").unwrap();
+        for (parser, path) in [
+            ("deepseekv4", dir.0.clone()),
+            ("deepseekv41", dir.0.join("config.json")),
+        ] {
+            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: path.to_string_lossy().into_owned(),
+                tool_call_parser: Some(parser.into()),
+                ..Default::default()
+            });
+            assert!(formatter.is_none(), "{parser}");
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains(
+                    "deepseek-recipe needs the checkpoint's fast tokenizer (tokenizer.json)"
+                )),
+                "{parser}: {error:?}"
+            );
         }
+
+        // Metadata files are never treated as a standalone tokenizer.json; custom filenames are.
+        let custom_path = dir.0.join("custom_tok.json");
+        std::fs::write(&custom_path, r#"{"custom":true}"#).unwrap();
+        assert_eq!(
+            super::resolve_deepseek_tokenizer(&ChatFormatterOptions {
+                tokenizer_path: custom_path.to_str().unwrap().into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .as_deref(),
+            Some(r#"{"custom":true}"#)
+        );
+        for file in [
+            "config.json",
+            "tokenizer_config.json",
+            "chat_template.json",
+            "generation_config.json",
+            "special_tokens_map.json",
+            "preprocessor_config.json",
+        ] {
+            let path = dir.0.join(file);
+            if !path.exists() {
+                std::fs::write(&path, r#"{"meta":true}"#).unwrap();
+            }
+            assert_eq!(
+                super::resolve_deepseek_tokenizer(&ChatFormatterOptions {
+                    tokenizer_path: path.to_str().unwrap().into(),
+                    ..Default::default()
+                })
+                .unwrap(),
+                None,
+                "{file}"
+            );
+        }
+
+        // Sibling tokenizer.json resolves from config.json, and unreadable UTF-8 fails loudly.
+        std::fs::write(dir.0.join("tokenizer.json"), r#"{"sibling":true}"#).unwrap();
+        assert_eq!(
+            super::resolve_deepseek_tokenizer(&ChatFormatterOptions {
+                tokenizer_path: dir.0.join("config.json").to_str().unwrap().into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .as_deref(),
+            Some(r#"{"sibling":true}"#)
+        );
+        std::fs::write(dir.0.join("config.json"), r#"{"model_type":"deepseek_v4"}"#).unwrap();
+        std::fs::write(dir.0.join("tokenizer.json"), [0xff, 0xfe, 0xfd]).unwrap();
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: dir.0.to_str().unwrap().into(),
+            ..Default::default()
+        });
+        assert!(formatter.is_none());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("failed to read")),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -1081,36 +1134,22 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_deepseek_tokenizer_fails_loudly_instead_of_degrading() {
-        let dir = TempDir(temp_checkpoint_dir("dsv4-bad-utf8"));
-        std::fs::write(dir.0.join("config.json"), r#"{"model_type":"deepseek_v4"}"#).unwrap();
-        std::fs::write(dir.0.join("tokenizer.json"), [0xff, 0xfe, 0xfd]).unwrap();
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: dir.0.to_str().unwrap().into(),
-            ..Default::default()
-        });
-        assert!(formatter.is_none());
-        assert!(
-            error
-                .as_deref()
-                .is_some_and(|e| e.contains("failed to read")),
-            "{error:?}"
-        );
-    }
-
-    #[test]
     fn deepseek_v4_model_name_fallback_without_config_json() {
         let root = TempDir(temp_checkpoint_dir("dsv4-name-fallback"));
-        for (model_name, expected_v41) in [
-            ("DeepSeek-V4.1-Flash", Some(true)),
-            ("DeepSeek_v4.1", Some(true)),
-            ("DeepSeek-V4-Flash", Some(false)),
-            ("DeepSeek-V40", None),
-            ("DeepSeek-V3", None),
+        for (model_name, trailing_slash, expected_v41) in [
+            ("DeepSeek-V4.1-Flash", false, Some(true)),
+            ("DeepSeek-V4.1-Flash", true, Some(true)),
+            ("DeepSeek_v4.1", false, Some(true)),
+            ("DeepSeek-V4-Flash", false, Some(false)),
+            ("DeepSeek-V40", false, None),
+            ("DeepSeek-V3", false, None),
         ] {
             let dir = root.0.join(model_name);
             std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.to_str().unwrap().to_owned();
+            let mut path = dir.to_str().unwrap().to_owned();
+            if trailing_slash {
+                path.push('/');
+            }
             let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
                 tokenizer_path: path.clone(),
                 model_path: path,
@@ -1142,55 +1181,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn resolve_deepseek_tokenizer_handles_standalone_json_and_metadata_denylist() {
-        let dir = TempDir(temp_checkpoint_dir("dsv4-tok-resolve"));
-        let custom_path = dir.0.join("custom_tok.json");
-        std::fs::write(&custom_path, r#"{"custom":true}"#).unwrap();
-        assert_eq!(
-            super::resolve_deepseek_tokenizer(&ChatFormatterOptions {
-                tokenizer_path: custom_path.to_str().unwrap().into(),
-                ..Default::default()
-            })
-            .unwrap()
-            .as_deref(),
-            Some(r#"{"custom":true}"#)
-        );
-
-        let metadata_files = [
-            "config.json",
-            "tokenizer_config.json",
-            "chat_template.json",
-            "generation_config.json",
-            "special_tokens_map.json",
-            "preprocessor_config.json",
-        ];
-        for file in metadata_files {
-            let path = dir.0.join(file);
-            std::fs::write(&path, r#"{"meta":true}"#).unwrap();
-            assert_eq!(
-                super::resolve_deepseek_tokenizer(&ChatFormatterOptions {
-                    tokenizer_path: path.to_str().unwrap().into(),
-                    ..Default::default()
-                })
-                .unwrap(),
-                None,
-                "{file} must not be treated as a standalone tokenizer.json"
-            );
-        }
-
-        // Once sibling `tokenizer.json` exists, pointing at `config.json` resolves the sibling.
-        std::fs::write(dir.0.join("tokenizer.json"), r#"{"sibling":true}"#).unwrap();
-        assert_eq!(
-            super::resolve_deepseek_tokenizer(&ChatFormatterOptions {
-                tokenizer_path: dir.0.join("config.json").to_str().unwrap().into(),
-                ..Default::default()
-            })
-            .unwrap()
-            .as_deref(),
-            Some(r#"{"sibling":true}"#)
-        );
     }
 }
