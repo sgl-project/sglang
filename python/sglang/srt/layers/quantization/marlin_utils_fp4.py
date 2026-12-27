@@ -377,10 +377,18 @@ def _repack_moe_fp4_weight_for_marlin(
     size_n: int,
     size_k: int,
     perm: torch.Tensor,
+    in_place: bool = False,
 ) -> torch.Tensor:
     assert weight.shape == (num_experts, size_n, size_k // 2)
+    assert weight.is_contiguous() or not in_place
 
-    tensor_list = []
+    # The Marlin layout has the same byte count as the packed checkpoint layout, so a
+    # layer's own weight can take the repacked experts one at a time (no second copy).
+    out = (
+        weight
+        if in_place
+        else torch.empty_like(weight, memory_format=torch.contiguous_format)
+    )
     for i in range(num_experts):
         qweight = weight[i].view(torch.int32).T.contiguous()
         marlin_qweight = gptq_marlin_repack(
@@ -390,8 +398,13 @@ def _repack_moe_fp4_weight_for_marlin(
             size_n=size_n,
             num_bits=4,
         )
-        tensor_list.append(marlin_qweight)
-    return torch.stack(tensor_list)
+        out[i].view(torch.int32).view(-1).copy_(marlin_qweight.view(-1))
+    return out.view(torch.int32).view(num_experts, size_k // 16, size_n * 2)
+
+
+# Input scale bytes per chunk of experts. Measured on 256 experts of
+# [1024, 128] BF16 scales: peak extra memory below the per-expert loop's.
+_SCALE_CHUNK_BYTES = 4 * 1024 * 1024
 
 
 def _permute_moe_fp4_scales_for_marlin(
@@ -403,17 +416,27 @@ def _permute_moe_fp4_scales_for_marlin(
     group_size: int,
     process_scales: Callable[[torch.Tensor], torch.Tensor],
 ) -> torch.Tensor:
-    tensor_list = []
-    for i in range(num_experts):
-        scale = scales[i].T.contiguous()
+    # The permutation and every process_scales work on whole rows of one expert,
+    # so a chunk of experts goes through at once: a few host syncs per chunk, not
+    # per expert. Chunks bound the temporaries to about _SCALE_CHUNK_BYTES each.
+    expert_bytes = scales[0].numel() * scales.element_size()
+    chunk = max(1, _SCALE_CHUNK_BYTES // expert_bytes)
+    out = None
+    for start in range(0, num_experts, chunk):
+        end = min(start + chunk, num_experts)
+        scale = scales[start:end].transpose(1, 2).contiguous()
         marlin_scales = marlin_permute_scales(
             s=scale,
             size_k=size_k,
             size_n=size_n,
             group_size=group_size,
         )
-        tensor_list.append(process_scales(marlin_scales))
-    return torch.stack(tensor_list)
+        processed = process_scales(marlin_scales)
+        processed = processed.reshape(end - start, -1, processed.shape[-1])
+        if out is None:
+            out = processed.new_empty((num_experts, *processed.shape[1:]))
+        out[start:end] = processed
+    return out
 
 
 def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
@@ -503,10 +526,20 @@ def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
         return torch.stack(tensor_list)
 
     w13_marlin = _repack_moe_fp4_weight_for_marlin(
-        w13, num_experts=num_experts, size_n=w13_size_n, size_k=w13_size_k, perm=perm
+        w13,
+        num_experts=num_experts,
+        size_n=w13_size_n,
+        size_k=w13_size_k,
+        perm=perm,
+        in_place=True,
     )
     w2_marlin = _repack_moe_fp4_weight_for_marlin(
-        w2, num_experts=num_experts, size_n=w2_size_n, size_k=w2_size_k, perm=perm
+        w2,
+        num_experts=num_experts,
+        size_n=w2_size_n,
+        size_k=w2_size_k,
+        perm=perm,
+        in_place=True,
     )
     w13_scale_marlin = _permute_moe_fp4_scales_for_marlin(
         w13_scale_data,
@@ -614,12 +647,18 @@ def prepare_moe_nvfp4_layer_for_marlin(
             size_n=w13_size_n,
             size_k=w13_size_k,
             perm=perm,
+            in_place=True,
         ),
         requires_grad=False,
     )
     layer.w2_weight = torch.nn.Parameter(
         _repack_moe_fp4_weight_for_marlin(
-            w2, num_experts=num_experts, size_n=w2_size_n, size_k=w2_size_k, perm=perm
+            w2,
+            num_experts=num_experts,
+            size_n=w2_size_n,
+            size_k=w2_size_k,
+            perm=perm,
+            in_place=True,
         ),
         requires_grad=False,
     )

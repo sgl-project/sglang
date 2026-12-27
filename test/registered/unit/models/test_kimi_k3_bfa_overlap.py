@@ -1,7 +1,7 @@
 """K3 attention overlap parity under CUDA graph capture and changed-input replay."""
 
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -16,7 +16,7 @@ from sglang.srt.models.kimi_k3 import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=12, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=21, stage="base-b", runner_config="4-gpu-b200")
 
 _H = 7168
 _QKVG = 6144  # q,k,v,g slices per rank at TP8
@@ -42,6 +42,7 @@ def _make_owner(with_stream: bool):
 
     owner = SimpleNamespace(
         use_full_rank_gate=True,
+        _qkvg_gate_float_shard=False,
         _bfa_w=_randn(_BFA_W_ROWS, _H).contiguous(),
         _bfa_f_b_w=_randn(1536, _N_FA).contiguous(),
         _bfa_fa_size=_N_FA,
@@ -227,6 +228,10 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             def _front_shard(self):
                 return None
 
+            @property
+            def _eligible_for_fused_front(self):
+                return False
+
         def module(rows):
             return SimpleNamespace(
                 weight=torch.ones(rows, 16, device="cuda", dtype=torch.bfloat16)
@@ -238,6 +243,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             gate=module(8),
             routed_expert_down_proj=module(16),
             _front_w=None,
+            _latent_dwdp=False,
         )
 
         def update():
@@ -245,15 +251,11 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             owner.gate.weight = owner.gate.weight + 1
             owner.routed_expert_down_proj.weight.add_(2)
 
-        with patch(
-            "sglang.srt.models.kimi_k3.envs.SGLANG_K3_FUSED_FRONT.get",
-            return_value=True,
-        ):
-            self._check_reload(
-                lambda: KimiK3MoE._merge_front_weights(owner),
-                lambda: (owner._front_w,),
-                update,
-            )
+        self._check_reload(
+            lambda: KimiK3MoE._merge_front_weights(owner),
+            lambda: (owner._front_w,),
+            update,
+        )
         self.assertEqual(owner.gate.weight.data_ptr(), owner._front_w.data_ptr())
         torch.testing.assert_close(owner._front_w[:8], owner.gate.weight)
         torch.testing.assert_close(
@@ -300,6 +302,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
                 torch.testing.assert_close(owner._bfa_w[4:6], owner.b_proj.weight)
                 self.assertEqual(torch.count_nonzero(owner._bfa_w[6:]).item(), 0)
 
+    @patch("sglang.srt.models.kimi_k3._is_hip", True)
     def test_hip_inproj_reload_preserves_whole_and_tail_views(self):
         """Reload must update captured whole/tail projections and parameter views."""
 
@@ -309,13 +312,26 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             )
 
         owner = SimpleNamespace(
-            _may_fuse_kda_inproj=lambda: True,
+            use_full_rank_gate=True,
+            _qkvgbfa_bs_limit=0,
+            _qkvg_gate_float_shard=False,
+            do_fuse_qkvbfg=True,
+            _bfa_uses_block_fp8=False,
+            _bfa_uses_mxfp8=False,
+            _dense_dwdp=None,
             _qkvgbfa_layer=None,
             fused_qkvg_proj=module(8),
             f_a_proj=module(4),
             b_proj=module(2),
             split_sizes=[2, 2, 2, 2],
         )
+
+        owner._may_fuse_kda_inproj = MethodType(
+            KimiK3DeltaAttention._may_fuse_kda_inproj, owner
+        )
+        self.assertFalse(KimiK3DeltaAttention._merge_kda_inproj_weights_hip(owner))
+        self.assertIsNone(owner._qkvgbfa_layer)
+        owner._qkvgbfa_bs_limit = 1
 
         def update():
             owner.fused_qkvg_proj.weight.add_(1)
@@ -361,6 +377,9 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             local_num_heads=12,
             o_norm=SimpleNamespace(weight=ones(128), eps=1e-6),
         )
+        owner._prepare_fused_decode_cuda = MethodType(
+            KimiK3DeltaAttention._prepare_fused_decode_cuda, owner
+        )
 
         def update():
             layer.conv_weights.add_(1)
@@ -390,7 +409,10 @@ class TestKimiK3BfaOverlap(CustomTestCase):
         owner = SimpleNamespace(
             config=SimpleNamespace(full_attention_layer_ids=[]),
             model=SimpleNamespace(
-                layers=[], output_attn_res_proj=proj, output_attn_res_norm=norm
+                layers=[],
+                output_attn_res_proj=proj,
+                output_attn_res_norm=norm,
+                dense_dwdp=None,
             ),
         )
 
@@ -428,7 +450,8 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             model=SimpleNamespace(
                 layers=[
                     SimpleNamespace(self_attn=attn, use_attn_residuals=False, mlp=None)
-                ]
+                ],
+                dense_dwdp=None,
             ),
         )
         post_load = KimiK3LinearForCausalLM.post_load_weights

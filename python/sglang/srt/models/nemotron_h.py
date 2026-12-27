@@ -18,6 +18,7 @@
 """Inference-only NemotronH model."""
 
 import logging
+import time
 from collections.abc import Iterable
 from functools import lru_cache, partial
 
@@ -35,6 +36,10 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     Mamba2AttnBackend,
 )
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
+from sglang.srt.layers.attention.mamba.mamba2_precompile import (
+    precompile_mamba2_prefill_conv_for_cache,
+    precompile_mamba2_prefill_kernels,
+)
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -53,7 +58,7 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
-    filter_moe_weight_param_global_expert,
+    get_local_expert_weights,
     get_moe_a2a_backend,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
@@ -67,6 +72,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -79,6 +85,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -86,18 +93,27 @@ from sglang.srt.model_loader.weight_utils import (
     replace_substrings,
 )
 from sglang.srt.models.nemotron_h_utils import make_stage_boundary, stage_facts
-from sglang.srt.models.utils import WeightsMapper
-from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_schedule
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_model,
+    get_parallel,
+    get_schedule,
+    max_prefill_buffer_tokens,
+)
 from sglang.srt.utils import (
     LazyValue,
     get_current_device_stream_fast,
+    is_cpu,
     is_cuda,
+    is_sm100_supported,
     is_sm120,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
 logger = logging.getLogger(__name__)
 
+_is_cpu = is_cpu()
 _is_cuda = is_cuda()
 
 if _is_cuda:
@@ -244,6 +260,7 @@ class NemotronHMoE(nn.Module):
         is_nextn: bool = False,
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
 
         self.layer_id = layer_idx
         self.is_nextn = is_nextn
@@ -296,7 +313,11 @@ class NemotronHMoE(nn.Module):
             scoring_func="sigmoid",
             correction_bias=self.gate.e_score_correction_bias,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+            apply_routed_scaling_factor_on_output=(
+                True
+                if _is_cpu
+                else self.experts.should_fuse_routed_scaling_factor_in_topk
+            ),
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
@@ -315,6 +336,7 @@ class NemotronHMoE(nn.Module):
                     or get_moe_a2a_backend().is_ascend_ops()
                     or get_moe_a2a_backend().is_flashinfer()
                     or get_moe_a2a_backend().is_flashinfer_megamoe()
+                    or get_moe_a2a_backend().is_mscclpp()
                     else {}
                 ),
                 prefix=f"{prefix}.shared_experts",
@@ -374,7 +396,7 @@ class NemotronHMoE(nn.Module):
         ):
             return self._forward_core_prefill_overlap(hidden_states)
         if _is_cuda and (
-            not get_moe_a2a_backend().is_flashinfer() or get_is_capture_mode()
+            not self.moe_a2a_backend.is_flashinfer() or get_is_capture_mode()
         ):
             return self._forward_core_shared_routed_overlap(hidden_states)
         return self._forward_core_normal(hidden_states)
@@ -385,9 +407,7 @@ class NemotronHMoE(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # router_scores: [num_tokens, num_experts]
         # bf16 gemm on tensor cores with fp32 accumulation/output for sigmoid/topk.
-        router_logits = torch.mm(
-            hidden_states, self.gate.weight.t(), out_dtype=torch.float32
-        )
+        router_logits = self._compute_router_logits(hidden_states)
         if self.shared_experts is not None:
             shared_output = self.shared_experts(hidden_states)
         else:
@@ -456,14 +476,7 @@ class NemotronHMoE(nn.Module):
         return final_hidden_states, shared_output
 
     def get_moe_weights(self) -> list[torch.Tensor]:
-        return [
-            x.data
-            for name, x in self.experts.named_parameters()
-            if name not in ["correction_bias"]
-            and filter_moe_weight_param_global_expert(
-                name, x, self.experts.num_local_experts
-            )
-        ]
+        return get_local_expert_weights(self)
 
     def _apply_latent_projection(
         self,
@@ -480,6 +493,30 @@ class NemotronHMoE(nn.Module):
         if shared_output is not None:
             final_hidden_states += shared_output
         return final_hidden_states
+
+    def _compute_router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # aten::mm.dtype is not implemented by the CPU backend in some PyTorch
+        # builds. CPU inference still needs fp32 router logits for sigmoid/topk.
+        if hidden_states.device.type == "cpu":
+            # On CPU+AMX, gate weights are VNNI-packed at load time. Route
+            # through the packed linear kernel so bytes are interpreted with
+            # the correct layout; raw torch.mm on packed weights yields bad
+            # routing logits.
+            from sglang.srt.utils import use_intel_amx_backend
+
+            if use_intel_amx_backend(self.gate):
+                # NOTE: weight_packed_linear accumulates in fp32 but writes the
+                # output in the input dtype (BF16), so the trailing .float()
+                # does NOT recover fp32 router precision. Logits whose fp32 gap
+                # is below one BF16 ulp may tie or swap order, which can change
+                # the selected top-k experts versus the fp32 GPU path. This is
+                # bounded by BF16 rounding of the logits and is covered by
+                # test/registered/cpu/test_router_logits_precision.py.
+                return torch.ops.sgl_kernel.weight_packed_linear(
+                    hidden_states.contiguous(), self.gate.weight, None, True
+                ).float()
+            return torch.mm(hidden_states.float(), self.gate.weight.t().float())
+        return torch.mm(hidden_states, self.gate.weight.t(), out_dtype=torch.float32)
 
     def forward(
         self,
@@ -850,7 +887,14 @@ class NemotronHModel(nn.Module):
 
     @property
     def supports_hybrid_prefill_graph(self) -> bool:
-        return is_sm120()
+        if is_sm120():
+            return True
+        # Default-on only for SM120; the SM100 family opts in with an explicit
+        # --cuda-graph-backend-prefill breakable.
+        return (
+            is_sm100_supported()
+            and get_exec().graph.cuda_graph_backend_prefill == Backend.BREAKABLE
+        )
 
     def forward(
         self,
@@ -1027,6 +1071,14 @@ class NemotronHForCausalLM(nn.Module):
         return NemotronHModel(
             config=config, quant_config=quant_config, prefix=add_prefix("model", prefix)
         )
+
+    @property
+    def start_layer(self) -> int:
+        return self.model.start_layer
+
+    @property
+    def end_layer(self) -> int:
+        return self.model.end_layer
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.model.embed_tokens
@@ -1231,6 +1283,63 @@ class NemotronHForCausalLM(nn.Module):
 
         self.capture_aux_hidden_states = True
         self.model.layers_to_capture = {layer_id + 1 for layer_id in layer_ids}
+
+    def precompile_kernels_after_loading(self) -> None:
+        # No prefill CUDA graphs here, so compile Mamba2 prefill kernels before serving.
+        # PD decode workers never run an extend forward, so they skip it.
+        if get_disagg().disaggregation_mode == "decode":
+            return
+        start = time.perf_counter()
+        cases = precompile_mamba2_prefill_kernels(
+            self,
+            chunk_size=self.config.mamba_chunk_size,
+            cache_params=self.config.mamba2_cache_params,
+            use_triton_causal_conv=True,
+            max_tokens=max_prefill_buffer_tokens() or None,
+        )
+        if cases:
+            logger.info(
+                "Precompiled Mamba2 prefill kernels (%d cases) in %.1f s",
+                cases,
+                time.perf_counter() - start,
+            )
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        # The causal conv1d specializes on the conv cache's strides, which the
+        # state pool fixes; precompile_kernels_after_loading ran before it existed.
+        if get_disagg().disaggregation_mode == "decode":
+            return
+        start = time.perf_counter()
+        cases = precompile_mamba2_prefill_conv_for_cache(
+            self._mamba2_serving_conv_caches(model_runner.attn_backend),
+            chunk_size=self.config.mamba_chunk_size,
+            cache_params=self.config.mamba2_cache_params,
+            max_tokens=max_prefill_buffer_tokens() or None,
+        )
+        if cases:
+            logger.info(
+                "Precompiled Mamba2 causal conv1d for the state pool's conv cache "
+                "(%d cases) in %.1f s",
+                cases,
+                time.perf_counter() - start,
+            )
+
+    def _mamba2_serving_conv_caches(self, attn_backend):
+        """Each Mamba layer's mixer with the conv cache it reads while serving."""
+        from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+
+        if isinstance(attn_backend, TboAttnBackend):
+            attn_backend = attn_backend.primary
+        if not isinstance(attn_backend, HybridLinearAttnBackend) or not isinstance(
+            attn_backend.linear_attn_backend, Mamba2AttnBackend
+        ):
+            return []
+        mamba_backend = attn_backend.linear_attn_backend
+        return [
+            (layer.mixer, mamba_backend.state_layer_cache(layer.layer_id).conv[0])
+            for layer in self.modules()
+            if isinstance(layer, NemotronHMambaDecoderLayer)
+        ]
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], is_mtp: bool = False

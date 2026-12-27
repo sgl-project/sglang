@@ -3,13 +3,15 @@ from __future__ import annotations
 import contextlib
 import copy
 import logging
-import time
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.uno_tree import build_uno_tree_proposal
+from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
+    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+)
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
@@ -17,12 +19,12 @@ from sglang.srt.model_executor.forward_context import (
     forward_context,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import get_schedule, get_spec
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_utils import default_tree_mask_mode
 from sglang.srt.speculative.eagle_worker_common import (
-    STOCK_SPECULATIVE_RUNTIME_HOOKS,
     bind_eagle_runtime_hooks,
     build_eagle_verify_input,
     run_eagle_verify,
@@ -40,7 +42,6 @@ from sglang.srt.speculative.uno_utils import (
     sample_uno_candidates,
     sample_uno_clean_root,
 )
-from sglang.srt.utils.device import get_available_gpu_memory
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -78,7 +79,6 @@ class UnoWorkerV2(BaseSpecWorker):
         self.uno_lora_id = self.model_runner.uno_lora_id
         self.device = target_worker.device
 
-        self.enable_overlap = not get_schedule().disable_overlap_schedule
         configured_topk = int(get_spec().speculative_eagle_topk or 1)
         self.tree_mode = configured_topk > 1
         # Linear UNO stores F in speculative_num_draft_tokens.  Tree UNO reuses
@@ -152,48 +152,37 @@ class UnoWorkerV2(BaseSpecWorker):
 
         self._uno_draft_cuda_graph_runner = None
         if not self.tree_mode or self.model_runner.decode_cuda_graph_runner is None:
-            return None
+            return
         if self._uno_draft_attn_backend is None:
             raise RuntimeError(
                 "UNO tree draft graph capture requires its attention backend."
             )
 
-        tic = time.perf_counter()
-        before_mem = get_available_gpu_memory(
-            self.device,
-            self.gpu_id,
-            empty_cache=False,
-        )
-        log_info_on_rank0(
-            logger,
-            "Capture UNO tree draft CUDA graph begin. "
-            f"num_tokens_per_req={self.forward_width}, "
-            f"avail mem={before_mem:.2f} GB",
-        )
-        with self._bind_uno_draft_runtime():
-            self._uno_draft_cuda_graph_runner = UnoDecodeCudaGraphRunner(
-                self.model_runner,
-                tree_draft_attn_backend=self._uno_draft_attn_backend,
-                tree_draft_width=self.forward_width,
+        with measure_graph_capture("draft_decode", self.device, self.gpu_id) as capture:
+            log_info_on_rank0(
+                logger,
+                "Capture UNO tree draft CUDA graph begin. "
+                f"num_tokens_per_req={self.forward_width}, "
+                f"avail mem={capture.before_mem_gb:.2f} GB",
             )
+            with self._bind_uno_draft_runtime():
+                self._uno_draft_cuda_graph_runner = UnoDecodeCudaGraphRunner(
+                    self.model_runner,
+                    tree_draft_attn_backend=self._uno_draft_attn_backend,
+                    tree_draft_width=self.forward_width,
+                )
 
-        after_mem = get_available_gpu_memory(
-            self.device,
-            self.gpu_id,
-            empty_cache=False,
-        )
-        capture_time = time.perf_counter() - tic
-        self._additional_graph_memory_usage["draft_decode"] = before_mem - after_mem
-        self._additional_graph_time_usage["draft_decode"] = capture_time
+        self._uno_draft_cuda_graph_runner.capture_usage = capture.usage
         log_info_on_rank0(
             logger,
             "Capture UNO tree draft CUDA graph end. "
-            f"elapsed={capture_time:.2f} s, "
-            f"mem usage={(before_mem - after_mem):.2f} GB, "
-            f"avail mem={after_mem:.2f} GB.",
+            f"elapsed={capture.usage.time_s:.2f} s, "
+            f"mem usage={capture.usage.memory_gb:.2f} GB, "
+            f"avail mem={capture.after_mem_gb:.2f} GB.",
         )
 
-        return None
+    def cuda_graph_runners(self) -> list:
+        return [self._uno_draft_cuda_graph_runner]
 
     @property
     def draft_worker(self):
@@ -248,32 +237,20 @@ class UnoWorkerV2(BaseSpecWorker):
         if sampling_info is None:
             raise RuntimeError("UNO requires sampling metadata.")
 
-        if sampling_info.need_min_p_sampling:
+        if sampling_info.facts.need_min_p:
             raise NotImplementedError("UNO does not support min-p sampling.")
 
-        if batch.has_grammar:
-            raise NotImplementedError("UNO does not support grammar decoding.")
+        if sampling_info.facts.edits_logits:
+            raise NotImplementedError(
+                "UNO does not support logit adjustments (grammar, penalties, "
+                "logit bias, custom logit processors, or watermarks)."
+            )
 
         if batch.return_logprob:
             raise NotImplementedError("UNO does not support returned logprobs.")
 
         if batch.return_hidden_states:
             raise NotImplementedError("UNO does not support returned hidden states.")
-
-        penalizer = sampling_info.penalizer_orchestrator
-        penalties_active = (
-            (penalizer is not None and penalizer.is_required)
-            or sampling_info.acc_additive_penalties is not None
-            or sampling_info.acc_scaling_penalties is not None
-        )
-        if penalties_active:
-            raise NotImplementedError("UNO does not support sampling penalties.")
-
-        if sampling_info.logit_bias is not None:
-            raise NotImplementedError("UNO does not support logit bias.")
-
-        if sampling_info.has_custom_logit_processor:
-            raise NotImplementedError("UNO does not support custom logit processors.")
 
         if any(req.lora_id is not None for req in batch.reqs):
             raise NotImplementedError("UNO does not support multi-LoRA.")
@@ -514,7 +491,7 @@ class UnoWorkerV2(BaseSpecWorker):
         )
 
         sampling_info = batch.sampling_info
-        if sampling_info.is_all_greedy:
+        if sampling_info.facts.all_greedy:
             clean_root_tokens = torch.argmax(
                 draft_logits[:, 0, :],
                 dim=-1,
@@ -583,7 +560,6 @@ class UnoWorkerV2(BaseSpecWorker):
             topk=self.candidate_top_k,
             num_draft_tokens=self.verify_width,
             device=self.device,
-            metadata_ready_pre_pad=False,
             finalize_tree_path=True,
             uno_target_max_top_k=draft_state.max_top_k,
         )
@@ -693,7 +669,7 @@ class UnoWorkerV2(BaseSpecWorker):
             req_pool_indices=batch.req_pool_indices,
         )
         sampling_info = batch.sampling_info
-        all_greedy = sampling_info.is_all_greedy
+        all_greedy = sampling_info.facts.all_greedy
         max_top_k = draft_state.max_top_k
         uniform_top_k_value = draft_state.uniform_top_k_value
         draft_result, candidates = self._run_draft_block(
@@ -777,9 +753,7 @@ class UnoWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
     ) -> GenerationBatchResult:
-        del grammar_barrier
         self._validate_batch(batch)
 
         if batch.forward_mode == ForwardMode.EXTEND:

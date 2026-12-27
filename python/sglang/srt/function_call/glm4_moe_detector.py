@@ -332,7 +332,6 @@ class Glm4MoeDetector(BaseFormatDetector):
             r"<arg_key>(.*?)</arg_key>(?:\\n|\s)*<arg_value>(.*?)</arg_value>",
             re.DOTALL,
         )
-        self._last_arguments = ""
         self.current_tool_id = -1
         self.current_tool_name_sent = False
         self._streamed_raw_length = 0
@@ -384,7 +383,7 @@ class Glm4MoeDetector(BaseFormatDetector):
 
         :param text: The complete text to parse.
         :param tools: List of available tools.
-        :return: ParseResult indicating success or failure, consumed text, leftover text, and parsed calls.
+        :return: StreamingParseResult with normal text and parsed tool calls.
         """
         idx = text.find(self.bot_token)
         normal_text = text[:idx].strip() if idx != -1 else text
@@ -669,9 +668,6 @@ class Glm4MoeDetector(BaseFormatDetector):
                 # Could be start of tool call, keep buffering
                 return StreamingParseResult(normal_text="", calls=[])
 
-        if not hasattr(self, "_tool_indices"):
-            self._tool_indices = self._get_tool_indices(tools)
-
         calls: list[ToolCallItem] = []
         try:
             # Try to match a partial or complete tool call
@@ -687,6 +683,20 @@ class Glm4MoeDetector(BaseFormatDetector):
 
                 func_name = func_name_raw.strip()
                 func_args_raw = func_args_raw.strip() if func_args_raw else ""
+
+                # detect_and_parse drops a call to a tool the request does not
+                # define; stream nothing for it either, and drop its text once
+                # the call is closed.
+                if not self.current_tool_name_sent and self._drops_undefined_tool(
+                    func_name, tools
+                ):
+                    if is_tool_end == self.eot_token:
+                        logger.warning(
+                            "Model attempted to call undefined function: %s",
+                            func_name,
+                        )
+                        self._buffer = current_text[match_end:]
+                    return StreamingParseResult(normal_text="", calls=[])
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
@@ -748,7 +758,6 @@ class Glm4MoeDetector(BaseFormatDetector):
                                     parameters=json_increment,
                                 )
                             )
-                            self._last_arguments += json_increment
                             self.streamed_args_for_tool[self.current_tool_id] += (
                                 json_increment
                             )
@@ -763,7 +772,6 @@ class Glm4MoeDetector(BaseFormatDetector):
                                     parameters=empty_object,
                                 )
                             )
-                            self._last_arguments += empty_object
                             self.streamed_args_for_tool[self.current_tool_id] += (
                                 empty_object
                             )
@@ -778,7 +786,6 @@ class Glm4MoeDetector(BaseFormatDetector):
                                     parameters=closing_brace,
                                 )
                             )
-                            self._last_arguments += closing_brace
                             self.streamed_args_for_tool[self.current_tool_id] += (
                                 closing_brace
                             )
@@ -802,7 +809,6 @@ class Glm4MoeDetector(BaseFormatDetector):
 
                         result = StreamingParseResult(normal_text="", calls=calls)
                         self.current_tool_id += 1
-                        self._last_arguments = ""
                         self.current_tool_name_sent = False
                         self._streamed_raw_length = 0
                         self._reset_streaming_state()
@@ -1354,3 +1360,16 @@ def generate_glm_grammar(
         deduped_lines.append(line)
 
     return "\n".join(deduped_lines)
+
+
+@lru_cache(maxsize=1)
+def glm47_thinking_grammar_prefix() -> str:
+    grammar = generate_glm_grammar(
+        enable_thinking=True,
+        functions=None,
+        special_tokens=GlmSpecialTokenConfig(),
+        chat_template_version="glm47",
+        accommodate_chat_template=True,
+        allow_multiple_assistant_turns=False,
+    )
+    return grammar.split("\ntext_without_special_tokens ::=", 1)[0] + "\n"

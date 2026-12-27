@@ -5,6 +5,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from sglang.srt.arg_groups.arg_utils import record_fields
+from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -44,8 +45,18 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "with MC_FORCE_TCP=1 (TCP transport, no RDMA)"
         )
 
-    if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
-        _validate_prefill_complete(server_args)
+    if cfg.disaggregation_mode != "null" and cfg.allow_auto_truncate:
+        raise ValueError(
+            "--allow-auto-truncate is not supported with PD disaggregation: "
+            "prefill and decode truncate to their own KV capacity and never "
+            "cross-check the prompt length, so the decode KV would be wrong."
+        )
+
+    if (
+        cfg.disaggregation_decode_allocation_policy
+        in DEFERRED_DECODE_ALLOCATION_POLICIES
+    ):
+        _validate_deferred_decode_allocation(server_args)
         if (
             cfg.disaggregation_mode == "prefill"
             and cfg.optimistic_prefill_attempts == 0
@@ -53,6 +64,14 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             declare_resolution(
                 server_args, "handle_pd_disaggregation", optimistic_prefill_attempts=1
             )
+
+    # Resolved in every mode: a server can switch to decode at runtime.
+    if cfg.disaggregation_decode_first_token_stream is None:
+        declare_resolution(
+            server_args,
+            "handle_pd_disaggregation",
+            disaggregation_decode_first_token_stream="first_decode",
+        )
 
     if cfg.disaggregation_mode == "prefill" and cfg.dcp_size > 1:
         logger.warning(
@@ -94,6 +113,16 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 "mooncake, nixl, mori, ascend, or fake for synthetic benchmarking, got "
                 f"{cfg.disaggregation_transfer_backend!r}."
             )
+
+    if cfg.disaggregation_decode_radix_cache_prompt_only and not (
+        cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_decode_enable_radix_cache
+    ):
+        raise ValueError(
+            "--disaggregation-decode-radix-cache-prompt-only requires "
+            "--disaggregation-mode decode and "
+            "--disaggregation-decode-enable-radix-cache"
+        )
 
     if cfg.disaggregation_mode == "decode":
         if cfg.disaggregation_decode_enable_radix_cache:
@@ -143,11 +172,10 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             )
 
     elif cfg.disaggregation_mode == "prefill":
-        assert cfg.disaggregation_transfer_backend != "fake", (
-            "Prefill server does not support 'fake' as the transfer backend"
-        )
-
-        if envs.SGLANG_RUST_SERVER.get():
+        if cfg.disaggregation_transfer_backend == "fake":
+            if cfg.enable_pd_role_switch:
+                raise ValueError("Fake prefill does not support PD role switching.")
+        elif envs.SGLANG_RUST_SERVER.get():
             _alias_bootstrap_port_to_api_port(server_args)
 
     if cfg.disaggregation_mode in ("prefill", "decode"):
@@ -206,17 +234,20 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 )
 
 
-def _validate_prefill_complete(server_args: ServerArgs) -> None:
+def _validate_deferred_decode_allocation(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
+    policy = cfg.disaggregation_decode_allocation_policy
     unsupported = []
     if cfg.disaggregation_mode not in ("prefill", "decode"):
         unsupported.append("aggregated serving")
-    if cfg.disaggregation_transfer_backend != "mooncake":
-        unsupported.append("transfer backends other than Mooncake")
-    if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
-        unsupported.append("pipeline or attention context parallelism")
-    if cfg.tp_size != cfg.attn_dp_size:
-        unsupported.append("attention tensor parallelism greater than one")
+    if cfg.disaggregation_transfer_backend not in ("mooncake", "nixl"):
+        unsupported.append("transfer backends other than Mooncake and NIXL")
+    if cfg.attn_cp_size != 1:
+        unsupported.append("attention context parallelism")
+    if cfg.disaggregation_mode == "decode" and cfg.pp_size != 1:
+        unsupported.append("decode pipeline parallelism")
+    if cfg.disaggregation_transfer_backend == "nixl" and cfg.pp_size != 1:
+        unsupported.append("pipeline parallelism with NIXL")
     if cfg.decoupled_spec_role != "null":
         unsupported.append("decoupled speculation")
     if cfg.enable_pd_role_switch:
@@ -227,10 +258,8 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("HiSparse")
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         unsupported.append("decode host KV buffering")
-    if cfg.disaggregation_mode == "decode" and (
-        cfg.disaggregation_decode_enable_radix_cache or cfg.enable_hierarchical_cache
-    ):
-        unsupported.append("decode radix cache or decode HiCache")
+    if cfg.disaggregation_mode == "decode" and cfg.enable_hierarchical_cache:
+        unsupported.append("decode HiCache")
     if (
         cfg.disaggregation_mode == "prefill"
         and cfg.enable_hierarchical_cache
@@ -246,7 +275,7 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("the Rust bootstrap registry")
     if unsupported:
         raise ValueError(
-            "--disaggregation-decode-allocation-policy prefill_complete does not "
+            f"--disaggregation-decode-allocation-policy {policy} does not "
             "yet support " + ", ".join(unsupported)
         )
 
@@ -307,6 +336,8 @@ def _alias_bootstrap_port_to_api_port(server_args: ServerArgs) -> None:
 def handle_encoder_disaggregation(server_args: Any):
     from sglang.srt.arg_groups.model_hook import handle_language_model_only
     from sglang.srt.arg_groups.validation_hook import validate_ib_devices
+    from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+    from sglang.srt.configs.model_config import is_encoderless_language_only_model
     from sglang.srt.server_args import resolve_encoder_transfer_backend
 
     cfg = resolving_view(server_args)
@@ -383,19 +414,21 @@ def handle_encoder_disaggregation(server_args: Any):
         "Glm5NextForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
         "MuseSparkForConditionalGeneration",
+        *INKLING2_ARCHS,
     ]:
         raise ValueError(
             f"Model type {model_arch} is not supported for encoder disaggregation. "
             f"Supported architectures: Qwen2VL, Qwen3VL, Qwen3.5, InternS2, "
-            f"Qwen2Audio, Qwen2.5Omni, Dots3-Note, Kimi, MiMoV2, GLM5Next, MiniMax-M3, MuseSpark."
+            f"Qwen2Audio, Qwen2.5Omni, Dots3-Note, Kimi, MiMoV2, GLM5Next, MiniMax-M3, MuseSpark, "
+            f"Inkling2."
         )
 
     if (
-        model_arch == "MuseSparkForConditionalGeneration"
+        is_encoderless_language_only_model([model_arch])
         and cfg.language_only
         and cfg.enable_adaptive_dispatch_to_encoder
     ):
         raise ValueError(
-            "Muse language-only servers do not load local encoders; "
+            f"{model_arch} language-only servers do not load local encoders; "
             "--enable-adaptive-dispatch-to-encoder is not supported."
         )
