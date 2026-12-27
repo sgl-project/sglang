@@ -67,10 +67,12 @@ class TestSparseDecode(CustomTestCase):
         q = torch.zeros(n, 1, 512, device="cuda", dtype=torch.bfloat16)
         kv = torch.zeros(1, 16 * 584, device="cuda", dtype=torch.uint8)
         kv[:, 16 * 576 :] = 127
+        kv[0, :448] = 56  # e4m3fn 1.0
         idx = torch.zeros(n, 1, device="cuda", dtype=torch.int32)
         lengths = torch.ones(n, device="cuda", dtype=torch.int32)
         out, lse = fused_gather_attn_decode_dsv4(q, kv, idx, 16, 0.1, lengths)
-        self.assertFalse(out.any())
+        self.assertTrue((out[..., :448] == 1).all())
+        self.assertFalse(out[..., 448:].any())
         self.assertFalse(lse.any())
 
 
