@@ -539,31 +539,22 @@ def test_qwen4_ple_head_sharding_fallbacks_and_prefetch_size(monkeypatch):
     monkeypatch.setattr(
         qwen4_exp_module, "get_parallel", lambda: SimpleNamespace(tp_rank=1)
     )
-    monkeypatch.setattr(qwen4_exp_module, "is_dp_attention_enabled", lambda: False)
 
-    src_tp3 = _make_source_embedding(
-        embedding_dim=embedding_dim,
-        vocab_start=0,
-        vocab_end=25,
-        org_vocab_size=total_vocab,
-        tp_size=3,
-    )
-    emb_tp3 = Qwen4ExpPinnedHostEmbedding(src_tp3, head_bounds=head_bounds)
-    assert not emb_tp3._use_head_sharding
+    def offload(tp_size, *, dp_attention=False):
+        monkeypatch.setattr(
+            qwen4_exp_module, "is_dp_attention_enabled", lambda: dp_attention
+        )
+        source = _make_source_embedding(
+            embedding_dim=embedding_dim,
+            vocab_end=total_vocab // tp_size,
+            org_vocab_size=total_vocab,
+            tp_size=tp_size,
+        )
+        return Qwen4ExpPinnedHostEmbedding(source, head_bounds=head_bounds)
 
-    monkeypatch.setattr(qwen4_exp_module, "is_dp_attention_enabled", lambda: True)
-    src_tp4 = _make_source_embedding(
-        embedding_dim=embedding_dim,
-        vocab_start=0,
-        vocab_end=18,
-        org_vocab_size=total_vocab,
-        tp_size=4,
-    )
-    emb_dp = Qwen4ExpPinnedHostEmbedding(src_tp4, head_bounds=head_bounds)
-    assert not emb_dp._use_head_sharding
-
-    monkeypatch.setattr(qwen4_exp_module, "is_dp_attention_enabled", lambda: False)
-    emb_hs = Qwen4ExpPinnedHostEmbedding(src_tp4, head_bounds=head_bounds)
+    assert not offload(3)._use_head_sharding
+    assert not offload(4, dp_attention=True)._use_head_sharding
+    emb_hs = offload(4)
     assert emb_hs._use_head_sharding
     layer = SimpleNamespace(
         ple_embed_dim=8 * embedding_dim,
