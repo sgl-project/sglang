@@ -198,12 +198,15 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
         if self._amd_index_pool is None or not forward_batch.seq_lens.numel():
             return
 
-        self._verify_indexer = self._amd_index_pool(
+        args = (
             self.req_to_token,
             forward_batch.req_pool_indices,
             self._linear_verify_meta.seq_lens,
             self._max_seqlen_k,
         )
+        # Choose the ordinary scorer before projecting or writing any query.
+        pool = self._amd_index_pool
+        self._verify_indexer = pool(*args) if pool.blocker(*args) is None else None
 
     def uses_fp8_index_query(self, forward_batch: ForwardBatch) -> bool:
         """Whether the sparse indexer consumes an E4M3 projection on this step."""
