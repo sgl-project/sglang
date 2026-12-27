@@ -311,8 +311,24 @@ class _ProfilerList(_ProfilerBase):
         self.inners = inners
 
     def start(self):
-        for inner in self.inners:
-            inner.start()
+        started: List[_ProfilerBase] = []
+        try:
+            for inner in self.inners:
+                inner.start()
+                started.append(inner)
+        except BaseException:
+            # Unwind started profilers so a later startup failure does not leave
+            # one recording after startup reports failure.
+            for inner in reversed(started):
+                try:
+                    inner.stop()
+                except Exception:
+                    logger.warning(
+                        "Failed to stop %s after profiler startup failure",
+                        type(inner).__name__,
+                        exc_info=True,
+                    )
+            raise
 
     def stop(self):
         first_error: Optional[Exception] = None
