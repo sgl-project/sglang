@@ -103,36 +103,37 @@ class TestCaptureProfileContext(CustomTestCase):
 
 
 class TestCaptureOne(CustomTestCase):
-    def test_dspark_reverse_replay_preserves_proposals_across_buckets(self):
+    def test_dspark_target_consumes_draft_pool_output_across_buckets(self):
         target = _new_backend()
         draft = _new_backend(is_draft_worker=True)
         stream = torch.npu.Stream()
-        target._decode_runner.stream = stream
-        # Like the sampler, keep data used after verification outside capture.
+        draft._decode_runner.stream = stream
+        draft._decode_runner.model_runner.decode_cuda_graph_runner = (
+            draft._decode_runner
+        )
         inputs = torch.zeros(12, 6, device="npu")
-        proposals = torch.zeros_like(inputs)
 
         def propose(bs):
-            return proposals[:bs].copy_((inputs[:bs] * 2) + 1)
+            return (inputs[:bs] * 2) + 1
 
         def verify(bs):
-            return (proposals[:bs] * 3) + 2
+            return (draft._outputs[(bs,)] * 3) + 2
 
-        with torch.npu.stream(stream), target.capture_session(stream):
+        with torch.npu.stream(stream), draft.capture_session(stream):
             for bs in (12, 1):
-                target.capture_one((bs,), lambda bs=bs: verify(bs))
+                draft.capture_one((bs,), lambda bs=bs: propose(bs))
         with (
             get_forward().scoped(
                 npu_dspark_graph_pair=(
                     draft._decode_runner.model_runner,
-                    target._decode_runner,
+                    target._decode_runner.model_runner,
                 )
             ),
             torch.npu.stream(stream),
-            draft.capture_session(stream),
+            target.capture_session(stream),
         ):
             for bs in (12, 1):
-                draft.capture_one((bs,), lambda bs=bs: propose(bs))
+                target.capture_one((bs,), lambda bs=bs: verify(bs))
         torch.npu.synchronize()
         self.assertEqual(draft._graphs[(1,)].pool(), target._graphs[(12,)].pool())
 
@@ -143,7 +144,7 @@ class TestCaptureOne(CustomTestCase):
             with target.replay_session():
                 target._graphs[(bs,)].replay()
             expected = torch.full((bs, 6), float(2 * step + 1))
-            torch.testing.assert_close(proposals[:bs].cpu(), expected)
+            torch.testing.assert_close(draft._outputs[(bs,)].cpu(), expected)
             torch.testing.assert_close(target._outputs[(bs,)].cpu(), expected * 3 + 2)
 
     def test_captures_and_stores_graph(self):

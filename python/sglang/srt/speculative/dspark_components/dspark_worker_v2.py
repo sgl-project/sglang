@@ -203,7 +203,7 @@ def _can_allocate(device: str, num_bytes: int) -> bool:
     return True
 
 
-def _draft_graph_pool_scope(
+def _target_graph_pool_scope(
     *,
     device: str,
     capture_decode_cuda_graph: bool,
@@ -216,15 +216,13 @@ def _draft_graph_pool_scope(
         and capture_decode_cuda_graph
         and envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.get()
         and verify_mode == "static"
+        # Mid-fold writes into the already captured target's input buffer.
+        and not envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get()
     ):
-        # Only the matching draft may borrow this target's scratch.
         return get_forward().scoped(
-            npu_dspark_graph_pair=(
-                draft_model_runner,
-                target_model_runner.decode_cuda_graph_runner,
-            )
+            npu_dspark_graph_pair=(draft_model_runner, target_model_runner)
         )
-    return nullcontext()
+    return None
 
 
 class DSparkWorkerV2(BaseSpecWorker):
@@ -919,6 +917,17 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         return False
 
+    def target_graph_pool_scope(self):
+        if get_parallel().pp_size != 1:
+            return None
+        return _target_graph_pool_scope(
+            device=self.device,
+            capture_decode_cuda_graph=self._decode_graph_allowed,
+            verify_mode=self._verify_planner.mode_value,
+            draft_model_runner=self.draft_model_runner,
+            target_model_runner=self.model_runner,
+        )
+
     def init_cuda_graphs(self):
         if not self._hosts_draft:
             return
@@ -946,16 +955,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                             make_draft_sampler_capture_hook(self._draft_sampler)
                         )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
-            with _draft_graph_pool_scope(
-                device=self.device,
-                capture_decode_cuda_graph=capture_decode_cuda_graph,
-                verify_mode=self._verify_planner.mode_value,
-                draft_model_runner=self.draft_model_runner,
-                target_model_runner=self.model_runner,
-            ):
-                self._draft_worker.init_cuda_graphs(
-                    capture_decode_cuda_graph=capture_decode_cuda_graph
-                )
+            self._draft_worker.init_cuda_graphs(
+                capture_decode_cuda_graph=capture_decode_cuda_graph
+            )
 
     def set_draft_sampler_buffers(self, buffers) -> None:
         self._draft_sampler_buffers = buffers

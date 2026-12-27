@@ -411,32 +411,28 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         )
         return profile_context
 
-    def _select_capture_pool(self, stream):
+    def _shared_draft_backend(self, stream):
         pair = get_forward().npu_dspark_graph_pair
         if pair is not None:
             draft, target_runner = pair
-            target = getattr(target_runner, "backend", None)
+            draft_runner = draft.decode_cuda_graph_runner
+            backend = draft_runner.backend if draft_runner is not None else None
             if (
-                self._decode_runner.model_runner is draft
+                self._decode_runner.model_runner is target_runner
+                and not target_runner.is_draft_worker
                 and draft.is_draft_worker
                 and self._decode_runner.capture_forward_mode.is_target_verify()
-                and isinstance(target, NPUCudaGraphBackend)
-                and target._pool is not None
-                and target._device_id == self._device_id
-                and target_runner.stream == stream
-                and target_runner.capture_forward_mode.is_target_verify()
+                and isinstance(backend, NPUCudaGraphBackend)
+                and backend._pool is not None
+                and backend._device_id == self._device_id
+                and draft_runner.stream == stream
+                and draft_runner.capture_forward_mode.is_target_verify()
                 and not self._uses_memory_saver()
-                and not target._uses_memory_saver()
+                and not backend._uses_memory_saver()
             ):
-                # Draft hidden states are consumed before target replay. Values
-                # needed for acceptance live in the sampler's persistent buffers.
-                if target._replay_order is None:
-                    target._replay_order = _DSparkReplayOrder()
-                self._replay_order = target._replay_order
-                logger.info("DSpark draft shares the target NPU graph pool.")
-                return target._pool
+                return backend
             logger.warning("DSpark NPU graph pool incompatible, using a private pool.")
-        return self._device_module.graph_pool_handle()
+        return None
 
     def _uses_memory_saver(self) -> bool:
         return (
@@ -448,17 +444,29 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     def capture_session(self, stream):
         # A failed session may have replaced some previously captured shapes.
         graphs, outputs = self._graphs.copy(), self._outputs.copy()
-        pool, replay_order = self._pool, self._replay_order
+        pool = self._pool
+        draft = None
         try:
-            if self._pool is None:
-                self._pool = self._select_capture_pool(stream)
+            if pool is None:
+                draft = self._shared_draft_backend(stream)
+                self._pool = (
+                    draft._pool
+                    if draft is not None
+                    else self._device_module.graph_pool_handle()
+                )
             set_graph_pool_id(self._pool)
             self._capture_stream = stream
             yield
         except BaseException:
             self._graphs, self._outputs = graphs, outputs
-            self._pool, self._replay_order = pool, replay_order
+            self._pool = pool
             raise
+        else:
+            if draft is not None:
+                if draft._replay_order is None:
+                    draft._replay_order = _DSparkReplayOrder()
+                self._replay_order = draft._replay_order
+                logger.info("DSpark target shares the draft NPU graph pool.")
         finally:
             self._capture_stream = None
 

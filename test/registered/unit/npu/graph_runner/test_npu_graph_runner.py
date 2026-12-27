@@ -40,6 +40,7 @@ def make_backend(*, dflash=False, dspark=False, ngram=False, width=1, bs=4, raw_
         _make_graph_key=lambda bs: runner_mod.ShapeKey(size=bs),
     )
     backend._decode_runner = runner
+    backend._replay_order = None
     return backend, runner, attention
 
 
