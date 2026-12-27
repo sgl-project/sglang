@@ -97,6 +97,8 @@ _H26_STREAMS = None
 # costs a non-PDL launch hop at q_b and a join hop at the attention. The KV write stays on kv_s. Same kernels,
 # same inputs, same order on each tensor: bitwise.
 _H143_DQSTREAM = os.environ.get("SGLANG_OPT_H143_DQSTREAM", "0").strip() not in ("", "0")
+# SGLANG_OPT_H146_ABS6=1 (H146): target-verify absorb chain (q_b, w_kc bmm, E4M3 q, E4M3 KV write) in one launch
+_H146_ABS6 = os.environ.get("SGLANG_OPT_H146_ABS6", "0").strip() not in ("", "0")
 _H26_PRELAUNCH = os.environ.get("SGLANG_OPT_H26_PRELAUNCH", "0").strip() not in ("", "0") and os.environ.get(
     "SGLANG_OPT_H26_DSA_SCHED", "0"
 ).strip() not in ("", "0")
@@ -663,6 +665,10 @@ class DeepseekMLAForwardMixin:
                     h26_fork.record(current_stream)
                 if not self.dsa_decode_absorb_under_indexer:
                     k_nope = k_nope.unsqueeze(1)
+                if _H146_ABS6:
+                    from sglang.srt.layers import h146_gate as _h146_gate
+
+                    _h146_gate.clear()
                 h143_ran_idx = self.should_run_indexer(prev_topk_indices)
                 if h143_ran_idx:
                     topk_indices = self.run_mla_indexer(
@@ -725,12 +731,37 @@ class DeepseekMLAForwardMixin:
                     # parent's stream; alt first would run the layer's rest on a new one.
                     with torch.cuda.stream(self.alt_stream):
                         k_nope = k_nope.unsqueeze(1)
-                        q = (
-                            self.q_b_proj_replicated_forward(q)
-                            if q_replicate_active
-                            else self.q_b_proj_forward(q)
-                        )
-                        if self._decode_absorb_on_alt_stream():
+                        h146_out = None
+                        if (
+                            _H146_ABS6
+                            and not q_replicate_active
+                            and _DSA_QFP8_ON_ALT
+                            and self.rotary_emb is None
+                            and getattr(self, "_h146_state", None) is not None
+                            and uses_raw_fp8_dsa_kv_layout(
+                                get_exec().kernel.dsa_decode_backend
+                            )
+                            and get_attn_backend().kv_cache_dtype
+                            == torch.float8_e4m3fn
+                        ):
+                            # SGLANG_OPT_H146_ABS6: q_b + w_kc absorb + E4M3 q cast + E4M3 KV write in one
+                            # clustered launch on this stream (target verify, M <= 8); None: stock below.
+                            from sglang.srt.models.deepseek_common import h146_abs6 as _h146
+
+                            h146_out = _h146.try_run(
+                                self, q, k_nope, latent_cache, forward_batch,
+                                alt_stream=self.alt_stream,
+                            )
+                        if h146_out is not None:
+                            q_nope, q_pe, k_pe, q_nope_out_alt = h146_out
+                            self._kv_cache_saved_early = True
+                        else:
+                            q = (
+                                self.q_b_proj_replicated_forward(q)
+                                if q_replicate_active
+                                else self.q_b_proj_forward(q)
+                            )
+                        if h146_out is None and self._decode_absorb_on_alt_stream():
                             q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
                             w_kc = self.w_kc_qrep if q_replicate_active else self.w_kc
                             if uses_raw_fp8_dsa_kv_layout(

@@ -2162,6 +2162,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # call only this.
         if not is_nextn:
             self._prepare_fused_decode_layers()
+            # SGLANG_OPT_H146_ABS6: per-layer A-fragment weight blobs + compiled kernel, before graph capture
+            from sglang.srt.models.deepseek_common import h146_abs6 as _h146
+
+            if _h146.ENABLED:
+                _h146.prepare_model(self)
 
     def _prewarm_mhc_prefill_buckets(self) -> None:
         """Compile the mHC pre-norm kernels for every token-count bucket at load.

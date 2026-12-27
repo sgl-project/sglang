@@ -27,6 +27,7 @@ def _h89_kg_linear(x, w):
 from sglang.srt.layers.attention.dsa import indexer_qpath_fused as _indexer_qpath
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+from sglang.srt.layers import h146_gate as _h146_gate  # noqa: E402
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
 )
@@ -1421,6 +1422,8 @@ class IndexerKPool(MultiPlatformOp):
                 pool_max_seq_len,
                 clean_logits=False,
             )
+        if _h146_gate.MODE == 2:
+            _h146_gate.mark_logits()
         return self._topk_from_kpool_logits(
             logits=logits,
             pool_lens=pool_seqlens,
