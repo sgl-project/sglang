@@ -85,6 +85,9 @@ pub(crate) struct ServerInfo {
 pub(crate) struct DpListener {
     pub(crate) dp_rank: u32,
     pub(crate) url: String,
+    /// The listener's `--ssl-port` twin, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tls_url: Option<String>,
 }
 
 impl ServerInfo {

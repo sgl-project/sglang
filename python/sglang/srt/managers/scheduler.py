@@ -12,6 +12,7 @@
 # limitations under the License.
 # ======================================================================="""A scheduler that manages a tensor parallel GPU worker."""
 
+import copy
 import dataclasses
 import faulthandler
 import logging
@@ -82,6 +83,8 @@ try:
 except ImportError:
     initialize_mamba_selective_state_update_backend = None
 import traceback
+
+import msgspec
 
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
@@ -285,8 +288,14 @@ from sglang.srt.managers.schedule_batch import (
     schedule_batch_field_names,
     schedule_batch_field_values,
 )
-from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.schedule_policies.planner import (
+    WAITING_QUEUE_PREFIX_MATCH_MAX,
+    SchedulePlanner,
+)
 from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
+from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
+    ShortestPrefillTiers,
+)
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -342,6 +351,7 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
     RECORD_STEP_TIME,
     PrefillStats,
     SchedulerMetricsReporter,
+    _prefill_attention_pairs,
 )
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
@@ -421,6 +431,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.window_retirement import protect_prefill_windows
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -434,7 +445,14 @@ from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
-from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
+from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
+from sglang.srt.multimodal.transport.paired_shm_cache import (
+    clear_mm_shm_receiver_cache,
+)
+from sglang.srt.multimodal.transport.receive_budget import (
+    ReceiveFeatureBudget,
+    resolve_receive_feature_gpu_budget_bytes,
+)
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
     flush_trace_batch,
@@ -464,6 +482,7 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -476,9 +495,6 @@ from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.spec_sampling_mask import (
-    validate_spec_sampling_mask_request,
-)
 from sglang.srt.speculative.uno_validation import validate_uno_request
 from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
@@ -566,19 +582,20 @@ def _accumulate_decode_moment(
     totals: list[float],
     batch_size: int,
     step_us: int,
-    generated: int,
+    generated: Optional[int] = None,
 ) -> None:
+    """Add one step to [n, Σb, Σt, Σb², Σb·t] and, with ``generated``, Σg."""
     if batch_size <= 0 or step_us <= 0:
         return
     b = float(batch_size)
     t = float(step_us)
-    g = float(generated)
     totals[0] += 1.0
     totals[1] += b
     totals[2] += t
     totals[3] += b * b
     totals[4] += b * t
-    totals[5] += g
+    if generated is not None:
+        totals[5] += float(generated)
 
 
 _is_npu = is_npu()
@@ -599,6 +616,9 @@ class Scheduler(
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
+    # The gang's decode moments, set in init_load_inquirer; a scheduler built
+    # without it (a test double) records no gang step.
+    decode_moment_gang_totals: Optional[list[float]] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
 
@@ -625,6 +645,8 @@ class Scheduler(
     _copy_done_events: Optional[tuple] = None
     _copy_done_idx: int = 0
     _d2h_pinned_ring: Optional[PinnedSmallD2HRing] = None
+    # Class-level default so stub schedulers built via __new__ keep the merge order.
+    sort_running_longest_kv_first: bool = False
 
     def __init__(
         self,
@@ -1616,6 +1638,23 @@ class Scheduler(
             ),
         )
 
+    def _combined_graph_memory_usage(self) -> dict[str, float]:
+        return combine_graph_memory_usage(
+            self.tp_worker.graph_memory_usage,
+            (
+                None
+                if self.draft_worker is None
+                else self.draft_worker.graph_memory_usage
+            ),
+        )
+
+    def emit_graph_memory_usage(self) -> None:
+        if not get_observability().enable_metrics:
+            return
+        self.metrics_collector.emit_graph_memory_usage(
+            self._combined_graph_memory_usage()
+        )
+
     def emit_metrics_constants(self) -> None:
         if not get_observability().enable_metrics:
             return
@@ -1628,14 +1667,7 @@ class Scheduler(
             kv_cache_memory_usage_gb=(
                 self.token_to_kv_pool_allocator.get_kvcache().mem_usage
             ),
-            graph_memory_usage_gb=combine_graph_memory_usage(
-                self.tp_worker.graph_memory_usage,
-                (
-                    None
-                    if self.draft_worker is None
-                    else self.draft_worker.graph_memory_usage
-                ),
-            ),
+            graph_memory_usage_gb=self._combined_graph_memory_usage(),
             page_size=self.page_size,
             num_pages=self.max_total_num_tokens
             // self.token_to_kv_pool_allocator.page_size,
@@ -1700,6 +1732,13 @@ class Scheduler(
         )
         self._last_logged_elastic_radix_namespace: Optional[str] = None
         attn_backend = self.tp_worker.model_runner.attn_backend
+        # Two-batch overlap splits the batch by row index; HiSparse is untested.
+        self.sort_running_longest_kv_first = (
+            attn_backend is not None
+            and attn_backend.resolve(ForwardMode.DECODE).prefers_longest_kv_first
+            and not get_exec().overlap.enable_two_batch_overlap
+            and not self.enable_hisparse
+        )
         self.session_controller = SessionController(
             self.tree_cache,
             # Publishing a streaming turn needs the recurrent state saved at an
@@ -1849,6 +1888,12 @@ class Scheduler(
             uniboost_rank_invariant=get_parallel().tp_size > 1
             or get_parallel().pp_size > 1,
             uniboost_step_clock=lambda: self.forward_ct,
+            prefill_chunk_share_min_tokens=get_schedule().prefill_chunk_share_min_tokens,
+            shortest_prefill_tiers=ShortestPrefillTiers.from_args(
+                small_tokens=get_schedule().shortest_prefill_small_bypass_tokens,
+                soft_age_s=get_schedule().shortest_prefill_age_cap_s,
+                hard_age_s=get_schedule().shortest_prefill_hard_age_cap_s,
+            ),
         )
         self.schedule_planner.on_bounded_lpm_state_change = lambda active: (
             self.waiting_queue.set_on_leave(
@@ -1924,6 +1969,7 @@ class Scheduler(
             model_runner = getattr(self.tp_worker, "model_runner", None)
             if model_runner is not None:
                 model_runner.elastic_park_hook = self.park_retired_rank
+                model_runner.elastic_graph_recapture_hook = self.emit_graph_memory_usage
 
         # Init memory saver, profiler and metric stats
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -2803,8 +2849,21 @@ class Scheduler(
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
-        self.process_input_requests(recv_reqs)
-        return received_reqs
+        track_held_pp_relay = (
+            get_parallel().pp_size > 1
+            and get_parallel().pp_rank == 0
+            and self.mm_feature_receive_budget is not None
+        )
+        self._last_dispatched_req_ids = set() if track_held_pp_relay else None
+        try:
+            self.process_input_requests(recv_reqs)
+            if track_held_pp_relay:
+                return self._prepare_held_pp_relay_requests(
+                    received_reqs, self._last_dispatched_req_ids
+                )
+            return received_reqs
+        finally:
+            self._last_dispatched_req_ids = None
 
     def _process_input_request(self, recv_req) -> None:
         # Before any early exit, so every request releases its CUDA IPC pool slot.
@@ -2814,44 +2873,62 @@ class Scheduler(
                     get_device().gpu_id
                 )
 
+        pp_relay_states = None
         vmm_errors = None
-        if get_mm().mm_feature_transport == "cuda_vmm":
+        if self.mm_feature_receive_budget is not None:
+            if get_parallel().pp_size > 1:
+                pp_relay_states = self._snapshot_mm_inputs_for_pp_relay(recv_req)
             vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
+            if pp_relay_states:
+                pp_relay_states = self._capture_pp_relay_states(
+                    pp_relay_states, vmm_errors
+                )
 
-        if (
-            not isinstance(
-                recv_req, (TokenizedGenerateReqInput, BatchTokenizedGenerateReqInput)
-            )
-            or is_health_check_generate_req(recv_req)
-            or (vmm_errors is not None and any(vmm_errors))
-        ):
-            # Anything but a plain generate request is an ordering barrier.
-            self._flush_linker_ingress_batch()
-
-        # Skip health check when server is busy — ongoing requests already carry health info.
-        if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
-            for_health_check=True
-        ):
-            self.return_health_check_ipcs.append(
-                getattr(recv_req, "http_worker_ipc", None)
-            )
-            return
-
-        if vmm_errors is not None and any(vmm_errors):
-            self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
-            return
-
-        output = self._request_dispatcher(recv_req)
-        if output is None:
-            output = self._rust_control_ack(recv_req)
-        if output is not None:
-            if get_parallel().pp_size > 1 and isinstance(
-                output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput)
+        try:
+            if (
+                not isinstance(
+                    recv_req,
+                    (TokenizedGenerateReqInput, BatchTokenizedGenerateReqInput),
+                )
+                or is_health_check_generate_req(recv_req)
+                or (vmm_errors is not None and any(vmm_errors))
             ):
-                # Answered by the first stage once every stage has run it.
-                self._pp_pass_verdict(output, recv_req)
-            else:
-                self.send_control_output(output, recv_req)
+                # Anything but a plain generate request is an ordering barrier.
+                self._flush_linker_ingress_batch()
+
+            # Skip health check when server is busy — ongoing requests already carry health info.
+            if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
+                for_health_check=True
+            ):
+                self.return_health_check_ipcs.append(
+                    getattr(recv_req, "http_worker_ipc", None)
+                )
+                return
+
+            if vmm_errors is not None and any(vmm_errors):
+                self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
+                return
+
+            output = self._request_dispatcher(recv_req)
+            if output is None:
+                output = self._rust_control_ack(recv_req)
+            if output is not None:
+                if get_parallel().pp_size > 1 and isinstance(
+                    output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput)
+                ):
+                    # Answered by the first stage once every stage has run it.
+                    self._pp_pass_verdict(output, recv_req)
+                else:
+                    self.send_control_output(output, recv_req)
+        finally:
+            if pp_relay_states:
+                # Build relay payloads after dispatch so turn-local mutations
+                # (e.g. session BOS stripping) stay aligned with input_ids while
+                # adjust_mm_offsets(copy_items=True) does not leak absolute offsets.
+                for tokenized_req, relay_mm in self._build_pp_relay_mm_inputs(
+                    pp_relay_states
+                ):
+                    tokenized_req.mm_inputs = relay_mm
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
     def process_input_requests(self, recv_reqs: List):
@@ -2873,8 +2950,11 @@ class Scheduler(
             if self.kv_release_gate is None
             else self.kv_release_gate.admit(recv_reqs)
         )
+        dispatched_ids = getattr(self, "_last_dispatched_req_ids", None)
         try:
             for recv_req in inputs:
+                if dispatched_ids is not None:
+                    dispatched_ids.add(id(recv_req))
                 self._process_input_request(recv_req)
             self._flush_linker_ingress_batch()
         finally:
@@ -2933,12 +3013,9 @@ class Scheduler(
             if sender is not None:
                 from sglang.srt.managers.io_struct import (
                     ElasticControlOutput,
-                    wrap_as_pickle,
                 )
 
-                output = ElasticControlOutput(
-                    sender_dp_rank=sender, payload=wrap_as_pickle(output)
-                )
+                output = ElasticControlOutput(sender_dp_rank=sender, payload=output)
             self.ipc_channels.send_to_tokenizer.send_output(output, recv_req)
 
     @staticmethod
@@ -2973,42 +3050,204 @@ class Scheduler(
             return tuple(recv_req)
         return ()
 
-    def _gather_vmm_materialization_errors(
-        self, local_error: Optional[str]
-    ) -> List[Optional[str]]:
-        if not (
-            torch.distributed.is_available()
-            and torch.distributed.is_initialized()
-            and self.dp_tp_cpu_group is not None
-        ):
-            return [local_error]
+    def _snapshot_mm_inputs_for_pp_relay(self, recv_req):
+        """Isolate ``mm_inputs`` on ``recv_req`` so PP stage-0 materialization
+        keeps ``recv_req`` as the live dispatch envelope (preserving PP handoff
+        fields such as ``pp_prefetch_ticketed`` and external-cache boundaries)
+        while leaving a wire-compatible relay payload after dispatch."""
+        snapshots = []
+        for idx, tokenized_req in enumerate(self._tokenized_requests(recv_req)):
+            mm_inputs = tokenized_req.mm_inputs
+            if not isinstance(mm_inputs, MultimodalProcessorOutput):
+                continue
+            cloned_items = []
+            for item in mm_inputs.mm_items:
+                # copy.copy preserves _embedding_pool_lease outside struct fields.
+                copied_item = copy.copy(item)
+                copied_item.model_specific_data = dict(item.model_specific_data)
+                cloned_items.append(copied_item)
+            cloned_mm = msgspec.structs.replace(mm_inputs, mm_items=cloned_items)
+            wrapper_lease = mm_inputs.__dict__.get("_embedding_pool_lease")
+            if wrapper_lease is not None:
+                cloned_mm.__dict__["_embedding_pool_lease"] = wrapper_lease
+            tokenized_req.mm_inputs = cloned_mm
+            # Hold only the wire-compatible envelope without raw items or leases.
+            relay_template = msgspec.structs.replace(mm_inputs, mm_items=[])
+            snapshots.append((idx, tokenized_req, relay_template))
+        return snapshots
 
-        world_size = torch.distributed.get_world_size(group=self.dp_tp_cpu_group)
+    @staticmethod
+    def _capture_pp_relay_states(snapshots, vmm_errors: Optional[List[Optional[str]]]):
+        """Capture materialized turn-local items before dispatch mutates ``local_mm``."""
+        states = []
+        for idx, tokenized_req, relay_template in snapshots:
+            err = vmm_errors[idx] if vmm_errors is not None else None
+            if err is not None:
+                states.append((tokenized_req, relay_template, None, None, err))
+                continue
+            local_mm = tokenized_req.mm_inputs
+            assert isinstance(local_mm, MultimodalInputs)
+            states.append(
+                (tokenized_req, relay_template, local_mm, list(local_mm.mm_items), None)
+            )
+        return states
+
+    @staticmethod
+    def _build_pp_relay_mm_inputs(states):
+        """Build wire-compatible PP relay payloads from materialized turn-local items."""
+        relay_pairs = []
+        for tokenized_req, relay_template, local_mm, turn_local_items, err in states:
+            if err is not None:
+                relay_pairs.append((tokenized_req, MMInputsProcessError(err)))
+                continue
+            relay_items = [
+                msgspec.structs.replace(
+                    item,
+                    feature=None,
+                    precomputed_embeddings=None,
+                    model_specific_data={
+                        k: v
+                        for k, v in item.model_specific_data.items()
+                        if not isinstance(v, CudaIpcTensorTransportProxy)
+                    },
+                )
+                for item in turn_local_items
+            ]
+            relay_pairs.append(
+                (
+                    tokenized_req,
+                    msgspec.structs.replace(
+                        relay_template,
+                        mm_items=relay_items,
+                        padded_input_ids=local_mm.padded_input_ids,
+                    ),
+                )
+            )
+        return relay_pairs
+
+    @staticmethod
+    def _copy_req_with_relay_mm_inputs(recv_req, relay_by_id: Dict[int, Any]):
+        """Return a shallow request copy carrying wire-compatible relay ``mm_inputs``."""
+        if isinstance(
+            recv_req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
+        ):
+            return msgspec.structs.replace(
+                recv_req, mm_inputs=relay_by_id[id(recv_req)]
+            )
+        if isinstance(
+            recv_req,
+            (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput),
+        ):
+            return msgspec.structs.replace(
+                recv_req,
+                batch=[
+                    (
+                        msgspec.structs.replace(sub, mm_inputs=relay_by_id[id(sub)])
+                        if id(sub) in relay_by_id
+                        else sub
+                    )
+                    for sub in recv_req.batch
+                ],
+            )
+        return recv_req
+
+    def _prepare_held_pp_relay_requests(
+        self, received_reqs: List, dispatched_ids: Set[int]
+    ) -> List:
+        """Materialize PP0 requests held behind a pause/gate before relaying them so
+        failures propagate as ``MMInputsProcessError`` and raw proxies are not sent."""
+        if all(id(req) in dispatched_ids for req in received_reqs):
+            return received_reqs
+        relay_reqs = []
+        for req in received_reqs:
+            if id(req) in dispatched_ids:
+                relay_reqs.append(req)
+                continue
+            snapshots = self._snapshot_mm_inputs_for_pp_relay(req)
+            if not snapshots:
+                relay_reqs.append(req)
+                continue
+            vmm_errors = self._materialize_cuda_vmm_inputs(req)
+            states = self._capture_pp_relay_states(snapshots, vmm_errors)
+            relay_pairs = self._build_pp_relay_mm_inputs(states)
+            for tokenized_req, relay_mm in relay_pairs:
+                if isinstance(relay_mm, MMInputsProcessError):
+                    # Keep the same rejection on the held PP0 request for drain time.
+                    tokenized_req.mm_inputs = relay_mm
+            relay_by_id = {id(t_req): relay_mm for t_req, relay_mm in relay_pairs}
+            relay_reqs.append(self._copy_req_with_relay_mm_inputs(req, relay_by_id))
+        return relay_reqs
+
+    def _vmm_error_consensus_groups(self) -> List:
+        """CPU groups whose ranks share a request queue and must reject together."""
+        groups: List = []
+        dp_tp_group = getattr(self, "dp_tp_cpu_group", None)
+        if dp_tp_group is not None:
+            groups.append(dp_tp_group)
+        # Under attention DP + CP (e.g. TP=4, DP=2, CP=2), dp_tp_cpu_group is
+        # attn_tp_cpu_group (world_size=1), so CP peers need their own vote.
+        attn_cp_group = getattr(self, "attn_cp_cpu_group", None)
+        tp_cpu_group = getattr(self, "tp_cpu_group", None)
+        if (
+            attn_cp_group is not None
+            and attn_cp_group is not dp_tp_group
+            and dp_tp_group is not tp_cpu_group
+        ):
+            groups.append(attn_cp_group)
+        return groups
+
+    def _gather_group_vmm_errors(
+        self, group, local_error: Optional[str]
+    ) -> Optional[List[Optional[str]]]:
+        world_size = torch.distributed.get_world_size(group=group)
         if world_size == 1:
             # all_gather_object still pickles and runs two collectives on a
             # one-rank group, on the scheduler thread for every multimodal request.
-            return [local_error]
+            return None
         # One fixed-size flag on every request; the object gather (two
         # collectives plus pickling) runs only when some rank failed.
         failed = int(local_error is not None)
-        exchange = get_shm_exchange(self.dp_tp_cpu_group, kind="vmm_errors")
+        exchange = get_shm_exchange(group, kind="vmm_errors")
         if exchange is not None:
             any_failed = any(row[0] for row in exchange.allgather([failed]))
         else:
             flag = torch.tensor([failed], dtype=torch.int32)
             torch.distributed.all_reduce(
-                flag, op=torch.distributed.ReduceOp.MAX, group=self.dp_tp_cpu_group
+                flag, op=torch.distributed.ReduceOp.MAX, group=group
             )
             any_failed = bool(flag.item())
         if not any_failed:
             return [None] * world_size
-        errors = [None] * world_size
+        errors: List[Optional[str]] = [None] * world_size
         torch.distributed.all_gather_object(
             errors,
             local_error,
-            group=self.dp_tp_cpu_group,
+            group=group,
         )
         return errors
+
+    def _gather_vmm_materialization_errors(
+        self, local_error: Optional[str]
+    ) -> List[Optional[str]]:
+        if not (
+            torch.distributed.is_available() and torch.distributed.is_initialized()
+        ):
+            return [local_error]
+        groups = self._vmm_error_consensus_groups()
+        if not groups:
+            return [local_error]
+        active_errors: Optional[List[Optional[str]]] = None
+        propagated_error = local_error
+        for group in groups:
+            group_errors = self._gather_group_vmm_errors(group, propagated_error)
+            if group_errors is None:
+                continue
+            active_errors = group_errors
+            if propagated_error is None:
+                first_err = next((e for e in group_errors if e is not None), None)
+                if first_err is not None:
+                    propagated_error = first_err
+        return active_errors if active_errors is not None else [local_error]
 
     def _materialize_cuda_vmm_inputs(self, recv_req) -> Optional[List[Optional[str]]]:
         """Materialize each request and agree on failures across TP ranks."""
@@ -3021,6 +3260,9 @@ class Scheduler(
             # The request broadcast makes this skip consistent across ranks.
             if tokenized_req.mm_inputs is None:
                 request_errors.append(None)
+                continue
+            if isinstance(tokenized_req.mm_inputs, MMInputsProcessError):
+                request_errors.append(tokenized_req.mm_inputs.message)
                 continue
 
             local_error = None
@@ -3131,16 +3373,19 @@ class Scheduler(
 
     def maybe_init_mm_feature_receive_budget(self) -> None:
         self.mm_feature_receive_budget = None
-        if get_mm().mm_feature_transport == "cuda_vmm":
+        gpu_budget_bytes = resolve_receive_feature_gpu_budget_bytes(
+            get_mm().mm_feature_transport, envs.SGLANG_MM_FEATURE_CACHE_MB.get()
+        )
+        if gpu_budget_bytes is not None:
             self.mm_feature_receive_budget = ReceiveFeatureBudget(
                 device_index=torch.cuda.current_device(),
-                # Reserved per rank out of the KV budget by mm_runtime_reservation_gb.
-                gpu_budget_bytes=envs.SGLANG_MM_FEATURE_CACHE_MB.get() << 20,
+                gpu_budget_bytes=gpu_budget_bytes,
             )
             # The error-consensus exchange is collective on first use: create it
             # here, where every rank is in step, so a failure shows at startup
             # instead of hanging the first multimodal request.
-            get_shm_exchange(self.dp_tp_cpu_group, kind="vmm_errors")
+            for group in self._vmm_error_consensus_groups():
+                get_shm_exchange(group, kind="vmm_errors")
 
     def maybe_init_scripted_scheduler_hook(self) -> None:
         if envs.SGLANG_TEST_SCRIPTED_RUNTIME.get():
@@ -3446,9 +3691,16 @@ class Scheduler(
 
     def init_load_inquirer(self) -> None:
         self.total_prefill_uncached_tokens = 0
+        self.total_prefill_attention_pairs = 0
         self.total_prefill_busy_us = 0
         self.total_prefill_steps = 0
         self.decode_moment_totals: list[float] = [0.0] * 6
+        # The gang's decode moments [n, ΣB, Σt, ΣB², ΣB·t] (_record_gang_step);
+        # they stay zero on every rank but DP gather slot 0.
+        self.decode_moment_gang_totals: list[float] = [0.0] * 5
+        self._prev_gang_launch: Optional[Tuple[int, float]] = None
+        # Launches in a row whose batch carried a gang batch.
+        self._gang_decode_run = 0
         self._prev_step: Optional[Tuple[int, float, bool]] = None
         self._prev_prefill_end_ts: Optional[float] = None
         self._sched_idled = False
@@ -3463,6 +3715,7 @@ class Scheduler(
             get_max_running_requests=self.get_max_running_requests,
             pool_stats_observer=self.pool_stats_observer,
             tp_worker=self.tp_worker,
+            draft_worker=self.draft_worker,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             spec_algorithm=self.spec_algorithm,
             get_running_batch=lambda: self.running_batch,
@@ -3489,9 +3742,13 @@ class Scheduler(
             get_total_prefill_uncached_tokens=lambda: (
                 self.total_prefill_uncached_tokens
             ),
+            get_total_prefill_attention_pairs=lambda: (
+                self.total_prefill_attention_pairs
+            ),
             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
             get_total_prefill_steps=lambda: self.total_prefill_steps,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
+            get_decode_moment_gang_totals=lambda: self.decode_moment_gang_totals,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
             # The embedded Rust listener counts its generations as it drains
             # them; the receiver counts a TokenizerManager's.
@@ -4315,34 +4572,20 @@ class Scheduler(
             return
 
         if req.return_sampling_mask:
-            if (
-                self.disaggregation_mode != DisaggregationMode.NULL
-                and not self.disagg_metadata_buffers.enable_sampling_mask
-            ):
-                self._reject_bad_request(
-                    req,
-                    "return_sampling_mask requires "
-                    "SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on both prefill and "
-                    "decode servers when using disaggregated serving.",
-                )
-                return
-            top_k = req.sampling_params.top_k
-            sampling_mask_cap = self.server_args.sampling_mask_max_tokens
-            if top_k != 1 and not (1 < top_k <= sampling_mask_cap):
-                error_msg = (
-                    "return_sampling_mask requires top_k=1 for greedy sampling "
-                    f"or finite 1 < top_k <= {sampling_mask_cap}; got top_k="
-                    f"{top_k}. Lower top_k or increase "
-                    "--sampling-mask-max-tokens."
-                )
-                self._reject_bad_request(req, error_msg)
-                return
-
-        if req.return_sampling_mask and not self.spec_algorithm.is_none():
-            error_msg = validate_spec_sampling_mask_request(req, self.spec_algorithm)
+            error_msg = validate_sampling_mask_request(
+                req,
+                max_tokens=self.server_args.sampling_mask_max_tokens,
+                spec_algorithm=self.spec_algorithm,
+                disaggregation_mode=self.disaggregation_mode,
+                transfer_backend=self.transfer_backend,
+            )
             if error_msg is not None:
                 self._reject_bad_request(req, error_msg)
                 return
+            # Prefill raises a zero budget to 1 to sample the handoff token, for
+            # which the client gets no row.
+            if req.sampling_params.max_new_tokens == 0:
+                req.return_sampling_mask = False
 
         # Handle multimodal inputs
         if recv_req.mm_inputs is not None:
@@ -4415,6 +4658,9 @@ class Scheduler(
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
 
+        if self._reject_over_mm_patch_budget(req):
+            return
+
         if req.eviction_request is not None:
             try:
                 req.eviction_request.validate_input(
@@ -4454,6 +4700,9 @@ class Scheduler(
                 # Even a queued abort would have to run a denoising block.
                 self.request_retirer.retire_unadmitted(req)
                 return
+        if req.sampling_params.max_new_tokens == 0:
+            # The clamps can also leave no output token.
+            req.return_sampling_mask = False
         if req.eviction_request is not None:
             max_pos_emb = int(
                 vars(self.model_config.hf_text_config).get("max_position_embeddings", 0)
@@ -4888,6 +5137,29 @@ class Scheduler(
             transfer_backend=self.transfer_backend,
         )
 
+    def _reject_over_mm_patch_budget(self, req: Req) -> bool:
+        mm = req.multimodal_inputs
+        if mm is None:
+            return False
+        cfg = get_schedule()
+        limits = (cfg.max_mm_patch_tokens_per_request, cfg.max_prefill_mm_patch_tokens)
+        if limits == (None, None):
+            return False
+        try:
+            total = mm.vit_patch_tokens()
+        except ValueError as error:
+            self._reject_bad_request(req, str(error))
+            return True
+        for limit, kind in zip(limits, ("per-request", "prefill batch")):
+            if limit is not None and total > limit:
+                self._reject_bad_request(
+                    req,
+                    f"The multimodal input requires {total} raw ViT patch tokens "
+                    f"after image alignment, exceeding the {kind} limit of {limit}.",
+                )
+                return True
+        return False
+
     def _reject_bad_request(self, req: Req, error_msg: str) -> None:
         """Return a validation error as a 400 without running the model."""
         self._flush_linker_ingress_batch()
@@ -5113,6 +5385,9 @@ class Scheduler(
             req.extend_image_inputs(image_inputs)
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
+
+        if self._reject_over_mm_patch_budget(req):
+            return
 
         # Validate prompts length
         error_msg = validate_input_length(
@@ -5354,6 +5629,8 @@ class Scheduler(
                 else:
                     # Merge running_batch with prefill batch
                     running_batch.merge_batch(last_batch)
+                    if self.sort_running_longest_kv_first:
+                        running_batch.sort_longest_kv_first()
 
         # Every step, not only after a merge: overlap merges a prefill's requests
         # before its result finishes them, and update_running_batch may never run.
@@ -5641,6 +5918,13 @@ class Scheduler(
         self._ack_waiting_health_checks()
         # Get priority queue
         self.schedule_planner.poll_storage_prefetches(self.waiting_queue)
+        consensus_now = (
+            header.clock_s
+            if self.schedule_planner.needs_consensus_clock
+            and self.waiting_queue
+            and (header := self.request_receiver.last_header) is not None
+            else None
+        )
         self.waiting_queue.reorder(
             self.schedule_planner.calc_priority(
                 self.waiting_queue,
@@ -5651,6 +5935,7 @@ class Scheduler(
                     if self.disagg_prefill_bootstrap_queue is not None
                     else []
                 ),
+                consensus_now=consensus_now,
             )
         )
 
@@ -5676,25 +5961,32 @@ class Scheduler(
         )
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
+        share_allows = None
         if resumed_req is not None:
             resumed_req.init_next_round_input()
             chunk_tokens = adder.chunk_budget(resumed_req)
             if adder.has_chunk_budget:
-                chunk_tokens = self.schedule_planner.next_chunk_tokens(
+                chunk_tokens, share_allows = self.schedule_planner.plan_chunked_req(
                     resumed_req,
                     self.waiting_queue,
                     chunk_tokens,
                     self.page_size,
                     processed_tokens=self.processed_tokens_counter,
+                    now=consensus_now,
                 )
             if (
                 adder.add_chunked_req(
-                    resumed_req, chunk_tokens, self.truncation_align_size
+                    resumed_req,
+                    chunk_tokens,
+                    self.truncation_align_size,
+                    expandable=share_allows is not None,
                 )
                 is None
             ):
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
+            if share_allows is not None and not adder.has_chunked_hold:
+                share_allows = None
 
         running_loras = (
             self._prefill_running_loras(adder=adder, running_batch=running_batch)
@@ -5710,7 +6002,13 @@ class Scheduler(
                 scan=scan,
                 waiting_held_rows=waiting_held_rows,
                 running_loras=running_loras,
+                chunk_share_allows=share_allows,
             )
+
+        if share_allows is not None and adder.expand_chunked_req(
+            self.truncation_align_size
+        ):
+            move([resumed_req], self.prefill_launched_reqs)
 
         return self._finish_prefill_batch(
             adder=adder,
@@ -5803,6 +6101,7 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        schedule = get_schedule()
         return self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -5815,7 +6114,8 @@ class Scheduler(
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.get_max_running_requests(),
-            prefill_max_requests=get_schedule().prefill_max_requests,
+            prefill_max_requests=schedule.prefill_max_requests,
+            max_prefill_mm_patch_tokens=schedule.max_prefill_mm_patch_tokens,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
@@ -5853,6 +6153,7 @@ class Scheduler(
         scan: PrefillScan,
         waiting_held_rows: int,
         running_loras: Optional[set[Optional[str]]],
+        chunk_share_allows: Optional[Callable[[Req, int], bool]] = None,
     ) -> None:
         """Admit compatible waiting requests and abort permanently unschedulable ones."""
         if (
@@ -5878,6 +6179,7 @@ class Scheduler(
             else self.waiting_queue
         )
         enable_mis = get_exec().features.enable_mis
+        passed_over = 0
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -5891,6 +6193,18 @@ class Scheduler(
                 running_loras=running_loras,
                 enable_mis=enable_mis,
             ):
+                if bounded_active:
+                    self.schedule_planner.mark_admission_skipped(req)
+                continue
+            if chunk_share_allows is not None and not chunk_share_allows(
+                req, adder.rem_chunk_tokens
+            ):
+                passed_over += 1
+                if (
+                    adder.rem_chunk_tokens < self.page_size
+                    or passed_over >= WAITING_QUEUE_PREFIX_MATCH_MAX
+                ):
+                    break
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
                 continue
@@ -7160,6 +7474,7 @@ class Scheduler(
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()
 
+        self._record_gang_step(batch)
         self._record_step_counters(batch, result)
 
         self.metrics_reporter.log_batch_result_stats(batch, result)
@@ -7219,6 +7534,7 @@ class Scheduler(
         if is_prefill:
             self.total_prefill_busy_us += step_us
             self.total_prefill_uncached_tokens += batch.extend_num_tokens
+            self.total_prefill_attention_pairs += _prefill_attention_pairs(batch)
             self.total_prefill_steps += 1
         else:
             batch_size = len(batch.reqs)
@@ -7228,6 +7544,35 @@ class Scheduler(
                 step_us,
                 result.get_num_generated_tokens(batch_size),
             )
+
+    def _record_gang_step(self, batch: ScheduleBatch) -> None:
+        """Add a step to the gang's decode moments. Only DP gather slot 0's
+        batches carry the gang's batch (dp_gang_decode_reqs), and that rank
+        launches every gang step in lockstep, an idle batch when it has no
+        requests of its own: its launch cadence is the gang's step time in
+        every mode, so this runs before any mode or health-check filter."""
+        gang = self.decode_moment_gang_totals
+        if gang is None:
+            return
+        prev = self._prev_gang_launch
+        self._prev_gang_launch = (batch.forward_iter, batch.launch_ts)
+        reqs = batch.dp_gang_decode_reqs
+        if not reqs:
+            self._gang_decode_run = 0
+            return
+        contiguous = (
+            prev is not None
+            and not batch.after_idle_gap
+            and prev[0] + 1 == batch.forward_iter
+        )
+        self._gang_decode_run = self._gang_decode_run + 1 if contiguous else 1
+        # The cadence times the step one launch back, two under the overlap
+        # schedule: sample once both of those carried a gang batch too.
+        if self._gang_decode_run < 3:
+            return
+        step_us = int((batch.launch_ts - prev[1]) * 1e6)
+        if step_us < STEP_MAX_US:
+            _accumulate_decode_moment(gang, reqs, step_us)
 
     def _ack_waiting_health_checks(self) -> None:
         probes = [r for r in self.waiting_queue if is_health_check_generate_req(r)]
@@ -7682,6 +8027,7 @@ class Scheduler(
 
             # Encoder outputs depend on the weights; drop them before empty_cache().
             clear_mm_embedding_cache()
+            clear_mm_shm_receiver_cache()
 
             if empty_cache:
                 current_platform.empty_cache()
