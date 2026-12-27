@@ -7,6 +7,8 @@
 
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod beam_format;
+#[cfg(feature = "render")]
+mod chat_protocol;
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
 mod error;
