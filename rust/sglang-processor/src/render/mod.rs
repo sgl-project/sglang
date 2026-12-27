@@ -81,6 +81,20 @@ pub(crate) enum PromptChunking {
     KimiK3,
 }
 
+/// Rendering mode for a `ChatFormatter::HuggingFace` formatter.
+#[derive(Clone)]
+pub enum HuggingFaceMode {
+    /// Strict Jinja renderer with full SGLang prompt parity.
+    Strict(Box<JinjaTemplate>),
+    /// Unported HuggingFace Jinja template rendered through typed compatibility
+    /// fallback; still a Jinja chat template for explicit `add_generation_prompt`.
+    CompatJinja,
+    /// Native or downgraded `chat_encoding_spec` formatter (`deepseekv32`,
+    /// `inkling`, `kimi_k3` downgrade, template-less `DeepSeekV3`); rejects
+    /// explicit `add_generation_prompt` (`serving_tokenize.py`).
+    EncodingSpec,
+}
+
 /// A chat prompt formatter: either the model's HuggingFace Jinja template or a
 /// legacy SGLang conversation template.
 #[derive(Clone)]
@@ -91,7 +105,7 @@ pub enum ChatFormatter {
         /// The template's own errors for a developer turn, which Dynamo would
         /// render as a system turn instead.
         developer_errors: DeveloperErrors,
-        jinja: Option<JinjaTemplate>,
+        mode: HuggingFaceMode,
         /// Preserved text-part flattening flag when strict Jinja rendering is
         /// disabled (true when the template uses the string content format).
         compat_flatten_text_parts: bool,
@@ -422,13 +436,13 @@ impl ChatFormatter {
     /// `chat_template_kwargs`, returning the prompt and the
     /// `continue_final_message` prefix SGLang tokenizes separately.
     /// Validates effective tool declarations, Draft 2020-12 tool `parameters`
-    /// schemas (declining unverified schema regexes), and `tool_choice` before
+    /// schemas (declining Python-only schema regexes), and `tool_choice` before
     /// dispatching; callers that need full chat-field validation first can use
     /// [`Self::prepare_chat`] or [`Self::validate_chat_input`]. Generic
-    /// HuggingFace Jinja templates (`HuggingFace { jinja: Some(_), .. }`),
+    /// HuggingFace Jinja templates (`HuggingFace { mode: HuggingFaceMode::Strict(_), .. }`),
     /// Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Kimi K3.1, Legacy,
-    /// MiniMax-M3, Qwen3.8 and StepFun render this way; downgraded/native
-    /// `HuggingFace { jinja: None, .. }` and Kimi K2.5 decline with
+    /// MiniMax-M3, Qwen3.8 and StepFun render this way; downgraded/native or
+    /// unported `HuggingFace` and Kimi K2.5 decline with
     /// [`TemplateError::NeedsRenderFallback`] and use [`Self::render_prompt`]
     /// or [`Self::prepare_chat_compat`].
     pub fn render_request(
@@ -440,7 +454,10 @@ impl ChatFormatter {
         if let Some(messages) = request["messages"].as_array()
             && !matches!(
                 self,
-                ChatFormatter::HuggingFace { jinja: None, .. } | ChatFormatter::KimiK25 { .. }
+                ChatFormatter::HuggingFace {
+                    mode: HuggingFaceMode::CompatJinja | HuggingFaceMode::EncodingSpec,
+                    ..
+                } | ChatFormatter::KimiK25 { .. }
             )
         {
             self::models::validate_tools_only(&request, messages, false)?;
@@ -539,7 +556,7 @@ impl ChatFormatter {
             .map(text),
             ChatFormatter::HuggingFace {
                 formatter,
-                jinja: Some(jinja),
+                mode: HuggingFaceMode::Strict(jinja),
                 ..
             } => jinja
                 .render(formatter, request, default_kwargs, input)
@@ -733,14 +750,25 @@ impl ChatFormatter {
             | Self::KimiK3
             | Self::KimiK31
             | Self::DeepSeekV4(_)
-            | Self::DeepSeekV41(_) => {
+            | Self::DeepSeekV41(_)
+            | Self::HuggingFace {
+                mode: HuggingFaceMode::EncodingSpec,
+                ..
+            } => {
                 return Err(TemplateError::Renderer {
                     message: "add_generation_prompt is supported only with a Jinja chat template."
                         .into(),
                 });
             }
-            Self::HuggingFace { jinja: None, .. } | Self::KimiK25 { .. } => true,
-            Self::HuggingFace { jinja: Some(_), .. }
+            Self::HuggingFace {
+                mode: HuggingFaceMode::CompatJinja,
+                ..
+            }
+            | Self::KimiK25 { .. } => true,
+            Self::HuggingFace {
+                mode: HuggingFaceMode::Strict(_),
+                ..
+            }
             | Self::Beam { .. }
             | Self::Glm53 { .. }
             | Self::Qwen38 { .. }
@@ -1622,6 +1650,7 @@ mod tests {
                     "role": "assistant",
                     "content": [
                         {"type": "thinking", "thinking": "plan"},
+                        {"type": "reasoning", "text": "step", "thinking": null},
                         {"type": "text", "text": "done"},
                     ],
                     "phase": "commentary",
@@ -1711,6 +1740,10 @@ mod tests {
                 "invalid chat message at index 1",
             ),
             (
+                json!({"messages": [{"role": "assistant", "content": [{"type": "thinking", "thinking": "a", "text": "b"}]}]}),
+                "invalid chat message at index 0",
+            ),
+            (
                 json!({"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AA==", "format": "ogg"}}]}]}),
                 "invalid chat message at index 0",
             ),
@@ -1750,23 +1783,25 @@ mod tests {
             }
         }
 
-        // `request_chat_template_error` allows a request carrying the exact
-        // server-default `chat_template` value, matching `serving_base.py`.
-        let req = json!({"chat_template_kwargs": {"chat_template": "T"}});
+        // `validate_chat_input` forwards server defaults to `request_chat_template_error`,
+        // allowing an exact match while rejecting a different override (`serving_base.py`).
+        let req = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"chat_template": "T"},
+        });
         let matching = HashMap::from([("chat_template".into(), json!("T"))]);
         let different = HashMap::from([("chat_template".into(), json!("OTHER"))]);
         assert_eq!(
-            super::models::request_chat_template_error(&req, Some(&matching)),
-            None
+            ChatFormatter::validate_chat_input(&req, &matching, ChatPrepareOptions::default())
+                .unwrap(),
+            Vec::<serde_json::Value>::new()
         );
-        assert_eq!(
-            super::models::request_chat_template_error(&req, Some(&different)),
-            Some("Request-supplied chat_template is not allowed.")
-        );
-        assert_eq!(
-            super::models::request_chat_template_error(&req, None),
-            Some("Request-supplied chat_template is not allowed.")
-        );
+        match ChatFormatter::validate_chat_input(&req, &different, ChatPrepareOptions::default()) {
+            Err(TemplateError::Renderer { message }) => {
+                assert_eq!(message, "Request-supplied chat_template is not allowed.");
+            }
+            other => panic!("expected mismatched chat_template rejection, got {other:?}"),
+        }
     }
 
     #[test]

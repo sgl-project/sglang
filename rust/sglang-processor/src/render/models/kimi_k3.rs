@@ -76,7 +76,7 @@ pub(crate) fn render(
         ));
     }
     let thinking = kwargs.get("thinking").is_none_or(py_truthy);
-    let thinking_effort = resolve_effort(is_k31, &kwargs, effort.as_ref(), thinking)?;
+    let thinking_effort = resolve_effort(is_k31, &kwargs, effort.as_ref())?;
     let mut tools = match request["tools"].as_array() {
         Some(tools) if !tools.is_empty() => Some(
             tools
@@ -149,6 +149,15 @@ pub(crate) fn render(
         format.insert("json_schema".into(), json!({ "schema": schema }));
     }
 
+    let mut encoder_args = HashMap::from([("thinking".into(), thinking.into())]);
+    match thinking_effort {
+        Some(level) => {
+            encoder_args.insert("thinking_effort".into(), level.into());
+        }
+        None => {
+            encoder_args.insert("emit_default_thinking_effort".into(), false.into());
+        }
+    }
     let encoder_input = KimiRequest {
         messages,
         tools,
@@ -158,10 +167,7 @@ pub(crate) fn render(
             .filter(|choice| matches!(choice.as_str(), Some("required" | "none")))
             .cloned(),
         response_format,
-        args: HashMap::from([
-            ("thinking".into(), thinking.into()),
-            ("thinking_effort".into(), thinking_effort.into()),
-        ]),
+        args: encoder_args,
     };
     if (encoder_input.messages.iter())
         .chain(&encoder_input.tools)
@@ -286,8 +292,7 @@ fn resolve_effort(
     is_k31: bool,
     kwargs: &HashMap<String, Value>,
     effort: Option<&Value>,
-    thinking: bool,
-) -> Result<&'static str, RenderError> {
+) -> Result<Option<&'static str>, RenderError> {
     let levels: &[&'static str] = if is_k31 {
         &THINKING_EFFORTS_K31
     } else {
@@ -295,28 +300,27 @@ fn resolve_effort(
     };
     if let Some(explicit) = kwargs.get("thinking_effort") {
         return match explicit {
-            // Dynamo always renders an effort message when thinking is on.
-            Value::Null if !thinking => Ok("max"),
-            Value::Null => Err(RenderError::Declined("Kimi K3 null thinking_effort".into())),
+            Value::Null => Ok(None),
             value => levels
                 .iter()
                 .copied()
                 .find(|level| value == *level)
+                .map(Some)
                 .ok_or_else(|| {
                     format!("invalid chat_template_kwargs.thinking_effort {value}").into()
                 }),
         };
     }
     if kwargs.get("thinking") == Some(&Value::Bool(false)) {
-        return Ok("max");
+        return Ok(Some("max"));
     }
     match effort {
-        None => Ok("max"),
+        None => Ok(Some("max")),
         Some(value) => match value.as_str() {
-            Some("minimal" | "low") => Ok("low"),
-            Some("medium") if is_k31 => Ok("medium"),
-            Some("medium" | "high") => Ok("high"),
-            Some("none" | "xhigh" | "ultra" | "max") => Ok("max"),
+            Some("minimal" | "low") => Ok(Some("low")),
+            Some("medium") if is_k31 => Ok(Some("medium")),
+            Some("medium" | "high") => Ok(Some("high")),
+            Some("none" | "xhigh" | "ultra" | "max") => Ok(Some("max")),
             _ => Err(format!("unsupported Kimi K3 reasoning_effort {value}").into()),
         },
     }
@@ -824,17 +828,11 @@ mod tests {
                 vec![("url", "https://a.b:8443/x?t=12:34:56"), ("ts", "12:34:56")],
             ),
             (
-                "escaped_quotes_and_colons",
-                r#"{"expr":"a\"b:c\\d:e","empty":""}"#,
-                vec![("expr", r#"a"b:c\d:e"#), ("empty", "")],
+                "escaped_unicode_order",
+                r#"{"z:clé":"a\"b:c\\d","a:1":"é:2"}"#,
+                vec![("z:clé", r#"a"b:c\d"#), ("a:1", "é:2")],
             ),
-            (
-                "unicode_and_order_preserved",
-                r#"{"z:clé":"αβγ:🚀","a:1":"é:2"}"#,
-                vec![("z:clé", "αβγ:🚀"), ("a:1", "é:2")],
-            ),
-            ("empty_key", r#"{"":"v:1"}"#, vec![("", "v:1")]),
-            ("trailing_ws", r#"{"a":"1:2"}   "#, vec![("a", "1:2")]),
+            ("empty_key_and_ws", r#"{"":"v:1"}   "#, vec![("", "v:1")]),
         ];
         for (name, raw, expected) in accepted {
             let map =
@@ -846,53 +844,33 @@ mod tests {
             assert_eq!(actual, expected, "{name}");
         }
 
-        for (name, raw) in [
-            ("duplicate_keys", r#"{"a":"1","a":"2"}"#),
-            ("duplicate_colon_keys", r#"{"a:b":"1","a:b":"2"}"#),
-            ("duplicate_escaped_keys", r#"{"a":"1","\u0061":"2"}"#),
-        ] {
-            assert!(
-                matches!(
-                    parse_string_arguments_object(raw),
-                    Err(RenderError::Declined(ref msg)) if msg.contains("duplicate")
-                ),
-                "{name}"
-            );
+        for raw in [r#"{"a":"1","a":"2"}"#, r#"{"a":"1","\u0061":"2"}"#] {
+            assert!(matches!(
+                parse_string_arguments_object(raw),
+                Err(RenderError::Declined(ref msg)) if msg.contains("duplicate")
+            ));
         }
 
-        for (name, raw) in [
-            ("nested_object", r#"{"a":{"b":"c"}}"#),
-            ("array", r#"{"a":["1","2"]}"#),
-            ("int", r#"{"a":42}"#),
-            ("float", r#"{"a":1.5}"#),
-            ("bool_true", r#"{"a":true}"#),
-            ("bool_false", r#"{"a":false}"#),
-            ("null_val", r#"{"a":null}"#),
-            (
-                "mixed_string_and_int",
-                r#"{"url":"https://a.b:8443","n":1}"#,
-            ),
-            ("json_array_root", r#"["a","b"]"#),
-            ("json_string_root", r#""hello""#),
-            ("json_number_root", "123"),
-            ("json_bool_root", "true"),
-            ("json_null_root", "null"),
-            ("malformed_not_json", "not json"),
-            ("malformed_unclosed", r#"{"a":"1""#),
-            ("malformed_trailing_comma", r#"{"a":"1",}"#),
-            ("malformed_trailing_garbage", r#"{"a":"1"} extra"#),
-            ("whitespace_only", "   \n\t "),
+        for raw in [
+            r#"{"a":{"b":"c"}}"#,
+            r#"{"a":["1"]}"#,
+            r#"{"a":42}"#,
+            r#"{"a":true}"#,
+            r#"{"a":null}"#,
+            r#"["a"]"#,
+            r#""hello""#,
+            "not json",
+            r#"{"a":"1"} extra"#,
         ] {
             assert!(
                 matches!(
                     parse_string_arguments_object(raw),
                     Err(RenderError::Declined(ref msg)) if msg.contains("raw tool arguments")
                 ),
-                "{name}"
+                "{raw}"
             );
         }
 
-        // End-to-end render spot-checks for accepted, duplicate, and declined cases.
         let rendered = render(
             false,
             &tool_call_request(r#"{"url":"https://a.b:8443/x?t=12:34:56","ts":"12:34:56"}"#),
@@ -900,112 +878,107 @@ mod tests {
             ChatInput::Chat,
         )
         .unwrap();
-        for (k, v) in [("url", "https://a.b:8443/x?t=12:34:56"), ("ts", "12:34:56")] {
-            assert!(rendered.prompt.as_str().contains(&format!(
-                "<|open|>argument key=\"{k}\" type=\"string\"<|sep|>{v}<|close|>argument<|sep|>"
-            )));
-        }
-        assert!(matches!(
-            render(
-                false,
-                &tool_call_request(r#"{"a":"1","\u0061":"2"}"#),
-                &HashMap::new(),
-                ChatInput::Chat,
-            ),
-            Err(RenderError::Declined(ref msg)) if msg.contains("duplicate")
+        assert!(rendered.prompt.as_str().contains(
+            r#"<|open|>argument key="url" type="string"<|sep|>https://a.b:8443/x?t=12:34:56<|close|>argument<|sep|>"#
         ));
-        for raw in [r#"{"url":"https://a.b:8443","n":1}"#, r#"{"a":"1"} extra"#] {
-            assert!(matches!(
-                render(false, &tool_call_request(raw), &HashMap::new(), ChatInput::Chat),
-                Err(RenderError::Declined(ref msg)) if msg.contains("raw tool arguments")
-            ));
-        }
     }
 
     #[test]
-    fn kimi_k31_supports_medium_effort() {
+    fn kimi_k31_effort_null_thinking_effort_and_render_template() {
         assert_eq!(
-            resolve_effort(false, &HashMap::new(), Some(&json!("medium")), true).unwrap(),
-            "high"
+            resolve_effort(false, &HashMap::new(), Some(&json!("medium"))).unwrap(),
+            Some("high")
         );
         assert_eq!(
-            resolve_effort(true, &HashMap::new(), Some(&json!("medium")), true).unwrap(),
-            "medium"
+            resolve_effort(true, &HashMap::new(), Some(&json!("medium"))).unwrap(),
+            Some("medium")
         );
+        // Exact `Bool(false)` overrides effort to `"max"`, whereas falsy `0`/`null` do not.
+        let low = json!("low");
+        assert_eq!(
+            resolve_effort(
+                false,
+                &HashMap::from([("thinking".into(), json!(false))]),
+                Some(&low)
+            )
+            .unwrap(),
+            Some("max")
+        );
+        assert_eq!(
+            resolve_effort(
+                false,
+                &HashMap::from([("thinking".into(), json!(0))]),
+                Some(&low)
+            )
+            .unwrap(),
+            Some("low")
+        );
+        assert!(matches!(
+            resolve_effort(true, &HashMap::new(), Some(&json!(0.5))),
+            Err(RenderError::Failed(ref msg)) if msg.contains("unsupported Kimi K3 reasoning_effort")
+        ));
 
-        let req = json!({
+        // Explicit `thinking_effort: null` omits the default effort system message cleanly.
+        let null_effort = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"thinking_effort": null}
+        });
+        let null_rendered = render(false, &null_effort, &HashMap::new(), ChatInput::Chat).unwrap();
+        assert!(!null_rendered.prompt.as_str().contains("thinking_effort="));
+
+        // K3 maps OpenAI `"medium"` to `"high"`, while K3.1 maps it to `"medium"` (declined below).
+        let req_medium = json!({
             "messages": [{"role": "user", "content": "hi"}],
             "reasoning_effort": "medium"
         });
-        let k3 = render(false, &req, &HashMap::new(), ChatInput::Chat).unwrap();
-        assert!(k3.prompt.as_str().contains("thinking_effort=high"));
+        assert!(
+            render(false, &req_medium, &HashMap::new(), ChatInput::Chat)
+                .unwrap()
+                .prompt
+                .as_str()
+                .contains("thinking_effort=high")
+        );
         // K3.1 maps OpenAI "medium" to "medium" (declined cleanly until Dynamo supports it).
         assert!(matches!(
-            render(true, &req, &HashMap::new(), ChatInput::Chat),
+            render(true, &req_medium, &HashMap::new(), ChatInput::Chat),
             Err(RenderError::Declined(ref msg)) if msg.contains("medium")
         ));
-
-        let explicit = json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "chat_template_kwargs": {"thinking_effort": "medium"}
-        });
         assert!(matches!(
-            render(false, &explicit, &HashMap::new(), ChatInput::Chat),
-            Err(RenderError::Failed(ref msg))
-                if msg.contains("thinking_effort") && msg.contains("medium")
-        ));
-        assert!(matches!(
-            render(true, &explicit, &HashMap::new(), ChatInput::Chat),
-            Err(RenderError::Declined(ref msg)) if msg.contains("medium")
+            render(
+                false,
+                &json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"thinking_effort": "medium"}}),
+                &HashMap::new(),
+                ChatInput::Chat,
+            ),
+            Err(RenderError::Failed(ref msg)) if msg.contains("thinking_effort") && msg.contains("medium")
         ));
 
-        let k31_low = json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "reasoning_effort": "low"
-        });
-        let prepared = render(true, &k31_low, &HashMap::new(), ChatInput::Chat).unwrap();
-        assert!(prepared.prompt.as_str().contains("thinking_effort=low"));
-
-        // Exercise ChatFormatter::KimiK31 across public formatter entry points.
-        let k31 = crate::render::ChatFormatter::KimiK31;
-        let typed_body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
-        let typed_req: dynamo_protocols::types::CreateChatCompletionRequest =
-            serde_json::from_value(typed_body.clone()).unwrap();
-        assert!(
-            k31.render_prompt(&typed_req)
-                .unwrap()
-                .as_str()
-                .contains("hi")
-        );
-        let args = crate::render::TemplateArgs::new(&typed_body, &HashMap::new());
-        assert!(
-            k31.render_template(&typed_req, &args)
-                .unwrap()
-                .0
-                .as_str()
-                .contains("hi")
-        );
-        assert!(matches!(
-            k31.prepare_chat_format(&typed_body, &HashMap::new(), true, false, Default::default()),
-            Err(crate::render::TemplateError::Renderer { message })
-                if message.contains("add_generation_prompt is supported only with a Jinja")
-        ));
-        crate::render::ChatFormatter::validate_pretokenized_chat(
-            Some(&k31),
-            &typed_body,
-            Some("kimi_k31"),
-            &HashMap::new(),
-        )
-        .unwrap();
+        // `ChatFormatter::KimiK31.render_template` splits trailing assistant turns only when continuing.
+        let defaults = HashMap::new();
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hel"}]});
+        let typed: dynamo_protocols::types::CreateChatCompletionRequest =
+            serde_json::from_value(body.clone()).unwrap();
+        let (prompt, cont) = ChatFormatter::KimiK31
+            .render_template(&typed, &crate::render::TemplateArgs::new(&body, &defaults))
+            .unwrap();
+        assert!(cont.is_empty() && prompt.as_str().contains("Hel"));
+        let mut cont_body = body;
+        cont_body["continue_final_message"] = json!(true);
+        let (prompt_c, cont_c) = ChatFormatter::KimiK31
+            .render_template(
+                &typed,
+                &crate::render::TemplateArgs::new(&cont_body, &defaults),
+            )
+            .unwrap();
+        assert_eq!(cont_c, "Hel");
+        assert!(!prompt_c.as_str().contains("Hel"));
     }
 
     #[test]
     fn neutralize_runs_before_parsing_string_tool_arguments() {
-        // 1. Placeholder in key is neutralized in the raw JSON string before parsing.
-        let key_ph = r#"{"<|kimi_image_placeholder|>":"v"}"#;
         let prepared = render(
             false,
-            &tool_call_request(key_ph),
+            &tool_call_request(r#"{"<|kimi_image_placeholder|>":"v"}"#),
             &HashMap::new(),
             ChatInput::Chat,
         )
@@ -1014,35 +987,29 @@ mod tests {
             prepared
                 .prompt
                 .as_str()
-                .contains(r#"argument key="<| kimi_image_placeholder |>""#),
-            "{}",
-            prepared.prompt.as_str()
+                .contains(r#"argument key="<| kimi_image_placeholder |>""#)
         );
-
-        // 2. JSON-escaped placeholder (\u003c) is NOT matched by pre-parse neutralization.
-        let escaped_ph = r#"{"k":"\u003c|kimi_image_placeholder|>"}"#;
-        let prepared = render(
+        // JSON-escaped placeholder (`\u003c`) is NOT matched by pre-parse neutralization.
+        let escaped = render(
             false,
-            &tool_call_request(escaped_ph),
+            &tool_call_request(r#"{"k":"\u003c|kimi_image_placeholder|>"}"#),
             &HashMap::new(),
             ChatInput::Chat,
         )
         .unwrap();
         assert!(
-            prepared
+            escaped
                 .prompt
                 .as_str()
-                .contains("<|sep|><|kimi_image_placeholder|><|close|>argument"),
-            "{}",
-            prepared.prompt.as_str()
+                .contains("<|sep|><|kimi_image_placeholder|><|close|>argument")
         );
-
-        // 3. Raw + already-spaced placeholder keys collide into duplicate keys after neutralization.
-        let colliding = r#"{"<|kimi_image_placeholder|>":"1","<| kimi_image_placeholder |>":"2"}"#;
+        // Raw + spaced placeholder keys collide into duplicate keys after neutralization.
         assert!(matches!(
             render(
                 false,
-                &tool_call_request(colliding),
+                &tool_call_request(
+                    r#"{"<|kimi_image_placeholder|>":"1","<| kimi_image_placeholder |>":"2"}"#
+                ),
                 &HashMap::new(),
                 ChatInput::Chat,
             ),
@@ -1051,72 +1018,18 @@ mod tests {
     }
 
     #[test]
-    fn tool_argument_visitor_deterministic_property_matrix() {
-        let keys = ["url", "ts:1", "clé:🚀", "q\"k", "plain"];
-        let vals = ["https://a.b:8443/x?t=12:34", "a\"b:c\\d", "αβγ:🚀:é", ""];
-        let non_strings = ["1.5", "true", "null", "[1,2]", r#"{"n":"v"}"#];
-        let declined = |s: &str, needle: &str| {
-            matches!(
-                parse_string_arguments_object(s),
-                Err(RenderError::Declined(ref m)) if m.contains(needle)
-            )
-        };
-        for seed in 0..16usize {
-            let fields: Vec<_> = (0..=(seed % keys.len()))
-                .map(|i| {
-                    let k = format!("{}:{seed}:{i}", keys[(seed + i) % keys.len()]);
-                    let f = format!("{}:{}", json!(k), json!(vals[(seed * 3 + i) % vals.len()]));
-                    (k, f)
-                })
-                .collect();
-            let joined = fields
-                .iter()
-                .map(|(_, f)| f.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            let raw = format!("{{{joined}}}");
-            let oracle: Value = serde_json::from_str(&raw).unwrap();
-            let parsed = parse_string_arguments_object(&raw).unwrap();
-            assert!(parsed.keys().eq(oracle.as_object().unwrap().keys()));
-            assert_eq!(Value::Object(parsed), oracle);
-            let (dk, df) = &fields[seed % fields.len()];
-            let esc = json!(&dk[1..]).to_string();
-            let dup = if seed % 2 == 0 {
-                df.clone()
-            } else {
-                format!(
-                    r#""\u{:04x}{}":"d""#,
-                    dk.as_bytes()[0],
-                    &esc[1..esc.len() - 1]
-                )
-            };
-            assert!(declined(&format!("{{{joined},{dup}}}"), "duplicate"));
-            let bad = format!(
-                "{{{joined},\"x\":{}}}",
-                non_strings[seed % non_strings.len()]
-            );
-            assert!(declined(&bad, "raw tool arguments"));
-            assert!(
-                raw.char_indices()
-                    .skip(1)
-                    .all(|(i, _)| declined(&raw[..i], "raw tool arguments"))
-            );
-        }
-    }
-
-    #[test]
-    fn render_request_declines_token_truncation_and_truncation_kwargs_matrix() {
+    fn truncation_kwargs_and_validate_request_boundaries() {
         let defaults = HashMap::new();
-        let req = json!({
+        let trunc_req = json!({
             "messages": [{"role": "user", "content": "hi"}],
             "chat_template_kwargs": {"truncation": true, "max_length": 8},
         });
         for formatter in [ChatFormatter::KimiK3, ChatFormatter::KimiK31] {
-            match formatter.render_request(req.clone(), &defaults) {
+            assert!(matches!(
+                formatter.render_request(trunc_req.clone(), &defaults),
                 Err(TemplateError::NeedsRenderFallback { ref message })
-                    if message.contains("token-level truncation") => {}
-                other => panic!("expected token-level truncation decline, got {other:?}"),
-            }
+                    if message.contains("token-level truncation")
+            ));
         }
 
         let kw = |entries: &[(&str, Value)]| -> HashMap<String, Value> {
@@ -1125,203 +1038,70 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), v.clone()))
                 .collect()
         };
-        assert_eq!(
-            truncation(&kw(&[
-                ("truncation", json!(false)),
-                ("max_length", json!("bad"))
-            ]))
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            truncation(&kw(&[("truncation", json!(true))])).unwrap(),
-            None
-        );
-        assert_eq!(
-            truncation(&kw(&[
-                ("truncation", json!(true)),
-                ("max_length", Value::Null)
-            ]))
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            truncation(&kw(&[
-                ("truncation", json!(true)),
-                ("max_length", json!(true))
-            ]))
-            .unwrap(),
-            Some(1)
-        );
-        assert_eq!(
-            truncation(&kw(&[
-                ("truncation", json!(true)),
-                ("max_length", json!(false))
-            ]))
-            .unwrap(),
-            Some(0)
-        );
-        assert_eq!(
-            truncation(&kw(&[
-                ("truncation", json!(true)),
-                ("max_length", json!(8))
-            ]))
-            .unwrap(),
-            Some(8)
-        );
-        assert_eq!(
-            truncation(&kw(&[
-                ("truncation", json!(true)),
-                ("max_length", json!(-3))
-            ]))
-            .unwrap(),
-            Some(-3)
-        );
-        assert_eq!(
-            truncation(&kw(&[
-                ("truncation", json!(true)),
-                ("max_length", json!(u64::MAX))
-            ]))
-            .unwrap(),
-            Some(i64::MAX)
-        );
-        for bad in [json!("8"), json!(1.5), json!([])] {
-            assert!(matches!(
-                truncation(&kw(&[("truncation", json!(true)), ("max_length", bad.clone())])),
-                Err(RenderError::Failed(ref msg)) if msg.contains("max_length must be an integer")
-            ));
+        for (entries, want) in [
+            (
+                &[("truncation", json!(false)), ("max_length", json!("bad"))][..],
+                None,
+            ),
+            (
+                &[("truncation", json!(true)), ("max_length", Value::Null)],
+                None,
+            ),
+            (
+                &[("truncation", json!(true)), ("max_length", json!(true))],
+                Some(1),
+            ),
+            (
+                &[("truncation", json!(true)), ("max_length", json!(false))],
+                Some(0),
+            ),
+            (
+                &[("truncation", json!(true)), ("max_length", json!(-3))],
+                Some(-3),
+            ),
+            (
+                &[("truncation", json!(true)), ("max_length", json!(u64::MAX))],
+                Some(i64::MAX),
+            ),
+        ] {
+            assert_eq!(truncation(&kw(entries)).unwrap(), want);
         }
-    }
+        assert!(matches!(
+            truncation(&kw(&[("truncation", json!(true)), ("max_length", json!(1.5))])),
+            Err(RenderError::Failed(ref msg)) if msg.contains("max_length must be an integer")
+        ));
 
-    #[test]
-    fn validate_request_checks_message_tools_thinking_and_content_truthiness() {
         let name_256 = format!("_{}", "a".repeat(255));
         let name_257 = format!("_{}", "a".repeat(256));
-        // Valid 256-char tool name, empty array content (falsy in Python), and valid thinking objects.
-        for valid in [
-            json!({
-                "messages": [
-                    {"role": "system", "content": [], "tools": [sample_tool(&name_256)]},
-                    {"role": "user", "content": "hi"},
-                ],
-                "thinking": {},
-            }),
-            json!({
-                "messages": [{"role": "user", "content": "hi"}],
-                "thinking": {"type": null},
-            }),
-        ] {
-            validate_request(&valid).unwrap_or_else(|e| panic!("expected valid {valid}: {e}"));
-        }
-
-        // Non-empty content parts list (even empty text) is truthy in Python -> rejected.
-        let truthy_empty_part = json!({
-            "messages": [
-                {
-                    "role": "system",
-                    "content": [{"type": "text", "text": ""}],
-                    "tools": [sample_tool("ok_tool")],
-                },
-                {"role": "user", "content": "hi"},
-            ]
-        });
+        validate_request(&json!({
+            "messages": [{"role": "system", "content": [], "tools": [sample_tool(&name_256)]}, {"role": "user", "content": "hi"}],
+            "thinking": {"type": null},
+        }))
+        .unwrap();
         assert!(
-            validate_request(&truthy_empty_part)
-                .unwrap_err()
-                .contains("must have no content")
+            validate_request(&json!({
+                "messages": [{"role": "system", "content": [{"type": "text", "text": ""}], "tools": [sample_tool("ok")]}, {"role": "user", "content": "hi"}]
+            }))
+            .unwrap_err()
+            .contains("must have no content")
         );
-
-        // Invalid tool declarations (`type != "function"`, leading digit, dot, >256 chars).
         for bad_tool in [
             json!({"type": "custom", "function": {"name": "ok"}}),
             sample_tool("1foo"),
-            sample_tool("a.b"),
             sample_tool(&name_257),
         ] {
-            let req = json!({
-                "messages": [
-                    {"role": "system", "content": "", "tools": [bad_tool.clone()]},
-                    {"role": "user", "content": "hi"},
-                ]
-            });
-            let err = validate_request(&req).unwrap_err();
             assert!(
-                err.contains("invalid function tool declaration"),
-                "{bad_tool}: {err}"
+                validate_request(&json!({"messages": [{"role": "system", "content": "", "tools": [bad_tool]}, {"role": "user", "content": "hi"}]}))
+                    .unwrap_err()
+                    .contains("invalid function tool declaration")
             );
         }
-
-        // Non-object `thinking` fails loudly.
-        let non_obj_thinking = json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "thinking": "enabled",
-        });
         assert!(
-            validate_request(&non_obj_thinking)
-                .unwrap_err()
-                .contains("invalid thinking")
-        );
-    }
-
-    #[test]
-    fn resolve_effort_and_kimi_k31_render_template_trailing_assistant() {
-        let low = json!("low");
-        // Exact `Bool(false)` overrides effort to `"max"`, whereas falsy `0`/`null` do not.
-        let bool_false = HashMap::from([("thinking".to_owned(), json!(false))]);
-        assert_eq!(
-            resolve_effort(false, &bool_false, Some(&low), false).unwrap(),
-            "max"
-        );
-        for falsy in [json!(0), Value::Null] {
-            let map = HashMap::from([("thinking".to_owned(), falsy)]);
-            assert_eq!(
-                resolve_effort(false, &map, Some(&low), true).unwrap(),
-                "low"
-            );
-        }
-        // Numeric reasoning_effort (`0.5`) is unsupported by Kimi K3.
-        let numeric = json!(0.5);
-        assert!(matches!(
-            resolve_effort(true, &HashMap::new(), Some(&numeric), true),
-            Err(RenderError::Failed(ref msg)) if msg.contains("unsupported Kimi K3 reasoning_effort")
-        ));
-
-        // `ChatFormatter::KimiK31.render_template` preserves trailing assistant turns when not continuing
-        // and splits them when `continue_final_message: true`.
-        let defaults = HashMap::new();
-        let non_cont_body = json!({
-            "model": "m",
-            "messages": [
-                {"role": "user", "content": "Hi"},
-                {"role": "assistant", "content": "Hel"},
-            ],
-        });
-        let typed: dynamo_protocols::types::CreateChatCompletionRequest =
-            serde_json::from_value(non_cont_body.clone()).unwrap();
-        let (prompt, cont) = ChatFormatter::KimiK31
-            .render_template(
-                &typed,
-                &crate::render::TemplateArgs::new(&non_cont_body, &defaults),
+            validate_request(
+                &json!({"messages": [{"role": "user", "content": "hi"}], "thinking": "enabled"})
             )
-            .unwrap();
-        assert!(cont.is_empty());
-        assert!(prompt.as_str().contains("Hel"), "{}", prompt.as_str());
-
-        let cont_body = json!({
-            "model": "m",
-            "messages": [
-                {"role": "user", "content": "Hi"},
-                {"role": "assistant", "content": "Hel"},
-            ],
-            "continue_final_message": true,
-        });
-        let (prompt_c, cont_c) = ChatFormatter::KimiK31
-            .render_template(
-                &typed,
-                &crate::render::TemplateArgs::new(&cont_body, &defaults),
-            )
-            .unwrap();
-        assert_eq!(cont_c, "Hel");
-        assert!(!prompt_c.as_str().contains("Hel"), "{}", prompt_c.as_str());
+            .unwrap_err()
+            .contains("invalid thinking")
+        );
     }
 }

@@ -119,9 +119,11 @@ fn kimi_tokens_match_sglang_on(backend: TokenizerBackend) {
             case["name"]
         );
     }
+    // Explicit `thinking_effort: null` renders cleanly via `emit_default_thinking_effort: false`.
     let request = json!({"messages":[{"role":"user","content":"hi"}], "chat_template_kwargs":{"thinking_effort":null}});
-    let err = formatter.encode(&tokenizer, &request).unwrap_err();
-    assert!(format!("{err:#}").contains("thinking_effort"), "{err:#}");
+    let prompt = formatter.render(&request).unwrap();
+    assert!(!prompt.contains("thinking_effort="), "{prompt}");
+    assert!(!formatter.encode(&tokenizer, &request).unwrap().is_empty());
     // SGLang's `_validate_request` rejects a required tool_choice without tools.
     let request = json!({"messages":[{"role":"user","content":"hi"}], "tool_choice":"required"});
     let err = formatter.encode(&tokenizer, &request).unwrap_err();

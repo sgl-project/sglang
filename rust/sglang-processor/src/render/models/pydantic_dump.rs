@@ -67,7 +67,7 @@ fn check_tool_choice<'a>(
             if wanted.is_none() || !names.contains(&wanted) {
                 return Err(format!(
                     "Tool '{}' not found in tools list.",
-                    wanted.unwrap_or_default()
+                    wanted.unwrap_or("None")
                 ));
             }
         }
@@ -954,6 +954,14 @@ mod tests {
                 }),
                 &messages[..],
                 "Tool 'missing' not found in tools list.",
+            ),
+            (
+                json!({
+                    "tools": [{"type": "function", "function": {"name": "ping"}}],
+                    "tool_choice": {"type": "function", "function": {}}
+                }),
+                &messages[..],
+                "Tool 'None' not found in tools list.",
             ),
             (
                 json!({"tool_choice": "bogus"}),
