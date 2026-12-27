@@ -1,35 +1,18 @@
-"""QSA indexer block selection on gfx95, today's against the new one: prefill and decode.
+"""QSA prefill block selection on gfx95: scoring and topk_v2 against the fused kernel.
 
-Every arm calls ``QSAIndexer.select_prefill_tokens`` or ``select_decode_tokens`` itself on
-the same inputs. The "today" arm runs it with ``qsa_indexer.is_gfx95_supported`` returning
-False, which takes the branch every other platform takes (fast_topk); the new arm takes
-the gfx95 branch (topk_v2). Nothing else differs, except in the arms below.
+Every arm calls ``QSAIndexer.select_prefill_tokens`` on the same inputs. The "main" arm
+keeps the fused path off: it scores into fp32 logits, chunked as the indexer chunks them,
+and selects with topk_v2. The "fused" arm takes the fused path at every row count (by
+default it serves selections of at least ``_FUSED_TOPK_MIN_ROWS`` rows). "main_repeat" is
+the main arm again, an A/A control. Each input is one request of Gaussian, rms-normed Q
+and K at the serving geometry (4 index heads, head_dim 128, compress ratio 4).
 
-Prefill: each input is one request of Gaussian, rms-normed Q and K at the serving
-geometry (4 index heads, head_dim 128, compress ratio 4), chunked as the indexer chunks
-it. Today's arm selects on scores divided by sqrt(head_dim), the new arm on unscaled ones
-(topk_v2 reads only their order); the "new_divided" arm takes the gfx95 branch with the
-scores still divided, which splits the difference between the top-k and the division
-pass. These arms keep the fused top-k off; the "fused" arm takes it at every row count
-(by default it serves selections of at least ``_FUSED_TOPK_MIN_ROWS`` rows). Timing is
-one call of the whole function (all row chunks: one layer).
+Timing is one call of the whole function (all row chunks: one layer): a 512 MB write
+before every timed call (cold L2), CUDA events around the call, the arms interleaved with
+the starting arm rotating every rep. The profiler names the kernels of one call per arm;
+each arm must launch its own selection kernel and not the other's, else the script exits 1.
 
-Decode: each input is the draft rows of a target-verify step, 4 rows a request, over
-random request contexts, padded with length-0 requests to the batch size a CUDA graph
-was captured for. The scorer runs once per input into a static buffer; each arm is
-``select_decode_tokens`` over it, captured in a CUDA graph. The "new_ragged" arm runs
-the prefill's ragged topk_v2 entry point on the same rows instead of the paged one.
-Timing is one call, one layer of a verify step (or the draft-extend step); a decode step
-is STEP_CALLS calls.
-
-Timing: a 512 MB write before every timed call (cold L2), CUDA events around the call
-(decode: the scoring graph runs, untimed, before it, so the selection reads the scores
-the scorer just wrote), the arms interleaved with the starting arm rotating every rep,
-and an A/A control (the new arm twice). The profiler names the kernels of one call per
-arm; each arm must launch its own top-k kernel and no other arm's, and the prefill's
-today arm the division's multiply, the new arm not; the script exits 1 otherwise.
-
-  python bench_qsa_select.py [--reps 31] [--cases served,decode_r60] [--out result.json]
+  python bench_qsa_select.py [--reps 31] [--cases served,no_prefix] [--out result.json]
 """
 
 import argparse
@@ -61,51 +44,16 @@ CASES = {
     "chunk8192_on_92160": (8192, 92160),
     "odd_width": (16384, 83973),  # 25,089 compressed keys: not a multiple of 4
 }
-# arm -> kernel fragments one call must launch / must not launch; the division by
-# sqrt(head_dim) runs as an elementwise MulFunctor (a multiply by the reciprocal)
+# arm -> the kernel (a name fragment) one call must launch, and the one it must not
 FUSED = "qsa_prefill_fused_topk"
+TOPK_V2 = "topk_ragged_kernel"
 EXPECTED_KERNELS = {
-    "today": (("fast_topk_kernel", "MulFunctor"), ("topk_ragged_kernel", FUSED)),
-    "new": (("topk_ragged_kernel",), ("fast_topk", "MulFunctor", FUSED)),
-    "new_repeat": (("topk_ragged_kernel",), ("fast_topk", "MulFunctor", FUSED)),
-    "new_divided": (("topk_ragged_kernel", "MulFunctor"), ("fast_topk", FUSED)),
-    "fused": ((FUSED,), ("topk_ragged_kernel", "fast_topk", "MulFunctor")),
+    "main": (TOPK_V2, FUSED),
+    "main_repeat": (TOPK_V2, FUSED),
+    "fused": (FUSED, TOPK_V2),
 }
 ARMS = list(EXPECTED_KERNELS)
 
-PAGE_SIZE = 16
-VERIFY_ROWS = 4
-# A decode graph's page table: a 262,144-token context limit, compress ratio 4, 16-key pages.
-TABLE_PAGES = 4096
-MAX_MODEL_LEN = TABLE_PAGES * PAGE_SIZE
-# A decode step selects once for each of Qwen3.8-Flash-Next's 12 full-attention layers in
-# the verify pass, and once for its MTP layer in the draft-extend pass.
-STEP_CALLS = 13
-# name -> (requests, requests in the CUDA graph, lowest and highest context in tokens)
-DECODE_CASES = {
-    "decode_r2": (2, 2, 70_000, 130_000),
-    "decode_r7": (7, 7, 4_000, 130_000),
-    "decode_r45": (45, 48, 4_000, 252_000),
-    "decode_r60": (60, 60, 4_000, 252_000),
-    # every row fits k keys: both arms take their kernel's trivial path
-    "decode_short_r60": (60, 60, 400, 2_000),
-}
-# "a|b" asks for a kernel with either fragment: topk_v2's paged entry point runs
-# topk_main_kernel, or the split pair when few rows are wider than its split floor.
-PAGED_V2 = "topk_main_kernel|topk_split_select"
-EXPECTED_DECODE_KERNELS = {
-    "today": (("fast_topk_kernel",), (PAGED_V2, "topk_ragged_kernel")),
-    "new": ((PAGED_V2,), ("fast_topk", "topk_ragged_kernel")),
-    "new_repeat": ((PAGED_V2,), ("fast_topk", "topk_ragged_kernel")),
-    "new_ragged": (("topk_ragged_kernel",), ("fast_topk", PAGED_V2)),
-}
-DECODE_ARMS = list(EXPECTED_DECODE_KERNELS)
-
-_original_gate = qsa_indexer.is_gfx95_supported
-_original_scoring = qsa_indexer.qsa_mqa_prefill_relative
-_original_fused_min_rows = qsa_indexer._FUSED_TOPK_MIN_ROWS
-_original_decode_scoring = qsa_indexer.qsa_mqa_decode
-_original_decode_topk = qsa_indexer._exact_decode_block_topk
 _flush_buffer = None
 
 
@@ -141,6 +89,10 @@ def make_case(rows, prefix, seed=11):
     )
 
 
+def use_arm(arm):
+    qsa_indexer._FUSED_TOPK_MIN_ROWS = 0 if arm == "fused" else 1 << 62
+
+
 def select(case):
     indexer = SimpleNamespace(
         token_topk=TOKEN_TOPK, compress_ratio=RATIO, block_topk=BLOCK_TOPK
@@ -157,61 +109,43 @@ def select(case):
     )
 
 
-def divided_scoring(q, k, row_starts, row_ends, width, score_scale=None):
-    return _original_scoring(q, k, row_starts, row_ends, width, None)
-
-
-def use_arm(arm):
-    qsa_indexer.is_gfx95_supported = (
-        (lambda: False) if arm == "today" else _original_gate
-    )
-    qsa_indexer.qsa_mqa_prefill_relative = (
-        divided_scoring if arm == "new_divided" else _original_scoring
-    )
-    qsa_indexer._FUSED_TOPK_MIN_ROWS = 0 if arm == "fused" else 1 << 62
-
-
-def time_arms(arms, reps, prepare, call, warmup=3):
-    """Per arm: GPU time of call(arm) in us (rep order) and the host time to issue it.
-    prepare(arm) runs, untimed, before each call."""
+def time_arms(case, reps, warmup=3):
+    """Per arm: GPU time of select(case) in us (rep order) and the host time to issue it."""
     for _ in range(warmup):
-        for arm in arms:
-            prepare(arm)
-            call(arm)
+        for arm in ARMS:
+            use_arm(arm)
+            flush_l2()
+            select(case)
     torch.cuda.synchronize()
-    events = {arm: [] for arm in arms}
-    host = {arm: [] for arm in arms}
+    events = {arm: [] for arm in ARMS}
+    host = {arm: [] for arm in ARMS}
     for rep in range(reps):
-        shift = rep % len(arms)
-        for arm in arms[shift:] + arms[:shift]:
-            prepare(arm)
+        shift = rep % len(ARMS)
+        for arm in ARMS[shift:] + ARMS[:shift]:
+            use_arm(arm)
+            flush_l2()
             start, end = (
                 torch.cuda.Event(enable_timing=True),
                 torch.cuda.Event(enable_timing=True),
             )
             t0 = time.perf_counter()
             start.record()
-            call(arm)
+            select(case)
             end.record()
             host[arm].append((time.perf_counter() - t0) * 1e6)
             events[arm].append((start, end))
     torch.cuda.synchronize()
-    return {
-        arm: {
-            "us": [s.elapsed_time(e) * 1000.0 for s, e in events[arm]],
-            "host_us": host[arm],
-        }
-        for arm in arms
-    }
+    us = {arm: [s.elapsed_time(e) * 1000.0 for s, e in events[arm]] for arm in ARMS}
+    return us, host
 
 
-def kernel_names(call):
-    """The device kernels one call() launches, by name, with their counts."""
+def kernel_names(case):
+    """The device kernels one select(case) launches, by name, with their counts."""
     torch.cuda.synchronize()
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CUDA]
     ) as prof:
-        call()
+        select(case)
         torch.cuda.synchronize()
     names = {}
     for event in prof.events():
@@ -220,18 +154,9 @@ def kernel_names(call):
     return names
 
 
-def check_kernels(expected, arm, names):
-    def launched(fragment):
-        return any(part in n for part in fragment.split("|") for n in names)
-
-    must, must_not = expected[arm]
-    missing = [f for f in must if not launched(f)]
-    forbidden = [f for f in must_not if launched(f)]
-    return {
-        "ok": not missing and not forbidden,
-        "missing": missing,
-        "forbidden_found": forbidden,
-    }
+def check_kernels(arm, names):
+    must, must_not = EXPECTED_KERNELS[arm]
+    return any(must in n for n in names) and not any(must_not in n for n in names)
 
 
 def summarize(samples):
@@ -248,13 +173,13 @@ def paired_ratio(numerator, denominator):
     return summarize([a / b for a, b in zip(numerator, denominator, strict=True)])
 
 
-def differing_rows(case, arm_a, arm_b):
-    """Rows whose selected token sets differ between two arms. Today's and the new one
-    differ at a tie at the k-th score, or where the division by sqrt(head_dim) merged
-    two scores there; the new and the fused one only at a tie."""
-    use_arm(arm_a)
+def differing_rows(case):
+    """Rows whose selected token sets differ between the main and the fused arm: at a tie
+    at the k-th score, or where the division by sqrt(head_dim), which only the main arm
+    does, rounded two scores there to one value."""
+    use_arm("main")
     a = select(case).sort(dim=1).values
-    use_arm(arm_b)
+    use_arm("fused")
     b = select(case).sort(dim=1).values
     return int((a != b).any(dim=1).sum())
 
@@ -262,41 +187,29 @@ def differing_rows(case, arm_a, arm_b):
 def run_case(name, reps):
     rows, prefix = CASES[name]
     case = make_case(rows, prefix)
-
-    def prepare(arm):
-        use_arm(arm)
-        flush_l2()
-
-    timing = time_arms(ARMS, reps, prepare, lambda arm: select(case))
+    us, host = time_arms(case, reps)
     kernels = {}
     for arm in ARMS:
-        prepare(arm)
-        kernels[arm] = kernel_names(lambda: select(case))
-    gates = {arm: check_kernels(EXPECTED_KERNELS, arm, kernels[arm]) for arm in ARMS}
-    us = {arm: timing[arm]["us"] for arm in ARMS}
+        use_arm(arm)
+        kernels[arm] = kernel_names(case)
     return {
         "rows": rows,
         "prefix": prefix,
         "max_row_keys": case.max_row_keys,
         "layer_us": {arm: summarize(us[arm]) for arm in ARMS},
-        "host_us_median": {
-            arm: statistics.median(timing[arm]["host_us"]) for arm in ARMS
-        },
-        "new_over_today": paired_ratio(us["new"], us["today"]),
-        "new_divided_over_today": paired_ratio(us["new_divided"], us["today"]),
-        "new_over_new_divided": paired_ratio(us["new"], us["new_divided"]),
-        "aa_new_over_repeat": paired_ratio(us["new"], us["new_repeat"]),
-        "fused_over_new": paired_ratio(us["fused"], us["new"]),
-        "rows_with_different_token_sets": differing_rows(case, "today", "new"),
-        "rows_with_different_token_sets_fused": differing_rows(case, "new", "fused"),
+        "host_us_median": {arm: statistics.median(host[arm]) for arm in ARMS},
+        "fused_over_main": paired_ratio(us["fused"], us["main"]),
+        "aa_repeat_over_main": paired_ratio(us["main_repeat"], us["main"]),
+        "rows_with_different_token_sets": differing_rows(case),
         "kernels": kernels,
-        "gates": gates,
+        "kernels_ok": {arm: check_kernels(arm, kernels[arm]) for arm in ARMS},
     }
 
 
 def print_case(name, result):
     print(
-        f"{name}: {result['rows']} rows on a {result['prefix']} prefix, {result['max_row_keys']} keys"
+        f"{name}: {result['rows']} rows on a {result['prefix']} prefix, "
+        f"{result['max_row_keys']} keys"
     )
     for arm in ARMS:
         s = result["layer_us"][arm]
@@ -304,271 +217,45 @@ def print_case(name, result):
             f"  {arm:11s} {s['median']:9.1f} us  (p10-p90 {s['p10']:.1f}-{s['p90']:.1f})"
         )
     for label, key in (
-        ("new / today", "new_over_today"),
-        ("new_divided / today", "new_divided_over_today"),
-        ("new / new_divided", "new_over_new_divided"),
-        ("new / new (A/A)", "aa_new_over_repeat"),
-        ("fused / new", "fused_over_new"),
+        ("fused / main", "fused_over_main"),
+        ("main / main (A/A)", "aa_repeat_over_main"),
     ):
         r = result[key]
         print(
             f"  {label:19s} {r['median']:.4f}  (p10-p90 {r['p10']:.4f}-{r['p90']:.4f})"
         )
     print(
-        "  rows with different token sets: "
-        f"{result['rows_with_different_token_sets']} (today, new), "
-        f"{result['rows_with_different_token_sets_fused']} (new, fused)"
+        "  rows with different token sets (main, fused): "
+        f"{result['rows_with_different_token_sets']}"
     )
-    for arm, gate in result["gates"].items():
-        print(f"  kernels {arm}: {'ok' if gate['ok'] else gate}")
-
-
-def capture(call):
-    """call() captured as a CUDA graph after two eager runs, as SGLang's graph runners
-    do (they pay one-time setup before the capture); returns the graph and the tensor
-    call() returned."""
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        call()
-        call()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        output = call()
-    return graph, output
-
-
-def make_decode_case(requests, graph_requests, low, high, seed=11):
-    """The draft rows of a target-verify step: request r's VERIFY_ROWS rows see its
-    random context plus 1..VERIFY_ROWS tokens, back to back over the request's
-    page-table row; the requests the graph pads to follow, with length 0."""
-    generator = torch.Generator().manual_seed(seed)
-    contexts = torch.randint(low, high + 1, (requests,), generator=generator).tolist()
-    lengths, first_pages, num_pages, next_page = [], [], [], 1
-    for context in contexts:
-        row_lengths = [(context + j + 1) // RATIO for j in range(VERIFY_ROWS)]
-        assert max(row_lengths) <= MAX_MODEL_LEN, context
-        pages = -(-max(row_lengths) // PAGE_SIZE)
-        lengths += row_lengths
-        first_pages += [next_page] * VERIFY_ROWS
-        num_pages += [pages] * VERIFY_ROWS
-        next_page += pages
-    rows = VERIFY_ROWS * graph_requests
-    page_table = torch.zeros(rows, TABLE_PAGES, dtype=torch.int32)
-    for row, (first, count) in enumerate(zip(first_pages, num_pages, strict=True)):
-        page_table[row, :count] = torch.arange(first, first + count, dtype=torch.int32)
-    gen = torch.Generator(device="cuda").manual_seed(seed)
-    q = torch.zeros(rows, NUM_Q_HEADS, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    q[: len(lengths)] = rms_normed(
-        torch.randn(len(lengths), NUM_Q_HEADS, HEAD_DIM, generator=gen, device="cuda"),
-        gen,
-    )
-    k_cache = rms_normed(
-        torch.randn(next_page, PAGE_SIZE, 1, HEAD_DIM, generator=gen, device="cuda"),
-        gen,
-    )
-    return SimpleNamespace(
-        q=q,
-        k_cache=k_cache,
-        page_table=page_table.cuda(),
-        lengths=torch.tensor(
-            lengths + [0] * (rows - len(lengths)), dtype=torch.int32, device="cuda"
-        ),
-        contexts=contexts,
-    )
-
-
-def use_decode_arm(arm):
-    qsa_indexer.is_gfx95_supported = (
-        (lambda: False) if arm == "today" else _original_gate
-    )
-    qsa_indexer._exact_decode_block_topk = (
-        qsa_indexer._exact_block_topk if arm == "new_ragged" else _original_decode_topk
-    )
-
-
-def restore_decode_patches():
-    qsa_indexer.is_gfx95_supported = _original_gate
-    qsa_indexer.qsa_mqa_decode = _original_decode_scoring
-    qsa_indexer._exact_decode_block_topk = _original_decode_topk
-
-
-def select_decode(case):
-    indexer = SimpleNamespace(
-        token_topk=TOKEN_TOPK, compress_ratio=RATIO, block_topk=BLOCK_TOPK
-    )
-    return QSAIndexer.select_decode_tokens(
-        indexer,
-        case.q,
-        case.k_cache,
-        case.page_table,
-        case.lengths,
-        MAX_MODEL_LEN,
-        case.lengths,
-        case.lengths,
-        defer_expansion=True,
-    )
-
-
-def rows_not_top_k(selected, logits, lengths):
-    """Rows of more than BLOCK_TOPK blocks whose selection is not BLOCK_TOPK distinct
-    blocks below the row's length holding a top BLOCK_TOPK of its scores (a tie at the
-    cut may go either way), against torch.topk."""
-    bad = 0
-    for row in (lengths > BLOCK_TOPK).nonzero().flatten().tolist():
-        length = int(lengths[row])
-        blocks = selected[row].long()
-        if (
-            bool((blocks < 0).any() or (blocks >= length).any())
-            or blocks.unique().numel() != BLOCK_TOPK
-        ):
-            bad += 1
-            continue
-        expected = torch.topk(logits[row, :length], BLOCK_TOPK).values.sort().values
-        bad += not torch.equal(logits[row, blocks].sort().values, expected)
-    return bad
-
-
-def run_decode_case(name, reps):
-    requests, graph_requests, low, high = DECODE_CASES[name]
-    case = make_decode_case(requests, graph_requests, low, high)
-    scoring, logits = capture(
-        lambda: _original_decode_scoring(
-            case.q,
-            case.k_cache,
-            case.page_table,
-            case.lengths,
-            MAX_MODEL_LEN,
-            min_scored_len=BLOCK_TOPK,
-        )
-    )
-    scoring.replay()
-    # The arms select over the scorer's static output.
-    qsa_indexer.qsa_mqa_decode = lambda *args, **kwargs: logits
-    graphs = {}
-    for arm in DECODE_ARMS:
-        use_decode_arm(arm)
-        graphs[arm] = capture(lambda: select_decode(case))
-
-    def prepare(arm):
-        flush_l2()
-        scoring.replay()
-
-    timing = time_arms(DECODE_ARMS, reps, prepare, lambda arm: graphs[arm][0].replay())
-    kernels = {}
-    for arm in DECODE_ARMS:
-        use_decode_arm(arm)
-        prepare(arm)
-        kernels[arm] = kernel_names(lambda: select_decode(case))
-    gates = {
-        arm: check_kernels(EXPECTED_DECODE_KERNELS, arm, kernels[arm])
-        for arm in DECODE_ARMS
-    }
-    prepare("today")
-    for graph, _ in graphs.values():
-        graph.replay()
-    torch.cuda.synchronize()
-    chosen = {arm: output.clone() for arm, (_, output) in graphs.items()}
-    us = {arm: timing[arm]["us"] for arm in DECODE_ARMS}
-    restore_decode_patches()
-    return {
-        "requests": requests,
-        "graph_requests": graph_requests,
-        "rows": case.lengths.numel(),
-        "rows_longer_than_k": int((case.lengths > BLOCK_TOPK).sum()),
-        "max_context": max(case.contexts),
-        "mean_context": round(statistics.mean(case.contexts)),
-        "call_us": {arm: summarize(us[arm]) for arm in DECODE_ARMS},
-        "new_over_today": paired_ratio(us["new"], us["today"]),
-        "new_ragged_over_new": paired_ratio(us["new_ragged"], us["new"]),
-        "aa_new_over_repeat": paired_ratio(us["new"], us["new_repeat"]),
-        "step_saving_ms": summarize(
-            [
-                STEP_CALLS * (today - new) / 1000.0
-                for today, new in zip(us["today"], us["new"], strict=True)
-            ]
-        ),
-        "rows_not_top_k": {
-            arm: rows_not_top_k(chosen[arm], logits, case.lengths)
-            for arm in ("today", "new")
-        },
-        "rows_with_different_block_sets": int(
-            (chosen["today"].sort(dim=1).values != chosen["new"].sort(dim=1).values)
-            .any(dim=1)
-            .sum()
-        ),
-        "kernels": kernels,
-        "gates": gates,
-    }
-
-
-def print_decode_case(name, result):
-    print(
-        f"{name}: {result['requests']} requests ({result['rows']} rows in the graph, "
-        f"{result['rows_longer_than_k']} longer than k), mean context "
-        f"{result['mean_context']}, max {result['max_context']} tokens"
-    )
-    for arm in DECODE_ARMS:
-        s = result["call_us"][arm]
-        print(
-            f"  {arm:11s} {s['median']:9.1f} us  (p10-p90 {s['p10']:.1f}-{s['p90']:.1f})"
-        )
-    for label, key in (
-        ("new / today", "new_over_today"),
-        ("new_ragged / new", "new_ragged_over_new"),
-        ("new / new (A/A)", "aa_new_over_repeat"),
-    ):
-        r = result[key]
-        print(
-            f"  {label:19s} {r['median']:.4f}  (p10-p90 {r['p10']:.4f}-{r['p90']:.4f})"
-        )
-    s = result["step_saving_ms"]
-    print(
-        f"  saving per decode step ({STEP_CALLS} calls): {s['median']:.3f} ms "
-        f"(p10-p90 {s['p10']:.3f}-{s['p90']:.3f})"
-    )
-    print(f"  rows not a top-k: {result['rows_not_top_k']}")
-    print(
-        f"  rows with different block sets: {result['rows_with_different_block_sets']}"
-    )
-    for arm, gate in result["gates"].items():
-        print(f"  kernels {arm}: {'ok' if gate['ok'] else gate}")
+    for arm, ok in result["kernels_ok"].items():
+        print(f"  kernels {arm}: {'ok' if ok else sorted(result['kernels'][arm])}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--reps", type=int, default=31)
-    parser.add_argument("--cases", default=",".join([*CASES, *DECODE_CASES]))
+    parser.add_argument("--cases", default=",".join(CASES))
     parser.add_argument("--out", default=None, help="write the results as JSON")
     args = parser.parse_args()
     if not (is_gfx95_supported() and HAS_TILELANG):
         sys.exit("needs a gfx95 GPU and TileLang")
 
     results = {}
-    try:
-        for name in args.cases.split(","):
-            if name in DECODE_CASES:
-                results[name] = run_decode_case(name, args.reps)
-                print_decode_case(name, results[name])
-            else:
-                results[name] = run_case(name, args.reps)
-                print_case(name, results[name])
-    finally:
-        use_arm("new")
-        qsa_indexer._FUSED_TOPK_MIN_ROWS = _original_fused_min_rows
-        restore_decode_patches()
+    for name in args.cases.split(","):
+        results[name] = run_case(name, args.reps)
+        print_case(name, results[name])
     if args.out:
         with open(args.out, "w") as f:
             json.dump(results, f, indent=1, sort_keys=True)
     failed = [
-        f"{c}/{a}"
-        for c, r in results.items()
-        for a, g in r["gates"].items()
-        if not g["ok"]
+        f"{case}/{arm}"
+        for case, result in results.items()
+        for arm, ok in result["kernels_ok"].items()
+        if not ok
     ]
     if failed:
-        sys.exit(f"kernel gates failed: {failed}")
+        sys.exit(f"wrong selection kernels: {failed}")
 
 
 if __name__ == "__main__":
