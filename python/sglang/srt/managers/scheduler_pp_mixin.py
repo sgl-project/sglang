@@ -257,15 +257,19 @@ class SchedulerPPMixin:
         self._pp_commit_comm_work(self.send_output_work)
         self._pp_commit_comm_work(self.send_req_work)
         self._pp_commit_comm_work(self._pp_capacity_send_work)
+        tree_cache_send_window = (
+            self.tree_cache.pp_sync_send_window
+            if isinstance(self.tree_cache, UnifiedRadixCache)
+            else None
+        )
         for window in (
             self.pp_transfer_poll_send_window,
             self.grammar_manager.pp_sync_send_window,
             *extra_send_windows,
+            tree_cache_send_window,
         ):
             if window is not None:
                 window.drain()
-        if isinstance(self.tree_cache, UnifiedRadixCache):
-            self.tree_cache.drain_pp_sync_work()
         self.device_module.synchronize()
         # Fence all ranks sharing the store so none tears down communicators early.
         if (

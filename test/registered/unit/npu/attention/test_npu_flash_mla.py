@@ -392,7 +392,7 @@ def test_cpu_length_gate_respects_backend_capability_and_explicit_override(
         page_size=128,
         model_config=model_config,
         kv_cache_dtype=torch.bfloat16,
-        kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+        modelslim_cache_layout=None,
         req_to_token_pool=SimpleNamespace(
             row_width=512, req_to_token=torch.zeros(2, 512)
         ),
