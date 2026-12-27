@@ -607,7 +607,7 @@ impl Policy for CacheAwarePolicy {
                         if media_winners.iter().any(|w| w == &e.url)
                             || signal
                                 .as_ref()
-                                .is_some_and(|s| s.pending_winners.contains(&e.id.0))
+                                .is_some_and(|s| s.pending_winners.contains(&e.url))
                         {
                             return 0;
                         }

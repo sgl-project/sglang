@@ -84,6 +84,16 @@ fn report(
     table.set(&engine.url, 0, sample(waiting, pending), at);
 }
 
+fn report_queue_ms(table: &EngineReportedLoadTable, engine: &Worker, ms: u64, at: Instant) {
+    report(table, engine, 0, 0, at);
+    // One token per millisecond, so pending tokens equal queue time.
+    let mut next = sample(0, ms);
+    let rank = next.native_cache.as_mut().unwrap();
+    rank.total_prefill_uncached_tokens = 1000;
+    rank.total_prefill_busy_us = 1_000_000;
+    table.set(&engine.url, 0, next, at);
+}
+
 fn sample(waiting: u64, pending: u64) -> LoadStat {
     LoadStat {
         num_running_reqs: 1,
@@ -574,16 +584,7 @@ async fn queue_spill_needs_fresh_estimates_and_waits_for_the_next_report() {
         let choice = policy.pick(&engines, &req).await.unwrap();
         choice.engine.id.0.clone()
     };
-    let update = |i: usize, ms, at| {
-        let e = &engines[i];
-        report(&table, e, 0, 0, at);
-        // One token per millisecond, so pending tokens equal queue time.
-        let mut next = sample(0, ms);
-        let rank = next.native_cache.as_mut().unwrap();
-        rank.total_prefill_uncached_tokens = 1000;
-        rank.total_prefill_busy_us = 1_000_000;
-        table.set(&e.url, 0, next, at);
-    };
+    let update = |i: usize, ms, at| report_queue_ms(&table, &engines[i], ms, at);
     let now = Instant::now;
     update(0, 5000, now());
     update(1, 0, now() - Duration::from_secs(60));
@@ -601,6 +602,55 @@ async fn queue_spill_needs_fresh_estimates_and_waits_for_the_next_report() {
     assert_eq!(pick().await, "owner");
     update(1, 0, now());
     assert_eq!(pick().await, "idle");
+}
+
+#[tokio::test]
+async fn queue_spill_prefers_confirmed_cache_over_a_deeper_pending_stake() {
+    let engines = ["owner", "pending", "warm"].map(|id| engine(id, 0));
+    let [owner, pending, warm] = &engines;
+    // Worker ids differ from URLs here, as under K8s and API discovery.
+    assert_ne!(pending.id.0, pending.url);
+    let tree = Arc::new(HashTree::new());
+    let hashes = compute_block_hashes(&TOKENS, 1);
+    tree.insert(&KvWorkerId::new(owner.url.clone(), 0), None, &hashes);
+    tree.insert(&KvWorkerId::new(warm.url.clone(), 0), None, &hashes[..4]);
+    tree.pending().enable(Duration::from_secs(60));
+    tree.pending().record(&pending.url, &hashes[..6]);
+
+    let table = EngineReportedLoadTable::new();
+    let now = Instant::now();
+    report_queue_ms(&table, owner, 5000, now);
+    report_queue_ms(&table, pending, 0, now);
+    report_queue_ms(&table, warm, 0, now);
+    let policy = CacheAwarePolicy::new(
+        Arc::new(CacheSource::Local(RadixTreePrefixProvider::new(
+            tree,
+            oracle(),
+        ))),
+        table,
+        AffinityConfig {
+            mode: AffinityMode::Balanced,
+            balanced_by: BalancedBy::QueueMs,
+            ..config()
+        },
+    )
+    .unwrap();
+    let model = ModelId("m".into());
+    let memo = PrefixMemo::default();
+    let req = PickRequest {
+        stage: Stage::Prefill,
+        prefix: Some(&memo),
+        ..request(&model)
+    };
+
+    let first = policy.pick(&engines, &req).await.unwrap();
+    assert_eq!(
+        memo.local_signal().unwrap().pending_winners,
+        ["http://pending"]
+    );
+    assert_eq!(first.engine.id.0, "warm");
+    let second = policy.pick(&engines, &req).await.unwrap();
+    assert_eq!(second.engine.id.0, "pending");
 }
 
 #[tokio::test]
