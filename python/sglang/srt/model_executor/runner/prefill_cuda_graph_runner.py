@@ -1653,6 +1653,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         batch_max_context_len: Optional[int] = None,
         contains_mm_inputs: bool = False,
         has_bidir_blocks: bool = False,
+        extend_seq_lens=None,
+        mm_inputs=None,
     ) -> bool:
         """Rank-local replay eligibility: the single source of truth for
         ``can_run_graph`` (ForwardBatch, forward time) and the dp mlp-sync
@@ -1661,12 +1663,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ``capture_hidden_mode=None`` when unknown at the call site (it is
         rank-uniform; forward-time-only checking cannot split the group).
         """
-        if getattr(
-            self, "enable_cp_bcg_capture", False
-        ) and not self.prefill_cp_bcg_input.allows_replay(
-            batch_size, num_tokens, prefix_lens, contains_mm_inputs
-        ):
-            return False
         if contains_mm_inputs and self._text_only_bcg:
             return False
         # Full replay bypasses forward_extend's Python image-mask guard.
@@ -1723,22 +1719,33 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 batch_max_context_len is None or batch_max_context_len > context_limit
             ):
                 return False
-        if num_tokens is None:
-            return True
-        if num_tokens > self.max_num_tokens:
-            return False
-        # No exact-shape check: load_batch bucket-pads; only reject
-        # disproportionate padding waste.
-        padded_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
-        route_matches = self._backend_prefill_graph_replay_matches_eager
-        if route_matches is not None and not route_matches(
-            batch_size, num_tokens, padded_num_tokens
-        ):
-            return False
-        is_below_minimum_capture = 0 < num_tokens < self.capture_num_tokens[0]
-        if (
-            not is_below_minimum_capture
-            and padded_num_tokens > num_tokens * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR
+        if num_tokens is not None:
+            if num_tokens > self.max_num_tokens:
+                return False
+            # No exact-shape check: load_batch bucket-pads; only reject
+            # disproportionate padding waste.
+            padded_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
+            route_matches = self._backend_prefill_graph_replay_matches_eager
+            if route_matches is not None and not route_matches(
+                batch_size, num_tokens, padded_num_tokens
+            ):
+                return False
+            is_below_minimum_capture = 0 < num_tokens < self.capture_num_tokens[0]
+            if (
+                not is_below_minimum_capture
+                and padded_num_tokens
+                > num_tokens * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR
+            ):
+                return False
+        if getattr(
+            self, "enable_cp_bcg_capture", False
+        ) and not self.prefill_cp_bcg_input.allows_replay(
+            batch_size,
+            num_tokens,
+            prefix_lens,
+            contains_mm_inputs,
+            extend_seq_lens=extend_seq_lens,
+            mm_inputs=mm_inputs,
         ):
             return False
         return True
@@ -1817,10 +1824,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             input_embeds=forward_batch.input_embeds,
             replace_embeds=forward_batch.replace_embeds,
             prefix_lens=forward_batch.extend_prefix_lens_cpu,
+            extend_seq_lens=getattr(forward_batch, "extend_seq_lens_cpu", None),
             is_target_verify=forward_batch.forward_mode.is_target_verify(),
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             return_logprob=forward_batch.return_logprob,
             contains_mm_inputs=forward_batch.contains_mm_inputs(),
+            mm_inputs=getattr(forward_batch, "mm_inputs", None),
             lora_ineligible=self.enable_lora
             and not (
                 self._capture_lora
@@ -1842,14 +1851,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         if getattr(self, "enable_cp_bcg_capture", False):
             if not is_cp_active(forward_batch):
-                return False
-            # CP BCG embeds tokens before replay. Image spans need the vision
-            # encoder and ID normalization performed by the eager CP runner.
-            if (
-                getattr(self.model_runner.model, "vision", None) is not None
-                and forward_batch.mm_inputs is not None
-                and any(item is not None for item in forward_batch.mm_inputs)
-            ):
                 return False
             assert self.prefill_cp_bcg_input is not None
             if (

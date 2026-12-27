@@ -728,6 +728,7 @@ def _collect_embedding_pool_leases(
 ) -> List[Tuple[torch.device, Any]]:
     """Collect active EmbeddingPool leases for device-resident precomputed embeddings."""
     leases: List[Tuple[torch.device, Any]] = []
+    seen: set[Tuple[str, Optional[int], int]] = set()
     for mm_input_obj in mm_inputs_list:
         for mm_item in mm_input_obj.mm_items:
             precomputed = mm_item.precomputed_embeddings
@@ -738,17 +739,34 @@ def _collect_embedding_pool_leases(
             ):
                 lease = mm_item.get_embedding_pool_lease()
                 if lease is not None:
-                    leases.append((precomputed.device, lease))
+                    key = (
+                        precomputed.device.type,
+                        getattr(precomputed.device, "index", None),
+                        id(lease),
+                    )
+                    if key not in seen:
+                        seen.add(key)
+                        leases.append((precomputed.device, lease))
     return leases
 
 
 def _record_embedding_pool_leases(leases: List[Tuple[torch.device, Any]]) -> None:
     """Fence EmbeddingPool slot recycling behind each consuming device stream."""
+    recorded: set[Tuple[int, Any]] = set()
     synced_devices = set()
     first_err: Optional[Exception] = None
     for device, lease in leases:
         device_mod = torch.get_device_module(device)
         stream = device_mod.current_stream(device)
+        stream_key = getattr(stream, "cuda_stream", None)
+        if stream_key is None:
+            stream_key = getattr(stream, "stream_id", None)
+        if stream_key is None:
+            stream_key = id(stream)
+        fence_key = (id(lease), stream_key)
+        if fence_key in recorded:
+            continue
+        recorded.add(fence_key)
         try:
             lease.record_use(stream)
         except Exception as err:

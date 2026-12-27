@@ -11,6 +11,7 @@ import torch
 from PIL import Image
 from safetensors.torch import save_file
 
+import sglang.srt.layers.cp.bcg.dsv4_bcg as dsv4_bcg
 import sglang.srt.model_loader.loader as loader_mod
 import sglang.srt.models.deepseek_v4 as dsv4
 from sglang.srt.arg_groups.overrides import resolution_result
@@ -27,11 +28,17 @@ from sglang.srt.disaggregation.encoder.server import (
     MMEncoder,
     _normalize_encoder_embeddings,
 )
+from sglang.srt.layers.cp.bcg.bcg import PrefillCPBCGInput
 from sglang.srt.layers.cp.bcg.dsv4_bcg import DSV4CPBCGInput
+from sglang.srt.layers.cp.bcg.interleave_bcg import InterleaveCPBCGInput
+from sglang.srt.managers.mm_utils import _record_embedding_pool_leases
 from sglang.srt.managers.req_types import (
     MM_PAD_SHIFT_VALUE,
     MultimodalDataItem,
     MultimodalInputs,
+)
+from sglang.srt.managers.scheduler_components.dp_attn import (
+    _local_prefill_cuda_graph_vote,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
@@ -48,6 +55,7 @@ from sglang.srt.multimodal.encoder_preprocessing import (
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.deepseek_v41 import DeepseekV41ImageProcessor
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -141,9 +149,10 @@ class _TestCPBCGRunner(PrefillCudaGraphRunner):
             max_context_size=None,
             max_seq_len=None,
             max_num_tokens=16,
-            capture_num_tokens=[8, 16],
+            capture_num_tokens=[4, 8, 16],
             _backend_prefill_graph_replay_matches_eager=None,
             _backend_can_run_prefill_cuda_graph=None,
+            _backend_vote_prefill_cuda_graph=None,
             model_runner=SimpleNamespace(model=SimpleNamespace(vision=vision)),
         )
 
@@ -188,7 +197,13 @@ def _build_encoder_only_model(config=None, mm_enable_dp_encoder: bool = False):
         torch.set_default_dtype(prev_dtype)
 
 
-def _build_lm_model(cfg, *, with_vl_bias: bool = True):
+def _build_lm_model(
+    cfg,
+    *,
+    with_vl_bias: bool = True,
+    encoder_transfer_backend: str = "mooncake",
+    allow_vision: bool = False,
+):
     lm = torch.nn.Module()
     lm.start_layer, lm.end_layer = 0, 1
     layer0 = torch.nn.Module()
@@ -200,17 +215,35 @@ def _build_lm_model(cfg, *, with_vl_bias: bool = True):
     lm.embed_tokens = torch.nn.Embedding(cfg.vocab_size, cfg.hidden_size)
     lm.get_input_embeddings = lambda: lm.embed_tokens
     tp_ctx = SimpleNamespace(init_context=lambda *a, **kw: None)
+    vit_patch = (
+        patch.object(dsv4, "ViT", return_value=torch.nn.Module())
+        if allow_vision
+        else patch.object(dsv4, "ViT", side_effect=AssertionError("no ViT"))
+    )
     with (
         patch.object(dsv4, "_is_hip", False),
         patch.object(dsv4, "get_parallel", return_value=_fake_parallel()),
+        patch.object(
+            dsv4,
+            "get_disagg",
+            return_value=SimpleNamespace(
+                encoder_transfer_backend=encoder_transfer_backend
+            ),
+        ),
+        patch.object(
+            dsv4,
+            "get_mm",
+            return_value=SimpleNamespace(mm_enable_dp_encoder=False),
+        ),
         patch.object(dsv4, "_v41_vision_a2a_supported", return_value=True),
         patch.object(dsv4, "get_num_fused_shared_experts", return_value=0),
         patch.object(dsv4, "DeepseekV4Model", return_value=lm),
+        patch.object(dsv4, "Aligner", return_value=torch.nn.Module()),
         patch.object(dsv4, "ParallelLMHead", return_value=torch.nn.Linear(16, 256)),
         patch.object(dsv4, "LogitsProcessor", return_value=torch.nn.Identity()),
         patch.object(dsv4, "lm_head_vp_group", return_value=None),
         patch.object(dsv4, "get_attn_tp_context", return_value=tp_ctx),
-        patch.object(dsv4, "ViT", side_effect=AssertionError("no ViT")),
+        vit_patch,
     ):
         return dsv4.DeepseekV4ForCausalLM(cfg)
 
@@ -515,6 +548,45 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
         self.assertIsNone(out_embeds)
 
     def test_prepare_mm_embeddings_records_embedding_pool_leases(self):
+        # Workers that can't receive pooled embeddings skip lease collection.
+        for lang_only, backend, allow_vision, expected in (
+            (False, "mooncake", True, False),
+            (True, "zmq_to_tokenizer", False, False),
+            (True, "mooncake", False, True),
+            (True, "auto", False, True),
+        ):
+            with self.subTest(lang_only=lang_only, backend=backend):
+                m = _build_lm_model(
+                    _make_v41_config(language_only=lang_only),
+                    encoder_transfer_backend=backend,
+                    allow_vision=allow_vision,
+                )
+                self.assertEqual(m._can_receive_pooled_embeddings, expected)
+                if not expected:
+                    b = SimpleNamespace(
+                        mm_inputs=[None],
+                        extend_prefix_lens_cpu=[0],
+                        extend_seq_lens_cpu=[2],
+                        rids=["req-0"],
+                        mm_input_embeds=None,
+                    )
+                    with (
+                        patch.object(
+                            dsv4,
+                            "_collect_embedding_pool_leases",
+                            side_effect=AssertionError("should skip"),
+                        ),
+                        patch.object(
+                            dsv4,
+                            "embed_mm_inputs",
+                            return_value=(torch.zeros((2, 16)), {}),
+                        ),
+                    ):
+                        self.assertEqual(
+                            m._prepare_mm_embeddings(torch.arange(2), b).shape, (2, 16)
+                        )
+
+        # Four images sharing one Mooncake slot fence once per stream (incl. on error).
         model = _build_lm_model(_make_v41_config(language_only=True))
         for should_raise in (False, True):
             with self.subTest(should_raise=should_raise):
@@ -525,17 +597,20 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
                         side_effect=lambda s, log=call_order: log.append(("record", s))
                     )
                 )
-                tensor = MagicMock(spec=torch.Tensor)
-                tensor.device = SimpleNamespace(type="cuda", index=0)
-                item = MultimodalDataItem(
-                    modality=Modality.IMAGE,
-                    offsets=[(1, 2)],
-                    precomputed_embeddings=tensor,
-                    keep_device_embedding=True,
-                )
-                item.set_embedding_pool_lease(lease)
+                items = []
+                for idx in range(4):
+                    tensor = MagicMock(spec=torch.Tensor)
+                    tensor.device = SimpleNamespace(type="cuda", index=0)
+                    item = MultimodalDataItem(
+                        modality=Modality.IMAGE,
+                        offsets=[(idx, idx)],
+                        precomputed_embeddings=tensor,
+                        keep_device_embedding=True,
+                    )
+                    item.set_embedding_pool_lease(lease)
+                    items.append(item)
                 batch = SimpleNamespace(
-                    mm_inputs=[MultimodalInputs(mm_items=[item]), None],
+                    mm_inputs=[MultimodalInputs(mm_items=items), None],
                     extend_prefix_lens_cpu=[0, 0],
                     extend_seq_lens_cpu=[4, 2],
                     rids=["req-1", "req-2"],
@@ -566,52 +641,213 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
                         )
                 self.assertEqual(call_order, [("embed", None), ("record", stream)])
 
-    def test_cp_bcg_blocks_mm_replay_even_when_vision_is_none(self):
+        # Distinct streams sharing one lease each get one fence; same stream dedups.
+        recorded_streams = []
+        s1 = SimpleNamespace(cuda_stream=7, synchronize=MagicMock())
+        s2 = SimpleNamespace(cuda_stream=8, synchronize=MagicMock())
+        shared_lease = SimpleNamespace(record_use=recorded_streams.append)
+        d0, d1 = torch.device("cuda:0"), torch.device("cuda:1")
+        dev_mod = SimpleNamespace(current_stream=lambda d: s1 if d.index == 0 else s2)
+        with patch(
+            "sglang.srt.managers.mm_utils.torch.get_device_module",
+            return_value=dev_mod,
+        ):
+            _record_embedding_pool_leases(
+                [(d0, shared_lease), (d0, shared_lease), (d1, shared_lease)]
+            )
+        self.assertEqual(recorded_streams, [s1, s2])
+
+    def test_cp_bcg_mm_span_overlap_fallback_and_log_once(self):
+        self.addCleanup(dsv4_bcg.logger.info_once.cache_clear)
         cp_input = DSV4CPBCGInput(
             input_embeds=torch.zeros((16, 4)),
             positions=torch.zeros((16,), dtype=torch.int64),
-            bucket_local_tokens={8: 4, 16: 8},
+            bucket_local_tokens={4: 2, 8: 4, 16: 8},
         )
-        self.assertFalse(cp_input.allows_replay(1, 8, [0], contains_mm_inputs=True))
-        self.assertTrue(cp_input.allows_replay(1, 8, [0], contains_mm_inputs=False))
-        runner = _TestCPBCGRunner(cp_input, vision=None)
 
-        def _batch(with_image: bool):
-            mm_item = MultimodalDataItem(
-                modality=Modality.IMAGE,
-                offsets=[(1, 2)],
-                precomputed_embeddings=torch.zeros((2, 4)),
+        def _mm(*offset_lists):
+            return MultimodalInputs(
+                mm_items=[
+                    MultimodalDataItem(
+                        modality=Modality.IMAGE,
+                        offsets=offsets,
+                        precomputed_embeddings=torch.zeros((2, 4)),
+                    )
+                    for offsets in offset_lists
+                ]
+            )
+
+        def _forward_batch(
+            prefixes, extends, mm_inputs, *, mode=ForwardMode.EXTEND, num_tokens=None
+        ):
+            total = sum(extends) if num_tokens is None else num_tokens
+            has_mm = any(
+                m is not None and m.contains_mm_input() for m in (mm_inputs or ())
             )
             return SimpleNamespace(
                 global_num_tokens_cpu=None,
-                batch_size=1,
-                input_ids=torch.arange(8, dtype=torch.long),
+                batch_size=len(prefixes) if prefixes is not None else 1,
+                input_ids=torch.arange(total, dtype=torch.long),
                 input_embeds=None,
                 replace_embeds=None,
-                extend_prefix_lens_cpu=[0],
-                extend_seq_lens_cpu=[8],
-                forward_mode=ForwardMode.EXTEND,
+                extend_prefix_lens_cpu=prefixes,
+                extend_seq_lens_cpu=extends,
+                forward_mode=mode,
                 capture_hidden_mode=CaptureHiddenMode.NULL,
                 return_logprob=False,
-                mm_inputs=[MultimodalInputs(mm_items=[mm_item])]
-                if with_image
-                else None,
+                mm_inputs=mm_inputs,
                 bidir_blocks=None,
-                contains_mm_inputs=lambda: with_image,
+                contains_mm_inputs=lambda: has_mm,
             )
+
+        def _schedule_batch(prefixes, extends, mm_inputs, *, mode=ForwardMode.EXTEND):
+            return SimpleNamespace(
+                forward_mode=mode,
+                batch_size=lambda: len(prefixes),
+                extend_num_tokens=sum(extends),
+                input_embeds=None,
+                replace_embeds=None,
+                prefix_lens=prefixes,
+                extend_lens=extends,
+                return_logprob=False,
+                multimodal_inputs=mm_inputs,
+                reqs=[],
+                has_bidir_reqs=False,
+            )
+
+        img = _mm([(10, 15)])
+        two_imgs = _mm([(2, 5)], [(14, 17)])
+        empty_mm = _mm()
+        cases = (
+            ("earlier_text", [0], [10], [img], True),
+            ("touch_start", [3], [8], [img], False),
+            ("inside_span", [11], [3], [img], False),
+            ("touch_end", [15], [8], [img], False),
+            ("later_text", [16], [8], [img], True),
+            ("prefix_cached", [20], [8], [img], True),
+            ("multi_img_gap", [6], [8], [two_imgs], True),
+            ("multi_img_hit", [5], [8], [two_imgs], False),
+            ("empty_mm_items", [0], [8], [empty_mm], True),
+            ("text_only", [0], [8], None, True),
+            ("mixed_non_overlap", [0, 16], [4, 8], [None, img], True),
+            ("mixed_with_overlap", [0, 16, 12], [4, 4, 4], [None, img, img], False),
+        )
 
         with (
             patch(_PGR + ".is_cp_active", return_value=True),
-            patch(
-                "sglang.srt.layers.cp.bcg.dsv4_bcg.get_parallel",
+            patch.object(
+                dsv4_bcg,
+                "get_parallel",
                 return_value=SimpleNamespace(attn_cp_size=2),
             ),
             patch(
-                "sglang.srt.layers.cp.bcg.bcg.get_cp_padding_align_size", return_value=2
+                "sglang.srt.layers.cp.bcg.bcg.get_cp_padding_align_size",
+                return_value=2,
             ),
         ):
-            self.assertFalse(runner.can_run_graph(_batch(with_image=True)))
-            self.assertTrue(runner.can_run_graph(_batch(with_image=False)))
+            # Both --language-only (vision=None) and colocated (vision=object()).
+            for vision in (None, object()):
+                runner = _TestCPBCGRunner(cp_input, vision=vision)
+                for name, prefixes, extends, mm_inputs, expected in cases:
+                    with self.subTest(vision=vision is not None, case=name):
+                        self.assertEqual(
+                            runner.can_run_graph(
+                                _forward_batch(prefixes, extends, mm_inputs)
+                            ),
+                            expected,
+                        )
+
+            # Conservative fallbacks (incl. non-CPU tensor without sync) and CPU tensors.
+            meta_len = torch.empty((1,), dtype=torch.int64, device="meta")
+            for name, prefixes, extends, mm_inputs in (
+                ("offsets_none", [16], [8], [_mm(None)]),
+                ("offsets_empty", [16], [8], [_mm([])]),
+                ("extend_none", [16], None, [img]),
+                ("prefix_none", None, [8], [img]),
+                ("len_mismatch_ext", [16], [8, 8], [img]),
+                ("len_mismatch_pre", [16, 0], [8], [img]),
+                ("mm_inputs_none", [16], [8], None),
+                ("mm_inputs_empty", [16], [8], []),
+                ("non_cpu_tensor", meta_len, [8], [img]),
+            ):
+                with self.subTest(fallback=name):
+                    self.assertFalse(
+                        cp_input.allows_replay(
+                            1,
+                            8,
+                            prefixes,
+                            True,
+                            extend_seq_lens=extends,
+                            mm_inputs=mm_inputs,
+                        )
+                    )
+            for prefix, expected in ((16, True), (12, False)):
+                self.assertEqual(
+                    cp_input.allows_replay(
+                        1,
+                        8,
+                        torch.tensor([prefix]),
+                        True,
+                        extend_seq_lens=torch.tensor([8]),
+                        mm_inputs=[img],
+                    ),
+                    expected,
+                )
+
+            # DP vote parity across EXTEND (earlier/overlap/later/offset-less) and MIXED.
+            runner = _TestCPBCGRunner(cp_input, vision=None)
+            for prefixes, extends, mm_inputs, mode, expected in (
+                ([0], [10], [img], ForwardMode.EXTEND, True),
+                ([3], [8], [img], ForwardMode.EXTEND, False),
+                ([16], [8], [img], ForwardMode.EXTEND, True),
+                ([16], [8], [_mm(None)], ForwardMode.EXTEND, False),
+                ([16, 40], [8, 1], [img, img], ForwardMode.MIXED, True),
+                ([12, 40], [8, 1], [img, img], ForwardMode.MIXED, False),
+            ):
+                fb = _forward_batch(prefixes, extends, mm_inputs, mode=mode)
+                sb = _schedule_batch(prefixes, extends, mm_inputs, mode=mode)
+                vote = _local_prefill_cuda_graph_vote(
+                    local_batch=sb,
+                    num_tokens=sum(extends),
+                    prefill_graph_runner=runner,
+                    coordinated_prefill=True,
+                    breakable_prefill=True,
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                    model_config=None,
+                )
+                self.assertEqual(vote, expected)
+                self.assertEqual(runner.can_run_graph(fb), vote)
+
+            # Log-once check: non-overlapping and oversized batches emit 0 logs;
+            # repeated eligible overlapping chunks emit INFO exactly once.
+            dsv4_bcg.logger.info_once.cache_clear()
+            with self.assertNoLogs(dsv4_bcg.logger, level="INFO"):
+                self.assertTrue(runner.can_run_graph(_forward_batch([0], [10], [img])))
+                self.assertTrue(runner.can_run_graph(_forward_batch([16], [8], [img])))
+                # Oversized (> max_num_tokens=16) rejects before allows_replay.
+                self.assertFalse(
+                    runner.can_run_graph(
+                        _forward_batch([10], [32], [img], num_tokens=32)
+                    )
+                )
+            with self.assertLogs(dsv4_bcg.logger, level="INFO") as logs:
+                self.assertFalse(runner.can_run_graph(_forward_batch([3], [8], [img])))
+                self.assertFalse(runner.can_run_graph(_forward_batch([11], [3], [img])))
+                self.assertFalse(runner.can_run_graph(_forward_batch([15], [8], [img])))
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("overlapping multimodal spans", logs.output[0])
+
+        # Non-regression: base PrefillCPBCGInput and InterleaveCPBCGInput keep
+        # rejecting all MM batches even on non-overlapping chunks (mRoPE safety).
+        for cls in (PrefillCPBCGInput, InterleaveCPBCGInput):
+            cp = cls(
+                input_embeds=torch.zeros((8, 4)),
+                positions=torch.zeros((8,), dtype=torch.int64),
+            )
+            self.assertFalse(
+                cp.allows_replay(1, 8, [16], True, extend_seq_lens=[8], mm_inputs=[img])
+            )
+            self.assertTrue(cp.allows_replay(1, 8, [16], False))
 
     def test_sharded_and_remote_loaders_split_roles_and_reject_unexpected_keys(self):
         ssl_cls = loader_mod.ShardedStateLoader
@@ -722,12 +958,10 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
         for bad in (torch.tensor(1.0), [torch.tensor(1.0)], []):
             with self.assertRaises(ValueError):
                 _normalize_encoder_embeddings(bad)
-        agg = _normalize_encoder_embeddings([torch.ones(12, 8)], expected_counts=[4, 8])
-        self.assertEqual(agg.shape, (12, 8))
         for bad_seq, counts in (
             ([torch.ones(4, 8), torch.ones(4, 8)], [2, 2, 4]),
             ([torch.ones(5, 8), torch.ones(7, 8)], [4, 8]),
-            ([torch.ones(11, 8)], [4, 8]),
+            ([torch.ones(12, 8)], [4, 8]),
         ):
             with self.assertRaises(InternalError):
                 _normalize_encoder_embeddings(bad_seq, expected_counts=counts)

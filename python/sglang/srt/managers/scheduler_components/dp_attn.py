@@ -513,6 +513,7 @@ def _local_prefill_cuda_graph_vote(
         input_embeds = local_batch.input_embeds
         replace_embeds = local_batch.replace_embeds
         prefix_lens = local_batch.prefix_lens
+        extend_seq_lens = getattr(local_batch, "extend_lens", None)
         return_logprob = local_batch.return_logprob
     elif (
         mode.is_decode()
@@ -551,6 +552,7 @@ def _local_prefill_cuda_graph_vote(
             if prefill_graph_runner.captured_mha_companion
             else None
         )
+        extend_seq_lens = None
         return_logprob = False
     else:
         return False
@@ -572,6 +574,7 @@ def _local_prefill_cuda_graph_vote(
         input_embeds=input_embeds,
         replace_embeds=replace_embeds,
         prefix_lens=prefix_lens,
+        extend_seq_lens=extend_seq_lens,
         is_target_verify=mode.is_target_verify(),
         capture_hidden_mode=None,
         return_logprob=return_logprob,
@@ -579,6 +582,7 @@ def _local_prefill_cuda_graph_vote(
             mm_input is not None and mm_input.contains_mm_input()
             for mm_input in local_batch.multimodal_inputs or ()
         ),
+        mm_inputs=local_batch.multimodal_inputs,
         lora_ineligible=prefill_graph_runner.enable_lora,
         is_mixed=mode == ForwardMode.MIXED,
         batch_max_context_len=(

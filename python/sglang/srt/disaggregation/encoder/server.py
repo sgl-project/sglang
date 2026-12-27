@@ -505,25 +505,17 @@ def _validate_encoder_embedding_sequence(
         raise ValueError("Encoder returned an empty embedding sequence")
     normalized = [_to_2d_encoder_embedding(emb) for emb in embeddings]
     if expected_counts is not None:
-        if len(normalized) == len(expected_counts):
-            for idx, (emb, expected) in enumerate(zip(normalized, expected_counts)):
-                if emb.shape[0] != expected:
-                    raise InternalError(
-                        f"Encoder item {idx} returned {emb.shape[0]} tokens, "
-                        f"expected {expected}"
-                    )
-        elif len(normalized) == 1 and len(expected_counts) > 1:
-            expected_total = sum(expected_counts)
-            if normalized[0].shape[0] != expected_total:
-                raise InternalError(
-                    f"Encoder returned {normalized[0].shape[0]} tokens, "
-                    f"expected {expected_total}"
-                )
-        else:
+        if len(normalized) != len(expected_counts):
             raise InternalError(
                 f"Encoder returned {len(normalized)} tensors for "
                 f"{len(expected_counts)} items"
             )
+        for idx, (emb, expected) in enumerate(zip(normalized, expected_counts)):
+            if emb.shape[0] != expected:
+                raise InternalError(
+                    f"Encoder item {idx} returned {emb.shape[0]} tokens, "
+                    f"expected {expected}"
+                )
     return normalized
 
 
@@ -1074,12 +1066,7 @@ class MMEncoder:
         self, raw_embeddings, expected_counts: List[int]
     ) -> List[torch.Tensor]:
         if isinstance(raw_embeddings, (list, tuple)):
-            normalized = _validate_encoder_embedding_sequence(
-                raw_embeddings, expected_counts
-            )
-            if len(normalized) == len(expected_counts):
-                return normalized
-            return self.slice_embedding(normalized[0], expected_counts)
+            return _validate_encoder_embedding_sequence(raw_embeddings, expected_counts)
         return self.slice_embedding(
             _to_2d_encoder_embedding(raw_embeddings), expected_counts
         )

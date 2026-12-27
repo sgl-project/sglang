@@ -248,6 +248,7 @@ from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_lora,
@@ -5261,6 +5262,10 @@ class DeepseekV4ForCausalLM(
         self.use_data_parallel = (
             self.vision is not None and get_mm().mm_enable_dp_encoder
         )
+        self._can_receive_pooled_embeddings = (
+            language_only
+            and get_disagg().encoder_transfer_backend != "zmq_to_tokenizer"
+        )
         self.pp_group = get_parallel().pp_group
         self.capture_aux_hidden_states = False
         if encoder_only:
@@ -5517,7 +5522,11 @@ class DeepseekV4ForCausalLM(
             item if item is not None else MultimodalInputs(mm_items=[])
             for item in forward_batch.mm_inputs
         ]
-        pool_leases = _collect_embedding_pool_leases(mm_inputs_list)
+        pool_leases = (
+            _collect_embedding_pool_leases(mm_inputs_list)
+            if getattr(self, "_can_receive_pooled_embeddings", False)
+            else []
+        )
         try:
             # Keep scheduler hash IDs intact: the shared embedder clamps its input in place.
             input_embeds, _ = embed_mm_inputs(

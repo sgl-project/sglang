@@ -124,8 +124,17 @@ class PrefillCPBCGInput:
                 ),
             )
 
-    def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
-        return True
+    def allows_replay(
+        self,
+        batch_size,
+        num_tokens,
+        prefix_lens,
+        contains_mm_inputs,
+        *,
+        extend_seq_lens=None,
+        mm_inputs=None,
+    ):
+        return not contains_mm_inputs
 
     def model_positions(self, forward_batch):
         # No override: retain the runner's existing model/mRoPE selection.
