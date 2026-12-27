@@ -33,7 +33,7 @@ export const config = {
   ],
   nodesOptions: [
     { id: "single",  label: "Single Node" },
-    { id: "multi-2", label: "Multi-Nodes" },
+    { id: "multi-2", label: "Multi-Node" },
   ],
 
   modelNames: {
@@ -58,10 +58,10 @@ export const config = {
 -H 'Content-Type: application/json' \\
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
-  // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
+  // Reproduce commands for the Benchmark card's "Reproduce" modal.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -245,11 +245,11 @@ sgl-eval run aime25 \\
           env: [
             "NCCL_MNNVL_ENABLE=1",
             "NCCL_CUMEM_ENABLE=1",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+            "SGLANG_CUSTOM_MEM_POOL=True",
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb300"] } },
-        { id: "nixl",     label: "NiXL", hide: { hw: ["a3", "a5"] } },
+        { id: "nixl",     label: "NIXL", hide: { hw: ["a3", "a5"] } },
       ],
       // No IB-device knob: mooncake auto-detects the HCA. Pass
       // --disaggregation-ib-device only if discovery picks the wrong NIC
@@ -811,7 +811,7 @@ sgl-eval run aime25 \\
     // ====================================================================
     // BF16 multi-node (inferred) — the 1.51 TB checkpoint spread over 2 nodes.
     // 2x 8xH200 / 2x 8xB200 at TP16, 2x 4xGB300 at TP8. The engine injects
-    // --nnodes / --node-rank / --dist-init-addr from the Multi-Nodes selector.
+    // --nnodes / --node-rank / --dist-init-addr from the Multi-Node selector.
     // Recipes inferred from the single-node B300 path; not benchmarked → verified:false.
     // ====================================================================
     {

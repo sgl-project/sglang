@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 
 from sglang.multimodal_gen.configs.models.encoders.qwen3vl import Qwen3VLArchConfig
 from sglang.multimodal_gen.runtime.layers.quantization.configs.quanto_int8_config import (
@@ -17,8 +18,6 @@ from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import (
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_vision import (
     Qwen3VLVisionRotaryEmbedding,
     Qwen3VLVisionTransformer,
-    _vision_cu_seqlens,
-    _vision_position_ids,
 )
 from sglang.srt.models.qwen3_vl import (
     Qwen3VLMoeVisionPatchMerger,
@@ -49,26 +48,6 @@ def test_vision_rope_device_transfer(dim, dtype, recompute_on_device_change):
     torch.testing.assert_close(transferred(64), expected_cpu, atol=0, rtol=0)
 
 
-def test_native_vision_layout_matches_qwen3_merge_order():
-    grid_thw = torch.tensor([[1, 4, 6], [2, 2, 4]])
-
-    position_ids = _vision_position_ids(grid_thw, spatial_merge_size=2)
-    cu_seqlens = _vision_cu_seqlens(grid_thw)
-
-    assert position_ids.shape == (40, 2)
-    assert position_ids[:8].tolist() == [
-        [0, 0],
-        [0, 1],
-        [1, 0],
-        [1, 1],
-        [0, 2],
-        [0, 3],
-        [1, 2],
-        [1, 3],
-    ]
-    assert cu_seqlens.tolist() == [0, 24, 32, 40]
-
-
 def test_native_vision_keeps_checkpoint_parameter_names():
     config = SimpleNamespace(
         hidden_size=16,
@@ -84,7 +63,7 @@ def test_native_vision_keeps_checkpoint_parameter_names():
         out_hidden_size=12,
         deepstack_visual_indexes=[],
     )
-    with get_parallel().override(tp_size=1, tp_rank=0):
+    with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0):
         model = Qwen3VLVisionTransformer(config)
 
     assert isinstance(model.patch_embed, Qwen3VLVisionPatchEmbed)
@@ -125,7 +104,7 @@ def test_native_vision_accepts_srt_linear_quantization():
         "model.visual.blocks.0.mlp.linear_fc2",
     }
     quant_config = QuantoInt8Config(prefixes)
-    with get_parallel().override(tp_size=1, tp_rank=0):
+    with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0):
         model = Qwen3VLVisionTransformer(
             config,
             quant_config=quant_config,
@@ -184,6 +163,7 @@ def test_native_vision_keeps_position_math_in_fp32():
     assert block.position_embedding_dtypes == (torch.float32, torch.float32)
 
 
+@pytest.mark.usefixtures("srt_runtime")
 def test_qwen3vl_ties_lm_head_to_input_embeddings():
     vision_config = SimpleNamespace(
         hidden_size=16,
@@ -199,13 +179,24 @@ def test_qwen3vl_ties_lm_head_to_input_embeddings():
         out_hidden_size=16,
         deepstack_visual_indexes=[],
     )
-    text_config = SimpleNamespace(
+    text_config = Qwen3VLTextConfig(
         hidden_size=16,
-        vocab_size=32,
+        intermediate_size=32,
+        # a multiple of srt's 64-row padding, as real vocabularies are
+        vocab_size=64,
         pad_token_id=0,
-        num_hidden_layers=0,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
         rms_norm_eps=1e-6,
         tie_word_embeddings=True,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 5_000_000.0,
+            "mrope_section": [1, 1, 2],
+            "mrope_interleaved": True,
+        },
     )
     arch_config = SimpleNamespace(
         vision_config=vision_config,
@@ -216,7 +207,7 @@ def test_qwen3vl_ties_lm_head_to_input_embeddings():
     )
     config = SimpleNamespace(arch_config=arch_config, quant_config=None)
 
-    with get_parallel().override(tp_size=1, tp_rank=0):
+    with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0):
         model = Qwen3VLForConditionalGeneration(config)
 
     assert model.lm_head.weight is model.model.get_input_embeddings().weight

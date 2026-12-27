@@ -21,9 +21,8 @@ from sglang.srt.layers.rotary_embedding.utils import (
 )
 from sglang.srt.layers.rotary_embedding.yarn import (
     _extend_yarn_cache,
-    yarn_find_correction_range,
-    yarn_get_mscale,
-    yarn_linear_ramp_mask,
+    deepseek_yarn_inv_freq,
+    deepseek_yarn_mscale,
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
@@ -380,10 +379,8 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         self.attn_factor = attn_factor
         self.beta_fast = beta_fast
         self.beta_slow = beta_slow
-        self.mscale = float(
-            yarn_get_mscale(self.scaling_factor, float(mscale))
-            / yarn_get_mscale(self.scaling_factor, float(mscale_all_dim))
-            * attn_factor
+        self.mscale = deepseek_yarn_mscale(
+            self.scaling_factor, mscale, mscale_all_dim, attn_factor
         )
         self.cos_cached_total = None
         self.sin_cached_total = None
@@ -408,12 +405,10 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             device=self.cos_sin_cache.device, dtype=torch.float32
         )
         with torch.no_grad():
-            cache = self._compute_cos_sin_cache()
-            assert cache.shape == self.cos_sin_cache.shape, (
-                cache.shape,
-                self.cos_sin_cache.shape,
+            # Every row, including those _ensure_cos_sin_cache_length appended.
+            self.cos_sin_cache.copy_(
+                self._compute_cos_sin_cache(num_positions=self.cos_sin_cache.shape[0])
             )
-            self.cos_sin_cache.copy_(cache)
         self._aiter_cos_sin = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
@@ -464,39 +459,26 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         return query.view(query_shape), key.view(key_shape)
 
     def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
-        pos_freqs = self.base ** (
-            torch.arange(0, self.rotary_dim, 2, dtype=torch.float, device=self.device)
-            / self.rotary_dim
+        return deepseek_yarn_inv_freq(
+            base=self.base,
+            rotary_dim=self.rotary_dim,
+            max_position_embeddings=self.max_position_embeddings,
+            scaling_factor=scaling_factor,
+            beta_fast=self.beta_fast,
+            beta_slow=self.beta_slow,
+            extrapolation_factor=self.extrapolation_factor,
+            device=self.device,
+            lerope_alpha=self.lerope_alpha,
         )
-        inv_freq_extrapolation = 1.0 / pos_freqs
-        inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
-        if self.lerope_alpha is not None:
-            lerope_scale = torch.exp(self.lerope_alpha.to(pos_freqs))
-            inv_freq_extrapolation = inv_freq_extrapolation * lerope_scale
-            inv_freq_interpolation = inv_freq_interpolation * lerope_scale
-        low, high = yarn_find_correction_range(
-            self.beta_fast,
-            self.beta_slow,
-            self.rotary_dim,
-            self.base,
-            self.max_position_embeddings,
-        )
-        inv_freq_mask = (
-            1
-            - yarn_linear_ramp_mask(
-                low, high, self.rotary_dim // 2, dtype=torch.float, device=self.device
-            )
-        ) * self.extrapolation_factor
-        inv_freq = (
-            inv_freq_interpolation * (1 - inv_freq_mask)
-            + inv_freq_extrapolation * inv_freq_mask
-        )
-        return inv_freq
 
-    def _compute_cos_sin_cache(self) -> torch.Tensor:
+    def _compute_cos_sin_cache(
+        self, num_positions: Optional[float] = None
+    ) -> torch.Tensor:
+        if num_positions is None:
+            num_positions = self.max_position_embeddings * self.scaling_factor
         inv_freq = self._compute_inv_freq(self.scaling_factor)
         t = torch.arange(
-            self.max_position_embeddings * self.scaling_factor,
+            num_positions,
             device=self.device,
             dtype=torch.float32,
         )

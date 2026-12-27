@@ -298,7 +298,8 @@ class MiniMaxH3SamplingParams(SamplingParams):
         self.reference_resize_mode = str(self.reference_resize_mode).strip().lower()
         if self.reference_resize_mode not in MINIMAX_H3_REFERENCE_RESIZE_MODES:
             raise ValueError(
-                "reference_resize_mode must be one of {'match', 'max', 'diffusers'}, "
+                "reference_resize_mode must be one of "
+                f"{sorted(MINIMAX_H3_REFERENCE_RESIZE_MODES)}, "
                 f"got {self.reference_resize_mode!r}"
             )
 

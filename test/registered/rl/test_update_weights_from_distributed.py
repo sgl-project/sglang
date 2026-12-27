@@ -30,6 +30,7 @@ from transformers import AutoModelForCausalLM
 
 import sglang as sgl
 from sglang.srt.utils import init_custom_process_group
+from sglang.srt.utils.common import configure_torch_cuda_env
 from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 from sglang.test.test_utils import (
     ADMIN_HEADERS_FOR_TEST,
@@ -563,6 +564,10 @@ def test_update_weights_from_distributed(
     param_queue = mp.Queue()
     results = {}
     barrier = mp.Barrier(1 + dp_size)
+
+    # Spawn the trainer with the same NCCL default as the scheduler.
+    if torch.version.cuda is not None:
+        configure_torch_cuda_env(borrow_graph_pool=False)
 
     context = mp.spawn(
         init_process,

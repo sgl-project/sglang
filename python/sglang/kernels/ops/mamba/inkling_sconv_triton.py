@@ -1,4 +1,4 @@
-from typing import TypedDict
+from typing import Optional, TypedDict
 
 import torch
 import triton
@@ -1077,6 +1077,7 @@ def _save_intermediate_conv_windows_kernel(
     hidden_states_ptr,  # [B, T_max, D]
     cache_indices_ptr,  # [B] int32
     out_ptr,  # [max_bs, T, W-1, D]
+    out_rows_ptr,  # [B] int32 out row per sequence; read only when OUT_ROWS
     cache_slot_stride,
     cache_pos_stride,
     hidden_b_stride,
@@ -1088,6 +1089,7 @@ def _save_intermediate_conv_windows_kernel(
     W_MINUS_1: tl.constexpr,
     BLOCK_D: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
+    OUT_ROWS: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
     if USE_PDL:
@@ -1098,6 +1100,10 @@ def _save_intermediate_conv_windows_kernel(
     pid_d = tl.program_id(2)
 
     cache_idx = tl.load(cache_indices_ptr + pid_b).to(tl.int64)
+    if OUT_ROWS:
+        out_row = tl.load(out_rows_ptr + pid_b).to(tl.int64)
+    else:
+        out_row = pid_b.to(tl.int64)
 
     # PAD_SLOT_ID guard: skip padded batch slots. Mirrors
     # fused_mamba_state_scatter_with_mask's early-exit. Avoids the OOB
@@ -1125,7 +1131,7 @@ def _save_intermediate_conv_windows_kernel(
             val = tl.load(hidden_states_ptr + src_offset, mask=d_mask, other=0.0)
 
         dst_offset = (
-            pid_b.to(tl.int64) * out_b_stride
+            out_row * out_b_stride
             + pid_t.to(tl.int64) * out_t_stride
             + w * out_w_stride
             + d_off
@@ -1140,8 +1146,10 @@ def save_intermediate_conv_windows(
     intermediate_out: torch.Tensor,  # [max_bs, T, W-1, D]
     batch_size: int,
     draft_token_num: int,
+    out_rows: Optional[torch.Tensor] = None,  # [B] int32
 ) -> None:
-    """Fused unfold-and-write into intermediate_out[:batch_size].
+    """Fused unfold-and-write into intermediate_out[:batch_size], or into
+    intermediate_out[out_rows[:batch_size]] when ``out_rows`` is given.
 
     Equivalent to:
         initial = sconv_cache[cache_indices[:batch_size]]
@@ -1173,6 +1181,8 @@ def save_intermediate_conv_windows(
     assert intermediate_out.stride(-1) == 1, "intermediate_out must be D-contiguous"
 
     cache_indices = cache_indices[:batch_size].to(torch.int32).contiguous()
+    if out_rows is not None:
+        out_rows = out_rows[:batch_size].to(torch.int32).contiguous()
 
     BLOCK_D = min(triton.next_power_of_2(D), 1024)
     grid = (batch_size, draft_token_num, triton.cdiv(D, BLOCK_D))
@@ -1182,6 +1192,7 @@ def save_intermediate_conv_windows(
         hidden_states,
         cache_indices,
         intermediate_out,
+        out_rows,
         sconv_cache.stride(0),
         sconv_cache.stride(1),
         hidden_states.stride(0),
@@ -1193,6 +1204,7 @@ def save_intermediate_conv_windows(
         W_MINUS_1=W_minus_1,
         BLOCK_D=BLOCK_D,
         PAD_SLOT_ID=PAD_SLOT_ID,
+        OUT_ROWS=out_rows is not None,
         USE_PDL=_PDL,
         **({"launch_pdl": True} if _PDL else {}),
     )

@@ -1,7 +1,6 @@
 """Finished responses remain scheduler-owned while external work completes."""
 
 from array import array
-from collections import deque
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
@@ -15,6 +14,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.output_streamer import (
     SchedulerOutputStreamer,
 )
@@ -185,11 +185,11 @@ def test_held_responses_do_not_change_idle_state():
     # release must still see the same idle state on every rank.
     scheduler = _scheduler()
     scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
-    object.__setattr__(scheduler.request_receiver, "input_blocker", None)
+    scheduler.request_receiver.input_blocker = None
     scheduler.pause_state = PauseState()
     scheduler.last_batch = None
     scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
-    scheduler.result_queue = deque()
+    scheduler.inflight_steps = InflightSteps()
     scheduler.grammar_manager = SimpleNamespace(grammar_queue=[])
     scheduler.enable_hierarchical_cache = False
     scheduler.enable_lmcache = False

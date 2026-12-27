@@ -44,6 +44,12 @@ For example, `--schedule-conservativeness 3.33` resolves to about 1.0.
 Tune from the resolved value, not the value you passed.
 </Note>
 
+An `ignore_eos` request that is not a beam search decodes exactly `max_new_tokens`, so it is admitted by a projection instead
+(except on pure-SWA pools, and on hybrid pools with prefix sharing or a window pool): requests of an exact length finish one
+after another, fewest tokens left first, and the KV they free is reused, while every other request is reserved as above.
+`--schedule-conservativeness` changes only that reservation, not the exact part. If such workloads retract often, set
+`SGLANG_DECODE_PROJECTION_HEADROOM` above 1 (for example 1.2) to scale the projected peak.
+
 ### Tune `--mem-fraction-static` to increase KV cache pool capacity
 SGLang allocates memory as follows:
 
