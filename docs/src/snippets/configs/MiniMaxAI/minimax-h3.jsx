@@ -186,6 +186,7 @@ return {
     "gb200",
     "h200",
     "h100",
+    "a100",
     "xeon",
     "mi300x",
     "mi355x",
@@ -205,6 +206,7 @@ return {
     "b70",
   ],
   hardware: [
+    { id: "a100", label: "A100", vram: "80GB", vendor: "ampere" },
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "consumer" },
     { id: "rtx6000ada", label: "RTX 6000 Ada", vram: "48GB", vendor: "consumer" },
@@ -622,15 +624,25 @@ return {
         // T2VA 124f 36.0 vs 38.7 s); FSDP stays available as a placement.
         { id: "b200-resident-4", hw: "b200", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto" },
         { id: "b200-fsdp-4", hw: "b200", nodes: 1, gpus_per_node: 4, placement: "fsdp", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto" },
+        { id: "b200-resident-2", hw: "b200", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 1, ulysses_degree: 2, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
+        { id: "b200-resident-1", hw: "b200", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
         { id: "b300-resident-8", hw: "b300", nodes: 1, gpus_per_node: 8, placement: "resident", tp_size: 1, ulysses_degree: 8, ring_degree: 1, encoder: "auto", default: true },
         { id: "b300-fsdp-8", hw: "b300", nodes: 1, gpus_per_node: 8, placement: "fsdp", tp_size: 1, ulysses_degree: 8, ring_degree: 1, encoder: "auto" },
         { id: "gb300-resident-4", hw: "gb300", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto", default: true },
         { id: "gb200-resident-4", hw: "gb200", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto", default: true, unverified: true },
+        { id: "h200-resident-8", hw: "h200", nodes: 1, gpus_per_node: 8, placement: "resident", tp_size: 1, ulysses_degree: 8, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
         { id: "h200-resident-4", hw: "h200", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto", default: true },
         { id: "h200-fsdp-4", hw: "h200", nodes: 1, gpus_per_node: 4, placement: "fsdp", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto" },
+        { id: "h200-resident-2", hw: "h200", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 1, ulysses_degree: 2, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
+        { id: "h200-resident-1", hw: "h200", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
         { id: "h200-cross-node-16", hw: "h200", nodes: 2, gpus_per_node: 8, placement: "resident", tp_size: 1, ulysses_degree: 8, ring_degree: 2, encoder: "replicate" },
+        { id: "h100-resident-8", hw: "h100", nodes: 1, gpus_per_node: 8, placement: "resident", tp_size: 2, ulysses_degree: 4, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
         { id: "h100-resident-4", hw: "h100", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 2, ulysses_degree: 2, ring_degree: 1, encoder: "auto", default: true },
         { id: "h100-fsdp-4", hw: "h100", nodes: 1, gpus_per_node: 4, placement: "fsdp", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto" },
+        { id: "h100-resident-2", hw: "h100", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 2, ulysses_degree: 1, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
+        { id: "a100-resident-8", hw: "a100", nodes: 1, gpus_per_node: 8, placement: "resident", tp_size: 2, ulysses_degree: 4, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
+        { id: "a100-resident-4", hw: "a100", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 2, ulysses_degree: 2, ring_degree: 1, encoder: "auto", default: true, verifiedWhen: (s) => s.weights === "fl2va" },
+        { id: "a100-resident-2", hw: "a100", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 2, ulysses_degree: 1, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
         { id: "mi300x-resident-1", hw: "mi300x", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto" },
         { id: "mi300x-resident-2", hw: "mi300x", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 1, ulysses_degree: 2, ring_degree: 1, encoder: "auto" },
         { id: "mi300x-resident-4", hw: "mi300x", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto" },
@@ -763,7 +775,9 @@ return {
         && entry.tp_size === topology.tp_size
         && entry.ulysses_degree === topology.ulysses_degree
         && entry.ring_degree === topology.ring_degree);
-      const topologyVerified = !!recipe && !recipe.unverified && errors.length === 0;
+      const topologyVerified = !!recipe && !recipe.unverified
+        && (!recipe.verifiedWhen || recipe.verifiedWhen(s))
+        && errors.length === 0;
       const encoderVerified = s.encoder === "auto"
         || s.encoder === recipe?.encoder
         || (s.nodes > 1 && s.encoder === "replicate");
@@ -1072,10 +1086,11 @@ return {
       : ["docker", "python"],
 
   dockerImages: {
-    b200: "lmsysorg/sglang-nightly:dev",
-    b300: "lmsysorg/sglang-nightly:dev",
-    h200: "lmsysorg/sglang-nightly:dev",
-    h100: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang:v1.0.1",
+    b300: "lmsysorg/sglang:v1.0.1",
+    h200: "lmsysorg/sglang:v1.0.1",
+    h100: "lmsysorg/sglang:v1.0.1",
+    a100: "lmsysorg/sglang:v1.0.1",
     b70: "lmsysorg/sglang:v1.0.0-xpu",
   },
 

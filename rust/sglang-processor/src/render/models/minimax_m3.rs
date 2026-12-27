@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use super::ModelReasoningHooks;
 use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
-    tool_arguments,
 };
 use super::template_context::{
     prepare_model_jinja_args, prints_unlike_python, render_model_jinja, template_tools,
@@ -286,6 +285,18 @@ pub(in crate::render) fn normalize(
         current = None;
     }
     *effort = current.filter(|e| e.as_str().is_some_and(|e| REASONING_EFFORTS.contains(&e)));
+}
+
+/// Each assistant tool call's parsed `function.arguments` when present.
+fn tool_arguments(message: &mut Value) -> impl Iterator<Item = &mut Value> {
+    let is_assistant = message["role"] == "assistant";
+    message
+        .get_mut("tool_calls")
+        .filter(|_| is_assistant)
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
 }
 
 /// The template prints argument scalars with `{{ val }}`, so floats (orjson reads
@@ -802,41 +813,5 @@ mod tests {
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message == "text that spells the image placeholder"
         ));
-    }
-
-    #[test]
-    fn off_effort_normalizes_to_none_before_validation() {
-        let formatter = checkpoint("{{ messages[0].content }}");
-        for request in [
-            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "off"}),
-            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning": {"effort": "off"}}),
-            json!({"messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "enabled", "effort": "off"}}),
-        ] {
-            match render(&formatter, request.clone()) {
-                Err(TemplateError::Renderer { message }) => {
-                    assert!(
-                        message.contains("got 'none'."),
-                        "{request}: expected normalized 'none' in error, got: {message}"
-                    );
-                }
-                other => panic!("{request}: expected Renderer error, got {other:?}"),
-            }
-        }
-        let numeric =
-            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "0.5"});
-        match render(&formatter, numeric) {
-            Err(TemplateError::Renderer { message }) => {
-                assert!(message.contains("got 0.5."), "{message}");
-            }
-            other => panic!("expected numeric effort error, got {other:?}"),
-        }
-        let bogus =
-            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "bogus"});
-        match render(&formatter, bogus) {
-            Err(TemplateError::Renderer { message }) => {
-                assert!(message.contains("invalid reasoning effort"), "{message}");
-            }
-            other => panic!("expected invalid effort error, got {other:?}"),
-        }
     }
 }

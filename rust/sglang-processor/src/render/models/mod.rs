@@ -8,6 +8,7 @@ mod kimi_k3;
 mod minimax_m3;
 mod pydantic_dump;
 mod qwen38;
+mod schema_regex;
 mod schema_types;
 mod step3p5;
 mod template_context;

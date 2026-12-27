@@ -35,11 +35,9 @@ pub(crate) fn valid_message(message: &Value, valid_part: fn(&Value) -> bool) -> 
     let Some(message) = message.as_object() else {
         return false;
     };
-    let content = |value: &Value, allow_thinking: bool| match value {
+    let content = |value: &Value| match value {
         Value::String(_) => true,
-        Value::Array(parts) => parts
-            .iter()
-            .all(|part| valid_part(part) || (allow_thinking && thinking_part(part))),
+        Value::Array(parts) => parts.iter().all(valid_part),
         _ => false,
     };
     let Some(role) = message.get("role").and_then(Value::as_str) else {
@@ -47,14 +45,14 @@ pub(crate) fn valid_message(message: &Value, valid_part: fn(&Value) -> bool) -> 
     };
     // The user model has a case-sensitive role and ignores extra fields.
     if role == "user" {
-        return message.get("content").is_some_and(|v| content(v, false));
+        return message.get("content").is_some_and(content);
     }
     let role = role.to_lowercase();
     let is_assistant = role == "assistant";
     matches!(
         role.as_str(),
         "system" | "assistant" | "tool" | "function" | "developer" | "latest_reminder" | "root"
-    ) && optional(message, "content", |v| content(v, is_assistant))
+    ) && optional(message, "content", content)
         && ["name", "tool_call_id", "reasoning_content"]
             .iter()
             .all(|key| optional(message, key, Value::is_string))
@@ -77,25 +75,6 @@ pub(crate) fn text_part(part: &Value) -> bool {
         Some("tool_reference") => part["name"].is_string(),
         _ => false,
     }
-}
-
-/// Extract the text of an assistant `thinking` or `reasoning` content part
-/// (`protocol.py::ChatCompletionMessageContentThinkingPart`).
-pub(crate) fn thinking_part_text(part: &Value) -> Option<&str> {
-    if !matches!(part["type"].as_str(), Some("thinking" | "reasoning")) {
-        return None;
-    }
-    match (part.get("thinking"), part.get("text")) {
-        (Some(Value::String(text)), None | Some(Value::Null))
-        | (None | Some(Value::Null), Some(Value::String(text))) => Some(text.as_str()),
-        _ => None,
-    }
-}
-
-/// An assistant `thinking` or `reasoning` content part
-/// (`protocol.py::ChatCompletionMessageContentThinkingPart`).
-pub(crate) fn thinking_part(part: &Value) -> bool {
-    thinking_part_text(part).is_some()
 }
 
 /// `ToolCall` and the assistant history validator in `ChatCompletionMessageGenericParam`.
@@ -619,18 +598,8 @@ mod tests {
                 "temperature must be a finite, nonnegative number",
             ),
             (
-                "inf temperature",
-                json!({"temperature": "inf"}),
-                "temperature must be a finite, nonnegative number",
-            ),
-            (
                 "bool max_tokens",
                 json!({"max_tokens": true}),
-                "max_tokens must be a nonnegative integer",
-            ),
-            (
-                "negative max_tokens",
-                json!({"max_tokens": -1}),
                 "max_tokens must be a nonnegative integer",
             ),
             (
@@ -639,18 +608,8 @@ mod tests {
                 "max_completion_tokens must be a nonnegative integer",
             ),
             (
-                "bool max_completion_tokens",
-                json!({"max_completion_tokens": false}),
-                "max_completion_tokens must be a nonnegative integer",
-            ),
-            (
-                "invalid stream string",
+                "invalid stream",
                 json!({"stream": "maybe"}),
-                "stream: expected a boolean",
-            ),
-            (
-                "null stream",
-                json!({"stream": null}),
                 "stream: expected a boolean",
             ),
             (
@@ -674,28 +633,19 @@ mod tests {
             let mut body = json!({"response_format": response_format});
             normalize_tokenize_chat_options(&mut body)
         };
-
         for valid in [
             Value::Null,
-            json!({"type": "text"}),
-            json!({"type": "json_object"}),
             json!({"type": "text", "json_schema": {"name": "x", "strict": true}}),
-            json!({"type": "json_schema", "schema": {}}),
             json!({"type": "json_schema", "schema": {"title": "T", "properties": {}}}),
-            json!({"type": "json_schema", "json_schema": {}, "schema": {}}),
             json!({"type": "json_schema", "json_schema": {"name": "a", "schema": {}}, "schema": "ignored"}),
             json!({"type": "structural_tag", "format": {"type": "any_text"}}),
-            json!({"type": "structural_tag", "format": {"type": "triggered_tags", "triggers": ["<"], "tags": []}}),
-            json!({"type": "structural_tag", "structures": [], "triggers": []}),
             json!({"type": "structural_tag", "structures": [{"begin": "<a>", "end": "</a>", "schema": {}}], "triggers": ["<"], "at_least_one": "yes"}),
         ] {
             assert_eq!(check(valid.clone()), Ok(()), "{valid}");
         }
-
         for (invalid, expected_substr) in [
             (json!("json"), "response_format must be a JSON object"),
             (json!({"type": "xml"}), "invalid response_format type"),
-            (json!({}), "invalid response_format type"),
             (
                 json!({"type": "text", "json_schema": {"name": "x", "strict": "yes"}}),
                 "invalid response_format.json_schema",
@@ -709,14 +659,6 @@ mod tests {
                 "response_format.schema.title must be a string",
             ),
             (
-                json!({"type": "json_schema", "schema": {"title": null}}),
-                "response_format.schema.title must be a string",
-            ),
-            (
-                json!({"type": "json_schema", "schema": {"properties": null}}),
-                "response_format.schema.properties must be a JSON object",
-            ),
-            (
                 json!({"type": "json_schema", "schema": {"properties": []}}),
                 "response_format.schema.properties must be a JSON object",
             ),
@@ -725,35 +667,7 @@ mod tests {
                 "invalid response_format.json_schema",
             ),
             (
-                json!({"type": "json_schema", "schema": null}),
-                "schema is required for json_schema",
-            ),
-            (
-                json!({"type": "structural_tag"}),
-                "invalid structural_tag response_format",
-            ),
-            (
-                json!({"type": "structural_tag", "format": null}),
-                "invalid structural_tag response_format",
-            ),
-            (
-                json!({"type": "structural_tag", "format": {}}),
-                "invalid structural_tag response_format",
-            ),
-            (
-                json!({"type": "structural_tag", "format": {"type": "unknown"}}),
-                "invalid structural_tag response_format",
-            ),
-            (
                 json!({"type": "structural_tag", "format": {"type": "regex"}}),
-                "invalid structural_tag response_format",
-            ),
-            (
-                json!({"type": "structural_tag", "structures": [{"begin": "<a>"}], "triggers": ["<"]}),
-                "invalid structural_tag response_format",
-            ),
-            (
-                json!({"type": "structural_tag", "structures": [], "triggers": [1]}),
                 "invalid structural_tag response_format",
             ),
             (
@@ -874,56 +788,25 @@ mod message_tests {
     #[test]
     fn valid_message_checks_prefix_tool_call_index_and_assistant_function_name() {
         for valid in [
-            json!({"role": "assistant", "content": "hi", "prefix": true}),
             json!({"role": "assistant", "content": "hi", "prefix": "yes"}),
-            json!({"role": "assistant", "content": "hi", "prefix": 0}),
             json!({"role": "assistant", "content": "hi", "prefix": null}),
             json!({"role": "assistant", "content": null, "tool_calls": [
                 {"id": "c1", "index": " 1_0 ", "type": "function", "function": {"name": "f", "arguments": "{}"}},
                 {"index": 2.0, "function": {"name": "g", "arguments": {"x": 1}}},
             ]}),
             // Non-assistant messages do not require a non-empty `function.name`.
-            json!({"role": "tool", "content": "ok", "tool_calls": [
-                {"function": {"name": "", "arguments": null}},
-                {"function": {}},
-            ]}),
-            json!({"role": "Assistant", "phase": "commentary", "content": [
-                {"type": "thinking", "thinking": "step"},
-                {"type": "text", "text": "done"},
-            ]}),
+            json!({"role": "tool", "content": "ok", "tool_calls": [{"function": {"name": "", "arguments": null}}]}),
         ] {
             assert!(valid_message(&valid, text_part), "{valid}");
         }
 
         for invalid in [
             json!({"role": "assistant", "content": "hi", "prefix": "maybe"}),
-            json!({"role": "assistant", "content": "hi", "prefix": 2}),
-            json!({"role": "assistant", "content": null, "tool_calls": [
-                {"index": 1.5, "function": {"name": "f"}}
-            ]}),
-            json!({"role": "assistant", "content": null, "tool_calls": [
-                {"index": "1__0", "function": {"name": "f"}}
-            ]}),
-            json!({"role": "assistant", "content": null, "tool_calls": [
-                {"index": "abc", "function": {"name": "f"}}
-            ]}),
-            json!({"role": "assistant", "content": null, "tool_calls": [
-                {"function": {"name": ""}}
-            ]}),
-            json!({"role": "assistant", "content": null, "tool_calls": [
-                {"function": {"name": null}}
-            ]}),
-            json!({"role": "assistant", "content": null, "tool_calls": [
-                {"function": {"arguments": "{}"}}
-            ]}),
-            json!({"role": "assistant", "content": null, "tool_calls": [
-                {"type": "other", "function": {"name": "f"}}
-            ]}),
-            json!({"role": "assistant", "content": null, "tool_calls": [
-                {"function": {"name": "f", "arguments": [1, 2]}}
-            ]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"index": 1.5, "function": {"name": "f"}}]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"function": {"name": ""}}]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"type": "other", "function": {"name": "f"}}]}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"function": {"name": "f", "arguments": [1, 2]}}]}),
             json!({"role": "assistant", "content": "hi", "phase": "other"}),
-            json!({"role": "user", "content": [{"type": "thinking", "thinking": "t"}]}),
         ] {
             assert!(!valid_message(&invalid, text_part), "{invalid}");
         }

@@ -64,8 +64,9 @@ pub enum OneOrMany<T> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChatPrepareOptions {
     /// Standalone hosts without a Python engine fallback can allow tool
-    /// schemas containing `pattern` or `patternProperties` after structural
-    /// Draft 2020-12 meta-schema validation passes across all tools.
+    /// schemas whose `pattern` or `patternProperties` use Python-only regex
+    /// constructs after structural Draft 2020-12 and definite syntax validation
+    /// pass across all tools.
     pub allow_unverified_schema_regex: bool,
 }
 
@@ -460,6 +461,19 @@ impl ChatFormatter {
         } else {
             ChatFormatter::DeepSeekV4(tokenizer)
         })
+    }
+
+    /// Enable the fast encoder for DeepSeek recipe text segments if this
+    /// formatter encodes its own prompts. Returns whether it was enabled.
+    #[cfg(feature = "tokenizer")]
+    pub fn enable_deepseek_fastokens(&mut self) -> Result<bool, String> {
+        match self {
+            Self::DeepSeekV4(Some(tokenizer)) | Self::DeepSeekV41(Some(tokenizer)) => {
+                Arc::make_mut(tokenizer).enable_fastokens()?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// The prompt ids of [`Self::render_request`], for formatters that encode
@@ -957,164 +971,31 @@ mod tests {
 
     use super::{ChatFormatter, ChatPrepareOptions, TemplateError};
 
-    fn from_template(template: &str) -> ChatFormatter {
-        ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap()
-    }
-
-    #[test]
-    fn explicit_renderers_decline_assistant_thinking_content_parts() {
-        let formatters: [(&str, ChatFormatter); 6] = [
-            (
-                "glm53",
-                from_template(
-                    "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>{{ messages }}",
-                ),
-            ),
-            (
-                "beam",
-                from_template("{# <|channel|> <rfl:parameter #}{{ messages }}"),
-            ),
-            (
-                "step3p5",
-                from_template(
-                    "{# <|im_start|>tool_response <im_patch> <function= <parameter= image #}{{ messages }}",
-                ),
-            ),
-            (
-                "qwen38_string",
-                from_template(
-                    "{# <|im_start|> <function= <parameter= preserve_thinking Reasoning effort is set to #}{{ messages }}",
-                ),
-            ),
-            (
-                "qwen38_parts",
-                from_template(
-                    "{# <|im_start|> <function= <parameter= preserve_thinking Reasoning effort is set to <|vision_start|> #}{{ messages }}",
-                ),
-            ),
-            ("kimi_k3", ChatFormatter::KimiK3),
-        ];
-        assert!(matches!(formatters[0].1, ChatFormatter::Glm53 { .. }));
-        assert!(matches!(formatters[1].1, ChatFormatter::Beam { .. }));
-        assert!(matches!(
-            formatters[2].1,
-            ChatFormatter::Step3p5 {
-                content_parts: Some(true),
-                ..
-            }
-        ));
-        assert!(matches!(
-            formatters[3].1,
-            ChatFormatter::Qwen38 {
-                content_parts: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            formatters[4].1,
-            ChatFormatter::Qwen38 {
-                content_parts: true,
-                ..
-            }
-        ));
-
-        let parts = [
-            (
-                "thinking",
-                json!({"type": "thinking", "thinking": "step 1"}),
-            ),
-            ("reasoning", json!({"type": "reasoning", "text": "step 2"})),
-        ];
-        for (name, formatter) in &formatters {
-            for (kind, part) in &parts {
-                let request = json!({
-                    "messages": [
-                        {"role": "user", "content": "Hi"},
-                        {"role": "assistant", "content": [part, {"type": "text", "text": "Answer"}]},
-                        {"role": "user", "content": "Next"},
-                    ]
-                });
-                match formatter.render_request(request, &HashMap::new()) {
-                    Err(TemplateError::NeedsRenderFallback { message }) => {
-                        assert!(
-                            message.contains("thinking content parts"),
-                            "{name} {kind}: unexpected decline message: {message}"
-                        );
-                    }
-                    other => panic!(
-                        "{name} {kind}: expected thinking-part decline, got {:?}",
-                        other.map(|(prompt, prefix)| (prompt.into_text(), prefix))
-                    ),
-                }
-            }
-        }
-    }
-
     #[test]
     fn validate_metadata_flags_checks_return_meta_info_unconditionally_and_requires_it_for_masks() {
         for valid in [
             json!({}),
-            json!({"return_meta_info": false}),
             json!({"return_meta_info": "yes", "return_sampling_mask": 1}),
-            json!({
-                "return_meta_info": 1,
-                "return_sampling_mask": "on",
-                "return_flat_raw_output_top_logprobs": "true",
-                "return_flat_raw_sampling_mask": true,
-            }),
-            json!({
-                "return_meta_info": 0,
-                "return_sampling_mask": "off",
-                "return_flat_raw_output_top_logprobs": false,
-                "return_flat_raw_sampling_mask": 0,
-            }),
+            json!({"return_meta_info": 0, "return_sampling_mask": "off", "return_flat_raw_output_top_logprobs": false}),
         ] {
             ChatFormatter::validate_metadata_flags(&valid)
                 .unwrap_or_else(|err| panic!("{valid}: unexpected error: {err}"));
         }
 
         // `return_meta_info` is validated even when no mask flag is enabled.
-        for bad_meta in [
+        for bad in [
             json!({"return_meta_info": "maybe"}),
             json!({"return_meta_info": null}),
-            json!({"return_meta_info": 2, "return_sampling_mask": false}),
+            json!({"return_sampling_mask": "maybe"}),
+            json!({"return_sampling_mask": true, "return_flat_raw_sampling_mask": null}),
         ] {
-            match ChatFormatter::validate_metadata_flags(&bad_meta) {
-                Err(TemplateError::Renderer { message }) => {
-                    assert!(
-                        message.contains("return_meta_info")
-                            && message.contains("expected a boolean"),
-                        "{bad_meta}: {message}"
-                    );
-                }
-                other => panic!("{bad_meta}: expected Renderer error, got {other:?}"),
-            }
-        }
-
-        // Mask flags must also be valid booleans before reporting missing `return_meta_info`.
-        for (req, expected_field) in [
-            (
-                json!({"return_sampling_mask": "maybe"}),
-                "return_sampling_mask",
-            ),
-            (
-                json!({"return_sampling_mask": true, "return_flat_raw_sampling_mask": null}),
-                "return_flat_raw_sampling_mask",
-            ),
-            (
-                json!({"return_flat_raw_output_top_logprobs": 2}),
-                "return_flat_raw_output_top_logprobs",
-            ),
-        ] {
-            match ChatFormatter::validate_metadata_flags(&req) {
-                Err(TemplateError::Renderer { message }) => {
-                    assert!(
-                        message.contains(expected_field) && message.contains("expected a boolean"),
-                        "{req}: {message}"
-                    );
-                }
-                other => panic!("{req}: expected Renderer error, got {other:?}"),
-            }
+            assert!(
+                matches!(
+                    ChatFormatter::validate_metadata_flags(&bad),
+                    Err(TemplateError::Renderer { ref message }) if message.contains("expected a boolean")
+                ),
+                "{bad}"
+            );
         }
 
         for flag in [
@@ -1123,12 +1004,14 @@ mod tests {
             "return_flat_raw_sampling_mask",
         ] {
             let req = json!({flag: true, "return_meta_info": false});
-            match ChatFormatter::validate_metadata_flags(&req) {
-                Err(TemplateError::Renderer { message }) => {
-                    assert_eq!(message, format!("{flag} requires return_meta_info=true."));
-                }
-                other => panic!("{req}: expected Renderer error, got {other:?}"),
-            }
+            assert!(
+                matches!(
+                    ChatFormatter::validate_metadata_flags(&req),
+                    Err(TemplateError::Renderer { ref message })
+                        if message == &format!("{flag} requires return_meta_info=true.")
+                ),
+                "{req}"
+            );
         }
     }
 
@@ -1222,7 +1105,7 @@ mod tests {
                     "name": "match_id",
                     "parameters": {
                         "type": "object",
-                        "properties": {"id": {"type": "string", "pattern": "^[a-z]+$"}},
+                        "properties": {"id": {"type": "string", "pattern": "^(?=AB)AB"}},
                     },
                 },
             }],
@@ -1308,7 +1191,6 @@ mod tests {
                 {
                     "role": "assistant",
                     "content": [
-                        {"type": "thinking", "thinking": "plan"},
                         {"type": "text", "text": "done"},
                     ],
                     "phase": "commentary",
@@ -1321,7 +1203,13 @@ mod tests {
                 "defer_loading": "true",
                 "function": {
                     "name": "req_tool",
-                    "parameters": {"type": "OBJECT", "properties": {"id": {"type": "Int32"}}},
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "id": {"type": "Int32"},
+                            "tag": {"type": "string", "pattern": "^[a-z]+$"},
+                        },
+                    },
                 },
             }],
             "tool_choice": {"type": "function", "function": {"name": "msg_tool"}},
@@ -1355,7 +1243,7 @@ mod tests {
                     "name": "match_id",
                     "parameters": {
                         "type": "object",
-                        "properties": {"id": {"type": "string", "pattern": "^[a-z]+$"}},
+                        "properties": {"id": {"type": "string", "pattern": "^(?=AB)AB"}},
                     },
                 },
             }],

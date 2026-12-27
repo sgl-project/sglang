@@ -1,0 +1,453 @@
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
+from sglang.srt.layers.quantization import row_fp8_weights as rfp8
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.modelopt_quant import (
+    ModelOptFp4Config,
+    ModelOptFp4LinearMethod,
+)
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+from sglang.srt.models.dflash import CandidateSelector, DFlash2DraftModel
+from sglang.srt.speculative.dflash_candidate_topk import _project_candidate_logits
+from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import published_topology
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+T, Z = torch.tensor, torch.zeros
+
+
+def _fp4_cfg(exclude, hf_cfg=None, algo="NVFP4_AWQ"):
+    d = dict(
+        quant_algo=algo,
+        group_size=16,
+        exclude_modules=exclude,
+        hf_config=hf_cfg or NS(),
+    )
+    cfg = ModelOptFp4Config.from_config(d)
+    cfg.packed_modules_mapping = {}
+    return cfg
+
+
+def test_row_fp8_expansion_parity_and_w8a8_corrections():
+    raw = T([[1.0, -2.0, 0.5, 4.0], [0.25, -0.5, 0.0, 1.5]])
+    s = raw.abs().amax(dim=1) / 448.0
+    p = (raw / s[:, None]).to(torch.float8_e4m3fn)
+    exp = (p.float() * s[:, None].float()).to(torch.bfloat16)
+    assert torch.equal(rfp8.expand_row_scale_weight(p, s, name="proj.weight"), exp)
+
+    tb = int(p.view(torch.uint8).view(-1)[1].item()) ^ 0x01
+    idx, val = T([1]), T([tb], dtype=torch.uint8)
+    kw = dict(w8a8_indices=idx, w8a8_values=val)
+    assert torch.equal(rfp8.expand_row_scale_weight(p, s, **kw), exp)
+    patched = rfp8.expand_row_scale_weight(p, s, **kw, apply_w8a8_corrections=True)
+    p2 = p.clone()
+    p2.view(torch.uint8).view(-1)[1] = tb
+    assert torch.equal(patched, (p2.float() * s[:, None].float()).to(torch.bfloat16))
+
+    bf16 = torch.ones(4, dtype=torch.bfloat16)
+    items = [("norm.weight", bf16), ("proj.row_scale", s), ("proj.weight", p)]
+    items += [("proj.w8a8_indices", idx), ("proj.w8a8_values", val)]
+    out = list(rfp8.expand_row_scale_weights(items, apply_w8a8_corrections=True))
+    assert out[0] == ("norm.weight", bf16) and out[1][0] == "proj.weight"
+    assert torch.equal(out[1][1], patched)
+
+
+def test_row_fp8_refuses_silent_skip():
+    with pytest.raises(ValueError, match="without float8_e4m3fn"):
+        list(rfp8.expand_row_scale_weights([("proj.row_scale", torch.ones(4))]))
+    bad = [
+        ("proj.w8a8_indices", T([0])),
+        ("proj.w8a8_values", T([1], dtype=torch.uint8)),
+    ]
+    with pytest.raises(ValueError, match="without .row_scale"):
+        list(rfp8.expand_row_scale_weights(bad))
+    for suf in rfp8._UNEXPANDED_SUFFIXES:
+        with pytest.raises(ValueError, match="refusing to silently skip"):
+            rfp8.reject_unexpanded_row_fp8_weight(f"layers.0.self_attn.q_proj{suf}")
+    rfp8.reject_unexpanded_row_fp8_weight(
+        "model.layers.0.self_attn.rotary_emb.inv_freq"
+    )
+
+
+def test_model_config_auto_detects_ora_precision():
+    _cfg = lambda p: NS(
+        architectures=["Qwen3_5ForConditionalGeneration"], ora_precision=p
+    )
+    assert rfp8.resolve_row_fp8_quantization(_cfg("fp8"), None) == "fp8"
+    assert rfp8.resolve_row_fp8_quantization(_cfg("bf16"), None) is None
+    for pr, q, ok in [
+        ("fp8", "fp8", True),
+        ("fp8", "w8a8_fp8", True),
+        ("fp8", "mxfp8", False),
+        ("fp8", None, False),
+        ("nvfp4", "fp8", False),
+    ]:
+        assert rfp8.should_apply_row_fp8_w8a8_corrections(pr, q) is ok
+    for prec, base_q, expl, exp in [
+        ("bf16", "modelopt_fp4", False, None),
+        ("nvfp4", "modelopt_fp4", False, None),
+        ("fp8", "modelopt_fp4", False, "fp8"),
+        ("fp8", None, True, None),
+        ("bf16", "fp8", True, "fp8"),
+    ]:
+        assert (
+            rfp8.resolve_row_fp8_quantization(
+                _cfg(prec),
+                base_q,
+                is_draft_model=True,
+                is_draft_quantization_explicit=expl,
+            )
+            == exp
+        )
+
+
+def test_modelopt_fp4_mixed_row_fp8_dispatch():
+    mixed = _fp4_cfg(
+        ["*self_attn*", "*linear_attn*", "lm_head", "model.visual*"],
+        NS(ora_precision="nvfp4"),
+    )
+    assert isinstance(mixed.excluded_linear_fp8_config, Fp8Config)
+    with published_topology():
+        lin, head = ColumnParallelLinear(16, 16, bias=False), ParallelLMHead(32, 16)
+    for name, cls in [
+        ("model.layers.0.mlp.gate_up_proj", ModelOptFp4LinearMethod),
+        ("model.layers.0.self_attn.qkv_proj", Fp8LinearMethod),
+        ("model.layers.0.linear_attn.out_proj", Fp8LinearMethod),
+    ]:
+        assert isinstance(mixed.get_quant_method(lin, name), cls)
+    assert isinstance(mixed.get_quant_method(head, "lm_head"), UnquantizedLinearMethod)
+
+    plain = _fp4_cfg(["*self_attn*", "lm_head"])
+    assert plain.excluded_linear_fp8_config is None
+    assert isinstance(
+        plain.get_quant_method(lin, "model.layers.0.self_attn.qkv_proj"),
+        UnquantizedLinearMethod,
+    )
+
+
+def test_prepacked_nvfp4_linear_forward_and_helpers():
+    assert rfp8.get_row_fp8_precision(NS(ora_precision="NVFP4")) == "nvfp4"
+    assert rfp8.has_learned_mask_embedding(NS(ora={"mask_embedding": True}))
+    assert not rfp8.has_learned_mask_embedding(NS(ora={"mask_embedding": False}))
+
+    pw = torch.randint(0, 255, (16, 16), dtype=torch.uint8)
+    bs = torch.randint(0, 255, (16, 2), dtype=torch.uint8)
+    layer = rfp8.PrepackedNvFp4Linear(pw, bs, T([2.0]), T([4.0]))
+    assert torch.allclose(layer.alpha, T([0.125]))
+
+    cap = {}
+
+    def _fq(rows, gs, *, sf_vec_size, is_sf_swizzled_layout):
+        cap["q"] = (rows.shape, sf_vec_size, is_sf_swizzled_layout)
+        m, k = rows.shape
+        return Z((m, k // 2), dtype=torch.uint8), Z((m, k // 16), dtype=torch.uint8)
+
+    def _mm(a, b, a_s, b_s, alpha, dt, *, backend):
+        cap["m"] = (a.shape, b.shape, a_s.shape, b_s.shape, dt, backend)
+        return torch.full((a.shape[0], b.shape[1]), 3.0, dtype=dt)
+
+    mod = "sglang.srt.layers.quantization.row_fp8_weights"
+    with patch(f"{mod}.fp4_quantize", _fq), patch(f"{mod}._flashinfer_mm_fp4", _mm):
+        out, bias = layer(torch.randn(2, 5, 32, dtype=torch.bfloat16))
+    assert bias is None and out.shape == (2, 5, 16) and out.dtype == torch.bfloat16
+    assert cap["q"] == ((10, 32), 16, True)
+    assert cap["m"] == ((10, 16), (16, 16), (10, 2), (2, 16), torch.bfloat16, "cutlass")
+
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+        from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
+
+        torch.manual_seed(0)
+        dev = torch.device("cuda:0")
+        w_ref = torch.randn((128, 128), dtype=torch.bfloat16, device=dev) * 0.25
+        x_r = torch.randn((16, 128), dtype=torch.bfloat16, device=dev) * 0.5
+        gs = T([1.0], device=dev)
+        rpw, rbs = fp4_quantize(w_ref, gs, sf_vec_size=16, is_sf_swizzled_layout=True)
+        y_fp4, _ = rfp8.PrepackedNvFp4Linear(rpw, rbs, gs, gs).to(dev)(x_r)
+        y_ref = torch.nn.functional.linear(x_r.float(), w_ref.float())
+        cos = torch.nn.functional.cosine_similarity(
+            y_fp4.float().flatten(), y_ref.flatten(), dim=0
+        ).item()
+        assert cos > 0.99, f"PrepackedNvFp4Linear numerical mismatch: cos={cos:.4f}"
+
+
+def test_odd_vocab_candidate_projection_parity():
+    torch.manual_seed(0)
+    num_org, pad_v = 173, 192
+    h = torch.randn(4, 32, dtype=torch.bfloat16)
+    w = torch.randn(pad_v, 32, dtype=torch.bfloat16)
+    ref = torch.matmul(h, w[:num_org].T)
+    p = _project_candidate_logits(
+        h, NS(weight=w), num_org=num_org, use_quant_head=False
+    )
+    assert p.shape == (4, pad_v) and torch.allclose(
+        p[:, :num_org], ref, atol=1e-2, rtol=1e-2
+    )
+    assert torch.isneginf(p[:, num_org:]).all()
+    u = _project_candidate_logits(
+        h, NS(weight=w[:num_org]), num_org=num_org, use_quant_head=False
+    )
+    assert u.shape == (4, num_org) and torch.allclose(u, ref, atol=1e-2, rtol=1e-2)
+
+
+def test_dflash2_selector_quant_and_mask_embedding_and_skip_hook():
+    fp8_cfg = Fp8Config(is_checkpoint_fp8_serialized=False)
+    sel = CandidateSelector(
+        hidden_size=16,
+        vocab_size=32,
+        state_rank=8,
+        top_k=4,
+        quant_config=fp8_cfg,
+        prefix="candidate_selector",
+    )
+    assert isinstance(sel.hidden_projection, ReplicatedLinear)
+    assert DFlash2DraftModel.own_quant_config(NS(), fp8_cfg) is None
+
+    seen = []
+    fn = lambda x: (
+        seen.append(x.is_contiguous()) or Z((*x.shape[:-1], 8), dtype=x.dtype),
+        None,
+    )
+    with patch.object(sel.hidden_projection, "forward", side_effect=fn):
+        nc = torch.randn(2, 4, 16)[:, 1:, :]
+        assert not nc.is_contiguous()
+        sel.build_lattice(
+            candidate_ids=Z((2, 3, 4), dtype=torch.int64),
+            unary_logits=Z((2, 3, 4)),
+            hidden_states=nc,
+            anchor_token_ids=Z((2,), dtype=torch.int64),
+        )
+    assert seen == [True]
+
+    w = NS(
+        draft_model=NS(mask_embedding=Z(16)),
+        server_args=None,
+        corrector=None,
+        selector=sel,
+        _selector_sampling_enabled=True,
+        _lilicorr_sampling_enabled=False,
+        _target_only_sampling_verify_available=True,
+        _needs_sampled_proposal_rows=False,
+        _acceptance_estimator=None,
+        _verify_planner=None,
+    )
+    DFlashWorkerV2._maybe_merge_trained_mask_embedding(w)
+    g, s = NS(facts=NS(all_greedy=True)), NS(facts=NS(all_greedy=False))
+    r1 = NS(sampling_params=NS(max_new_tokens=5), output_ids=[1, 2, 3, 4])
+    r2 = NS(sampling_params=NS(max_new_tokens=5), output_ids=[1, 2])
+    skip = DFlashWorkerV2._should_skip_draft_forward
+    assert skip(w, NS(reqs=[r1], sampling_info=g)) is True
+    assert skip(w, NS(reqs=[r1, r2], sampling_info=g)) is False
+    assert skip(w, NS(reqs=[], sampling_info=g)) is False
+    spec_p = "sglang.srt.speculative.dflash_worker_v2.get_spec"
+    _sp = lambda x: NS(
+        speculative_accept_threshold_single=x, speculative_accept_threshold_acc=1.0
+    )
+    with patch(spec_p, return_value=_sp(1.0)):
+        assert skip(w, NS(reqs=[r1], sampling_info=s)) is True
+    with patch(spec_p, return_value=_sp(0.1)):
+        assert skip(w, NS(reqs=[r1], sampling_info=s)) is False
+    # Remaining-token check short-circuits BEFORE reading sampling_info or thresholds.
+    with patch(spec_p, side_effect=AssertionError("must not read spec")):
+        assert skip(w, NS(reqs=[r2], sampling_info=None)) is False
+    w_no = NS(
+        **{
+            **vars(w),
+            "_target_only_sampling_verify_available": False,
+            "_needs_sampled_proposal_rows": True,
+        }
+    )
+    assert skip(w_no, NS(reqs=[NS()], sampling_info=s)) is False
+    # Greedy-only backend keeps 1-token skip without reading sampling_info or thresholds.
+    w_pl = NS(
+        **{**vars(w), "selector": None, "_target_only_sampling_verify_available": False}
+    )
+    with patch(spec_p, side_effect=AssertionError("must not read spec")):
+        assert skip(w_pl, NS(reqs=[r1], sampling_info=None)) is True
+
+
+def _make_dflash2_cfg(**extra):
+    dc = {
+        "block_size": 4,
+        "mask_token_id": 60,
+        "selector_rank": 8,
+        "selector_top_k": 4,
+        "target_layer_ids": [0, 1],
+    }
+    dc.update(extra.pop("dflash_config", {}))
+    base = dict(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        vocab_size=64,
+        rms_norm_eps=1e-6,
+        hidden_act="silu",
+        max_position_embeddings=128,
+        rope_theta=10000.0,
+        layer_types=["full_attention"],
+        dflash_config=dc,
+    )
+    cfg = NS(**{**base, **extra})
+    cfg.get_text_config = lambda: cfg
+    return cfg
+
+
+def test_dflash2_load_weights_ora_nvfp4_and_mask_embedding():
+    draft_cfg = _make_dflash2_cfg(
+        ora_precision="nvfp4",
+        ora={"mask_embedding": True, "positions": "kept_row_index"},
+        dflash_config={"conv_kernel_size": 2, "conv_group_size": 16},
+    )
+
+    def _nv(p, o, i):
+        return [
+            (f"{p}.packed_weight", Z((o, i // 2), dtype=torch.uint8)),
+            (f"{p}.block_scale", Z((o, i // 16), dtype=torch.uint8)),
+            (f"{p}.input_quant", T([2.0])),
+            (f"{p}.weight_quant", T([4.0])),
+        ]
+
+    with (
+        published_topology(),
+        patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
+    ):
+        model = DFlash2DraftModel(draft_cfg, quant_config=None)
+        me = model.mask_embedding
+        assert me is not None and tuple(me.shape) == (32,)
+        with pytest.raises(ValueError, match="mask_embedding"):
+            model.load_weights([])
+        fd = torch.randn(32, 64, dtype=torch.float32)
+        fs = fd.abs().amax(dim=1).clamp_min(1e-6) / 448.0
+        fp8 = (fd / fs[:, None]).to(torch.float8_e4m3fn)
+        mv = torch.arange(32, dtype=torch.bfloat16)
+        ws = [("mask_embedding", mv), ("fc.weight", fp8), ("fc.row_scale", fs)]
+        ws += _nv("layers.0.mlp.gate_up_proj", 128, 32)
+        ws += _nv("layers.0.mlp.down_proj", 32, 64)
+        model.load_weights(ws)
+    assert torch.equal(model.mask_embedding, mv)
+    ref_fc = (fp8.float() * fs[:, None].float()).to(torch.bfloat16).float()
+    assert torch.allclose(model.fc.weight.float(), ref_fc)
+    mlp = model.layers[0].mlp
+    assert isinstance(mlp.gate_up_proj, rfp8.PrepackedNvFp4Linear)
+    assert isinstance(mlp.down_proj, rfp8.PrepackedNvFp4Linear)
+
+
+def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
+    from safetensors.torch import save_file
+
+    from sglang.srt.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
+    from sglang.srt.runtime_context import get_parallel
+
+    s, p = T([0.5, 0.25]), torch.ones((2, 4), dtype=torch.float8_e4m3fn)
+    ci, cv = T([0]), T([0x40], dtype=torch.uint8)  # 0x40 (2.0) != 0x38 (1.0) in E4M3
+    s0, s1 = str(tmp_path / "s0.safetensors"), str(tmp_path / "s1.safetensors")
+    d0 = {"p0.weight": p.clone(), "p1.weight": p.clone()}
+    d1 = {
+        "p0.row_scale": s.clone(),
+        "p0.w8a8_indices": ci,
+        "p0.w8a8_values": cv,
+        "p1.row_scale": s.clone(),
+    }
+    save_file(d0, s0)
+    save_file(d1, s1)
+    assert rfp8.read_safetensors_tensor_names([s0, s1]) == set(d0) | set(d1)
+    stopped, _ex = [], rfp8.expand_row_scale_weights
+    pf = NS(stop=lambda: stopped.append(True))
+    _load = lambda c, **kw: dict(
+        rfp8.row_fp8_safetensors_weights_iterator(
+            [s0, s1], apply_w8a8_corrections=c, disable_mmap=True, **kw
+        )
+    )
+    out = _load(True, prefetch_fn=lambda: pf)
+    assert stopped == [True] and set(out) == {"p0.weight", "p1.weight"}
+    exp0 = rfp8.expand_row_scale_weight(
+        p, s, w8a8_indices=ci, w8a8_values=cv, apply_w8a8_corrections=True
+    )
+    exp1 = rfp8.expand_row_scale_weight(p, s)
+    assert not torch.equal(exp0, exp1)
+    assert torch.equal(out["p0.weight"], exp0) and torch.equal(out["p1.weight"], exp1)
+    w8 = rfp8.should_apply_row_fp8_w8a8_corrections("fp8", "w8a8_fp8")
+    assert torch.equal(_load(w8)["p0.weight"], exp0)
+    assert torch.equal(_load(False)["p0.weight"], exp1)
+
+    st = [("p0.row_scale", s), ("p0.weight", p), ("p1.row_scale", s), ("p1.weight", p)]
+    st += [("p0.w8a8_indices", ci), ("p0.w8a8_values", cv)]
+    exp = dict(
+        _ex(st, apply_w8a8_corrections=True, known_tensor_names=[n for n, _ in st])
+    )
+    assert torch.equal(exp["p0.weight"], exp0) and torch.equal(exp["p1.weight"], exp1)
+    sp = [
+        ("p0.w8a8_indices", ci),
+        ("p0.weight", p),
+        ("p0.row_scale", s),
+        ("p0.w8a8_values", cv),
+    ]
+    assert torch.equal(dict(_ex(sp, apply_w8a8_corrections=False))["p0.weight"], exp1)
+    with pytest.raises(ValueError, match="without .row_scale"):
+        list(
+            _ex(
+                [("p0.w8a8_indices", ci), ("p0.weight", p)],
+                apply_w8a8_corrections=False,
+            )
+        )
+    pt = list(_ex([("plain.weight", p)], apply_w8a8_corrections=False))
+    assert pt[0][0] == "plain.weight" and pt[0][1] is p
+
+    tcfg = NS(
+        model_type="qwen3_5_text",
+        hidden_size=16,
+        vocab_size=32,
+        num_hidden_layers=0,
+        layers_block_type=[],
+        rms_norm_eps=1e-6,
+        tie_word_embeddings=True,
+        num_experts=0,
+    )
+    pp = NS(is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1)
+    mp = patch(
+        "sglang.srt.models.qwen3_5.make_pp_layers",
+        return_value=(torch.nn.ModuleList(), 0, 0),
+    )
+    with published_topology(), get_parallel().override(pp_group=pp), mp:
+        for cls in (Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM):
+            body = cls(tcfg)
+            assert body._ora_precision is None and body.load_weights([]) == set()
+
+
+def test_dflash2_bf16_draft_keeps_tp_fc_split_when_fc_is_unquantized():
+    from sglang.srt.environ import envs
+
+    fp4 = _fp4_cfg(
+        ["*fc*", "*self_attn*", "*mlp*", "*candidate_selector*"], algo="NVFP4"
+    )
+    with (
+        published_topology(tp_size=2, ranks={"world_rank": 1}),
+        envs.SGLANG_OPT_DFLASH_TP_AUX_FC.override(True),
+        patch("sglang.srt.models.dflash._is_cuda", False),
+        patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
+    ):
+        model = DFlash2DraftModel(_make_dflash2_cfg(), quant_config=fp4)
+        assert model._fc_is_quantized is False and model.fc_tp_columns == (16, 32)
+        assert isinstance(model.fc, torch.nn.Linear) and model.fc.out_features == 16
+        assert model.target_hidden_width == 64
+        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        model = model.to(device=dev, dtype=torch.bfloat16)
+        g = lambda x: torch.cat([x, x], dim=-1)
+        with patch.object(model, "_gather_fc_columns", side_effect=g):
+            proj = model.project_target_hidden(
+                torch.randn(2, 64, device=dev, dtype=torch.bfloat16)
+            )
+        assert tuple(proj.shape) == (2, 32)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

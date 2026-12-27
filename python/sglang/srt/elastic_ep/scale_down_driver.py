@@ -10,11 +10,11 @@ import torch
 
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPStateManager,
-    _pre_nixl_retire,
+    _pre_a2a_retire,
+    a2a_retire_barrier_post,
     departure_announce,
     departure_cleared,
     departure_reset,
-    nixl_retire_barrier_post,
     retire_barrier_check,
     retire_barrier_consume,
     retire_barrier_post,
@@ -69,10 +69,10 @@ class ScaleDownDriver:
         # Quiesce while both peers are connected: the barrier posts a tick early so a2a
         # keeps queueing, and disconnecting over in-flight RDMA spins forever.
         torch.cuda.synchronize()
-        _pre_nixl_retire(sm.ranks_to_retire)
+        _pre_a2a_retire(sm.ranks_to_retire)
 
     def post_nixl_retire_barrier(self, sm):
-        return nixl_retire_barrier_post()
+        return a2a_retire_barrier_post()
 
     def on_flip_mask(self, sm):
         try_retire_ranks(sm.ranks_to_retire)

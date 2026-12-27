@@ -961,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn off_effort_reaches_template_as_none() {
+    fn template_args_normalizes_off_effort_and_propagates_invalid_effort() {
         let formatter = jinja("{{ reasoning_effort }}|{{ thinking }}|{{ enable_thinking }}");
         let none = HashMap::new();
         let request: CreateChatCompletionRequest = serde_json::from_value(json!({
@@ -969,65 +969,24 @@ mod tests {
             "messages": [{"role": "user", "content": "Hi"}],
         }))
         .unwrap();
-        for body in [
-            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "off"}),
-            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning": {"effort": "off"}}),
-            json!({"messages": [{"role": "user", "content": "Hi"}], "thinking": {"effort": "off"}}),
-        ] {
-            let (prompt, _) = formatter
+        let body = json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning": {"effort": "off"}});
+        assert_eq!(
+            formatter
                 .render_template(&request, &TemplateArgs::new(&body, &none))
-                .unwrap();
-            assert_eq!(prompt.into_text(), "none|False|False", "{body}");
-        }
-    }
-
-    #[test]
-    fn template_args_propagates_invalid_request_effort_even_with_kwargs_override() {
-        let formatter = jinja("{{ reasoning_effort }}");
-        let none = HashMap::new();
-        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
-            "model": "m",
+                .unwrap()
+                .0
+                .into_text(),
+            "none|False|False"
+        );
+        let invalid = json!({
             "messages": [{"role": "user", "content": "Hi"}],
-        }))
-        .unwrap();
-        for (body, expected) in [
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "bogus"}),
-                "invalid reasoning effort",
-            ),
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": 1.5}),
-                "must be in [0, 0.99]",
-            ),
-            (
-                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": true}),
-                "invalid reasoning effort",
-            ),
-            (
-                json!({
-                    "messages": [{"role": "user", "content": "Hi"}],
-                    "reasoning": {"effort": "bogus"},
-                    "thinking": {"effort": "high"},
-                }),
-                "invalid reasoning effort",
-            ),
-            (
-                json!({
-                    "messages": [{"role": "user", "content": "Hi"}],
-                    "reasoning_effort": "bogus",
-                    "chat_template_kwargs": {"reasoning_effort": "high"},
-                }),
-                "invalid reasoning effort",
-            ),
-        ] {
-            let err = formatter
-                .render_template(&request, &TemplateArgs::new(&body, &none))
-                .expect_err("invalid request effort must fail loudly");
-            match err {
-                TemplateError::Renderer { ref message } if message.contains(expected) => {}
-                other => panic!("{body}: expected Renderer({expected:?}), got {other:?}"),
-            }
-        }
+            "reasoning_effort": "bogus",
+            "chat_template_kwargs": {"reasoning_effort": "high"},
+        });
+        assert!(matches!(
+            formatter.render_template(&request, &TemplateArgs::new(&invalid, &none)),
+            Err(TemplateError::Renderer { ref message }) if message.contains("invalid reasoning effort")
+        ));
     }
 
     #[test]

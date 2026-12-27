@@ -97,9 +97,6 @@ fn template_message(mut message: Value, content_parts: Option<bool>) -> Result<V
             Some(kind) if is_media_part_type(kind) => {
                 return Err(RenderError::Declined("StepFun media".into()));
             }
-            Some("thinking" | "reasoning") => {
-                return Err(RenderError::Declined("thinking content parts".into()));
-            }
             // The template skips every part but text and images.
             Some("tool_reference") if content_parts => {
                 kept.push(json!({"type": "tool_reference", "name": part["name"]}));
