@@ -1,4 +1,5 @@
 import functools
+import re
 from typing import Optional
 
 import torch
@@ -24,6 +25,18 @@ _is_sm90 = is_sm90_supported()
 _is_sm103 = is_cuda() and get_device_sm() == 103
 _is_sm107 = is_cuda() and get_device_sm() == 107
 _is_sm120 = is_cuda() and get_device_sm() == 120
+# Match "NVIDIA H20" and "NVIDIA H20-3e" without matching "NVIDIA H200".
+_H20_NAME = re.compile(r"NVIDIA H20($|[-\s])")
+
+
+@functools.lru_cache(maxsize=1)
+def _is_h20() -> bool:
+    return (
+        _is_sm90
+        and not _is_hip
+        and torch.cuda.is_available()
+        and bool(_H20_NAME.search(torch.cuda.get_device_name()))
+    )
 
 
 def _tree_token_tile(num_tokens: int, *, has_tree_mask: bool) -> int:
@@ -43,6 +56,7 @@ def _select_recurrent_launch_config(
     *,
     cache_steps: int = 0,
     dense_verify: bool = False,
+    state_dtype: Optional[torch.dtype] = None,
 ) -> tuple[int, int]:
     """Select the value tile and warp count for recurrent GDN/KDA."""
     if (
@@ -103,6 +117,15 @@ def _select_recurrent_launch_config(
         and v == 128
         and _is_sm90
     ):
+        # H20/H20-3e (78 SMs vs 132 on H100/H200): once N*HV saturates the 78 SMs,
+        # wider single-warp V tiles cut duplicated per-CTA q/k L2-norm and gating
+        # work while staying bit-identical across BV. Only BF16 and FP32 state
+        # dtypes are tuned here; other dtypes (e.g. FP16) keep BV=4.
+        if _is_h20():
+            if state_dtype == torch.bfloat16 and n * hv >= 64:
+                return 16, 1
+            if state_dtype == torch.float32 and n * hv >= 128:
+                return 8, 1
         # BV=4 and n <= 64 measured on H100/H200. SM90 only: Blackwell is faster
         # with narrow tiles but not bit-identical to BV=32. Only the dense
         # intermediate-state verify sets target_verify; cache_ring keeps BV=32.
@@ -780,6 +803,9 @@ def fused_sigmoid_gating_delta_rule_update(
         target_verify=(target_verify or u_states_buffer is not None),
         cache_steps=cache_steps,
         dense_verify=intermediate_states_buffer is not None,
+        state_dtype=(
+            initial_state_source.dtype if initial_state_source is not None else None
+        ),
     )
     if is_kda and _is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get():
         BV = _select_bv(V, N * HV, v.device)
