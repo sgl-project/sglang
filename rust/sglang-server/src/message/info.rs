@@ -1,4 +1,4 @@
-//! Public model and server metadata: the typed results of `/get_model_info`
+//! Public model and server metadata: the typed results of `/model_info`
 //! and `/server_info` on every transport.
 
 use std::collections::BTreeMap;
