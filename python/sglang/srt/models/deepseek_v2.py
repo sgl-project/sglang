@@ -618,6 +618,45 @@ class MoEGate(nn.Module):
         return logits
 
 
+def _h117_skip_gate(moe, hidden_states) -> bool:
+    """SGLANG_OPT_H117_DRAFT_MOE (router fused): skip the gate GEMM of the BF16 draft MoE (TP8 shard) at M = 1."""
+    from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm as _fi
+
+    if hidden_states.shape[0] != 1 or not _fi.h117_router_fused():
+        return False
+    ok = getattr(moe, "_h117_ok", None)
+    if ok is None:
+        from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+
+        experts = moe.experts
+        qm = getattr(experts, "quant_method", None)
+        cfg = getattr(experts, "moe_runner_config", None)
+        w = moe.gate.weight
+        ok = bool(
+            isinstance(qm, UnquantizedFusedMoEMethod)
+            and qm.use_flashinfer_trtllm_moe
+            and cfg is not None
+            and cfg.intermediate_size_per_partition == 256
+            and cfg.num_local_experts == 288
+            and w.dtype == torch.bfloat16
+            and tuple(w.shape) == (288, 4096)
+            and w.is_contiguous()
+            and hidden_states.dtype == torch.bfloat16
+        )
+        if ok:
+            if _fi.H117_GATE_WEIGHT.get("w") is not None and _fi.H117_GATE_WEIGHT["w"] is not w:
+                raise RuntimeError("H117: two BF16 draft MoE gates in one process")
+            _fi.H117_GATE_WEIGHT["w"] = w
+            logger.info("H117: draft MoE router fused into the M=1 kernel (gate GEMM skipped)")
+        moe._h117_ok = ok
+    if not ok:
+        return False
+    from sglang.kernels.ops.moe.draft_moe_c16 import get_draft_moe_c16
+
+    # built (and compiled) on the first eager M = 1 call; under capture without a state the gate runs as served
+    return get_draft_moe_c16(hidden_states.device) is not None
+
+
 class MoEOutput(NamedTuple):
     """A MoE block's pieces, before anything merges or reduces them. ``routed`` is
     a deferred finalize handle or the raw routed rows."""
@@ -1261,6 +1300,10 @@ class DeepseekV2MoE(nn.Module):
                 gemm_output_zero_allocator,
                 fused_gate=not use_flashinfer_trtllm_bypass and not use_vision_topk,
             )
+        elif use_flashinfer_trtllm_bypass and _h117_skip_gate(self, hidden_states):
+            # H117: the draft MoE kernel computes the router logits itself at M = 1
+            router_logits = None
+            router_logits_partials = None
         else:
             router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
             router_logits_partials = None

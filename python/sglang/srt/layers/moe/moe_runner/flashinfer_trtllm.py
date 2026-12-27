@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextvars
+import os
 import functools
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -2362,6 +2363,37 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
             assert TopKOutputChecker.format_is_bypassed(topk_output)
             topk_config = topk_output.topk_config
 
+            h117 = _h117_draft_moe_args(
+                hidden_states, topk_output, quant_info, runner_config
+            )
+            if h117 is not None:
+                # H117: router + routing + gate_up + down in one launch at M = 1 (draft decode, TP8 shard)
+                mod = h117["mod"]
+                result = mod(
+                    hidden_states,
+                    H117_GATE_WEIGHT.get("w"),
+                    topk_output.router_logits,
+                    topk_config.correction_bias,
+                    quant_info.gemm1_weights,
+                    quant_info.gemm2_weights,
+                    scale=h117["scale"],
+                    limit=h117["limit"],
+                    wout_dtype=torch.bfloat16,
+                )
+                if defer_finalize:
+                    final_hidden_states = _make_deferred_finalize_output(
+                        result, top_k=topk_config.top_k
+                    )
+                else:
+                    from sglang.kernels.ops.moe.moe_finalize_fuse_shared import (
+                        moe_finalize_fuse_shared,
+                    )
+
+                    final_hidden_states = moe_finalize_fuse_shared(
+                        result[0], result[2], result[1], None, topk_config.top_k
+                    )[:, : hidden_states.shape[1]]
+                return StandardCombineInput(hidden_states=final_hidden_states)
+
             # Call the fused kernel
             final_hidden_states = trtllm_bf16_moe(
                 routing_logits=topk_output.router_logits,
@@ -2389,6 +2421,75 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
                 )
 
     return StandardCombineInput(hidden_states=final_hidden_states)
+
+
+H117_DRAFT_MOE = os.environ.get("SGLANG_OPT_H117_DRAFT_MOE", "0") == "1"
+# H117 ROUTER=1 (default): the kernel computes the router logits itself (bit-identical to tiny_gemm_bf16); the
+# MoE block then skips its gate GEMM at M = 1 and registers the gate weight here.
+H117_GATE_WEIGHT: dict = {}
+
+
+def h117_router_fused() -> bool:
+    if not H117_DRAFT_MOE:
+        return False
+    from sglang.kernels.ops.moe.draft_moe_c16 import router_fused_from_env
+
+    return router_fused_from_env()
+
+
+def _h117_draft_moe_args(hidden_states, topk_output, quant_info, runner_config):
+    """SGLANG_OPT_H117_DRAFT_MOE: the GLM-5.3 MTP draft BF16 MoE at M = 1, TP8 shard (IL 256), else None."""
+    if not H117_DRAFT_MOE:
+        return None
+    from sglang.srt.layers.moe.utils import RoutingMethodType
+
+    cfg = topk_output.topk_config
+    il = runner_config.intermediate_size_per_partition
+    bias = cfg.correction_bias
+    limit = getattr(runner_config, "swiglu_limit", None)
+    router_fused = h117_router_fused()
+    if not (
+        hidden_states.shape[0] == 1
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.shape[1] == 4096
+        and hidden_states.is_contiguous()
+        and il == 256
+        and quant_info.global_num_experts == 288
+        and runner_config.num_local_experts == 288
+        and quant_info.local_expert_offset == 0
+        and cfg.top_k == 8
+        and cfg.num_expert_group in (None, 1)
+        and cfg.topk_group in (None, 1)
+        and runner_config.routing_method_type == RoutingMethodType.DeepSeekV3
+        and runner_config.routed_scaling_factor is not None
+        and bias is not None
+        and bias.dtype in (torch.float32, torch.bfloat16)
+        and limit is not None
+        and float(limit) == 10.0
+        and quant_info.gemm1_clamp_limit is not None
+        and quant_info.gemm1_weights.is_contiguous()
+        and quant_info.gemm2_weights.is_contiguous()
+    ):
+        if router_fused and topk_output.router_logits is None:
+            raise RuntimeError("H117: router-fused gate skipped but the MoE shape does not match the H117 kernel")
+        return None
+    from sglang.kernels.ops.moe.draft_moe_c16 import get_draft_moe_c16
+
+    logits = topk_output.router_logits
+    if router_fused and logits is None:
+        if H117_GATE_WEIGHT.get("w") is None:
+            raise RuntimeError("H117: router-fused mode without a registered gate weight")
+        mod = get_draft_moe_c16(hidden_states.device)
+        if mod is None:
+            raise RuntimeError("H117: gate skipped but the kernel state is missing")
+    else:
+        # gate computed (ROUTER=0, or a path that did not skip it): the kernel reads the served logits
+        if logits is None or logits.dtype != torch.float32 or not logits.is_contiguous():
+            return None
+        mod = get_draft_moe_c16(hidden_states.device, router=False)
+        if mod is None:
+            return None
+    return dict(il=il, scale=float(runner_config.routed_scaling_factor), limit=float(limit), mod=mod)
 
 
 @register_fused_func("none", "flashinfer_trtllm")
