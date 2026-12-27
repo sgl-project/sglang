@@ -19,6 +19,9 @@ from sglang.srt.managers.load_snapshot import (
     QueueMetrics,
     SpeculativeMetrics,
 )
+from sglang.srt.managers.scheduler_components.memory_usage import (
+    combine_graph_memory_usage,
+)
 from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.mem_cache.common import prefill_load_tokens
 from sglang.srt.runtime_context import get_lora, get_parallel
@@ -31,6 +34,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
     from sglang.srt.observability.metrics_collector import StorageMetricsCollector
+    from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
@@ -47,6 +51,7 @@ class SchedulerLoadInquirer:
     get_max_running_requests: Callable[[], int]
     pool_stats_observer: SchedulerPoolStatsObserver
     tp_worker: BaseTpWorker
+    draft_worker: BaseSpecWorker | None = None
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     spec_algorithm: SpeculativeAlgorithm
     get_running_batch: Callable
@@ -189,12 +194,20 @@ class SchedulerLoadInquirer:
 
         memory = None
         try:
+            graph_memory_usage = combine_graph_memory_usage(
+                self.tp_worker.graph_memory_usage,
+                (
+                    None
+                    if self.draft_worker is None
+                    else self.draft_worker.graph_memory_usage
+                ),
+            )
             memory = MemoryMetrics(
                 weight_gb=round(self.tp_worker.model_runner.weight_load_mem_usage, 3),
                 kv_cache_gb=round(
                     self.token_to_kv_pool_allocator.get_kvcache().mem_usage, 3
                 ),
-                graph_gb=round(sum(self.tp_worker.graph_memory_usage.values()), 3),
+                graph_gb=round(sum(graph_memory_usage.values()), 3),
                 token_capacity=int(self.max_total_num_tokens),
             )
         except (AttributeError, TypeError) as e:

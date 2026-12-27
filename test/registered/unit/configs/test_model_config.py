@@ -132,8 +132,8 @@ class TestEmbeddingGemmaConfig(CustomTestCase):
 
 class TestDraftModelConfig(CustomTestCase):
     def test_draft_is_hybrid_swa_only_by_the_listed_rules(self):
-        """FROZEN_KV_MTP gives its draft a single-pool dummy config, so a draft
-        whose layer_types mix sliding and full layers keeps one KV pool."""
+        """A draft whose layer_types mix sliding and full layers keeps a single
+        non-hybrid draft model config unless matched by the listed rules."""
         text_config = SimpleNamespace(
             num_hidden_layers=4,
             sliding_window=512,

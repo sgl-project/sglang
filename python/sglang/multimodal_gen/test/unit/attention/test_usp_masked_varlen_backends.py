@@ -34,7 +34,8 @@ from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 _LAYER = "sglang.multimodal_gen.runtime.layers.attention.layer"
 requires_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA required"
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="NVIDIA CUDA required",
 )
 
 
@@ -474,7 +475,9 @@ def test_cfg_mask_keeps_attention_for_varlen_impl_backends(
 
 @requires_cuda
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability() != (10, 0),
     reason="SM100 B200 real DynamicCudnnSDPAImpl numerical parity test",
 )
 def test_sm100_real_dynamic_cudnn_masked_varlen_parity():
