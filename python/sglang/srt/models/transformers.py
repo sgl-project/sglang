@@ -36,7 +36,6 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from sglang.srt.distributed import (
     divide,
     get_pp_indices,
-    tensor_model_parallel_all_reduce,
 )
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_hf_text_config
@@ -393,13 +392,6 @@ class TransformersFusedMoE(nn.Module):
     @property
     def ep_size(self) -> int:
         return getattr(self.experts, "moe_ep_size", 1)
-
-    def maybe_all_reduce_tensor_model_parallel(
-        self, output: torch.Tensor
-    ) -> torch.Tensor:
-        if self.tp_size > 1:
-            return tensor_model_parallel_all_reduce(output)
-        return output
 
     def get_expert_weights(self):
         return getattr(self.experts, "get_expert_weights", lambda: None)()
@@ -1235,7 +1227,6 @@ class MoEMixin:
             ("n_shared_experts", "moe_num_shared_experts"),
             0,
         )
-        reduce_results = num_shared_experts == 0
 
         # Activation function
         activation = "silu"
@@ -1261,14 +1252,6 @@ class MoEMixin:
         self.num_shared_experts = num_shared_experts
         self.num_redundant_experts = num_redundant
 
-        def _add_all_reduce(mlp: nn.Module):
-            class MLPWithAllReduce(mlp.__class__):
-                def forward(self, *args, **kwargs):
-                    output = super().forward(*args, **kwargs)
-                    return self.experts.maybe_all_reduce_tensor_model_parallel(output)
-
-            mlp.__class__ = MLPWithAllReduce
-
         def _recursive_replace(module: nn.Module, prefix: str):
             for child_name, child_module in module.named_children():
                 qual_name = maybe_prefix(prefix, child_name)
@@ -1283,11 +1266,10 @@ class MoEMixin:
 
                     has_bias = any("bias" in n for n, _ in experts.named_parameters())
 
-                    nonlocal reduce_results
-                    if reduce_results:
-                        if any("shared_expert" in n for n, _ in mlp.named_parameters()):
-                            reduce_results = False
-                            self.num_shared_experts = 1
+                    if self.num_shared_experts == 0 and any(
+                        "shared_expert" in n for n, _ in mlp.named_parameters()
+                    ):
+                        self.num_shared_experts = 1
 
                     layer_id = self.num_moe_layers
 
@@ -1297,7 +1279,9 @@ class MoEMixin:
                         hidden_size=hidden_size,
                         intermediate_size=intermediate_size,
                         layer_id=layer_id,
-                        reduce_results=reduce_results,
+                        # Shared-expert linears are replicated or self-reduced, so their
+                        # output is already full on every rank; reduce routed experts only.
+                        reduce_results=True,
                         quant_config=self.quant_config,
                         prefix=qual_name,
                         activation=activation,
@@ -1310,11 +1294,6 @@ class MoEMixin:
                     self.mlp_moe_layers.append(mlp)
                     self.moe_layers.append(fused_experts)
                     self.num_moe_layers += 1
-
-                    if not reduce_results and (
-                        fused_experts.tp_size > 1 or fused_experts.ep_size > 1
-                    ):
-                        _add_all_reduce(mlp)
                 else:
                     _recursive_replace(child_module, prefix=qual_name)
 
