@@ -201,5 +201,45 @@ def test_joy_image_mlp_quality_restore_and_dynamic_lora():
         assert torch.equal(joy_image._joy_image_mlp(mlp, x, fuse_gelu=False), reference)
 
 
+# -------------------------------------------------------------------------
+# Wan-Animate-2 -- fused interleaved RoPE
+# -------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def test_wan_animate_2_interleaved_rope_fused_bitexact():
+    from sglang.kernels.ops.diffusion import (
+        can_use_fused_wan_animate_interleaved_rope,
+        fused_wan_animate_interleaved_rope,
+    )
+    from sglang.multimodal_gen.runtime.models.dits import wan_animate_2_block
+
+    torch.manual_seed(0)
+    x = torch.randn(1, 256, 40, 128, device="cuda", dtype=torch.bfloat16) * 0.1
+    ang = torch.rand(256, 64, device="cuda", dtype=torch.float32) * 6.283
+    cos, sin = torch.cos(ang).contiguous(), torch.sin(ang).contiguous()
+    reference = wan_animate_2_block._apply_rope_interleaved_eager(x, cos, sin)
+    assert can_use_fused_wan_animate_interleaved_rope(x, cos, sin)
+    fused = fused_wan_animate_interleaved_rope(x, cos, sin)
+    assert torch.equal(fused.view(torch.int16), reference.view(torch.int16))
+
+    gate = BitExactFusionGate("test Wan-Animate-2 RoPE", per_signature=True)
+    with patch.object(wan_animate_2_block, "_WAN_ANIMATE_INTERLEAVED_ROPE", gate):
+        out = wan_animate_2_block._apply_rope_interleaved(x, cos, sin)
+    assert torch.equal(out.view(torch.int16), reference.view(torch.int16))
+    assert gate.verified and not gate.disabled
+
+    # Non-contiguous slices keep the eager chain.
+    wide = torch.randn(2, 512, 40, 128, device="cuda", dtype=torch.bfloat16) * 0.1
+    sliced = wide[:, :256]
+    assert not can_use_fused_wan_animate_interleaved_rope(sliced, cos, sin)
+    assert torch.equal(
+        wan_animate_2_block._apply_rope_interleaved(sliced, cos, sin).view(torch.int16),
+        wan_animate_2_block._apply_rope_interleaved_eager(sliced, cos, sin).view(
+            torch.int16
+        ),
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
