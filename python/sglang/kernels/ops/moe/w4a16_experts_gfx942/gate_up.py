@@ -1,8 +1,9 @@
 """The routed experts' gate/up product and SwiGLU of one rank on gfx942, one launch.
 
-``act[pair] = swiglu(W13[expert of pair] x[token of pair])``: W13 ``[E, 1536, 6144]``
-MXFP4 (``mxfp4_bf16``), gate rows then up rows; x ``[S, 6144]`` BF16; act ``[4 S, 768]``
-BF16 with every 8 K in the order 0, 2, 4, 6, 1, 3, 5, 7 (what ``down`` reads).
+``act[pair] = swiglu(W13[expert of pair] x[token of pair])``: W13 ``[E, 2 I, 6144]``
+MXFP4 (``mxfp4_bf16``), gate rows then up rows; x ``[S, 6144]`` BF16; act ``[4 S, I]``
+BF16 with every 8 K in the order 0, 2, 4, 6, 1, 3, 5, 7 (what ``down`` reads). I is
+the rank's intermediate width, a constant of the build.
 
 A task is 8 gate rows and the 8 up rows of the same K of a slot's expert, taken by one
 wave: wave ``w`` of workgroup ``b`` takes tasks ``w BLOCKS + b``, ``+ BLOCKS WAVES``,
@@ -33,17 +34,15 @@ from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Int64
 
-from . import HIDDEN, INTER, TOP_K
+from . import HIDDEN, TOP_K
 from ._isa import (
     _STREAM,
     BLOCKS,
     CM_NT,
-    SLOT_TASKS,
     TAB0,
     TAB_PAIR,
     TAB_SLOT,
     THREADS,
-    UP_ROWS,
     WAVES,
     bf16_round,
     ld_i32,
@@ -51,6 +50,7 @@ from ._isa import (
     read_lane,
     rsrc,
     sload,
+    slot_tasks,
     uniform,
     xshfl,
 )
@@ -109,22 +109,23 @@ def _scale_words(a, r, lane):
 
 
 # _process_weights_triton_w4a16 leaves an expert's gate rows first, then its up rows;
-# only the four functions below read that order of its UP_ROWS rows of w13.
+# only the four functions below read that order of its 2 I rows of w13.
 def _task_row0(a, slot, j):
-    return sload(a["tab"], slot) * UP_ROWS + 8 * j
+    return sload(a["tab"], slot) * (2 * a["inter"]) + 8 * j
 
 
-def _task_rows(row0):
-    return [row0 + r for r in range(8)] + [row0 + INTER + r for r in range(8)]
+def _task_rows(a, row0):
+    up0 = row0 + a["inter"]
+    return [row0 + r for r in range(8)] + [up0 + r for r in range(8)]
 
 
 def _task_scales_to_lds(a, row0, lane):
     _scales_to_lds(a, row0, 0, lane)
-    _scales_to_lds(a, row0 + INTER, 1, lane)
+    _scales_to_lds(a, row0 + a["inter"], 1, lane)
 
 
-def _mfma_row(row0, col):
-    return row0 + (col < 8).select(col, col + (INTER - 8))
+def _mfma_row(a, row0, col):
+    return row0 + (col < 8).select(col, col + (a["inter"] - 8))
 
 
 # The wave's sum of the accumulator's diagonal, four lane quads at 0, 20, 40 and 60;
@@ -170,7 +171,7 @@ def _row_task(a, slot, j, lane):
     ]
     _task_scales_to_lds(a, row0, lane)
     # The task's rows in order: 8 of gate, then the 8 of up.
-    rows = _task_rows(row0)
+    rows = _task_rows(a, row0)
     pend = [_row_weights(a, rows[r], lane) for r in range(ROWS_AHEAD)]
     # Left alone, LLVM's scheduler moves a load down to its first use;
     # the barriers pin each row's loads ahead of the rows multiplied before it.
@@ -205,7 +206,7 @@ def _row_task(a, slot, j, lane):
     word = _bf16_pair(y, xshfl(y, 2))
     if (lane < 8) & ((lane & 2) == 0):
         dword = 2 * (lane & 1) + lane // 4
-        bo.buffer_store(word, rsrc(a["out"]), pair * (INTER // 2) + 4 * j + dword)
+        bo.buffer_store(word, rsrc(a["out"]), pair * (a["inter"] // 2) + 4 * j + dword)
 
 
 # The lane's weights of a row for steps 4 quad .. and the row's 16 scale codes,
@@ -228,7 +229,7 @@ def _wide_task(a, slot, cnt, j, lane):
     pair = ld_i32(a["tab"], slot + TAB_PAIR + fx.min(col, cnt - 1))
     tok = pair // TOP_K
     # As a row of the MFMA, lane % 16 is one of 8 gate rows, then of the 8 up rows.
-    row = _mfma_row(_task_row0(a, slot, j), col)
+    row = _mfma_row(a, _task_row0(a, slot, j), col)
     pend = [_quad_loads(a, row, q, b) for b in range(QUADS_AHEAD)]
     xs_next = _x_loads(a, tok, q, 0)
     accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
@@ -252,7 +253,7 @@ def _wide_task(a, slot, cnt, j, lane):
     y = [_swiglu(a, sums[n], sums[n].shuffle_xor(32, 64)) for n in range(4)]
     # K 0, 2 | 4, 6 | 1, 3 | 5, 7 of the group: this lane has K 4 q .. of it.
     if (col < cnt) & (q < 2):
-        at = pair * (INTER // 2) + 4 * j + q
+        at = pair * (a["inter"] // 2) + 4 * j + q
         bo.buffer_store(_bf16_pair(y[0], y[2]), rsrc(a["out"]), at)
         bo.buffer_store(_bf16_pair(y[1], y[3]), rsrc(a["out"]), at + 2)
 
@@ -263,8 +264,8 @@ def _run(a, bid, tid):
     wave = uniform(tid // 64)
     total = sload(a["tab"], 0)
     for task in range(wave * BLOCKS + bid, total, BLOCKS * WAVES):
-        slot = TAB0 + TAB_SLOT * (task // SLOT_TASKS)
-        j = task % SLOT_TASKS
+        slot = TAB0 + TAB_SLOT * (task // a["tasks"])
+        j = task % a["tasks"]
         cnt = sload(a["tab"], slot + 1)
         if cnt > 1:
             _wide_task(a, slot, cnt, j, lane)
@@ -273,12 +274,13 @@ def _run(a, bid, tid):
 
 
 # launch(w13, s13, xp, tab, sig, out, stream) takes addresses;
-# sig is the f32 sigmoid table indexed by BF16 bits, out BF16 [4 S, 768].
-def build_gate_up(alpha: float, limit: float):
+# sig is the f32 sigmoid table indexed by BF16 bits, out BF16 [4 S, inter].
+def build_gate_up(alpha: float, limit: float, inter: int):
     @flyc.kernel(name="w4a16_experts_gfx942_gate_up", known_block_size=[THREADS, 1, 1])
     def kernel(w13: Int64, s13: Int64, xp: Int64, tab: Int64, sig: Int64, out: Int64):
         a = {"w13": w13, "s13": s13, "xp": xp, "tab": tab, "sig": sig, "out": out}
         a["alpha"], a["limit"] = alpha, limit
+        a["inter"], a["tasks"] = inter, slot_tasks(inter)
         a["slds"] = _scale_lds()
         a["wave"] = uniform(fx.thread_idx.x // 64)
         _run(a, fx.block_idx.x, fx.thread_idx.x)

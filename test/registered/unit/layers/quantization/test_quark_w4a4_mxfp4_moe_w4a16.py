@@ -238,7 +238,7 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
 
 
 class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
-    # The one shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4.
+    # A shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4.
     COVERED_HIDDEN, COVERED_INTERMEDIATE, COVERED_TOP_K = 6144, 768, 4
 
     @classmethod

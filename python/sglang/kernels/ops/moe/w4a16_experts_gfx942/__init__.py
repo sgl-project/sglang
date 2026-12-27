@@ -7,9 +7,9 @@ One rank's ``out[token] = sum over its top-k experts of weight * W2[e] @ swiglu(
 ``combine``). The weights are read in place, where the W4A16 fallback of
 ``QuarkW4A4MXFp4MoE`` keeps them for triton_kernels; nothing is copied or repacked.
 
-Coverage. gfx942 only; one shape, the one it was measured on: up to 128 experts,
-hidden 6144, 768 intermediate columns a rank (MiniMax-M3.1 at TP4), top-4, clamped
-SwiGLU-OAI, an expert's gate rows before its up rows in ``w13``. ``prepare`` returns
+Coverage. gfx942 only, the shapes it was measured on: up to 128 experts, hidden 6144,
+384, 768 or 1536 intermediate columns a rank (MiniMax-M3.1 at TP8, TP4 and TP2), top-4,
+clamped SwiGLU-OAI, an expert's gate rows before its up rows in ``w13``. ``prepare`` returns
 None for anything else and the caller keeps the triton_kernels path, which also
 serves every batch of more than ``MAX_ROWS`` rows.
 
@@ -33,9 +33,9 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["MAX_ROWS", "W4a16Experts", "prepare", "w4a16_experts_gfx942"]
 
-# The one shape the kernels are written and measured for: MiniMax-M3.1 at TP4.
+# The shapes the kernels are written and measured for: MiniMax-M3.1 at TP8, TP4 and TP2.
 HIDDEN = 6144
-INTER = 768  # a rank's share of an expert's intermediate width
+INTERS = (384, 768, 1536)  # a rank's share of an expert's intermediate width
 TOP_K = 4
 MAX_EXPERTS = 128
 # The E8M0 codes whose weights the byte tables turn into exact BF16.
@@ -63,6 +63,7 @@ class W4a16Experts(msgspec.Struct, frozen=True):
     s2: int
     sigmoid: torch.Tensor
     kernels: _Kernels
+    inter: int
     # The tensors that own the bytes behind the addresses.
     owners: tuple
 
@@ -82,7 +83,7 @@ def _sigmoid_table(device) -> torch.Tensor:
     return _sigmoid[device]
 
 
-def _build(*, alpha: float, limit: float, device) -> _Kernels:
+def _build(*, alpha: float, limit: float, inter: int, device) -> _Kernels:
     import flydsl.compiler as flyc
 
     from . import combine, down, gate_up, prep
@@ -94,24 +95,28 @@ def _build(*, alpha: float, limit: float, device) -> _Kernels:
     empty = torch.zeros(tab_words(0), dtype=torch.int32, device=device)
     z = empty.data_ptr()
     kernels = _Kernels(
-        prep=flyc.compile(prep.build_prep(), z, z, z, z, z, 0, stream),
+        prep=flyc.compile(prep.build_prep(inter), z, z, z, z, z, 0, stream),
         gate_up=flyc.compile(
-            gate_up.build_gate_up(alpha=alpha, limit=limit), *([z] * 6), stream
+            gate_up.build_gate_up(alpha=alpha, limit=limit, inter=inter),
+            *([z] * 6),
+            stream,
         ),
-        down=flyc.compile(down.build_down(), *([z] * 7), stream),
+        down=flyc.compile(down.build_down(inter), *([z] * 7), stream),
         sum=flyc.compile(combine.build_sum(), z, z, z, z, 0, stream),
     )
     torch.cuda.synchronize(device)
     return kernels
 
 
-# The kernels of this SwiGLU on this device, built once a process;
+# The kernels of this SwiGLU and width on this device, built once a process;
 # None when they cannot be had here, which is reported once and not retried.
-def _compile(*, alpha: float, limit: float, device) -> Optional[_Kernels]:
-    key = (alpha, limit, device)
+def _compile(*, alpha: float, limit: float, inter: int, device) -> Optional[_Kernels]:
+    key = (alpha, limit, inter, device)
     if key not in _compiled:
         try:
-            _compiled[key] = _build(alpha=alpha, limit=limit, device=device)
+            _compiled[key] = _build(
+                alpha=alpha, limit=limit, inter=inter, device=device
+            )
         except ImportError as e:  # an environment without FlyDSL, or an older AITER
             logger.info(
                 "w4a16_experts_gfx942 is not used: FlyDSL or AITER is missing or too "
@@ -163,16 +168,17 @@ def _rejection(
     if hip is None or hip.gcn_arch != "gfx942":
         return "not gfx942"
     shape = (hidden_size, intermediate_size, top_k)
-    if num_experts > MAX_EXPERTS or shape != (HIDDEN, INTER, TOP_K):
+    covered = [(HIDDEN, inter, TOP_K) for inter in INTERS]
+    if num_experts > MAX_EXPERTS or shape not in covered:
         return (
             f"{num_experts} experts of (hidden, intermediate, top-k) {shape}: only "
-            f"up to {MAX_EXPERTS} of {(HIDDEN, INTER, TOP_K)} are covered"
+            f"up to {MAX_EXPERTS} of {covered} are covered"
         )
     layouts = (
-        (w13, 2 * INTER, HIDDEN // 2),
-        (s13, 2 * INTER, HIDDEN // 32),
-        (w2, HIDDEN, INTER // 2),
-        (s2, HIDDEN, INTER // 32),
+        (w13, 2 * intermediate_size, HIDDEN // 2),
+        (s13, 2 * intermediate_size, HIDDEN // 32),
+        (w2, HIDDEN, intermediate_size // 2),
+        (s2, HIDDEN, intermediate_size // 32),
     )
     if not all(
         _row_major_bytes(t, experts=num_experts, n=n, k_bytes=k) for t, n, k in layouts
@@ -226,7 +232,12 @@ def prepare(
             _logged.add(reason)
             logger.info("w4a16_experts_gfx942 is not used: %s", reason)
         return None
-    kernels = _compile(alpha=float(alpha), limit=float(limit), device=w13.device)
+    kernels = _compile(
+        alpha=float(alpha),
+        limit=float(limit),
+        inter=intermediate_size,
+        device=w13.device,
+    )
     if kernels is None:  # reported where it failed
         return None
     owners = (w13, s13, w2, s2)
@@ -237,6 +248,7 @@ def prepare(
         s2=s2.untyped_storage().data_ptr(),
         sigmoid=_sigmoid_table(w13.device),
         kernels=kernels,
+        inter=intermediate_size,
         owners=owners,
     )
 
@@ -270,7 +282,7 @@ def w4a16_experts_gfx942(
     gam = topk_weights.to(torch.float32).contiguous()
     tab = torch.empty(tab_words(pairs), dtype=torch.int32, device=device)
     xp = torch.empty_like(x)
-    act = torch.empty((pairs, INTER), dtype=torch.bfloat16, device=device)
+    act = torch.empty((pairs, layer.inter), dtype=torch.bfloat16, device=device)
     down = torch.empty((pairs, HIDDEN), dtype=torch.float32, device=device)
     out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=device)
     stream = torch.cuda.current_stream(device)
