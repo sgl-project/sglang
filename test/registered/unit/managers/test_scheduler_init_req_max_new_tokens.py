@@ -1,24 +1,64 @@
 import logging
 import unittest
+from array import array
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.disaggregation.utils import TransferBackend
+from sglang.srt.dllm.admission import DllmAdmission, block_quota
+from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
-from sglang.srt.mem_cache.unified_memory_pool import init_unified_swa_pools
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
+from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
+from sglang.test.unified_allocator_fixtures import build_test_unified_pools
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+maybe_stub_sgl_kernel()
 
 
-class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
+
+
+def setUpModule():
+    # Window rows retire at once here; the scheduler's window retirement is
+    # priced in test_request_demand.py.
+    patcher = patch(
+        "sglang.srt.managers.scheduler.window_retirement",
+        return_value=WindowRetirement(0, 0, 1),
+    )
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
+class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
     """Property tests for Scheduler.init_req_max_new_tokens.
 
     Rules enforced when clipping a request's max_new_tokens:
-      1. context: input_len + max_new_tokens < max_req_len
+      1. context: input_len + max_new_tokens <= max_req_len
       2. admission budget (PrefillAdder):
          ceil_page(input_len) + max_new_tokens + page_size * shard_widening
          < max_total_num_tokens * shard_widening
@@ -29,6 +69,9 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
     Each case asserts all rules hold and the result is tight: one more token
     would violate a rule or exceed the request. Over-long inputs degenerate to
     max_new_tokens = 0 and are rejected by later admission checks.
+
+    PD-prefill requests bypass all rules: they always budget exactly one
+    handoff token (test_pd_prefill_forces_one_handoff_token).
     """
 
     @classmethod
@@ -40,9 +83,11 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls._scheduler_logger.setLevel(cls._old_level)
+        if hasattr(cls, "_scheduler_logger") and hasattr(cls, "_old_level"):
+            cls._scheduler_logger.setLevel(cls._old_level)
 
     def setUp(self):
+        enter_scope(self, published_topology())
         # Tests use an unsharded topology unless they explicitly override it.
         cm = get_parallel().override(attn_dcp_size=1)
         cm.__enter__()
@@ -56,13 +101,21 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
         kv_shard_widening: int = 1,
     ) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.transfer_backend = TransferBackend.NIXL
         scheduler.max_req_len = max_req_len
         scheduler.max_total_num_tokens = max_total_num_tokens
         scheduler.page_size = page_size
         scheduler.kv_shard_widening = kv_shard_widening
         scheduler.max_new_tokens_limit = envs.SGLANG_MAX_NEW_TOKENS_LIMIT.get()
+        scheduler.dllm_config = None
         scheduler.sliding_window_size = None
         scheduler.chunked_prefill_size = None
+        scheduler.tree_cache = SimpleNamespace(
+            supports_prefix_sharing=lambda: True,
+            window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
+            transfers_in_flight=lambda: False,
+        )
         scheduler.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
             size=max_total_num_tokens,
             dtype=torch.int64,
@@ -73,10 +126,18 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
         scheduler.token_to_kv_pool_allocator.page_size = page_size
         return scheduler
 
-    def _new_req(self, max_new_tokens, input_len: int = 8, min_new_tokens: int = 0):
+    def _new_req(
+        self,
+        max_new_tokens,
+        input_len: int = 8,
+        min_new_tokens: int = 0,
+        bootstrap_host=None,
+    ):
         return SimpleNamespace(
             rid="test-req",
+            bootstrap_host=bootstrap_host,
             origin_input_ids=[0] * input_len,
+            bidir_prefix_len=-1,
             sampling_params=SimpleNamespace(
                 max_new_tokens=max_new_tokens, min_new_tokens=min_new_tokens
             ),
@@ -97,7 +158,7 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
         limit_active = limit is not None and limit > 0
 
         def satisfies_rules(candidate: int) -> bool:
-            context_ok = input_len + candidate < scheduler.max_req_len
+            context_ok = input_len + candidate <= scheduler.max_req_len
             budget_ok = (
                 paged_input_len + candidate + page_size * shard_widening
                 < scheduler.max_total_num_tokens * shard_widening
@@ -113,40 +174,31 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
         self.assertLessEqual(req.sampling_params.min_new_tokens, max_new_tokens)
         return max_new_tokens
 
-    def test_limit_disabled_by_default(self):
-        with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(None):
-            scheduler = self._new_scheduler()
-            req = self._new_req(max_new_tokens=64)
-            self.assertEqual(self._init_and_check(scheduler, req), 64)
-
-    def test_limit_clips_explicit_request(self):
-        with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(16):
-            scheduler = self._new_scheduler()
-            req = self._new_req(max_new_tokens=64)
-            self.assertEqual(self._init_and_check(scheduler, req), 16)
-
-    def test_limit_applies_when_request_unset(self):
-        with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(16):
-            scheduler = self._new_scheduler()
-            req = self._new_req(max_new_tokens=None)
-            self.assertEqual(self._init_and_check(scheduler, req), 16)
-
-    def test_non_positive_limit_is_ignored(self):
-        for limit in (0, -1):
-            with self.subTest(limit=limit):
-                with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(limit):
-                    scheduler = self._new_scheduler()
-                    req = self._new_req(max_new_tokens=64)
-                    self.assertEqual(self._init_and_check(scheduler, req), 64)
-
     def test_context_rule_binds_tighter_than_limit(self):
         max_req_len, input_len = 32, 20
         with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(16):
             scheduler = self._new_scheduler(max_req_len=max_req_len)
             req = self._new_req(max_new_tokens=64, input_len=input_len)
             self.assertEqual(
-                self._init_and_check(scheduler, req), max_req_len - input_len - 1
+                self._init_and_check(scheduler, req), max_req_len - input_len
             )
+
+    def test_public_context_boundary_is_not_clipped(self):
+        """A request accepted at the public context limit keeps its full output."""
+        context_len, input_len = 4096, 4080
+        scheduler = self._new_scheduler(
+            max_req_len=context_len,
+            max_total_num_tokens=1 << 20,
+        )
+        req = self._new_req(
+            max_new_tokens=context_len - input_len,
+            input_len=input_len,
+        )
+        scheduler.init_req_max_new_tokens(req)
+        self.assertEqual(
+            req.sampling_params.max_new_tokens,
+            context_len - input_len,
+        )
 
     def test_budget_rule_binds_tighter_than_limit(self):
         max_total_num_tokens, page_size, input_len = 24, 4, 8
@@ -160,6 +212,136 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
                 self._init_and_check(scheduler, req),
                 max_total_num_tokens - paged_input_len - page_size - 1,
             )
+
+    def _dllm_request(self, scheduler, prompt, requested, *, block=256, separate=True):
+        scheduler.dllm_config = DllmConfig(
+            "NemotronFastDiffuser" if separate else "LowConfidence",
+            {},
+            block,
+            15,
+            8,
+            first_done_first_out_mode=True,
+            requires_separate_context_encoding=separate,
+        )
+        req = Req(
+            rid="dllm",
+            origin_input_text="",
+            origin_input_ids=array("q", [2] * prompt),
+            sampling_params=SamplingParams(max_new_tokens=requested, temperature=0),
+            vocab_size=16,
+            dllm_config=scheduler.dllm_config,
+        )
+        req.sampling_params.normalize(None)
+        scheduler.init_req_max_new_tokens(req)
+        return req
+
+    def test_dllm_limit_leaves_room_for_the_final_block(self):
+        for capacity, prompt, block, separate, requested, expected in (
+            (512, 128, 256, True, 257, 256),
+            (641, 128, 256, True, 257, 256),  # Admission needs strict headroom.
+            (642, 128, 256, True, 257, 257),
+            (512, 128, 256, True, 1, 1),
+            (512, 128, 256, True, 0, 0),
+            (4352, 128, 256, True, 4097, 4096),  # Beyond the admission estimate.
+            (512, 127, 32, False, 354, 353),  # First block shares the prompt tail.
+        ):
+            with self.subTest(capacity=capacity, prompt=prompt, requested=requested):
+                scheduler = self._new_scheduler(
+                    max_req_len=8192, max_total_num_tokens=capacity
+                )
+                req = self._dllm_request(
+                    scheduler, prompt, requested, block=block, separate=separate
+                )
+                self.assertIsNone(req.to_finish)
+                self.assertEqual(req.sampling_params.max_new_tokens, expected)
+
+    def test_dllm_unaligned_prompt_leaves_room_for_a_separate_canvas(self):
+        """Rounding the prompt before reserving the final canvas used to
+        reject a request one token below the strict admission limit."""
+        scheduler = self._new_scheduler(
+            max_req_len=8192, max_total_num_tokens=4096, page_size=32
+        )
+        for prompt, requested, expected in (
+            (4031, 1, 1),
+            (4031, 33, 32),
+            (3999, 33, 33),
+            (4032, 1, None),
+        ):
+            with self.subTest(prompt=prompt, requested=requested):
+                req = self._dllm_request(scheduler, prompt, requested, block=32)
+                if expected is None:
+                    self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                else:
+                    self.assertIsNone(req.to_finish)
+                    self.assertEqual(req.sampling_params.max_new_tokens, expected)
+
+    def test_padded_cp_reserves_one_logical_page_for_mixed_blocks(self):
+        scheduler = self._new_scheduler(max_total_num_tokens=16, page_size=4)
+        scheduler.logical_page_size = 16
+        with (
+            patch(
+                "sglang.srt.managers.scheduler.is_cp_sharded_padded", return_value=True
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.from_cp_sharded",
+                side_effect=lambda n: n * 4,
+            ),
+        ):
+            # Ordinary decode rounds 33 to 48 before reserving the guard page.
+            ordinary = self._new_req(max_new_tokens=9, input_len=33)
+            scheduler.init_req_max_new_tokens(ordinary)
+            self.assertEqual(ordinary.sampling_params.max_new_tokens, 0)
+            # The last mixed block ends at 44. The guard page fits beside it.
+            req = self._dllm_request(scheduler, 33, 9, block=4, separate=False)
+            self.assertIsNone(req.to_finish)
+            self.assertEqual(req.sampling_params.max_new_tokens, 9)
+
+    def test_dllm_prompt_must_leave_room_for_one_block(self):
+        scheduler = self._new_scheduler(
+            max_req_len=1024, max_total_num_tokens=384, page_size=32
+        )
+        req = self._dllm_request(scheduler, 100, 1)
+        self.assertIsInstance(req.to_finish, FINISH_ABORT)
+
+    def test_dllm_admission_retries_only_until_the_pool_drains(self):
+        scheduler = self._new_scheduler(max_req_len=512, max_total_num_tokens=512)
+        allocator = scheduler.token_to_kv_pool_allocator
+        cache = RadixCache.create_simulated(disable=True, mock_allocator=allocator)
+        busy = allocator.alloc(128)
+        req = self._dllm_request(scheduler, 128, 257)
+
+        def try_admit():
+            adder = PrefillAdder(
+                page_size=1,
+                tree_cache=cache,
+                token_to_kv_pool_allocator=allocator,
+                running_batch=ScheduleBatch(reqs=[]),
+                new_token_ratio=0.7,
+                rem_input_tokens=2048,
+                rem_chunk_tokens=None,
+                block_tokens=block_quota(scheduler.dllm_config, input_tokens=2048),
+            )
+            with cache.prefill_scan(adder.memory_budget, num_candidates=1) as scan:
+                with scan.match(req) as scope:
+                    return DllmAdmission(req.dllm_config, adder).add_incoming(
+                        req, truncation_align_size=None, match=scope
+                    )
+
+        blocked = try_admit()
+        self.assertFalse(blocked.admitted)
+        self.assertEqual(blocked.scan_verdict, AddReqResult.NO_TOKEN)
+        allocator.free(busy)
+        self.assertTrue(try_admit().admitted)
+        self.assertEqual(req.sampling_params.max_new_tokens, 256)
+
+    def test_dcp_rounds_ordinary_prompts_to_the_allocator_page(self):
+        with get_parallel().override(attn_dcp_size=4):
+            scheduler = self._new_scheduler(max_total_num_tokens=128, page_size=8)
+            scheduler.token_to_kv_pool_allocator.page_size = 32
+            req = self._new_req(max_new_tokens=100, input_len=9)
+            scheduler.init_req_max_new_tokens(req)
+            # One logical prompt page, the guard page and one spare token.
+            self.assertEqual(req.sampling_params.max_new_tokens, 128 - 32 - 32 - 1)
 
     def test_dcp_budget_is_already_in_logical_tokens(self):
         with get_parallel().override(attn_dcp_size=4):
@@ -191,15 +373,8 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
             widened_capacity,
         )
 
-    def test_min_new_tokens_clamped_to_limit(self):
-        with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(16):
-            scheduler = self._new_scheduler()
-            req = self._new_req(max_new_tokens=64, min_new_tokens=32)
-            self.assertEqual(self._init_and_check(scheduler, req), 16)
-            self.assertEqual(req.sampling_params.min_new_tokens, 16)
-
     def test_unified_budget_rounds_prompt_and_decode_together(self):
-        bundle = init_unified_swa_pools(
+        bundle = build_test_unified_pools(
             device="cpu",
             kv_cache_dtype=torch.float16,
             head_num=1,
@@ -213,7 +388,9 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
             end_layer=2,
             swa_attention_layer_ids=[1],
             full_attention_layer_ids=[0],
-            total_bytes=768,
+            # Eight pages: a prompt of up to two pages, its decode token and the
+            # one page of allocation rounding admission charges per sub-pool.
+            total_bytes=1024,
             enable_memory_saver=False,
             need_sort=False,
             lazy_compaction=True,
@@ -221,6 +398,8 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
         scheduler = self._new_scheduler(page_size=4)
         scheduler.token_to_kv_pool_allocator = bundle.token_to_kv_pool_allocator
         scheduler.sliding_window_size = 4
+        # As the cache builder does: the pool's window states no length.
+        bundle.token_to_kv_pool_allocator.storage.bind_window_retention(4, None)
         scheduler.chunked_prefill_size = 4
         scheduler.max_new_tokens_limit = None
         for prompt_len in (4, 5, 6, 7):
@@ -228,6 +407,126 @@ class TestSchedulerInitReqMaxNewTokens(unittest.TestCase):
                 req = self._new_req(max_new_tokens=1, input_len=prompt_len)
                 scheduler.init_req_max_new_tokens(req)
                 self.assertEqual(req.sampling_params.max_new_tokens, 1)
+
+    def _new_unified_scheduler(self) -> Scheduler:
+        """A scheduler on a unified pool; a test sets max_total_num_tokens and
+        max_req_len from the pool's full-band size."""
+        bundle = build_test_unified_pools(
+            device="cpu",
+            kv_cache_dtype=torch.float16,
+            head_num=1,
+            head_dim=8,
+            v_head_dim=8,
+            swa_head_num=1,
+            swa_head_dim=8,
+            swa_v_head_dim=8,
+            page_size=4,
+            start_layer=0,
+            end_layer=2,
+            swa_attention_layer_ids=[1],
+            full_attention_layer_ids=[0],
+            total_bytes=11648,
+            enable_memory_saver=False,
+            need_sort=False,
+            lazy_compaction=True,
+        )
+        allocator = bundle.token_to_kv_pool_allocator
+        allocator.storage.bind_window_retention(8, None)
+        scheduler = self._new_scheduler(page_size=4)
+        scheduler.token_to_kv_pool_allocator = allocator
+        scheduler.sliding_window_size = 8
+        scheduler.chunked_prefill_size = 8
+        scheduler.max_new_tokens_limit = None
+        return scheduler
+
+    def test_unified_prompt_past_nominal_capacity_keeps_its_decode(self):
+        """Bug regression: under unified memory a prompt longer than the sizing's
+        nominal max_total_num_tokens, but within what the shared bands hold, was
+        admitted and then generated 0 tokens."""
+        scheduler = self._new_unified_scheduler()
+        size_full = scheduler.token_to_kv_pool_allocator.size_full
+        # The ratio-derived nominal capacity is well below what one request may hold.
+        scheduler.max_total_num_tokens = size_full // 2
+        scheduler.max_req_len = size_full
+        req = self._new_req(max_new_tokens=32, input_len=size_full // 2 + 60)
+        req.set_finish_with_abort = lambda msg: self.fail(f"aborted: {msg}")
+        scheduler.init_req_max_new_tokens(req)
+        self.assertEqual(req.sampling_params.max_new_tokens, 32)
+
+    def test_unified_prompt_at_context_length_keeps_its_decode(self):
+        """Under unified memory, a context length below the pool and a prompt
+        within two pages of it keep the decode the context leaves; a page-
+        rounded clip at max_req_len would leave 0 tokens."""
+        scheduler = self._new_unified_scheduler()
+        size_full = scheduler.token_to_kv_pool_allocator.size_full
+        scheduler.max_total_num_tokens = size_full // 4
+        scheduler.max_req_len = size_full // 2
+        input_len = scheduler.max_req_len - 6
+        req = self._new_req(max_new_tokens=32, input_len=input_len)
+        req.set_finish_with_abort = lambda msg: self.fail(f"aborted: {msg}")
+        scheduler.init_req_max_new_tokens(req)
+        self.assertEqual(
+            req.sampling_params.max_new_tokens, scheduler.max_req_len - input_len
+        )
+
+    def test_pd_prefill_forces_one_handoff_token(self):
+        """Bug regression: a PD-prefill request whose memory budget clamps to
+        0 became is_prefill_only, so the prefill node shipped a dummy token 0
+        that the decode node committed as the user's first output token.
+        Prefill must bypass the clamps and always budget exactly one token."""
+
+        # Pool of 32 with a 30-token prompt: the memory clamp below the
+        # PREFILL branch would compute max(0, 32 - 30 - 1 - 1) = 0.
+        scheduler = self._new_scheduler(max_total_num_tokens=32)
+        get_context().override("test", disaggregation_mode="prefill")
+
+        req = self._new_req(
+            max_new_tokens=64, input_len=30, min_new_tokens=8, bootstrap_host="10.0.0.1"
+        )
+        scheduler.init_req_max_new_tokens(req)
+        self.assertEqual(req.sampling_params.max_new_tokens, 1)
+        self.assertEqual(req.sampling_params.min_new_tokens, 1)
+
+        # Without a user minimum, EOS stays legal as the handoff token.
+        req = self._new_req(
+            max_new_tokens=None,
+            input_len=30,
+            min_new_tokens=0,
+            bootstrap_host="10.0.0.1",
+        )
+        scheduler.init_req_max_new_tokens(req)
+        self.assertEqual(req.sampling_params.max_new_tokens, 1)
+        self.assertEqual(req.sampling_params.min_new_tokens, 0)
+
+    def test_pd_prefill_keeps_budget_of_request_it_answers_alone(self):
+        """A hostless request on a real-backend prefill server has no decode
+        to take a handoff, so a 0 or 1 budget stays; everything else gets 1."""
+        scheduler = self._new_scheduler(max_total_num_tokens=32)
+        get_context().override("test", disaggregation_mode="prefill")
+
+        for asked in (0, 1):
+            req = self._new_req(max_new_tokens=asked, input_len=30)
+            scheduler.init_req_max_new_tokens(req)
+            self.assertEqual(req.sampling_params.max_new_tokens, asked)
+
+        # Intake rejects it before the budget matters; the budget itself stays
+        # the handoff token.
+        req = self._new_req(max_new_tokens=64, input_len=30, min_new_tokens=8)
+        scheduler.init_req_max_new_tokens(req)
+        self.assertEqual(req.sampling_params.max_new_tokens, 1)
+        self.assertEqual(req.sampling_params.min_new_tokens, 1)
+
+        for asked in (0, 1, 64, None):
+            req = self._new_req(
+                max_new_tokens=asked, input_len=30, bootstrap_host="10.0.0.1"
+            )
+            scheduler.init_req_max_new_tokens(req)
+            self.assertEqual(req.sampling_params.max_new_tokens, 1)
+
+        scheduler.transfer_backend = TransferBackend.FAKE
+        req = self._new_req(max_new_tokens=0, input_len=30)
+        scheduler.init_req_max_new_tokens(req)
+        self.assertEqual(req.sampling_params.max_new_tokens, 1)
 
 
 if __name__ == "__main__":

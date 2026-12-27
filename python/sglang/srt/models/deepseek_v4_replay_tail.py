@@ -12,6 +12,7 @@ rank's rows from the pre-forward exchange.
 from __future__ import annotations
 
 import copy
+import logging
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
@@ -31,13 +32,13 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.forward_context import (
     forward_context,
     get_attn_backend,
     get_forward_context,
     has_forward_context,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner_components.layer_setup import (
     compute_attention_and_moe_layers,
 )
@@ -61,13 +62,18 @@ from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     enter_late_layer_dp,
     exit_late_layer_dp,
 )
-from sglang.srt.models.deepseek_v4_mhc import HcState
+from sglang.srt.models.deepseek_v4_mhc import HcPending, HcState
 from sglang.srt.runtime_context import get_flags, get_parallel
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.deepseek_v4_backend import LateLayerTail
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+logger = logging.getLogger(__name__)
+
+_is_cuda = is_cuda()
+_is_hip = is_hip()
 
 _in_replay_tail = False
 
@@ -87,18 +93,21 @@ def _replay_tail_scope():
         _in_replay_tail = False
 
 
-def scattered_dp_counts(num_tokens: int, num_rows: int) -> Tuple[int, List[int]]:
-    """The largest step token count and every rank's tail rows, gathered on the
-    host; safe only when every rank runs the step eagerly."""
+def scattered_dp_counts(
+    num_tokens: int, num_rows: int, tail_graph_compatible: bool
+) -> Tuple[int, List[int], bool]:
+    """Gather sizes and replay eligibility when every rank runs the step eagerly."""
     group = get_parallel().tp_group.cpu_group
     counts = torch.empty(
-        2 * torch.distributed.get_world_size(group=group), dtype=torch.int64
+        3 * torch.distributed.get_world_size(group=group), dtype=torch.int64
     )
     all_gather_single(
-        counts, torch.tensor([num_tokens, num_rows], dtype=torch.int64), group=group
+        counts,
+        torch.tensor([num_tokens, num_rows, tail_graph_compatible], dtype=torch.int64),
+        group=group,
     )
-    tokens, rows = counts.view(-1, 2).T.tolist()
-    return max(tokens), rows
+    tokens, rows, tail_graph_votes = counts.view(-1, 3).T.tolist()
+    return max(tokens), rows, all(tail_graph_votes)
 
 
 def _tail_kv_store(attention, x, positions, qkv_a) -> None:
@@ -123,13 +132,30 @@ def _flatten_state(state: HcState):
     """The state's row tensors, whether ``pre`` is among them, and the inverse.
     The normed input and mix stats are dropped (the first tail layer rebuilds
     them), so every step keys the same graphs."""
-    assert isinstance(state.streams, torch.Tensor), "tail graphs are CUDA only"
     has_pre = state.pre is not None
-    leaves = [state.streams, state.pre] if has_pre else [state.streams]
+    if isinstance(state.streams, HcPending):
+        # HIP only: the fused mHC boundary (forward_layer_fused_boundary) hands the
+        # next layer the previous layer's FFN post still pending, as its four row
+        # tensors, instead of one residual streams tensor.
+        assert _is_hip, "a pending mHC post comes only from the HIP fused boundary"
+        streams = list(state.streams)
+        assert all(isinstance(t, torch.Tensor) for t in streams), streams
+        num_streams = len(streams)
 
-    def rebuild(tensors: List[torch.Tensor]) -> HcState:
-        return HcState(tensors[0], tensors[1] if has_pre else None)
+        def rebuild(tensors: List[torch.Tensor]) -> HcState:
+            return HcState(
+                HcPending(*tensors[:num_streams]),
+                tensors[num_streams] if has_pre else None,
+            )
 
+    else:
+        assert isinstance(state.streams, torch.Tensor), type(state.streams)
+        streams = [state.streams]
+
+        def rebuild(tensors: List[torch.Tensor]) -> HcState:
+            return HcState(tensors[0], tensors[1] if has_pre else None)
+
+    leaves = streams + [state.pre] if has_pre else streams
     return leaves, has_pre, rebuild
 
 
@@ -142,6 +168,7 @@ class DecoderReplayTail:
         row_step: int,
         max_rows: int,
     ) -> None:
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self._model = model
         self._layer_ids = layer_ids
         self._layers = None
@@ -151,13 +178,15 @@ class DecoderReplayTail:
         self._static_ids_global: dict[torch.dtype, torch.Tensor] = {}
         # Older, smaller sets stay alive for the graphs that write and read them.
         self._bridge_buffers: dict[tuple, List[List[Optional[torch.Tensor]]]] = {}
+        self._logged_uncaptured_break = False
 
     @classmethod
     def maybe_create(cls, model: torch.nn.Module) -> Optional[DecoderReplayTail]:
         max_rows = envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.get()
         if not (
             model.tail_writes_source_kv
-            and is_cuda()
+            # HIP's late-layer DP re-layout is not wired through the tail graphs.
+            and (_is_cuda or (_is_hip and get_parallel().attn_dp_size == 1))
             and max_rows > 0
             # Borrowed graph-pool storage forbids capturing mid-serving.
             and not envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
@@ -192,7 +221,6 @@ class DecoderReplayTail:
         forward_batch: ForwardBatch,
         num_tokens: int,
         tail_in_graph: bool,
-        late_dp_counts: Optional[List[int]],
     ) -> Tuple[bool, Optional[List[int]]]:
         """Whether this step uses a tail graph and, under DP attention, every rank's
         tail rows; also feeds the warm gate."""
@@ -202,6 +230,8 @@ class DecoderReplayTail:
 
         dp = get_parallel().attn_dp_size > 1
         if not (tail is not None or (dp and forward_batch.is_extend_in_batch)):
+            return False, None
+        if forward_batch.dp_spec_prefill_coordination_applied:
             return False, None
         scattered = self._scattered_dp(
             tail,
@@ -230,10 +260,20 @@ class DecoderReplayTail:
                 and self.runner.bucket_rows(tail.positions.shape[0]) is not None,
                 None,
             )
-        dp_rows = scattered[1] if scattered is not None else None
-        if dp_rows is None:
-            dp_rows = self._gathered_dp_rows(late_dp_counts, forward_batch)
-        if dp_rows is None or self.runner.bucket_rows(max(dp_rows)) is None:
+        if scattered is not None:
+            _, dp_rows, can_replay = scattered
+        elif self.moe_a2a_backend.is_none() and forward_batch.is_extend_in_batch:
+            dp_rows = forward_batch.global_late_layer_num_tokens_cpu
+            can_replay = forward_batch.global_late_layer_tail_graph_compatible
+        else:
+            return False, None
+        # A live decode rank has no prefill tail. Fall back on every rank so
+        # that it keeps its rows and the tail collectives still agree.
+        if (
+            not can_replay
+            or dp_rows is None
+            or self.runner.bucket_rows(max(dp_rows)) is None
+        ):
             return False, None
         return True, dp_rows
 
@@ -244,13 +284,13 @@ class DecoderReplayTail:
         tail_in_graph: bool,
         forward_batch: ForwardBatch,
         num_tokens: int,
-    ) -> Optional[Tuple[int, List[int]]]:
+    ) -> Optional[Tuple[int, List[int], bool]]:
         """`scattered_dp_counts` for a MoE routing each rank's own rows. Such a MoE
         lets ranks pick prefill graph or eager independently, so it needs the
         prefill graph disabled."""
         if (
             get_parallel().attn_dp_size == 1
-            or get_moe_a2a_backend().is_none()
+            or self.moe_a2a_backend.is_none()
             or not check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
             or not forward_batch.is_extend_in_batch
             or tail_in_graph
@@ -258,28 +298,10 @@ class DecoderReplayTail:
         ):
             return None
         return scattered_dp_counts(
-            num_tokens, 0 if tail is None else tail.positions.shape[0]
+            num_tokens,
+            0 if tail is None else tail.positions.shape[0],
+            tail is not None or forward_batch.forward_mode.is_idle(),
         )
-
-    @staticmethod
-    def _gathered_dp_rows(
-        late_dp_counts: Optional[List[int]], forward_batch: ForwardBatch
-    ) -> Optional[List[int]]:
-        """Every rank's tail rows for a TP MoE, or None without a uniform layout."""
-        if not get_moe_a2a_backend().is_none() or not forward_batch.is_extend_in_batch:
-            return None
-        # Exchanged before the forward (ForwardBatch.prepare_mlp_sync_batch).
-        if forward_batch.global_late_layer_num_tokens_cpu is not None:
-            return list(forward_batch.global_late_layer_num_tokens_cpu)
-        if late_dp_counts is not None:
-            return late_dp_counts
-        # No re-layout was needed: every rank's tail is its whole extend.
-        early = forward_batch.global_num_tokens_padded_cpu
-        if early is None:
-            early = forward_batch.global_num_tokens_cpu
-        if early is None or len(early) != get_parallel().attn_dp_size:
-            return None
-        return list(early)
 
     def breaks_out_of_prefill_graph(
         self, tail: LateLayerTail, *, num_tokens: int
@@ -307,15 +329,17 @@ class DecoderReplayTail:
         capture_dspark: bool,
         dp_rows: Optional[List[int]] = None,
         out_rows: Optional[int] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
+        may_capture: bool = True,
+    ) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]]:
         """Returns views of graph buffers valid until the next replay, cut to
         ``out_rows`` rows. Under DP every rank replays the bucket of the largest
-        ``dp_rows``."""
+        ``dp_rows``. Returns None when the graph is missing and ``may_capture``
+        is false."""
         if forward_batch.forward_mode.is_idle():
             # An idle DP rank runs the extend's graph, with no rows of its own.
             forward_batch = copy.copy(forward_batch)
             forward_batch.forward_mode = ForwardMode.EXTEND
-        gather = dp_rows is not None and get_moe_a2a_backend().is_none()
+        gather = dp_rows is not None and self.moe_a2a_backend.is_none()
         # Ranks in the DP layout the MoE sees: all of them when it gathers.
         layout = None if dp_rows is None else (len(dp_rows) if gather else 1)
         gather_ids = gather and self._model.late_layer_vl_routing
@@ -371,7 +395,7 @@ class DecoderReplayTail:
             finally:
                 exit_late_layer_dp(batch, saved)
 
-        residual, pre, *aux = self.runner.run(
+        outputs = self.runner.run(
             key=(capture_dspark, has_pre, layout, gather_ids),
             live=live,
             forward_batch=forward_batch,
@@ -390,7 +414,11 @@ class DecoderReplayTail:
                 is forward_batch.global_num_token_non_padded
                 else None
             ),
+            may_capture=may_capture,
         )
+        if outputs is None:
+            return None
+        residual, pre, *aux = outputs
         return residual, pre, aux
 
     def run_idle(
@@ -418,6 +446,18 @@ class DecoderReplayTail:
             out_rows=state.residual.shape[0],
         )
 
+    def _log_uncaptured_break(self, num_rows: int) -> None:
+        if self._logged_uncaptured_break:
+            return
+        self._logged_uncaptured_break = True
+        logger.warning(
+            "%s for %d rows is not captured and some DP rank's prefill graph "
+            "keeps its tail inline this step; running the tail eagerly until a "
+            "step where every rank breaks out (logged once).",
+            self.runner.label,
+            num_rows,
+        )
+
     def _run_layers_eagerly(
         self,
         *,
@@ -435,7 +475,7 @@ class DecoderReplayTail:
             forward_batch.forward_mode = ForwardMode.EXTEND
         tail_batch = copy.copy(forward_batch)
         tail_batch.global_num_token_non_padded_cpu = positions.shape[0]
-        gather = dp_rows is not None and get_moe_a2a_backend().is_none()
+        gather = dp_rows is not None and self.moe_a2a_backend.is_none()
         if input_ids_global is None or gather:
             input_ids_global = input_ids if not gather else None
         saved_dp = None
@@ -551,6 +591,15 @@ class DecoderReplayTail:
 
     @contextmanager
     def _break_context(self, tail_batch: ForwardBatch):
+        if _is_hip:
+            # HIP only: the HIP radix backend's captured fused SWA store reads its
+            # target by address (prepare_decoder_tail_store); point it at the step's
+            # live tail rows, padding rows at the dummy slot.
+            prepare_store = getattr(
+                get_attn_backend(), "prepare_decoder_tail_store", None
+            )
+            if prepare_store is not None:
+                prepare_store(tail_batch.global_num_token_non_padded_cpu)
         outer = get_tc_piecewise_forward_context()
         if outer is not None:
             # Nested in a prefill-graph break: swap only the batch the breaks read.
@@ -591,6 +640,15 @@ class DecoderReplayTail:
         capture_dspark: bool,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
         """The graphs' body; mirrors the model loop past the tail switch."""
+        if _is_hip:
+            return self._layer_stack_hip(
+                state,
+                positions=positions,
+                input_ids=input_ids,
+                input_ids_global=input_ids_global,
+                forward_batch=forward_batch,
+                capture_dspark=capture_dspark,
+            )
         model = self._model
         aux: List[torch.Tensor] = []
         residual_batch.start(forward_batch)
@@ -634,6 +692,59 @@ class DecoderReplayTail:
         state = state.materialized(model.layers[self._layer_ids[-1]].hc_cfg)
         return state.residual, state.pre, aux
 
+    def _layer_stack_hip(
+        self,
+        state: HcState,
+        *,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor,
+        input_ids_global: torch.Tensor,
+        forward_batch: ForwardBatch,
+        capture_dspark: bool,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], List[torch.Tensor]]:
+        """The HIP model loop past the tail switch: the fused mHC boundary keeps a
+        layer's FFN post pending for the next one, never past the last layer."""
+        from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
+        from sglang.srt.models.deepseek_v4_platform_stage import (
+            forward_layer_fused_boundary,
+        )
+
+        model = self._model
+        aux: List[torch.Tensor] = []
+        for i in self._layer_ids:
+            layer = model.layers[i]
+            assert layer.engram is None
+            if capture_dspark and i in model.dspark_layers_to_capture:
+                # The draft head reads the attention input of its target layers.
+                aux.append(mhc_stream_mean(state.residual))
+            ctx = (
+                nullcontext()
+                if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+                else get_global_expert_distribution_recorder().with_current_layer(i)
+            )
+            with ctx:
+                if layer.hc_boundary_fused:
+                    state = forward_layer_fused_boundary(
+                        model,
+                        i,
+                        state,
+                        positions=positions,
+                        input_ids=input_ids,
+                        forward_batch=forward_batch,
+                        input_ids_global=input_ids_global,
+                        capture_dspark=capture_dspark,
+                    )
+                else:
+                    state = layer.forward_hc_pre_from_prev(
+                        positions=positions,
+                        state=state,
+                        input_ids=input_ids,
+                        forward_batch=forward_batch,
+                        input_ids_global=input_ids_global,
+                    )
+        state = state.materialized(model.layers[self._layer_ids[-1]].hc_cfg)
+        return state.residual, state.pre, aux
+
 
 def _unpadded_batch(forward_batch: ForwardBatch) -> ForwardBatch:
     """The batch cut to its live requests and tokens (the graph pads both)."""
@@ -665,7 +776,7 @@ def _enter_eager_tail_in_prefill_graph(
     backend, graph_batch: ForwardBatch, source_kv_layer_id: Optional[int]
 ) -> Tuple[tuple, ForwardBatch]:
     """Switches onto exact-row tail metadata; returns the exit state and the
-    batch the tail runs on (the capture batch while the graph captures)."""
+    batch the tail runs on (the dummy batch during the graph warmup)."""
     forward_batch = _unpadded_batch(backend.prefill_graph_replay_batch or graph_batch)
     held = backend.tail_forward_metadata
     backend.tail_forward_metadata = backend._build_late_layer_tail_metadata(
@@ -693,15 +804,12 @@ def _tail_layers_in_prefill_graph(
     input_ids: torch.Tensor,
     input_ids_global: torch.Tensor,
 ) -> None:
-    # The tail captures its row-bucket graphs on first use.
+    # Its row-bucket graphs capture behind TP-group barriers.
     note_rank_barrier_in_prefill_graph()
     backend = get_attn_backend()
     saved, forward_batch = _enter_eager_tail_in_prefill_graph(
         backend, get_tc_piecewise_forward_context().forward_batch, source_kv_layer_id
     )
-    # Runs between the outer graph's segments, also while it captures, so the
-    # inner breaks must run directly.
-    capture_token = bcg_module._current_capture_var.set(None)
     try:
         tail = backend.forward_metadata.late_layer_tail
         # The graph's rows are padded to its shape; the tail indexes live rows.
@@ -713,8 +821,8 @@ def _tail_layers_in_prefill_graph(
         num_rows = tail.positions.shape[0]
         dp_rows = None
         if dp:
-            # Exchanged before the forward, except while the prefill graphs capture
-            # (every rank together), when it gathers here.
+            # Exchanged before the forward, except on the dummy batches the prefill
+            # graphs warm up on (every rank together), when it gathers here.
             dp_rows = forward_batch.global_late_layer_num_tokens_cpu
             if dp_rows is None:
                 counts = torch.empty(get_parallel().tp_size, dtype=torch.int64)
@@ -745,20 +853,25 @@ def _tail_layers_in_prefill_graph(
         )
         # Capture stream and pool are busy while the prefill graphs capture.
         runner = tail_layers.runner
+        outputs = None
         if (
             not get_flags().dp.capturing_prefill_graph
             and runner.warm
             and tail_layers._can_capture_moe_bound(forward_batch)
             and runner.bucket_rows(max(dp_rows) if dp else num_rows) is not None
         ):
-            residual, pre, aux = tail_layers.run(**kwargs)
-        else:
-            residual, pre, aux = tail_layers._run_layers_eagerly(**kwargs)
+            outputs = tail_layers.run(
+                **kwargs, may_capture=get_flags().dp.every_rank_reaches_rank_barrier
+            )
+            if outputs is None:
+                tail_layers._log_uncaptured_break(num_rows)
+        if outputs is None:
+            outputs = tail_layers._run_layers_eagerly(**kwargs)
+        residual, pre, aux = outputs
         tail_layers._write_bridge(
             bridge_key, block_rows, bridge, outputs=[residual, pre, *aux]
         )
     finally:
-        bcg_module._current_capture_var.reset(capture_token)
         backend.exit_late_layer_tail(saved, forward_batch)
         backend.prefill_graph_replay_batch = None
 

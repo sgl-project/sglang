@@ -24,9 +24,13 @@ from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+    CompressedTensorsConfig,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -36,9 +40,12 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.transformers import maybe_prefix
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import make_pp_layers
 
-from .granitemoe import GraniteMoeMoE, GraniteMoeSharedMLP
+from .granitemoe import (
+    GraniteMoeMoE,
+    GraniteMoeSharedMLP,
+    granitemoe_load_split_experts,
+)
 
 
 def _has_moe(config: GraniteMoeHybridConfig) -> bool:
@@ -72,6 +79,44 @@ def _make_stages(layer, config: GraniteMoeHybridConfig, layer_idx: int):
     )
 
 
+def _init_decoder_ffn(
+    layer: nn.Module,
+    config: GraniteMoeHybridConfig,
+    layer_idx: int,
+    quant_config: QuantizationConfig | None,
+    prefix: str,
+) -> None:
+    layer.block_sparse_moe = None
+    if _has_moe(config):
+        layer.block_sparse_moe = GraniteMoeMoE(
+            num_experts=config.num_local_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            layer_id=layer_idx,
+            quant_config=quant_config,
+            prefix=f"{prefix}.block_sparse_moe",
+            reduce_results=False,
+        )
+
+    layer.shared_mlp = (
+        None
+        if getattr(config, "shared_intermediate_size", 0) == 0
+        else GraniteMoeSharedMLP(
+            config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.shared_mlp",
+            reduce_results=False,
+        )
+    )
+
+    layer.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+    layer.post_attention_layernorm = RMSNorm(
+        config.hidden_size, eps=config.rms_norm_eps
+    )
+    layer.attn_boundary, layer.ffn_boundary = _make_stages(layer, config, layer_idx)
+
+
 class GraniteMoeHybridMambaDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -99,35 +144,7 @@ class GraniteMoeHybridMambaDecoderLayer(nn.Module):
             prefix=f"{prefix}.mixer",
         )
 
-        self.block_sparse_moe = None
-        if _has_moe(config):
-            self.block_sparse_moe = GraniteMoeMoE(
-                num_experts=config.num_local_experts,
-                top_k=config.num_experts_per_tok,
-                hidden_size=config.hidden_size,
-                intermediate_size=config.intermediate_size,
-                layer_id=layer_idx,
-                quant_config=quant_config,
-                prefix=f"{prefix}.block_sparse_moe",
-                reduce_results=False,
-            )
-
-        self.shared_mlp = (
-            None
-            if getattr(config, "shared_intermediate_size", 0) == 0
-            else GraniteMoeSharedMLP(
-                config,
-                quant_config=quant_config,
-                prefix=f"{prefix}.shared_mlp",
-                reduce_results=False,
-            )
-        )
-
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-        self.attn_boundary, self.ffn_boundary = _make_stages(self, config, layer_idx)
+        _init_decoder_ffn(self, config, layer_idx, quant_config, prefix)
 
     def _scale_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states * self.residual_multiplier
@@ -183,7 +200,6 @@ class GraniteMoeHybridAttention(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        self.causal = True
         self.hidden_size = config.hidden_size
         self.attention_bias = config.attention_bias
         self.attention_multiplier = config.attention_multiplier
@@ -290,35 +306,7 @@ class GraniteMoeHybridAttentionDecoderLayer(nn.Module):
             prefix=f"{prefix}.self_attn",
         )
 
-        self.block_sparse_moe = None
-        if _has_moe(config):
-            self.block_sparse_moe = GraniteMoeMoE(
-                num_experts=config.num_local_experts,
-                top_k=config.num_experts_per_tok,
-                hidden_size=config.hidden_size,
-                intermediate_size=config.intermediate_size,
-                layer_id=layer_idx,
-                quant_config=quant_config,
-                prefix=f"{prefix}.block_sparse_moe",
-                reduce_results=False,
-            )
-
-        self.shared_mlp = (
-            None
-            if getattr(config, "shared_intermediate_size", 0) == 0
-            else GraniteMoeSharedMLP(
-                config,
-                quant_config=quant_config,
-                prefix=f"{prefix}.shared_mlp",
-                reduce_results=False,
-            )
-        )
-
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-        self.attn_boundary, self.ffn_boundary = _make_stages(self, config, layer_idx)
+        _init_decoder_ffn(self, config, layer_idx, quant_config, prefix)
 
     def _scale_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states * self.residual_multiplier
@@ -475,10 +463,6 @@ class GraniteMoeHybridForCausalLM(
         "in_proj": ["in_proj"],
         "input_linear": ["input_linear"],
     }
-    embedding_modules = {
-        "embed_tokens": "input_embeddings",
-        "lm_head": "output_embeddings",
-    }
 
     def __init__(
         self,
@@ -617,42 +601,18 @@ class GraniteMoeHybridForCausalLM(
             weight_loader(param, p, name, shard_id=shard_id, expert_id=expert_id)
             loaded_params.add(n)
 
-        def _load_quant_expert(name, loaded_weight):
-            for mapping in expert_params_mapping:
-                param_name, weight_name, expert_id, shard_id = mapping
-
-                if weight_name not in name:
-                    continue
-
-                name_mapped = name.replace(weight_name, param_name)
-
-                # Skip layers on other devices.
-                # if is_pp_missing_parameter(name_mapped, self):
-                #     continue
-
-                param = params_dict[name_mapped]
-                weight_loader = param.weight_loader
-                success = False
-
-                if weight_loader is not None:
-                    success = weight_loader(
-                        param,
-                        loaded_weight,
-                        name_mapped,
-                        shard_id=shard_id,
-                        expert_id=expert_id,
-                        return_success=True,
-                    )
-
-                if success:
-                    return name_mapped
-            return None
+        # llmcompressor checkpoints store one tensor per expert and projection.
+        weights = granitemoe_load_split_experts(
+            weights,
+            expert_params_mapping=expert_params_mapping,
+            params_dict=params_dict,
+        )
 
         for n, p in weights:
             if "A_log" in n:
                 n = n.replace("A_log", "A")
 
-            if self.quant_config is not None and (
+            if isinstance(self.quant_config, CompressedTensorsConfig) and (
                 scale_name := self.quant_config.get_cache_scale(n)
             ):
                 # Loading kv cache quantization scales
@@ -662,9 +622,6 @@ class GraniteMoeHybridForCausalLM(
                 )
                 _load(scale_name, loaded_weight)
                 loaded_params.add(scale_name)
-                continue
-
-            if _load_quant_expert(n, p):
                 continue
 
             # Logic analogous to: https://github.com/vllm-project/vllm/blob/f49e5aff11c986ed4d45202b1716c5d74786efa9/vllm/model_executor/models/granitemoeshared.py#L215

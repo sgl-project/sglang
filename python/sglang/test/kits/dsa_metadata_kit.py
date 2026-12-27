@@ -1,7 +1,9 @@
 """Small real CUDA metadata fixtures; no model runner or model weights required."""
 
+from contextlib import nullcontext
 from dataclasses import fields
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -9,7 +11,7 @@ from sglang.kernels.ops.attention.dsv4.topk import topk_v2_plan_is_written
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 
 BS, NEXT_N, WIDTH, TOPK, POOL = 4, 6, 131072, 2048, 4
@@ -27,16 +29,19 @@ def inputs(lengths, requests):
     )
 
 
-def make_backend(mode, seq, req, *, fusion=True):
+def make_backend(mode, seq, req, *, fusion=True, index_kpool=POOL, drop_wide=False):
     backend = object.__new__(DeepseekSparseAttnBackend)
     backend.device = torch.device("cuda")
     backend.device_sm_major = torch.cuda.get_device_capability()[0]
     backend.num_q_heads = 64
     backend.physical_page_size = 64
+    backend.real_page_span = 64
+    backend.dsa_shards_index_k = False
+    backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
     backend.dsa_index_topk = TOPK
-    backend.dsa_index_kpool = POOL
+    backend.dsa_index_kpool = index_kpool
     backend.speculative_num_draft_tokens = NEXT_N
-    backend.dsa_drop_wide_page_table = False
+    backend.dsa_drop_wide_page_table = drop_wide
     backend.dsa_decode_impl = "fa3"
     backend.dsa_prefill_impl = "fa3"
     backend.enable_auto_select_prefill_impl = False
@@ -50,14 +55,31 @@ def make_backend(mode, seq, req, *, fusion=True):
     backend.req_to_token = torch.arange(
         8 * WIDTH, device="cuda", dtype=torch.int32
     ).view(8, WIDTH)
+    backend.max_kv_len = WIDTH
     backend._arange_buf = torch.arange(
         BS * NEXT_N + 1, device="cuda", dtype=torch.int32
     )
     backend.decode_cuda_graph_metadata = {
-        "page_table": torch.zeros(BS * NEXT_N, WIDTH, device="cuda", dtype=torch.int32),
+        "page_table": (
+            None
+            if drop_wide
+            else torch.zeros(BS * NEXT_N, WIDTH, device="cuda", dtype=torch.int32)
+        ),
+        # The compact table a graph without the wide one fills from req_to_token.
+        "real_page_table": (
+            torch.zeros(BS * NEXT_N, WIDTH // 64, device="cuda", dtype=torch.int32)
+            if drop_wide
+            else None
+        ),
         "cu_seqlens_q": backend._arange_buf,
     }
-    with envs.SGLANG_EXPERIMENTAL_DSA_KPOOL_METADATA_FUSION.override(fusion):
+    # fusion=False builds the ordinary-metadata reference on the same geometry.
+    unsupported = patch(
+        "sglang.srt.layers.attention.dsa.dsa_metadata_manager."
+        "kpool_metadata_fusion_supported",
+        return_value=False,
+    )
+    with nullcontext() if fusion else unsupported:
         backend._init_kpool_metadata_fusion()
     with envs.SGLANG_OPT_USE_TOPK_V2.override(True):
         apply_metadata(backend, mode, seq, req)
@@ -106,8 +128,11 @@ def _topk_v2_plan_lengths(metadata, name):
     return None
 
 
-def assert_metadata_equal(test, actual, expected):
+def assert_metadata_equal(test, actual, expected, *, ignore=()):
     actual_buffers, expected_buffers = tensor_buffers(actual), tensor_buffers(expected)
+    for name in ignore:
+        actual_buffers.pop(name, None)
+        expected_buffers.pop(name, None)
     test.assertEqual(actual_buffers.keys(), expected_buffers.keys())
     for name, value in actual_buffers.items():
         reference = expected_buffers[name]

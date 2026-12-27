@@ -23,11 +23,13 @@ from sglang.srt.layers.quantization.gguf import GGUFConfig
 from sglang.srt.layers.quantization.gptq import (
     CPUGPTQConfig,
     GPTQAscendConfig,
+    GPTQConfig,
     GPTQMarlinConfig,
     GPTQXPUConfig,
 )
 from sglang.srt.layers.quantization.humming import HummingConfig
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4Config
+from sglang.srt.layers.quantization.mistral5_mx import Mistral5MxConfig
 from sglang.srt.layers.quantization.mlx import MlxQuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
@@ -52,6 +54,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_gfx95_supported,
+    is_hip,
     is_mps,
     is_npu,
     is_xpu,
@@ -59,8 +62,11 @@ from sglang.srt.utils import (
 
 _is_gfx95_supported = is_gfx95_supported()
 
+from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
+
 # Base quantization methods
 BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
+    "inkling2": Inkling2QuantConfig,
     "fp8": Fp8Config,
     "mxfp8": Fp8Config,
     "minimax_m3_nvfp4": MiniMaxM3Nvfp4Config,
@@ -89,6 +95,7 @@ BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
     "quark_int4fp8_moe": QuarkInt4Fp8Config,
     "humming": HummingConfig,
     "mxfp_w4a8": Mxfp4W4A8Config,
+    "mistral5_mx": Mistral5MxConfig,
 }
 
 
@@ -124,6 +131,14 @@ if is_cpu():
     BASE_QUANTIZATION_METHODS.update(
         {
             "gptq": CPUGPTQConfig,
+        }
+    )
+
+
+if is_hip():
+    BASE_QUANTIZATION_METHODS.update(
+        {
+            "gptq": GPTQConfig,
         }
     )
 
@@ -171,7 +186,7 @@ def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
         if quantization not in CPU_QUANTIZATION_METHODS:
             raise ValueError(
                 f"Invalid quantization method on CPU: {quantization}. "
-                f"Available methods on CPU: {list(QUANTIZATION_METHODS.keys())}"
+                f"Available methods on CPU: {list(CPU_QUANTIZATION_METHODS.keys())}"
             )
         else:
             return CPU_QUANTIZATION_METHODS[quantization]

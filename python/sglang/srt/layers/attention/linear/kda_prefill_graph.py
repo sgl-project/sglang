@@ -116,7 +116,15 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
         cache_index_dtype: torch.dtype,
         device: torch.device,
         flashinfer_wrapper_cls=None,
+        flashinfer_num_heads: Optional[int] = None,
     ) -> KDAPrefillGraphMetadata:
+        if flashinfer_wrapper_cls is not None and (
+            flashinfer_num_heads is None or flashinfer_num_heads <= 0
+        ):
+            raise ValueError(
+                "FlashInfer KDA prefill graph requires a positive head count, "
+                f"got {flashinfer_num_heads!r}"
+            )
         max_seqs = max(1, min(num_tokens, max_seqs_cap))
         max_chunks = triton.cdiv(num_tokens, KDA_CHUNK_SIZE) + max_seqs
         max_conv_blocks = triton.cdiv(num_tokens, CAUSAL_CONV1D_FWD_BLOCK_M) + max_seqs
@@ -159,6 +167,7 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
                     wrapper_cls=flashinfer_wrapper_cls,
                     num_tokens=num_tokens,
                     max_seqs=max_seqs,
+                    num_heads=flashinfer_num_heads,
                     track=track,
                     device=device,
                 )
@@ -340,7 +349,12 @@ def kda_extend_in_graph(
             num_tokens=meta.num_logical_tokens,
         )
 
-    qkv = causal_conv1d_fn(
+    split_size = (
+        layer.q_dim
+        if meta.flashinfer is not None and layer.q_dim == layer.k_dim == layer.v_dim
+        else 0
+    )
+    conv_output = causal_conv1d_fn(
         mixed_qkv.transpose(0, 1),
         layer.conv_weights,
         layer.bias,
@@ -351,8 +365,15 @@ def kda_extend_in_graph(
         query_start_loc=meta.cu_seqlens,
         seq_lens_cpu=None,
         block_table=meta.conv_block_table,
-    ).transpose(0, 1)
-    q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
+        output_split_size=split_size,
+    )
+    q, k, v = (
+        conv_output.unbind(0)
+        if split_size
+        else conv_output.transpose(0, 1).split(
+            [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
+        )
+    )
     q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
     k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
     v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
@@ -365,7 +386,7 @@ def kda_extend_in_graph(
     if meta.track:
         h_track = torch.empty(
             (meta.max_seqs, *ssm_states.shape[1:]),
-            dtype=torch.float32,
+            dtype=ssm_states.dtype if meta.flashinfer is not None else torch.float32,
             device=ssm_states.device,
         )
     if meta.flashinfer is not None:
@@ -392,7 +413,7 @@ def kda_extend_in_graph(
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             lower_bound=layer.lower_bound,
-            beta_is_raw=gate_was_flat,
+            beta_is_raw=True,
             extend_seq_lens_cpu=None,
             is_spec_decode=False,
             return_intermediate_states=False,

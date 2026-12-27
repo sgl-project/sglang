@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 
@@ -18,14 +18,21 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.codec import (
 logger = logging.getLogger(__name__)
 
 
+def tensor_payload_size(tensors: dict) -> int:
+    return sum(
+        (tensor.numel() * tensor.element_size() + 511) & ~511
+        for value in tensors.values()
+        if value is not None
+        for tensor in (value if isinstance(value, list) else [value])
+        if tensor is not None
+    )
+
+
 @dataclass
 class SlotHandle:
     request_id: str
     offset: int  # byte offset in the pool
     size: int  # allocated size in bytes
-    tensor_views: dict[str, torch.Tensor | list[torch.Tensor]] = field(
-        default_factory=dict
-    )
 
 
 class TransferTensorBuffer:
@@ -117,7 +124,7 @@ class TransferTensorBuffer:
         dst = self._pool[
             handle.offset + byte_offset : handle.offset + byte_offset + nbytes
         ]
-        src_bytes = src_tensor.view(torch.uint8).reshape(-1)
+        src_bytes = src_tensor.reshape(-1).view(torch.uint8)
 
         if stream is not None:
             with torch.get_device_module().stream(stream):

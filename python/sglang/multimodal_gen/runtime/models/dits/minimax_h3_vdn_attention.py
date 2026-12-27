@@ -22,15 +22,17 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_ctx,
     get_ulysses_ctx,
 )
-from sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_h3 import (
+from sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window import (
     HybridWindowAttentionH3Metadata,
     HybridWindowAttentionH3MetadataBuilder,
+)
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _a2a_staging_buffer,
 )
 from sglang.multimodal_gen.runtime.layers.linear import RowParallelLinear
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.usp import _a2a_staging_buffer
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import (
     MiniMaxH3VDNLinearBranch,
@@ -149,12 +151,8 @@ class MiniMaxH3VDNHybridAttention(nn.Module):
             ulysses_active=ulysses_active,
         )
         if attention.bcg_breakpoint and is_in_breakable_cuda_graph():
-            softmax_out, linear_out = _new_hybrid_core_outputs(q, total, ulysses_active)
-            _hybrid_attention_core_bcg(
-                *core_args,
-                softmax_out=softmax_out,
-                linear_out=linear_out,
-                **core_kwargs,
+            softmax_out, linear_out = _hybrid_attention_core_bcg(
+                *core_args, **core_kwargs
             )
         else:
             softmax_out, linear_out = _minimax_h3_hybrid_attention_core_impl(
@@ -305,7 +303,9 @@ def _vdn_window_softmax(
         q_sm, k_sm = _apply_qk_norm(
             q.clone(), k.clone(), attention.q_norm, attention.k_norm, attention.head_dim
         )
-        q_sm, k_sm = _apply_rope_qk(q_sm, k_sm, cos_sin_cache, positions)
+        q_sm, k_sm = _apply_rope_qk(
+            q_sm, k_sm, cos_sin_cache, positions, rotary_emb=attention.rotary_emb
+        )
     return attention._attention_impl.forward_varlen(
         q_sm,
         k_sm,
@@ -365,6 +365,13 @@ def _minimax_h3_hybrid_attention_core_impl(
     max_seqlen: int,
     ulysses_active: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if cu_seqlens_host == ():
+        from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
+            _live_attention_bounds,
+        )
+
+        cu_seqlens_host, max_seqlen = _live_attention_bounds()
+        cu_seqlens = cu_seqlens[: len(cu_seqlens_host)]
     meta = _hybrid_attention_metadata()
     layout = meta.layout
     softmax = functools.partial(
@@ -570,7 +577,7 @@ def _hybrid_attention_metadata() -> HybridWindowAttentionH3Metadata:
 
 
 def _new_hybrid_core_outputs(
-    q: torch.Tensor, total: int, ulysses_active: bool
+    attention, x, q, k, v, softmax_gate, beta, gate_hidden, *, ulysses_active, **kwargs
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The core's softmax and linear outputs, allocated before its graph break."""
     meta = _hybrid_attention_metadata()
@@ -578,29 +585,13 @@ def _new_hybrid_core_outputs(
         return q.new_empty(q.shape), None
     # the single-rank readout covers the video rows only
     layout = meta.layout
-    rows = total if ulysses_active else layout.video_end - layout.video_start
+    rows = x.shape[0] if ulysses_active else layout.video_end - layout.video_start
     return q.new_empty(q.shape), q.new_empty((rows, q.shape[1] * q.shape[2]))
 
 
-@eager_on_graph
-def _hybrid_attention_core_bcg(
-    *args,
-    softmax_out: torch.Tensor,
-    linear_out: torch.Tensor | None,
-    **kwargs,
-) -> None:
-    results = _minimax_h3_hybrid_attention_core_impl(*args, **kwargs)
-    for dst, src in zip((softmax_out, linear_out), results, strict=True):
-        if dst is None and src is None:
-            continue
-        # copy_ would broadcast a mispredicted shape or cast a dtype silently.
-        assert (
-            dst is not None
-            and src is not None
-            and dst.shape == src.shape
-            and dst.dtype == src.dtype
-        ), "VDN-H3 hybrid attention output mispredicted"
-        dst.copy_(src)
+_hybrid_attention_core_bcg = eager_on_graph(
+    _minimax_h3_hybrid_attention_core_impl, output_factory=_new_hybrid_core_outputs
+)
 
 
 def prepare_hybrid_attention_metadata(

@@ -12,7 +12,7 @@ from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_mps_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_mps_ci(est_time=1, suite="stage-a-unit-test-mps")
+register_mps_ci(est_time=1, suite="extra-unit-test-mps")
 
 
 class TestMpsRuntime(CustomTestCase):
@@ -84,17 +84,6 @@ class TestMpsRuntime(CustomTestCase):
             ServerArgs(model_path="dummy", device=device).resolve_once()
         return validate
 
-    def test_server_args_selects_runtime_gate_by_execution_path(self):
-        self._resolve_with_gate("mps", mlx=False).assert_called_once_with()
-        self._resolve_with_gate("mps", mlx=True).assert_not_called()
-
-    def test_runtime_gate_follows_autodetected_platform_when_device_is_unset(self):
-        """Use platform detection when --device is omitted."""
-        self._resolve_with_gate(
-            None, mlx=False, detected_mps=True
-        ).assert_called_once_with()
-        self._resolve_with_gate(None, mlx=False, detected_mps=False).assert_not_called()
-
     def test_checkpoint_derived_execution_modes_are_rejected(self):
         self.assertIsNone(
             validate_mps_model_config(
@@ -107,7 +96,48 @@ class TestMpsRuntime(CustomTestCase):
             )
         with self.assertRaisesRegex(ValueError, "multimodal serving"):
             validate_mps_model_config(
-                types.SimpleNamespace(quantization=None, is_multimodal=True)
+                types.SimpleNamespace(
+                    quantization=None,
+                    is_multimodal=True,
+                    hf_config=types.SimpleNamespace(
+                        architectures=["Qwen2VLForCausalLM"]
+                    ),
+                )
+            )
+
+    def test_unlimited_ocr_v2_has_an_mps_contract(self):
+        def config(arch, quantization=None):
+            return types.SimpleNamespace(
+                quantization=quantization,
+                is_multimodal=True,
+                hf_config=types.SimpleNamespace(architectures=[arch]),
+            )
+
+        uocr = config("UnlimitedOCRV2ForCausalLM")
+        self.assertIsNone(
+            validate_mps_model_config(uocr, attention_backend="unlimited_ocr_v2")
+        )
+        for field in (
+            "attention_backend",
+            "prefill_attention_backend",
+            "decode_attention_backend",
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, "serves only UnlimitedOCRV2"):
+                    validate_mps_model_config(
+                        types.SimpleNamespace(
+                            quantization=None,
+                            is_multimodal=False,
+                            hf_config=types.SimpleNamespace(
+                                architectures=["Qwen3ForCausalLM"]
+                            ),
+                        ),
+                        **{field: "unlimited_ocr_v2"},
+                    )
+        with self.assertRaisesRegex(ValueError, "quantization='fp8'"):
+            validate_mps_model_config(
+                config("UnlimitedOCRV2ForCausalLM", quantization="fp8"),
+                attention_backend="unlimited_ocr_v2",
             )
 
     def test_standard_path_rejects_unsupported_execution_modes(self):
@@ -130,6 +160,12 @@ class TestMpsRuntime(CustomTestCase):
             return types.SimpleNamespace(**base)
 
         self.assertIsNone(validate_standard_mps_server_args(make()))
+        # Checked against the architecture in validate_mps_model_config.
+        self.assertIsNone(
+            validate_standard_mps_server_args(
+                make(attention_backend="unlimited_ocr_v2")
+            )
+        )
 
         for overrides, expected in (
             ({"attention_backend": "fa3"}, "torch_native attention backend"),

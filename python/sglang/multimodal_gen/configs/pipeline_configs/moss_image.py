@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.models.dits.moss_image import MOSSImageDiTConfig
 from sglang.multimodal_gen.configs.models.encoders.qwen3_5 import Qwen3_5EncoderConfig
 from sglang.multimodal_gen.configs.models.vaes.flux import Flux2VAEConfig
@@ -17,7 +18,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
 )
 from sglang.multimodal_gen.configs.sample.moss_image import resolve_uncond_skip_layers
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 
 
 @dataclass
@@ -67,6 +67,10 @@ class MOSSImagePipelineConfig(SpatialImagePipelineConfig):
 
     def prepare_neg_cond_kwargs(self, batch, device, rotary_emb, dtype):
         return {"skip_layers": resolve_uncond_skip_layers(batch.sampling_params)}
+
+    def shard_latents_for_sp(self, batch, latents):
+        # The DiT shards the joint image/text tokens after building full-image RoPE.
+        return latents, False
 
     def post_denoising_loop(self, latents, batch):
         return latents

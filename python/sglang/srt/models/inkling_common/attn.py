@@ -6,9 +6,6 @@ from functools import cache
 import torch
 from torch import nn
 
-from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
-    is_batch_invariant,
-)
 from sglang.kernels.ops.attention.score_mod import (
     relative_bias_score_mod as triton_relative_bias_score_mod,
 )
@@ -20,10 +17,13 @@ from sglang.kernels.ops.memory.row_compact import row_compact_bf16
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.inkling_common.kernels.comm import (
     get_ar_buffer,
@@ -32,7 +32,6 @@ from sglang.srt.models.inkling_common.kernels.comm import (
 )
 from sglang.srt.models.inkling_common.norm import RMSNorm
 from sglang.srt.models.inkling_common.sconv import SconvType, ShortConvolution
-from sglang.srt.models.utils import apply_qk_norm
 from sglang.srt.runtime_context import (
     attention_backends,
     get_exec,
@@ -40,16 +39,20 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
-from sglang.srt.utils import add_prefix, get_current_device_stream_fast
+from sglang.srt.utils import get_current_device_stream_fast
 
 try:
     import cutlass.cute as cute
     from cutlass.cute import Float32
 
+    from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
+        is_batch_invariant,
+    )
     from sglang.kernels.ops.attention.flash_attn.cute.seqlen_info import SeqlenInfoQK
 except Exception as _import_error:
     cute = None
     Float32 = None
+    is_batch_invariant = None
     SeqlenInfoQK = None
     _cute_import_error = _import_error
 else:
@@ -194,9 +197,7 @@ class RelLogitsProj(nn.Module):
         self._prescale_tau = envs.SGLANG_OPT_USE_INKLING_FUSED_LOG_TAU.get()
         # The dispatch keys off the token count, so a row's kernel would follow
         # the batch composition.
-        self._proj_dispatch = (
-            envs.SGLANG_OPT_USE_INKLING_REL_PROJ_DISPATCH.get() and not deterministic
-        )
+        self._proj_dispatch = not deterministic
 
     def _project(self, r: torch.Tensor) -> torch.Tensor:
         """``einsum("thd,de->the", r, proj)`` -- but dispatched: in production
@@ -446,6 +447,7 @@ class InklingAttention(nn.Module):
         )
         from sglang.srt.model_executor.forward_context import (
             get_attn_backend,
+            get_kv_layers,
             get_token_to_kv_pool,
         )
 
@@ -459,8 +461,8 @@ class InklingAttention(nn.Module):
         )
         v_cache, _, _, vw, v_inter = self.v_sconv.verify_fused_ar_inputs(forward_batch)
         pool = get_token_to_kv_pool()
-        k_buf = pool.get_key_buffer(self.layer_id)
-        v_buf = pool.get_value_buffer(self.layer_id)
+        kv = get_kv_layers().read(self.layer_id)
+        k_buf, v_buf = kv.key(), kv.value()
         do_bf16_store = _fused_kv_store_eligible(
             k_buf, v_buf, self.head_dim, torch.bfloat16
         )
@@ -469,7 +471,7 @@ class InklingAttention(nn.Module):
         if get_model().kv_cache_dtype == "mxfp8" and hasattr(
             pool, "get_kv_scale_buffer"
         ):
-            sfk, sfv = pool.get_kv_scale_buffer(self.layer_id)
+            sfk, sfv = kv.kv_scales()
             do_mxfp8_store = (
                 _fused_kv_store_eligible(
                     k_buf, v_buf, self.head_dim, torch.float8_e4m3fn
@@ -516,6 +518,7 @@ class InklingAttention(nn.Module):
             sfv=sfv,
             page_size=getattr(pool, "page_size", 128),
             log_scaling_tau=log_scaling_tau,
+            inter_rows=self.k_sconv.verify_scratch_rows(forward_batch),
         )
         return q, k, v, do_store, q_descale
 
@@ -532,6 +535,7 @@ class InklingAttention(nn.Module):
         )
         from sglang.srt.model_executor.forward_context import (
             get_attn_backend,
+            get_kv_layers,
             get_token_to_kv_pool,
         )
 
@@ -557,8 +561,8 @@ class InklingAttention(nn.Module):
         v_inputs = self.v_sconv.extend_fused_ar_inputs(forward_batch)
         v_cache, vw = v_inputs[0], v_inputs[5]
         pool = get_token_to_kv_pool()
-        k_buf = pool.get_key_buffer(self.layer_id)
-        v_buf = pool.get_value_buffer(self.layer_id)
+        kv = get_kv_layers().read(self.layer_id)
+        k_buf, v_buf = kv.key(), kv.value()
         do_bf16_store = _fused_kv_store_eligible(
             k_buf, v_buf, self.head_dim, torch.bfloat16
         )
@@ -567,7 +571,7 @@ class InklingAttention(nn.Module):
         if get_model().kv_cache_dtype == "mxfp8" and hasattr(
             pool, "get_kv_scale_buffer"
         ):
-            sfk, sfv = pool.get_kv_scale_buffer(self.layer_id)
+            sfk, sfv = kv.kv_scales()
             do_mxfp8_store = (
                 _fused_kv_store_eligible(
                     k_buf, v_buf, self.head_dim, torch.float8_e4m3fn
@@ -649,6 +653,7 @@ class InklingAttention(nn.Module):
         )
         from sglang.srt.model_executor.forward_context import (
             get_attn_backend,
+            get_kv_layers,
             get_token_to_kv_pool,
         )
 
@@ -660,8 +665,8 @@ class InklingAttention(nn.Module):
         k_cache, ci, cm, kw = self.k_sconv.decode_fused_ar_inputs(forward_batch)
         v_cache, _, _, vw = self.v_sconv.decode_fused_ar_inputs(forward_batch)
         pool = get_token_to_kv_pool()
-        k_buf = pool.get_key_buffer(self.layer_id)
-        v_buf = pool.get_value_buffer(self.layer_id)
+        kv = get_kv_layers().read(self.layer_id)
+        k_buf, v_buf = kv.key(), kv.value()
         do_bf16_store = _fused_kv_store_eligible(
             k_buf, v_buf, self.head_dim, torch.bfloat16
         )
@@ -670,7 +675,7 @@ class InklingAttention(nn.Module):
         if get_model().kv_cache_dtype == "mxfp8" and hasattr(
             pool, "get_kv_scale_buffer"
         ):
-            sfk, sfv = pool.get_kv_scale_buffer(self.layer_id)
+            sfk, sfv = kv.kv_scales()
             do_mxfp8_store = (
                 _fused_kv_store_eligible(
                     k_buf, v_buf, self.head_dim, torch.float8_e4m3fn
@@ -766,7 +771,12 @@ class InklingAttention(nn.Module):
             and num_tokens > 0
             and self.head_dim == 128
             and (_prologue_verify or _prologue_decode or _prologue_extend)
-            and envs.SGLANG_OPT_USE_INKLING_FUSED_ATTN_PROLOGUE.get()
+            # Verify window saves are 16-byte stores; the unfused convs write any
+            # layout.
+            and (
+                not _prologue_verify
+                or get_attn_backend().sconv_intermediate_windows_aligned(16)
+            )
         )
         # Fold tau into the prologue's q path (in-kernel, bit-exact vs the
         # external scale; lands BEFORE MXFP8 quantization there).
@@ -890,10 +900,8 @@ class InklingAttention(nn.Module):
             # the main stream before the join reads half-written buffers under
             # load. The bf16 path only touches k/v inside self.attn, past the join.
             #
-            # Block-scaled QK + in-kernel V dequant (FA4 downloads contract):
-            # Q/K/V all quantize to fp8. Q's per-token scales ride q_descale
-            # (backend passes them as sfq); K/V scales ride k/v_descale into
-            # set_kv_buffer, which stores them interleaved as sfk/sfv.
+            # The query carries its scale to FA4. Unless the prologue stored K/V,
+            # the pool quantizes them from BF16 and writes data and scales together.
             if prologue_q_descale is not None:
                 extra_attn_kwargs["q_descale"] = prologue_q_descale
             else:
@@ -902,23 +910,6 @@ class InklingAttention(nn.Module):
                 q_mxfp = to_mxfp8(q.view(num_tokens, self.num_tp_heads, self.head_dim))
                 q = q_mxfp.data.view(num_tokens, -1)
                 extra_attn_kwargs["q_descale"] = q_mxfp.scale.view(torch.float8_e8m0fnu)
-            if (
-                not prologue_did_store
-                and not envs.SGLANG_OPT_INKLING_MXFP8_FUSED_QUANT_STORE.get()
-            ):
-                k_mxfp = to_mxfp8(
-                    k.view(num_tokens, self.num_tp_kv_heads, self.head_dim)
-                )
-                v_mxfp = to_mxfp8(
-                    v.view(num_tokens, self.num_tp_kv_heads, self.head_dim)
-                )
-                k = k_mxfp.data.view(num_tokens, -1)
-                v = v_mxfp.data.view(num_tokens, -1)
-                extra_attn_kwargs["k_descale"] = k_mxfp.scale.view(torch.float8_e8m0fnu)
-                extra_attn_kwargs["v_descale"] = v_mxfp.scale.view(torch.float8_e8m0fnu)
-            # Else either the prologue already filled the MXFP8 KV cache, or K/V
-            # stay bf16 here and the MXFP8 pool's set_kv_buffer quantizes and
-            # stores them in one fused kernel (absent descales signal it).
 
         # The sheared-bias kernel is not batch invariant: its bias tile geometry
         # follows the query count, so the same absolute (q, k) pair accumulates in
@@ -927,6 +918,7 @@ class InklingAttention(nn.Module):
         if (
             envs.SGLANG_OPT_USE_INKLING_SHEARED_BIAS.get()
             and fa4
+            and is_batch_invariant is not None
             and not is_batch_invariant()
         ):
             # FA4 sheared-bias kernel: pass rel_logits directly; the kernel shears

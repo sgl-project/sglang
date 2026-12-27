@@ -10,12 +10,15 @@ use crate::policies::PolicyRegistry;
 use crate::proxy::Proxy;
 use crate::server::inflight::InflightHttp;
 use crate::server::metrics::MetricsRegistry;
+use crate::server::mm_prefetch::MmPrefetcher;
+use crate::server::routes::chat::Preprocessor;
 use crate::state::kv_events::{
     BlockSizeOracle, KvEventIndex, KvIndexMetrics, RadixTreePrefixProvider,
 };
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadRegistry;
 use crate::tokenizer::TokenizerRegistry;
+use crate::workers::control::WorkerControlService;
 use crate::workers::{DecodeGate, WorkerRegistry};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -51,9 +54,10 @@ impl ChatRouting {
 
 pub struct AppContext {
     pub config: Config,
-    pub tokenizers: Arc<TokenizerRegistry>,
+    pub preprocessor: Preprocessor,
     pub proxy: Arc<Proxy>,
     pub registry: Arc<WorkerRegistry>,
+    pub worker_control: Option<Arc<WorkerControlService>>,
     pub policies: Arc<PolicyRegistry>,
     /// Converts static Bucket configuration into request candidate domains.
     pub bucket_selector: Arc<BucketSelector>,
@@ -68,6 +72,7 @@ pub struct AppContext {
     /// responses_total), the chat handler (worker_requests_total), the
     /// active-load registry, policy-specific counters, and PD dispatch.
     pub metrics: Arc<MetricsRegistry>,
+    pub mm_prefetch: Option<Arc<MmPrefetcher>>,
     /// Shared Engine LoadStat table; ingress captures one immutable snapshot per request.
     pub engine_reported_load: Arc<EngineReportedLoadTable>,
     pub prefix_index: Option<Arc<dyn sgl_kv_indexer::PrefixIndex>>,
@@ -129,19 +134,22 @@ impl AppContext {
         // The metrics registry is built after the policy registry, so attach
         // it here for policies that emit their own counters.
         policies.attach_metrics(Arc::clone(&metrics));
+        proxy.attach_metrics(Arc::clone(&metrics));
         let bucket_selector = Arc::new(BucketSelector::new(config.model.bucket_config.clone()));
         let decode_gate = DecodeGate::new(config.proxy.decode_dispatch_limit);
         Self {
+            preprocessor: Preprocessor::new(&config.model, tokenizers, Arc::clone(&metrics)),
             config,
-            tokenizers,
             proxy,
             registry,
+            worker_control: None,
             policies,
             bucket_selector,
             chat_routing: ChatRouting::Legacy,
             router_inflight_load,
             decode_gate,
             metrics,
+            mm_prefetch: None,
             prefix_index: None,
             radix_tree_prefix_provider: None,
             dp_rank_prefix_provider: None,
@@ -204,52 +212,62 @@ impl AppContext {
 
     #[cfg(test)]
     pub fn stub() -> Self {
-        Self {
-            config: Config {
-                server: crate::config::ServerConfig {
-                    host: "x".into(),
-                    port: 0,
-                    ..Default::default()
-                },
-                observability: Default::default(),
-                model: crate::config::ModelConfig {
-                    id: "stub-model".into(),
-                    tokenizer_path: Some("stub".into()),
-                    disable_input_ids_forwarding: false,
-                    tokenizer: Default::default(),
-                    policy: crate::config::PolicyKind::RoundRobin,
-                    decode_policy: Default::default(),
-                    dp_aware: false,
-                    dp_rank_policy: Default::default(),
-                    bucket_config: None,
-                    reorg_buckets: None,
-                    reorg_admission: Default::default(),
-                    circuit_breaker: None,
-                    cache_aware: None,
-                    sticky: None,
-                    affinity: None,
-                    fused: None,
-                    eligibility: None,
-                    sampling_overrides: Default::default(),
-                    default_chat_template_kwargs: Default::default(),
-                },
-                discovery: crate::config::DiscoveryBackend::StaticUrls(
-                    crate::config::StaticUrlsDiscoveryConfig {
-                        urls: vec!["http://placeholder:0".into()],
-                    },
-                ),
-                proxy: crate::config::ProxyConfig::default(),
-                router_inflight_load: crate::config::InflightLoadConfig::default(),
+        let config = Config {
+            server: crate::config::ServerConfig {
+                host: "x".into(),
+                port: 0,
+                ..Default::default()
             },
-            tokenizers: Arc::new(TokenizerRegistry::default()),
+            observability: Default::default(),
+            model: crate::config::ModelConfig {
+                aliases: Vec::new(),
+                id: "stub-model".into(),
+                tokenizer_path: Some("stub".into()),
+                disable_input_ids_forwarding: false,
+                tokenizer: Default::default(),
+                policy: crate::config::PolicyKind::RoundRobin,
+                decode_policy: Default::default(),
+                dp_aware: false,
+                dp_rank_policy: Default::default(),
+                decode_dp_rank_policy: None,
+                bucket_config: None,
+                reorg_buckets: None,
+                reorg_admission: Default::default(),
+                circuit_breaker: None,
+                cache_aware: None,
+                sticky: None,
+                affinity: None,
+                fused: None,
+                eligibility: None,
+                sampling_overrides: Default::default(),
+                default_chat_template_kwargs: Default::default(),
+            },
+            discovery: crate::config::DiscoveryBackend::StaticUrls(
+                crate::config::StaticUrlsDiscoveryConfig {
+                    urls: vec!["http://placeholder:0".into()],
+                },
+            ),
+            proxy: crate::config::ProxyConfig::default(),
+            router_inflight_load: crate::config::InflightLoadConfig::default(),
+        };
+        let metrics = MetricsRegistry::new();
+        Self {
+            preprocessor: Preprocessor::new(
+                &config.model,
+                Arc::new(TokenizerRegistry::default()),
+                Arc::clone(&metrics),
+            ),
+            config,
             proxy: Arc::new(Proxy::new(std::time::Duration::from_secs(60)).expect("stub proxy")),
             registry: Arc::new(WorkerRegistry::default()),
+            worker_control: None,
             policies: Arc::new(PolicyRegistry::default()),
             bucket_selector: Arc::new(BucketSelector::new(None)),
             chat_routing: ChatRouting::Legacy,
             router_inflight_load: RouterInflightLoadRegistry::with_defaults(),
             decode_gate: DecodeGate::new(None),
-            metrics: MetricsRegistry::new(),
+            metrics,
+            mm_prefetch: None,
             prefix_index: None,
             radix_tree_prefix_provider: None,
             dp_rank_prefix_provider: None,

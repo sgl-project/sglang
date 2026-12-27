@@ -18,20 +18,17 @@ processor classes yet. This processor keeps serving unblocked by applying the
 checkpoint's SigLIP2-style image/video patchification directly in SGLang.
 """
 
-import math
 from typing import Any, List, Optional, Union
 
 import numpy as np
 import torch
 from PIL import Image
 
+from sglang.media_input.vision_geometry import resize_to_pixel_budget
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.cosmos3_edge import Cosmos3EdgeForConditionalGeneration
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -51,18 +48,6 @@ DEFAULT_MIN_FRAMES = 4
 DEFAULT_MAX_FRAMES = 768
 
 
-def _round_by_factor(number: float, factor: int) -> int:
-    return round(number / factor) * factor
-
-
-def _ceil_by_factor(number: float, factor: int) -> int:
-    return math.ceil(number / factor) * factor
-
-
-def _floor_by_factor(number: float, factor: int) -> int:
-    return math.floor(number / factor) * factor
-
-
 def _smart_resize(
     height: int,
     width: int,
@@ -80,17 +65,11 @@ def _smart_resize(
             f"{MAX_RATIO}, got {max(height, width) / min(height, width)}"
         )
 
-    h_bar = max(factor, _round_by_factor(height, factor))
-    w_bar = max(factor, _round_by_factor(width, factor))
-    if num_frames * h_bar * w_bar > max_pixels:
-        beta = math.sqrt((num_frames * height * width) / max_pixels)
-        h_bar = max(factor, _floor_by_factor(height / beta, factor))
-        w_bar = max(factor, _floor_by_factor(width / beta, factor))
-    elif num_frames * h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (num_frames * height * width))
-        h_bar = _ceil_by_factor(height * beta, factor)
-        w_bar = _ceil_by_factor(width * beta, factor)
-    return h_bar, w_bar
+    h_bar, w_bar = resize_to_pixel_budget(
+        height, width, factor, min_pixels, max_pixels, num_frames=num_frames
+    )
+    # Keep at least one patch on each axis even under a tight video budget.
+    return max(factor, h_bar), max(factor, w_bar)
 
 
 def _as_pil_image(image: Any) -> Image.Image:
