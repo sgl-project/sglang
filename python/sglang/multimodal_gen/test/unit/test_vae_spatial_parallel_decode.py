@@ -321,7 +321,7 @@ class TestVAESpatialParallelDecode(unittest.TestCase):
         z = torch.randn(1, 1, 1, 2, 2)
 
         with patch(
-            "sglang.multimodal_gen.runtime.models.vaes.common.get_sp_world_size",
+            "sglang.multimodal_gen.runtime.models.vaes.common._decode_parallel_world_size",
             return_value=2,
         ):
             out = vae.decode(z)
