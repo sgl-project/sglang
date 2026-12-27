@@ -815,6 +815,45 @@ def test_ua_padded_request_slots(prefix, ext, pad, local):
     assert torch.equal(y_padded[rows:], torch.zeros_like(y_padded[rows:]))
 
 
+@pytest.mark.skipif(not _is_gfx950(), reason="the UA-Gluon fork is gfx950-only")
+@pytest.mark.parametrize("poison", [float("nan"), float("inf"), float("-inf")])
+def test_ua_global_extend_ignores_stale_rows_past_the_sequence(poison):
+    """Global layers read whole pages of the pool, and a recycled page keeps stale rows past a
+    request's end, possibly non-finite. The last 64-key tile reads them: with those K and V rows
+    poisoned, the gated output, o and LSE are finite and bitwise the clean run's. Last tiles of
+    17 real rows (in the first and the second half of a page), 1, 63 and 64 (a full tile)."""
+    from sglang.kernels.ops.attention import inkling2_ua_hip as ua
+
+    page = ua.PAGE_GLOBAL
+    prefix, ext = (0, 1500, 3000, 600, 300, 0), (17, 565, 1177, 425, 83, 704)
+    (q, _, _, kc, vc, qo, _, _, seq_lens, r, proj_t, gate, sinks,
+     block_table) = _ua_problem(prefix, ext, None)  # fmt: skip
+    stale = torch.zeros(kc.shape[0], dtype=torch.bool, device="cuda")
+    for b, n in enumerate(seq_lens.tolist()):
+        last = block_table[b, (n - 1) // page].item() * page
+        stale[last + (n - 1) % page + 1 : last + page] = True
+    k_poisoned, v_poisoned = kc.clone(), vc.clone()
+    k_poisoned[stale] = poison
+    v_poisoned[stale] = poison
+
+    def run(k_pool, v_pool, write_o):
+        o = torch.empty(q.shape, device="cuda", dtype=torch.float32)
+        lse = torch.empty(q.shape[:2], device="cuda", dtype=torch.float32)
+        y = ua.ua_global_extend(q=q, k_pool=k_pool, v_pool=v_pool, block_table=block_table,
+                                qo_indptr=qo, seq_lens=seq_lens, r=r, proj_t=proj_t, gate=gate,
+                                sinks=sinks, scale=D**-0.5, o=o if write_o else None,
+                                lse=lse if write_o else None)  # fmt: skip
+        return (y, o, lse) if write_o else (y,)
+
+    for write_o in (False, True):
+        clean = run(kc, vc, write_o)
+        poisoned = run(k_poisoned, v_poisoned, write_o)
+        for want, got in zip(clean, poisoned):
+            bad = (~torch.isfinite(got)).flatten(1).any(1).sum().item()
+            assert bad == 0, f"{bad} of {got.shape[0]} tokens not finite"
+            assert torch.equal(got, want)
+
+
 def _ua_backend(**values):
     from types import SimpleNamespace
 

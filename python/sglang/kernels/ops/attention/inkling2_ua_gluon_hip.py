@@ -12,6 +12,8 @@ Changes, all marked "Inkling2":
   (a row per token and head; column c is key key0 + c) by an async copy into LDS one key tile
   ahead. Key tiles beyond the bias extent skip the bias;
 - P is rounded to nearest before the PV dot (AITER truncates);
+- on global layers, V rows of the last key tile past the sequence enter the PV dot as zeros
+  (a recycled page's stale rows);
 - the epilogue writes o * sigmoid(gate) * sigmoid(lse - sink) per token and head, optionally
   the FP32 output and natural-log LSE, and stores only the block's own tokens.
 Everything else is AITER's code.
@@ -1750,6 +1752,7 @@ def attention_loop_standard(
     g_idx,
     REL_E: gl.constexpr,
     j_near,
+    seq_len,
 ):
     """Double-buffered attention loop, safe/masked tile split.
 
@@ -2030,6 +2033,17 @@ def attention_loop_standard(
             skip_wait=True,
             RELAXED=True,
         )
+    # Inkling2: on global layers (the pool's pages) the last tile can reach past the sequence, into
+    # rows of its last page that no token of it wrote: a recycled page's stale rows, possibly NaN
+    # or Inf. The mask zeroes their P, but 0 * NaN is NaN in the PV dot, so their V enters it as
+    # zeros (their K is harmless: the mask selects -inf over its scores). Earlier tiles end before
+    # the sequence does, and local layers' staged pages are zero past it (inkling2_ua_hip).
+    if pgm.cfg.SLIDING_WINDOW == 0:
+        if pgm.tile_end * pgm.cfg.TILE_SIZE > seq_len:
+            key = (pgm.tile_end - 1) * pgm.cfg.TILE_SIZE + gl.arange(
+                0, pgm.cfg.TILE_SIZE, layout=gl.SliceLayout(1, pgm.cfg.v_layout)
+            )
+            v = gl.where((key < seq_len)[:, None], v, 0.0)
     acc = pgm.compute_pv(p, v, acc)
 
     return M, L, acc
@@ -2478,6 +2492,7 @@ def _unified_attention_gluon_kernel(
             pgm, kv_loader, q, M, L, acc, rel_bias_ptr, b_row, b_key0, b_pos, b_ok, b_scale, g_smem,
             True, r_a, wt_ptr, g_base0, g_idx, REL_E,
             gl.maximum((context_len + q_block_local_idx * cfg.BLOCK_Q - REL_E + 1) // TILE_SIZE, 0),
+            seq_len,
         )  # fmt: skip
     else:
         bias_smem = gl.allocate_shared_memory(
@@ -2489,7 +2504,7 @@ def _unified_attention_gluon_kernel(
         )
         M, L, acc = attention_loop_standard(
             pgm, kv_loader, q, M, L, acc, rel_bias_ptr, b_row, b_key0, b_pos, b_ok, b_scale, bias_smem,
-            False, 0, wt_ptr, 0, 0, REL_E, 0,
+            False, 0, wt_ptr, 0, 0, REL_E, 0, seq_len,
         )  # fmt: skip
 
     if NUM_SPLITS > 1:
