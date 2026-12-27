@@ -33,7 +33,7 @@ from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=220, stage="base-c", runner_config="large-8-gpu-amd-mi35x")
+register_amd_ci(est_time=330, stage="base-c", runner_config="large-8-gpu-amd-mi35x")
 
 HIDDEN, WIDTH, SHARD = 4608, 4, 256
 # rows per rank of the layers test: T = 8 * 1126 - 3 = 9005, at least MIN_TOKENS as the SP forward requires
