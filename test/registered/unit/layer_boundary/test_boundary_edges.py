@@ -93,37 +93,6 @@ class TestTheProducersUpdateChoosesTheOrder(CustomTestCase):
             bind_exit(edge)
 
 
-class ProbeRead:
-    bind = None
-    reads_before_dp_gather = False
-    completing_fusions = ()
-    gathering_reads = ()
-    """A read that marks what it reads: the input is the residual plus 100.
-    ``is_plain_norm`` says whether it may stand in for a norm."""
-
-    def __init__(self, is_plain_norm):
-        self.is_plain_norm = is_plain_norm
-        self.reads = 0
-
-    def init_residual(self, hidden_states):
-        return hidden_states
-
-    def read(self, residual, norm, quant_format="", post_residual_addition=None):
-        self.reads += 1
-        return residual + 100, residual
-
-    def update_and_read(
-        self,
-        update,
-        hidden_states,
-        residual,
-        norm,
-        quant_format="",
-        post_residual_addition=None,
-    ):
-        return self.read(update.update(hidden_states, residual), norm)
-
-
 class TestCpPolicyBinding(CustomTestCase):
     def test_bound_cp_return_uses_contract_and_live_group_identity(self):
         from unittest.mock import patch
