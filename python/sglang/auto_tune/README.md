@@ -225,7 +225,6 @@ A champion that won past the cap is only usable if the server's cap is raised to
 Run it inside the container, on the GPUs of a node where no server is running. Before it scans or creates the output directory, both `all_reduce_tuner.py` and `round.py` check the GPU architecture and stop with `NotImplementedError` unless it is `gfx942` or `gfx950`. Four rounds of the 34 sizes above in graph and eager modes, then the summary:
 
 ```bash
-cd /workspace/sglang/python
 python3 -m sglang.auto_tune.all_reduce_tuner \
   --devices 0,1,2,3,4,5,6,7 \
   --qr-quant INT4 \
@@ -237,7 +236,7 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --n-rounds 4 \
   --n-iter 256 \
   --allow-lossy \
-  --output-dir /workspace/tune_2712_tp8_n256_r4
+  --output-dir /workspace/tune_2812_tp8_n256_r4
 ```
 
 ```bash

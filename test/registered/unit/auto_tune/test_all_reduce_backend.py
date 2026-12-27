@@ -786,20 +786,25 @@ class OpenBackendTest(CustomTestCase):
         self.assertEqual((why, opened.name), ("", "fake.Comm"))
         self.assertEqual(opened.check(torch.zeros(4)), None)
 
-    def test_a_blocked_class_is_not_built(self):
+    def test_a_blocked_adapter_is_not_built(self):
         comm = mock.Mock()
-        with mock.patch.dict(
-            backends.OPEN_BLOCKERS, {"fake.Comm": lambda group, device: "no TLX"}
+        with (
+            mock.patch.dict(backends.CLASS_ADAPTER_MAP, {"fake.Comm": "TlxARBackend"}),
+            mock.patch.object(
+                backends.TlxARBackend, "pre_open_blocker", return_value="no TLX"
+            ),
         ):
             opened, why = self.open(("all_reduce",), comm=comm)
         self.assertIsNone(opened)
         self.assertEqual(why, "no TLX")
         comm.assert_not_called()
 
-    def test_tlx_has_a_blocker(self):
-        self.assertIn(
-            "sglang.srt.distributed.device_communicators.tlx_all_reduce.TlxAllReduce",
-            backends.OPEN_BLOCKERS,
+    def test_tlx_uses_tlx_adapter(self):
+        self.assertEqual(
+            backends.CLASS_ADAPTER_MAP.get(
+                "sglang.srt.distributed.device_communicators.tlx_all_reduce.TlxAllReduce"
+            ),
+            "TlxARBackend",
         )
 
     def test_a_class_without_a_capture_context_of_its_own_brings_none(self):

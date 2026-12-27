@@ -129,24 +129,9 @@ CONSTRUCT_PARAM_VAL: Dict[str, Callable[[ProcessGroup, torch.device, str], Any]]
     ),
 }
 
-def _tlx_blocker(group: ProcessGroup, device: torch.device) -> str:
-    """Why ``TlxAllReduce`` cannot run on ``group``, or ``""``. Collective, the same answer on every rank.
-
-    The class does not check this itself; ``maybe_create_tlx_all_reduce`` does it for the server. A Triton that
-    drops the spin loops of its barriers still launches the kernel, but unsynchronized.
-    """
-    from sglang.kernels.ops.communication import tlx
-    from sglang.srt.distributed.device_communicators import tlx_all_reduce
-
-    world_size = dist.get_world_size(group=group)
-    if world_size not in tlx.ONE_STAGE_ALL_REDUCE_WORLD_SIZES:
-        return f"no kernel for {world_size} ranks"
-    return "; ".join(tlx_all_reduce._group_blockers(group, device, _tlx_max_bytes()))
-
-
-# Checks ``open_backend`` runs before building a class that does not refuse an unsupported setup itself, by full name.
-OPEN_BLOCKERS: Dict[str, Callable[[ProcessGroup, torch.device], str]] = {
-    "sglang.srt.distributed.device_communicators.tlx_all_reduce.TlxAllReduce": _tlx_blocker,
+# Class-specific adapter overrides by full name, checked before ``CALLABLE_ADAPTER_MAP``.
+CLASS_ADAPTER_MAP: Dict[str, str] = {
+    "sglang.srt.distributed.device_communicators.tlx_all_reduce.TlxAllReduce": "TlxARBackend",
 }
 
 # Default mapping from callable all-reduce method name to its ``AllReduceBackend`` adapter class.
@@ -224,6 +209,15 @@ class AllReduceBackend(ABC):
     def env(cls, params: ScannedParams) -> Dict[str, str]:
         """Environment variables set while the communicator is imported and constructed."""
         return {}
+
+    @classmethod
+    def pre_open_blocker(cls, group: ProcessGroup, device: torch.device) -> str:
+        """Why this backend cannot be opened on ``group``, or ``""`` when ready to construct.
+
+        Runs before the communicator class is imported or built, for classes that do not
+        refuse an unsupported setup themselves.
+        """
+        return ""
 
     @classmethod
     def unavailable_reason(cls, comm: Any) -> str:
@@ -506,6 +500,35 @@ class LamportARBackend(AllReduceBackend):
         return self.comm.lamport_all_reduce(tensor)
 
 
+class TlxARBackend(AllReduceBackend):
+    """TLX one-stage all-reduce (``TlxAllReduce``): gates construction on Triton spin-loop support."""
+
+    @classmethod
+    def pre_open_blocker(cls, group: ProcessGroup, device: torch.device) -> str:
+        """Why ``TlxAllReduce`` cannot run on ``group``, or ``""``. Collective, the same answer on every rank.
+
+        The class does not check this itself; ``maybe_create_tlx_all_reduce`` does it for the server. A Triton that
+        drops the spin loops of its barriers still launches the kernel, but unsynchronized.
+        """
+        from sglang.kernels.ops.communication import tlx
+        from sglang.srt.distributed.device_communicators import tlx_all_reduce
+
+        world_size = dist.get_world_size(group=group)
+        if world_size not in tlx.ONE_STAGE_ALL_REDUCE_WORLD_SIZES:
+            return f"no kernel for {world_size} ranks"
+        return "; ".join(
+            tlx_all_reduce._group_blockers(group, device, _tlx_max_bytes())
+        )
+
+    def _check(self, tensor: torch.Tensor) -> Optional[str]:
+        if self.comm.should_all_reduce(tensor):
+            return None
+        return _declined(tensor, "should_all_reduce")
+
+    def _reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
+        return self.comm.all_reduce(tensor)
+
+
 def _constructor_parameters(cls: type) -> Dict[str, inspect.Parameter]:
     """Parameters ``cls`` can be called with, including those forwarded through ``**kwargs``."""
     merged: Dict[str, inspect.Parameter] = {}
@@ -576,19 +599,18 @@ def open_backend(
     method = params["method"]
     if not method:
         return None, "no callable method in params"
-    adapter_name = CALLABLE_ADAPTER_MAP.get(method)
+    qualname = params["qualname"]
+    adapter_name = CLASS_ADAPTER_MAP.get(qualname) or CALLABLE_ADAPTER_MAP.get(method)
     if adapter_name is not None:
         adapter_cls: type[AllReduceBackend] = globals()[adapter_name]
     else:
         adapter_cls = AiterOpsFlydsl if params["quant_suffix"] else PlainARBackend
 
-    qualname = params["qualname"]
     backend: Optional[AllReduceBackend] = None
     why = ""
     with _temporary_env(adapter_cls.env(params)):
         try:
-            blocker = OPEN_BLOCKERS.get(qualname)
-            why = blocker(group, device) if blocker is not None else ""
+            why = adapter_cls.pre_open_blocker(group, device)
             if not why:
                 module_name, _, class_name = qualname.rpartition(".")
                 cls = getattr(importlib.import_module(module_name), class_name)
