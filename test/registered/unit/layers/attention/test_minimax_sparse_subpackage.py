@@ -15,6 +15,9 @@ from sglang.srt.layers.attention.minimax_sparse import (
     MiniMaxROCmSparseAttnBackend,
     MiniMaxSparseAttnBackend,
 )
+from sglang.srt.layers.attention.minimax_sparse.hybrid_backend import (
+    MiniMaxHybridAttnBackend,
+)
 from sglang.srt.layers.attention.minimax_sparse_ops import indexer_cp as indexer_cp_mod
 from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
@@ -214,6 +217,25 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
                 backend = self._make_backend(pool_cls, backend_cls)
             self.assertEqual(backend.indexer_cp, "cp-sentinel")
             self.assertEqual(seen[-1], (False, expect_nvfp4))
+
+    def test_device_only_verify_uses_request_table_bound(self):
+        sparse = self._make_backend(MiniMaxM3Nvfp4KVPool, MiniMaxROCmSparseAttnBackend)
+        sparse._linear_verify = True
+        sparse.speculative_num_draft_tokens = 8
+        sparse.needs_cpu_seq_lens = False
+        dense = SimpleNamespace(runner_ids=None, needs_cpu_seq_lens=True)
+        with patch.object(sparse, "skips_unused_dense_metadata", return_value=True):
+            backend = MiniMaxHybridAttnBackend(dense, sparse, sparse.sparse_layer_ids)
+        self.assertFalse(backend.needs_cpu_seq_lens)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY, seq_lens_cpu=None
+        )
+        backend.init_forward_metadata_out_graph(batch)
+        self.assertEqual(sparse._max_seqlen_k, sparse.max_kv_len)
+
+        with patch.object(sparse, "skips_unused_dense_metadata", return_value=False):
+            mixed = MiniMaxHybridAttnBackend(dense, sparse, sparse.sparse_layer_ids)
+        self.assertTrue(mixed.needs_cpu_seq_lens)
 
     def test_linear_verify_funnel_preserves_batch_and_expands_queries(self):
         backend = MiniMaxSparseAttnBackend.__new__(MiniMaxSparseAttnBackend)

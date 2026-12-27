@@ -157,6 +157,8 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
         )
         group.on_destroy(self._amd_index_pool.close)
         self._amd_index_pool.warm_up()
+        # The linear verifier reads accepted lengths from device memory.
+        self.needs_cpu_seq_lens = False
 
     def _init_platform_extensions(self, spec) -> None:
         init_sparse_backend(self, spec)
