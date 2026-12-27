@@ -286,7 +286,7 @@ impl ChatFormatter {
         let segments = prompt
             .encode_segments()
             .context("a DeepSeek prompt is segmented")?;
-        Ok(tokenizer.encode_segments(&segments)?.token_ids().to_vec())
+        Ok(tokenizer.encode_segments(&segments)?.into_token_ids())
     }
 
     /// Resolve effective worker defaults for `request`. Under `mistral_common`,
@@ -371,9 +371,11 @@ impl ChatFormatter {
                 return Ok(ids);
             }
         }
-        let encoder = RouterTokenizer {
-            tokenizer,
-            formatter: self,
+        let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+        let mut ids = match prompt.encode_segments() {
+            Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
+            Some(segments) => tokenizer.encode_segments(&segments)?.into_token_ids(),
+            None => super::adapter::encode(tokenizer, prompt.as_str())?,
         };
         let ids = self
             .processor

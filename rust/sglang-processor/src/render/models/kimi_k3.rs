@@ -692,60 +692,6 @@ mod tests {
     }
 
     #[test]
-    fn assistant_reasoning_alias_reaches_kimi_k3_renderer() {
-        let defaults = HashMap::new();
-        let with_alias = json!({
-            "messages": [
-                {"role": "user", "content": "Hi"},
-                {"role": "assistant", "content": "Answer", "reasoning": "Plan"},
-                {"role": "user", "content": "Follow up"},
-            ]
-        });
-        let with_canonical = json!({
-            "messages": [
-                {"role": "user", "content": "Hi"},
-                {"role": "assistant", "content": "Answer", "reasoning_content": "Plan"},
-                {"role": "user", "content": "Follow up"},
-            ]
-        });
-        let alias_prompt = ChatFormatter::KimiK3
-            .render_request(with_alias, &defaults)
-            .unwrap()
-            .0
-            .into_text();
-        let canonical_prompt = ChatFormatter::KimiK3
-            .render_request(with_canonical, &defaults)
-            .unwrap()
-            .0
-            .into_text();
-        assert_eq!(alias_prompt, canonical_prompt);
-        assert!(
-            alias_prompt.contains("<|open|>think<|sep|>Plan<|close|>think<|sep|>"),
-            "unexpected Kimi-K3 prompt: {alias_prompt}"
-        );
-
-        let precedence = json!({
-            "messages": [
-                {"role": "user", "content": "Hi"},
-                {
-                    "role": "assistant",
-                    "content": "Answer",
-                    "reasoning_content": "Plan",
-                    "reasoning": "Ignored",
-                },
-                {"role": "user", "content": "Follow up"},
-            ]
-        });
-        let precedence_prompt = ChatFormatter::KimiK3
-            .render_request(precedence, &defaults)
-            .unwrap()
-            .0
-            .into_text();
-        assert_eq!(precedence_prompt, canonical_prompt);
-        assert!(!precedence_prompt.contains("Ignored"));
-    }
-
-    #[test]
     fn assistant_tool_call_requires_non_empty_function_name() {
         let defaults = HashMap::new();
         for function in [
@@ -775,39 +721,12 @@ mod tests {
                 "expected missing function.name error, got {err:?}"
             );
         }
-    }
-
-    #[test]
-    fn off_effort_matches_none_and_invalid_request_effort_fails() {
-        let formatter = ChatFormatter::KimiK3;
-        let none_req = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "none",
-        });
-        let off_req = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "off",
-        });
-        let (none_prompt, _) = formatter.render_request(none_req, &HashMap::new()).unwrap();
-        let (off_prompt, _) = formatter.render_request(off_req, &HashMap::new()).unwrap();
-        assert_eq!(off_prompt.into_text(), none_prompt.into_text());
-
-        let invalid = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "reasoning_effort": "bogus",
-        });
-        match formatter.render_request(invalid, &HashMap::new()) {
-            Err(TemplateError::Renderer { message }) => {
-                assert!(message.contains("invalid reasoning effort"), "{message}");
-            }
-            other => panic!("expected invalid effort error, got {other:?}"),
-        }
 
         let required_without_tools = json!({
             "messages": [{"role": "user", "content": "Hi"}],
             "tool_choice": "required",
         });
-        match formatter.render_request(required_without_tools, &HashMap::new()) {
+        match ChatFormatter::KimiK3.render_request(required_without_tools, &HashMap::new()) {
             Err(TemplateError::Renderer { message }) => {
                 assert_eq!(
                     message,

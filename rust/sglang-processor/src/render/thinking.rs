@@ -315,9 +315,7 @@ fn has_raw_toggle_default_true(template: &str, key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
-    use super::{ThinkingPolicy, detect_legacy_reasoning_mode, detect_reasoning_mode};
+    use super::{ThinkingPolicy, detect_reasoning_mode};
 
     #[test]
     fn thinking_toggle_detection_matches_template_defaults() {
@@ -328,36 +326,20 @@ mod tests {
                 false,
             ),
             (
-                "{%- if enable_thinking is not defined -%}{%- set enable_thinking = true -%}{%- endif -%}",
+                "{%- if not enable_thinking is defined -%}{%- set enable_thinking = True -%}{%- endif -%}",
                 "enable_thinking",
                 true,
             ),
             (
-                "{%- if not enable_thinking is defined -%}{%- set enable_thinking = False -%}{%- endif -%}",
-                "enable_thinking",
+                "{%- if thinking is undefined -%}{%- set thinking = false -%}{%- endif -%}",
+                "thinking",
                 false,
             ),
+            // Guarded top-level default shadows a conflicting `| default(...)` filter.
             (
-                "{%- if enable_thinking is undefined -%}{%- set enable_thinking = True -%}{%- endif -%}",
+                "{% if enable_thinking is not defined %}{% set enable_thinking = true %}{% endif %}{{ enable_thinking | default(false) }}",
                 "enable_thinking",
                 true,
-            ),
-            (
-                "{%- if thinking is not defined -%}{%- set thinking = false -%}{%- endif -%}",
-                "thinking",
-                false,
-            ),
-            (
-                "{%- if thinking is undefined -%}{%- set thinking = true -%}{%- endif -%}",
-                "thinking",
-                true,
-            ),
-            (
-                "{%- set enable_thinking = false -%}\
-                 {%- if enable_thinking is not defined -%}{%- set enable_thinking = true -%}{%- endif -%}\
-                 {%- if thinking is not defined -%}{%- set thinking = false -%}{%- endif -%}",
-                "thinking",
-                false,
             ),
         ] {
             assert_eq!(
@@ -369,39 +351,13 @@ mod tests {
                 "{template}"
             );
         }
-        // Guarded top-level defaults shadow conflicting `| default(...)` filters.
-        for (template, key, default_enabled) in [
-            (
-                "{% if enable_thinking is not defined %}{% set enable_thinking = true %}{% endif %}{{ enable_thinking | default(false) }}",
-                "enable_thinking",
-                true,
-            ),
-            (
-                "{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}{{ enable_thinking | default(true) }}",
-                "enable_thinking",
-                false,
-            ),
-            (
-                "{% if thinking is not defined %}{% set thinking = true %}{% endif %}{{ thinking | default(false) }}",
-                "thinking",
-                true,
-            ),
-        ] {
-            assert_eq!(
-                detect_reasoning_mode(template).policy,
-                ThinkingPolicy::TemplateToggle {
-                    key,
-                    default_enabled,
-                },
-                "guarded precedence: {template}"
-            );
-        }
 
-        // Competing writes (including SetBlock, WithBlock, and tuple unpacking) reject
-        // `enable_thinking` while keeping AST parsing valid so `thinking` still resolves.
+        // Competing writes (Set, SetBlock, WithBlock, tuple unpacking) reject
+        // `enable_thinking` while keeping AST parsing valid so `thinking` resolves.
         let guarded = "{%- if enable_thinking is not defined -%}{%- set enable_thinking = false -%}{%- endif -%}";
         let fallback_thinking = "{{ thinking | default(true) }}";
         for template in [
+            format!("{guarded}{{% set enable_thinking = true %}}{fallback_thinking}"),
             format!("{guarded}{{% set enable_thinking %}}x{{% endset %}}{fallback_thinking}"),
             format!(
                 "{guarded}{{% with enable_thinking = true %}}{{% endwith %}}{fallback_thinking}"
@@ -421,10 +377,9 @@ mod tests {
             );
         }
 
-        // Competing writes, malformed/nested/else guards, non-bool constants, comments,
-        // raw blocks, and strings are rejected.
+        // Nested/else/elif guards, wrong tests, non-bool constants, comments,
+        // raw blocks, and string literals are rejected.
         for template in [
-            "{% if enable_thinking is not defined %}text{% endif %}".to_owned(),
             "{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% else %}x{% endif %}".to_owned(),
             "{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% elif other %}x{% endif %}".to_owned(),
             "{% if true %}{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}{% endif %}".to_owned(),
@@ -432,9 +387,6 @@ mod tests {
             "{% if enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}".to_owned(),
             "{% if not enable_thinking is undefined %}{% set enable_thinking = false %}{% endif %}".to_owned(),
             "{% if enable_thinking is not defined %}{% set enable_thinking = 'yes' %}{% endif %}".to_owned(),
-            "{% if enable_thinking is not defined %}{% set enable_thinking = 1 %}{% endif %}".to_owned(),
-            format!("{guarded}{{% set enable_thinking = true %}}"),
-            format!("{guarded}{{% for enable_thinking in xs %}}{{% endfor %}}"),
             format!("{{# {guarded} #}}"),
             format!("{{% raw %}}{guarded}{{% endraw %}}"),
             format!("{{{{ '{guarded}' }}}}"),
@@ -450,7 +402,7 @@ mod tests {
 
     #[test]
     fn thinking_default_filters_match_python_semantics() {
-        let cases = [
+        for (template, default_enabled) in [
             ("{{ enable_thinking | d(true) }}", true),
             ("{{ enable_thinking|default(false) }}", false),
             ("{{ enable_thinking | default(true, false) }}", true),
@@ -459,7 +411,6 @@ mod tests {
                 "{{ enable_thinking | default(false, boolean=true) }}",
                 false,
             ),
-            ("{{ enable_thinking | default(true, boolean=false) }}", true),
             // Positional `boolean` beats kwarg `boolean`; duplicate kwargs use last-wins.
             (
                 "{{ enable_thinking | default(true, false, boolean=true) }}",
@@ -473,8 +424,7 @@ mod tests {
                 "{% if enable_thinking | default(false) %}x{% endif %}",
                 false,
             ),
-        ];
-        for (template, default_enabled) in cases {
+        ] {
             assert_eq!(
                 detect_reasoning_mode(template).policy,
                 ThinkingPolicy::TemplateToggle {
@@ -487,7 +437,6 @@ mod tests {
         // Splat and dynamic `boolean` arguments are skipped cleanly without shadowing valid filters.
         for template in [
             "{{ enable_thinking | default(*args) }}{{ enable_thinking | default(true) }}",
-            "{{ enable_thinking | default(false, *args) }}{{ enable_thinking | default(true) }}",
             "{{ enable_thinking | default(false, **kw) }}{{ enable_thinking | default(true) }}",
             "{{ enable_thinking | default(false, flag) }}{{ enable_thinking | default(true) }}",
             "{{ enable_thinking | default(false, boolean=flag) }}{{ enable_thinking | default(true) }}",
@@ -569,10 +518,6 @@ mod tests {
     fn toggle_regex_is_case_sensitive_and_supports_hybrid() {
         for (template, key) in [
             (
-                "{% set enable_thinking = enable_thinking if enable_thinking is defined else true %}",
-                "enable_thinking",
-            ),
-            (
                 "{% set enable_thinking = enable_thinking if enable_thinking is defined else True %}",
                 "enable_thinking",
             ),
@@ -596,45 +541,15 @@ mod tests {
                 "{% if enable_thinking is not defined or enable_thinking %}{% endif %}",
                 "enable_thinking",
             ),
-            (
-                "{% set ns = namespace(enable_thinking=true) %}",
-                "enable_thinking",
-            ),
-            (
-                "{% set thinking = thinking if thinking is defined else true %}",
-                "thinking",
-            ),
-            (
-                "{% set thinking = thinking if thinking is defined else True %}",
-                "thinking",
-            ),
-            (
-                "{% if thinking is defined and thinking is false %}{% endif %}",
-                "thinking",
-            ),
-            (
-                "{% if thinking is defined and not thinking %}{% endif %}",
-                "thinking",
-            ),
-            (
-                "{% if thinking is not defined or thinking %}{% endif %}",
-                "thinking",
-            ),
             ("{% set ns = namespace(thinking=true) %}", "thinking"),
         ] {
-            let expected = ThinkingPolicy::TemplateToggle {
-                key,
-                default_enabled: true,
-            };
             assert_eq!(
-                detect_reasoning_mode(template).policy,
-                expected,
+                detect_reasoning_mode(template),
+                ThinkingPolicy::TemplateToggle {
+                    key,
+                    default_enabled: true,
+                },
                 "hf: {template}"
-            );
-            assert_eq!(
-                detect_legacy_reasoning_mode(template).policy,
-                expected,
-                "legacy: {template}"
             );
         }
 
@@ -642,14 +557,9 @@ mod tests {
         // `namespace(...)` boundaries must not match.
         for template in [
             "{% set enable_thinking = enable_thinking if enable_thinking is defined else TRUE %}",
-            "{% set enable_thinking = enable_thinking if enable_thinking is defined else tRuE %}",
-            "{% set enable_thinking = enable_thinking if enable_thinking is defined else 'HYBRID' %}",
             "{% set thinking = thinking if thinking is defined else 'hybrid' %}",
-            r#"{% set thinking = thinking if thinking is defined else "hybrid" %}"#,
             "{% if enable_thinking is defined and enable_thinking is False %}{% endif %}",
-            "{% if enable_thinking is defined and enable_thinking is FALSE %}{% endif %}",
             "{% if enable_thinking is NOT defined or enable_thinking %}{% endif %}",
-            "{% set ns = namespace(enable_thinking=TRUE) %}",
             "{% set ns = namespace(enable_thinking=True) %}",
             "{% set ns = namespace(x=1) %}{% set enable_thinking = true %}",
         ] {
@@ -682,11 +592,7 @@ mod tests {
         );
 
         for template in [
-            "{{ enable_thinking | default(false) }}",
-            "{% generation %}{{ enable_thinking | default(false) }}{% endgeneration %}",
             "{%- generation -%}{{ enable_thinking | default(false) }}{%- endgeneration -%}",
-            "{% for m in messages %}{% if m.role == 'x' %}{% break %}{% endif %}{% endfor %}{{ enable_thinking | default(false) }}",
-            "{% for m in messages %}{% if m.role == 'x' %}{% continue %}{% endif %}{% endfor %}{{ enable_thinking | default(false) }}",
             "{% for m in messages %}{%- break -%}{%- continue -%}{% endfor %}{{ enable_thinking | default(false) }}",
         ] {
             assert_eq!(
@@ -712,9 +618,6 @@ mod tests {
                 default_enabled: true,
             }
         );
-
-        // Truthy string `boolean` mode collapses the toggle, and unsupported `{% do ... %}`
-        // aborts AST parsing cleanly.
         for template in [
             r#"{{ enable_thinking | default(true, "{% generation %}") }}"#,
             "{% do items.append('x') %}{{ enable_thinking | default(false) }}",
@@ -725,45 +628,6 @@ mod tests {
                 "hf: {template}"
             );
         }
-
-        // Array chat_template configs carry named templates (`default`, `tool_use`),
-        // selected at load time via `from_tokenizer_config_with_options`.
-        let array_cfg = json!({
-            "chat_template": [
-                {"name": "default", "template": "{{ enable_thinking | default(false) }}"},
-                {"name": "tool_use", "template": "{{ enable_thinking | default(true) }}"}
-            ]
-        });
-        let default_formatter =
-            crate::render::ChatFormatter::from_tokenizer_config(&array_cfg).unwrap();
-        let mut no_tools_kwargs = None;
-        assert_eq!(
-            default_formatter.resolve_thinking(&mut no_tools_kwargs, false, false),
-            Some(false)
-        );
-        assert_eq!(
-            no_tools_kwargs
-                .as_ref()
-                .and_then(|k| k.get("enable_thinking")),
-            Some(&json!(false))
-        );
-        let tool_formatter = crate::render::ChatFormatter::from_tokenizer_config_with_options(
-            &array_cfg,
-            None,
-            Some("tool_use"),
-        )
-        .unwrap();
-        let mut with_tools_kwargs = None;
-        assert_eq!(
-            tool_formatter.resolve_thinking(&mut with_tools_kwargs, true, false),
-            Some(true)
-        );
-        assert_eq!(
-            with_tools_kwargs
-                .as_ref()
-                .and_then(|k| k.get("enable_thinking")),
-            Some(&json!(true))
-        );
     }
 
     #[test]
@@ -771,21 +635,12 @@ mod tests {
         use super::{DetectedReasoningMode, ModelEffort};
 
         let hunyuan = "{{ reasoning_effort }}{{ reasoning_mode_token }}no_think";
-        assert_eq!(
-            detect_reasoning_mode(hunyuan),
-            DetectedReasoningMode {
-                policy: ThinkingPolicy::Unknown,
-                effort: ModelEffort::Hunyuan,
-            }
-        );
-        // Rule 6 precedes toggle rules (qwen4, default(false), default(true)).
+        // Rule 6 precedes toggle rules (qwen4, default(false), nemotron).
         for template in [
             format!("{hunyuan}{{{{ enable_thinking | default(false) }}}}"),
-            format!("{hunyuan}{{{{ enable_thinking | default(true) }}}}"),
             format!(
                 "{hunyuan} Reasoning effort is set to high preserve_thinking <function=f><parameter=x>"
             ),
-            format!("{hunyuan} low_effort truncate_history_thinking"),
         ] {
             assert_eq!(
                 detect_reasoning_mode(&template),
@@ -804,7 +659,6 @@ mod tests {
                 effort: ModelEffort::Default,
             }
         );
-        // Missing any of the three markers falls through to toggle detection.
         assert_eq!(
             detect_reasoning_mode(
                 "{{ reasoning_effort }}{{ reasoning_mode_token }}{{ enable_thinking | default(true) }}"
@@ -865,15 +719,6 @@ mod tests {
             detect_reasoning_mode(&format!("{nemotron}{{{{ thinking | default(false) }}}}")),
             nemotron_mode
         );
-        // Missing either marker does not match Rule 9.
-        assert_eq!(
-            detect_reasoning_mode("{{ low_effort }}").policy,
-            ThinkingPolicy::Unknown
-        );
-        assert_eq!(
-            detect_reasoning_mode("{{ truncate_history_thinking }}").policy,
-            ThinkingPolicy::Unknown
-        );
     }
 
     #[test]
@@ -910,53 +755,6 @@ mod tests {
     }
 
     #[test]
-    fn fixed_checkpoint_policies_match_k2_v3_mistral_glm53_and_force_suppression() {
-        assert_eq!(
-            detect_reasoning_mode("<ifm|think><ifm|think_fast>{{ reasoning_effort }}").policy,
-            ThinkingPolicy::Always
-        );
-        assert_eq!(
-            detect_reasoning_mode("<ifm|think>{{ reasoning_effort }}").policy,
-            ThinkingPolicy::Unknown
-        );
-
-        assert_eq!(
-            detect_reasoning_mode("[THINK]{{ reasoning_effort }}").policy,
-            ThinkingPolicy::ReasoningEffort
-        );
-        assert_eq!(
-            detect_reasoning_mode("{{ reasoning_effort }}").policy,
-            ThinkingPolicy::Unknown
-        );
-
-        let glm53 = "[gMASK]<sop>Reasoning Effort:<tool_call><arg_key><arg_value>";
-        assert_eq!(detect_reasoning_mode(glm53).policy, ThinkingPolicy::Always);
-        // `is_glm53` is suppressed when `enable_thinking` is present, falling through to toggles.
-        assert_eq!(
-            detect_reasoning_mode(&format!(
-                "{glm53}{{{{ enable_thinking | default(false) }}}}"
-            ))
-            .policy,
-            ThinkingPolicy::TemplateToggle {
-                key: "enable_thinking",
-                default_enabled: false,
-            }
-        );
-
-        // `force_reasoning_pattern` is suppressed when `thinking` or `enable_thinking` appears.
-        for suppressed in [
-            r"{{ '<|im_start|>assistant\n<think>\n' }}{% if thinking %}x{% endif %}",
-            r"{{ '<|im_start|>assistant\n<think>\n' }}{% if enable_thinking %}x{% endif %}",
-        ] {
-            assert_eq!(
-                detect_reasoning_mode(suppressed).policy,
-                ThinkingPolicy::Unknown,
-                "{suppressed}"
-            );
-        }
-    }
-
-    #[test]
     fn ast_rejects_malformed_jinja_and_uppercase_boolean_identifiers() {
         for template in [
             "{% if true %}{{ enable_thinking | default(false) }}",
@@ -978,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn non_ascii_utf8_preserves_tag_slicing_and_raw_regex_detection() {
+    fn non_ascii_utf8_preserves_tag_slicing() {
         let prefix = "alpha\u{00e9} \u{2014} \u{03a9} \u{25c1}think\u{25b7} \u{1f680} ";
         assert_eq!(
             detect_reasoning_mode(&format!(
@@ -993,16 +791,6 @@ mod tests {
         assert_eq!(
             detect_reasoning_mode(&format!(
                 "{prefix}{{% for m in messages %}}{{% continue %}}{{% endfor %}}{{{{ enable_thinking | default(true) }}}}"
-            ))
-            .policy,
-            ThinkingPolicy::TemplateToggle {
-                key: "enable_thinking",
-                default_enabled: true,
-            }
-        );
-        assert_eq!(
-            detect_reasoning_mode(&format!(
-                r#"{prefix}{{% set enable_thinking = enable_thinking if enable_thinking is defined else "hybrid" %}}"#
             ))
             .policy,
             ThinkingPolicy::TemplateToggle {

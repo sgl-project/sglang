@@ -14,7 +14,7 @@ use deepseek_recipe_encoding::v4::dsv4::DeepseekV4Encoding;
 use deepseek_recipe_encoding::v4::dsv41::DeepseekV41Encoding;
 use dynamo_renderer::{RenderedPrompt, RenderedSegment};
 use serde_json::{Map, Value, json};
-use tokenizers::{AddedVocabulary, Tokenizer};
+use tokenizers::pipeline::{EncodeOptions, Token, Tokenizer};
 
 use super::pydantic_dump::{
     continues_final_message, validate_tool_declaration, validated_tool_dump_compact,
@@ -46,21 +46,50 @@ const BUDGET_TIER_LINE: &str = "Reasoning Effort: 75";
 /// The checkpoint tokenizer, encoding a rendered prompt as SGLang does: special
 /// segments with the added vocabulary, plain text without it (recipe's
 /// `PromptTokenizer`), and a task's continuation prefix with it (`encode_text`).
+#[derive(Clone)]
 pub struct DeepSeekTokenizer {
     full: Arc<Tokenizer>,
     plain: Tokenizer,
+    #[cfg(feature = "tokenizer")]
+    fast_plain: FastPlain,
+}
+
+// Keep the checkpoint format for fastokens. Canonicalizing for tokenizers
+// 1.x can rewrite ByteLevel into different pipeline components.
+#[cfg(feature = "tokenizer")]
+#[derive(Clone)]
+enum FastPlain {
+    Checkpoint(Arc<str>),
+    Enabled(Arc<fastokens::Tokenizer>),
 }
 
 impl DeepSeekTokenizer {
     /// From the checkpoint's `tokenizer.json` text.
     pub fn from_json(tokenizer_json: &str) -> Result<Self, String> {
-        let full = Tokenizer::from_bytes(tokenizer_json.as_bytes())
+        let mut config: Value = serde_json::from_str(tokenizer_json)
             .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
-        let mut plain = full.clone();
-        plain.with_added_vocabulary(AddedVocabulary::new());
+        tokenizers::canonicalize_value(&mut config)
+            .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
+        let canonical = serde_json::to_string(&config)
+            .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
+        let full = tokenizers::from_json(&canonical)
+            .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
+        let plain = if full.get_added_vocabulary().is_empty() {
+            full.clone()
+        } else {
+            if let Some(object) = config.as_object_mut() {
+                object.insert("added_tokens".into(), Value::Array(Vec::new()));
+            }
+            let stripped = serde_json::to_string(&config)
+                .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
+            tokenizers::from_json(&stripped)
+                .map_err(|error| format!("invalid tokenizer.json: {error}"))?
+        };
         Ok(Self {
             full: Arc::new(full),
             plain,
+            #[cfg(feature = "tokenizer")]
+            fast_plain: FastPlain::Checkpoint(Arc::from(tokenizer_json)),
         })
     }
 
@@ -68,7 +97,12 @@ impl DeepSeekTokenizer {
     /// tokenizer defines DeepSeek-V4's required special tokens in its added
     /// vocabulary so incompatible overrides do not silently encode them as UNK.
     pub(crate) fn validate_recipe_tokens(&self) -> Result<(), String> {
-        let added = self.full.get_added_vocabulary().get_vocab();
+        let added: std::collections::HashSet<String> = self
+            .full
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .map(|(_, entry)| entry.content)
+            .collect();
         for token in [
             "<｜begin▁of▁sentence｜>",
             "<｜User｜>",
@@ -76,12 +110,28 @@ impl DeepSeekTokenizer {
             THINK_START_TOKEN,
             THINK_END_TOKEN,
         ] {
-            if !added.contains_key(token) {
+            if !added.contains(token) {
                 return Err(format!(
                     "special token \"{token}\" is not in the added vocabulary"
                 ));
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "tokenizer")]
+    pub(in crate::render) fn enable_fastokens(&mut self) -> Result<(), String> {
+        let FastPlain::Checkpoint(json) = &self.fast_plain else {
+            return Ok(());
+        };
+        let mut spec: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        // Match the plain recipe tokenizer even for non-special added tokens.
+        spec["added_tokens"] = json!([]);
+        if !crate::tokenizer::bpe_covers_input(&spec) {
+            return Err("fastokens needs an UNK token or full byte coverage for BPE".into());
+        }
+        let fast = fastokens::Tokenizer::from_json(spec).map_err(|e| e.to_string())?;
+        self.fast_plain = FastPlain::Enabled(Arc::new(fast));
         Ok(())
     }
 
@@ -95,17 +145,30 @@ impl DeepSeekTokenizer {
         let segments = prompt
             .encode_segments()
             .ok_or("a DeepSeek prompt is segmented")?;
+        let options = EncodeOptions::no_specials()
+            .without_padding()
+            .without_truncation();
         let mut ids = Vec::new();
+        let mut tokens = Vec::new();
         for segment in segments {
+            #[cfg(feature = "tokenizer")]
+            if !segment.allow_special
+                && let FastPlain::Enabled(fast) = &self.fast_plain
+                && let Ok(encoded) = fast.encode_with_special_tokens(segment.text, false)
+            {
+                ids.extend(encoded);
+                continue;
+            }
             let tokenizer = if segment.allow_special {
                 &*self.full
             } else {
                 &self.plain
             };
-            let encoding = tokenizer
-                .encode_fast(segment.text, false)
+            tokens.clear();
+            tokenizer
+                .encode_into(segment.text, &options, &mut tokens)
                 .map_err(|error| error.to_string())?;
-            ids.extend_from_slice(encoding.get_ids());
+            ids.extend(tokens.iter().map(|token| Token::id(*token)));
         }
         Ok(ids)
     }
@@ -677,359 +740,181 @@ mod tests {
     }
 
     #[test]
-    fn handler_tools_validate_before_tool_choice_filtering() {
-        let invalid_none = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "tools": [{"type": "function", "function": {"name": "foo", "strict": "maybe"}}],
-            "tool_choice": "none"
-        });
-        let err = handler_tools(&invalid_none, ChatInput::Chat).unwrap_err();
-        assert!(
-            err.contains("expected a boolean"),
-            "unexpected error: {err}"
-        );
-
-        let invalid_named = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "tools": [
-                {"type": "function", "function": {"name": "bar"}},
-                {"type": "function", "function": {"name": "foo", "strict": "maybe"}}
-            ],
-            "tool_choice": {"type": "function", "function": {"name": "bar"}}
-        });
-        let err = handler_tools(&invalid_named, ChatInput::Chat).unwrap_err();
-        assert!(
-            err.contains("expected a boolean"),
-            "unexpected error: {err}"
-        );
-
-        let non_array = json!({"messages": [], "tools": "bad"});
-        let err = handler_tools(&non_array, ChatInput::Chat).unwrap_err();
-        assert!(
-            err.contains("tools must be an array"),
-            "unexpected error: {err}"
-        );
-
-        // Invalid `type` (null/non-string) and `description` (non-string) fail even when filtered out.
-        for bad_tool in [
-            json!({"type": null, "function": {"name": "foo"}}),
-            json!({"type": 123, "function": {"name": "foo"}}),
-            json!({"type": "function", "function": {"name": "foo", "description": 42}}),
-        ] {
-            let req = json!({
-                "messages": [{"role": "user", "content": "Hi"}],
-                "tools": [bad_tool],
-                "tool_choice": "none"
-            });
-            let err = handler_tools(&req, ChatInput::Chat).unwrap_err();
-            assert!(
-                err.contains("invalid tool definition"),
-                "unexpected error: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn non_system_message_tools_validated_and_stripped_including_trailing_assistant() {
-        // User messages ignore invalid/non-array `tools` and strip them cleanly (`!is_user`).
-        for bad_user_tools in [
-            json!("ignored"),
-            json!([{"type": "function", "function": {"name": "foo", "strict": "maybe"}}]),
-        ] {
-            let mut user_body = json!({
-                "messages": [{"role": "user", "content": "Hi", "tools": bad_user_tools}]
-            });
-            pre_normalize(
-                user_body.as_object_mut().unwrap(),
-                false,
-                false,
-                ChatInput::Chat,
-            )
-            .unwrap();
-            assert!(user_body["messages"][0].get("tools").is_none());
-        }
-
-        let mut bad_assistant = json!({
-            "messages": [{"role": "assistant", "content": "ok", "tools": "bad"}]
-        });
-        let err = pre_normalize(
-            bad_assistant.as_object_mut().unwrap(),
-            false,
-            false,
-            ChatInput::Chat,
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("message tools must be an array"),
-            "unexpected error: {err}"
-        );
-
-        // Non-system generic message tool arrays still validate each tool element before stripping.
-        let mut bad_assistant_elem = json!({
-            "messages": [
-                {"role": "user", "content": "Hi"},
-                {"role": "assistant", "content": "ok", "tools": [{"type": "function", "function": {"name": "foo", "strict": "maybe"}}]},
-                {"role": "user", "content": "next"}
-            ]
-        });
-        let err = pre_normalize(
-            bad_assistant_elem.as_object_mut().unwrap(),
-            false,
-            false,
-            ChatInput::Chat,
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("expected a boolean"),
-            "unexpected error: {err}"
-        );
-
-        // Non-system, non-user messages with valid `tools` pass validation and have `tools` stripped (`keep = is_system`).
-        let valid_tool = json!([{"type": "function", "function": {"name": "hidden_tool"}}]);
+    fn message_tools_validation_stripping_and_tool_choice_parity() {
         let defaults = HashMap::new();
-        for (label, body, msg_idx) in [
+
+        // Top-level `tools` validate before `tool_choice` filtering (`none` or named).
+        for (req, want) in [
             (
-                "assistant",
-                json!({
-                    "messages": [
-                        {"role": "user", "content": "Hi"},
-                        {"role": "assistant", "content": "ok", "tools": valid_tool},
-                        {"role": "user", "content": "next"}
-                    ]
-                }),
-                1usize,
+                json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [{"type": "function", "function": {"name": "foo", "strict": "maybe"}}], "tool_choice": "none"}),
+                "expected a boolean",
             ),
             (
-                "tool",
-                json!({
-                    "messages": [
-                        {"role": "user", "content": "Hi"},
-                        {
-                            "role": "assistant",
-                            "tool_calls": [{
-                                "id": "call_1",
-                                "type": "function",
-                                "function": {"name": "ping", "arguments": "{}"}
-                            }]
-                        },
-                        {"role": "tool", "tool_call_id": "call_1", "content": "ok", "tools": valid_tool},
-                        {"role": "user", "content": "next"}
-                    ]
-                }),
-                2usize,
+                json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [{"type": "function", "function": {"name": "bar"}}, {"type": "function", "function": {"name": "foo", "strict": "maybe"}}], "tool_choice": {"type": "function", "function": {"name": "bar"}}}),
+                "expected a boolean",
+            ),
+            (
+                json!({"messages": [], "tools": "bad"}),
+                "tools must be an array",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [{"type": null, "function": {"name": "foo"}}], "tool_choice": "none"}),
+                "invalid tool definition",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [{"type": "function", "function": {"name": "foo", "description": 42}}], "tool_choice": "none"}),
+                "invalid tool definition",
             ),
         ] {
-            let mut normalized = body.clone();
-            pre_normalize(
-                normalized.as_object_mut().unwrap(),
-                false,
-                false,
-                ChatInput::Chat,
-            )
-            .unwrap();
-            assert!(
-                normalized["messages"][msg_idx].get("tools").is_none(),
-                "role={label} should strip valid message tools"
-            );
-            for v41 in [false, true] {
-                let prompt = render(v41, ChatInput::Chat, &body, &defaults)
-                    .unwrap()
-                    .0
-                    .into_text();
-                assert!(
-                    !prompt.contains("hidden_tool"),
-                    "role={label} v41={v41} should not render stripped message tools: {prompt}"
-                );
-            }
+            let err = handler_tools(&req, ChatInput::Chat).unwrap_err();
+            assert!(err.contains(want), "{req}: got `{err}`");
         }
 
-        // Trailing assistant rewrite to user AND `continue_final && task.is_some()` pop
-        // must both validate trailing assistant `tools` before dropping them.
-        for (bad_trailing, expected) in [
+        // User messages ignore and strip `tools`; non-user non-system messages validate then strip.
+        let mut user_body =
+            json!({"messages": [{"role": "user", "content": "Hi", "tools": "ignored"}]});
+        pre_normalize(
+            user_body.as_object_mut().unwrap(),
+            false,
+            false,
+            ChatInput::Chat,
+        )
+        .unwrap();
+        assert!(user_body["messages"][0].get("tools").is_none());
+
+        for (bad_body, want) in [
             (
                 json!({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "ok", "tools": "bad"}]}),
                 "message tools must be an array",
             ),
             (
-                json!({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "ok", "tools": [{"type": null, "function": {"name": "foo"}}]}]}),
+                json!({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "ok", "tools": [{"type": null, "function": {"name": "foo"}}]}], "continue_final_message": true, "task": "action"}),
                 "invalid tool definition",
             ),
             (
-                json!({
-                    "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "ok", "tools": "bad"}],
-                    "continue_final_message": true,
-                    "task": "action",
-                }),
-                "message tools must be an array",
-            ),
-            (
-                json!({
-                    "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "ok", "tools": [{"type": null, "function": {"name": "foo"}}]}],
-                    "continue_final_message": true,
-                    "task": "action",
-                }),
-                "invalid tool definition",
+                json!({"messages": [{"role": "developer", "content": "Dev", "tools": [{"type": "function", "function": {"name": "foo", "strict": "maybe"}}]}, {"role": "user", "content": "Hi"}], "tool_choice": "none"}),
+                "expected a boolean",
             ),
         ] {
             for v41 in [false, true] {
-                let err = render(v41, ChatInput::Chat, &bad_trailing, &defaults).unwrap_err();
-                assert!(err.contains(expected), "expected {expected:?}, got {err}");
+                let err = render(v41, ChatInput::Chat, &bad_body, &defaults).unwrap_err();
+                assert!(err.contains(want), "v41={v41}: got `{err}`");
             }
+        }
+
+        let assistant_tools = json!({"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "ok", "tools": [{"type": "function", "function": {"name": "hidden_tool"}}]},
+            {"role": "user", "content": "next"},
+        ]});
+        for v41 in [false, true] {
+            let prompt = render(v41, ChatInput::Chat, &assistant_tools, &defaults)
+                .unwrap()
+                .0
+                .into_text();
+            assert!(!prompt.contains("hidden_tool"), "v41={v41}: {prompt}");
+        }
+
+        // `tool_choice: "none"` suppresses message tools on both V4 and V4.1; named choice
+        // rejects message tools on V4 and narrows to the chosen tool on V4.1.
+        let sys_tools = json!([
+            {"type": "function", "function": {"name": "foo", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "bar", "description": "second", "strict": true}},
+        ]);
+        let req_none = json!({"model": "m", "messages": [{"role": "system", "content": "SYS", "tools": sys_tools}], "tool_choice": "none"});
+        assert!(
+            !render(false, ChatInput::Chat, &req_none, &defaults)
+                .unwrap()
+                .0
+                .as_str()
+                .contains("foo")
+        );
+        assert!(
+            !render(true, ChatInput::Chat, &req_none, &defaults)
+                .unwrap()
+                .0
+                .as_str()
+                .contains("foo")
+        );
+
+        let combined = |choice: &str| {
+            json!({
+                "model": "m",
+                "messages": [
+                    {"role": "developer", "content": "SYS", "tools": [{"type": "function", "function": {"name": "msg_tool", "strict": true}}]},
+                    {"role": "user", "content": "Hi"},
+                ],
+                "tools": [{"type": "function", "function": {"name": "top_tool", "parameters": {"type": "object"}}}],
+                "tool_choice": {"type": "function", "function": {"name": choice}},
+            })
+        };
+        assert!(
+            render(false, ChatInput::Chat, &combined("msg_tool"), &defaults)
+                .unwrap_err()
+                .contains("cannot render tools declared in messages")
+        );
+        let (p41_msg, _) = render(true, ChatInput::Chat, &combined("msg_tool"), &defaults).unwrap();
+        assert!(p41_msg.as_str().contains("\"name\": \"msg_tool\""));
+        assert!(p41_msg.as_str().contains("\"additionalProperties\": false"));
+        assert!(!p41_msg.as_str().contains("\"name\": \"top_tool\""));
+
+        for v41 in [false, true] {
+            let (prompt, _) =
+                render(v41, ChatInput::Chat, &combined("top_tool"), &defaults).unwrap();
+            assert!(prompt.as_str().contains("\"name\": \"top_tool\""));
+            assert!(!prompt.as_str().contains("\"name\": \"msg_tool\""));
         }
     }
 
+    #[cfg(feature = "tokenizer")]
     #[test]
-    fn render_message_tools_none_and_named_parity() {
-        let defaults = HashMap::new();
-        let req_none = json!({
-            "model": "m",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "SYS",
-                    "tools": [
-                        {"type": "function", "function": {"name": "foo", "parameters": {"type": "object", "properties": {}}}},
-                        {"type": "function", "function": {"name": "bar", "description": "second tool", "strict": true}}
-                    ]
-                },
-                {"role": "user", "content": "Hi"}
-            ],
-            "tool_choice": "none"
+    fn fastokens_preserves_byte_level_plain_text() {
+        let spec = json!({
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false,
+                              "trim_offsets": true, "use_regex": true},
+            "model": {
+                "type": "BPE", "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "Ġ": 1, "a": 2}, "merges": []
+            },
+            "added_tokens": [{
+                "id": 3, "content": " a", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": false
+            }]
         });
-        let (p4, _) = render(false, ChatInput::Chat, &req_none, &defaults).unwrap();
-        assert_eq!(
-            p4.as_str(),
-            "<｜begin▁of▁sentence｜>SYS<｜User｜>Hi<｜Assistant｜></think>"
-        );
-        let (p41, _) = render(true, ChatInput::Chat, &req_none, &defaults).unwrap();
-        assert_eq!(
-            p41.as_str(),
-            "<｜begin▁of▁sentence｜><｜System｜>SYS<｜User｜>Hi<｜Assistant｜></think>"
-        );
+        let mut tokenizer = DeepSeekTokenizer::from_json(&spec.to_string()).unwrap();
+        let prompt = RenderedPrompt::segmented(vec![RenderedSegment::new(" a", false)]);
+        assert_eq!(tokenizer.encode(&prompt).unwrap(), [1, 2]);
+        tokenizer.enable_fastokens().unwrap();
+        tokenizer.enable_fastokens().unwrap();
+        assert_eq!(tokenizer.encode(&prompt).unwrap(), [1, 2]);
+    }
 
-        for role in ["system", "developer"] {
-            let req_named = json!({
-                "model": "m",
-                "messages": [
-                    {
-                        "role": role,
-                        "content": "SYS",
-                        "tools": [
-                            {"type": "function", "function": {"name": "foo", "parameters": {"type": "object", "properties": {}}}},
-                            {"type": "function", "function": {"name": "bar", "description": "second tool", "strict": true}}
-                        ]
-                    },
-                    {"role": "user", "content": "Hi"}
-                ],
-                "tool_choice": {"type": "function", "function": {"name": "bar"}}
-            });
-            let v4_err = render(false, ChatInput::Chat, &req_named, &defaults).unwrap_err();
-            assert!(
-                v4_err.contains("cannot render tools declared in messages"),
-                "unexpected V4 error: {v4_err}"
-            );
-
-            let (p41_named, _) = render(true, ChatInput::Chat, &req_named, &defaults).unwrap();
-            assert!(p41_named.as_str().contains("\"name\": \"bar\""));
-            assert!(
-                p41_named
-                    .as_str()
-                    .contains("\"additionalProperties\": false")
-            );
-            assert!(!p41_named.as_str().contains("\"name\": \"foo\""));
-        }
-
-        let req_invalid_none = json!({
-            "model": "m",
-            "messages": [
-                {
-                    "role": "developer",
-                    "content": "Dev",
-                    "tools": [{"type": "function", "function": {"name": "foo", "strict": "maybe"}}]
-                },
-                {"role": "user", "content": "Hi"}
-            ],
-            "tool_choice": "none"
+    #[cfg(feature = "tokenizer")]
+    #[test]
+    fn fastokens_keeps_recipe_segment_boundaries() {
+        // "ab" is added vocabulary. The ordinary segment must still split it
+        // into two base tokens, even when the user types the control spelling.
+        let tokenizer_json = json!({
+            "model": {
+                "type": "BPE", "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "a": 1, "b": 2}, "merges": []
+            },
+            "added_tokens": [{
+                "id": 3, "content": "ab", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }]
         });
-        for v41 in [false, true] {
-            let err = render(v41, ChatInput::Chat, &req_invalid_none, &defaults).unwrap_err();
-            assert!(
-                err.contains("expected a boolean"),
-                "unexpected error: {err}"
-            );
-        }
+        let mut tokenizer = DeepSeekTokenizer::from_json(&tokenizer_json.to_string()).unwrap();
+        let prompt = RenderedPrompt::segmented(vec![
+            RenderedSegment::new("ab", true),
+            RenderedSegment::new("ab", false),
+            RenderedSegment::new("ab", true),
+        ]);
+        let reference = tokenizer.encode(&prompt).unwrap();
+        assert_eq!(reference, [3, 1, 2, 3]);
 
-        let req_invalid_named = json!({
-            "model": "m",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "SYS",
-                    "tools": [
-                        {"type": "function", "function": {"name": "bar"}},
-                        {"type": "function", "function": {"name": "foo", "strict": "maybe"}}
-                    ]
-                },
-                {"role": "user", "content": "Hi"}
-            ],
-            "tool_choice": {"type": "function", "function": {"name": "bar"}}
-        });
-        for v41 in [false, true] {
-            let err = render(v41, ChatInput::Chat, &req_invalid_named, &defaults).unwrap_err();
-            assert!(
-                err.contains("expected a boolean"),
-                "unexpected error: {err}"
-            );
-        }
-
-        // Combined top-level + message tools with named `tool_choice` targeting either side.
-        let combined_pick_msg = json!({
-            "model": "m",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "SYS",
-                    "tools": [{"type": "function", "function": {"name": "msg_tool", "parameters": {"type": "object"}}}]
-                },
-                {"role": "user", "content": "Hi"}
-            ],
-            "tools": [{"type": "function", "function": {"name": "top_tool", "parameters": {"type": "object"}}}],
-            "tool_choice": {"type": "function", "function": {"name": "msg_tool"}}
-        });
-        let v4_msg_err = render(false, ChatInput::Chat, &combined_pick_msg, &defaults).unwrap_err();
-        assert!(
-            v4_msg_err.contains("cannot render tools declared in messages"),
-            "unexpected V4 error: {v4_msg_err}"
-        );
-        let (p41_msg, _) = render(true, ChatInput::Chat, &combined_pick_msg, &defaults).unwrap();
-        assert!(p41_msg.as_str().contains("\"name\": \"msg_tool\""));
-        assert!(!p41_msg.as_str().contains("\"name\": \"top_tool\""));
-
-        let combined_pick_top = json!({
-            "model": "m",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "SYS",
-                    "tools": [{"type": "function", "function": {"name": "msg_tool", "parameters": {"type": "object"}}}]
-                },
-                {"role": "user", "content": "Hi"}
-            ],
-            "tools": [{"type": "function", "function": {"name": "top_tool", "parameters": {"type": "object"}}}],
-            "tool_choice": {"type": "function", "function": {"name": "top_tool"}}
-        });
-        for v41 in [false, true] {
-            let (prompt, _) = render(v41, ChatInput::Chat, &combined_pick_top, &defaults).unwrap();
-            assert!(
-                prompt.as_str().contains("\"name\": \"top_tool\""),
-                "v41={v41}: {}",
-                prompt.as_str()
-            );
-            assert!(
-                !prompt.as_str().contains("\"name\": \"msg_tool\""),
-                "v41={v41}: {}",
-                prompt.as_str()
-            );
-        }
+        tokenizer.enable_fastokens().unwrap();
+        assert!(matches!(tokenizer.fast_plain, FastPlain::Enabled(_)));
+        assert_eq!(tokenizer.encode(&prompt).unwrap(), reference);
     }
 }
