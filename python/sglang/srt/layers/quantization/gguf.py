@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import warnings
+from functools import partial
 from typing import TYPE_CHECKING, Any, List, Optional
 
 import gguf
@@ -238,6 +239,130 @@ def fused_mul_mat_gguf(
     return y
 
 
+def _padded_ggml_moe_a8(inputs, weight, *args, extra_columns, extra_bytes, mmq=None):
+    # MMQ reads a full K tile, including packed scales. Pad each weight row
+    # and its corresponding activation columns only for the affected projection.
+    return (mmq or ggml_moe_a8)(
+        torch.nn.functional.pad(inputs, (0, extra_columns)),
+        torch.nn.functional.pad(weight, (0, extra_bytes)),
+        *args,
+    )
+
+
+_GGUF_MMQ_INT32_MAX = 2**31 - 1
+
+
+def _legacy_chunked_ggml_moe_a8(
+    inputs,
+    weight,
+    sorted_ids,
+    expert_ids,
+    num_padded,
+    quant_type,
+    row,
+    top_k,
+    tokens,
+    *,
+    rows_per_call,
+    extra_columns,
+    extra_bytes,
+):
+    # Older wheels address experts with a signed 32-bit byte offset. Repack
+    # slices of the output rows so each launch can reach every expert.
+    if not rows_per_call:
+        raise ValueError(
+            "GGUF MMQ needs a kernel with 64-bit expert offsets for this row width"
+        )
+    if extra_columns:
+        inputs = torch.nn.functional.pad(inputs, (0, extra_columns))
+
+    def project(rows):
+        packed = (
+            torch.nn.functional.pad(rows, (0, extra_bytes))
+            if extra_bytes
+            else rows.clone(memory_format=torch.contiguous_format)
+        )
+        return ggml_moe_a8(
+            inputs,
+            packed,
+            sorted_ids,
+            expert_ids,
+            num_padded,
+            quant_type,
+            rows.size(1),
+            top_k,
+            tokens,
+        )
+
+    if row <= rows_per_call:
+        return project(weight)
+    return torch.cat(
+        [project(rows) for rows in weight.split(rows_per_call, dim=1)], dim=1
+    )
+
+
+def _select_gguf_mmq(weight: torch.Tensor, quant_type: int):
+    # The MMQ loader reads WARP_SIZE_GGUF / QI weight blocks per K tile.
+    if quant_type in (WeightType.Q2_K, WeightType.Q3_K):
+        tile_width = 512
+    elif quant_type in (WeightType.Q8_0, WeightType.Q8_1):
+        tile_width = 128
+    else:
+        tile_width = 256
+    block_width, block_bytes = gguf.GGML_QUANT_SIZES[quant_type]
+    blocks, remainder = divmod(weight.size(-1), block_bytes)
+    if remainder:
+        raise ValueError(
+            f"Packed weight rows must contain whole {WeightType(quant_type).name} blocks"
+        )
+    blocks_per_tile = tile_width // block_width
+    pad_blocks = -blocks % blocks_per_tile
+    extra_columns = pad_blocks * block_width
+    extra_bytes = pad_blocks * block_bytes
+    row_bytes = weight.size(-1) + extra_bytes
+    # Padding compacts the uint8 weights; otherwise MMQ sees the original byte stride.
+    expert_stride = weight.size(1) * row_bytes if pad_blocks else weight.stride(0)
+    max_stride = _GGUF_MMQ_INT32_MAX // max(1, weight.size(0) - 1)
+    mmq = None
+    if expert_stride > max_stride:
+        # Probe the loaded binary: an older wheel can have the same package version.
+        try:
+            mmq = torch.ops.sgl_kernel.ggml_moe_a8.wide_expert_offsets
+        except AttributeError:
+            return partial(
+                _legacy_chunked_ggml_moe_a8,
+                rows_per_call=max_stride // row_bytes,
+                extra_columns=extra_columns,
+                extra_bytes=extra_bytes,
+            )
+    if pad_blocks:
+        return partial(
+            _padded_ggml_moe_a8,
+            extra_columns=extra_columns,
+            extra_bytes=extra_bytes,
+            mmq=mmq,
+        )
+    return mmq
+
+
+def _empty_gguf_moe(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    return torch.zeros_like(x)
+
+
+def select_gguf_moe(
+    w1: torch.Tensor, w2: torch.Tensor, qweight_type: int, qweight_type2: int
+):
+    """Choose the local expert implementation once the packed widths are known."""
+    if w2.size(-1) == 0:
+        return _empty_gguf_moe
+    if qweight_type in MMQ_QUANT_TYPES and qweight_type2 in MMQ_QUANT_TYPES:
+        mmq_up = _select_gguf_mmq(w1, qweight_type)
+        mmq_down = _select_gguf_mmq(w2, qweight_type2)
+        if mmq_up or mmq_down:
+            return partial(_fused_moe_gguf, mmq_up=mmq_up, mmq_down=mmq_down)
+    return _fused_moe_gguf
+
+
 def fused_moe_gguf(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -248,6 +373,34 @@ def fused_moe_gguf(
     qweight_type2: int,
     activation: str,
     is_gated: bool = True,
+) -> torch.Tensor:
+    """Apply to arbitrary packed weights. Loaded layers cache this selection."""
+    return select_gguf_moe(w1, w2, qweight_type, qweight_type2)(
+        x,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        qweight_type,
+        qweight_type2,
+        activation,
+        is_gated,
+    )
+
+
+def _fused_moe_gguf(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    qweight_type: int,
+    qweight_type2: int,
+    activation: str,
+    is_gated: bool = True,
+    *,
+    mmq_up=None,
+    mmq_down=None,
 ) -> torch.Tensor:
     def relu2(x: torch.Tensor) -> torch.Tensor:
         return torch.relu(x).square()
@@ -293,8 +446,9 @@ def fused_moe_gguf(
         top_k = topk_ids.shape[1]
         BLOCK_SIZE = ggml_moe_get_block_size(qweight_type)
 
+        # Alignment reads flat IDs. Preserve logical order for strided route tensors.
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-            topk_ids, BLOCK_SIZE, E, pad_expert_ids=_is_cuda
+            topk_ids.contiguous(), BLOCK_SIZE, E, pad_expert_ids=_is_cuda
         )
         if _is_musa and not native_musa:
             # Released MMQ kernels inspect a slack block before their bound check.
@@ -302,7 +456,7 @@ def fused_moe_gguf(
                 torch.arange(expert_ids.numel(), device=expert_ids.device) * BLOCK_SIZE
             )
             expert_ids.masked_fill_(block_starts >= num_tokens_post_padded, -1)
-        out = ggml_moe_a8(
+        out = (mmq_up or ggml_moe_a8)(
             x,
             w1,
             sorted_token_ids,
@@ -314,7 +468,7 @@ def fused_moe_gguf(
             num_tokens,
         )
         out = act(out, routed=True)
-        out = ggml_moe_a8(
+        out = (mmq_down or ggml_moe_a8)(
             out,
             w2,
             sorted_token_ids,
@@ -561,6 +715,7 @@ class GGUFMoEMethod(FusedMoEMethodBase):
 
     def __init__(self, quant_config: GGUFConfig):
         self.quant_config = quant_config
+        self._run_experts = fused_moe_gguf
 
     def create_weights(
         self,
@@ -624,6 +779,19 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w2_qweight_type, extra_weight_attrs)
         layer.register_parameter("w2_qweight_type", w2_qweight_type)
 
+    def process_weights_after_loading(self, layer: torch.nn.Module):
+        layer.materialize_gguf_weights()
+        if isinstance(layer.w13_qweight, UninitializedParameter) or isinstance(
+            layer.w2_qweight, UninitializedParameter
+        ):
+            return
+        self._run_experts = select_gguf_moe(
+            layer.w13_qweight,
+            layer.w2_qweight,
+            layer.w13_qweight_type.weight_type,
+            layer.w2_qweight_type.weight_type,
+        )
+
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
@@ -646,7 +814,7 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         moe_runner_config = self.moe_runner_config
 
         topk_weights, topk_ids, _ = topk_output
-        output = fused_moe_gguf(
+        output = self._run_experts(
             x=x,
             w1=layer.w13_qweight,
             w2=layer.w2_qweight,

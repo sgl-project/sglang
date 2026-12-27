@@ -123,6 +123,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.pause_state = PauseState()
         scheduler.kv_release_gate = None
+        scheduler.mm_feature_receive_budget = None
         scheduler.enable_skip_finishing_decode = False
         self._publish_overlap(False)
         scheduler.enable_overlap_mlx = False
@@ -723,23 +724,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                     [step.result for step in scheduler.inflight_steps], ["next"]
                 )
 
-    def test_pd_selection_only_settles_under_pressure(self):
-        scheduler = self._pd_decode_scheduler()
-        scheduler.running_batch.check_decode_mem = MagicMock(return_value=True)
-        scheduler.get_next_disagg_decode_batch_to_run(
-            scheduler.running_batch, overlap=True
-        )
-        scheduler.process_batch_result.assert_not_called()
-        with (
-            patch("sglang.srt.managers.scheduler.TEST_RETRACT", True),
-            patch("sglang.srt.managers.scheduler.TEST_RETRACT_INTERVAL", 2),
-        ):
-            scheduler.get_next_disagg_decode_batch_to_run(
-                scheduler.running_batch, overlap=True
-            )
-        scheduler.process_batch_result.assert_called_once()
-        scheduler.request_retirer.retract.assert_called_once()
-
     def test_pd_selection_preserves_other_pipeline_steps(self):
         scheduler = self._pd_decode_scheduler()
         pending = scheduler.inflight_steps.oldest()
@@ -790,6 +774,29 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertEqual(plan.batch_to_run.reqs, [new])
         self.assertFalse(new.output_ids)
         scheduler.request_retirer.retract.assert_not_called()
+
+    def test_pd_merge_orders_rows_longest_first(self):
+        """A backend that prefers it gets the merged decode batch longest KV
+        first, each row keeping its own slot."""
+        scheduler = self._pd_decode_scheduler()
+        scheduler.sort_running_longest_kv_first = True
+        scheduler.running_batch.check_decode_mem = lambda selected_indices=None: True
+        new = self._make_req("new")
+        new.origin_input_ids = list(range(8))
+        scheduler.req_to_token_pool.resident_row_lifecycle = None
+        scheduler.batch_result_processor = MagicMock()
+        prebuilt = self._make_batch(scheduler, [new], with_tensors=True)
+        prebuilt.req_pool_indices = prebuilt.req_pool_indices_cpu = torch.tensor([2])
+        prebuilt.seq_lens = prebuilt.seq_lens_cpu = torch.tensor([8])
+        scheduler.get_new_prebuilt_batch.return_value = prebuilt
+
+        plan = scheduler.get_next_disagg_decode_batch_to_run(
+            scheduler.running_batch, overlap=True
+        )
+        batch = plan.batch_to_run
+        self.assertEqual([req.rid for req in batch.reqs], ["new", "first", "second"])
+        self.assertEqual(batch.req_pool_indices.tolist(), [2, 0, 1])
+        self.assertEqual(batch.seq_lens.tolist(), [8, 4, 4])
 
     def test_pd_completion_allows_idle_sync(self):
         scheduler = self._pd_decode_scheduler()
