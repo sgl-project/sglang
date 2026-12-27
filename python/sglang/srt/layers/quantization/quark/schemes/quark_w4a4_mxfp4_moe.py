@@ -159,10 +159,13 @@ _W4A16_EXPERTS_GFX942_MAX_ROWS = 64
 # its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.
 _W4A16_W13_ROWS = "gate rows first"
 # The rows gfx942 gives moe.w4a16_experts_gemm_gfx942: above moe.w4a16_experts_gfx942's,
-# to a call's limit. Measured on MI300X, 65 to 32768 rows: faster than triton_kernels.
+# to a call's limit. Run eagerly on MI300X, 65 to 32768 rows, they beat triton_kernels.
 _W4A16_EXPERTS_GEMM_GFX942_ROWS = range(
     _W4A16_EXPERTS_GFX942_MAX_ROWS + 1, (1 << 18) + 1
 )
+# The fewest of those rows a call captured into a CUDA graph gives them. Measured on
+# MI300X: replayed from its graph, a smaller batch can be faster in triton_kernels.
+_W4A16_EXPERTS_GEMM_GFX942_CAPTURED_MIN_ROWS = 1536
 
 # gfx942 (MI300X / MI325X) tile overrides for the two W4A16 grouped GEMMs, keyed by
 # (num_experts, hidden_size, per-rank intermediate_size) and then by a token bucket.
@@ -1596,7 +1599,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         if gemm is not None:
             logger.info_once(
                 "Quark MXFP4 W4A16 on gfx942: the two products of batches of "
-                f"{rows[0]} rows or more run in moe.w4a16_experts_gemm_gfx942."
+                f"{rows[0]} rows or more run in moe.w4a16_experts_gemm_gfx942, of "
+                f"{_W4A16_EXPERTS_GEMM_GFX942_CAPTURED_MIN_ROWS} rows or more when "
+                "the call is captured into a CUDA graph."
             )
         return gemm
 
@@ -1655,6 +1660,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         if (
             self._w4a16_experts_gemm is not None
             and num_tokens in _W4A16_EXPERTS_GEMM_GFX942_ROWS
+            and (
+                num_tokens >= _W4A16_EXPERTS_GEMM_GFX942_CAPTURED_MIN_ROWS
+                or not torch.cuda.is_current_stream_capturing()
+            )
             and top_k == self.moe_runner_config.top_k
             and x.dtype == torch.bfloat16
         ):

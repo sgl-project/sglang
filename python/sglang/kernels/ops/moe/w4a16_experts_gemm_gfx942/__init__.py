@@ -59,7 +59,7 @@ W_TILES = 4  # tiles of 16 weight rows a wave
 TAB0 = 8
 GROUP_WORDS = 4
 # The fewest rows of a call: one more than moe.w4a16_experts_gfx942 takes.
-# Measured on MI300X, 65 to 32768 rows: 1.05x to 2.5x faster than tuned triton_kernels.
+# Eagerly on MI300X, 65 to 32768 rows: 1.05x to 2.5x faster than tuned triton_kernels.
 MIN_ROWS = 65
 # The most rows of a call: the launches reach x and act by 32-bit byte offsets.
 MAX_ROWS = 1 << 18

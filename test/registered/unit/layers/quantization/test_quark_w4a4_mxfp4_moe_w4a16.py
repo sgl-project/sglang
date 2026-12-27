@@ -402,6 +402,35 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                         bit_for_bit=True,
                     )
 
+    def test_a_captured_batch_takes_the_gemm_kernels_from_their_captured_floor(self):
+        # Replayed from a CUDA graph a call spends no time in triton_kernels' Python,
+        # so a capture leaves it the batches it can then be faster at: the same bits.
+        scheme, layer = self._covered()
+        floor = quark_w4a4_mxfp4_moe._W4A16_EXPERTS_GEMM_GFX942_CAPTURED_MIN_ROWS
+        below, at = self._batch(floor - 1), self._batch(floor)
+        eager_below = _run(scheme, layer, **below)
+        eager_at = _run(scheme, layer, **at)
+        # Compiles triton_kernels' kernels of the batch before a capture launches them.
+        self.assert_matches_triton_kernels(
+            scheme=scheme,
+            layer=layer,
+            batch=below,
+            from_kernel=eager_below,
+            bit_for_bit=True,
+        )
+
+        with self._gemm_calls() as gemm, self._gemm_down_calls() as down:
+            for batch, eager, calls in ((below, eager_below, 0), (at, eager_at, 1)):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = _run(scheme, layer, **batch)
+                with self.subTest(rows=len(eager)):
+                    self.assertEqual((gemm.call_count, down.call_count), (calls, calls))
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    same = captured.view(torch.int16) == eager.view(torch.int16)
+                    self.assertTrue(bool(same.all()))
+
     def test_activations_that_are_not_finite_give_the_gemm_kernels_the_same_bits(self):
         # Infinities, a NaN, sums that overflow and products under the normal range:
         # a NaN leaves either path in the same pattern, whatever went in.
