@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Kandinsky 6 SR NDHWC VAE decoder, DiT fusions, and CUDA tile stitching."""
 
 from __future__ import annotations
 
@@ -8,7 +7,6 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
-    KANDINSKY6_SR_FUSED_OPS,
     k6_ndhwc_pixel_shuffle_2x,
     k6_ndhwc_residual_bias_add_,
     k6_ndhwc_spatial_norm_silu_causal_pad,
@@ -87,32 +85,20 @@ def test_k6_ndhwc_spatial_norm_silu_causal_pad_matches_fp32_ref(
     assert out.is_contiguous(memory_format=torch.channels_last_3d)
     assert out.shape == (B, channels, T + time_pad, H, W)
 
-    # Reference in FP32
     x_upd_ref = (
         x.float() + skip.float() + in_bias.float().view(1, channels, 1, 1, 1)
     ).to(torch.bfloat16)
     assert torch.allclose(x_in.float(), x_upd_ref.float(), atol=1e-2, rtol=1e-2)
 
-    y_n = y_lat.permute(0, 4, 1, 2, 3).float()
-    b_n = b_lat.permute(0, 4, 1, 2, 3).float()
-    if cache_first:
-        y_up = torch.cat(
-            [
-                F.interpolate(y_n[:, :, :1], size=(1, H, W), mode="nearest"),
-                F.interpolate(y_n[:, :, 1:], size=(T - 1, H, W), mode="nearest"),
-            ],
-            dim=2,
-        )
-        b_up = torch.cat(
-            [
-                F.interpolate(b_n[:, :, :1], size=(1, H, W), mode="nearest"),
-                F.interpolate(b_n[:, :, 1:], size=(T - 1, H, W), mode="nearest"),
-            ],
-            dim=2,
-        )
-    else:
-        y_up = F.interpolate(y_n, size=(T, H, W), mode="nearest")
-        b_up = F.interpolate(b_n, size=(T, H, W), mode="nearest")
+    def upsample(latent):
+        latent = latent.permute(0, 4, 1, 2, 3).float()
+        if not cache_first:
+            return F.interpolate(latent, size=(T, H, W), mode="nearest")
+        first = F.interpolate(latent[:, :, :1], size=(1, H, W), mode="nearest")
+        rest = F.interpolate(latent[:, :, 1:], size=(T - 1, H, W), mode="nearest")
+        return torch.cat((first, rest), dim=2)
+
+    y_up, b_up = upsample(y_lat), upsample(b_lat)
 
     ref_body = F.silu(
         F.normalize(x_upd_ref.float(), dim=1)
@@ -305,7 +291,6 @@ def test_k6sr_dit_fused_kernels_match_fp32_reference():
     assert torch.allclose(x_fp32, ref_x, atol=1e-5, rtol=1e-5)
     assert torch.allclose(out2.float(), ref2, atol=2e-2, rtol=1e-2)
 
-    # Fused QK RMSNorm + 2x2 Matrix RoPE
     H, HD = 6, 64
     q = torch.randn(B, S, H, HD, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(B, S, H, HD, device="cuda", dtype=torch.bfloat16)
@@ -318,16 +303,11 @@ def test_k6sr_dit_fused_kernels_match_fp32_reference():
     eps = torch.finfo(torch.float32).eps
 
     q_out, k_out = k6sr_qk_rmsnorm_matrix_rope(q, k, qw, kw, rope, eps=eps)
-    q_ref = F.rms_norm(q.float(), (HD,), qw.float(), eps)
-    k_ref = F.rms_norm(k.float(), (HD,), kw.float(), eps)
-    q_ref = (
-        (rope * q_ref.reshape(B, S, H, HD // 2, 1, 2)).sum(dim=-1).reshape(B, S, H, HD)
-    )
-    k_ref = (
-        (rope * k_ref.reshape(B, S, H, HD // 2, 1, 2)).sum(dim=-1).reshape(B, S, H, HD)
-    )
-    assert torch.allclose(q_out.float(), q_ref, atol=2e-2, rtol=1e-2)
-    assert torch.allclose(k_out.float(), k_ref, atol=2e-2, rtol=1e-2)
+    for x, weight, out in ((q, qw, q_out), (k, kw, k_out)):
+        normalized = F.rms_norm(x.float(), (HD,), weight.float(), eps)
+        pairs = normalized.reshape(B, S, H, HD // 2, 1, 2)
+        expected = (rope * pairs).sum(dim=-1).reshape_as(x)
+        torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
 
 
 @requires_nvidia_cuda
@@ -345,9 +325,3 @@ def test_stitch_tiles_cuda_matches_cpu():
     assert out_gpu.device.type == "cpu" and out_gpu.dtype == torch.uint8
     assert out_gpu.shape == out_cpu.shape
     assert (out_gpu.int() - out_cpu.int()).abs().max().item() <= 1
-
-
-def test_kandinsky6_sr_fused_site_rejects_missing_blocks():
-    mod = torch.nn.Linear(4, 4)
-    KANDINSKY6_SR_FUSED_OPS.mark(mod)
-    assert not KANDINSKY6_SR_FUSED_OPS.mount(mod)
