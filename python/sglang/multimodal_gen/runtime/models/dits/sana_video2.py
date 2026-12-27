@@ -54,24 +54,20 @@ from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 try:
     from sgl_kernel import rmsnorm as _sgl_rmsnorm
-except Exception:
+except (ImportError, OSError, RuntimeError):
     _sgl_rmsnorm = None
 
 try:
     from sglang.kernels.ops.diffusion import (
         fused_norm_scale_shift as _fused_norm_scale_shift,
     )
-except Exception:
+except (ImportError, OSError, RuntimeError):
     _fused_norm_scale_shift = None
 
 
 def _apply_rope(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
     rotated = torch.view_as_complex(x.to(torch.float64).unflatten(-1, (-1, 2)))
     return torch.view_as_real(rotated * freqs).flatten(-2).type_as(x)
-
-
-def _is_plain_rmsnorm(module: nn.Module) -> bool:
-    return isinstance(module, _RMSNorm) and getattr(module, "scale_factor", 1.0) == 1.0
 
 
 def _is_pow2(n: int) -> bool:
@@ -154,8 +150,8 @@ class GatedLinearAttention(nn.Module):
 
     def forward(self, x, rotary_emb=None, shard=None, *, use_fused=False, cos_sin=None):
         batch, tokens, channels = x.shape
-        q_is_norm = _is_plain_rmsnorm(self.q_norm)
-        k_is_norm = _is_plain_rmsnorm(self.k_norm)
+        q_is_norm = isinstance(self.q_norm, _RMSNorm)
+        k_is_norm = isinstance(self.k_norm, _RMSNorm)
         if (
             use_fused
             and x.is_cuda
@@ -259,8 +255,8 @@ class GatedSoftmaxAttention(nn.Module):
 
     def forward(self, x, rotary_emb=None, shard=None, *, use_fused=False, cos_sin=None):
         batch, tokens, channels = x.shape
-        q_is_norm = _is_plain_rmsnorm(self.q_norm)
-        k_is_norm = _is_plain_rmsnorm(self.k_norm)
+        q_is_norm = isinstance(self.q_norm, _RMSNorm)
+        k_is_norm = isinstance(self.k_norm, _RMSNorm)
         if (
             use_fused
             and x.is_cuda
@@ -385,7 +381,7 @@ class CrossAttention(nn.Module):
         batch, tokens, channels = x.shape
         if use_fused and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
             q = self.q_linear(x)
-            if _sgl_rmsnorm is not None and _is_plain_rmsnorm(self.q_norm):
+            if _sgl_rmsnorm is not None and isinstance(self.q_norm, _RMSNorm):
                 q = _sgl_rmsnorm(
                     q.reshape(-1, channels).contiguous(),
                     self.q_norm.weight,
@@ -395,7 +391,7 @@ class CrossAttention(nn.Module):
                 q = self.q_norm(q)
             k, v = self.kv_linear(y).reshape(batch, -1, 2, channels).unbind(2)
             y_len = k.shape[1]
-            if _sgl_rmsnorm is not None and _is_plain_rmsnorm(self.k_norm):
+            if _sgl_rmsnorm is not None and isinstance(self.k_norm, _RMSNorm):
                 k = _sgl_rmsnorm(
                     k.reshape(-1, channels).contiguous(),
                     self.k_norm.weight,

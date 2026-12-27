@@ -61,7 +61,7 @@ def _hopper_sm90_fa3_fn(device_index: int):
         from sglang.kernels.ops.attention.flash_attention import (
             flash_attn_varlen_func,
         )
-    except Exception:
+    except (ImportError, OSError, RuntimeError):
         return None
     return flash_attn_varlen_func
 
