@@ -1650,6 +1650,8 @@ def silu_mul_dynamic_scale_triton_kernel_for_cutlass_moe(
     fp8_max,
     BLOCK_SIZE: tl.constexpr,
     NUM_STAGES: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr = 0.0,
+    HAS_SWIGLU_LIMIT: tl.constexpr = False,
 ):
     num_tokens = tl.load(num_tokens_tensor_ptr)
     numel = num_tokens * intermediate_size
@@ -1668,6 +1670,9 @@ def silu_mul_dynamic_scale_triton_kernel_for_cutlass_moe(
         offs = ids + token_ids * intermediate_size
         gate = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         up = tl.load(up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        if HAS_SWIGLU_LIMIT:
+            gate = tl.minimum(gate, SWIGLU_LIMIT)
+            up = tl.maximum(tl.minimum(up, SWIGLU_LIMIT), -SWIGLU_LIMIT)
         gate_up = gate / (1 + tl.exp(-gate)) * up
         absmax = tl.maximum(absmax, tl.max(tl.abs(gate_up)))
 
@@ -1682,12 +1687,15 @@ def silu_mul_dynamic_tensorwise_quant_for_cutlass_moe(
     num_tokens_tensor: torch.Tensor,
     expected_num_tokens: int,
     intermediate_size: int,
+    swiglu_limit: Optional[float] = None,
 ):
     grid, block_dim = _get_launch_config_1d(
         input.device, expected_num_tokens * intermediate_size
     )
     scale.zero_()
     fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    has_limit = swiglu_limit is not None
+    limit_val = float(swiglu_limit) if has_limit else 0.0
 
     silu_mul_dynamic_scale_triton_kernel_for_cutlass_moe[grid](
         input_ptr=input,
@@ -1697,9 +1705,17 @@ def silu_mul_dynamic_tensorwise_quant_for_cutlass_moe(
         fp8_max=fp8_max,
         BLOCK_SIZE=block_dim,
         NUM_STAGES=3,
+        SWIGLU_LIMIT=limit_val,
+        HAS_SWIGLU_LIMIT=has_limit,
     )
     silu_mul_static_tensorwise_quant_for_cutlass_moe(
-        input, output, scale, num_tokens_tensor, expected_num_tokens, intermediate_size
+        input,
+        output,
+        scale,
+        num_tokens_tensor,
+        expected_num_tokens,
+        intermediate_size,
+        swiglu_limit=swiglu_limit,
     )
 
 
@@ -1712,6 +1728,8 @@ def silu_mul_static_tensorwise_quant_triton_kernel_for_cutlass_moe(
     intermediate_size,
     BLOCK_SIZE: tl.constexpr,
     NUM_STAGES: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr = 0.0,
+    HAS_SWIGLU_LIMIT: tl.constexpr = False,
 ):
     OutDtype = output_ptr.dtype.element_ty
 
@@ -1732,6 +1750,9 @@ def silu_mul_static_tensorwise_quant_triton_kernel_for_cutlass_moe(
         offs = ids + token_ids * intermediate_size
         gate = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         up = tl.load(up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        if HAS_SWIGLU_LIMIT:
+            gate = tl.minimum(gate, SWIGLU_LIMIT)
+            up = tl.maximum(tl.minimum(up, SWIGLU_LIMIT), -SWIGLU_LIMIT)
         output = gate / (1 + tl.exp(-gate)) * up * scale
         tl.store(output_ptr + ids, output.to(OutDtype), mask=mask)
 
@@ -1743,10 +1764,13 @@ def silu_mul_static_tensorwise_quant_for_cutlass_moe(
     num_tokens_tensor: torch.Tensor,
     expected_num_tokens: int,
     intermediate_size: int,
+    swiglu_limit: Optional[float] = None,
 ):
     grid, block_dim = _get_launch_config_1d(
         input.device, expected_num_tokens * intermediate_size
     )
+    has_limit = swiglu_limit is not None
+    limit_val = float(swiglu_limit) if has_limit else 0.0
 
     silu_mul_static_tensorwise_quant_triton_kernel_for_cutlass_moe[grid](
         input_ptr=input,
@@ -1756,6 +1780,8 @@ def silu_mul_static_tensorwise_quant_for_cutlass_moe(
         intermediate_size=intermediate_size,
         BLOCK_SIZE=block_dim,
         NUM_STAGES=3,
+        SWIGLU_LIMIT=limit_val,
+        HAS_SWIGLU_LIMIT=has_limit,
     )
 
 
@@ -3039,70 +3065,80 @@ def compute_identity_kernel(
     top_k,
     hidden_states_ptr,
     expert_scales_ptr,
-    num_tokens,
     output_ptr,
-    hidden_dim,
+    blocks_per_token,
+    hidden_stride_token,
     scales_stride,
+    output_stride_token,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
-
-    batch_id = pid // (hidden_dim // BLOCK_SIZE)
-    dim_offset = pid % (hidden_dim // BLOCK_SIZE) * BLOCK_SIZE
-
-    if batch_id >= num_tokens or dim_offset >= hidden_dim:
-        return
-
-    h = tl.load(
-        hidden_states_ptr
-        + batch_id * hidden_dim
-        + dim_offset
-        + tl.arange(0, BLOCK_SIZE),
-        mask=(dim_offset + tl.arange(0, BLOCK_SIZE)) < hidden_dim,
-    )
+    token = (pid // blocks_per_token).to(tl.int64)
+    block = (pid % blocks_per_token).to(tl.int64)
+    cols = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    h = tl.load(hidden_states_ptr + token * hidden_stride_token + cols)
 
     result = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
     for i in range(top_k):
-        scale = tl.load(expert_scales_ptr + batch_id * scales_stride + i)
+        scale = tl.load(expert_scales_ptr + token * scales_stride + i)
         result += h * scale
 
-    tl.store(
-        output_ptr + batch_id * hidden_dim + dim_offset + tl.arange(0, BLOCK_SIZE),
-        result,
-        mask=(dim_offset + tl.arange(0, BLOCK_SIZE)) < hidden_dim,
-    )
+    tl.store(output_ptr + token * output_stride_token + cols, result)
 
 
 def zero_experts_compute_triton(
     expert_indices, expert_scales, num_experts, zero_expert_type, hidden_states
 ):
-    top_k = expert_indices.size(-1)
+    if zero_expert_type != "identity":
+        raise ValueError(f"Unsupported zero_expert_type: {zero_expert_type!r}")
+    if hidden_states.ndim != 2 or expert_indices.ndim != 2 or expert_scales.ndim != 2:
+        raise ValueError("hidden_states, expert_indices and expert_scales must be 2D")
+    if not (hidden_states.device == expert_indices.device == expert_scales.device):
+        raise ValueError(
+            "hidden_states, expert_indices and expert_scales must be on the same device"
+        )
+    if expert_indices.shape != expert_scales.shape:
+        raise ValueError("expert_indices and expert_scales must have the same shape")
 
-    if zero_expert_type == "identity":
-        zero_expert_mask = expert_indices < num_experts
-        zero_expert_scales = expert_scales.clone()
-        zero_expert_scales[zero_expert_mask] = 0.0
+    num_tokens, hidden_dim = hidden_states.shape
+    if expert_indices.size(0) != num_tokens:
+        raise ValueError(
+            "hidden_states and routing inputs must have the same token count"
+        )
 
-    normal_expert_mask = expert_indices >= num_experts
+    block_size = 256
+    if hidden_dim % block_size != 0:
+        raise ValueError(
+            f"hidden_dim must be a multiple of {block_size}, got {hidden_dim}"
+        )
+    if hidden_states.stride(-1) != 1:
+        raise ValueError("hidden_states must have stride 1 in the last dimension")
+
+    zero_expert_mask = expert_indices >= num_experts
+    zero_expert_scales = expert_scales.clone(memory_format=torch.contiguous_format)
+    zero_expert_scales[~zero_expert_mask] = 0.0
+
     # Keep a valid routed-expert id for MoE kernels that do not accept negative
     # ids. The zero scale below still removes the routed-expert contribution.
-    expert_indices[normal_expert_mask] = 0
-    expert_scales[normal_expert_mask] = 0.0
+    expert_indices[zero_expert_mask] = 0
+    expert_scales[zero_expert_mask] = 0.0
 
-    output = torch.zeros_like(hidden_states).to(hidden_states.device)
-    hidden_dim = hidden_states.size(-1)
-    num_tokens = hidden_states.size(0)
+    output = torch.empty_like(hidden_states, memory_format=torch.contiguous_format)
+    if output.numel() == 0:
+        return output
 
-    grid = lambda meta: (num_tokens * (hidden_dim // meta["BLOCK_SIZE"]),)
+    blocks_per_token = hidden_dim // block_size
+    grid = (num_tokens * blocks_per_token,)
     compute_identity_kernel[grid](
-        top_k,
+        expert_indices.size(-1),
         hidden_states,
         zero_expert_scales,
-        num_tokens,
         output,
-        hidden_dim,
+        blocks_per_token,
+        hidden_states.stride(0),
         zero_expert_scales.stride(0),
-        BLOCK_SIZE=256,
+        output.stride(0),
+        BLOCK_SIZE=block_size,
     )
 
     return output
