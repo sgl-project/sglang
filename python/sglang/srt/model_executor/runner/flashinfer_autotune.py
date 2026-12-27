@@ -612,7 +612,7 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     mr = model_runner
     root = _process_managed_cache_root(mr)
     if root is not None:
-        tuning = _managed_cache_autotune(mr, root)
+        tuning = _managed_cache_autotune(root)
     else:
         tuning = _json_cache_autotune(mr)
 
@@ -668,7 +668,7 @@ def _megamoe_autotune(model_runner: ModelRunner, *, managed: bool):
 
 
 @contextlib.contextmanager
-def _managed_cache_autotune(model_runner: ModelRunner, root: Path):
+def _managed_cache_autotune(root: Path):
     """Tune into this rank's managed store, agreeing on winners across TP.
 
     Over the sync group FlashInfer reduces the timings and checks every cache
@@ -695,8 +695,6 @@ def _managed_cache_autotune(model_runner: ModelRunner, root: Path):
             skip_ops=get_flashinfer_autotune_skip_ops(),
         ),
     ):
-        # Idempotent if attach_flashinfer_managed_autotune_cache already preloaded.
-        _preload_shipped_moe_tactics(model_runner)
         yield
 
 

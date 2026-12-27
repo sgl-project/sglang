@@ -44,9 +44,10 @@ def shipped_tactics_file_name(arch: str, backend: str) -> str:
 def shipped_tactics_file(model_runner: ModelRunner) -> Optional[Path]:
     """The shipped tactics for this target model's deployment, or None."""
     mr = model_runner
-    model_config = getattr(mr, "model_config", None)
-    model_type = getattr(getattr(model_config, "hf_config", None), "model_type", None)
-    if model_type not in _MUSE_SPARK_MODEL_TYPES or mr.is_draft_worker:
+    if mr.is_draft_worker:
+        return None
+    hf_config = mr.model_config.hf_config
+    if hf_config is None or hf_config.model_type not in _MUSE_SPARK_MODEL_TYPES:
         return None
     major, minor = torch.cuda.get_device_capability(mr.device)
     path = TACTICS_DIR / shipped_tactics_file_name(

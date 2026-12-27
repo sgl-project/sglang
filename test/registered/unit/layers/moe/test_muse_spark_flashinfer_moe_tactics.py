@@ -146,6 +146,9 @@ class TestShippedMoeTactics(CustomTestCase):
                     deterministic=SimpleNamespace(enable_deterministic_inference=False),
                 ),
             ),
+            patch.object(
+                autotune, "should_run_flashinfer_autotune", return_value=True
+            ),
             patch.object(AutoTuner, "_profile_single_kernel", fake_profile),
             # TP 4 like the shipped file; a None CPU group keeps the timing reduction local.
             get_parallel().override(
@@ -154,6 +157,7 @@ class TestShippedMoeTactics(CustomTestCase):
         ):
             # 1. Seed the managed store on disk with auto-tuned winner tactic=1 (no shipped file).
             with autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(True):
+                autotune.attach_flashinfer_managed_autotune_cache(runner)
                 with autotune.flashinfer_autotune_context(runner, run_lm_head=False):
                     _, chosen = self.tuner.choose_one(
                         _DUMMY_OP, [_dummy_runner()], config, inputs
@@ -175,6 +179,7 @@ class TestShippedMoeTactics(CustomTestCase):
             # Cache reuse on: shipped tactic (2) takes precedence over managed store (1),
             # without re-profiling, and persists into serving after the context exits.
             with autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(True):
+                autotune.attach_flashinfer_managed_autotune_cache(runner)
                 with autotune.flashinfer_autotune_context(runner, run_lm_head=False):
                     _, chosen = self.tuner.choose_one(
                         _DUMMY_OP, [_dummy_runner()], config, inputs
@@ -198,6 +203,7 @@ class TestShippedMoeTactics(CustomTestCase):
                 ),
                 autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False),
             ):
+                autotune.attach_flashinfer_managed_autotune_cache(runner)
                 with autotune.flashinfer_autotune_context(runner, run_lm_head=False):
                     _, chosen = self.tuner.choose_one(
                         _DUMMY_OP, [_dummy_runner()], config, inputs

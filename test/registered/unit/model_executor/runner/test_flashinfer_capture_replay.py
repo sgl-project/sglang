@@ -58,6 +58,7 @@ def _model_runner(is_draft_worker=False):
         gpu_id=torch.cuda.current_device() if torch.cuda.is_available() else 0,
         forward_stream=torch.cuda.Stream() if torch.cuda.is_available() else None,
         is_draft_worker=is_draft_worker,
+        model_config=SimpleNamespace(hf_config=None),
     )
 
 
