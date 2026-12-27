@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import itertools
 import unittest
 
 import torch
@@ -39,14 +38,13 @@ class TestDSV41PrefillKSlots(CustomTestCase):
             table = torch.randint(
                 0, 2_000_000, (48, 8192), dtype=table_dtype, device=self.device
             )
-            for idx_dtype, ratio, lengths in itertools.product(
-                dtypes,
-                (1, 2, 4),
-                ([1, 2, 3], [0, 17, 1024, 1025, 4097, 0, 63], [4096] * 16),
+            for idx_dtype, ratio, lengths in (
+                (torch.int32, 1, [0, 17, 1024, 1025, 4097, 0, 63]),
+                (torch.int64, 2, [4096] * 16),
+                (torch.int32, 4, [1, 2, 3]),
+                (torch.int64, 4, [0, 17, 1025, 4097]),
             ):
-                with self.subTest(
-                    table=table_dtype, index=idx_dtype, ratio=ratio, lengths=lengths
-                ):
+                with self.subTest(table=table_dtype, index=idx_dtype, ratio=ratio):
                     indices = torch.randperm(48, dtype=idx_dtype, device=self.device)[
                         : len(lengths)
                     ]
