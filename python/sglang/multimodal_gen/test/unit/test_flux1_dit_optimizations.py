@@ -10,14 +10,6 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     rows_of_one_buffer,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
-from sglang.multimodal_gen.runtime.models.dits.flux import (
-    FluxAttention,
-    FluxSingleTransformerBlock,
-    FluxTransformer2DModel,
-    _can_split_single_proj_out,
-    _get_or_pack_rows,
-    _try_flux_fused_resnorm,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 
 pytestmark = [
@@ -61,6 +53,8 @@ def _mini_flux_config() -> FluxConfig:
 
 
 def test_get_or_pack_rows_zero_copy_and_guards():
+    from sglang.multimodal_gen.runtime.models.dits.flux import _get_or_pack_rows
+
     device = torch.device("cuda:0")
     layers = tuple(
         ColumnParallelLinear(128, 128, bias=True, gather_output=True).to(
@@ -97,6 +91,8 @@ def test_get_or_pack_rows_zero_copy_and_guards():
 
 
 def test_double_block_prejoined_qkv_and_batch2_fallback():
+    from sglang.multimodal_gen.runtime.models.dits.flux import FluxAttention
+
     device = torch.device("cuda:0")
     dtype = torch.bfloat16
     attn = (
@@ -138,6 +134,11 @@ def test_double_block_prejoined_qkv_and_batch2_fallback():
 
 
 def test_single_block_split_proj_out_and_forward_joined():
+    from sglang.multimodal_gen.runtime.models.dits.flux import (
+        FluxSingleTransformerBlock,
+        _can_split_single_proj_out,
+    )
+
     device = torch.device("cuda:0")
     dtype = torch.bfloat16
     block = (
@@ -182,6 +183,8 @@ def test_single_block_split_proj_out_and_forward_joined():
 
 
 def test_flux_fused_resnorm_guards_and_parity():
+    from sglang.multimodal_gen.runtime.models.dits.flux import _try_flux_fused_resnorm
+
     torch.manual_seed(50)
     device = torch.device("cuda:0")
     dtype = torch.bfloat16
@@ -220,6 +223,8 @@ def test_flux_fused_resnorm_guards_and_parity():
 
 
 def test_mini_flux_transformer_exact_and_lossless_parity():
+    from sglang.multimodal_gen.runtime.models.dits.flux import FluxTransformer2DModel
+
     device = torch.device("cuda:0")
     dtype = torch.bfloat16
     cfg = _mini_flux_config()
