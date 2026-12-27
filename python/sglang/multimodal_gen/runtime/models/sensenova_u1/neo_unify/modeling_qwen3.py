@@ -704,8 +704,8 @@ def _precompute_3d_rope(
 
 def _norm_has_no_hooks(norm: nn.Module) -> bool:
     return not (
-        getattr(norm, "_forward_hooks", None)
-        or getattr(norm, "_forward_pre_hooks", None)
+        norm._forward_hooks
+        or norm._forward_pre_hooks
         or nn.modules.module._global_forward_hooks
         or nn.modules.module._global_forward_pre_hooks
     )
@@ -774,14 +774,13 @@ def _can_use_fused_qknorm_3d_rope(
         attn.k_norm_mot_gen,
         attn.k_norm_hw_mot_gen,
     )
-    eps0 = getattr(norms[0], "variance_epsilon", None)
     for norm in norms:
         if (
             not isinstance(norm, RMSNorm)
             or not norm.cast_x_before_out_mul
             or not norm.has_weight
             or norm.variance_size_override is not None
-            or norm.variance_epsilon != eps0
+            or norm.variance_epsilon != norms[0].variance_epsilon
             or norm.weight.dtype is not torch.bfloat16
             or norm.weight.device != q.device
             or norm.weight.shape != (64,)
