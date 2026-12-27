@@ -1165,18 +1165,12 @@ class Pi05PolicyModel(nn.Module):
             ),
             parallel_layout=self.config.parallel_layout_version,
         )
-        sm100_runner = getattr(self, "_sm100_prefix_graph_runner", None)
-        if (
-            sm100_runner is not None
-            and isinstance(self.prefix_graph_runner, VLAPrefixGraphRunner)
-            and pi05_sm100_fast_path_allowed(self.device)
+        runner = self.prefix_graph_runner
+        if isinstance(runner, VLAPrefixGraphRunner) and pi05_sm100_fast_path_allowed(
+            self.device
         ):
-            return sm100_runner.capture_or_run(
-                signature,
-                encode,
-                graph_inputs,
-            )
-        return self.prefix_graph_runner.capture_or_run(
+            runner = self._sm100_prefix_graph_runner
+        return runner.capture_or_run(
             signature,
             encode,
             graph_inputs,
@@ -1488,10 +1482,8 @@ class Pi05PolicyModel(nn.Module):
             and self.graph_runner.enabled
             and prefix_context.layout.get("cuda_graph_eligible", True)
         )
-        multistep_runner = getattr(self, "_sm100_multistep_graph_runner", None)
         if (
-            multistep_runner is not None
-            and isinstance(self.graph_runner, VLADenoiseGraphRunner)
+            isinstance(self.graph_runner, VLADenoiseGraphRunner)
             and "denoise_step" not in self.__dict__
             and rtc_guidance is None
             and not action_sp_enabled
@@ -1501,7 +1493,7 @@ class Pi05PolicyModel(nn.Module):
             and not isinstance(prefix_context.past_key_values, VLARaggedPrefixCache)
             and can_use_sm100_action_expert(self.core_model, x_t)
         ):
-            return multistep_runner.run(
+            return self._sm100_multistep_graph_runner.run(
                 self.core_model,
                 prefix_context,
                 x_t,

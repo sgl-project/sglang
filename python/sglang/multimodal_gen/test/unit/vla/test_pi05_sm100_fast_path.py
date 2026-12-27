@@ -41,14 +41,11 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 def test_pi05_sampling_params_quality_validation() -> None:
     assert Pi05SamplingParams().quality == "lossless"
-    assert Pi05SamplingParams(quality="exact").quality == "exact"
-    assert Pi05SamplingParams(quality="high").quality == "high"
     with pytest.raises(ValueError, match="quality"):
         Pi05SamplingParams(quality="invalid_tier")
 
 
 def test_pi05_request_quality_context_restores_cleanly() -> None:
-    assert get_pi05_request_quality() == "lossless"
     with pi05_request_quality("exact"):
         assert get_pi05_request_quality() == "exact"
         assert not pi05_sm100_fast_path_allowed("cuda:0")

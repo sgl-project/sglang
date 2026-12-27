@@ -22,6 +22,9 @@ from sglang.multimodal_gen.runtime.layers.attention.layer import prepare_sdpa_ma
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context_or_none,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+    is_layerwise_offloaded_module,
+)
 from sglang.multimodal_gen.runtime.vla.cuda_graph import (
     VLAGraphCacheInfo,
     _BoundedCaptureCache,
@@ -936,18 +939,16 @@ def pi05_fused_rope_split_kv_mqa_attn(
 
 def _can_use_fast_siglip_attn(sa: torch.nn.Module) -> bool:
     return (
-        getattr(sa, "use_qkv_parallel", False)
-        and not getattr(sa, "qk_normalization", False)
-        and not getattr(sa, "qk_normalization_by_head_size", False)
-        and getattr(sa, "sinks", None) is None
-        and getattr(sa, "tp_size", 1) == 1
-        and hasattr(sa, "qkv_proj")
-        and hasattr(sa, "proj")
+        sa.use_qkv_parallel
+        and not sa.qk_normalization
+        and not sa.qk_normalization_by_head_size
+        and sa.sinks is None
+        and sa.tp_size == 1
         and sa.qkv_proj.weight.dtype == torch.bfloat16
         and sa.proj.weight.dtype == torch.bfloat16
         and sa.qkv_proj.bias is not None
         and sa.proj.bias is not None
-        and getattr(sa, "q_size", 0) == getattr(sa, "kv_size", -1)
+        and sa.q_size == sa.kv_size
     )
 
 
@@ -956,28 +957,22 @@ def can_use_sm100_siglip(
 ) -> bool:
     if not pi05_sm100_fast_path_allowed(pixel_values.device):
         return False
-    vm = getattr(vision_tower, "vision_model", None)
-    if vm is None or getattr(vision_tower, "layerwise_offload_enabled", False):
-        return False
-    if vm.post_layernorm.weight.dtype != torch.bfloat16:
-        return False
-    layers = vm.encoder.layers
-    if len(layers) == 0:
-        return False
-    l0 = layers[0]
+    vm = vision_tower.vision_model
     if (
-        not hasattr(l0, "mlp")
-        or not hasattr(l0.mlp, "fc1")
-        or not hasattr(l0.mlp, "fc2")
-        or l0.mlp.fc1.weight.dtype != torch.bfloat16
-        or l0.mlp.fc2.weight.dtype != torch.bfloat16
-        or l0.mlp.fc1.bias is None
-        or l0.mlp.fc2.bias is None
-        or getattr(l0.mlp.fc1, "tp_size", 1) != 1
-        or getattr(l0.mlp.fc2, "tp_size", 1) != 1
+        is_layerwise_offloaded_module(vision_tower)
+        or vm.config.hidden_act != "gelu_pytorch_tanh"
+        or vm.post_layernorm.weight.dtype != torch.bfloat16
+        or not vm.encoder.layers
     ):
         return False
-    return getattr(vm.config, "hidden_act", "") == "gelu_pytorch_tanh"
+    mlp = vm.encoder.layers[0].mlp
+    return (
+        mlp.fc1.weight.dtype == mlp.fc2.weight.dtype == torch.bfloat16
+        and mlp.fc1.bias is not None
+        and mlp.fc2.bias is not None
+        and mlp.fc1.tp_group is None
+        and mlp.fc2.tp_group is None
+    )
 
 
 def run_sm100_siglip(
@@ -1077,32 +1072,31 @@ def _gather_cos_sin_half(
     return cos_half, sin_half
 
 
+def _supports_gemma_layers(model: torch.nn.Module) -> bool:
+    if model.tensor_parallel or model.layerwise_cpu_offload_enabled or not model.layers:
+        return False
+    layer = model.layers[0]
+    attn = layer.self_attn
+    return (
+        attn.num_key_value_heads == 1
+        and attn.head_dim == 256
+        and attn.qkv_proj.weight.dtype == torch.bfloat16
+        and attn.o_proj.weight.dtype == torch.bfloat16
+        and layer.mlp.gate_up_proj.weight.dtype == torch.bfloat16
+        and layer.mlp.down_proj.weight.dtype == torch.bfloat16
+    )
+
+
 def can_use_sm100_prefix_lm(
     lm: torch.nn.Module,
     prefix_embs: torch.Tensor,
 ) -> bool:
-    if not pi05_sm100_fast_path_allowed(prefix_embs.device):
-        return False
-    if (
-        getattr(lm, "tensor_parallel", False)
-        or getattr(lm, "layerwise_cpu_offload_enabled", False)
-        or len(lm.layers) == 0
-    ):
-        return False
-    l0 = lm.layers[0]
-    attn0 = l0.self_attn
-    if (
-        attn0.num_key_value_heads != 1
-        or attn0.head_dim != 256
-        or attn0.qkv_proj.weight.dtype != torch.bfloat16
-        or attn0.o_proj.weight.dtype != torch.bfloat16
-        or l0.mlp.gate_up_proj.weight.dtype != torch.bfloat16
-        or l0.mlp.down_proj.weight.dtype != torch.bfloat16
-        or attn0.qkv_proj.bias is not None
-        or l0.input_layernorm.dense is not None
-    ):
-        return False
-    return True
+    return (
+        pi05_sm100_fast_path_allowed(prefix_embs.device)
+        and _supports_gemma_layers(lm)
+        and lm.layers[0].self_attn.qkv_proj.bias is None
+        and lm.layers[0].input_layernorm.dense is None
+    )
 
 
 def run_sm100_prefix_lm(
@@ -1136,7 +1130,7 @@ def run_sm100_prefix_lm(
             attention_mask, dtype=torch.bfloat16, device=hidden_states.device
         )
         attn0 = layers[0].self_attn
-        if getattr(attn0, "_use_native_masked_gqa", False) and num_heads != 1:
+        if attn0._use_native_masked_gqa and num_heads != 1:
             q_probe = torch.empty(
                 (bsz, num_heads, seq_len, head_dim),
                 dtype=torch.bfloat16,
@@ -1360,33 +1354,17 @@ def can_use_sm100_action_expert(
 ) -> bool:
     if not pi05_sm100_fast_path_allowed(x_t.device, quality=quality):
         return False
-    pwe = getattr(core_model, "paligemma_with_expert", None)
-    if pwe is None or pwe.gemma_expert is None:
+    gemma_expert = core_model.paligemma_with_expert.gemma_expert
+    if gemma_expert is None:
         return False
-    expert = pwe.gemma_expert.model
-    if (
-        getattr(expert, "tensor_parallel", False)
-        or getattr(expert, "layerwise_cpu_offload_enabled", False)
-        or len(expert.layers) == 0
-    ):
-        return False
-    l0 = expert.layers[0]
-    attn0 = l0.self_attn
-    if (
-        attn0.num_key_value_heads != 1
-        or attn0.head_dim != 256
-        or attn0.qkv_proj.weight.dtype != torch.bfloat16
-        or attn0.o_proj.weight.dtype != torch.bfloat16
-        or l0.mlp.gate_up_proj.weight.dtype != torch.bfloat16
-        or l0.mlp.down_proj.weight.dtype != torch.bfloat16
-        or l0.input_layernorm.dense is None
-        or expert.norm.dense is None
-        or core_model.action_in_proj.weight.dtype not in (torch.bfloat16, torch.float32)
-        or core_model.action_out_proj.weight.dtype
-        not in (torch.bfloat16, torch.float32)
-    ):
-        return False
-    return True
+    expert = gemma_expert.model
+    return (
+        _supports_gemma_layers(expert)
+        and expert.layers[0].input_layernorm.dense is not None
+        and expert.norm.dense is not None
+        and core_model.action_in_proj.weight.dtype in (torch.bfloat16, torch.float32)
+        and core_model.action_out_proj.weight.dtype in (torch.bfloat16, torch.float32)
+    )
 
 
 def _run_action_step_core(
