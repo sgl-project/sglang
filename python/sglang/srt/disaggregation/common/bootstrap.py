@@ -87,13 +87,18 @@ class DeferredBootstrap:
             if state.concluded:
                 # Decode heard Success, so this registers the room's next
                 # request; it applies once this one is released.
+                if state.failed:
+                    return [endpoint], True
                 if not state.next_endpoints:
                     state.next_fan_in = fan_in
+                if endpoint in state.next_endpoints:
+                    return None
                 if (
-                    endpoint not in state.next_endpoints
-                    and len(state.next_endpoints) < state.next_fan_in
+                    fan_in != state.next_fan_in
+                    or len(state.next_endpoints) >= state.next_fan_in
                 ):
-                    state.next_endpoints = state.next_endpoints + [endpoint]
+                    return [endpoint], True
+                state.next_endpoints = state.next_endpoints + [endpoint]
                 return None
             if endpoint in state.endpoints:
                 return self._notification(state, [endpoint])
