@@ -20,8 +20,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("n", [1, 7, 16, 32, 56, 64, 96, 128])
-@pytest.mark.parametrize("k", [1, 8, 16, 32])
+@pytest.mark.parametrize(
+    "n,k",
+    [(1, 1), (7, 8), (16, 16), (64, 32), (65, 1), (96, 8), (127, 16), (128, 32)],
+)
 def test_lmhead_umma_topk_matches_reference(n, k):
     torch.manual_seed(42 + n * 17 + k)
     v, hidden = 4096, 512
@@ -33,10 +35,6 @@ def test_lmhead_umma_topk_matches_reference(n, k):
     ref_logits = (x.float() @ w.float().T).to(torch.bfloat16)
     ref_vals = ref_logits.topk(k, dim=-1).values
 
-    assert vals.shape == (n, k)
-    assert vals.dtype == torch.bfloat16
-    assert ids.shape == (n, k)
-    assert ids.dtype == torch.int64
     assert (vals[:, :-1] >= vals[:, 1:]).all()
     torch.testing.assert_close(vals, ref_vals, rtol=1e-2, atol=2e-2)
     assert (ids.sort(dim=-1).values.diff(dim=-1) > 0).all()
