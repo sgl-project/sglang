@@ -378,7 +378,9 @@ def load_model(server_args, port_args, gpu_id, tp_rank):
         model_runner = ModelRunner(**runner_kwargs)
         if get_model().is_startup_weight_load_overlap:
             model_runner.start_startup_weight_load()
-        model_runner.alloc_memory_pool()
+        from sglang.srt.mem_cache.kv_pool_setup import allocate_runner_memory_pool
+
+        model_runner.bind_memory_pool(allocate_runner_memory_pool(model_runner))
         model_runner.init_attention_backends()
         # model_batch bypasses the Scheduler, so the Mamba SSU backend that
         # Scheduler.init_mamba_backend() would set up is never initialized. Do it

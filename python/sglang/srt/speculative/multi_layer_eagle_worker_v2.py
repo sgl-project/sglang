@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -41,6 +40,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.runtime_context import (
     get_device,
@@ -90,7 +90,7 @@ from sglang.srt.speculative.spec_utils import (
     select_top_k_tokens,
     use_fused_draft_sample,
 )
-from sglang.srt.utils import get_available_gpu_memory, is_cpu, is_npu
+from sglang.srt.utils import is_cpu, is_npu
 from sglang.srt.utils.async_probe import (
     maybe_detect_inf,
     maybe_detect_nan,
@@ -273,14 +273,14 @@ class MultiLayerEagleDraftWorker:
             self.draft_worker.init_attention_backends()
             self.init_attention_backend()
 
-    def init_cuda_graphs(self) -> tuple[dict[str, float], dict[str, float]]:
+    def init_cuda_graphs(self) -> None:
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
             self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
-            return self._capture_cuda_graphs()
+            self._capture_cuda_graphs()
 
     def cuda_graph_runners(self) -> list:
         # The draft-extend runner is a composite: its per-step runners hold the
@@ -466,44 +466,47 @@ class MultiLayerEagleDraftWorker:
                     [self.draft_extend_attn_backend_list[-1]]
                 )
 
-    def _capture_cuda_graphs(self) -> tuple[dict[str, float], dict[str, float]]:
+    def _capture_cuda_graphs(self) -> None:
         self.cuda_graph_runner = None
         self.cuda_graph_runner_for_draft_extend = None
 
         if _is_cpu or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
-            return {}, {}
+            return
 
         if envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get():
-            return {}, {}
+            return
 
-        tic = time.perf_counter()
-        before_mem = get_available_gpu_memory(self.device, self.gpu_id)
-
-        # NPU updates lengths in the backend. A combined CUDA graph needs
-        # every step to refresh metadata in-graph or stage it before replay.
-        use_single_graph = not _is_npu and all(
-            runner.attn_backend.draft_extend_metadata_captured_in_graph()
-            or runner.attn_backend.supports_draft_extend_metadata_staging
-            for runner in self.draft_runner_list
-        )
-        if use_single_graph:
-            self.cuda_graph_runner_for_draft_extend = (
-                OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
+        with measure_graph_capture("draft_extend", self.device, self.gpu_id) as capture:
+            # NPU updates lengths in the backend. A combined CUDA graph needs
+            # every step to refresh metadata in-graph or stage it before replay.
+            use_single_graph = not _is_npu and all(
+                runner.attn_backend.draft_extend_metadata_captured_in_graph()
+                or runner.attn_backend.supports_draft_extend_metadata_staging
+                for runner in self.draft_runner_list
             )
-        else:
-            if not _is_npu:
-                logger.warning(
-                    "A draft backend cannot refresh metadata for a combined graph. "
-                    "Falling back to per-step draft graphs."
+            if use_single_graph:
+                self.cuda_graph_runner_for_draft_extend = (
+                    OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
                 )
-            self.cuda_graph_runner_for_draft_extend = (
-                MultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
-            )
-        after_mem = get_available_gpu_memory(self.device, self.gpu_id)
-        return (
-            {"draft_extend": before_mem - after_mem},
-            {"draft_extend": time.perf_counter() - tic},
+            else:
+                if not _is_npu:
+                    logger.warning(
+                        "A draft backend cannot refresh metadata for a combined graph. "
+                        "Falling back to per-step draft graphs."
+                    )
+                self.cuda_graph_runner_for_draft_extend = (
+                    MultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
+                )
+        first_extend_runner = next(
+            (
+                r
+                for r in self.cuda_graph_runner_for_draft_extend.runners
+                if r is not None
+            ),
+            None,
         )
+        if first_extend_runner is not None:
+            first_extend_runner.capture_usage = capture.usage
 
     def draft(self, batch: ScheduleBatch):
         draft_input: EagleDraftInput = batch.spec_info
