@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pure prefill: serve with --disable-radix-cache.
+# Pure prefill: --disable-radix-cache is optional when prefix reuse is low.
 # AISBench normal mode builds or reuses 16K prompts from tools/GSM8K.jsonl.
 set -euo pipefail
 

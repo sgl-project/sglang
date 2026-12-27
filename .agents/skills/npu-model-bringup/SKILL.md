@@ -78,12 +78,12 @@ Keep the [service owner](references/adaptation.md#s3-acceptance-and-baseline) an
 
 Use the [official AISBench cases](assets/README.md#adapt-the-scripts) and [scoring rules](references/gates.md#tuning-checks-s3s5). Default GSM8K, C32/N64, rate 0. Freeze JSONL and ordered prompt hashes. Exclude warmup, compilation and profiling. Only formal total counts.
 
-| Phase | Every formal request | Strict p95 | Maximize |
+| Phase | Default workload | Strict p95 | Maximize |
 | --- | --- | --- | --- |
-| P only | ~16K input, 1 output, radix off, cached=0 | TTFT < 6,000 ms | input tokens/s |
-| D only | ~16K input, 1,024 output, radix on, native single-prefix prewarm, cached=actual input | TPOT < 20 ms | output tokens/s |
+| P only | ~16K input, 1 output, little or no prefix reuse | TTFT < 6,000 ms | input tokens/s |
+| D only | ~16K input, 1,024 outputs, high reuse after native single-prefix warmup | TPOT < 20 ms | output tokens/s |
 
-Run the ready pair first. A partial hit invalidates D, not P. No fabricated counters, combined rates or promotion of incomplete pairs. Joint recommendations require the same deployment and concurrency apart from phase flags.
+Report actual lengths and cache hit rates. Small shared prefixes in P and short uncached tails in D are valid. Never patch, restart or rerun just to reach 0% or 100%. Run each phase when ready. Joint recommendations require both results on the same deployment and concurrency apart from phase flags.
 
 ### S4 FEATURES (fixed order)
 

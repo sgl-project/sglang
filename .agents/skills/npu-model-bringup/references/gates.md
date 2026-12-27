@@ -23,7 +23,8 @@ Link the collector summary, `KNOWLEDGE_LOG.md` and the [S1 handoff](model-contra
 
 Use the formal AISBench total only. Keep the original reports, per-request details, server counter deltas, warmup and compile audit. Read the official formal `gsm8k.json`, `gsm8k_details.jsonl` and timing data directly. The first report of a native D prefix test is warmup, not a measurement. Check `/server_info` before sending requests. The latency test is separate from request validity: exceeding a limit is a valid measurement but not an eligible result. Missing, failed, profiled, timed-out, compiling or mismatched runs are not comparable. Stable-stage visualization reuses the same outputs; it does not replace total.
 
-- Target 16K input. Report actual lengths; small template/tokenizer differences do not require trimming or reruns. Preserve the same ordered requests across comparisons. P: 1 output, cached=0. D: 1,024 outputs, cached=actual prompt length per request. Record partial hits as near-full diagnostics and continue independent work; never round them to 100%.
+- Target 16K input and preserve the same ordered requests across comparisons. Small template or tokenizer differences need no trimming or reruns.
+- Judge the workload as a whole. P should prefill most of the prompt. D should reuse most of the warmed prefix. Both allow small deviations, including shared template tokens in P and page-aligned reuse in D. Report actual lengths, cached tokens and hit rate from request details or server counters. Check the setup only if reuse materially changes the workload, such as D running cold.
 - If timing is flagged invalid, check the resolved model-level stream setting and raw event times. Keep suspect latency diagnostic; never silence the warning or promote an invalid run.
 - For the default scenario use per-request TTFT (first token minus start) or TPOT (elapsed after first token divided by output length minus one). Compute p95 over all successful formal requests using linear interpolation, in ms, before rounding. Require P < 6,000 ms or D < 20 ms respectively; equality fails. Do not substitute average or another percentile. Record input tokens/s for P and output tokens/s for D, both from the official total. Per-card throughput uses physical packages.
 - Compare like phases with the same workload, precision, input digest, device set and concurrency. For topology trials change only the parallel split and its required dependencies. Establish a fresh control at the chosen split before claiming any subsequent feature gain. A concurrency sweep locates operating points, not a feature speedup.
@@ -154,7 +155,7 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - ops_transformer_repo: <path> ref=<CANN-matched branch or master> commit=<sha>
 - aisbench_benchmark: <path> commit=<sha> cli_verified=<yes/no>
 - aisbench_auto_tools_prefix: <path> commit=<sha> config_sha256=<sha> cli_verified=<yes/no>
-- benchmark_contract: P-only=output_len1/no-prefix; D-only=prefix_cache 100% + prefix_test + radix cache; separate results required
+- benchmark_contract: separate P (low prefix reuse) and D (native prefix_test with radix and high reuse), report measured hit rates
 - operator_catalog: OPERATOR_CATALOG.md sha256=<...>; missing ops=<n>; kernel_orders=<n>
 - knowledge_log: KNOWLEDGE_LOG.md sha256=<...>; queries=<n>; knowledge_gaps=<n>
 - knowledge_search: <terms + matching card paths recorded in MODEL_CONTRACT/CONTEXT; knowledge_gap if absent>
@@ -175,7 +176,7 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 
 ```markdown
 # Locked end-state contract
-- workload: GSM8K ~16K/1024; P output=1 cache=0; D cache=100%; start C32 N64; <sweep policy + data digests>
+- workload: GSM8K ~16K input, P target 1 output with low reuse, D target 1,024 outputs with high reuse, start C32 N64, <sweep policy + data digests>
 - slo: P TTFT p95 < 6000 ms; D TPOT p95 < 20 ms; maximize eligible P input / D output tokens per second
 - topology_candidate: tp=<...> dp=<...> ep=<...> pp=<...> quant=<...>
 - concurrency: <initial, fixed or sweep, requests per comparison group>
