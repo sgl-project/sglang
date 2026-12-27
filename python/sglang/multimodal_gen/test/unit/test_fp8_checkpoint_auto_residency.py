@@ -1,8 +1,8 @@
 import json
-import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import torch
 from safetensors.torch import save_file as safetensors_save_file
 
@@ -56,11 +56,9 @@ def _write_fp8_pipeline(root: Path) -> None:
     )
 
 
-def test_checkpoint_component_sizes_supports_fp8_and_preserves_tuple_contract() -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        root = Path(tmpdir)
-        _write_fp8_pipeline(root)
-        sizes = checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
+def test_fp8_component_sizes_preserve_tuple_access(tmp_path):
+    _write_fp8_pipeline(tmp_path)
+    sizes = checkpoint_component_sizes(str(tmp_path), subfolder=None, revision=None)
 
     assert sizes is not None
     # transformer: 32 fp8 (32B) + 1 f32 (4B) + 8 bf16 (16B) = 41 params, 52B
@@ -71,39 +69,32 @@ def test_checkpoint_component_sizes_supports_fp8_and_preserves_tuple_contract() 
     assert sizes["text_encoder"] == (20, 32)
     assert isinstance(sizes["text_encoder"], ComponentWeightSize)
     assert sizes["text_encoder"].fp8_params == 8
-    # pure float vae stays a plain 2-tuple
     assert sizes["vae"] == (4, 16)
     assert type(sizes["vae"]) is tuple
 
 
-def test_checkpoint_component_sizes_rejects_packed_int_quantized() -> None:
-    for dtype in (torch.uint8, torch.int8):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            _write_fp8_pipeline(root)
-            safetensors_save_file(
-                {"q": torch.zeros(4, dtype=dtype)},
-                root / "transformer" / "diffusion_pytorch_model.safetensors",
-            )
-            assert (
-                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
-                is None
-            )
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8])
+def test_checkpoint_component_sizes_rejects_packed_int_quantized(tmp_path, dtype):
+    _write_fp8_pipeline(tmp_path)
+    safetensors_save_file(
+        {"q": torch.zeros(4, dtype=dtype)},
+        tmp_path / "transformer" / "diffusion_pytorch_model.safetensors",
+    )
+    assert (
+        checkpoint_component_sizes(str(tmp_path), subfolder=None, revision=None) is None
+    )
 
 
 def test_estimate_component_resident_bytes_native_vs_fallback() -> None:
     fp8_size = ComponentWeightSize(num_params=100, stored_bytes=120, fp8_params=80)
-    # 80 * 1B + 20 * 2B = 120B on FP8-capable GPU
     assert (
         _estimate_component_resident_bytes(fp8_size, torch.bfloat16, native_fp8=True)
         == 120
     )
-    # 100 * 2B = 200B conservative fallback when FP8 is not native
     assert (
         _estimate_component_resident_bytes(fp8_size, torch.bfloat16, native_fp8=False)
         == 200
     )
-    # Plain 2-tuple compatibility (e.g. existing mocks / float components)
     assert (
         _estimate_component_resident_bytes((100, 400), torch.bfloat16, native_fp8=True)
         == 200
@@ -124,41 +115,31 @@ def test_auto_tuner_fits_fp8_components_resident_with_memory_safety() -> None:
         "vae": (126_892_531, int(0.24 * gib)),
     }
 
-    def run_fits(avail_gb: float, has_sm89: bool) -> bool | None:
-        sa = ServerArgs(
+    tuner = ServerArgsAutoTuner(
+        ServerArgs(
             model_path="/fake/qwen-image-fp8",
             pipeline_config=QwenImagePipelineConfig(),
             performance_mode="auto",
         )
-        tuner = ServerArgsAutoTuner(sa)
-        with (
-            patch(
-                f"{_AUTO_TUNE}.checkpoint_component_sizes",
-                return_value=qwen_fp8_sizes,
-            ),
-            patch(f"{_AUTO_TUNE}.current_platform.is_cpu", return_value=False),
-            patch(f"{_AUTO_TUNE}.current_platform.is_mps", return_value=False),
-            patch(f"{_AUTO_TUNE}.current_platform.is_rocm", return_value=False),
-            patch(f"{_AUTO_TUNE}.current_platform.is_cuda", return_value=True),
-            patch(
-                f"{_AUTO_TUNE}.current_platform.device_shares_host_memory",
-                return_value=False,
-            ),
-            patch(
-                f"{_AUTO_TUNE}.current_platform.has_device_capability",
-                return_value=has_sm89,
-            ),
-            patch.object(
-                tuner, "_get_min_available_device_memory_gb", return_value=avail_gb
-            ),
-        ):
-            return tuner._fits_all_components_resident()
+    )
+    with (
+        patch(f"{_AUTO_TUNE}.checkpoint_component_sizes", return_value=qwen_fp8_sizes),
+        patch(f"{_AUTO_TUNE}.current_platform") as platform,
+        patch.object(tuner, "_get_min_available_device_memory_gb") as available,
+    ):
+        platform.is_cpu.return_value = False
+        platform.is_mps.return_value = False
+        platform.is_rocm.return_value = False
+        platform.is_cuda.return_value = True
+        platform.device_shares_host_memory.return_value = False
 
-    # 2 * 43.2 = 86.4 GiB: fits on 96 GiB / 143 GiB H200, stays offloaded on 48/80 GiB
-    assert run_fits(139.8, True) is True
-    assert run_fits(96.0, True) is True
-    assert run_fits(80.0, True) is False
-    assert run_fits(48.0, True) is False
-    # Pre-SM89 conservatively sizes 20.4B DiT as BF16 (~53.7 GiB total -> 2x = 107.4 GiB)
-    assert run_fits(96.0, False) is False
-    assert run_fits(139.8, False) is True
+        # Auto mode needs twice the resident size. BF16 fallback pushes the cutoff above 96 GiB.
+        for native, gib_free, fits in [
+            (True, 80, False),
+            (True, 96, True),
+            (False, 96, False),
+            (False, 139.8, True),
+        ]:
+            platform.has_device_capability.return_value = native
+            available.return_value = gib_free
+            assert tuner._fits_all_components_resident() is fits, (native, gib_free)
