@@ -155,7 +155,7 @@ def _localized_moe_streams(device_index: int):
     return streams, min(int(r.sm.smCount) for r in resources)
 
 
-# TODO(wookjeh): map the block scales like the weights (no copy).
+# Block scales are currently copied into per-domain halves instead of double-mapped like the weights.
 def _copy_scale_halves(scale, parts) -> None:
     halves = scale.data.view(torch.uint8).view(scale.shape[0], 2, -1)
     for d in range(2):
