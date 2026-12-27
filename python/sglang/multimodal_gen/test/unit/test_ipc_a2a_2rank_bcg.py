@@ -14,11 +14,13 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
 )
 from sglang.multimodal_gen.runtime.layers.attention.parallel import usp
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA is required"
+has_cuda = torch.version.cuda is not None and torch.cuda.is_available()
+requires_cuda_ipc = pytest.mark.skipif(
+    not has_cuda, reason="IPC split-copy uses CUDA PTX"
 )
 
 
+@requires_cuda_ipc
 @pytest.mark.parametrize(
     "batch,s_q,s_kv,h_q,h_kv,d,strided_qkv",
     [
@@ -120,6 +122,7 @@ def test_split_copy_qkv_2rank_bitexact_and_cudagraph(
         assert torch.equal(peer_g, peer)
 
 
+@requires_cuda_ipc
 @pytest.mark.parametrize("batch,s_local,h_local,d", [(2, 64, 16, 128), (2, 17, 16, 64)])
 def test_split_copy_output_2rank_bitexact(
     batch: int, s_local: int, h_local: int, d: int
@@ -149,13 +152,14 @@ def test_split_copy_output_2rank_bitexact(
 
 def test_uint4_row_strides_rejects_unaligned():
     # half_heads * d = 2 * 3 = 6 bf16 (12 bytes, not divisible by 16)
-    t = torch.zeros(1, 8, 4, 3, device="cuda", dtype=torch.bfloat16)
+    t = torch.empty(1, 8, 4, 3, dtype=torch.bfloat16)
     assert usp._uint4_row_strides(t, 2) is None
 
 
 def test_can_capture_2rank_ipc_dense_attention_guards():
-    q = torch.zeros(2, 64, 32, 64, device="cuda", dtype=torch.bfloat16)
-    kv = torch.zeros(2, 16, 32, 64, device="cuda", dtype=torch.bfloat16)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    q = torch.empty(2, 64, 32, 64, device=device, dtype=torch.bfloat16)
+    kv = torch.empty(2, 16, 32, 64, device=device, dtype=torch.bfloat16)
     args = (q, kv, kv)
     can_capture = attn_layer_mod._can_capture_dense_attention
     with (
@@ -176,6 +180,9 @@ def test_can_capture_2rank_ipc_dense_attention_guards():
         layer = attn_layer_mod.USPAttention(
             num_heads=32, head_size=64, capture_dense_attention=True
         )
+        if not has_cuda:
+            assert not can_capture(layer, args, {})
+            return
         assert can_capture(layer, args, {})
         mask = torch.ones(2, 16, device="cuda", dtype=torch.bool)
         assert not can_capture(layer, args, {"attn_mask": mask})
