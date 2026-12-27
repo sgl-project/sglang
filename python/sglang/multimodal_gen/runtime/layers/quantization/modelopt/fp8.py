@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+from functools import cache
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -60,22 +61,11 @@ logger = logging.getLogger(__name__)
 # beats it by 13-37% across all diffusion shapes for M >= 384 with identical
 # FP64-oracle RMS error.
 _SM100_CUBLASLT_MIN_M = 384
-_SM100_CAP_CACHE: dict[int, bool] = {}
 
 
+@cache
 def _is_sm100_cuda_device(device: torch.device) -> bool:
-    if device.type != "cuda":
-        return False
-    dev_idx = 0 if device.index is None else int(device.index)
-    cached = _SM100_CAP_CACHE.get(dev_idx)
-    if cached is not None:
-        return cached
-    try:
-        res = torch.cuda.get_device_capability(dev_idx) == (10, 0)
-    except Exception:
-        res = False
-    _SM100_CAP_CACHE[dev_idx] = res
-    return res
+    return torch.cuda.get_device_capability(device) == (10, 0)
 
 
 def try_sm100_per_tensor_fp8_linear(
@@ -118,11 +108,11 @@ def try_sm100_per_tensor_fp8_linear(
         output_dtype = pre_quant_output_dtype or (
             bias.dtype if bias is not None else torch.bfloat16
         )
-        qinput = input_2d if input_2d.is_contiguous() else input_2d.contiguous()
+        qinput = input_2d.contiguous()
         x_scale = input_scale.view(1)
     elif input_2d.dtype in (torch.bfloat16, torch.float16):
         output_dtype = input_2d.dtype
-        src = input_2d if input_2d.is_contiguous() else input_2d.contiguous()
+        src = input_2d.contiguous()
         qinput, x_scale = static_quant_fp8(src, input_scale, repeat_scale=False)
         x_scale = x_scale.view(1)
     else:

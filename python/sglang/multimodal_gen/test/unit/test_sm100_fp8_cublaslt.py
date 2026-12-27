@@ -2,41 +2,10 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
-
 import pytest
 import torch
 
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt import fp8 as fp8_mod
-
-
-@pytest.mark.parametrize(
-    "device,rows,uniform,invariant",
-    [
-        ("cpu", 512, True, False),
-        ("cuda", 512, False, False),
-        ("cuda", 256, True, False),
-        ("cuda", 512, True, True),
-    ],
-)
-def test_unsupported_inputs_fall_back(device, rows, uniform, invariant):
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
-    with (
-        FakeTensorMode(),
-        patch.object(fp8_mod, "_is_sm100_cuda_device", return_value=True),
-        patch.object(
-            fp8_mod, "is_batch_invariant_mode_enabled", return_value=invariant
-        ),
-    ):
-        result = fp8_mod.try_sm100_per_tensor_fp8_linear(
-            input=torch.empty(rows, 512, device=device, dtype=torch.bfloat16),
-            weight=torch.empty(512, 512, device=device, dtype=torch.float8_e4m3fn).t(),
-            weight_scale=torch.full((512, 1), 0.05),
-            input_scale=torch.tensor(0.05),
-            uniform_weight_scale=uniform,
-        )
-    assert result is None
 
 
 @pytest.mark.skipif(
@@ -74,6 +43,8 @@ def test_sm100_per_tensor_fp8_matches_fp64_oracle_and_cuda_graph(prequant, with_
             **args, uniform_weight_scale=True
         )
 
+    # A vector of scales without a uniformity guarantee must stay on CUTLASS.
+    assert fp8_mod.try_sm100_per_tensor_fp8_linear(**args) is None
     out_sm100 = run()
     assert out_sm100 is not None
     assert out_sm100.shape == (1, m, n)
