@@ -1216,29 +1216,32 @@ def get_device_memory_capacity(device: str = None):
         if mem_bytes:
             return mem_bytes / (1 << 20)  # bytes -> MiB
         return None
+    # An explicit device decides: on a CUDA host, --device cpu must not
+    # report the GPU's memory.
+    device_type = None if not device else str(device).split(":")[0]
+    if device_type == "cpu":
+        return get_cpu_memory_capacity()
+    if device_type == "mps":
+        return get_mps_memory_capacity()
+    if device_type == "hpu":
+        return get_hpu_memory_capacity()
+    if device_type == "npu":
+        return get_npu_memory_capacity()
+    if device_type == "xpu":
+        return get_xpu_memory_capacity()
+    if device_type == "musa":
+        return get_mtgpu_memory_capacity()
+    if device_type == "mlu":
+        return get_mlu_memory_capacity()
+    if device_type not in (None, "cuda", "hip", "rocm"):
+        return None
+    # "cuda" is also the device name on ROCm, so let the build decide.
     if is_cuda():
-        gpu_mem = get_nvgpu_memory_capacity()
-    elif is_hip():
-        gpu_mem = get_amdgpu_memory_capacity()
-    elif device == "mps":
-        gpu_mem = get_mps_memory_capacity()
-    elif device == "hpu":
-        gpu_mem = get_hpu_memory_capacity()
-    elif device == "npu":
-        gpu_mem = get_npu_memory_capacity()
-    elif device == "cpu":
-        gpu_mem = get_cpu_memory_capacity()
-    elif device == "xpu":
-        gpu_mem = get_xpu_memory_capacity()
-    elif device == "musa":
-        gpu_mem = get_mtgpu_memory_capacity()
-    elif device == "mlu":
-        gpu_mem = get_mlu_memory_capacity()
-    else:
-        # GPU memory is not known yet or no GPU is available.
-        gpu_mem = None
-
-    return gpu_mem
+        return get_nvgpu_memory_capacity()
+    if is_hip():
+        return get_amdgpu_memory_capacity()
+    # GPU memory is not known yet or no GPU is available.
+    return None
 
 
 def get_device_name(device_id: int = 0) -> str:
