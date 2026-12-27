@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 from sglang_simulator.dataset import GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BenchmarkConfig
+from sglang_simulator.simulation.manager import ConfigManager
 from sglang_simulator.simulation.sglang import disaggregation
 from sglang_simulator.simulation.sglang.kv_transfer import (
     KVTransferEstimator,
@@ -642,6 +643,12 @@ def test_simulator_uses_fake_classes_without_engine(transport_modules):
     mode.disaggregation_mode = "null"
     engine.maybe_init_shared_mooncake_transfer_engine(gpu_id=0)
     assert calls[-1] == ("engine", 0)
+    sys.modules["sglang.srt.runtime_context"].get_memory = lambda: SimpleNamespace(
+        hicache_storage_backend="mooncake"
+    )
+    before = len(calls)
+    engine.maybe_init_shared_mooncake_transfer_engine(gpu_id=0)
+    assert len(calls) == before
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
@@ -1159,3 +1166,44 @@ def test_excursion_band_allows_an_open_upper_bound_not_nan():
         estimator(max_bytes=float("nan"))
     with pytest.raises(ValueError, match="magnitude_s"):
         estimator(magnitude_s={0.1: 1e308, 0.2: 1e308})
+
+
+def test_platform_config_wires_and_validates_disk_and_memory_capacity(
+    tmp_path, monkeypatch
+):
+    cfg_path = tmp_path / "sim_config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "platform": {
+                    "accelerator": {"name": "a100_sxm", "hbm_capacity_gb": 80},
+                    "disk_capacity_gb": 2.5,
+                    "memory_capacity_gb": 64.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SGLANG_SIMULATOR_CONFIG_PATH", str(cfg_path))
+    ConfigManager.reset_config_cache()
+    try:
+        platform = ConfigManager.get_platform_config()
+        assert platform.disk_capacity == pytest.approx(2.5e9)
+        assert platform.memory_capacity == pytest.approx(64.0e9)
+
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "platform": {
+                        "accelerator": {"name": "a100_sxm"},
+                        "disk_capacity_gb": -1,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        ConfigManager.reset_config_cache()
+        with pytest.raises(ValueError, match="platform.disk_capacity_gb"):
+            ConfigManager.get_platform_config()
+    finally:
+        ConfigManager.reset_config_cache()
