@@ -278,7 +278,7 @@ class DsparkDraftSampler:
                 out=self.verify_ids[:bs],
             )
 
-    def _base_logits(self, model_hidden):
+    def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
         # A TARGET_LAYOUT draft keeps global MoE participation, while its DP
         # LM-head gather stays within attention TP via the layout resolved once
         # in target scope. Standalone callers leave base_logits_layout as None.
@@ -288,10 +288,9 @@ class DsparkDraftSampler:
             else draft_tp_context(self._base_logits_layout)
         )
         with logits_context:
-            return self.model.compute_base_logits(model_hidden)
-
-    def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
-        base_logits, confidence_features = self._base_logits(model_hidden)
+            base_logits, confidence_features = self.model.compute_base_logits(
+                model_hidden
+            )
         base_logits = base_logits.view(bs, self.gamma, -1)
         # bs is the padded graph bucket, a Python int: fixed per captured graph.
         if self._markov_walker is not None and self._markov_walker.supports(bs):

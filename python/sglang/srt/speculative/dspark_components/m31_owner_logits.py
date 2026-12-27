@@ -383,8 +383,11 @@ class _DraftWalk:
         from sglang.srt.runtime_context import get_spec
 
         head = sampler.markov_head
+        # A draft with its own TP group needs the standard logits context.
+        layout = sampler._base_logits_layout
         return (
-            type(head) is VanillaMarkov
+            (layout is None or not layout.local_dp)
+            and type(head) is VanillaMarkov
             and not sampler.greedy_draft
             and sampler.sharded_accept
             and head.step_logits_activation is None
@@ -444,6 +447,6 @@ class _DraftWalk:
             ids,
             layout=layout,
             head=sampler.model.lm_head._m31_head,
-            base_logits=sampler._base_logits,
+            base_logits=sampler.model.compute_base_logits,
             corrected=sampler.step_logits,
         )
