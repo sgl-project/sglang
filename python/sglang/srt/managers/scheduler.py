@@ -460,6 +460,8 @@ else:
 logger = logging.getLogger(__name__)
 
 
+_H137_TRACE = int(os.environ.get("SGLANG_OPT_H137_TRACE", "0") or 0) > 0
+
 def _h79_seq_ordered() -> bool:
     # H79 (SGLANG_OPT_H79_SEQ_ORDERED): the stream-ordered spec-v2 seq-lens gather on CUDA too.
     from sglang.srt.speculative import h79_glue
@@ -2419,6 +2421,13 @@ class Scheduler(
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
             self.cur_batch_for_debug = batch
+            if _H137_TRACE:
+                from sglang.srt.speculative import h137_glue
+
+                h137_glue.trace_tick(
+                    bool(batch) and batch.forward_mode.is_decode(),
+                    self.tp_rank == 0,
+                )
 
             # Launch the current batch
             if batch:

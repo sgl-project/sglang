@@ -1,6 +1,10 @@
+import os
+
 import torch
 import triton
 import triton.language as tl
+
+_H137_TRACE = int(os.environ.get("SGLANG_OPT_H137_TRACE", "0") or 0) > 0
 
 
 @triton.jit(
@@ -162,6 +166,11 @@ def write_host_ints(dsts, values):
     The values travel as kernel arguments, so unlike a host-to-device copy the
     write never waits on a copy engine behind other transfers.
     """
+    if _H137_TRACE:
+        from sglang.srt.speculative import h137_glue
+
+        if h137_glue.trace_active():
+            h137_glue.trace_note(f"write_host_ints {[len(v) for v in values]}")
     if len(dsts) != len(values):
         raise ValueError(
             f"write_host_ints got {len(dsts)} tensors and {len(values)} value lists"

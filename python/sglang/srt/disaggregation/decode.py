@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import os
 import random
 import time
 from collections import deque
@@ -178,6 +179,7 @@ from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
+_H137_TRACE = int(os.environ.get("SGLANG_OPT_H137_TRACE", "0") or 0) > 0
 
 _is_npu = is_npu()
 
@@ -4175,6 +4177,13 @@ class SchedulerDisaggregationDecodeMixin:
                 batch, chunked_req=self.chunked_req
             )
             self.cur_batch_for_debug = batch
+            if _H137_TRACE:
+                from sglang.srt.speculative import h137_glue
+
+                h137_glue.trace_tick(
+                    bool(batch) and batch.forward_mode.is_decode(),
+                    self.tp_rank == 0,
+                )
             self._flush_staging_scatters()
 
             # Launch the current batch

@@ -1405,7 +1405,13 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     # barrier has chained to the prev forward -> host stalls a full forward.
     from sglang.srt.speculative import h27_glue
 
-    if h27_glue.HOST_INTS and torch.device(batch.device).type == "cuda":
+    from sglang.srt.speculative import h137_glue
+
+    if num_new_tokens == 0 and h137_glue.lazy_kvlens():
+        # H137: alloc_for_spec_decode reads the device pair only when it allocates
+        # (num_needed_tokens > 0); without new pages the upload is a dead write.
+        cur_kv_lens_device = nxt_kv_lens_device = None
+    elif h27_glue.HOST_INTS and torch.device(batch.device).type == "cuda":
         # H27: one kernel carrying both lists as arguments instead of two pageable H2D copies.
         cur_kv_lens_device, nxt_kv_lens_device = h27_glue.host_ints_to_device(
             (allocated_lens, target_lens), torch.int32, batch.device
