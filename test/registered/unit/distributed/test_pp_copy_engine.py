@@ -48,10 +48,6 @@ class _DeviceModule:
     Event = _Event
 
     @staticmethod
-    def Stream(priority):
-        return _Stream("side")
-
-    @staticmethod
     @contextmanager
     def stream(stream):
         yield
@@ -169,6 +165,27 @@ class TestCopyEngineProtocol(CustomTestCase):
             for key, tensor in tensors:
                 torch.testing.assert_close(out[key], tensor, rtol=0, atol=0)
         self.assertEqual(_run([sender.send_stream, receiver._recv_stream]), [])
+
+    def test_zero_row_message_skips_its_copies_and_keeps_the_sequence(self):
+        """An idle attention-DP rank sends a 0-row proxy: neither side may copy its
+        empty tensors, yet the flags must advance or the next message never lands."""
+        sender, receiver = _ring(2)
+        empty = [
+            ("hidden_states", torch.zeros(0, 6, dtype=torch.bfloat16)),
+            ("residual", torch.zeros(0, 6, dtype=torch.bfloat16)),
+        ]
+        first, _ = sender.send(empty, ready_event=None)
+        out, _ = receiver.recv(first, device="cpu")
+        for stream in (sender.send_stream, receiver._recv_stream):
+            self.assertNotIn("copy", [op[0] for op in stream.ops])
+        self.assertEqual(out["hidden_states"].shape, (0, 6))
+        tensors = _message(1)
+        second, _ = sender.send(tensors, ready_event=None)
+        out, pulled = receiver.recv(second, device="cpu")
+        self.assertEqual(_run([sender.send_stream, receiver._recv_stream]), [])
+        self.assertTrue(pulled.done)
+        for key, tensor in tensors:
+            torch.testing.assert_close(out[key], tensor, rtol=0, atol=0)
 
     def test_messages_must_be_received_in_send_order(self):
         sender, receiver = _ring(2)
@@ -346,28 +363,6 @@ class TestCopyEngineScheduling(CustomTestCase):
         self.assertNotIn(pp_mod._COPY_ENGINE_KEY, got)
         self.assertIn("hidden_states", stashed)
 
-    def test_reentered_loop_keeps_the_transport_and_its_sequence(self):
-        """The peers' transports outlive a loop re-entry (PD role switch), so this
-        rank's must too: a rebuilt one restarts at message 1 while the next rank
-        expects the next number."""
-        scheduler = SchedulerPPMixin()
-        scheduler.__dict__.update(
-            pp_copy_engine_buffers=_ring_buffers(2)[0],
-            device_module=_DeviceModule,
-            schedule_stream=None,
-            forward_stream=None,
-            copy_stream=None,
-            pp_comm_stream=None,
-        )
-        with mock.patch.object(ce, "_Driver", _Driver):
-            scheduler._pp_init_copy_engine()
-            transport = scheduler.pp_copy_engine
-            first, _ = transport.send(_message(0), ready_event=None)
-            scheduler._pp_init_copy_engine()
-        self.assertIs(scheduler.pp_copy_engine, transport)
-        second, _ = scheduler.pp_copy_engine.send(_message(1), ready_event=None)
-        self.assertEqual((first.seq, second.seq), (1, 2))
-
 
 class TestCopyEngineSelection(CustomTestCase):
     def test_auto_picks_the_copy_engine_only_on_a_pd_prefill_server(self):
@@ -386,9 +381,39 @@ class TestCopyEngineSelection(CustomTestCase):
                 False,
             ),
             (dict(backend="nccl", disaggregation_mode="prefill"), False),
+            (
+                dict(
+                    backend="auto",
+                    disaggregation_mode="prefill",
+                    enable_memory_saver=True,
+                ),
+                False,
+            ),
+            (
+                dict(
+                    backend="auto",
+                    disaggregation_mode="prefill",
+                    enable_pd_role_switch=True,
+                ),
+                False,
+            ),
+            (
+                dict(
+                    backend="copy_engine",
+                    disaggregation_mode="prefill",
+                    enable_memory_saver=True,
+                ),
+                True,
+            ),
         )
         for overrides, allowed in cases:
-            args = dict(on_cuda=True, attn_tp_size=1, **overrides)
+            args = dict(
+                on_cuda=True,
+                attn_tp_size=1,
+                enable_memory_saver=False,
+                enable_pd_role_switch=False,
+            )
+            args.update(overrides)
             with self.subTest(**args):
                 refusal = ce.copy_engine_refusal(**args)
                 self.assertEqual(refusal is None, allowed, refusal)
@@ -400,40 +425,62 @@ class TestCopyEngineSelection(CustomTestCase):
             fork_ranks(_vote_worker, args=(os.path.join(tmp, "store"),), nprocs=2)
 
     def test_slot_holds_the_largest_prefill_proxy_exactly(self):
-        """A plain model sends hidden states and residual; a DSA stage that skips
-        the indexer also receives top-k indices. One more token must not fit."""
-        hidden, topk = 7, 5
-        for topk_size in (None, topk):
-            with self.subTest(topk_size=topk_size):
-                slot = ce.proxy_message_bytes(
+        """Every tensor a prefill proxy can carry must fit, or every chunk goes over
+        NCCL: DSA top-k indices, EAGLE's multimodal input embeddings and the routed
+        experts of the earlier stages. One more token must not fit."""
+        hidden, topk, layers, experts_topk = 7, 5, 3, 4
+        cases = {
+            "plain": ({}, []),
+            "dsa": (dict(pp_proxy_topk_size=topk), [("topk_indices", (topk,))]),
+            "eagle_mm_routed_experts": (
+                dict(
+                    mm_input_embeds=True,
+                    routed_experts_layers=layers,
+                    routed_experts_topk=experts_topk,
+                ),
+                [
+                    ("mm_input_embeds", (hidden,)),
+                    ("routed_experts", (layers, experts_topk)),
+                ],
+            ),
+        }
+        for name, (overrides, extras) in cases.items():
+            with self.subTest(name):
+                args = dict(
                     num_tokens=33,
                     hidden_size=hidden,
                     dtype=torch.bfloat16,
                     hc_hidden_size=None,
-                    pp_proxy_topk_size=topk_size,
+                    pp_proxy_topk_size=None,
                     pp_proxy_residual_num_blocks=None,
                     pp_proxy_dspark_hidden_size=0,
+                    mm_input_embeds=False,
+                    routed_experts_layers=0,
+                    routed_experts_topk=0,
                 )
+                args.update(overrides)
+                slot = ce.proxy_message_bytes(**args)
 
                 def message(tokens):
                     tensors = [
-                        (
-                            "hidden_states",
-                            torch.zeros(tokens, hidden, dtype=torch.bfloat16),
-                        ),
-                        ("residual", torch.zeros(tokens, hidden, dtype=torch.bfloat16)),
+                        (key, torch.zeros(tokens, hidden, dtype=torch.bfloat16))
+                        for key in ("hidden_states", "residual")
                     ]
-                    if topk_size is not None:
-                        tensors.append(
-                            (
-                                "topk_indices",
-                                torch.zeros(tokens, topk, dtype=torch.int32),
-                            )
+                    for key, shape in extras:
+                        dtype = (
+                            torch.bfloat16 if key == "mm_input_embeds" else torch.int32
                         )
+                        tensors.append((key, torch.zeros(tokens, *shape, dtype=dtype)))
                     return tensors
 
                 self.assertIsNotNone(ce.plan_layout(message(33), slot))
                 self.assertIsNone(ce.plan_layout(message(34), slot))
+
+    def test_one_rank_failing_setup_keeps_every_rank_out_of_the_next_step(self):
+        """A rank that cannot allocate its staging (no IMEX channel, out of memory)
+        must not leave its peers inside the rendezvous: every rank falls back."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fork_ranks(_setup_worker, args=(os.path.join(tmp, "store"),), nprocs=2)
 
 
 def _vote_worker(rank, store_path):
@@ -456,6 +503,33 @@ def _vote_worker(rank, store_path):
         )
     assert refusal is not None, rank
     assert slot_bytes == 200, slot_bytes
+    dist.destroy_process_group()
+
+
+def _setup_worker(rank, store_path):
+    store = dist.FileStore(store_path, 2)
+    dist.init_process_group(
+        "gloo", store=store, rank=rank, world_size=2, timeout=timedelta(seconds=60)
+    )
+    staging = (torch.zeros(512, dtype=torch.uint8), torch.zeros(2, dtype=torch.int32))
+    allocated = (None, "out of memory") if rank == 1 else (staging, None)
+
+    def rendezvous(**kwargs):
+        raise AssertionError("a rank entered the rendezvous")
+
+    with (
+        mock.patch.object(ce, "_allocate_staging", return_value=allocated),
+        mock.patch.object(ce, "_rendezvous", rendezvous),
+    ):
+        transport, refusal = ce.set_up_pp_copy_engine(
+            cpu_group=dist.group.WORLD,
+            device_group=dist.group.WORLD,
+            rank=rank,
+            world_size=2,
+            slot_bytes=256,
+            device=torch.device("cpu"),
+        )
+    assert transport is None and refusal == "out of memory", (rank, refusal)
     dist.destroy_process_group()
 
 

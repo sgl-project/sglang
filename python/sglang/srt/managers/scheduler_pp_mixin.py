@@ -24,12 +24,12 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.distributed.pp_copy_engine import (
-    PPCopyEngineBuffers,
+    NUM_SLOTS,
     PPCopyEngineTransport,
     agree_on_copy_engine,
-    allocate_pp_copy_engine_buffers,
     copy_engine_refusal,
     proxy_message_bytes,
+    set_up_pp_copy_engine,
 )
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
@@ -228,10 +228,8 @@ class SchedulerPPMixin:
     disagg_metadata_buffers: Optional[MetadataBuffers] = None
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
-    # The copy-engine PP transport, when chosen: its staging (made before KV sizing),
-    # the transport over it (kept across loop re-entry), and the staging-done event
-    # of the proxy message sent since the last commit.
-    pp_copy_engine_buffers: Optional[PPCopyEngineBuffers] = None
+    # The copy-engine PP transport, when chosen (made before KV sizing, kept across
+    # loop re-entry), and the staging-done event of the proxy sent since the last commit.
     pp_copy_engine: Optional[PPCopyEngineTransport] = None
     _pp_copy_engine_proxy_staged: Optional[torch.Event] = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -1208,7 +1206,7 @@ class SchedulerPPMixin:
             logger.info(
                 "PP tensor communication overlap enabled on a dedicated CUDA stream"
             )
-        self._pp_init_copy_engine()
+        self._pp_copy_engine_proxy_staged = None
 
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
@@ -1337,8 +1335,8 @@ class SchedulerPPMixin:
         event.record(self.pp_comm_stream)
         return event
 
-    def maybe_init_pp_copy_engine_buffers(self: Scheduler) -> None:
-        """Choose the PP transport and allocate the copy engine's staging, before KV
+    def maybe_init_pp_copy_engine(self: Scheduler) -> None:
+        """Choose the PP transport and set up the copy engine's staging, before KV
         sizing measures free memory; collective over the PP group."""
         parallel = get_parallel()
         if parallel.pp_size == 1:
@@ -1351,24 +1349,29 @@ class SchedulerPPMixin:
             disaggregation_mode=disaggregation_mode,
             on_cuda=is_cuda() and str(model_runner.device).startswith("cuda"),
             attn_tp_size=parallel.attn_tp_size,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            enable_pd_role_switch=get_disagg().enable_pd_role_switch,
         )
         if refusal is None:
+            device = torch.device(model_runner.device, model_runner.gpu_id)
             refusal, slot_bytes = agree_on_copy_engine(
                 cpu_group=parallel.pp_group.cpu_group,
-                device=torch.device(model_runner.device, model_runner.gpu_id),
+                device=device,
                 slot_bytes=self._pp_copy_engine_slot_bytes(model_runner),
             )
         if refusal is None:
-            self.pp_copy_engine_buffers = allocate_pp_copy_engine_buffers(
-                group=parallel.pp_group.device_group,
+            self.pp_copy_engine, refusal = set_up_pp_copy_engine(
+                cpu_group=parallel.pp_group.cpu_group,
+                device_group=parallel.pp_group.device_group,
                 rank=parallel.pp_group.rank_in_group,
                 world_size=parallel.pp_group.world_size,
                 slot_bytes=slot_bytes,
-                device=model_runner.device,
+                device=device,
             )
+        if refusal is None:
             logger.info(
                 "PP transport: copy_engine, %d staging slots of %.1f MiB",
-                self.pp_copy_engine_buffers.num_slots,
+                NUM_SLOTS,
                 slot_bytes / (1 << 20),
             )
         elif backend == "copy_engine":
@@ -1383,18 +1386,24 @@ class SchedulerPPMixin:
 
     def _pp_copy_engine_slot_bytes(self: Scheduler, model_runner) -> int:
         """Bytes of the largest proxy this stage receives: one prefill forward of
-        the chunk size, or of the prefill token budget without chunking."""
-        chunk = get_schedule().chunked_prefill_size
-        num_tokens = (
-            chunk
-            if chunk is not None and chunk > 0
-            else get_schedule().max_prefill_tokens
-        )
+        the chunk size, or of the prefill token budget that dynamic chunking may
+        reach or that bounds an unchunked prefill."""
+        schedule = get_schedule()
+        chunk = schedule.chunked_prefill_size
+        chunked = chunk is not None and chunk > 0
+        num_tokens = chunk if chunked else schedule.max_prefill_tokens
+        if chunked and schedule.enable_dynamic_chunking:
+            num_tokens = max(chunk, schedule.max_prefill_tokens)
+        model_config = model_runner.model_config
+        routed_experts_layers = routed_experts_topk = 0
+        if get_exec().features.enable_return_routed_experts:
+            routed_experts_layers = model_runner.layer_info.start_layer
+            routed_experts_topk = model_config.hf_text_config.num_experts_per_tok
         return proxy_message_bytes(
             num_tokens=num_tokens,
-            hidden_size=model_runner.model_config.hidden_size,
+            hidden_size=model_config.hidden_size,
             dtype=model_runner.dtype,
-            hc_hidden_size=model_runner.model_config.hc_hidden_size,
+            hc_hidden_size=model_config.hc_hidden_size,
             pp_proxy_topk_size=model_runner.get_pp_proxy_topk_size(),
             pp_proxy_residual_num_blocks=(
                 model_runner.get_pp_proxy_residual_num_blocks()
@@ -1402,32 +1411,11 @@ class SchedulerPPMixin:
             pp_proxy_dspark_hidden_size=(
                 model_runner.get_pp_proxy_dspark_hidden_size()
             ),
-        )
-
-    def _pp_init_copy_engine(self: Scheduler) -> None:
-        """Build the copy-engine transport over its staging once; a re-entered loop
-        keeps it and its sequence numbers, which the peers' transports continue."""
-        self._pp_copy_engine_proxy_staged = None
-        if self.pp_copy_engine_buffers is None or self.pp_copy_engine is not None:
-            return
-        avoid_streams = tuple(
-            stream
-            for stream in (
-                self.schedule_stream,
-                self.forward_stream,
-                self.copy_stream,
-                self.pp_comm_stream,
-            )
-            if stream is not None
-        )
-        send_stream = allocate_distinct_stream(self.device_module, avoid_streams)
-        self.pp_copy_engine = PPCopyEngineTransport(
-            buffers=self.pp_copy_engine_buffers,
-            send_stream=send_stream,
-            recv_stream=allocate_distinct_stream(
-                self.device_module, (*avoid_streams, send_stream)
-            ),
-            device_module=self.device_module,
+            # pack_mm_input_embeds: EAGLE extends of a multimodal model.
+            mm_input_embeds=self.spec_algorithm.is_eagle()
+            and model_config.is_multimodal,
+            routed_experts_layers=routed_experts_layers,
+            routed_experts_topk=routed_experts_topk,
         )
 
     def _pp_send_dict_by_copy_engine(
@@ -1473,11 +1461,17 @@ class SchedulerPPMixin:
 
     def _pp_hold_pulled_outputs(self: Scheduler, tensor_dict) -> None:
         """Pulled output tensors come from the receive stream's pool; the copy stream
-        reads them and a middle stage relays them from the send stream."""
+        reads them, a middle stage relays them from the send stream, and the batch
+        keeps some (speculation's next parents) for the schedule and forward streams."""
         for value in tensor_dict.values():
             if isinstance(value, torch.Tensor) and not value.is_cpu:
-                value.record_stream(self.copy_stream)
-                value.record_stream(self.pp_copy_engine.send_stream)
+                for stream in (
+                    self.copy_stream,
+                    self.pp_copy_engine.send_stream,
+                    self.schedule_stream,
+                    self.forward_stream,
+                ):
+                    value.record_stream(stream)
 
     def _pp_pull_copy_engine_message(
         self: Scheduler, tensor_dict: Dict[str, torch.Tensor]

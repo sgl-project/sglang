@@ -22,6 +22,9 @@ shapes, dtypes, slot offsets) travels on the PP group's CPU channel, in send ord
 from __future__ import annotations
 
 import logging
+import os
+import socket
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import msgspec
@@ -32,6 +35,9 @@ logger = logging.getLogger(__name__)
 # Staging slots per rank: the sender stages a message while the receiver still
 # pulls the previous one.
 NUM_SLOTS = 2
+# Arbitrary: how long setup waits for the ring check's message before refusing.
+_RING_CHECK_TIMEOUT_S = 30.0
+_IMEX_CHANNELS = "/dev/nvidia-caps-imex-channels"
 # The staging layout aligns every tensor so copies stay on full transfer granules.
 _ALIGN_BYTES = 256
 # Flag words of a rank's int32 flag buffer.
@@ -65,6 +71,15 @@ class _Driver:
     def _check(self, status, what):
         if status != self._cuda.CUresult.CUDA_SUCCESS:
             raise RuntimeError(f"PP copy-engine {what} failed: {status}")
+
+    def create_stream(self, device: torch.device) -> torch.cuda.Stream:
+        """A stream of our own: a pooled torch stream may be one another component
+        takes later, which would then queue behind a flag wait. Never destroyed,
+        since torch may still record events on it (a freed block a copy used)."""
+        cuda = self._cuda
+        status, handle = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
+        self._check(status, "stream creation")
+        return torch.cuda.ExternalStream(int(handle), device=device)
 
     def copy(self, stream: torch.cuda.Stream, dst: int, src: int, nbytes: int) -> None:
         cuda = self._cuda
@@ -134,11 +149,16 @@ def proxy_message_bytes(
     pp_proxy_topk_size: Optional[int],
     pp_proxy_residual_num_blocks: Optional[int],
     pp_proxy_dspark_hidden_size: int,
+    mm_input_embeds: bool,
+    routed_experts_layers: int,
+    routed_experts_topk: int,
 ) -> int:
-    """Staging bytes of the proxy a stage receives after a `num_tokens` forward."""
+    """Staging bytes of the proxy a stage receives after a `num_tokens` forward,
+    keyed in the order the model and the TP worker add its tensors."""
     from sglang.srt.model_executor.runner_utils.buffers import (
         allocate_pp_proxy_tensors,
     )
+    from sglang.srt.state_capturer.routed_experts import PP_ROUTED_EXPERTS_KEY
 
     with torch.device("meta"):
         tensors = allocate_pp_proxy_tensors(
@@ -151,11 +171,27 @@ def proxy_message_bytes(
             pp_proxy_residual_num_blocks=pp_proxy_residual_num_blocks,
             pp_proxy_dspark_hidden_size=pp_proxy_dspark_hidden_size,
         )
+        if mm_input_embeds:
+            tensors["mm_input_embeds"] = torch.empty(
+                (num_tokens, hidden_size), dtype=dtype
+            )
+        if routed_experts_layers:
+            # The rows of every layer before this stage, [T, layers, top-k].
+            tensors[PP_ROUTED_EXPERTS_KEY] = torch.empty(
+                (num_tokens, routed_experts_layers, routed_experts_topk),
+                dtype=torch.int32,
+            )
     return _layout(list(tensors.items()))[1]
 
 
 def copy_engine_refusal(
-    *, backend: str, disaggregation_mode: str, on_cuda: bool, attn_tp_size: int
+    *,
+    backend: str,
+    disaggregation_mode: str,
+    on_cuda: bool,
+    attn_tp_size: int,
+    enable_memory_saver: bool,
+    enable_pd_role_switch: bool,
 ) -> Optional[str]:
     """Why the configuration keeps the PP transport on NCCL, the same on every
     rank; None when the copy engine may run if every rank can."""
@@ -163,6 +199,10 @@ def copy_engine_refusal(
         return "--pp-transport-backend nccl"
     if backend == "auto" and disaggregation_mode != "prefill":
         return "not a PD prefill server"
+    if backend == "auto" and enable_memory_saver:
+        return "--enable-memory-saver"
+    if backend == "auto" and enable_pd_role_switch:
+        return "--enable-pd-role-switch"
     if not on_cuda:
         return "not on NVIDIA CUDA"
     if attn_tp_size > 1:
@@ -177,6 +217,31 @@ def _has_driver_bindings() -> bool:
     except ImportError:
         return False
     return True
+
+
+def _vote(cpu_group, refusal: Optional[str]) -> Optional[str]:
+    """Collective over the PP group's CPU group: the first refusal of any rank, in
+    rank order, so every rank returns the same; None when none refuses."""
+    votes = [None] * torch.distributed.get_world_size(group=cpu_group)
+    torch.distributed.all_gather_object(votes, refusal, group=cpu_group)
+    return next((vote for vote in votes if vote is not None), None)
+
+
+def _has_imex_channel() -> bool:
+    return os.path.isdir(_IMEX_CHANNELS) and bool(os.listdir(_IMEX_CHANNELS))
+
+
+def _handle_exchange_refusal(probes: Sequence[Tuple[str, int, bool]]) -> Optional[str]:
+    """Why the rendezvous would fail on some ranks only, from every rank's (host,
+    pid, IMEX channel): a rank failing inside it leaves its peers blocked there."""
+    if all(imex for _, _, imex in probes):
+        return None
+    if len({host for host, _, _ in probes}) > 1:
+        return "a PP rank has no IMEX channel for cross-node memory handles"
+    # Without fabric handles the ranks pass memory fds to each other's pids.
+    if not all(os.path.exists(f"/proc/{pid}") for _, pid, _ in probes):
+        return "a PP rank cannot see its peers' processes to share memory fds"
+    return None
 
 
 def agree_on_copy_engine(
@@ -195,16 +260,20 @@ def agree_on_copy_engine(
         # The NVML link query runs after the probe's last collective.
         logger.exception("PP copy-engine NVLink probe failed")
         reachable = False
+    probe = (socket.gethostname(), os.getpid(), _has_imex_channel())
     votes = [None] * torch.distributed.get_world_size(group=cpu_group)
     torch.distributed.all_gather_object(
-        votes, (reachable, _has_driver_bindings(), slot_bytes), group=cpu_group
+        votes, (reachable, _has_driver_bindings(), slot_bytes, probe), group=cpu_group
     )
     refusal = None
     if not all(vote[0] for vote in votes):
         refusal = "not every PP rank reaches the others over NVLink"
     elif not all(vote[1] for vote in votes):
         refusal = "cuda.bindings.driver is missing on a PP rank"
-    return refusal, max(vote[2] for vote in votes)
+    else:
+        refusal = _handle_exchange_refusal([vote[3] for vote in votes])
+    # The pid check reads this rank's view of /proc, so the ranks vote on it.
+    return _vote(cpu_group, refusal), max(vote[2] for vote in votes)
 
 
 class PPCopyEngineBuffers(msgspec.Struct, frozen=True, kw_only=True):
@@ -277,6 +346,9 @@ class PPCopyEngineTransport:
             if seq > self._num_slots:
                 self._driver.wait(stream, self._own_empty, seq - self._num_slots)
             for (_, source), entry in zip(tensors, entries):
+                if source.numel() == 0:
+                    # An idle attention-DP rank's proxy has 0 rows; the flags still go.
+                    continue
                 tensor = source.contiguous()
                 for held in (source, tensor):
                     if held.is_cuda:
@@ -310,12 +382,13 @@ class PPCopyEngineTransport:
             self._driver.wait(stream, self._own_full, descriptor.seq)
             for entry in descriptor.entries:
                 tensor = torch.empty(entry.shape, dtype=entry.dtype, device=device)
-                self._driver.copy(
-                    stream,
-                    tensor.data_ptr(),
-                    base + entry.offset,
-                    tensor.numel() * tensor.element_size(),
-                )
+                if tensor.numel():
+                    self._driver.copy(
+                        stream,
+                        tensor.data_ptr(),
+                        base + entry.offset,
+                        tensor.numel() * tensor.element_size(),
+                    )
                 out[entry.key] = tensor
             self._driver.write(stream, self._prev_empty, descriptor.seq)
             done = self._device_module.Event()
@@ -344,36 +417,159 @@ def _connect_nccl_neighbours(group, rank: int, world_size: int, device) -> None:
             )
 
 
-def allocate_pp_copy_engine_buffers(
+def _allocate_staging(
+    *, rank: int, slot_bytes: int, num_slots: int, device: torch.device
+) -> Tuple[Optional[Tuple[torch.Tensor, torch.Tensor]], Optional[str]]:
+    import torch.distributed._symmetric_memory as symm_mem
+
+    try:
+        staging = symm_mem.empty(
+            (num_slots * slot_bytes,), dtype=torch.uint8, device=device
+        )
+        flags = symm_mem.empty((2,), dtype=torch.int32, device=device)
+        flags.zero_()
+    except Exception as e:
+        return None, f"PP rank {rank} could not allocate the staging: {e!r}"
+    return (staging, flags), None
+
+
+def _rendezvous(
     *,
+    staging: torch.Tensor,
+    flags: torch.Tensor,
     group,
+    rank: int,
+    device: torch.device,
+) -> Tuple[Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]], Optional[str]]:
+    import torch.distributed._symmetric_memory as symm_mem
+
+    try:
+        # A rank raising in here leaves its peers blocked inside the exchange;
+        # agree_on_copy_engine refuses the setups where only some ranks would.
+        staging_ptrs = tuple(symm_mem.rendezvous(staging, group).buffer_ptrs)
+        flag_ptrs = tuple(symm_mem.rendezvous(flags, group).buffer_ptrs)
+        # Peers write these flags only after the next vote, so they read zero.
+        torch.cuda.synchronize(device)
+    except Exception as e:
+        return None, f"PP rank {rank} could not map its peers' staging: {e!r}"
+    return (staging_ptrs, flag_ptrs), None
+
+
+def _ring_check_message(
+    *, rank: int, device: torch.device
+) -> List[Tuple[str, torch.Tensor]]:
+    values = torch.arange(64, dtype=torch.int32, device=device) + ((rank + 1) << 16)
+    return [("ring_check", values)]
+
+
+def _pull_ring_check(
+    *,
+    transport: PPCopyEngineTransport,
+    descriptor: CopyEngineDescriptor,
+    rank: int,
+    sender: int,
+    device: torch.device,
+) -> Optional[str]:
+    try:
+        out, pulled = transport.recv(descriptor, device=device)
+        deadline = time.monotonic() + _RING_CHECK_TIMEOUT_S
+        while not pulled.query():
+            if time.monotonic() > deadline:
+                # Open our own flag so the parked pull drains before the fallback.
+                transport._flags[_FULL].fill_(descriptor.seq)
+                pulled.synchronize()
+                return f"PP rank {rank} never got rank {sender}'s ring check"
+            time.sleep(0.001)
+        expected = _ring_check_message(rank=sender, device=device)[0][1]
+        if not torch.equal(out["ring_check"], expected):
+            return f"PP rank {rank} got rank {sender}'s ring check corrupted"
+    except Exception as e:
+        return f"PP rank {rank} could not pull the ring check: {e!r}"
+    return None
+
+
+def _check_ring(
+    *, buffers: PPCopyEngineBuffers, cpu_group, device: torch.device
+) -> Tuple[Optional[PPCopyEngineTransport], Optional[str]]:
+    """Send one small message around the ring through the real `send` / `recv` and
+    compare it by content: a peer write the driver rejects (cross-node) fails here."""
+    rank, world_size = buffers.rank, buffers.world_size
+    transport = descriptor = refusal = None
+    try:
+        driver = _Driver()
+        transport = PPCopyEngineTransport(
+            buffers=buffers,
+            send_stream=driver.create_stream(device),
+            recv_stream=driver.create_stream(device),
+            device_module=torch.cuda,
+            driver=driver,
+        )
+        ready = torch.cuda.Event()
+        message = _ring_check_message(rank=rank, device=device)
+        ready.record()
+        descriptor, _ = transport.send(message, ready_event=ready)
+    except Exception as e:
+        refusal = f"PP rank {rank} could not send the ring check: {e!r}"
+    descriptors = [None] * world_size
+    torch.distributed.all_gather_object(descriptors, descriptor, group=cpu_group)
+    sender = (rank - 1) % world_size
+    # Without the sender's descriptor its own refusal stands in the vote.
+    if refusal is None and descriptors[sender] is not None:
+        refusal = _pull_ring_check(
+            transport=transport,
+            descriptor=descriptors[sender],
+            rank=rank,
+            sender=sender,
+            device=device,
+        )
+    return transport, refusal
+
+
+def set_up_pp_copy_engine(
+    *,
+    cpu_group,
+    device_group,
     rank: int,
     world_size: int,
     slot_bytes: int,
-    device,
+    device: torch.device,
     num_slots: int = NUM_SLOTS,
-) -> PPCopyEngineBuffers:
-    """Collective over the PP group: allocate and map every rank's staging slots and
-    flags, and connect the NCCL neighbours a message larger than a slot takes."""
-    import torch.distributed._symmetric_memory as symm_mem
-
-    staging = symm_mem.empty(
-        (num_slots * slot_bytes,), dtype=torch.uint8, device=device
+) -> Tuple[Optional[PPCopyEngineTransport], Optional[str]]:
+    """Collective over the PP group: allocate, map and check every rank's staging
+    slots and flags, the ranks voting after each step. On a refusal every rank
+    drops what it allocated and returns the reason; otherwise the transport."""
+    allocated, refusal = _allocate_staging(
+        rank=rank, slot_bytes=slot_bytes, num_slots=num_slots, device=device
     )
-    flags = symm_mem.empty((2,), dtype=torch.int32, device=device)
-    flags.zero_()
-    staging_handle = symm_mem.rendezvous(staging, group)
-    flag_handle = symm_mem.rendezvous(flags, group)
-    _connect_nccl_neighbours(group, rank, world_size, device)
-    torch.cuda.synchronize()
-    flag_handle.barrier(channel=0)
-    return PPCopyEngineBuffers(
+    refusal = _vote(cpu_group, refusal)
+    if refusal is not None:
+        return None, refusal
+    staging, flags = allocated
+    peer_ptrs, refusal = _rendezvous(
+        staging=staging, flags=flags, group=device_group, rank=rank, device=device
+    )
+    refusal = _vote(cpu_group, refusal)
+    if refusal is not None:
+        return None, refusal
+    _connect_nccl_neighbours(
+        group=device_group, rank=rank, world_size=world_size, device=device
+    )
+    buffers = PPCopyEngineBuffers(
         staging=staging,
         flags=flags,
-        peer_staging_ptrs=tuple(staging_handle.buffer_ptrs),
-        peer_flag_ptrs=tuple(flag_handle.buffer_ptrs),
+        peer_staging_ptrs=peer_ptrs[0],
+        peer_flag_ptrs=peer_ptrs[1],
         rank=rank,
         world_size=world_size,
         slot_bytes=slot_bytes,
         num_slots=num_slots,
     )
+    transport, refusal = _check_ring(
+        buffers=buffers, cpu_group=cpu_group, device=device
+    )
+    refusal = _vote(cpu_group, refusal)
+    if refusal is not None:
+        # Nothing may still copy into or out of the staging once it is freed.
+        torch.cuda.synchronize(device)
+        return None, refusal
+    return transport, None
