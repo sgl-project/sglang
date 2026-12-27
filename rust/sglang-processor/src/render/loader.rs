@@ -17,7 +17,7 @@ use super::legacy::{
 use super::thinking::ThinkingTemplates;
 use super::{
     ChatFormatter, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
-    preserve_messages, prints_arguments_as_xml, takes_content_parts,
+    preserve_messages, takes_content_parts,
 };
 use crate::model_files::CheckpointChatTemplates;
 
@@ -440,7 +440,6 @@ impl ChatFormatter {
         let qwen38 = chat_template.is_some_and(is_qwen38);
         let step3p5 = chat_template.is_some_and(is_step3p5);
         let beam = chat_template.is_some_and(is_beam);
-        let xml_arguments = minimax_m3 && chat_template.is_some_and(prints_arguments_as_xml);
         let content_parts = if minimax_m3 || (!qwen38 && step3p5) {
             chat_template.and_then(super::content_format::takes_content_parts)
         } else {
@@ -491,7 +490,6 @@ impl ChatFormatter {
             Self::MiniMaxM3 {
                 formatter,
                 message_context,
-                xml_arguments,
                 content_parts,
             }
         } else if qwen38 {
