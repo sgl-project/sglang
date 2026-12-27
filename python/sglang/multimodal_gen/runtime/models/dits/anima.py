@@ -488,6 +488,7 @@ def _residual_then_norm(
         or nn.modules.module._global_forward_hooks
         or any(
             "forward" in vars(module)
+            or module._compiled_call_impl is not None
             or module._forward_pre_hooks
             or module._forward_hooks
             for module in (norm, norm.norm)
@@ -521,20 +522,12 @@ def _residual_then_norm(
         return eager(projected)
     if pair is None:
         return eager(projected)
-    if not norm.gated:
-        if _ANIMA_RESNORM.is_verified(sig):
-            return pair[0], pair[1], None
+    if not _ANIMA_RESNORM.is_verified(sig):
         ref_out, ref_res, _ = eager(projected)
-        accepted = _ANIMA_RESNORM.accept_or_fallback(
+        pair = _ANIMA_RESNORM.accept_or_fallback(
             pair, (ref_out, ref_res), sig=sig, equal=tensors_equal, logger=logger
         )
-        return accepted[0], accepted[1], None
-    out = (*pair, next_gate)
-    if _ANIMA_RESNORM.is_verified(sig):
-        return out
-    return _ANIMA_RESNORM.accept_or_fallback(
-        out, eager(projected), sig=sig, equal=tensors_equal, logger=logger
-    )
+    return pair[0], pair[1], next_gate
 
 
 class AnimaTransformerBlock(nn.Module):
@@ -902,6 +895,7 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             and all(
                 type(block) is AnimaTransformerBlock
                 and "forward" not in vars(block)
+                and block._compiled_call_impl is None
                 and not block._forward_pre_hooks
                 and not block._forward_hooks
                 for block in self.transformer_blocks
