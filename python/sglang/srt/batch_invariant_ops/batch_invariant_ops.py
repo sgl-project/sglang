@@ -352,8 +352,7 @@ def _matmul_small_k_bf16_kernel(
         )
         acc = tl.dot(a, b, acc)
 
-    # Round accumulator to BF16 before adding BF16 bias to match post-GEMM
-    # `out += bias` bitwise.
+    # Match the separate bias add after the GEMM rounds to BF16.
     bias = tl.load(bias_ptr + offs_n * stride_bias, mask=mask_n, other=0.0).to(
         tl.bfloat16
     )
@@ -371,26 +370,17 @@ def _can_use_small_k_bf16_triton(
     out_dtype: torch.dtype,
     bias: torch.Tensor | None,
 ) -> bool:
-    # Depends only on device, dtypes, weight shape (K, N), and bias shape/dtype,
-    # never on M or A contiguity, so batch invariance holds across every M and
-    # strided A slices (e.g. Mamba-1 dt_proj) are read directly with zero copy.
+    # Do not branch on M or contiguity: a strided row can be contiguous at M=1.
     K, N = b.shape
     return (
-        a.is_cuda
-        and b.is_cuda
-        and not _is_hip
-        and a.dtype == torch.bfloat16
-        and b.dtype == torch.bfloat16
-        and out_dtype == torch.bfloat16
-        and bias is not None
-        and bias.is_cuda
-        and bias.dtype == torch.bfloat16
-        and bias.dim() == 1
-        and bias.shape[0] == N
+        bias is not None
         and 0 < K <= _SMALL_K_BF16_MAX_K
         and N > 0
-        and b.device == a.device
-        and bias.device == a.device
+        and bias.shape == (N,)
+        and a.is_cuda
+        and not _is_hip
+        and a.device == b.device == bias.device
+        and a.dtype == b.dtype == bias.dtype == out_dtype == torch.bfloat16
     )
 
 
@@ -758,10 +748,8 @@ def matmul_persistent(
         and ENABLE_JIT_DEEPGEMM
         and (a.dtype == torch.bfloat16)
         and (b.dtype == torch.bfloat16)
-        # Check strides explicitly rather than a.is_contiguous(), which is True
-        # for M=1 strided views (e.g. stride=(80, 1)) and False for M>1.
-        and a.stride(1) == 1
-        and a.stride(0) == K
+        # is_contiguous() ignores the leading stride for a single row.
+        and a.stride() == (K, 1)
         and b.transpose(0, 1).is_contiguous()
         and N >= MIN_DEEPGEMM_DIM
         and deepgemm_tma_aligned

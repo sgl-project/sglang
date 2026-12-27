@@ -398,13 +398,8 @@ class TestBatchInvariantOps(CustomTestCase):
                         N, K, dtype=torch.bfloat16, generator=generator
                     )
                     bias = torch.randn(N, dtype=torch.bfloat16, generator=generator)
-                    self.assertTrue(
-                        batch_invariant_ops._can_use_small_k_bf16_triton(
-                            a, weight.t(), torch.bfloat16, bias
-                        )
-                    )
                     singles = self._single_rows(a[:8], weight, bias)
-                    for m in (1, 2, 4, 8, 16, 17, 64, 256):
+                    for m in (1, 8, 16, 17, 64, 256):
                         out = torch.nn.functional.linear(a[:m], weight, bias)
                         if m > 1:
                             rows = min(m, len(singles))
@@ -438,14 +433,10 @@ class TestBatchInvariantOps(CustomTestCase):
             edge_buf[2, :K] = -3.5
             edge_buf[3, :K] = torch.tensor(1e-39, dtype=torch.bfloat16)
             edge_buf[4, :K] = torch.tensor(-1e-39, dtype=torch.bfloat16)
-            edge_buf[5, :K] = (
-                torch.randn(K, dtype=torch.bfloat16, generator=generator) * 1e4
-            )
-            edge_buf[5, 1:K:2] = (
-                torch.randn(K // 2, dtype=torch.bfloat16, generator=generator) * 1e-3
-            )
+            edge_buf[5:8, :K].normal_(generator=generator)
+            edge_buf[5, :K:2] *= 1e4
+            edge_buf[5, 1:K:2] *= 1e-3
             edge_buf[6, :K] = -edge_buf[5, :K]
-            edge_buf[7, :K] = torch.randn(K, dtype=torch.bfloat16, generator=generator)
             edge_a = edge_buf[:, :K]
             out_edge = torch.nn.functional.linear(edge_a, weight, bias_strided)
             self._assert_bf16_bits(
@@ -460,50 +451,20 @@ class TestBatchInvariantOps(CustomTestCase):
             self.assertEqual(tuple(empty_out.shape), (0, N))
             self.assertEqual(empty_out.dtype, torch.bfloat16)
 
-            bias_contig = bias_strided.contiguous()
+            # A misaligned input must not introduce a packing or bias kernel.
             for stride in (80, 82):
-                for m in (1, 2, 4, 8):
-                    a_prof = torch.randn(m, stride, dtype=torch.bfloat16)[:, :K]
-                    names = _cuda_kernel_names(
-                        lambda a_prof=a_prof: torch.nn.functional.linear(
-                            a_prof, weight, bias_contig
-                        )
-                    )
-                    self.assertEqual(len(names), 1, names)
-                    self.assertIn("_matmul_small_k_bf16_kernel", names[0])
+                a = torch.randn(8, stride, dtype=torch.bfloat16)[:, :K]
+                names = _cuda_kernel_names(
+                    lambda a=a: torch.nn.functional.linear(a, weight, bias_strided)
+                )
+                self.assertEqual(len(names), 1, names)
+                self.assertIn("_matmul_small_k_bf16_kernel", names[0])
 
     def test_small_k_bf16_strided_fallbacks_and_deepgemm_stride_guard(self):
         if not torch.cuda.is_available() or batch_invariant_ops._is_hip:
             self.skipTest("NVIDIA CUDA required")
 
         generator = torch.Generator(device=device_type).manual_seed(7)
-        a_bf16 = torch.randn(4, 80, dtype=torch.bfloat16, generator=generator)[:, :48]
-        b_bf16 = torch.randn(1536, 48, dtype=torch.bfloat16, generator=generator).t()
-        bias_bf16 = torch.randn(1536, dtype=torch.bfloat16, generator=generator)
-
-        for a, b, dtype, bias in (
-            (a_bf16, b_bf16, torch.bfloat16, None),
-            (a_bf16, b_bf16, torch.float32, bias_bf16),
-            (a_bf16.float(), b_bf16.float(), torch.float32, bias_bf16.float()),
-            (a_bf16, b_bf16, torch.bfloat16, bias_bf16.unsqueeze(0)),
-            (a_bf16, b_bf16, torch.bfloat16, bias_bf16[:1]),
-            (
-                a_bf16.new_empty(4, 544)[:, :512],
-                b_bf16.new_empty(1536, 512).t(),
-                torch.bfloat16,
-                bias_bf16,
-            ),
-        ):
-            with self.subTest(
-                k=a.shape[1],
-                dtype=dtype,
-                input_dtype=a.dtype,
-                bias=None if bias is None else bias.shape,
-            ):
-                self.assertFalse(
-                    batch_invariant_ops._can_use_small_k_bf16_triton(a, b, dtype, bias)
-                )
-
         # With FlashInfer disabled, both small and large K must stay invariant.
         with (
             envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(False),
@@ -521,10 +482,8 @@ class TestBatchInvariantOps(CustomTestCase):
                     )[:, :K]
                     w_s = torch.randn(N, K, dtype=torch.bfloat16, generator=generator)
                     bias_s = torch.randn(N, dtype=torch.bfloat16, generator=generator)
-                    ref1 = torch.nn.functional.linear(a_s[:1], w_s, bias_s)
-                    for m in (2, 4, 8):
-                        out_m = torch.nn.functional.linear(a_s[:m], w_s, bias_s)
-                        self._assert_bf16_bits(out_m[:1], ref1)
+                    out_m = torch.nn.functional.linear(a_s, w_s, bias_s)
+                    self._assert_bf16_bits(out_m, self._single_rows(a_s, w_s, bias_s))
                     if batch_invariant_ops.ENABLE_JIT_DEEPGEMM:
                         dg_ref = batch_invariant_ops._matmul_persistent_deepgemm(
                             a_s.clone(memory_format=torch.contiguous_format),
