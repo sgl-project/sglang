@@ -12,12 +12,8 @@ from sglang.kernels.ops.diffusion.sites.quality_gate import QualityGatedFusion
 def _reject_kandinsky6_sr(module: nn.Module) -> str | None:
     if not torch.cuda.is_available() or torch.version.hip is not None:
         return "requires NVIDIA CUDA"
-    blocks = getattr(module, "visual_transformer_blocks", None)
-    if blocks is None or len(blocks) == 0:
+    if not module.visual_transformer_blocks:
         return "missing visual_transformer_blocks"
-    out_layer = getattr(module, "out_layer", None)
-    if out_layer is None or getattr(out_layer, "norm", None) is None:
-        return "missing out_layer.norm"
     return None
 
 

@@ -315,7 +315,6 @@ class Kandinsky6SRTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             and not torch.compiler.is_compiling()
             and compute_dtype in (torch.bfloat16, torch.float16)
             and visual_rope.dtype == torch.float32
-            and len(self.visual_transformer_blocks) > 0
             and shard.orig_len == visual_embed.shape[1]
         )
 
