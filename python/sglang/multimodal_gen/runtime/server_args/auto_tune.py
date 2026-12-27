@@ -21,6 +21,9 @@ from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     has_realtime_model_adapter,
 )
+from sglang.multimodal_gen.runtime.layers.quantization import (
+    ONLINE_QUANTIZATIONS,
+)
 from sglang.multimodal_gen.runtime.loader.utils import (
     BYTES_PER_GB,
     _normalize_component_type,
@@ -1022,6 +1025,32 @@ class ServerArgsAutoTuner:
             self._all_resident = self._fits_all_components_resident() is True
         return self._all_resident
 
+    def _quantization_bounded_by_checkpoint_sizes(self, *, speed: bool) -> bool:
+        """Whether requested quantization stays bounded by unquantized header sizes.
+
+        Online quantization methods (e.g. ``--quantization fp8``) load standard
+        float checkpoints and shrink quantized DiT weights after loading, so in
+        ``auto`` mode the 2x unquantized-weight headroom check remains a strict
+        upper bound on resident GPU memory and safely covers transient load-time
+        quantization buffers. Pre-quantized/external formats and ``speed`` mode
+        (1x capacity check) stay on the per-model policy.
+        """
+        args = self.server_args
+        if args.quantization is None and not args.component_quantizations:
+            return True
+        if speed:
+            return False
+        if (
+            args.quantization is not None
+            and args.quantization not in ONLINE_QUANTIZATIONS
+        ):
+            return False
+        if args.component_quantizations and not all(
+            q in ONLINE_QUANTIZATIONS for q in args.component_quantizations.values()
+        ):
+            return False
+        return True
+
     def _fits_all_components_resident(self) -> bool | None:
         """Memory-rich tier: the least-free GPU holds every weight twice over in
         auto; in speed the smallest GPU can allocate, once, the weights main's
@@ -1040,12 +1069,11 @@ class ServerArgsAutoTuner:
             or current_platform.is_mps()
             or current_platform.device_shares_host_memory()
             or args.batching_max_size > 1
-            or args.quantization is not None
+            or not self._quantization_bounded_by_checkpoint_sizes(speed=speed)
             or args.transformer_weights_path is not None
             or _uses_svdquant(args.nunchaku_config)
             or args.component_paths
             or args.component_weights_paths
-            or args.component_quantizations
             or resolve_model_overlay(args.model_path) is not None
             # these split the DiT or load a subset of the components per rank
             or speed
