@@ -464,7 +464,10 @@ def _tp_peer_topology(monkeypatch, visible, nvml, peer_push=True, *, sm90=False)
         patch(f"{_TP}.torch.tensor", side_effect=lambda v, **_: torch.as_tensor(v)),
         patch("ctypes.CDLL"),
         patch(f"{_TP}._peer_signal_delivered", return_value=True),
-        patch(f"{_TP}._is_sm90_device", return_value=sm90),
+        patch(
+            f"{_TP}.torch.cuda.get_device_capability",
+            return_value=(9, 0) if sm90 else (10, 0),
+        ),
         patch.object(
             pynvml, "nvmlInit", side_effect=nvml if init_err else None
         ) as nvml_init,

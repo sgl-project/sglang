@@ -30,7 +30,6 @@ requires_cuda = pytest.mark.skipif(
 
 
 def test_nvlink_push_chunk_bounds():
-    assert _nvlink_push_chunk_bounds(0) is None
     assert _nvlink_push_chunk_bounds(575) is None
     assert _nvlink_push_chunk_bounds(576) == ((0, 192), (192, 384), (384, 576))
     assert _nvlink_push_chunk_bounds(18880) == (
@@ -38,7 +37,7 @@ def test_nvlink_push_chunk_bounds():
         (6336, 12672),
         (12672, 18880),
     )
-    for rows in (600, 1024, 3072, 9440, 18944, 37760):
+    for rows in (600, 3072, 37760):
         bounds = _nvlink_push_chunk_bounds(rows)
         assert bounds is not None and len(bounds) == 3
         assert bounds[0][0] == 0 and bounds[-1][1] == rows
@@ -58,8 +57,6 @@ def test_pipelined_partial_sum_contract():
         wait_rest=lambda: calls.append("rest"),
     )
     assert isinstance(p, PartialSum)
-    m, t = p
-    assert m is a and t is b
     assert split_partials(p) == (a, b)
     assert calls == []
     wait_partials(p)

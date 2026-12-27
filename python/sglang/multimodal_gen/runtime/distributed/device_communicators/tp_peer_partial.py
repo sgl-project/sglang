@@ -61,13 +61,6 @@ _NVLINK_PUSH_MIN_BYTES = 32 << 20
 _NVLINK_WAVE_ROW_ALIGN = 192
 
 
-def _is_sm90_device(dev: int) -> bool:
-    try:
-        return torch.cuda.get_device_capability(dev) == (9, 0)
-    except Exception:
-        return False
-
-
 def _nvlink_push_chunk_bounds(total_rows: int) -> tuple[tuple[int, int], ...] | None:
     """Return 3 wave-aligned row slices ``[(0, c), (c, 2c), (2c, M)]`` or None."""
     align = _NVLINK_WAVE_ROW_ALIGN
@@ -249,7 +242,7 @@ class TpPeerPartials:
             nvlink = query_nvlink_connected(d0, d1)
             if nvlink is False:
                 want_push_mode = 1
-            elif nvlink is True and _is_sm90_device(dev):
+            elif nvlink is True and torch.cuda.get_device_capability(dev) == (9, 0):
                 want_push_mode = 2
         except Exception as e:
             logger.info(
