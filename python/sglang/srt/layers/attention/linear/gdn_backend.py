@@ -97,6 +97,7 @@ if not is_cpu():
 if is_cuda() or is_hip() or is_xpu():
     from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
         can_use_fused_qkvzba_causal_conv1d_update_contiguous,
+        fused_gdn_prefill_prepare,
         fused_qkv_gating_gdn_prefill,
         fused_qkv_split_gdn_prefill,
         fused_qkvzba_causal_conv1d_update_contiguous,
@@ -105,6 +106,27 @@ if is_cuda() or is_hip() or is_xpu():
     )
 
 MAX_FUSED_QKV_SPLIT_DIM = 8192
+
+
+def _use_fused_prefill_prepare(
+    layer, extend_kernel, *, own_prefill_gates: bool, strided_target_verify_qkv: bool
+) -> bool:
+    # HIP-only: Triton folds Q/K norm and gating into the split; CUDA prepares
+    # QKV inside the FlashInfer backend. A backend with its own _prefill_gates
+    # keeps its gate formula, so it must not take the fused path. The gfx950
+    # Gluon prefill (packed state checkpoints) normalizes Q/K itself and only
+    # runs with the in-kernel norm on.
+    return (
+        isinstance(extend_kernel, TritonGDNKernel)
+        and not extend_kernel.uses_state_checkpoints
+        and not own_prefill_gates
+        and not strided_target_verify_qkv
+        and layer.q_dim + layer.k_dim + layer.v_dim <= MAX_FUSED_QKV_SPLIT_DIM
+        and layer.num_q_heads == layer.num_k_heads
+        and layer.head_q_dim == layer.head_k_dim
+    )
+
+
 _fused_decode_proj_conv_logged = False
 _fused_decode_proj_conv_fallback_logged = False
 _fused_decode_proj_conv_layers_logged: set[int] = set()
@@ -1092,6 +1114,27 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     self.forward_metadata.mamba_track_mask_indices
                 ]
             )
+            # Pin GDN head dims before advertising packed checkpoints so
+            # unsupported geometries keep FLA's per-chunk plan. Kernel unit
+            # tests build this backend with __new__ or on a mock runner that
+            # has no model; leave the dims unpinned so the test's checkpoint
+            # override decides.
+            extend_kernel = self.kernel_dispatcher.extend_kernel
+            model = getattr(getattr(self, "_model_runner", None), "model", None)
+            if (
+                model is not None
+                and isinstance(extend_kernel, TritonGDNKernel)
+                and getattr(extend_kernel, "_opt_gdn_head_k", None) is None
+            ):
+                from sglang.srt.layers.radix_linear_attention import (
+                    RadixLinearAttention,
+                )
+
+                for module in model.modules():
+                    if isinstance(module, RadixLinearAttention):
+                        extend_kernel._opt_gdn_head_k = int(module.head_k_dim)
+                        extend_kernel._opt_gdn_head_v = int(module.head_v_dim)
+                        break
             if self.kernel_dispatcher.extend_uses_state_checkpoints:
                 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
                     maybe_build_flashinfer_checkpoint_plan,
@@ -1712,19 +1755,44 @@ class GDNAttnBackend(MambaAttnBackendBase):
         """Run non-verify prefill; platform subclasses may override this path."""
         forward_metadata = self.forward_metadata
         qk_planes = isinstance(mixed_qkv, tuple)
-        if qk_planes:
-            # The split prefill conv already wrote contiguous q, k and v planes.
-            query, key, value = mixed_qkv
-            seq_len = query.shape[0]
-            query = query.view(1, seq_len, layer.num_q_heads, layer.head_q_dim)
-            key = key.view(1, seq_len, layer.num_k_heads, layer.head_k_dim)
-            value = value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim)
+        use_fused_prepare = (
+            not qk_planes
+            and is_hip()
+            and _use_fused_prefill_prepare(
+                layer,
+                self.kernel_dispatcher.extend_kernel,
+                own_prefill_gates=(
+                    type(self)._prefill_gates is not GDNAttnBackend._prefill_gates
+                ),
+                strided_target_verify_qkv=self._use_strided_target_verify_qkv,
+            )
+        )
+        if use_fused_prepare:
+            query, key, value, g, beta = fused_gdn_prefill_prepare(
+                mixed_qkv,
+                layer.A_log,
+                a,
+                b,
+                layer.dt_bias,
+                layer.num_k_heads,
+                layer.num_v_heads,
+                layer.head_k_dim,
+                layer.head_v_dim,
+            )
         else:
-            query, key, value = self._split_eager_qkv(layer, mixed_qkv)
-        if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
-            g = beta = None
-        else:
-            g, beta = self._prefill_gates(layer, a, b)
+            if qk_planes:
+                # The split prefill conv already wrote contiguous q, k and v planes.
+                query, key, value = mixed_qkv
+                seq_len = query.shape[0]
+                query = query.view(1, seq_len, layer.num_q_heads, layer.head_q_dim)
+                key = key.view(1, seq_len, layer.num_k_heads, layer.head_k_dim)
+                value = value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim)
+            else:
+                query, key, value = self._split_eager_qkv(layer, mixed_qkv)
+            if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
+                g = beta = None
+            else:
+                g, beta = self._prefill_gates(layer, a, b)
         needs_track_state = (
             forward_metadata.has_mamba_track_mask
             and forward_metadata.track_ssm_h_src is not None
@@ -1759,6 +1827,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             output=kwargs.get("linear_attn_output"),
+            use_qk_l2norm_in_kernel=not use_fused_prepare,
             prefill_metadata=self.kernel_prefill_metadata,
             layer_id=layer.layer_id,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
