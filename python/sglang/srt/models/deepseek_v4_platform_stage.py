@@ -6,7 +6,7 @@ The mixins own platform mHC state, fusion, and TBO operations.
 from __future__ import annotations
 
 from functools import cached_property
-from typing import TYPE_CHECKING, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
 
 import torch
 
@@ -153,6 +153,7 @@ class NonCudaDecoderMixin:
         input_ids: torch.Tensor,
         forward_batch: ForwardBatch,
         input_ids_global: torch.Tensor,
+        after_mix: Optional[Callable[[], None]] = None,
     ) -> mhc.HcState:
         """The layer's two hyper-connections, each collapsing with the previous one's
         pre-mix."""
@@ -176,6 +177,8 @@ class NonCudaDecoderMixin:
             quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
             mhc.fork_stats_stream(stats_stream)
             x = mhc.combine(self.attn_hc, state, quantized)
+            if after_mix is not None:
+                after_mix()
             precomputed = state.stats
             state.release()
             del state

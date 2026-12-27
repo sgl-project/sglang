@@ -90,6 +90,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
+from sglang.srt.utils.device import current_device_stream, is_device_stream_capturing
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,19 @@ def _cuda_kernels(t: torch.Tensor) -> bool:
     """True where the Triton kernels apply (CUDA and gfx950); other ROCm GPUs and CPU
     take the torch paths."""
     return t.is_cuda and (is_cuda() or is_gfx95_supported())
+
+
+def _npu_triton_hash(t: torch.Tensor) -> bool:
+    """The shared hash kernels also run on Ascend A5 (triton-ascend).
+
+    Only reached when the Engram side stream is active, so the hash and the
+    per-layer host gathers queue on the same stream behind one launch.
+    """
+    if t.device.type != "npu":
+        return False
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    return is_npu_arch35()
 
 
 def _e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
@@ -309,6 +323,7 @@ class EngramHasher(nn.Module):
         self.register_buffer("offsets", torch.tensor(offsets), persistent=False)
         self.image_token_id: Optional[int] = None
         self.history: Optional[torch.Tensor] = None
+        self.offload_stream = None
         self.pad_row = 0
         # Host copies of the hash buffers, for windows built on the CPU.
         self._cpu_hash_params: Optional[tuple[torch.Tensor, ...]] = None
@@ -378,8 +393,10 @@ class EngramHasher(nn.Module):
         if (
             mode.is_extend()
             and not mode.is_target_verify()
-            and envs.SGLANG_OPT_ENGRAM_EXTEND_HASH.get()
-            and _cuda_kernels(input_ids)
+            and (
+                (envs.SGLANG_OPT_ENGRAM_EXTEND_HASH.get() and _cuda_kernels(input_ids))
+                or (self.offload_stream is not None and _npu_triton_hash(input_ids))
+            )
             and forward_batch.extend_seq_lens_cpu is not None
         ):
             history = forward_batch.engram_history
@@ -450,7 +467,9 @@ class EngramHasher(nn.Module):
             commit_rows = torch.where(lens > 0, req_slots, self.pad_row)
             commit_last = (starts + lens - 1).clamp(0, num_tokens - 1)
 
-        if _cuda_kernels(input_ids):
+        if _cuda_kernels(input_ids) or (
+            self.offload_stream is not None and _npu_triton_hash(input_ids)
+        ):
             if kmode == MODE_DECODE:
                 # out_cache_loc 0 marks the CUDA-graph padded rows that must not commit.
                 assert forward_batch.out_cache_loc is not None
@@ -596,7 +615,9 @@ class EngramHasher(nn.Module):
     ) -> None:
         """Commit anchor + accepted drafts; the bonus is the next block's anchor."""
         assert self.history is not None, "EngramHasher.init_history was not called"
-        if _cuda_kernels(self.history):
+        if _cuda_kernels(self.history) or (
+            self.offload_stream is not None and _npu_triton_hash(self.history)
+        ):
             engram_commit_history(
                 self.history, verify_ids_2d, req_pool_indices, commit_lens
             )
@@ -1507,6 +1528,14 @@ class EngramTableBackend(Protocol):
     def gather(self, indices: torch.Tensor) -> torch.Tensor:
         """indices [..., n_hash_cols] -> bf16 [..., n_hash_cols, head_dim]."""
 
+    def prefetch(self, indices: torch.Tensor) -> bool: ...
+
+    def prefetch_stream(self): ...
+
+    def side_stream_enabled(self) -> bool: ...
+
+    def project_prefetched(self, project): ...
+
 
 class EngramEmbedding(nn.Module):
     """One layer's hash table with e8m0 block scales, dequantized on lookup: fp8
@@ -1875,6 +1904,43 @@ class EngramEmbedding(nn.Module):
             *indices.shape, self.dim, dtype=torch.bfloat16, device=indices.device
         )
 
+    def prefetch(
+        self, indices: torch.Tensor, forward_batch: Optional[ForwardBatch] = None
+    ) -> bool:
+        """Start the host-offload lookup early, on its own stream.
+
+        The model calls this for every Engram layer as soon as the hash ids
+        exist, so a layer's host table gather overlaps the dense layers in
+        front of it; ``forward``/``gather`` joins the stream before consuming
+        the rows. Only the full-replica host offload path has work to hide.
+        """
+        if not envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get():
+            return False
+        if self._offload_backend is None or forward_batch is None:
+            return False
+        if self.staged_by_scheduler or forward_batch.engram_staged_rows is not None:
+            return False
+        return self._offload_backend.prefetch(indices)
+
+    def prefetch_stream(self) -> Optional[torch.npu.Stream]:
+        """The stream the offload lookups prefetch on, when they do.
+
+        The model hashes the n-grams on the returned stream ahead of the
+        per-layer gathers, so the hash kernel also
+        hides under the dense layers in front of the first Engram layer.
+        """
+        if self._offload_backend is None:
+            return None
+        return self._offload_backend.prefetch_stream()
+
+    def side_stream_enabled(self) -> bool:
+        backend = self._offload_backend
+        return backend is not None and backend.side_stream_enabled()
+
+    def project_prefetched(self, project):
+        assert self._offload_backend is not None
+        return self._offload_backend.project_prefetched(project)
+
     def _owned_rows(self, indices: torch.Tensor) -> torch.Tensor:
         """Rows of `indices` this rank's shard holds, zero for the rest."""
         if self.rows == 0:
@@ -2162,6 +2228,7 @@ class Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
+        self._kv_pending = None
 
     def forward(
         self,
@@ -2175,6 +2242,24 @@ class Engram(nn.Module):
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
         layer."""
+        kv = self.take_prefetched_kv(hash_ids.shape)
+        if kv is None:
+            emb = self._lookup_rows(hash_ids, forward_batch, cp_all_tokens)
+            if x.shape[0] == 0:
+                # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
+                # empty M.
+                return x
+            kv = self.project(emb)
+        elif x.shape[0] == 0:
+            return x
+        return self.gate(
+            x,
+            kv,
+            input_ids=input_ids,
+            gate_basis=gate_basis,
+        )
+
+    def _lookup_rows(self, hash_ids, forward_batch, cp_all_tokens):
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
         if (
@@ -2186,22 +2271,48 @@ class Engram(nn.Module):
             # Every replay stages new rows, so the lookup runs between segments.
             emb = self.embed.new_rows(hash_ids)
             _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
-        else:
-            emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
-        if x.shape[0] == 0:
-            # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
-            # empty M.
-            return x
-        return self.gate(
-            x,
-            self.project(emb),
-            input_ids=input_ids,
-            gate_basis=gate_basis,
-        )
+            return emb
+        return self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
+
+    def take_prefetched_kv(self, hash_shape) -> Optional[torch.Tensor]:
+        """Join only the projection, which already depends on the gather."""
+        pending = self._kv_pending
+        if pending is None:
+            return None
+        self._kv_pending = None
+        kv, event, shape, _gather_keepalive = pending
+        current = current_device_stream(kv.device)
+        # Even a rejected projection must finish before an inline lookup can
+        # reuse this layer's staging buffers, or a captured fork can close.
+        current.wait_event(event)
+        if shape != tuple(hash_shape):
+            return None
+        if not is_device_stream_capturing(kv.device):
+            kv.record_stream(current)
+        return kv
+
+    def prefetch(
+        self, hash_ids: torch.Tensor, forward_batch: Optional[ForwardBatch] = None
+    ) -> bool:
+        """Launch WKV only after this batch's lookup was actually scheduled."""
+        self._kv_pending = None
+        if not self.embed.prefetch(hash_ids, forward_batch):
+            return False
+        if envs.SGLANG_NPU_ENGRAM_WKV_SIDE_STREAM.get():
+            self._kv_pending = self.embed.project_prefetched(self.project_wkv)
+        return True
+
+    def prefetch_stream(self) -> Optional[torch.npu.Stream]:
+        """The offload side stream (see EngramEmbedding.prefetch_stream)."""
+        return self.embed.prefetch_stream()
 
     def project(self, emb: torch.Tensor) -> torch.Tensor:
         """[T, (hc_mult + 1) * dim] keys and shared value of looked-up rows [T, cols, head_dim]."""
-        kv, _ = self.wkv(emb.flatten(-2))
+        return self.project_wkv(emb.flatten(-2))
+
+    def project_wkv(self, rows: torch.Tensor) -> torch.Tensor:
+        """Project flat looked-up rows [T, cols * head_dim] to keys and shared value."""
+        kv, _ = self.wkv(rows)
         return kv
 
     def gate(
