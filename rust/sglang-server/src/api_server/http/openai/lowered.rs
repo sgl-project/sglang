@@ -23,7 +23,7 @@ use super::super::request_headers::apply_header_overrides;
 use super::chat::ChatBody;
 use super::pd_routing::HintRoute;
 use super::template::RenderedChat;
-use super::{AppState, ChatFormatter, batch_n_error};
+use super::{AppState, ChatFormatter, batch_n_error, prefill_received_ts};
 use crate::api_server::core::{CoreError, OpenAiRequest, ReceivedAs};
 use crate::api_server::http::native_api::{
     GenerateItem, RequestState, RequestTiming, drain_unary_frame, generate_requests,
@@ -186,6 +186,10 @@ pub(super) async fn chat(
         // `apply_header_overrides` raises `HTTPException(400)`, typed by its status.
         return Some(typed_error_response(StatusCode::BAD_REQUEST, "400", &error));
     }
+    let prefill_received = match prefill_received_ts(state, headers) {
+        Ok(timestamp) => timestamp,
+        Err(error) => return Some(typed_error_response(StatusCode::BAD_REQUEST, "400", &error)),
+    };
     // Below the override header, `X-Data-Parallel-Rank` names the DP rank.
     match HintRoute::ChatCompletions
         .header_rank(headers, state.server_args.enable_request_header_overrides)
@@ -198,10 +202,13 @@ pub(super) async fn chat(
     }
     // Failures before the first frame answer unary even for a stream: Python
     // awaits the first chunk before it starts the stream.
-    let (requests, is_batch) = match generate_requests(state, generate) {
+    let (mut requests, is_batch) = match generate_requests(state, generate) {
         Ok(requests) => requests,
         Err((code, message, _)) => return Some(error_response(code, &message)),
     };
+    for request in &mut requests {
+        request.prefill_received_ts = prefill_received;
+    }
     let timing = RequestTiming::new();
     let request_states: Vec<RequestState> = requests
         .iter()
@@ -1095,6 +1102,131 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         // `HTTPException(400)`, typed by its status.
         assert_eq!(body_json(response).await["type"], "400");
+    }
+
+    /// A chat app whose generation requests record the prefill receipt they
+    /// carry, as the frontend metrics read it.
+    fn capturing_app(
+        args: ServerArgs,
+        formatter: ChatFormatter,
+        tokenizer: Option<Tokenizer>,
+    ) -> (Router, Arc<std::sync::Mutex<Vec<Option<f64>>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        let state = answering_app_state_with_request(
+            Arc::new(args),
+            formatter,
+            tokenizer,
+            move |request| {
+                let RequestKind::Generate(generation) = &request.kind else {
+                    unreachable!("test routes submit generations");
+                };
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(generation.prefill_received_ts);
+                chunk(request.rid.as_str(), "ok", true)
+            },
+        );
+        (super::super::routes().with_state(state), seen)
+    }
+
+    /// The PD prefill receipt reaches the lowered request for its TTFT, and a
+    /// malformed value is Python's 400 (`apply_header_overrides`).
+    #[tokio::test]
+    async fn pd_prefill_receipt_reaches_the_lowered_request() {
+        let tokenizer_json = std::fs::read_to_string(tokenizer_path()).unwrap();
+        let state_args = |enabled| ServerArgs {
+            served_model_name: "model".into(),
+            reasoning_parser: Some("deepseek-v41".into()),
+            enable_request_header_overrides: enabled,
+            ..Default::default()
+        };
+        let body = json!({"model": "model", "messages": [{"role": "user", "content": "hi"}]});
+        let post = |app: Router, header: &str| {
+            let request = axum::http::Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-override-pd-prefill-received-ts", header)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            async move { oneshot(app, request).await }
+        };
+
+        let formatter = ChatFormatter::deepseek_v4(true, Some(&tokenizer_json)).unwrap();
+        let (app, seen) = capturing_app(state_args(true), formatter, Some(tokenizer()));
+        for bad in ["yesterday", "nan", "inf"] {
+            let response = post(app.clone(), bad).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+            let value = body_json(response).await;
+            assert_eq!(value["type"], "400", "{bad}: {value}");
+            assert!(
+                value["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("x-override-pd-prefill-received-ts"),
+                "{bad}: {value}"
+            );
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "rejected requests submit nothing"
+        );
+        assert_eq!(post(app, "1700000000.5").await.status(), StatusCode::OK);
+        assert_eq!(seen.lock().unwrap().as_slice(), [Some(1700000000.5)]);
+
+        // With the overrides disabled the header is ignored, as in Python.
+        let formatter = ChatFormatter::deepseek_v4(true, Some(&tokenizer_json)).unwrap();
+        let (app, seen) = capturing_app(state_args(false), formatter, Some(tokenizer()));
+        assert_eq!(post(app, "nan").await.status(), StatusCode::OK);
+        assert_eq!(seen.lock().unwrap().as_slice(), [None]);
+    }
+
+    /// The typed fallback (legacy templates) and `/v1/completions` carry the
+    /// receipt too: `submit_generation` reads it for every typed request.
+    #[tokio::test]
+    async fn pd_prefill_receipt_reaches_typed_chat_and_completions() {
+        for (path, body) in [
+            (
+                "/v1/chat/completions",
+                json!({"model": "model", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            ("/v1/completions", json!({"model": "model", "prompt": "hi"})),
+        ] {
+            let args = ServerArgs {
+                served_model_name: "model".into(),
+                enable_request_header_overrides: true,
+                ..Default::default()
+            };
+            let formatter =
+                sglang_processor::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
+            let (app, seen) = capturing_app(args, formatter, None);
+            let post = |header: &str| {
+                let request = axum::http::Request::post(path)
+                    .header("content-type", "application/json")
+                    .header("x-override-pd-prefill-received-ts", header)
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let app = app.clone();
+                async move { oneshot(app, request).await }
+            };
+            assert_eq!(
+                post("1700000000.5").await.status(),
+                StatusCode::OK,
+                "{path}"
+            );
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                [Some(1700000000.5)],
+                "{path}"
+            );
+            seen.lock().unwrap().clear();
+            assert_eq!(
+                post("yesterday").await.status(),
+                StatusCode::BAD_REQUEST,
+                "{path}"
+            );
+            assert!(seen.lock().unwrap().is_empty(), "{path}");
+        }
     }
 
     /// A failed choice answers at once, without waiting on an unfinished sibling.
