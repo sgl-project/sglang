@@ -69,10 +69,7 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.base_attn_backend import (
-    AttentionBackend,
-    get_graph_buffer_group,
-)
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_backend_fused_qpad import (
     DeepseekSparseAttnBackendFusedQPadMixin,
 )
@@ -250,23 +247,22 @@ def _eager_max_seqlen_k(forward_batch, draft_token_num: int, static_width: int) 
     return static_width
 
 
-# CUDA-graph page tables shared by every backend in one graph-buffer group on a
-# device (target verify, each draft step, draft extend) and every captured batch size.
-# Each replay rewrites the rows it reads first, and the graphs replay one at a time in
-# stream order. Two-batch overlap breaks that rule, so its children get their own
-# groups (see graph_buffer_group).
-_shared_graph_tables: Dict[Tuple[str, str, int], torch.Tensor] = {}
+# CUDA-graph page tables shared by every backend on a device (target verify, each
+# draft step, draft extend) and every captured batch size. Each replay rewrites the
+# rows it reads first, and the graphs replay one at a time in stream order.
+_shared_graph_tables: Dict[Tuple[str, str], torch.Tensor] = {}
 
 
 def _shared_graph_table(
-    kind: str, rows: int, cols: int, device: torch.device, group: int
+    kind: str, rows: int, cols: int, device: torch.device
 ) -> torch.Tensor:
-    if not _is_hip:
-        # The replay rule the sharing rests on is platform-neutral, but it has
-        # only been run on MI355X. Until a DSA + MTP graph run on NVIDIA says
-        # otherwise, every backend there keeps the table it used to own.
+    # Two-batch overlap fills both of its backends before the single replay, so
+    # one would read what the other wrote. The replay rule is otherwise platform
+    # neutral, but only MI355X has run the shared path. Either way the caller
+    # keeps the table it used to own.
+    if not _is_hip or get_exec().overlap.enable_two_batch_overlap:
         return torch.zeros(rows, cols, dtype=torch.int32, device=device)
-    key = (str(device), kind, group)
+    key = (str(device), kind)
     table = _shared_graph_tables.get(key)
     if table is None or table.shape[0] < rows or table.shape[1] != cols:
         if table is not None:
@@ -914,9 +910,6 @@ class DeepseekSparseAttnBackend(
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
-    # The group whose per-device CUDA-graph page tables this backend shares;
-    # __init__ reads the real one. Declared for subclasses that bypass __init__.
-    _graph_buffer_group: int = 0
     # Whether an MTP draft extend reads this rank's index-K shard; __init__ decides.
     dsa_local_draft_extend: bool = False
     # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
@@ -994,7 +987,6 @@ class DeepseekSparseAttnBackend(
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
         self.dsa_shards_index_k = dsa_shards_index_k()
-        self._graph_buffer_group = get_graph_buffer_group()
         if model_runner.is_draft_worker and not dsa_draft_shards_under_dcp(
             model_runner.model_config.hf_config, get_parallel().attn_dcp_size
         ):
@@ -2483,11 +2475,7 @@ class DeepseekSparseAttnBackend(
                 None
                 if self.dsa_drop_wide_page_table
                 else _shared_graph_table(
-                    "page_table",
-                    max_num_tokens,
-                    self.max_kv_len,
-                    self.device,
-                    self._graph_buffer_group,
+                    "page_table", max_num_tokens, self.max_kv_len, self.device
                 )
             )
         self.decode_cuda_graph_metadata: Dict = {
@@ -2665,10 +2653,7 @@ class DeepseekSparseAttnBackend(
             real_page_table = self._transform_table_1_to_real(page_table_1)
             if real_page_table is not page_table_1:
                 real_page_table = _shared_graph_table(
-                    "real_page_table",
-                    *real_page_table.shape,
-                    self.device,
-                    self._graph_buffer_group,
+                    "real_page_table", *real_page_table.shape, self.device
                 ).copy_(real_page_table)
 
         paged_mqa_schedule_metadata = None
