@@ -3831,6 +3831,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise fastapi.HTTPException(
                 status_code=status_code, detail=finish_reason["message"]
             )
+        # msgpack serializes HTTPStatus (an IntEnum) as a plain int across IPC.
+        # Restore the enum so streaming callers distinguish error aborts from
+        # graceful aborts.
+        if not isinstance(status_code, HTTPStatus):
+            try:
+                finish_reason["status_code"] = HTTPStatus(status_code)
+            except ValueError:
+                pass
         return out
 
     def _release_lora_once(self, state: ReqState) -> Optional[asyncio.Task]:

@@ -544,6 +544,46 @@ class TestEngineResponseWait(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(StopAsyncIteration):
                     await anext(stream)
 
+    async def test_stream_abort_restores_http_status_after_msgpack(self):
+        from http import HTTPStatus
+
+        from sglang.srt.managers.req_types import FINISH_ABORT
+
+        for expected in (HTTPStatus.BAD_REQUEST, HTTPStatus.SERVICE_UNAVAILABLE):
+            with self.subTest(status=expected):
+                state = _make_req_state(f"stream_msgpack_abort_{expected.value}")
+                state.obj.stream = True
+                self.tm.rid_to_state[state.obj.rid] = state
+                stream = self.tm._wait_one_response(state.obj)
+                batch = _make_batch_str_output(
+                    state.obj.rid,
+                    FINISH_ABORT("upstream error", status_code=expected).to_json(),
+                )
+                batch = io_struct.msgpack_decode(io_struct.msgpack_encode(batch))
+                self.assertIs(type(batch.finished_reasons[0]["status_code"]), int)
+                await self.tm._handle_batch_output(batch)
+                reason = (await anext(stream))["meta_info"]["finish_reason"]
+                self.assertIs(reason["status_code"], expected)
+                self.assertNotIn(state.obj.rid, self.tm.rid_to_state)
+                with self.assertRaises(StopAsyncIteration):
+                    await anext(stream)
+
+        state = _make_req_state("stream_msgpack_abort_499")
+        state.obj.stream = True
+        self.tm.rid_to_state[state.obj.rid] = state
+        stream = self.tm._wait_one_response(state.obj)
+        batch = _make_batch_str_output(
+            state.obj.rid,
+            {"type": "abort", "status_code": 499, "message": "client closed"},
+        )
+        batch = io_struct.msgpack_decode(io_struct.msgpack_encode(batch))
+        await self.tm._handle_batch_output(batch)
+        reason = (await anext(stream))["meta_info"]["finish_reason"]
+        self.assertEqual(reason["status_code"], 499)
+        self.assertNotIn(state.obj.rid, self.tm.rid_to_state)
+        with self.assertRaises(StopAsyncIteration):
+            await anext(stream)
+
     async def test_non_stream_abort_with_gateway_error_is_raised(self):
         """A non-stream abort carrying a gateway status such as 502 must become an HTTP error, not an empty 200."""
         state = _make_req_state("gateway_abort")
