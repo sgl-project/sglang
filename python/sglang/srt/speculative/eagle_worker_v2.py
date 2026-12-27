@@ -44,6 +44,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.model_executor.runner import (
     BaseRunner,
     DecodeCudaGraphRunner,
@@ -371,7 +372,7 @@ class EagleDraftWorker:
             draft_worker=self
         )
 
-    def init_cuda_graphs(self) -> tuple[dict[str, float], dict[str, float]]:
+    def init_cuda_graphs(self) -> None:
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
@@ -380,11 +381,10 @@ class EagleDraftWorker:
             self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
             if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
                 self.draft_runner.init_prefill_cuda_graph(force_for_draft_worker=True)
-            usage = self._capture_cuda_graphs()
+            self._capture_cuda_graphs()
 
         if (c := self.draft_runner.canary_manager) is not None:
             c.mark_init_finished()
-        return usage
 
     def cuda_graph_runners(self) -> list:
         return [
@@ -622,18 +622,16 @@ class EagleDraftWorker:
             f"draft-extend selection for layers {layer_ids}"
         )
 
-    def _capture_cuda_graphs(self) -> tuple[dict[str, float], dict[str, float]]:
+    def _capture_cuda_graphs(self) -> None:
         """Capture the draft worker's own cuda graphs (decode + draft-extend)."""
         self.cuda_graph_runner = None
         self.cuda_graph_runner_for_draft_extend = None
-        memory_usage: dict[str, float] = {}
-        time_usage: dict[str, float] = {}
 
         if _is_cpu or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
-            return memory_usage, time_usage
+            return
 
         if get_model().model_impl == "mindspore":
-            return memory_usage, time_usage
+            return
 
         Device2DraftCudaGraphRunner = {
             "xpu": EAGLEDraftCudaGraphRunner,
@@ -660,25 +658,23 @@ class EagleDraftWorker:
             else None
         )
         if draft_runner_cls is not None:
-            tic = time.perf_counter()
-            before_mem = get_available_gpu_memory(self.device, self.gpu_id)
-            log_info_on_rank0(
-                logger,
-                f"Capture draft decode CUDA graph begin. backend={decode_backend}, "
-                f"num_tokens_per_req={self.topk}, bs={capture_bs}, "
-                f"avail mem={before_mem:.2f} GB",
-            )
-            self.cuda_graph_runner = draft_runner_cls(self)
-            after_mem = get_available_gpu_memory(self.device, self.gpu_id)
-            capture_time = time.perf_counter() - tic
-            memory_usage["draft_decode"] = before_mem - after_mem
-            time_usage["draft_decode"] = capture_time
+            with measure_graph_capture(
+                "draft_decode", self.device, self.gpu_id
+            ) as capture:
+                log_info_on_rank0(
+                    logger,
+                    f"Capture draft decode CUDA graph begin. backend={decode_backend}, "
+                    f"num_tokens_per_req={self.topk}, bs={capture_bs}, "
+                    f"avail mem={capture.before_mem_gb:.2f} GB",
+                )
+                self.cuda_graph_runner = draft_runner_cls(self)
+            self.cuda_graph_runner.capture_usage = capture.usage
             log_info_on_rank0(
                 logger,
                 "Capture draft decode CUDA graph end. "
-                f"elapsed={capture_time:.2f} s, "
-                f"mem usage={(before_mem - after_mem):.2f} GB, "
-                f"avail mem={after_mem:.2f} GB.",
+                f"elapsed={capture.usage.time_s:.2f} s, "
+                f"mem usage={capture.usage.memory_gb:.2f} GB, "
+                f"avail mem={capture.after_mem_gb:.2f} GB.",
             )
 
         Device2ExtendCudaGraphRunner = {
@@ -802,29 +798,26 @@ class EagleDraftWorker:
             and not envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get()
             and extend_runner_cls is not None
         ):
-            tic = time.perf_counter()
-            before_mem = get_available_gpu_memory(self.device, self.gpu_id)
-            log_info_on_rank0(
-                logger,
-                f"Capture draft extend CUDA graph begin. backend={decode_backend}, "
-                f"num_tokens_per_req={self.speculative_num_draft_tokens}, "
-                f"bs={capture_bs}, avail mem={before_mem:.2f} GB",
-            )
-            self.cuda_graph_runner_for_draft_extend = extend_runner_cls(self)
-            # draft_extend is the step's last shared-buffer-reading phase; its
-            # read-done event is what the scheduler's WAR barrier waits on.
-            after_mem = get_available_gpu_memory(self.device, self.gpu_id)
-            capture_time = time.perf_counter() - tic
-            memory_usage["draft_extend"] = before_mem - after_mem
-            time_usage["draft_extend"] = capture_time
+            with measure_graph_capture(
+                "draft_extend", self.device, self.gpu_id
+            ) as capture:
+                log_info_on_rank0(
+                    logger,
+                    f"Capture draft extend CUDA graph begin. backend={decode_backend}, "
+                    f"num_tokens_per_req={self.speculative_num_draft_tokens}, "
+                    f"bs={capture_bs}, avail mem={capture.before_mem_gb:.2f} GB",
+                )
+                self.cuda_graph_runner_for_draft_extend = extend_runner_cls(self)
+                # draft_extend is the step's last shared-buffer-reading phase; its
+                # read-done event is what the scheduler's WAR barrier waits on.
+            self.cuda_graph_runner_for_draft_extend.capture_usage = capture.usage
             log_info_on_rank0(
                 logger,
                 "Capture draft extend CUDA graph end. "
-                f"elapsed={capture_time:.2f} s, "
-                f"mem usage={(before_mem - after_mem):.2f} GB, "
-                f"avail mem={after_mem:.2f} GB.",
+                f"elapsed={capture.usage.time_s:.2f} s, "
+                f"mem usage={capture.usage.memory_gb:.2f} GB, "
+                f"avail mem={capture.after_mem_gb:.2f} GB.",
             )
-        return memory_usage, time_usage
 
     def draft(self, batch: ScheduleBatch, *, with_topology: bool = False):
         draft_input: EagleDraftInput = batch.spec_info
@@ -1867,8 +1860,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
         runners = super().cuda_graph_runners()
         if self.adaptive_controller is not None:
             # Every step state keeps its own draft, verify and draft-extend
-            # runners; the workers hold only the active state's.
-            runners += self.adaptive_controller.cuda_graph_runners()
+            # runners; exclude whichever target verify runner is currently
+            # held by target_worker so target and draft stay disjoint.
+            target_ids = {
+                id(r) for r in self._target_worker.cuda_graph_runners() if r is not None
+            }
+            runners += [
+                r
+                for r in self.adaptive_controller.cuda_graph_runners()
+                if r is not None and id(r) not in target_ids
+            ]
         return runners
 
     def forward_batch_generation(
@@ -2257,9 +2258,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 draft_model_scope(),
             ):
                 self._draft_worker.init_attention_backend()
-                self._record_additional_graph_usage(
-                    self._draft_worker._capture_cuda_graphs()
-                )
+                self._draft_worker._capture_cuda_graphs()
 
             # Build target attention backend and CUDA graph runner
             target_model_runner = self._target_worker.model_runner
@@ -2280,29 +2279,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     oot_runner_cls=current_platform.get_graph_runner_cls,
                 )
             if TargetGraphRunnerCls is not None:
-                target_graph_before_mem = get_available_gpu_memory(
-                    self.device, self.gpu_id
-                )
-                target_graph_tic = time.perf_counter()
-                target_graph_runner = TargetGraphRunnerCls(
-                    target_model_runner,
-                    attn_backend=target_attn_backend,
-                    speculative_num_steps=speculative_num_steps,
-                    speculative_num_draft_tokens=speculative_num_draft_tokens,
-                )
-                target_graph_after_mem = get_available_gpu_memory(
-                    self.device, self.gpu_id
-                )
-                target_graph_time = time.perf_counter() - target_graph_tic
-                self._record_additional_graph_usage(
-                    (
-                        {
-                            "target_verify": target_graph_before_mem
-                            - target_graph_after_mem
-                        },
-                        {"target_verify": target_graph_time},
+                with measure_graph_capture(
+                    "target_verify", self.device, self.gpu_id
+                ) as capture:
+                    target_graph_runner = TargetGraphRunnerCls(
+                        target_model_runner,
+                        attn_backend=target_attn_backend,
+                        speculative_num_steps=speculative_num_steps,
+                        speculative_num_draft_tokens=speculative_num_draft_tokens,
                     )
-                )
+                target_graph_runner.capture_usage = capture.usage
 
             state = SpecRuntimeState(
                 speculative_num_steps=speculative_num_steps,

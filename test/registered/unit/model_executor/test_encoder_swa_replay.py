@@ -17,8 +17,8 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     DeepseekV4AttnBackend,
     DSV4AttnMetadata,
-    late_layer_whole_extend,
 )
+from sglang.srt.layers.attention.dsv4.late_layer_tail import late_layer_whole_extend
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.mm_utils import pad_mm_tokens
 from sglang.srt.managers.req import Req

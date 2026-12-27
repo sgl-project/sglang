@@ -30,17 +30,15 @@ def resolve_window_kv_pool(model_runner: ModelRunner) -> Optional[KVCache]:
     """The pool whose window sub-pool this runner's window layers address, or
     None when there is none.
 
-    A draft runner shares the target's allocator for token bookkeeping but owns
-    a separate KV pool, so the allocator's pool is not its pool. A frozen-KV MTP
-    draft is the exception: it reads the target's KV directly.
+    A draft runner that owns a separate non-window KV pool shares the target's
+    allocator for token bookkeeping, so it does not fall back to the allocator's
+    pool. A draft runner that borrows the target's KV pool already holds that
+    pool as ``model_runner.token_to_kv_pool`` and resolves on the first check.
     """
     active_pool = model_runner.token_to_kv_pool
     if active_pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None:
         return active_pool
-    if (
-        model_runner.is_draft_worker
-        and not model_runner.spec_algorithm.is_frozen_kv_mtp()
-    ):
+    if model_runner.is_draft_worker:
         return None
     kvcache = model_runner.token_to_kv_pool_allocator.get_kvcache()
     if kvcache.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None:
@@ -162,9 +160,7 @@ class AttentionBackend(ABC):
 
     @property
     def kv_layers(self) -> KVLayerRouter:
-        """Per-layer KV of ``token_to_kv_pool``, derived on every access: a
-        frozen-KV MTP draft swaps its backend's pool for the target's, and its
-        reads and writes must follow the swap."""
+        """Per-layer KV router of ``token_to_kv_pool``."""
         return self.token_to_kv_pool.layer_router
 
     def get_fused_kv_write_buffers(
