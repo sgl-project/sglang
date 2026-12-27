@@ -83,10 +83,10 @@ export const config = {
         {
           id: "low-latency",
           label: "Low Latency",
-          subtitle: "8-GPU · All-Reduce EP",
+          subtitle: "8-GPU · TP8 · EP8",
           disabled: (s) => s.quant === "bf16" || s.hw === "dgx-station",
           disableReason:
-            "Low Latency uses 8-GPU All-Reduce EP (MXFP4 or MXFP8). Use High Throughput for 16-GPU BF16, or Balanced on 2× DGX Station.",
+            "Low Latency uses TP8 and EP8 (MXFP4 or MXFP8). Use High Throughput for 16-GPU BF16, or Balanced on 2× DGX Station.",
         },
         {
           id: "balanced",
@@ -287,6 +287,10 @@ sgl-eval run gsm8k \\
             disableReason: "2× DGX Station uses All-Reduce EP (--moe-a2a-backend none) with host-backed experts.",
             flags: ["--moe-a2a-backend deepep_v2"],
             envOverrides: [
+              {
+                when: { hw: ["b300"], quant: ["mxfp8"], strategy: ["low-latency"] },
+                env: ["SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK=2048", "EP_DISABLE_GIN=1"],
+              },
               {
                 when: { hw: ["gb300"], quant: ["mxfp4"], strategy: ["single-node"] },
                 env: ["SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK=4096"],
@@ -665,7 +669,8 @@ sgl-eval run gsm8k \\
         match: { hw: "b300", quant: "mxfp8", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: [cap(2048)],
+        warn: "Use one NVLink domain. For hybrid mode across domains, remove EP_DISABLE_GIN=1 and configure RDMA.",
+        env: [cap(2048), "EP_DISABLE_GIN=1"],
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
