@@ -636,17 +636,18 @@ class TestStandaloneOperators(CustomTestCase):
         )
 
     def test_only_compatible_factories_can_load(self):
-        """A newer major or an older minor can change the packed weight contract."""
+        """A different major or an older minor can change the packed weight contract."""
         self.assertIn("registered", self.ops.prepare("absent"))
         path = "missing_provider:prepare_scale"
         self.register(name="scale", path=path)
         self.register(name="scale", path=path)
         with self.assertRaisesRegex(ValueError, "scale"):
             self.register(name="scale", path="other:prepare_scale")
-        self.register(name="new", path=path, api_version=(4, 0))
+        self.register(name="older", path=path, api_version=(2, 1))
+        self.register(name="newer", path=path, api_version=(4, 1))
         with patch.object(self.ops, "OPERATOR_API_VERSION", (3, 1)):
-            self.assertIn("API", self.ops.prepare("scale"))
-            self.assertIn("API", self.ops.prepare("new"))
+            for name in ("older", "newer", "scale"):
+                self.assertIn("API", self.ops.prepare(name))
         self.assertIn("missing_provider", self.ops.prepare("scale"))
         self.arch.hip = None
         self.assertIn("HIP", self.ops.prepare("scale"))
