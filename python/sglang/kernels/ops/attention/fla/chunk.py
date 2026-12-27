@@ -72,6 +72,10 @@ def chunk_gated_delta_rule_fwd(
         del A
         A = None
 
+    if is_intel and not use_initial_state:
+        raise NotImplementedError(
+            "use_initial_state=False is not supported by the Intel XPU GDN kernel"
+        )
     h, v_new = chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,

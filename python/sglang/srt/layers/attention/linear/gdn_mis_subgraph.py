@@ -286,6 +286,7 @@ class GDNMISSubgraphCache:
         self.static_b: Optional[torch.Tensor] = None
         self.static_output: Optional[torch.Tensor] = None
         self.is_precaptured: bool = False
+        self.capture_usage = None
         self.active_tables: Optional[GDNMISGraphTables] = None
         self.active_min_tokens: int = 0
 
@@ -297,6 +298,7 @@ class GDNMISSubgraphCache:
         self.static_b = None
         self.static_output = None
         self.is_precaptured = False
+        self.capture_usage = None
         self.active_tables = None
         self.active_min_tokens = 0
 
@@ -503,6 +505,11 @@ class GDNMISSubgraphCache:
             mem_usage_gb = max(0.0, (free_before - free_after) / (1024**3))
             elapsed = time.perf_counter() - t0
             self.is_precaptured = True
+            from sglang.srt.model_executor.graph_memory_usage import GraphCaptureUsage
+
+            self.capture_usage = GraphCaptureUsage(
+                phase="prefill", memory_gb=mem_usage_gb, time_s=elapsed
+            )
             logger.info(
                 "Pre-captured %d GDN MIS sub-graphs across %d buckets in %.2f s (mem usage=%.2f GB).",
                 len(self.graphs),
@@ -659,3 +666,6 @@ class GDNMISSubgraphCache:
 
     def clear(self) -> None:
         self._clear_capture_state()
+
+    def cleanup(self) -> None:
+        self.clear()

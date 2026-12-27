@@ -148,14 +148,18 @@ class BaseTpWorker(ABC):
 
     def cuda_graph_runners(self) -> list:
         """The graph runners init_cuda_graphs() captured, for release at shutdown."""
-        return [
-            graph_runner
-            for runner in self.model_runner_list or [self.model_runner]
-            for graph_runner in (
-                runner.prefill_cuda_graph_runner,
-                runner.decode_cuda_graph_runner,
+        runners = []
+        for runner in self.model_runner_list or [self.model_runner]:
+            runners.extend(
+                (runner.prefill_cuda_graph_runner, runner.decode_cuda_graph_runner)
             )
-        ]
+            linear_backend = getattr(
+                getattr(runner, "attn_backend", None), "linear_attn_backend", None
+            )
+            mis_cache = getattr(linear_backend, "_mis_subgraph_cache", None)
+            if mis_cache is not None and getattr(mis_cache, "is_precaptured", False):
+                runners.append(mis_cache)
+        return runners
 
     def get_pad_input_ids_func(self):
         return getattr(self.model_runner.model, "pad_input_ids", None)

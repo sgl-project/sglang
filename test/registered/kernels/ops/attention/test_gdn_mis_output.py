@@ -746,5 +746,166 @@ class TestGDNMISOutput(CustomTestCase):
         torch.testing.assert_close(got_out, ref_out, rtol=0, atol=0)
         torch.testing.assert_close(dirty_state, zero_state, rtol=0, atol=0)
 
+    @torch.inference_mode()
+    def test_mis_subgraph_real_cuda_graph_replay_matches_eager(self):
+        from sglang.srt.layers.attention.linear.gdn_mis_subgraph import (
+            GDNMISSubgraphCache,
+        )
+
+        torch.manual_seed(42)
+        dtype = torch.bfloat16
+        key_heads, v_heads, dim = 2, 4, 64
+        channels = (2 * key_heads + v_heads) * dim
+        buckets = ((256, 2, 512, 16), (128, 2, 256, 8))
+
+        layer = SimpleNamespace(
+            layer_id=0,
+            num_q_heads=key_heads,
+            num_k_heads=key_heads,
+            num_v_heads=v_heads,
+            head_q_dim=dim,
+            head_k_dim=dim,
+            head_v_dim=dim,
+            q_dim=key_heads * dim,
+            k_dim=key_heads * dim,
+            v_dim=v_heads * dim,
+            conv_weights=torch.randn(channels, 4, device="cuda", dtype=dtype) * 0.1,
+            bias=None,
+            activation="silu",
+            A_log=torch.randn(v_heads, device="cuda"),
+            dt_bias=torch.zeros(v_heads, device="cuda", dtype=dtype),
+        )
+
+        conv_graph = torch.randn(6, channels, 3, device="cuda", dtype=dtype)
+        ssm_graph = torch.randn(6, v_heads, dim, dim, device="cuda", dtype=torch.float32)
+        conv_eager = conv_graph.clone()
+        ssm_eager = ssm_graph.clone()
+
+        backend_graph = object.__new__(gdn_backend.GDNAttnBackend)
+        backend_graph.enable_mis = True
+        backend_graph.kernel_dispatcher = gdn_backend.GDNKernelDispatcher(
+            LinearAttnKernelBackend.TRITON,
+            LinearAttnKernelBackend.TRITON,
+            LinearAttnKernelBackend.TRITON,
+        )
+        cache = GDNMISSubgraphCache(
+            buckets=buckets, max_staging_tokens=1024, max_graphs=16
+        )
+        backend_graph._mis_subgraph_cache = cache
+
+        backend_eager = object.__new__(gdn_backend.GDNAttnBackend)
+        backend_eager.enable_mis = True
+        backend_eager.kernel_dispatcher = backend_graph.kernel_dispatcher
+        backend_eager._mis_subgraph_cache = None
+
+        layer_cache = SimpleNamespace(conv=[conv_graph], temporal=ssm_graph)
+        mem_gb, elapsed = cache.precapture(
+            layers=[layer],
+            state_layer_cache_fn=lambda _lid: layer_cache,
+            run_segments_fn=backend_graph._run_mis_subgraph_body,
+            dtype=dtype,
+            device=torch.device("cuda"),
+            max_capture_tokens=1024,
+        )
+        self.assertTrue(cache.is_precaptured)
+        self.assertEqual(len(cache.graphs), 2)
+        self.assertIsNotNone(cache.capture_usage)
+        self.assertEqual(cache.capture_usage.phase, "prefill")
+        self.assertGreaterEqual(elapsed, 0.0)
+        self.assertGreaterEqual(mem_gb, 0.0)
+
+        def _run_case(query_len: int, item_lens: list[int], slot: int, pad_to: int):
+            delimiters = [query_len]
+            pos = query_len
+            for il in item_lens:
+                pos += il + 1
+                delimiters.append(pos)
+            seq_len = pos + 1
+            t_len = max(seq_len, pad_to)
+            slots = torch.tensor([slot], device="cuda", dtype=torch.int64)
+            fb = SimpleNamespace(
+                is_prefill_only=True,
+                extend_prefix_lens_cpu=[0],
+                extend_seq_lens_cpu=[seq_len],
+                multi_item_delimiter_indices=[torch.tensor(delimiters, dtype=torch.int64)],
+                input_ids=torch.zeros(t_len, device="cuda", dtype=torch.int64),
+            )
+            meta_g = gdn_backend.build_gdn_mis_metadata(fb, cache_indices=slots)
+            meta_e = gdn_backend.build_gdn_mis_metadata(fb, cache_indices=slots)
+            backend_graph.mis_metadata = meta_g
+            backend_eager.mis_metadata = meta_e
+            tbl = cache.prepare_batch(
+                total_tokens=t_len,
+                q_lens_cpu=meta_g.query_seq_lens_cpu,
+                q_starts_cpu=meta_g.query_src_start_loc.tolist(),
+                item_lens_cpu=meta_g.item_seq_lens_cpu,
+                item_starts_cpu=meta_g.item_src_start_loc.tolist(),
+                query_cache_indices=meta_g.batch_tensors.query_cache_indices,
+                item_ssm_indices=meta_g.batch_tensors.item_ssm_indices,
+                has_empty_queries=(
+                    meta_g.batch_tensors.empty_query_reset_indices is not None
+                ),
+            )
+            self.assertIsNotNone(tbl)
+
+            mixed_qkv = torch.randn(t_len, channels, device="cuda", dtype=dtype) * 0.2
+            a = torch.randn(t_len, v_heads, device="cuda", dtype=dtype) * 0.2
+            b = torch.randn(t_len, v_heads, device="cuda", dtype=dtype) * 0.2
+
+            out_graph = torch.full(
+                (1, t_len, v_heads, dim), -7.0, device="cuda", dtype=dtype
+            )
+            out_eager = torch.full(
+                (1, t_len, v_heads, dim), -7.0, device="cuda", dtype=dtype
+            )
+
+            # Assert real CUDA graph replay succeeded (not eager fallback).
+            replayed = cache.replay_batch(
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                output=out_graph,
+                conv_states=conv_graph,
+                ssm_states=ssm_graph,
+            )
+            self.assertTrue(replayed)
+
+            res_eager = backend_eager._forward_extend_mis(
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                conv_states=conv_eager,
+                ssm_states=ssm_eager,
+                cache_indices=slots,
+                linear_attn_output=out_eager,
+            )
+            torch.testing.assert_close(out_graph, res_eager, rtol=0, atol=0)
+            torch.testing.assert_close(conv_graph, conv_eager, rtol=0, atol=0)
+            torch.testing.assert_close(ssm_graph, ssm_eager, rtol=0, atol=0)
+
+        # 1. Large bucket -> 2. Small bucket with t_len padded past zero_len (394) ->
+        # 3. 1-token items mixed into a >=64-token item batch on a different cache slot.
+        _run_case(query_len=160, item_lens=[40, 80, 64, 30], slot=1, pad_to=448)
+        _run_case(query_len=70, item_lens=[18, 24, 26], slot=2, pad_to=448)
+        _run_case(query_len=64, item_lens=[1, 1, 1, 61], slot=4, pad_to=160)
+
+        # Teardown via cleanup() and re-precapture must still match eager bit-for-bit.
+        cache.cleanup()
+        self.assertFalse(cache.is_precaptured)
+        self.assertIsNone(cache.capture_usage)
+        self.assertEqual(len(cache.graphs), 0)
+
+        cache.precapture(
+            layers=[layer],
+            state_layer_cache_fn=lambda _lid: layer_cache,
+            run_segments_fn=backend_graph._run_mis_subgraph_body,
+            dtype=dtype,
+            device=torch.device("cuda"),
+            max_capture_tokens=1024,
+        )
+        _run_case(query_len=80, item_lens=[30, 40], slot=3, pad_to=256)
+
 if __name__ == "__main__":
     unittest.main()
