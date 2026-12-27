@@ -80,6 +80,7 @@ class KimiGridMMDataMixin:
 
     # Opt-in: processors whose image spans use full identities and wide pads.
     uses_wide_image_identity = False
+    apply_exif_orientation: bool = True
 
     @classmethod
     def _load_single_item(cls, data, modality, *args, **kwargs):
@@ -91,7 +92,9 @@ class KimiGridMMDataMixin:
         ):
             return super()._load_single_item(data, modality, *args, **kwargs)
         # hash the bytes already on the host, before nvJPEG creates a GPU tensor
-        snapshot = snapshot_media(data)
+        snapshot = snapshot_media(
+            data, apply_exif_orientation=cls.apply_exif_orientation
+        )
         with decoding_admitted_media(snapshot.data):
             image = super()._load_single_item(snapshot.data, modality, *args, **kwargs)
         return KimiLoadedImage(image, snapshot.content_digest)
@@ -128,7 +131,9 @@ class KimiGridMMDataMixin:
         return build_artifact_key(
             media.content_digest
             if isinstance(media, KimiLoadedImage)
-            else snapshot_media(media).content_digest,
+            else snapshot_media(
+                media, apply_exif_orientation=self.apply_exif_orientation
+            ).content_digest,
             modality="image",
             processor_fingerprint=self._kimi_config_fingerprint(),
         )

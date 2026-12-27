@@ -384,7 +384,9 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 data = media_io._apply_exif_orientation(data)
             if not isinstance(data, (bytes, Image.Image)):
                 raise ValueError("Invalid image")
-            return snapshot_media(data)
+            return snapshot_media(
+                data, apply_exif_orientation=cls.apply_exif_orientation
+            )
         except media_io.CLIENT_MEDIA_EXCEPTIONS as exc:
             error, cause = media_load_error(ValueError, Modality.IMAGE, source, exc)
         except Exception as exc:

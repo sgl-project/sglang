@@ -19,7 +19,7 @@ import blake3
 import numpy as np
 import torch
 import transformers
-from PIL import Image
+from PIL import ExifTags, Image
 
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.cache.digest import dataclass_items, media_identity
@@ -163,12 +163,30 @@ class MediaSnapshot:
     source: str
 
 
-def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
+def _pil_exif_orientation(image: Image.Image) -> int:
+    try:
+        orientation = image.getexif().get(ExifTags.Base.Orientation, 1)
+    except Exception:
+        return 1
+    return orientation if orientation in (2, 3, 4, 5, 6, 7, 8) else 1
+
+
+def _snapshot_pil(
+    image: Image.Image, *, apply_exif_orientation: bool = True
+) -> MediaSnapshot:
     try:
         snapshot = image.copy()
         snapshot.load()
     except OSError as e:
         raise ValueError(f"Could not decode image: {e}") from e
+    orientation = _pil_exif_orientation(image) if apply_exif_orientation else 1
+    # preserve in-memory getexif() mutations dropped by PIL Image.copy()
+    if (
+        apply_exif_orientation
+        and orientation != 1
+        and _pil_exif_orientation(snapshot) != orientation
+    ):
+        snapshot.info["exif"] = image.getexif().tobytes()
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (
@@ -190,6 +208,7 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
         palette_mode,
         palette,
         transparency_payload,
+        f"exif:{orientation}".encode(),
         payload,
     )
     return MediaSnapshot(snapshot, digest, len(payload), "pil")
@@ -321,7 +340,7 @@ def fast_uncached_media_identity(
     return None
 
 
-def snapshot_media(media: Any) -> MediaSnapshot:
+def snapshot_media(media: Any, *, apply_exif_orientation: bool = True) -> MediaSnapshot:
     """Snapshot media and hash exactly what will be handed to the decoder.
 
     Paths and URLs are deliberately not identities. They are resolved to bytes
@@ -351,7 +370,7 @@ def snapshot_media(media: Any) -> MediaSnapshot:
             ) from e
         return MediaSnapshot(payload, _digest_bytes(payload), len(payload), "bytes")
     if isinstance(media, Image.Image):
-        return _snapshot_pil(media)
+        return _snapshot_pil(media, apply_exif_orientation=apply_exif_orientation)
     if isinstance(media, torch.Tensor):
         return _snapshot_tensor(media)
     if isinstance(media, np.ndarray):

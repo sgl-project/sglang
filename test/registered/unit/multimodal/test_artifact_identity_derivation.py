@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import ExifTags, Image
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import (
     PreTrainedTokenizerFast,
@@ -79,6 +79,34 @@ def _png_bytes(width: int, height: int, color: tuple[int, int, int]) -> bytes:
     return buf.getvalue()
 
 
+def _make_wordlevel_tokenizer(
+    vocab: dict[str, int], special_tokens: list[str]
+) -> PreTrainedTokenizerFast:
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        unk_token="[UNK]",
+        additional_special_tokens=special_tokens,
+    )
+
+
+def _asymmetric_pil_with_exif(
+    orientation: int, *, in_memory_exif: bool = False
+) -> Image.Image:
+    """Build an asymmetric square RGB PIL image whose 180-degree rotation keeps
+    exact dimensions/grid while changing pixel contents."""
+    arr = np.full((64, 64, 3), [20, 40, 200], dtype=np.uint8)
+    arr[:24, :24] = [230, 30, 30]
+    img = Image.fromarray(arr, mode="RGB")
+    exif = img.getexif()
+    exif[ExifTags.Base.Orientation] = orientation
+    if in_memory_exif:
+        return img
+    img.info["exif"] = exif.tobytes()
+    return img
+
+
 def _make_qwen3_hf_processor(patch_size: int = 16) -> Qwen3VLProcessor:
     vocab = {
         "[UNK]": 0,
@@ -90,17 +118,9 @@ def _make_qwen3_hf_processor(patch_size: int = 16) -> Qwen3VLProcessor:
         "<|vision_end|>": _END,
         "<|video_pad|>": _VIDEO,
     }
-    backend = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
-    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
-    tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=backend,
-        unk_token="[UNK]",
-        additional_special_tokens=[
-            "<|vision_start|>",
-            "<|image_pad|>",
-            "<|vision_end|>",
-            "<|video_pad|>",
-        ],
+    tokenizer = _make_wordlevel_tokenizer(
+        vocab,
+        ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "<|video_pad|>"],
     )
     image_processor = Qwen2VLImageProcessor(
         size={"shortest_edge": 256, "longest_edge": 16384},
@@ -359,31 +379,150 @@ class TestArtifactProcessorsSkipRedundantTensorHashing(CustomTestCase):
         self.assertEqual(recorder.large_tensor_count, 0)
         self.assertNotEqual(skip1.mm_items[0].identity, skip2.mm_items[0].identity)
 
-        # GPU OOM -> CPU retry produces distinct feature_hash and is never cached
-        proc.clear_preprocess_cache()
-        orig_run = proc._run_image_processor
+        # GPU OOM -> CPU retry under admission="all": verify the coordinator truly
+        # rejects cache retention via cache_value() is None, produces a distinct
+        # feature_hash from both normal GPU and normal CPU baselines, and lets the
+        # next successful request preprocess again and get admitted.
+        args_all = self._publish(mm_preprocess_cache_admission="all")
+        proc_all = QwenVLImageProcessor(
+            _make_qwen3_config(16), args_all, hf, None, skip_mm_pool=True
+        )
+        self.addCleanup(proc_all.shutdown)
+        orig_run = proc_all._run_image_processor
+        run_calls = []
 
-        def oom_on_gpu(processor, entries, kwargs, device):
-            if device != "cpu":
-                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
-            return orig_run(processor, entries, kwargs, device)
+        def fake_gpu_or_oom(should_oom: bool):
+            def _run(processor, entries, kwargs, device):
+                run_calls.append(device)
+                if device != "cpu":
+                    if should_oom:
+                        raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+                    return orig_run(
+                        processor, entries, {**kwargs, "device": "cpu"}, "cpu"
+                    )
+                return orig_run(processor, entries, kwargs, device)
+
+            return _run
 
         with (
-            patch.object(proc, "_fast_image_processor_device", return_value="cuda:0"),
             patch.object(
-                proc,
+                proc_all, "_fast_image_processor_device", return_value="cuda:0"
+            ),
+            patch.object(
+                proc_all,
                 "_temporary_fast_processor_cuda_pool",
                 side_effect=lambda _dev: nullcontext(),
             ),
-            patch.object(proc, "_run_image_processor", side_effect=oom_on_gpu),
             patch.object(torch.cuda, "empty_cache"),
         ):
-            (oom_artifact,) = asyncio.run(proc.prepare_media_artifacts([img_a]))
-        self.assertTrue(oom_artifact.cpu_oom_fallback)
-        self.assertIsNone(oom_artifact.cache_value())
-        self.assertEqual(len(proc.mm_preprocess_cache), 0)
+            with patch.object(
+                proc_all, "_run_image_processor", side_effect=fake_gpu_or_oom(True)
+            ):
+                (oom_artifact,) = asyncio.run(proc_all.prepare_media_artifacts([img_a]))
+            self.assertTrue(oom_artifact.cpu_oom_fallback)
+            self.assertIsNone(oom_artifact.cache_value())
+            self.assertEqual(len(proc_all.mm_preprocess_cache), 0)
+            self.assertEqual(run_calls, ["cuda:0", "cpu"])
+
+            run_calls.clear()
+            with patch.object(
+                proc_all, "_run_image_processor", side_effect=fake_gpu_or_oom(False)
+            ):
+                (ok_artifact,) = asyncio.run(proc_all.prepare_media_artifacts([img_a]))
+                # subsequent request hits the newly admitted cache entry without running processor
+                (hit_artifact,) = asyncio.run(proc_all.prepare_media_artifacts([img_a]))
+
+        self.assertFalse(ok_artifact.cpu_oom_fallback)
+        self.assertEqual(len(proc_all.mm_preprocess_cache), 1)
+        self.assertEqual(run_calls, ["cuda:0"])
+        self.assertEqual(ok_artifact.feature_hash, hit_artifact.feature_hash)
+        # OOM retry hash differs from both normal GPU baseline and normal CPU baseline
+        self.assertNotEqual(oom_artifact.feature_hash, ok_artifact.feature_hash)
         self.assertNotEqual(
             oom_artifact.feature_hash, int.from_bytes(out1.mm_items[0].identity, "big")
+        )
+
+    def test_pil_exif_orientation_1_vs_3_reuse_admission_produces_distinct_tensors_and_identities(
+        self,
+    ):
+        """Two asymmetric PIL images with identical stored RGB pixels but EXIF
+        orientations 1 vs 3 preserve dimensions/grid under 180-degree rotation.
+        Under reuse admission both preprocess independently and must produce
+        distinct tensors and distinct derived identities."""
+        for in_memory_exif in (False, True):
+            with self.subTest(in_memory_exif=in_memory_exif):
+                ori1 = _asymmetric_pil_with_exif(1, in_memory_exif=in_memory_exif)
+                ori3 = _asymmetric_pil_with_exif(3, in_memory_exif=in_memory_exif)
+                self.assertEqual(ori1.tobytes(), ori3.tobytes())
+                self.assertNotEqual(
+                    snapshot_media(ori1, apply_exif_orientation=True).content_digest,
+                    snapshot_media(ori3, apply_exif_orientation=True).content_digest,
+                )
+                self.assertEqual(
+                    snapshot_media(ori1, apply_exif_orientation=False).content_digest,
+                    snapshot_media(ori3, apply_exif_orientation=False).content_digest,
+                )
+
+        # Qwen-VL under reuse admission (first miss unretained, second miss rotates)
+        args = self._publish(
+            mm_preprocess_cache_size_mb=32, mm_preprocess_cache_admission="reuse"
+        )
+        hf = _make_qwen3_hf_processor(16)
+        qwen = QwenVLImageProcessor(
+            _make_qwen3_config(16), args, hf, None, skip_mm_pool=True
+        )
+        self.addCleanup(qwen.shutdown)
+        prompt = "describe <|vision_start|><|image_pad|><|vision_end|>"
+        ori1 = _asymmetric_pil_with_exif(1)
+        ori3 = _asymmetric_pil_with_exif(3)
+        recorder = _RecordingDigests()
+        with recorder.patch():
+            out1 = asyncio.run(
+                qwen.process_mm_data_async([ori1], prompt, GenerateReqInput())
+            )
+            out3 = asyncio.run(
+                qwen.process_mm_data_async([ori3], prompt, GenerateReqInput())
+            )
+            out3_repeat = asyncio.run(
+                qwen.process_mm_data_async([ori3], prompt, GenerateReqInput())
+            )
+        self.assertEqual(recorder.large_tensor_count, 0)
+        self.assertEqual(out1.mm_items[0].feature.shape, out3.mm_items[0].feature.shape)
+        self.assertFalse(
+            torch.equal(out1.mm_items[0].feature, out3.mm_items[0].feature)
+        )
+        self.assertNotEqual(out1.mm_items[0].identity, out3.mm_items[0].identity)
+        self.assertEqual(out3.mm_items[0].identity, out3_repeat.mm_items[0].identity)
+
+        # Muse-Spark under reuse admission
+        muse = self._make_muse_spark(args)
+        muse_recorder = _RecordingDigests()
+        with muse_recorder.patch():
+            m1 = asyncio.run(
+                muse.process_mm_data_async(
+                    image_data=[ori1],
+                    input_text="look <image>",
+                    request_obj=GenerateReqInput(),
+                )
+            )
+            m3 = asyncio.run(
+                muse.process_mm_data_async(
+                    image_data=[ori3],
+                    input_text="look <image>",
+                    request_obj=GenerateReqInput(),
+                )
+            )
+        self.assertEqual(muse_recorder.large_tensor_count, 0)
+        self.assertEqual(m1.mm_items[0].feature.shape, m3.mm_items[0].feature.shape)
+        self.assertFalse(torch.equal(m1.mm_items[0].feature, m3.mm_items[0].feature))
+        self.assertNotEqual(m1.mm_items[0].identity, m3.mm_items[0].identity)
+
+        # Processors with apply_exif_orientation=False (e.g. Kimi-K3) keep ignoring EXIF
+        kimi = self._make_kimi_k3(args)
+        self.assertFalse(kimi.apply_exif_orientation)
+        self.assertEqual(
+            kimi.snapshot_media_source(ori1, Modality.IMAGE).content_digest,
+            kimi.snapshot_media_source(ori3, Modality.IMAGE).content_digest,
         )
 
     def test_qwen_vl_uncached_with_content_hashes_never_collides(self):
@@ -410,11 +549,7 @@ class TestArtifactProcessorsSkipRedundantTensorHashing(CustomTestCase):
         self.assertEqual(artifacts[0].artifact_key, artifacts[1].artifact_key)
         self.assertNotEqual(artifacts[0].feature_hash, artifacts[1].feature_hash)
 
-    def test_kimi_k3_artifact_skips_dead_tensor_hash_and_matches_identity(self):
-        args = self._publish(mm_preprocess_cache_size_mb=8)
-        img_a = _png_bytes(56, 28, (10, 20, 30))
-        img_b = _png_bytes(56, 28, (40, 50, 60))
-
+    def _make_kimi_k3(self, args: ServerArgs) -> KimiK3ImageProcessor:
         class _StubMediaProc:
             media_proc_cfg = {
                 "patch_size": 14,
@@ -450,6 +585,44 @@ class TestArtifactProcessorsSkipRedundantTensorHashing(CustomTestCase):
         )
         proc = KimiK3ImageProcessor(cfg, args, hf, transport_mode=None)
         self.addCleanup(proc.shutdown)
+        return proc
+
+    def _make_muse_spark(self, args: ServerArgs) -> MuseSpark1xOmniMultimodalProcessor:
+        vocab = {
+            "[UNK]": 0,
+            "look": 1,
+            "<image>": 2,
+            "<video>": 3,
+            "<audio>": 4,
+            "<|image_start|>": 5,
+            "<|image_end|>": 6,
+            "<|patch|>": 7,
+            "<|vid_start|>": 8,
+            "<|vid_end|>": 9,
+            "<|vid_frame_separator|>": 10,
+            "<|video|>": 11,
+            "<|audio|>": 12,
+        }
+        tok = _make_wordlevel_tokenizer(vocab, [k for k in vocab if k.startswith("<")])
+        cfg = SimpleNamespace(
+            architectures=["MuseSparkForConditionalGeneration"],
+            vision_config=SimpleNamespace(
+                patch_size=14, patch_temporal=2, merge_size=2
+            ),
+            audio_config=SimpleNamespace(patch_sizes=[2, 2]),
+            to_dict=lambda: {"model_type": "muse_spark"},
+        )
+        proc = MuseSpark1xOmniMultimodalProcessor(
+            cfg, args, tok, None, skip_mm_pool=True
+        )
+        self.addCleanup(proc.shutdown)
+        return proc
+
+    def test_kimi_k3_artifact_skips_dead_tensor_hash_and_matches_identity(self):
+        args = self._publish(mm_preprocess_cache_size_mb=8)
+        img_a = _png_bytes(56, 28, (10, 20, 30))
+        img_b = _png_bytes(56, 28, (40, 50, 60))
+        proc = self._make_kimi_k3(args)
 
         recorder = _RecordingDigests()
         with (
@@ -475,40 +648,7 @@ class TestArtifactProcessorsSkipRedundantTensorHashing(CustomTestCase):
         args = self._publish(
             mm_preprocess_cache_size_mb=32, mm_preprocess_cache_admission="all"
         )
-        vocab = {
-            "[UNK]": 0,
-            "look": 1,
-            "<image>": 2,
-            "<video>": 3,
-            "<audio>": 4,
-            "<|image_start|>": 5,
-            "<|image_end|>": 6,
-            "<|patch|>": 7,
-            "<|vid_start|>": 8,
-            "<|vid_end|>": 9,
-            "<|vid_frame_separator|>": 10,
-            "<|video|>": 11,
-            "<|audio|>": 12,
-        }
-        backend = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
-        backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
-        tok = PreTrainedTokenizerFast(
-            tokenizer_object=backend,
-            unk_token="[UNK]",
-            additional_special_tokens=[k for k in vocab if k.startswith("<")],
-        )
-        cfg = SimpleNamespace(
-            architectures=["MuseSparkForConditionalGeneration"],
-            vision_config=SimpleNamespace(
-                patch_size=14, patch_temporal=2, merge_size=2
-            ),
-            audio_config=SimpleNamespace(patch_sizes=[2, 2]),
-            to_dict=lambda: {"model_type": "muse_spark"},
-        )
-        proc = MuseSpark1xOmniMultimodalProcessor(
-            cfg, args, tok, None, skip_mm_pool=True
-        )
-        self.addCleanup(proc.shutdown)
+        proc = self._make_muse_spark(args)
 
         img_a = _png_bytes(56, 56, (100, 150, 200))
         img_b = _png_bytes(56, 56, (200, 150, 100))
@@ -627,13 +767,7 @@ class TestSinglePassProcessorsEliminateDoubleHash(CustomTestCase):
             "<slice>": 13,
             "</slice>": 14,
         }
-        backend = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
-        backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
-        tok = PreTrainedTokenizerFast(
-            tokenizer_object=backend,
-            unk_token="[UNK]",
-            additional_special_tokens=list(vocab.keys())[1:],
-        )
+        tok = _make_wordlevel_tokenizer(vocab, list(vocab.keys())[1:])
         cfg = SimpleNamespace(
             image_token_id=9,
             video_token_id=10,
@@ -699,13 +833,7 @@ class TestSinglePassProcessorsEliminateDoubleHash(CustomTestCase):
 
     def test_nemotron_parse_hashes_feature_once(self):
         vocab = {"[UNK]": 0, "parse": 1, "<pad>": 9}
-        backend = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
-        backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
-        tok = PreTrainedTokenizerFast(
-            tokenizer_object=backend,
-            unk_token="[UNK]",
-            additional_special_tokens=["<pad>"],
-        )
+        tok = _make_wordlevel_tokenizer(vocab, ["<pad>"])
         hf = SimpleNamespace(
             tokenizer=tok,
             image_processor=lambda images, return_tensors: {

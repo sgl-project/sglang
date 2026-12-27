@@ -305,7 +305,9 @@ class MediaArtifactCacheMixin:
             raise NotImplementedError(
                 f"{modality.name.lower()} artifact identity requires a model adapter"
             )
-        return snapshot_media(source)
+        return snapshot_media(
+            source, apply_exif_orientation=self.apply_exif_orientation
+        )
 
     def prepare_artifact_batch(
         self, entries: Sequence[MediaArtifactInput]

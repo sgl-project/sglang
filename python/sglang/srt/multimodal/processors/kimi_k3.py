@@ -945,7 +945,9 @@ class KimiK3ImageProcessor(
         digest = (
             media.content_digest
             if isinstance(media, KimiLoadedImage)
-            else snapshot_media(media).content_digest
+            else snapshot_media(
+                media, apply_exif_orientation=self.apply_exif_orientation
+            ).content_digest
         )
         return self._artifact_key(
             digest, media.image if isinstance(media, KimiLoadedImage) else media

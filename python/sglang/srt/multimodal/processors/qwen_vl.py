@@ -1,6 +1,5 @@
 import logging
 import re
-import threading
 import time
 from contextlib import nullcontext
 from copy import deepcopy
@@ -152,15 +151,6 @@ if _is_cpu and _is_cpu_amx_available:
 _PREPROCESS_SOURCE_BYTES_PER_PIXEL = 18
 _PREPROCESS_TARGET_BYTES_PER_PIXEL = 24
 _PREPROCESS_GPU_BUDGET_BYTES = 512 * 1024 * 1024
-
-
-class _ChunkRunState(threading.local):
-    """Per-thread (exec_device, oom_retried) records for _run_image_processor_chunked."""
-
-    statuses: Optional[list[tuple[str, bool]]] = None
-
-
-_CHUNK_RUN_STATE = _ChunkRunState()
 
 
 def _media_size(media) -> Optional[tuple[int, int]]:
@@ -810,10 +800,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 features, grid = self._run_image_processor(
                     processor, entries, image_kwargs, processor_device
                 )
-            _CHUNK_RUN_STATE.statuses = [("cpu", False)] * len(entries)
-            return self._split_per_image(
+            split_features, split_grid = self._split_per_image(
                 features, grid, len(entries), self._maybe_offload_features
             )
+            return split_features, split_grid, [("cpu", False)] * len(entries)
 
         factor, min_pixels, max_pixels = self._preprocess_cost_params(
             processor, image_kwargs
@@ -836,8 +826,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         features, grid, len(entries), self._maybe_offload_features
                     )
                     del features
-                _CHUNK_RUN_STATE.statuses = [("gpu", False)] * len(entries)
-                return split_features, split_grid
+                return split_features, split_grid, [("gpu", False)] * len(entries)
             except RuntimeError as e:
                 if not is_cuda_out_of_memory(e):
                     raise
@@ -847,8 +836,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             features, grid = self._run_image_processor_on_cpu(
                 processor, entries, image_kwargs
             )
-            _CHUNK_RUN_STATE.statuses = [("cpu", True)] * len(entries)
-            return self._split_per_image(features, grid, len(entries), _keep)
+            split_features, split_grid = self._split_per_image(
+                features, grid, len(entries), _keep
+            )
+            return split_features, split_grid, [("cpu", True)] * len(entries)
 
         feature_parts, grid_parts, statuses = [], [], []
         offload_chunk = self._chunk_output_offload()
@@ -882,8 +873,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 statuses.extend([("gpu", False)] * len(chunk))
             feature_parts.extend(f)
             grid_parts.append(g)
-        _CHUNK_RUN_STATE.statuses = statuses
-        return feature_parts, torch.cat(grid_parts, dim=0)
+        return feature_parts, torch.cat(grid_parts, dim=0), statuses
 
     @staticmethod
     def _split_per_image(features, image_grid_thw, num_images, offload):
@@ -1046,30 +1036,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 return None
         return coerced
 
-    def _run_chunked_with_status(
-        self,
-        processor,
-        entries: list[MediaArtifactInput],
-        image_kwargs: dict[str, Any],
-        processor_device: Optional[str],
-    ) -> tuple[list[torch.Tensor], torch.Tensor, list[tuple[str, bool]]]:
-        default_device = (
-            "gpu"
-            if processor_device is not None and str(processor_device) != "cpu"
-            else "cpu"
-        )
-        _CHUNK_RUN_STATE.statuses = None
-        try:
-            features, grid = self._run_image_processor_chunked(
-                processor, entries, image_kwargs, processor_device
-            )
-            statuses = _CHUNK_RUN_STATE.statuses
-        finally:
-            _CHUNK_RUN_STATE.statuses = None
-        if statuses is None or len(statuses) != len(entries):
-            statuses = [(default_device, False)] * len(entries)
-        return features, grid, statuses
-
     def _preprocess_image_features(
         self,
         processor,
@@ -1092,7 +1058,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 "temporal_patch_size": 1,
                 "_sglang_skip_pixel_cast": True,
             }
-            raw_features, raw_grid, raw_statuses = self._run_chunked_with_status(
+            raw_features, raw_grid, raw_statuses = self._run_image_processor_chunked(
                 processor, entries, direct_kwargs, processor_device
             )
             coerced = self._coerce_direct_uint8_features(
@@ -1101,7 +1067,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             if coerced is not None:
                 return coerced, raw_grid, [plan.spec] * len(entries), raw_statuses
 
-        features, image_grid_thw, statuses = self._run_chunked_with_status(
+        features, image_grid_thw, statuses = self._run_image_processor_chunked(
             processor, entries, image_kwargs, processor_device
         )
         if plan is None:
