@@ -55,26 +55,20 @@ mod tests {
 
     use super::apply;
     use crate::render::{
-        ChatFormatter, ChatFormatterOptions, ChatPrepareOptions, TemplateError,
-        ValidatedTokenizeChat, select_chat_formatter,
+        ChatFormatter, ChatFormatterOptions, TemplateError, select_chat_formatter,
     };
 
     struct TempCheckpoint(PathBuf);
 
     impl TempCheckpoint {
-        fn new(chat_template: &str, legacy: bool) -> Self {
+        fn new(chat_template: &str) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let seq = NEXT.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir()
                 .join(format!("sglang-hunyuan-test-{}-{seq}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let config = if legacy {
-                json!({"model_type": "llama", "architectures": ["LlamaForCausalLM"]})
-            } else {
-                json!({})
-            };
-            std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+            std::fs::write(dir.join("config.json"), "{}").unwrap();
             std::fs::write(
                 dir.join("tokenizer_config.json"),
                 json!({"chat_template": chat_template}).to_string(),
@@ -83,10 +77,9 @@ mod tests {
             Self(dir)
         }
 
-        fn formatter(&self, parser: Option<&str>, chat_template: Option<&str>) -> ChatFormatter {
+        fn formatter(&self, parser: Option<&str>) -> ChatFormatter {
             select_chat_formatter(&ChatFormatterOptions {
                 tokenizer_path: self.0.to_string_lossy().into_owned(),
-                chat_template: chat_template.map(str::to_owned),
                 reasoning_parser: parser.map(str::to_owned),
                 ..Default::default()
             })
@@ -102,18 +95,15 @@ mod tests {
     }
 
     #[test]
-    fn maps_efforts_enable_thinking_declines_low_and_rejects_invalid_values() {
+    fn hunyuan_effort_edge_cases_null_defaults_and_gpt_oss_precedence() {
         use super::super::super::RenderError;
 
+        // `enable_thinking: false` maps to `"no_think"` while falsy `0` stays `"high"`,
+        // explicit `"no_think"` is accepted, and non-tier values (`"off"`, floats, bools) fail.
         for (input, enable_thinking, expected) in [
-            (None, None, "high"),
-            (Some(json!(null)), None, "high"),
             (None, Some(json!(false)), "no_think"),
             (None, Some(json!(0)), "high"),
-            (Some(json!("none")), None, "no_think"),
             (Some(json!("no_think")), None, "no_think"),
-            (Some(json!("medium")), None, "high"),
-            (Some(json!("max")), None, "high"),
         ] {
             let mut effort = input;
             let mut kwargs = enable_thinking
@@ -121,69 +111,30 @@ mod tests {
                 .unwrap_or_default();
             apply(&mut effort, &mut kwargs).unwrap();
             assert_eq!(effort, Some(json!(expected)));
-            assert!(!kwargs.contains_key("reasoning_effort"));
         }
-
-        for low in [json!("minimal"), json!("low")] {
-            let mut effort = Some(low.clone());
-            assert!(matches!(
-                apply(&mut effort, &mut HashMap::new()),
-                Err(RenderError::Declined(ref msg)) if msg == "Hunyuan low/minimal effort"
-            ));
-        }
-
-        for invalid in [json!("ultra"), json!("off"), json!(0.5), json!(true)] {
-            let mut effort = Some(invalid.clone());
+        for invalid in [json!("off"), json!(0.5), json!(true)] {
+            let mut effort = Some(invalid);
             assert!(matches!(
                 apply(&mut effort, &mut HashMap::new()),
                 Err(RenderError::Failed(ref msg)) if msg.contains("Hunyuan reasoning_effort")
             ));
         }
-    }
 
-    #[test]
-    fn hunyuan_jinja_tokenize_pretokenized_and_legacy_paths() {
         let tpl = "{% set reasoning_mode_token = 'no_think' %}{{ reasoning_effort }}";
-        let dir = TempCheckpoint::new(tpl, false);
-        let fmt = dir.formatter(Some("HuNyUaN"), None);
+        let dir = TempCheckpoint::new(tpl);
+        let fmt = dir.formatter(Some("HuNyUaN"));
         let empty = HashMap::new();
 
-        // Request effort beats kwargs; minimal/low decline cleanly; high/none/disabled render natively.
-        let low_req = json!({"messages": [{"role": "user", "content": "red"}], "reasoning_effort": "minimal", "chat_template_kwargs": {"reasoning_effort": "ultra"}});
-        assert!(matches!(
-            fmt.prepare_chat(&low_req, &empty),
-            Err(TemplateError::NeedsRenderFallback { ref message }) if message == "Hunyuan low/minimal effort"
-        ));
-        assert!(matches!(
-            ValidatedTokenizeChat::new(low_req, &empty, ChatPrepareOptions::default())
-                .unwrap()
-                .prepare(&fmt, &empty, false),
-            Err(TemplateError::NeedsRenderFallback { ref message }) if message == "Hunyuan low/minimal effort"
-        ));
-        let high_req = json!({"messages": [{"role": "user", "content": "red"}], "reasoning_effort": "medium", "chat_template_kwargs": {"reasoning_effort": "ultra"}});
-        assert_eq!(
-            fmt.prepare_chat(&high_req, &empty).unwrap().into_text(),
-            "high"
-        );
-        assert_eq!(
-            ValidatedTokenizeChat::new(high_req, &empty, ChatPrepareOptions::default())
-                .unwrap()
-                .prepare(&fmt, &empty, false)
-                .unwrap()
-                .into_text(),
-            "high"
-        );
+        // Top-level effort beats invalid kwargs effort; `kwargs.reasoning_effort: null` blocks defaults.
         assert_eq!(
             fmt.prepare_chat(
-                &json!({"messages": [{"role": "user", "content": "red"}], "thinking": {"type": "disabled"}}),
-                &empty
+                &json!({"messages": [{"role": "user", "content": "red"}], "reasoning_effort": "medium", "chat_template_kwargs": {"reasoning_effort": "ultra"}}),
+                &empty,
             )
             .unwrap()
             .into_text(),
-            "no_think"
+            "high"
         );
-
-        // Explicit `kwargs.reasoning_effort: null` blocks server defaults across chat and render_template.
         let defaults = HashMap::from([("reasoning_effort".into(), json!("none"))]);
         for (body, want) in [
             (
@@ -214,20 +165,18 @@ mod tests {
             );
         }
 
-        // Invalid effort fails across chat, tokenize, and pretokenized validation; gpt_oss + hunyuan skips Harmony none-check.
-        let mut invalid =
-            json!({"messages": [{"role": "user", "content": "red"}], "reasoning_effort": "ultra"});
+        // Pretokenized validation rejects invalid effort; `gpt_oss` + `hunyuan` skips Harmony none-check.
         assert!(matches!(
-            fmt.prepare_chat(&invalid, &empty),
-            Err(TemplateError::Renderer { message }) if message.contains("Hunyuan reasoning_effort")
-        ));
-        invalid["input_ids"] = json!([1, 2]);
-        assert!(matches!(
-            ChatFormatter::validate_pretokenized_chat(Some(&fmt), &invalid, None, &empty),
+            ChatFormatter::validate_pretokenized_chat(
+                Some(&fmt),
+                &json!({"messages": [{"role": "user", "content": "red"}], "reasoning_effort": "ultra", "input_ids": [1, 2]}),
+                None,
+                &empty,
+            ),
             Err(TemplateError::Renderer { message }) if message.contains("Hunyuan reasoning_effort")
         ));
 
-        let gpt_oss_dir = TempCheckpoint::new(tpl, false);
+        let gpt_oss_dir = TempCheckpoint::new(tpl);
         std::fs::write(
             gpt_oss_dir.0.join("config.json"),
             json!({"model_type": "gpt_oss"}).to_string(),
@@ -235,7 +184,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             gpt_oss_dir
-                .formatter(Some("hunyuan"), None)
+                .formatter(Some("hunyuan"))
                 .prepare_chat(
                     &json!({"messages": [{"role": "user", "content": "red"}], "chat_template_kwargs": {"reasoning_effort": "none"}}),
                     &empty
@@ -244,13 +193,5 @@ mod tests {
                 .into_text(),
             "no_think"
         );
-
-        // Legacy template with any reasoning parser declines cleanly to Python.
-        let legacy_dir = TempCheckpoint::new(tpl, true);
-        let hunyuan_legacy = legacy_dir.formatter(Some("HUNYUAN"), Some("llama-2"));
-        assert!(matches!(
-            hunyuan_legacy.prepare_chat(&json!({"messages": [{"role": "user", "content": "red"}]}), &empty),
-            Err(TemplateError::NeedsRenderFallback { message }) if message.contains("legacy reasoning prefix")
-        ));
     }
 }

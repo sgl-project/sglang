@@ -91,7 +91,7 @@ renders the model:
      top-level `reasoning_effort` and backfill unset effort. Callers use
      `TemplateArgs::new` (or `render_request`). Model-specific effort hooks
      (`ModelEffort` / `ModelReasoningHooks`) also handle Hunyuan
-     (`models/hunyuan.rs`, including `_hunyuan_supports_low_effort`) and Nemotron
+     (`models/hunyuan.rs`, declining `minimal`/`low` to Python) and Nemotron
      3 (`models/nemotron.rs`, `low_effort = true` injection).
    - `chat_encoding.resolve_chat_encoding_spec`: which branch renders the model
      (a spec such as `dsv41`, `dsv4`, `dsv32`, `kimi_k3` — shared by `KimiK3`
