@@ -521,15 +521,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             dt_bias=self.dt_bias,
         )
         if _is_npu:
-            conv_loader = self.conv1d.weight.weight_loader
+            original_conv_loader = self.conv1d.weight.weight_loader
 
-            def load_conv_weight(param, loaded_weight):
-                conv_loader(param, loaded_weight)
+            def wrapped_conv_loader(param, loaded_weight):
+                original_conv_loader(param, loaded_weight)
                 self._refresh_npu_conv_weights()
 
-            self._override_weight_loader(self.conv1d.weight, load_conv_weight)
-            # Direct updates bypass the parameter's weight loader.
-            self._refresh_after_direct_weight_update = self._refresh_npu_conv_weights
+            self._override_weight_loader(self.conv1d.weight, wrapped_conv_loader)
 
         self.norm = RMSNormGated(
             self.head_v_dim,
@@ -583,6 +581,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         cached = getattr(self.attn, "_conv_weights_t", None)
         if cached is not None:
             cached.copy_(self.attn.conv_weights.transpose(0, 1))
+
+    def _refresh_after_direct_weight_update(self) -> None:
+        # Direct updates bypass the parameter's weight loader.
+        if _is_npu:
+            self._refresh_npu_conv_weights()
 
     @staticmethod
     def _override_weight_loader(param, loader):

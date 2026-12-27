@@ -319,6 +319,7 @@ class TestGetConvWeightsT(CustomTestCase):
         self.assertEqual(first.shape, (4, 24))
         self.assertTrue(torch.equal(first, layer.conv_weights.transpose(0, 1)))
 
+    @patch("sglang.srt.models.qwen3_5._is_npu", True)
     def test_qwen_gdn_reload_updates_captured_weights(self):
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
             _model_load_weights_direct,
@@ -333,7 +334,7 @@ class TestGetConvWeightsT(CustomTestCase):
             linear_value_head_dim=16,
             linear_conv_kernel_dim=4,
         )
-        with published_topology(device="cpu"), patch.object(qwen3_5, "_is_npu", True):
+        with published_topology(device="cpu"):
             gdn = qwen3_5.Qwen3_5GatedDeltaNet(config, layer_id=0)
 
         backend = _make_backend()
