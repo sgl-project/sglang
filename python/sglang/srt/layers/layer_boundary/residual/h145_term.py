@@ -44,6 +44,7 @@ struct P {
   const u16* w;      // [HID] final norm weight
   u16* z;            // [M, HID] bf16 contracted (pre-norm)
   u16* out;          // [M, HID] bf16 normed
+  u16* s_dbg;        // [M, 4, HID] bf16 post streams (self-check only; null in service)
   float eps;
 };
 
@@ -99,9 +100,11 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h145_term(const P p) {
       bv[s][8 * i + 4] = u1.x; bv[s][8 * i + 5] = u1.y; bv[s][8 * i + 6] = u1.z; bv[s][8 * i + 7] = u1.w;
     }
   }
-  u32 zv[16];
+  u32 zv[16], sdbg[4][16];
 #pragma unroll
   for (int k = 0; k < 16; ++k) {
+#pragma unroll
+    for (int o = 0; o < 4; ++o) sdbg[o][k] = 0;
     u32 hz = 0;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -110,20 +113,40 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h145_term(const P p) {
       float bb[4];
 #pragma unroll
       for (int s = 0; s < 4; ++s) bb[s] = bf2f(bv[s][k] >> sh);
-      float acc = 0.f;
+      float sv[4];
 #pragma unroll
       for (int o = 0; o < 4; ++o) {
+#if POST_FMA == 1
         float x = __fmul_rn(c[o], dd);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-#if POST_FMA
-          x = __fmaf_rn(a[i][o], bb[i], x);
+        for (int i = 0; i < 4; ++i) x = __fmaf_rn(a[i][o], bb[i], x);
+#elif POST_FMA == 0
+        float x = __fmul_rn(c[o], dd);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x = __fadd_rn(x, __fmul_rn(a[i][o], bb[i]));
+#elif POST_FMA == 2
+        float x = __fmaf_rn(c[o], dd, __fmul_rn(a[0][o], bb[0]));
+#pragma unroll
+        for (int i = 1; i < 4; ++i) x = __fmaf_rn(a[i][o], bb[i], x);
+#elif POST_FMA == 4
+        float tt = __fmul_rn(a[0][o], bb[0]);
+#pragma unroll
+        for (int i = 1; i < 4; ++i) tt = __fmaf_rn(a[i][o], bb[i], tt);
+        float x = __fmaf_rn(c[o], dd, tt);
 #else
-          x = __fadd_rn(x, __fmul_rn(a[i][o], bb[i]));
+        float tt = __fmul_rn(a[0][o], bb[0]);
+#pragma unroll
+        for (int i = 1; i < 4; ++i) tt = __fmaf_rn(a[i][o], bb[i], tt);
+        float x = __fadd_rn(__fmul_rn(c[o], dd), tt);
 #endif
-        }
-        acc = __fadd_rn(acc, bf2f(f2bf(x)));
+        sv[o] = bf2f(f2bf(x));
+        if (p.s_dbg) sdbg[o][k] |= f2bf(x) << sh;
       }
+#if SUM_ORD == 0
+      float acc = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(0.f, sv[0]), sv[1]), sv[2]), sv[3]);
+#else
+      float acc = __fadd_rn(__fadd_rn(sv[0], sv[1]), __fadd_rn(sv[2], sv[3]));
+#endif
       hz |= f2bf(__fmul_rn(acc, 0.25f)) << sh;
     }
     zv[k] = hz;
@@ -161,17 +184,26 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h145_term(const P p) {
     stg(p.z + e + 8, make_uint4(zv[8 * i + 4], zv[8 * i + 5], zv[8 * i + 6], zv[8 * i + 7]));
     stg(p.out + e, make_uint4(ov[8 * i + 0], ov[8 * i + 1], ov[8 * i + 2], ov[8 * i + 3]));
     stg(p.out + e + 8, make_uint4(ov[8 * i + 4], ov[8 * i + 5], ov[8 * i + 6], ov[8 * i + 7]));
+    if (p.s_dbg) {
+#pragma unroll
+      for (int o = 0; o < 4; ++o) {
+        const size_t f = ((size_t)row * 4 + o) * HID + (i * NT + t) * 16;
+        stg(p.s_dbg + f, make_uint4(sdbg[o][8 * i + 0], sdbg[o][8 * i + 1], sdbg[o][8 * i + 2], sdbg[o][8 * i + 3]));
+        stg(p.s_dbg + f + 8, make_uint4(sdbg[o][8 * i + 4], sdbg[o][8 * i + 5], sdbg[o][8 * i + 6], sdbg[o][8 * i + 7]));
+      }
+    }
   }
 }
 """
 
 
 class _P(ctypes.Structure):
-    _fields_ = [(n, ctypes.c_void_p) for n in ("d", "b", "a", "c", "w", "z", "out")] + [("eps", ctypes.c_float)]
+    _fields_ = [(n, ctypes.c_void_p) for n in ("d", "b", "a", "c", "w", "z", "out", "s_dbg")] + [("eps", ctypes.c_float)]
 
 
-# (POST_FMA, NORM_ORD) candidates, tried in order by the self-check; the first that is bitwise at every row count wins
-_VARIANTS = ((1, 0), (0, 0), (1, 1), (0, 1), (1, 2), (0, 2))
+# (POST_FMA, SUM_ORD, NORM_ORD) candidates, tried in order by the self-check; the first that is bitwise everywhere wins.
+# j1 (12-27) found NORM_ORD 0 right and POST_FMA 1 / SUM_ORD 0 off by 1-5 elements in 100k: hence the finer set.
+_VARIANTS = tuple((pf, so, 0) for pf in (1, 2, 4, 5, 0) for so in (0, 1))
 _VARIANT = [None]
 
 
@@ -179,19 +211,19 @@ _VARIANT = [None]
 def _kernel(variant):
     from sgl_nvidia_mega.common import jit
 
-    pf, no = variant
+    pf, so, no = variant
     major, minor = torch.cuda.get_device_capability()
-    cubin = jit.compile_source(_SOURCE, f"h145_term_v1_f{pf}_n{no}", f"sm_{major}{minor}a",
-                               ("-std=c++17", f"-DPOST_FMA={pf}", f"-DNORM_ORD={no}"))
+    cubin = jit.compile_source(_SOURCE, f"h145_term_v2_f{pf}_s{so}_n{no}", f"sm_{major}{minor}a",
+                               ("-std=c++17", f"-DPOST_FMA={pf}", f"-DSUM_ORD={so}", f"-DNORM_ORD={no}"))
     return jit.load(cubin, "h145_term", (128, 1, 1), 0)
 
 
-def _launch(d, b, a, c, w, eps, z, out, variant=None):
+def _launch(d, b, a, c, w, eps, z, out, variant=None, s_dbg=None):
     from sgl_nvidia_mega.common import jit
 
     k = _kernel(variant or _VARIANT[0])
     arg = _P(d=d.data_ptr(), b=b.data_ptr(), a=a.data_ptr(), c=c.data_ptr(), w=w.data_ptr(), z=z.data_ptr(),
-             out=out.data_ptr(), eps=float(eps))
+             out=out.data_ptr(), s_dbg=(s_dbg.data_ptr() if s_dbg is not None else 0), eps=float(eps))
     jit.launch(k, (int(d.shape[0]), 1, 1), [arg], torch.cuda.current_stream().cuda_stream)
 
 
@@ -234,12 +266,29 @@ def _selftest(state, norm, w, eps) -> bool:
             _VARIANT[0] = v
             logger.info("H145 TERM self-check passed (bitwise vs mhc_post + hc_contract + final RMSNorm), variant %s", v)
             return True
-    logger.warning("H145 TERM self-check FAILED for every variant (rows, z mismatches, out mismatches): %s; "
+    logger.warning("H145 TERM self-check FAILED for every variant (rows, wide, stream / z / out mismatches): %s; "
                    "fused tail disabled", res)
     return False
 
 
+def _rand_inputs(g, dev, m, wide):
+    d = torch.randn((m, HID), generator=g, device=dev) * 3.0
+    b = torch.randn((m, HC * HID), generator=g, device=dev) * 20.0
+    if wide:  # exponents spread over +-2^12 so that the rounding order of the post and the mean shows often
+        d = d * torch.exp2(torch.randint(-12, 13, d.shape, generator=g, device=dev).float())
+        b = b * torch.exp2(torch.randint(-12, 13, b.shape, generator=g, device=dev).float())
+    a = torch.rand((m, HC, HC), generator=g, device=dev, dtype=torch.float32)
+    c = torch.rand((m, HC), generator=g, device=dev, dtype=torch.float32) * 2.0
+    if wide:
+        a = a - 0.5
+    return d.to(torch.bfloat16), b.to(torch.bfloat16), a, c
+
+
+_ROWS = ((1, 0), (2, 0), (6, 0), (7, 0), (12, 0), (24, 0), (32, 0), (32, 0), (6, 1), (32, 1), (32, 1))
+
+
 def _selftest_variant(state, norm, w, eps, variant):
+    """[(rows, wide, post-stream mismatches, z mismatches, out mismatches)] where any differs from the stock ops."""
     from sglang.kernels.ops.layernorm.mhc import hc_contract
 
     dev = w.device
@@ -248,11 +297,9 @@ def _selftest_variant(state, norm, w, eps, variant):
     bad = []
     saved = (state.h_res, state.h_post)
     try:
-        for m in (1, 2, 6, 7, 12, 24, min(32, _MAX_ROWS)):
-            d = (torch.randn((m, HID), generator=g, device=dev) * 3.0).to(torch.bfloat16)
-            b = (torch.randn((m, HC * HID), generator=g, device=dev) * 20.0).to(torch.bfloat16)
-            a = torch.rand((m, HC, HC), generator=g, device=dev, dtype=torch.float32)
-            c = torch.rand((m, HC), generator=g, device=dev, dtype=torch.float32) * 2.0
+        for m, wide in _ROWS:
+            m = min(m, _MAX_ROWS)
+            d, b, a, c = _rand_inputs(g, dev, m, wide)
             if m == 7:
                 d[0, :4] = 0.0
                 d[0, 4:8] = -0.0
@@ -265,12 +312,14 @@ def _selftest_variant(state, norm, w, eps, variant):
                 ref_o = ref_o[0]
             z = torch.empty((m, HID), dtype=torch.bfloat16, device=dev)
             o = torch.empty_like(z)
-            _launch(d, b, a, c, w, eps, z, o, variant)
+            sd = torch.empty((m, HC * HID), dtype=torch.bfloat16, device=dev)
+            _launch(d, b, a, c, w, eps, z, o, variant, s_dbg=sd)
             torch.cuda.synchronize(dev)
+            ns = int((sd.view(torch.int16) != ref_s.reshape(m, HC * HID).view(torch.int16)).sum())
             nz = int((z.view(torch.int16) != ref_z.reshape(m, HID).view(torch.int16)).sum())
             no = int((o.view(torch.int16) != ref_o.reshape(m, HID).view(torch.int16)).sum())
-            if nz or no:
-                bad.append((m, nz, no))
+            if ns or nz or no:
+                bad.append((m, wide, ns, nz, no))
     finally:
         state.h_res, state.h_post = saved
     return bad
