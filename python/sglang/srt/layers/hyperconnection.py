@@ -21,12 +21,20 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip, is_npu
 from sglang.srt.utils.aiter import use_aiter
 
 _use_aiter = use_aiter()
 _is_npu = is_npu()
 _is_hip = is_hip()
+# The ROCm images set TORCHINDUCTOR_MAX_AUTOTUNE=1. On gfx942 that swaps the mix's down
+# projection for a Triton mm template; the default lowering is 1.35-2.27x faster at
+# 2-16384 rows on MI325X (Qwen3.8-Flash-Next).
+_MIX_COMPILE_OPTIONS = (
+    {"max_autotune": False, "max_autotune_gemm": False}
+    if is_gfx942_supported()
+    else None
+)
 # Past this the fused kernel's one-program-per-branch gate loses to the JIT
 # combine plus a separate norm (41 vs 29 us at 2048 rows on MI355X).
 _HIP_COMBINE_NORM_MAX_ROWS = 512
@@ -383,7 +391,9 @@ class GatedResidual(nn.Module):
         # Disable torch.compile on NPU; NPU graph capture remains unchanged.
         # TODO: Re-enable after both fresh-cache and cached-restart tests pass
         # on NPU with compatible dependencies.
-        self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
+        self._mix_compute = torch.compile(
+            _mix_compute, disable=_is_npu, options=_MIX_COMPILE_OPTIONS
+        )
         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
 
     def _flydsl_mix_ok(self) -> bool:
