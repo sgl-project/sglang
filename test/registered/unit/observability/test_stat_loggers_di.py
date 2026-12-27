@@ -33,6 +33,7 @@ from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.metrics_collector import (
+    RadixCacheMetricsCollector,
     SchedulerMetricsCollector,
     SchedulerStats,
     StorageMetricsCollector,
@@ -69,10 +70,12 @@ class _RecordingMetric:
         self.increments = []
         self.observations = []
         self.sets = []
+        self.bound_labels = []
 
     def labels(self, *values, **labels):
         if values:
             labels = dict(zip(self.labelnames, values, strict=True))
+        self.bound_labels.append(labels)
         return _BoundRecordingMetric(self, labels)
 
 
@@ -90,6 +93,11 @@ class _RecordingStorageMetricsCollector(StorageMetricsCollector):
 class _RecordingSchedulerMetricsCollector(SchedulerMetricsCollector):
     _counter_cls = _RecordingMetric
     _gauge_cls = _RecordingMetric
+    _histogram_cls = _RecordingMetric
+
+
+class _RecordingRadixCacheMetricsCollector(RadixCacheMetricsCollector):
+    _counter_cls = _RecordingMetric
     _histogram_cls = _RecordingMetric
 
 
@@ -606,6 +614,40 @@ class TestHiCacheHostMambaStats(CustomTestCase):
         self.assertEqual(reporter.stats.hicache_host_mamba_used_states, 0)
         self.assertEqual(reporter.stats.hicache_host_mamba_total_states, 138)
         collector.log_stats.assert_called_once_with(reporter.stats)
+
+
+class TestZeroSeededCounters(CustomTestCase):
+    """Retraction/eviction counters must export a zero series from
+    startup: a labelled counter with no bound label set is absent from
+    /metrics, so scrapers cannot tell idle from unsupported."""
+
+    def test_scheduler_retraction_counters_bound_at_init(self):
+        labels = {"model_name": "test", "tp_rank": 0, "moe_ep_rank": 0}
+        module = "sglang.srt.observability.metrics_collector"
+        schedule = SimpleNamespace(
+            prefill_delayer_max_delay_passes=10,
+            prefill_delayer_forward_passes_buckets=None,
+            prefill_delayer_wait_seconds_buckets=None,
+        )
+        with (
+            patch(f"{module}.GaugeHistogram"),
+            patch(f"{module}.get_schedule", return_value=schedule),
+        ):
+            collector = _RecordingSchedulerMetricsCollector(
+                labels=labels, server_args=None
+            )
+        for counter in (
+            collector.num_retracted_reqs_total,
+            collector.num_retracted_input_tokens_total,
+            collector.num_retracted_output_tokens_total,
+            collector.num_retraction_aborted_reqs_total,
+        ):
+            self.assertIn(labels, counter.bound_labels)
+
+    def test_radix_eviction_counter_bound_at_init(self):
+        labels = {"cache_type": "RadixCache", "tp_rank": 0}
+        collector = _RecordingRadixCacheMetricsCollector(labels=labels)
+        self.assertIn(labels, collector.eviction_num_tokens.bound_labels)
 
 
 if __name__ == "__main__":

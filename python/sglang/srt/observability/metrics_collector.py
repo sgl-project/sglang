@@ -573,6 +573,14 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             "Total number of requests that a retraction aborted with HTTP "
             "503: no KV backup or recompute can resume them.",
         )
+        # Pre-seed at 0 so /metrics distinguishes "no retractions yet"
+        # from "metric not exported" (labelled counters export no series
+        # until .labels() is first called).
+        if labels:
+            self.num_retracted_reqs_total.labels(**labels)
+            self.num_retracted_input_tokens_total.labels(**labels)
+            self.num_retracted_output_tokens_total.labels(**labels)
+            self.num_retraction_aborted_reqs_total.labels(**labels)
         self.num_paused_reqs = Gauge(
             name="sglang:num_paused_reqs",
             documentation="The number of paused requests by async weight sync.",
@@ -2674,6 +2682,10 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             "sglang:hicache_dropped_tokens_total).",
             labelnames=labels.keys(),
         )
+        # Pre-seed at 0, as for the retraction counters: a labelled
+        # counter exports no series until .labels() is first called.
+        if labels:
+            self.eviction_num_tokens.labels(**labels)
 
         self.load_back_duration_seconds = Histogram(
             name="sglang:load_back_duration_seconds",
