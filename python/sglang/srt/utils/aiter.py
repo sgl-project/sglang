@@ -33,6 +33,10 @@ def use_aiter_gfx95() -> bool:
     return use_aiter() and get_platform().is_gfx95
 
 
+def use_aiter_gfx942() -> bool:
+    return use_aiter() and get_platform().is_gfx942
+
+
 def use_aiter_bpreshuffle_gfx95() -> bool:
     return use_aiter_gfx95() and get_hip_version() >= (7, 2, 0)
 

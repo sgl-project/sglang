@@ -38,13 +38,47 @@ from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
 from sglang.srt.runtime_context import SpawnRanks, override_platform, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.device import is_host_cpu_arm64
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.inkling2_test_utils import precision_group
 from sglang.test.inkling_mxfp8_utils import build_mxfp8_decode_prologue as build
 from sglang.test.parallel_groups import publish
 
-register_cpu_ci(est_time=22, suite="base-a-test-cpu")
 register_cuda_ci(est_time=37, stage="base-c", runner_config="4-gpu-gb300")
+
+
+def test_loop_sharing_preserves_step_and_convolution_order():
+    config = Inkling2ModelConfig(
+        num_hidden_layers=4,
+        local_layer_ids=[1],
+        n_layers_per_attn_res_block=1,
+        loop_config=dict(
+            core_start=1, core_end=3, num_passes=2, gate_rank=1, is_varloop=True
+        ),
+    )
+    for share in (False, True):
+        config.configure_loop(num_passes=3, share_cache=share)
+        plan = config.loop_plan
+        steps = (
+            *plan.prelude,
+            *plan.passes[0],
+            *plan.passes[1],
+            *plan.passes[2],
+            *plan.coda,
+        )
+        assert [step.step_id for step in steps] == list(range(8))
+        physical = [0, 1, 2, 1, 2, 1, 2, 3]
+        assert [step.layer_id for step in steps] == physical
+        conv = [0, 1, 2, 4, 5, 6, 7, 3]
+        assert [
+            config.conv_layer_id(step.layer_id, step.pass_idx) for step in steps
+        ] == conv
+        kv = [config.cache_layer_id(step.layer_id, step.pass_idx) for step in steps]
+        assert kv == (physical if share else conv)
+        assert config.num_attention_layers == len(set(kv))
+        assert [config.hybrid_layer_pattern[i] for i in kv] == [
+            int(i == 1) for i in physical
+        ]
+
 
 # The released checkpoint's config.json.
 _RELEASE_CONFIG = {
