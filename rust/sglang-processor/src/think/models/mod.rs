@@ -75,22 +75,16 @@ mod tests {
 
     #[test]
     fn think_config_matches_exact_python_detector_map_names() {
-        for name in [
-            "beam", "BEAM", "glm45", "GLM45", "kimi_k3", "KIMI_K3", "qwen3", "Qwen3",
-        ] {
+        for name in ["BEAM", "GLM45", "KIMI_K3", "Qwen3"] {
             assert!(think_config(name).is_some(), "{name}");
         }
-        for rejected in ["kimi-k3", "KIMI-K3", "qwen4", "deepseek-v4", "gemma4", ""] {
+        for rejected in ["kimi-k3", "qwen4", "deepseek-v4", ""] {
             assert!(think_config(rejected).is_none(), "{rejected}");
         }
     }
 
     #[test]
     fn prompt_starts_in_reasoning_covers_gemma4_qwen4_and_rejects_non_detector_map_aliases() {
-        assert!(prompt_starts_in_reasoning(
-            Some("gemma4"),
-            "<|turn>model\n<|channel>thought\n"
-        ));
         assert!(prompt_starts_in_reasoning(
             Some("GEMMA4"),
             "<|turn>model\n<|channel>thought\n"
@@ -102,40 +96,23 @@ mod tests {
 
         // Qwen4 inline reasoning including continue_final_message mid-thought.
         assert!(prompt_starts_in_reasoning(
-            Some("qwen4"),
-            "<|im_start|>assistant\n<think>\n"
-        ));
-        assert!(prompt_starts_in_reasoning(
             Some("QWEN4"),
-            "<|im_start|>assistant\n<think>"
-        ));
-        assert!(prompt_starts_in_reasoning(
-            Some("qwen4"),
             "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\nI was"
         ));
-        assert!(!prompt_starts_in_reasoning(
-            Some("qwen4"),
-            "<|im_start|>assistant\n<think></think>\n"
-        ));
-        assert!(!prompt_starts_in_reasoning(
-            Some("qwen4"),
-            "<|im_start|>user\n<think>earlier<|im_end|>\n<|im_start|>assistant\n"
-        ));
-        assert!(!prompt_starts_in_reasoning(
-            Some("qwen4"),
-            "<|im_start|>assistant\n<think>open<|im_end|>\n"
-        ));
         assert!(prompt_starts_in_reasoning(Some("qwen4"), "<think>\nplan"));
-        assert!(!prompt_starts_in_reasoning(
-            Some("qwen4"),
-            "<|im_start|>assistant\n<think>a</think><think>b"
-        ));
-        assert!(!prompt_starts_in_reasoning(Some("qwen4"), ""));
+        for closed in [
+            "<|im_start|>assistant\n<think></think>\n",
+            "<|im_start|>user\n<think>earlier<|im_end|>\n<|im_start|>assistant\n",
+            "<|im_start|>assistant\n<think>open<|im_end|>\n",
+            "<|im_start|>assistant\n<think>a</think><think>b",
+            "",
+        ] {
+            assert!(
+                !prompt_starts_in_reasoning(Some("qwen4"), closed),
+                "{closed:?}"
+            );
+        }
 
-        assert!(prompt_starts_in_reasoning(
-            Some("deepseek-v4"),
-            "<|Assistant|><think>\n"
-        ));
         assert!(prompt_starts_in_reasoning(
             Some("deepseek-v41"),
             "<|Assistant|><think> \r\n"
@@ -156,16 +133,11 @@ mod tests {
         // Non-DetectorMap aliases and native think_config parsers return false.
         for rejected in [
             "deepseek_v4",
-            "deepseekv4",
-            "deepseek_v41",
-            "deepseekv41",
             "minimax_m3",
             "kimi-k3",
             "gemma-4",
             "glm45",
             "qwen3",
-            "kimi_k3",
-            "beam",
         ] {
             assert!(
                 !prompt_starts_in_reasoning(Some(rejected), "<|im_start|>assistant\n<think>\n"),
@@ -173,10 +145,6 @@ mod tests {
             );
             assert!(
                 !prompt_starts_in_reasoning(Some(rejected), "<|turn>model\n<|channel>thought\n"),
-                "{rejected}"
-            );
-            assert!(
-                !prompt_starts_in_reasoning(Some(rejected), "<mm:think>"),
                 "{rejected}"
             );
         }

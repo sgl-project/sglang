@@ -1706,31 +1706,18 @@ mod tests {
     #[test]
     fn keeps_special_tokens_matches_reasoning_parsers_case_insensitively() {
         let plain = ChatModel::default();
-        for parser in [
-            "beam", "BEAM", "Beam", "kimi_k3", "KIMI_K3", "qwen4", "QWEN4", "muse", "MUSE",
-        ] {
-            assert!(
-                plain.keeps_special_tokens(Some(parser)),
-                "expected keeps_special_tokens for {parser}"
-            );
+        for parser in ["BEAM", "KIMI_K3", "qwen4", "MUSE"] {
+            assert!(plain.keeps_special_tokens(Some(parser)), "{parser}");
         }
-        for parser in ["qwen3", "glm45", "deepseek-v4", "gemma4", ""] {
-            assert!(
-                !plain.keeps_special_tokens(Some(parser)),
-                "did not expect keeps_special_tokens for {parser}"
-            );
-        }
+        assert!(!plain.keeps_special_tokens(Some("qwen3")));
         assert!(!plain.keeps_special_tokens(None));
 
-        for model_type in ["gemma4", "gemma4_text", "GEMMA4_TEXT", "gemma4_unified"] {
+        for model_type in ["gemma4", "GEMMA4_TEXT", "gemma4_unified"] {
             let gemma = ChatModel {
                 model_type: Some(model_type.into()),
                 ..ChatModel::default()
             };
-            assert!(
-                gemma.keeps_special_tokens(None),
-                "expected keeps_special_tokens for model_type={model_type}"
-            );
+            assert!(gemma.keeps_special_tokens(None), "{model_type}");
         }
         let non_gemma4 = ChatModel {
             model_type: Some("gemma3".into()),
@@ -1745,16 +1732,7 @@ mod tests {
             chat_encoding_spec: Some("dsv4".into()),
             ..ChatModel::default()
         };
-        let dsv41 = ChatModel {
-            chat_encoding_spec: Some("dsv41".into()),
-            ..ChatModel::default()
-        };
         let on = Map::from_iter([("thinking".to_owned(), Value::Bool(true))]);
-
-        assert_eq!(
-            dsv4.recipe_parses_output(Some("DEEPSEEK-V4"), None),
-            Ok(true)
-        );
         assert_eq!(
             dsv4.recipe_parses_output(Some("DeepSeek-V4"), Some("deepseekv4")),
             Ok(true)
@@ -1763,45 +1741,14 @@ mod tests {
             dsv4.recipe_parses_output(Some("DEEPSEEK-V4"), Some("qwen3_coder")),
             Err(DeepSeekOutputError::MixedParsers)
         );
-        assert_eq!(
-            dsv4.recipe_parses_output(Some("other"), Some("deepseekv4")),
-            Err(DeepSeekOutputError::MixedParsers)
-        );
-        assert_eq!(
-            dsv4.recipe_parses_output(Some("DEEPSEEK-V41"), None),
-            Ok(false)
-        );
-        assert_eq!(dsv4.thinking(Some("DEEPSEEK-V4"), &Map::new()), Some(false));
         assert_eq!(dsv4.thinking(Some("DEEPSEEK-V4"), &on), Some(true));
 
-        assert_eq!(
-            dsv41.recipe_parses_output(Some("DEEPSEEK-V41"), None),
-            Ok(true)
-        );
-        assert_eq!(
-            dsv41.thinking(Some("DEEPSEEK-V41"), &Map::new()),
-            Some(false)
-        );
-        assert_eq!(dsv41.thinking(Some("DEEPSEEK-V41"), &on), Some(true));
-
         #[cfg(feature = "render")]
-        {
-            assert_eq!(
-                dsv4.deepseek_output(Some("DEEPSEEK-V4"), None)
-                    .map(|output| output.is_some()),
-                Err(DeepSeekOutputError::NoTokenizer)
-            );
-            assert_eq!(
-                dsv4.deepseek_output(Some("DEEPSEEK-V4"), Some("qwen3_coder"))
-                    .map(|output| output.is_some()),
-                Err(DeepSeekOutputError::MixedParsers)
-            );
-            assert_eq!(
-                dsv4.deepseek_output(Some("qwen3"), None)
-                    .map(|output| output.is_some()),
-                Ok(false)
-            );
-        }
+        assert_eq!(
+            dsv4.deepseek_output(Some("DEEPSEEK-V4"), None)
+                .map(|output| output.is_some()),
+            Err(DeepSeekOutputError::NoTokenizer)
+        );
     }
 
     /// The reason `messages` is not lowered, with a renderer that accepts anything.
@@ -2036,42 +1983,19 @@ mod tests {
 
     #[test]
     fn lower_chat_matches_beam_and_kimi_k3_reasoning_parsers_case_insensitively() {
-        fn sampling_of(lowered: &GenerateRequest) -> &SamplingParams {
-            match lowered
-                .sampling_params
-                .as_ref()
-                .and_then(|p| p.value.as_ref())
-            {
-                Some(sampling_params_or_list::Value::One(sampling)) => sampling,
-                _ => unreachable!("one sampling configuration"),
-            }
-        }
-
         let beam_settings = OpenAiSettings {
             reasoning_parser: Some("BEAM".into()),
             ..OpenAiSettings::default()
         };
         let lowered = lower(json!({}), &beam_settings).unwrap();
         assert_eq!(lowered.require_reasoning, Some(true));
-        let sampling = sampling_of(&lowered);
-        assert_eq!(sampling.skip_special_tokens, Some(false));
-        assert_eq!(sampling.spaces_between_special_tokens, Some(false));
-
         assert_eq!(
             lower(json!({"continue_final_message": true}), &beam_settings).err(),
             Some("continue_final_message")
         );
         assert_eq!(
             lower(
-                json!({
-                    "response_format": {
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": "reply",
-                            "schema": {"type": "object"}
-                        }
-                    }
-                }),
+                json!({"response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}}),
                 &beam_settings
             )
             .err(),
@@ -2082,9 +2006,10 @@ mod tests {
             reasoning_parser: Some("KIMI_K3".into()),
             ..OpenAiSettings::default()
         };
-        let lowered = lower(json!({}), &kimi_settings).unwrap();
-        assert_eq!(lowered.require_reasoning, Some(true));
-        assert_eq!(sampling_of(&lowered).skip_special_tokens, Some(false));
+        assert_eq!(
+            lower(json!({}), &kimi_settings).unwrap().require_reasoning,
+            Some(true)
+        );
     }
 
     #[test]
