@@ -207,13 +207,21 @@ def _construct_backend(
         initialize = stack.enter_context(
             patch.object(TRTLLMHAAttnBackend, "_init_full_attn_kv_splits")
         )
-        return TRTLLMHAAttnBackend(
-            runner, skip_prefill=window_pool is not None
-        ), initialize
+        return (
+            TRTLLMHAAttnBackend(runner, skip_prefill=window_pool is not None),
+            initialize,
+        )
 
 
 class TestTRTLLMHAPagedKV(CustomTestCase):
     def test_window_dtype_controls_fused_writes_and_bmm_scales(self):
+        """FP8 windows must write and descale with amax / 448, even when
+        the NVFP4 checkpoint stores amax / (6 * 448)."""
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            NVFP4KVCacheMethod,
+        )
+        from sglang.srt.runtime_context import override_platform
+
         fp4, fp8 = torch.float4_e2m1fn_x2, torch.float8_e4m3fn
         for full, window, draft in (
             (fp4, fp8, False),
@@ -241,8 +249,37 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
                     runner, native_fp4=full == fp4, window_pool=pool
                 )
                 layer = SimpleNamespace(
-                    layer_id=0, scaling=0.5, k_scale_float=0.25, v_scale_float=0.75
+                    layer_id=0,
+                    scaling=0.5,
+                    tp_k_head_num=2,
+                    tp_v_head_num=2,
+                    head_dim=64,
+                    v_head_dim=64,
+                    k_scale=torch.tensor([1 / 512]),
+                    v_scale=torch.tensor([1 / 256]),
+                    k_scale_float=1 / 512,
+                    v_scale_float=1 / 256,
                 )
+                if full == fp4:
+                    method = NVFP4KVCacheMethod(num_layers=2, device="cpu")
+                    with override_platform(is_sm100=True):
+                        method.load_scales_from_model(
+                            SimpleNamespace(layers=[SimpleNamespace(attn=layer)])
+                        )
+                    backend.kv_cache_quant_method = method
+                backend.token_to_kv_pool = pool
+                backend.forward_metadata = TRTLLMMHAMetadata(
+                    swa_out_cache_loc=torch.arange(2)
+                )
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE, out_cache_loc=torch.arange(2)
+                )
+                target = backend.fused_kv_write_target(layer, batch)
+                if window == fp8:
+                    self.assertEqual(target.k_scale.item(), 6 / 512)
+                    self.assertEqual(target.v_scale.item(), 6 / 256)
+                else:
+                    self.assertIsNone(target)
                 self.assertEqual(backend._layer_kv_dtype(layer), window)
                 self.assertEqual(
                     backend._should_use_fused_fp8_path(
@@ -252,7 +289,7 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
                 )
                 self.assertEqual(
                     backend._get_bmm_scales(layer),
-                    (0.125, 0.75) if window == fp8 else (0.5, 1.0),
+                    (3 / 512, 6 / 256) if window == fp8 else (0.5, 1.0),
                 )
                 layer.layer_id = 1
                 self.assertEqual(backend._layer_kv_dtype(layer), full)

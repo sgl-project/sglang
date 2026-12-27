@@ -588,6 +588,15 @@ def _validate_swa_kv_dtype(server_args: Any) -> None:
     if cfg.swa_kv_cache_dtype != "auto":
         flag = "--swa-kv-cache-dtype"
         required_dtype = "nvfp4"
+        if cfg.swa_kv_cache_dtype != "fp8_e4m3":
+            raise ValueError(
+                f"{flag} must be 'auto' or 'fp8_e4m3', got {cfg.swa_kv_cache_dtype!r}."
+            )
+        if cfg.quantization_param_path is not None:
+            raise ValueError(
+                f"{flag} uses NVFP4 checkpoint scales and does not support "
+                "--quantization-param-path."
+            )
         if skip_layers:
             raise ValueError(
                 f"{flag} cannot be combined with --kv-cache-dtype-skip-layers."

@@ -1114,8 +1114,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if kv_dtype != torch.float8_e4m3fn:
             return layer.scaling, 1.0
 
-        k_scale = self._get_scalar_scale(layer, "k_scale_float", "k_scale")
-        v_scale = self._get_scalar_scale(layer, "v_scale_float", "v_scale")
+        if self._swa_kv_dtype == torch.float8_e4m3fn:
+            k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
+        else:
+            k_scale = self._get_scalar_scale(layer, "k_scale_float", "k_scale")
+            v_scale = self._get_scalar_scale(layer, "v_scale_float", "v_scale")
         return q_scale * k_scale * layer.scaling, v_scale
 
     def init_cuda_graph_state(
@@ -1574,6 +1577,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             and kv_dtype == torch.float8_e4m3fn
         )
 
+    def _fp8_write_scales(self, layer: RadixAttention):
+        if self._swa_kv_dtype == torch.float8_e4m3fn:
+            # The NVFP4 loader already converted checkpoint scales to amax / 448
+            # for every layer, including windows. Match the BMM descales.
+            method = self.kv_cache_quant_method
+            i = layer.layer_id
+            return method.k_scales_gpu[i : i + 1], method.v_scales_gpu[i : i + 1]
+        return (
+            layer.k_scale if layer.k_scale is not None else self._default_kv_scale,
+            layer.v_scale if layer.v_scale is not None else self._default_kv_scale,
+        )
+
     def _fused_fp8_qkv_kv_cache(
         self,
         q: torch.Tensor | None,
@@ -1591,6 +1606,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # Layers without checkpoint KV scales fall back to the backend-owned
         # float32 ones tensor; letting the op synthesize one costs a fill
         # kernel per layer per forward, baked into the captured graph.
+        k_scale, v_scale = self._fp8_write_scales(layer)
         return fused_fp8_qkv_kv_cache(
             q=q,
             k=k,
@@ -1598,12 +1614,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             k_cache=k_cache,
             v_cache=v_cache,
             cache_loc=cache_loc,
-            k_scale=(
-                layer.k_scale if layer.k_scale is not None else self._default_kv_scale
-            ),
-            v_scale=(
-                layer.v_scale if layer.v_scale is not None else self._default_kv_scale
-            ),
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
 
     def fused_kv_write_target(
@@ -1637,8 +1649,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     return None
             elif cache.dim() != 2 or cache.shape[1] != kv_dim:
                 return None
-        k_scale = layer.k_scale if layer.k_scale is not None else self._default_kv_scale
-        v_scale = layer.v_scale if layer.v_scale is not None else self._default_kv_scale
+        k_scale, v_scale = self._fp8_write_scales(layer)
         if k_scale.numel() != 1 or v_scale.numel() != 1:
             return None
         return FusedKVWriteTarget(

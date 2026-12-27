@@ -84,6 +84,8 @@ class TestKVCacheDtypeSkipLayersArgs(CustomTestCase):
         )
         handle_cache_compatibility(self._make_args(**fields))
         for changes, message in (
+            (dict(swa_kv_cache_dtype="bf16"), "swa-kv-cache-dtype"),
+            (dict(quantization_param_path="scales.json"), "quantization-param-path"),
             (dict(kv_cache_dtype="fp8_e4m3"), "requires --kv-cache-dtype nvfp4"),
             (dict(skip_layers=["sliding_window"]), "cannot be combined"),
             (dict(disable_hybrid_swa_memory=True), "disable-hybrid-swa-memory"),
