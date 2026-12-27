@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import requests
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
@@ -20,10 +19,11 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
     try_cached_model,
 )
 
-register_cuda_ci(est_time=449, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=441, stage="extra-b", runner_config="4-gpu-h100")
 
 # topk=1 chains and a topk=2 tree: the relayed topology is constant for the
 # former and data-dependent for the latter, so both shapes are covered.
@@ -89,7 +89,7 @@ class TestPPSpecConsistency(CustomTestCase):
                 "avg_spec_accept_length"
             ]
         finally:
-            kill_process_tree(process.pid)
+            terminate_and_kill_process_tree(process)
         return metrics["score"], accept_length
 
     def _assert_matches(self, shape: str):

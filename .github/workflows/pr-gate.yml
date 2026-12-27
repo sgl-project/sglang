@@ -5,6 +5,10 @@ on:
         description: "Opt-in tier label (run-ci-<tier>), required besides run-ci (empty = none)"
         type: string
         default: ''
+      deprecation-message:
+        description: "Fail an opted-in PR with this message before running any tests"
+        type: string
+        default: ''
       cool-down-minutes:
         description: "Cooldown period in minutes for low-permission users; 0 disables rate limiting"
         type: number
@@ -21,7 +25,7 @@ on:
         default: label
     outputs:
       opted-in:
-        description: "'false' for a draft PR or one lacking run-ci (approval-mode commit: also an approval of its head commit, unless its author may approve) or require-label; callers skip their test jobs instead of failing"
+        description: "'false' for a draft PR or one lacking run-ci (approval-mode commit: also an approval of its head commit, unless its author may approve) or require-label. A deprecated PR opt-in also returns false and fails the gate."
         value: ${{ jobs.pr-gate.outputs.opted-in }}
 
 jobs:
@@ -33,8 +37,9 @@ jobs:
     #    or executes PR code, so it is safe for pull_request_target callers.
     runs-on: ubuntu-latest
     outputs:
-      opted-in: ${{ steps.skip.outcome == 'success' && 'false' || 'true' }}
+      opted-in: ${{ (steps.skip.outcome == 'success' || steps.deprecated.outcome == 'failure') && 'false' || 'true' }}
     env:
+      DEPRECATION_MESSAGE: ${{ inputs.deprecation-message }}
       IS_PR_EVENT: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
     steps:
       - name: Fetch latest PR info
@@ -113,7 +118,7 @@ jobs:
             core.setOutput("approved", ok ? "true" : "false");
             core.info(ok ? `${sha} may run CI.`
               : !labeled ? `The PR lacks run-ci; a maintainer must comment /tag-and-rerun-ci, which adds it and approves ${sha}.`
-              : `${sha} has no run-ci approval; a maintainer must approve this commit with /tag-and-rerun-ci.`);
+              : `${sha} has no run-ci approval; a maintainer must approve this commit with /approve-ci.`);
 
       # Live labels: event-payload expressions do not refresh on rerun. The slash handler
       # and pr-states.yml find these runs by this step's name.
@@ -128,7 +133,19 @@ jobs:
         env:
           REQUIRED_LABEL: ${{ inputs.require-label }}
           APPROVAL: ${{ inputs.approval-mode == 'commit' && '''run-ci'' and, unless its author may approve, a maintainer''s approval of this commit' || '''run-ci''' }}
-        run: echo "::notice::Tests skipped. To run them, the PR must not be a draft and needs ${APPROVAL}${REQUIRED_LABEL:+ and '$REQUIRED_LABEL'}."
+        run: |
+          if [[ -n "$DEPRECATION_MESSAGE" ]]; then
+            echo "::notice::$DEPRECATION_MESSAGE"
+          else
+            echo "::notice::Tests skipped. To run them, the PR must not be a draft and needs ${APPROVAL}${REQUIRED_LABEL:+ and '$REQUIRED_LABEL'}."
+          fi
+
+      - name: Reject deprecated opt-in
+        id: deprecated
+        if: env.IS_PR_EVENT == 'true' && steps.skip.outcome != 'success' && env.DEPRECATION_MESSAGE != ''
+        run: |
+          echo "::error::$DEPRECATION_MESSAGE"
+          exit 1
 
       - name: Enforce rate limit for low-permission actors (optional)
         if: env.IS_PR_EVENT == 'true' && inputs.cool-down-minutes > 0 && steps.skip.outcome != 'success'
@@ -276,8 +293,9 @@ jobs:
               }
             }
 
-            // Limit the number of runs we'll check in detail to avoid API rate limits
-            const MAX_RUNS_TO_CHECK = 5;
+            // Check every run of this user in the window (at most the 100 listed above). Counting
+            // runs past a fixed cap as passed rate-limited authors whose earlier runs all stopped at
+            // the gate, e.g. after reopening many PRs.
             let runsChecked = 0;
             let runsSkippedAtGate = 0;
             let recentFound = null;
@@ -290,13 +308,6 @@ jobs:
 
               runsChecked++;
               core.info(`Checking run ${run.id} (created: ${run.created_at}, conclusion: ${run.conclusion})`);
-
-              // Safety limit: if we've checked too many runs, assume the next one passed to be conservative
-              if (runsChecked > MAX_RUNS_TO_CHECK) {
-                core.warning(`Checked ${MAX_RUNS_TO_CHECK} runs; assuming this one passed gate to avoid API limits.`);
-                recentFound = run;
-                break;
-              }
 
               // Only count runs that actually passed the gate and consumed CI resources
               if (await didRunPassGate(run)) {

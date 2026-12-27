@@ -10,8 +10,8 @@ use sgl_router::config::{
     ProxyConfig, ServerConfig, StaticUrlsDiscoveryConfig,
 };
 use sgl_router::discovery::ModelId;
-use sgl_router::policies::request_tokens_for;
 use sgl_router::tokenizer::chat_formatter::{ChatFormatter, ChatTemplateKwargs};
+use sgl_router::tokenizer::prompt::request_tokens_for;
 use sgl_router::tokenizer::{adapter, TokenizerRegistry};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -312,8 +312,8 @@ fn processor_fixture_parity() {
         // One registry per server `--default-chat-template-kwargs`.
         let mut registries: HashMap<String, TokenizerRegistry> = HashMap::new();
         for case in fixture["cases"].as_array().unwrap() {
-            // A server-side template override is the processor's to check.
-            if case.get("chat_template").is_some() {
+            // A server-side template override, or a render with images, is the processor's to check.
+            if case.get("chat_template").is_some() || case["with_images"] == true {
                 continue;
             }
             let defaults = case["default_chat_template_kwargs"].clone();
