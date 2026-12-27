@@ -19,6 +19,7 @@ from sglang.srt.entrypoints.search.backend import (
 from sglang.srt.entrypoints.search.base import (
     SearchClientError,
     resolve_domain_filters,
+    url_matches_domains,
 )
 from sglang.srt.entrypoints.search.epochal_client import (
     EpochalClient,
@@ -124,6 +125,32 @@ class TestSearchPayloads(unittest.TestCase):
         ):
             with self.subTest(domains=domains, excluded=excluded):
                 self.assertEqual(resolve_domain_filters(domains, excluded), expected)
+
+    def test_dns_root_dots_are_same_domain(self):
+        """A trailing root dot must not make an allow/block rule a different domain."""
+        spam = ["spam.example"]
+        for domains, excluded, expected in (
+            (["example.com."], ["example.com"], None),
+            (["example.com"], ["example.com."], None),
+            (
+                ["example.com"],
+                ["sub.example.com.", *spam],
+                (["example.com"], ["sub.example.com"]),
+            ),
+            (
+                ["example.com."],
+                ["sub.example.com", *spam],
+                (["example.com"], ["sub.example.com"]),
+            ),
+        ):
+            with self.subTest(domains=domains, excluded=excluded):
+                self.assertEqual(resolve_domain_filters(domains, excluded), expected)
+        for url, rules in (
+            ("https://sub.example.com./x", ["sub.example.com"]),
+            ("https://sub.example.com/x", ["sub.example.com."]),
+        ):
+            with self.subTest(url=url, rules=rules):
+                self.assertTrue(url_matches_domains(url, rules))
 
     def test_epochal_sends_both_resolved_filters(self):
         epochal = EpochalClient("k")._search_payload(
