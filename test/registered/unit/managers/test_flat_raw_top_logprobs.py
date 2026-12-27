@@ -630,7 +630,6 @@ class TestSchedulerFlatAssembly(CustomTestCase):
         self.assertIs(output.input_top_logprobs_val[1][0], rows[1])
         self.assertIs(output.input_top_logprobs_idx[1][0], rows[1])
 
-
 def test_retracted_request_stays_out_of_input_logprob_path(self):
         """A retracted request with already-computed input logprobs must not
         allocate req.input_token_logprobs on re-prefill, so a later decode row
