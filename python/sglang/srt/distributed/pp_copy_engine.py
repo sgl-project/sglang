@@ -29,7 +29,12 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import msgspec
 import torch
 
-from sglang.srt.utils import cuda_vmm_utils
+from sglang.srt.utils.cuda_vmm_utils import check_drv
+
+try:
+    from cuda.bindings import driver as _drv
+except ImportError:
+    _drv = None
 
 logger = logging.getLogger(__name__)
 
@@ -62,58 +67,49 @@ class CopyEngineDescriptor(msgspec.Struct, frozen=True, array_like=True):
 class _Driver:
     """The three driver calls the transport issues; replaced by a recorder in tests."""
 
-    def __init__(self):
-        import cuda.bindings.driver as cuda
-
-        self._cuda = cuda
-
     def create_stream(self, device: torch.device) -> torch.cuda.Stream:
         """A stream of our own: a pooled torch stream may be one another component
         takes later, which would then queue behind a flag wait. Never destroyed,
         since torch may still record events on it (a freed block a copy used)."""
-        cuda = self._cuda
-        handle = cuda_vmm_utils.check_drv(
-            cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING),
+        handle = check_drv(
+            _drv.cuStreamCreate(_drv.CUstream_flags.CU_STREAM_NON_BLOCKING),
             "PP copy-engine stream creation",
         )
         return torch.cuda.ExternalStream(int(handle), device=device)
 
     def copy(self, stream: torch.cuda.Stream, dst: int, src: int, nbytes: int) -> None:
-        cuda = self._cuda
-        cuda_vmm_utils.check_drv(
-            cuda.cuMemcpyDtoDAsync(dst, src, nbytes, cuda.CUstream(stream.cuda_stream)),
+        check_drv(
+            _drv.cuMemcpyDtoDAsync(dst, src, nbytes, _drv.CUstream(stream.cuda_stream)),
             "PP copy-engine copy",
         )
 
     def write(self, stream: torch.cuda.Stream, address: int, value: int) -> None:
-        cuda = self._cuda
         # cuStreamWriteValue32 rejects memory mapped from another node. The memset runs
         # after the stream's earlier copies, so the flag still follows the data.
-        cuda_vmm_utils.check_drv(
-            cuda.cuMemsetD32Async(
-                cuda.CUdeviceptr(address),
+        check_drv(
+            _drv.cuMemsetD32Async(
+                _drv.CUdeviceptr(address),
                 value & 0xFFFFFFFF,
                 1,
-                cuda.CUstream(stream.cuda_stream),
+                _drv.CUstream(stream.cuda_stream),
             ),
             "PP copy-engine flag write",
         )
 
     def wait(self, stream: torch.cuda.Stream, address: int, value: int) -> None:
-        cuda = self._cuda
         # GEQ compares cyclically, so the counters may wrap.
-        cuda_vmm_utils.check_drv(
-            cuda.cuStreamWaitValue32(
-                cuda.CUstream(stream.cuda_stream),
-                cuda.CUdeviceptr(address),
+        check_drv(
+            _drv.cuStreamWaitValue32(
+                _drv.CUstream(stream.cuda_stream),
+                _drv.CUdeviceptr(address),
                 value & 0xFFFFFFFF,
-                cuda.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
+                _drv.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
             ),
             "PP copy-engine flag wait",
         )
 
 
-def _layout(
+def plan_layout(
     tensors: Sequence[Tuple[str, torch.Tensor]],
 ) -> Tuple[Tuple[CopyEngineEntry, ...], int]:
     """Aligned offset of each tensor in a staging slot, and the bytes they span."""
@@ -131,14 +127,6 @@ def _layout(
         )
         offset += tensor.numel() * tensor.element_size()
     return tuple(entries), offset
-
-
-def plan_layout(
-    tensors: Sequence[Tuple[str, torch.Tensor]], slot_bytes: int
-) -> Optional[Tuple[CopyEngineEntry, ...]]:
-    """Aligned offsets of each tensor in one staging slot; None when they do not fit."""
-    entries, end = _layout(tensors)
-    return entries if end <= slot_bytes else None
 
 
 def proxy_message_bytes(
@@ -168,7 +156,7 @@ def proxy_message_bytes(
             pp_proxy_residual_num_blocks=pp_proxy_residual_num_blocks,
             pp_proxy_dspark_hidden_size=pp_proxy_dspark_hidden_size,
         )
-    return _layout(list(tensors.items()))[1]
+    return plan_layout(list(tensors.items()))[1]
 
 
 def copy_engine_refusal(
@@ -221,7 +209,7 @@ def agree_on_copy_engine(
     imex = os.path.isdir(_IMEX_CHANNELS) and bool(os.listdir(_IMEX_CHANNELS))
     probe = (
         reachable,
-        cuda_vmm_utils._drv is not None,
+        _drv is not None,
         slot_bytes,
         socket.gethostname(),
         imex,
@@ -290,8 +278,8 @@ class PPCopyEngineTransport:
         """Stage `tensors` for the next rank once `ready_event` fires. Returns the
         descriptor to send on the CPU channel and the event after the staging copy
         (the sources may be reused after it), or None when they exceed a slot."""
-        entries = plan_layout(tensors, self._slot_bytes)
-        if entries is None:
+        entries, end = plan_layout(tensors)
+        if end > self._slot_bytes:
             return None
         seq = self._send_seq + 1
         slot = seq % NUM_SLOTS

@@ -14,7 +14,6 @@ import torch.distributed as dist
 from sglang.srt.distributed import pp_copy_engine as ce
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
-from sglang.srt.utils import cuda_vmm_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, fork_ranks
 
@@ -198,12 +197,16 @@ class TestCopyEngineProtocol(CustomTestCase):
         kinds = [op[0] for op in receiver._recv_stream.ops]
         self.assertEqual(kinds, ["wait", "copy", "copy", "write", "record"])
 
-    def test_layout_refuses_messages_larger_than_a_slot(self):
-        small = [("a", torch.zeros(10, dtype=torch.float32))]
-        self.assertIsNotNone(ce.plan_layout(small, 40))
-        self.assertIsNone(ce.plan_layout(small + small, 40 + 255))
-        layout = ce.plan_layout(small + small, 1024)
-        self.assertEqual([e.offset % 256 for e in layout], [0, 0])
+    def test_message_larger_than_a_slot_is_refused_before_anything_is_queued(self):
+        """The caller then sends it over NCCL: a flag wait or a used sequence number
+        left behind would stall the next copy-engine message."""
+        sender, _ = _ring(2, slot_bytes=256 + 40)
+        tensors = [(key, torch.zeros(10, dtype=torch.float32)) for key in "abc"]
+        self.assertIsNone(sender.send(tensors, ready_event=None))
+        self.assertFalse(sender.send_stream.ops)
+        descriptor, _ = sender.send(tensors[:2], ready_event=None)
+        self.assertEqual(descriptor.seq, 1)
+        self.assertEqual([entry.offset for entry in descriptor.entries], [0, 256])
 
 
 class _Transport:
@@ -369,8 +372,8 @@ class TestCopyEngineSelection(CustomTestCase):
                         tensors.append(("topk_indices", indices))
                     return tensors
 
-                self.assertIsNotNone(ce.plan_layout(message(33), slot))
-                self.assertIsNone(ce.plan_layout(message(34), slot))
+                self.assertEqual(ce.plan_layout(message(33))[1], slot)
+                self.assertGreater(ce.plan_layout(message(34))[1], slot)
 
     def test_one_rank_failing_setup_keeps_every_rank_out_of_the_next_step(self):
         """A rank that cannot allocate its staging (no IMEX channel, out of memory)
@@ -390,7 +393,7 @@ def _vote_worker(rank, store_path):
             "in_one_nvlink_domain",
             return_value=True,
         ),
-        mock.patch.object(cuda_vmm_utils, "_drv", object() if rank == 0 else None),
+        mock.patch.object(ce, "_drv", object() if rank == 0 else None),
     ):
         refusal, slot_bytes = ce.agree_on_copy_engine(
             cpu_group=dist.group.WORLD,
