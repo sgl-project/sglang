@@ -171,8 +171,8 @@ jobs:
   extra-test-1-gpu-xpu:
     needs: [check-changes, pr-gate]
     if: needs.check-changes.outputs.main_package == 'true' && needs.pr-gate.outputs.opted-in != 'false'
-    # Scheduled runs (both suites) need the multimodal pool label and sgl-ci-post-merge.
-    runs-on: ${{ github.event_name == 'schedule' && fromJSON('["bmg-multigen-models", "sgl-ci-post-merge"]') || 'intel-bmg' }}
+    # Scheduled runs go only to the dedicated sgl-ci-post-merge runner (xpu-131), outside the PR pools.
+    runs-on: ${{ github.event_name == 'schedule' && 'sgl-ci-post-merge' || 'intel-bmg' }}
     env:
       # Per-job name so parallel runners on one host never touch each other's container.
       CONTAINER_NAME: ci_sglang_xpu_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}
