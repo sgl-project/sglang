@@ -1080,6 +1080,23 @@ class TestPrepareServerArgs(CustomTestCase):
                 ["--model-path", "dummy", "--sampling-mask-max-tokens", "0"]
             ).resolve_once()
 
+    def test_triton_attention_num_kv_splits(self):
+        """A non-positive --triton-attention-num-kv-splits must fail at argument
+        resolution: reaching the Triton decode kernel with zero splits silently
+        produces NaN decode outputs (greedy) or a CUDA device-side assert
+        (sampling)."""
+        args = ServerArgs(model_path="dummy", triton_attention_num_kv_splits=4)
+        args.resolve_once()
+
+        for bad in (0, -1):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(
+                    ValueError, "--triton-attention-num-kv-splits must be >= 1"
+                ):
+                    ServerArgs(
+                        model_path="dummy", triton_attention_num_kv_splits=bad
+                    ).resolve_once()
+
     def test_removed_options_name_their_replacement(self):
         """An environment variable that no longer works stops startup with a
         message naming what to use instead; so does a legacy `SGL_` prefix of a
