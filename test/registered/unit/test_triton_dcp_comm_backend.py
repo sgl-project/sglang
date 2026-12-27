@@ -1,8 +1,12 @@
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from sglang.srt.layers.attention.triton_backend import _reduce_dcp_mha_output
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @pytest.mark.parametrize("backend", ["a2a", "fi_a2a"])
@@ -42,3 +46,7 @@ def test_dcp_mha_routes_ag_rs_by_default(a2a_reduce, ag_rs_reduce):
     assert result is expected
     ag_rs_reduce.assert_called_once_with(attn_output, attn_lse, group)
     a2a_reduce.assert_not_called()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
