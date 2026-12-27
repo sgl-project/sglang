@@ -269,6 +269,8 @@ class MuseSpark1xBf16Experts(nn.Module):
         self.use_triton = False
         # prims_ts runs every call on MajorK weights (not readable by trtllm-gen).
         self.use_prims_ts = get_moe_runner_backend().is_flashinfer_prims_ts()
+        self.localized_moe_weights: Optional[list[dict]] = None
+        self.prims_ts_resources = None
         self._triton_runner_config = None
         self._triton_interleaved = False
         self._direct_weight_update_error = None
@@ -477,7 +479,7 @@ class MuseSpark1xBf16Experts(nn.Module):
         """The FlashInfer routed MoE op; each takes the TRT-LLM arguments."""
         if self.use_prims_ts:
             # Localized layers run every call partitioned over the two domains.
-            if window is None and hasattr(self, "prims_ts_resources"):
+            if window is None and self.prims_ts_resources is not None:
                 return self._prims_ts_partitioned_moe
             from flashinfer.fused_moe import prims_ts_bf16_routed_moe
 

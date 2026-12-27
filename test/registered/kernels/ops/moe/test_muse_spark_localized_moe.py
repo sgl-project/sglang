@@ -1,12 +1,12 @@
 """Muse Spark localized decode MoE: per-domain N split against the stock launch."""
 
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
 from _muse_spark_moe_test_utils import (
     capture_cuda_graph,
+    make_fp4_experts,
     make_fp4_inputs,
     make_fp4_weight_tensors,
     run_fp4_routed_moe,
@@ -43,11 +43,8 @@ pytestmark = pytest.mark.skipif(
 
 def _layer():
     params = make_fp4_weight_tensors()
-    layer = SimpleNamespace(
-        **{k: torch.nn.Parameter(v, requires_grad=False) for k, v in params.items()}
-    )
-    layer.use_prims_ts = False
-    return layer, {k: v.clone() for k, v in params.items()}
+    layer = make_fp4_experts(use_prims_ts=False, weights=params)
+    return layer, params
 
 
 def _moe(weights, inputs, **localized):
@@ -90,10 +87,8 @@ def test_mapped_twice_keeps_full_tensor(localized_layer):
 
 @pytest.mark.parametrize("num_tokens", [16, 32, 64, 128, 256, MAX_TOKENS])
 def test_localized_matches_stock_bitwise(localized_layer, num_tokens):
-    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
-
     layer, original = localized_layer
-    localized = MuseSpark1xFp4Experts._localized_moe_kwargs(layer, num_tokens)
+    localized = layer._localized_moe_kwargs(num_tokens)
     assert localized
     ref = _run(original, num_tokens)
     weights = {name: getattr(layer, name) for name in original}
@@ -106,10 +101,8 @@ def test_localized_matches_stock_bitwise(localized_layer, num_tokens):
 
 @pytest.mark.parametrize("num_tokens", [16, MAX_TOKENS])
 def test_localized_graph_replay_with_new_inputs(localized_layer, num_tokens):
-    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
-
     layer, original = localized_layer
-    localized = MuseSpark1xFp4Experts._localized_moe_kwargs(layer, num_tokens)
+    localized = layer._localized_moe_kwargs(num_tokens)
     weights = {name: getattr(layer, name) for name in original}
     static = make_fp4_inputs(num_tokens, 0)
     graph, captured = capture_cuda_graph(lambda: _moe(weights, static, **localized))
@@ -123,7 +116,6 @@ def test_localized_graph_replay_with_new_inputs(localized_layer, num_tokens):
 
 
 def test_reload_keeps_addresses_and_graphs():
-    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
     from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
         _localize_fp4_moe_weights,
     )
@@ -145,11 +137,11 @@ def test_reload_keeps_addresses_and_graphs():
 
     before = addresses()
     num_tokens = 128
-    localized = MuseSpark1xFp4Experts._localized_moe_kwargs(layer, num_tokens)
+    localized = layer._localized_moe_kwargs(num_tokens)
     static = make_fp4_inputs(num_tokens, 0)
     graph, captured = capture_cuda_graph(lambda: _moe(weights, static, **localized))
     # A reload writes every expert parameter in place, then reruns the preparation.
-    _, fresh = _layer()
+    fresh = make_fp4_weight_tensors()
     for name, tensor in fresh.items():
         getattr(layer, name).data.copy_(tensor)
     _localize_fp4_moe_weights(layer)
@@ -160,10 +152,8 @@ def test_reload_keeps_addresses_and_graphs():
 
 @pytest.mark.parametrize("num_tokens", [1, 8, MAX_TOKENS + 1, 4096])
 def test_outside_token_range_runs_stock(localized_layer, num_tokens):
-    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
-
     layer, _ = localized_layer
-    assert MuseSpark1xFp4Experts._localized_moe_kwargs(layer, num_tokens) == {}
+    assert layer._localized_moe_kwargs(num_tokens) == {}
 
 
 if __name__ == "__main__":

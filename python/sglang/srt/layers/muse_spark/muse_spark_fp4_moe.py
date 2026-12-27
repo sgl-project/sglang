@@ -232,6 +232,11 @@ class MuseSpark1xFp4Experts(nn.Module):
 
         # prims_ts reads the same TRT-LLM weight layout.
         self.use_prims_ts = self.moe_runner_backend.is_flashinfer_prims_ts()
+        self.localized_moe_weights: Optional[list[dict]] = None
+        self.localized_moe_streams = None
+        self.localized_moe_sm_count: Optional[int] = None
+        self.prims_ts_shards = None
+        self.prims_ts_resources = None
         if self.use_prims_ts and capability not in ((10, 0), (10, 3), (10, 7)):
             raise ValueError(
                 "--moe-runner-backend flashinfer_prims_ts needs an SM100, SM103 or "
@@ -707,7 +712,7 @@ class MuseSpark1xFp4Experts(nn.Module):
 
     def _localized_moe_kwargs(self, num_tokens: int) -> dict:
         """FlashInfer's localized-MoE arguments when this call runs localized."""
-        shards = getattr(self, "localized_moe_weights", None)
+        shards = self.localized_moe_weights
         if (
             self.use_prims_ts
             or shards is None
@@ -728,7 +733,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         """The FlashInfer routed MoE op; each takes the TRT-LLM arguments."""
         if self.use_prims_ts:
             # Localized layers run every call partitioned over the two domains.
-            if hasattr(self, "prims_ts_resources"):
+            if self.prims_ts_resources is not None:
                 return self._prims_ts_partitioned_moe
             from flashinfer.fused_moe import prims_ts_fp4_block_scale_routed_moe
 
@@ -809,7 +814,7 @@ class MuseSpark1xFp4Experts(nn.Module):
         extra_kwargs: dict = {}
         if self.use_prims_ts:
             routing_tile_n = prims_ts_fp4_block_scale_moe_routing_tile_n
-            if hasattr(self, "prims_ts_resources"):
+            if self.prims_ts_resources is not None:
                 gemm1_weights, gemm1_weights_scale, w2, _ = self.prims_ts_shards
                 extra_kwargs = dict(
                     gemm2_weights=w2,

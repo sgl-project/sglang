@@ -15,13 +15,13 @@ from _muse_spark_moe_test_utils import (
     NUM_EXPERTS,
     TOP_K,
     capture_cuda_graph,
+    make_fp4_experts,
     make_fp4_inputs,
     make_fp4_weight_tensors,
     make_routing,
     run_fp4_routed_moe,
     unpermute_outputs,
 )
-from torch import nn
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -52,20 +52,14 @@ needs_domains = pytest.mark.skipif(
 
 
 def _layer(use_prims_ts, localized=False):
-    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
     from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
         _localize_fp4_moe_weights,
     )
 
-    class _Fp4Layer(MuseSpark1xFp4Experts):
-        def __init__(self):
-            nn.Module.__init__(self)
-
     torch.manual_seed(0)
-    layer = _Fp4Layer()
-    for name, value in make_fp4_weight_tensors().items():
-        layer.register_parameter(name, nn.Parameter(value, requires_grad=False))
-    layer.use_prims_ts = use_prims_ts
+    layer = make_fp4_experts(
+        use_prims_ts=use_prims_ts, weights=make_fp4_weight_tensors()
+    )
     if localized:
         _localize_fp4_moe_weights(layer)
     return layer

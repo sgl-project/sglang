@@ -155,20 +155,15 @@ def _localized_moe_streams(device_index: int):
     return streams, min(int(r.sm.smCount) for r in resources)
 
 
-# TODO: map the block scales like the weights (no copy).
+# TODO(wookjeh): map the block scales like the weights (no copy).
 def _copy_scale_halves(scale, parts) -> None:
     halves = scale.data.view(torch.uint8).view(scale.shape[0], 2, -1)
     for d in range(2):
         parts[d].view(torch.uint8).view(scale.shape[0], -1).copy_(halves[:, d])
 
 
+# Double-map (w13, w2) across two locality domains as one copy (full + N-row shards).
 def _localize_weight_params(w13, w2):
-    """Double-map ``(w13, w2)`` across two locality domains along dim 1, or None.
-
-    Each parameter keeps one physical copy mapped both as its full tensor and as
-    per-domain N-row shards. Returns ``(w13_parts, w2_parts)`` or ``None`` if a
-    row half is not a whole number of mapping units.
-    """
     from flashinfer.green_ctx import empty_split_by_locality_domain
 
     device = w13.device
@@ -185,22 +180,13 @@ def _localize_weight_params(w13, w2):
     return w13_parts, w2_parts
 
 
+# Weights share one double-mapped copy (full + per-domain shards); block scales are copied.
+# Reloads update in place so every address stays fixed and captured CUDA graphs stay valid.
 def _localize_fp4_moe_weights(layer) -> None:
-    """Give each locality domain half the N rows of every expert, in its own memory.
-
-    Row half ``d`` of a shuffled expert is FlashInfer's localized shard ``d``. The
-    weights get one copy that FlashInfer maps twice: as per-domain shards and as the
-    full tensor every other path (prefill, MegaMoE) reads. Block scales are copied:
-    their halves are below the mapping granularity.
-
-    A weight reload keeps every address, so captured CUDA graphs stay valid: the
-    weights are rewritten in place in the mapped memory, and only the scale copies
-    are refreshed here.
-    """
     from flashinfer.green_ctx import empty_per_locality_domain
 
     scales = (layer.gate_up_proj_weight_scale, layer.down_proj_weight_scale)
-    shards = getattr(layer, "localized_moe_weights", None)
+    shards = layer.localized_moe_weights
     if shards is not None:  # Reload.
         for scale, key in zip(scales, ("gemm1_weights_scale", "gemm2_weights_scale")):
             _copy_scale_halves(scale, [shard[key] for shard in shards])

@@ -28,6 +28,42 @@ def make_fp4_weight_tensors() -> dict[str, torch.Tensor]:
     )
 
 
+def make_fp4_experts(*, use_prims_ts: bool, weights: dict[str, torch.Tensor]):
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend
+    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
+    from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
+    from sglang.srt.runtime_context import get_flags
+
+    backend = (
+        MoeRunnerBackend.FLASHINFER_PRIMS_TS
+        if use_prims_ts
+        else MoeRunnerBackend.FLASHINFER_TRTLLM
+    )
+    quant_config = ModelOptFp4Config(
+        is_checkpoint_nvfp4_serialized=True, group_size=16
+    )
+    with (
+        get_flags().moe.override(
+            runner_backend=backend,
+            runner_backend_explicit=True,
+        ),
+        torch.device("cuda"),
+    ):
+        layer = MuseSpark1xFp4Experts(
+            num_experts=NUM_EXPERTS,
+            num_local_experts=LOCAL_EXPERTS,
+            local_expert_offset=LOCAL_OFFSET,
+            hidden_size=HIDDEN,
+            intermediate_size=INTER,
+            top_k=TOP_K,
+            quant_config=quant_config,
+            params_dtype=torch.bfloat16,
+        )
+    for name, value in weights.items():
+        getattr(layer, name).data.copy_(value)
+    return layer
+
+
 def make_routing(num_tokens: int, seed: int, *, packed: bool):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     ids = torch.stack(
