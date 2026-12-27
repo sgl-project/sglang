@@ -213,6 +213,17 @@ def _aiter_situ_uses_gu_interleaved_weights() -> bool:
     return _aiter_situ_uses_a8w4()
 
 
+def aiter_situ_weight_layout() -> str:
+    """Name the layout the native and Quark MXFP4 methods pack SiTU experts in.
+
+    A16W4 and A4W4 both separate gate/up, but Quark's scales are 2-D for A16W4
+    and 3-D for A4W4.
+    """
+    if _aiter_situ_uses_gu_interleaved_weights():
+        return "gate_up_interleaved"
+    return "separated_a4w4" if _aiter_situ_uses_a4w4() else "separated_a16w4"
+
+
 def _get_flashinfer_mxfp4_device_permute_indices(
     x: torch.Tensor,
     epilogue_tile_m: int,

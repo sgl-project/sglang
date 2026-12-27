@@ -161,6 +161,7 @@ from sglang.srt.utils import (
     is_pin_memory_available,
     rank0_log,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -2287,6 +2288,16 @@ class PreshardedModelLoader(DefaultModelLoader):
             # distinguish raw canonical scales from in-place swizzled atoms.
             # Name the swizzled families so adding MXFP4/MXFP8 later bumps the key.
             shard_config["lora_cutedsl_swizzled_blockscale"] = "nvfp4"
+        # HF configs without an MLP activation have no hidden_act.
+        if (use_aiter() or runner_backend.is_aiter()) and (
+            getattr(model_config.hf_text_config, "hidden_act", None) == "situ"
+        ):
+            from sglang.srt.layers.quantization.mxfp4 import aiter_situ_weight_layout
+
+            # Equal shapes do not distinguish the gate/up row orders AITER's SiTU
+            # kernels read. Bump the version when a layout's bytes change.
+            shard_config["aiter_situ_weight_layout"] = aiter_situ_weight_layout()
+            shard_config["aiter_situ_weight_layout_version"] = 1
         return shard_config
 
     @staticmethod

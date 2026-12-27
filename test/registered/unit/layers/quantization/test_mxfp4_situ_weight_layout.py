@@ -157,7 +157,7 @@ def _aiter_w13(w13, w13_scale, interleave):
     return weight, scale
 
 
-def _native_layer(monkeypatch, config, checkpoint):
+def _native_layer(monkeypatch, config):
     import aiter.ops.shuffle as aiter_shuffle
 
     from sglang.srt.layers.quantization import mxfp4
@@ -187,13 +187,10 @@ def _native_layer(monkeypatch, config, checkpoint):
         intermediate_size_per_partition=_INTER,
         params_dtype=torch.bfloat16,
     )
-    for name, tensor in checkpoint.items():
-        getattr(layer, name).data.copy_(tensor)
-    method.process_weights_after_loading(layer)
     return layer, method, method.apply, spy
 
 
-def _quark_layer(monkeypatch, config, checkpoint, gfx95):
+def _quark_layer(monkeypatch, config, gfx95):
     import aiter.ops.shuffle as aiter_shuffle
     from aiter.utility.fp4_utils import e8m0_shuffle
 
@@ -225,15 +222,34 @@ def _quark_layer(monkeypatch, config, checkpoint, gfx95):
     )
     scheme._owns_moe_weight_layout = True
     layer = torch.nn.Module()
-    for name, tensor in checkpoint.items():
+    for name, tensor in _checkpoint().items():
         layer.register_parameter(
-            name, torch.nn.Parameter(tensor.clone(), requires_grad=False)
+            name,
+            torch.nn.Parameter(
+                torch.empty(tensor.shape, dtype=tensor.dtype), requires_grad=False
+            ),
         )
     layer.moe_runner_config = config
     # create_weights sets it; the A8W4 preshuffle sets it to True.
     layer.w13_gu_interleaved = False
-    scheme.process_weights_after_loading(layer)
     return layer, scheme, scheme.apply_weights, spy
+
+
+def _load_checkpoint(layer, checkpoint):
+    for name, tensor in checkpoint.items():
+        getattr(layer, name).data.copy_(tensor)
+
+
+def _situ_config():
+    """Kimi-K3's: w13 loads as [gate; up] and the SiTU betas come from the config."""
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+    return MoeRunnerConfig(
+        activation="situ",
+        gate_up_interleaved=False,
+        gemm1_alpha=4.0,
+        gemm1_clamp_limit=25.0,
+    )
 
 
 def _capture_fused_moe(monkeypatch, gfx95, config):
@@ -298,7 +314,6 @@ def test_situ_w13_packing_matches_gate_mode_aiter_receives(
     pytest.importorskip("aiter.ops.shuffle")
     from aiter.ops.flydsl.moe_common import GateMode
 
-    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
     from sglang.srt.layers.moe.topk import StandardTopKOutput
     from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
@@ -308,13 +323,7 @@ def test_situ_w13_packing_matches_gate_mode_aiter_receives(
     monkeypatch.delattr(torch, "float4_e2m1fn_x2", raising=False)
     monkeypatch.setattr(mxfp4, "is_gfx95_supported", lambda: gfx95)
     _set_situ_env(monkeypatch, a8w4, a4w4)
-    # Kimi-K3's: w13 loads as [gate; up] and the SiTU betas come from the config.
-    config = MoeRunnerConfig(
-        activation="situ",
-        gate_up_interleaved=False,
-        gemm1_alpha=4.0,
-        gemm1_clamp_limit=25.0,
-    )
+    config = _situ_config()
     checkpoint = _checkpoint()
     runner, captured = _capture_fused_moe(monkeypatch, gfx95, config)
 
@@ -325,13 +334,11 @@ def test_situ_w13_packing_matches_gate_mode_aiter_receives(
         ),
     ):
         if path == "native":
-            layer, quant_method, apply, spy = _native_layer(
-                monkeypatch, config, checkpoint
-            )
+            layer, quant_method, apply, spy = _native_layer(monkeypatch, config)
         else:
-            layer, quant_method, apply, spy = _quark_layer(
-                monkeypatch, config, checkpoint, gfx95
-            )
+            layer, quant_method, apply, spy = _quark_layer(monkeypatch, config, gfx95)
+        _load_checkpoint(layer, checkpoint)
+        quant_method.process_weights_after_loading(layer)
         quant_method.moe_runner_config = config
         quant_method.runner = runner
         layer.dispatcher = SimpleNamespace(expert_mask_gpu=None)
@@ -372,6 +379,89 @@ def test_situ_w13_packing_matches_gate_mode_aiter_receives(
     assert not torch.equal(w13, misread)
     assert torch.equal(captured["w1"].view(torch.uint8), w13)
     assert torch.equal(captured["w1_scale"].reshape(w13_scale.shape), w13_scale)
+
+
+@pytest.mark.parametrize("path", ["native", "quark"])
+def test_presharded_cache_is_reused_only_for_the_same_situ_layout(
+    monkeypatch, tmp_path, path
+):
+    """A presharded cache packed for one SiTU mode must not load under another;
+    the same mode must load from it without reading the checkpoint again."""
+    pytest.importorskip("aiter.ops.shuffle")
+    from sglang.srt.configs.device_config import DeviceConfig
+    from sglang.srt.configs.load_config import LoadConfig
+    from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+    from sglang.srt.layers.quantization import mxfp4
+    from sglang.srt.model_loader import loader as loader_module
+    from sglang.srt.runtime_context import get_context, get_flags
+
+    monkeypatch.delattr(torch, "float4_e2m1fn_x2", raising=False)
+    monkeypatch.setattr(mxfp4, "is_gfx95_supported", lambda: True)
+    checkpoint = _checkpoint()
+    checkpoint_reads = []
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            build = (
+                _native_layer
+                if path == "native"
+                else lambda *args: _quark_layer(*args, gfx95=True)
+            )
+            self.experts, self.experts.quant_method, _, _ = build(
+                monkeypatch, _situ_config()
+            )
+
+        def load_weights(self, weights):
+            checkpoint_reads.append(path)
+            _load_checkpoint(self.experts, dict(weights))
+
+    class _Loader(loader_module.PreshardedModelLoader):
+        def model_quant_config(self, model_config):
+            return None
+
+        def _get_all_weights(self, model_config, model):
+            return iter(checkpoint.items())
+
+    monkeypatch.setattr(loader_module, "_initialize_model", lambda *args: _Model())
+    model_config = SimpleNamespace(
+        model_path=str(tmp_path),
+        quantization="compressed-tensors" if path == "native" else "quark",
+        dtype=torch.bfloat16,
+        is_draft_model=False,
+        hf_text_config=SimpleNamespace(hidden_act="situ"),
+    )
+
+    def load():
+        loader = _Loader(LoadConfig(load_format="presharded"))
+        return loader.load_model(
+            model_config=model_config, device_config=DeviceConfig("cpu")
+        ).experts
+
+    with (
+        get_context().override_server_args(model_path="dummy"),
+        get_flags().moe.override(
+            runner_backend=MoeRunnerBackend.AITER, a2a_backend=MoeA2ABackend.NONE
+        ),
+    ):
+        # A8W4, then A16W4 and A4W4, all against the same cache root.
+        for a8w4, a4w4, interleave in (
+            ("1", None, True),
+            (None, None, False),
+            (None, "1", False),
+        ):
+            _set_situ_env(monkeypatch, a8w4, a4w4)
+            w13, w13_scale = _aiter_w13(
+                checkpoint["w13_weight"], checkpoint["w13_weight_scale"], interleave
+            )
+            for expected_reads in (1, 0):
+                checkpoint_reads.clear()
+                layer = load()
+                assert len(checkpoint_reads) == expected_reads
+                assert torch.equal(layer.w13_weight.view(torch.uint8), w13)
+                assert torch.equal(
+                    layer.w13_weight_scale.reshape(w13_scale.shape), w13_scale
+                )
 
 
 @pytest.mark.parametrize(
