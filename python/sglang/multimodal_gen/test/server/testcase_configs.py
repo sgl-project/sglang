@@ -28,8 +28,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Sequence
 
-import pytest
-
 from sglang.multimodal_gen.configs.sample.sampling_params import normalize_quality
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.registry import (
@@ -370,7 +368,8 @@ class DiffusionTestCase:
     reference_quality: str | None = None
     # ... and must change once the server's LoRA adapter is deactivated
     run_lora_effect_check: bool = False
-    pytest_marks: tuple[pytest.MarkDecorator, ...] = field(default=(), compare=False)
+    # Reason the case is skipped in CI test runs; None runs it.
+    disabled: str | None = None
 
     def lead_case(self) -> DiffusionTestCase:
         """The lead request as a case named "<id>_lead" (its golden's name)."""
@@ -1247,7 +1246,7 @@ def _make_modelopt_ci_case(
     env_vars: dict[str, str] | None = None,
     run_consistency_check: bool = False,
     run_perf_check: bool = False,
-    pytest_marks: tuple[pytest.MarkDecorator, ...] = (),
+    disabled: str | None = None,
 ) -> DiffusionTestCase:
     return DiffusionTestCase(
         case_id,
@@ -1261,7 +1260,7 @@ def _make_modelopt_ci_case(
         run_perf_check=run_perf_check,
         run_consistency_check=run_consistency_check,
         run_component_accuracy_check=False,
-        pytest_marks=pytest_marks,
+        disabled=disabled,
     )
 
 
