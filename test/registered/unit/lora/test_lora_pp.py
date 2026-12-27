@@ -148,6 +148,7 @@ class TestAllPPLoras(CustomTestCase):
             state_slots=None, pools_share_memory=False
         )
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.inflight_prompt_cache = None
         scheduler.__dict__.update(
             running_mbs=[first, second],
             mbs=[first, second],
