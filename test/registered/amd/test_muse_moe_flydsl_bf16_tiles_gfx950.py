@@ -54,7 +54,7 @@ def _moe_args(weights, m, sigma):
 @pytest.mark.parametrize("m", [136, 192, 256, 320])
 @pytest.mark.parametrize("sigma", [0.0, 0.3])
 def test_verify_tile_bit_identical(weights, m, sigma):
-    assert F._pick_flydsl_config(m, TOPK, E, False)["BLOCK_M"] == 32
+    assert F._pick_flydsl_config(m, TOPK, False)["BLOCK_M"] == 32
     args = _moe_args(weights, m, sigma)
     picked = F.muse_moe_flydsl(*args, post_norm_gain=1.0)
     before = F.muse_moe_flydsl(*args, cfg=PREFILL_TILE, post_norm_gain=1.0)
@@ -68,7 +68,7 @@ def test_wide_prefill_stage_tiles_bit_identical(weights):
     # Exercise the tail row on this EP rank regardless of its sampled routes.
     ids = args[2]
     ids[-1] = torch.arange(START, START + TOPK, device=ids.device, dtype=ids.dtype)
-    cfg = F._pick_flydsl_config(m, TOPK, E, False)
+    cfg = F._pick_flydsl_config(m, TOPK, False)
     expected = F.muse_moe_flydsl(*args, post_norm_gain=1.0)
     assert expected[-1].any()
     for stage in ("GEMM1_BLOCK_N", "GEMM2_BLOCK_N"):

@@ -52,15 +52,10 @@ def aiter_can_use_preshuffle_paged_mqa() -> bool:
       * whether ``GetKAndS.execute`` uses the aiter or the triton implementation
 
     The result is cached so the cost is paid once per process.
-
-    Set ``SGLANG_DSA_HIP_DISABLE_PRESHUFFLE=1`` to force the legacy path even when
-    the gluon kernel would otherwise be available (useful for CI bisection).
     """
     if not is_hip():
         return False
     if not use_aiter():
-        return False
-    if envs.SGLANG_DSA_HIP_DISABLE_PRESHUFFLE.get():
         return False
     if get_bool_env_var("AITER_ENABLE_AOT_GLUON_PA_MQA_LOGITS"):
         return True

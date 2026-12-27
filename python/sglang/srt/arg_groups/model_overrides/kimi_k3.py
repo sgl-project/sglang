@@ -5,7 +5,6 @@ import logging
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
-    _dspark_verify_on_decode_backend,
     _is_mxfp4_pack_quantized,
     _register_for,
     attention_backends_of,
@@ -156,7 +155,9 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
         # that still needs declaring -- else verify stays on the prefill backend,
         # whose host-side plan (flashinfer by default) forces a per-step D2H.
         _, backend = attention_backends_of(cfg)
-    if _dspark_verify_on_decode_backend(backend, q_len):
+    # CuTe DSL folds the verify tokens into the head dimension, so both
+    # decode backends support every DSpark verify width.
+    if backend in ("trtllm_mla", "cutedsl_mla"):
         overrides["speculative_attention_mode"] = "decode"
         logger.info(
             "Kimi-K3 DSPARK on SM100/SM103: decode/verify attention backend "

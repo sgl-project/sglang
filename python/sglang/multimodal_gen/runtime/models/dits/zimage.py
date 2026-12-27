@@ -5,6 +5,9 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
+from sglang.kernels.ops.diffusion.layout.head_group_copy_triton import (
+    contiguous_strided_rows,
+)
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_zimage_layer
 from sglang.multimodal_gen.runtime.distributed import (
@@ -500,10 +503,10 @@ class ZImageAttention(nn.Module):
                 dim=-1,
             )
             if not try_native_qk_norm:
-                q = q.contiguous()
-                k = k.contiguous()
+                q = contiguous_strided_rows(q)
+                k = contiguous_strided_rows(k)
             if not keep_strided_v:
-                v = v.contiguous()
+                v = contiguous_strided_rows(v)
         else:
             q, _ = self.to_q(hidden_states)
             k, _ = self.to_k(hidden_states)
