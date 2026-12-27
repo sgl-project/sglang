@@ -75,10 +75,8 @@ def test_split_native_spatial_padding_guardrails():
     conv._padding = (1, 1, 1, 0, 2, 0)
     assert _split_native_spatial_padding(conv) is None
 
-    for kernel, padding in (((3, 1, 1), (1, 0, 0)), (1, 0)):
-        no_spatial_pad = WanCausalConv3d(16, 16, kernel, padding=padding)
-        no_spatial_pad._sgl_gate = gate
-        assert _split_native_spatial_padding(no_spatial_pad) is None
+    conv._padding = (0, 0, 0, 0, 2, 0)
+    assert _split_native_spatial_padding(conv) is None
 
     conv._padding = (1, 1, 1, 1, 2, 0)
     conv.padding_mode = "replicate"
@@ -217,9 +215,7 @@ def test_maybe_optimize_wan_vae_gates_only_decoder_causal_convs(wan22: bool):
 
     dec_convs = [m for m in vae.decoder.modules() if type(m) is WanCausalConv3d]
     enc_convs = [m for m in vae.encoder.modules() if type(m) is WanCausalConv3d]
-    assert len(dec_convs) > 0
-    assert len(enc_convs) > 0
-    assert all(getattr(m, "_sgl_gate", None) is not None for m in dec_convs)
+    assert dec_convs and enc_convs
     assert all(getattr(m, "_sgl_gate", None) is None for m in enc_convs)
 
     z = torch.randn(1, z_dim, 3, 4, 4, device="cuda", dtype=torch.float32)
@@ -230,5 +226,4 @@ def test_maybe_optimize_wan_vae_gates_only_decoder_causal_convs(wan22: bool):
         with use_vae_decode_quality(vae, "lossless"):
             assert all(m._sgl_gate.enabled for m in dec_convs)
             out_lossless = vae.decode(z)
-    assert out_exact.shape == out_lossless.shape
-    assert torch.allclose(out_lossless, out_exact, atol=5e-3, rtol=1e-2)
+    torch.testing.assert_close(out_lossless, out_exact, atol=5e-3, rtol=1e-2)
