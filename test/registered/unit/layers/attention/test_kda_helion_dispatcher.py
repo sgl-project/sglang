@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -93,101 +93,40 @@ class TestDeterministicKDAChecks(unittest.TestCase):
         self._check()
 
 
-class _StopInit(Exception):
-    pass
-
-
 class TestKDABackendDeterministicWiring(unittest.TestCase):
     """KDAAttnBackend checks the runner's resolved backends and the pool's state dtype
     at init in deterministic (batch-invariant) mode only, and the runner turns on the
     batch-invariant flag the KDA backend and kernels read."""
 
-    def _init_backend(self, *, deterministic, check):
+    def _init_backend(
+        self,
+        *,
+        deterministic,
+        state_dtype=torch.float32,
+        int8_checkpoint=False,
+        decode="triton",
+        verify="triton",
+    ):
         from sglang.srt.layers.attention.linear import kda_backend
 
         def base_init(backend, model_runner):
-            backend.state_pool = SimpleNamespace(
-                mamba_cache=SimpleNamespace(
-                    temporal=torch.zeros(1, dtype=torch.bfloat16),
-                    conv=[torch.zeros(2, 3)],
-                )
-            )
-
-        exec_cfg = SimpleNamespace(
-            mamba=SimpleNamespace(enable_int8_mamba_checkpoint=True),
-        )
-        backends = _backends(prefill="triton", decode="flashinfer", verify="triton")
-        with (
-            patch.object(kda_backend.MambaAttnBackendBase, "__init__", base_init),
-            patch.object(kda_backend, "get_exec", return_value=exec_cfg),
-            patch.object(
-                kda_backend,
-                "is_batch_invariant_mode_enabled",
-                return_value=deterministic,
-            ),
-            patch.object(
-                kda_backend, "bound_linear_attn_backends", return_value=backends
-            ),
-            patch.object(kda_backend, "check_deterministic_kda", check),
-            patch.object(
-                kda_backend,
-                "get_spec",
-                return_value=SimpleNamespace(
-                    speculative_eagle_topk=None, speculative_algorithm=None
-                ),
-            ),
-            # Stop right after the check; the rest of init needs real pools.
-            patch.object(
-                KDAAttnBackend, "_create_kernel_dispatcher", side_effect=_StopInit
-            ),
-        ):
-            with self.assertRaises(_StopInit):
-                KDAAttnBackend(SimpleNamespace())
-        return backends
-
-    def test_init_checks_the_resolved_settings_in_deterministic_mode(self):
-        check = MagicMock()
-        backends = self._init_backend(deterministic=True, check=check)
-        check.assert_called_once_with(
-            state_dtype=torch.bfloat16, backends=backends, int8_checkpoint=True
-        )
-
-    def test_init_skips_the_check_in_normal_mode(self):
-        check = MagicMock()
-        self._init_backend(deterministic=False, check=check)
-        check.assert_not_called()
-
-    def _chain_verify_fns(self, *, deterministic):
-        from sglang.srt.layers.attention.linear import kda_backend
-
-        installed = {}
-
-        def base_init(backend, model_runner):
-            installed["backend"] = backend
             backend.req_to_token_pool = SimpleNamespace(size=1)
             backend.state_pool = SimpleNamespace(
                 mamba_cache=SimpleNamespace(
-                    temporal=torch.zeros(1, dtype=torch.float32),
+                    temporal=torch.zeros(1, dtype=state_dtype),
                     conv=[torch.zeros(2, 3)],
                 ),
                 verify_scratch_by_request_unit=False,
             )
 
-        backends = _backends(prefill="triton", decode="triton", verify="triton")
-
-        def stop(*args, **kwargs):
-            backend = installed.pop("backend")
-            installed["fused"] = backend._fused_chain_verify_fn
-            installed["hip"] = backend._hip_chain_verify_fn
-            raise _StopInit
-
+        backends = _backends(prefill="triton", decode=decode, verify=verify)
         with (
             patch.object(kda_backend.MambaAttnBackendBase, "__init__", base_init),
             patch.object(
                 kda_backend,
                 "get_exec",
                 return_value=SimpleNamespace(
-                    mamba=SimpleNamespace(enable_int8_mamba_checkpoint=False)
+                    mamba=SimpleNamespace(enable_int8_mamba_checkpoint=int8_checkpoint)
                 ),
             ),
             patch.object(
@@ -205,35 +144,65 @@ class TestKDABackendDeterministicWiring(unittest.TestCase):
                     speculative_eagle_topk=None, speculative_algorithm=None
                 ),
             ),
-            patch.object(
-                KDAAttnBackend,
-                "_create_kernel_dispatcher",
-                return_value=SimpleNamespace(
-                    verify_kernel=SimpleNamespace(supports_fused_chain_verify=True)
-                ),
+            # Keep the real dispatcher and allocate only one CPU scratch row.
+            patch(
+                "sglang.srt.layers.attention.linear.utils.max_verify_batch_size",
+                return_value=1,
             ),
-            patch.object(kda_backend, "_validate_flashinfer_kda_state_offsets"),
-            patch.object(kda_backend, "is_hip", return_value=True),
-            patch.object(kda_backend, "is_gfx95_supported", return_value=True),
-            patch("sglang.kernels.ops.attention.linear.kda_gfx950_prefill.preload"),
-            patch.object(kda_backend, "build_verify_intermediate_state_indices", stop),
-            envs.SGLANG_OPT_FUSED_KDA_VERIFY.override(True),
         ):
-            with self.assertRaises(_StopInit):
-                KDAAttnBackend(SimpleNamespace(device="cpu"))
-        return installed
+            return KDAAttnBackend(SimpleNamespace(device="cpu"))
+
+    def test_init_checks_the_resolved_settings_in_deterministic_mode(self):
+        for settings, error in (
+            (dict(state_dtype=torch.bfloat16), "fp32 recurrent state"),
+            (dict(int8_checkpoint=True), "int8-mamba-checkpoint"),
+            (
+                dict(decode="flashinfer"),
+                "--linear-attn-decode-backend resolved to flashinfer",
+            ),
+            (
+                dict(verify="nv_cutedsl"),
+                "--linear-attn-verify-backend resolved to nv_cutedsl",
+            ),
+        ):
+            with self.subTest(**settings), self.assertRaisesRegex(ValueError, error):
+                self._init_backend(deterministic=True, **settings)
+
+    def test_init_skips_the_check_in_normal_mode(self):
+        backend = self._init_backend(
+            deterministic=False,
+            state_dtype=torch.bfloat16,
+            int8_checkpoint=True,
+            verify="nv_cutedsl",
+        )
+        self.assertEqual(backend.state_pool.mamba_cache.temporal.dtype, torch.bfloat16)
+        self.assertIs(
+            backend.kernel_dispatcher.verify_backend, LinearAttnKernelBackend.NV_CUTEDSL
+        )
 
     def test_batch_invariant_mode_installs_no_chain_verify(self):
         """The one-kernel chain verifies take only some batch sizes, so a request's
         verify would follow its batch."""
-        normal = self._chain_verify_fns(deterministic=False)
-        self.assertIsNotNone(normal["fused"])
-        self.assertIsNotNone(normal["hip"])
-        self.assertEqual(
-            self._chain_verify_fns(deterministic=True), {"fused": None, "hip": None}
-        )
+        from sglang.srt.layers.attention.linear import kda_backend
+
+        with (
+            patch.object(
+                kda_backend.TritonKDAKernel, "supports_fused_chain_verify", True
+            ),
+            patch.object(kda_backend, "is_gfx95_supported", return_value=True),
+            patch("sglang.kernels.ops.attention.linear.kda_gfx950_prefill.preload"),
+            envs.SGLANG_OPT_FUSED_KDA_VERIFY.override(True),
+        ):
+            normal = self._init_backend(deterministic=False)
+            invariant = self._init_backend(deterministic=True)
+        self.assertIsNotNone(normal._fused_chain_verify_fn)
+        self.assertIsNotNone(normal._hip_chain_verify_fn)
+        self.assertIsNone(invariant._fused_chain_verify_fn)
+        self.assertIsNone(invariant._hip_chain_verify_fn)
 
     def test_deterministic_inference_enables_batch_invariant_mode(self):
+        from sglang.srt.batch_invariant_ops import batch_invariant_ops as ops
+        from sglang.srt.layers.attention.linear import kda_backend
         from sglang.srt.model_executor import model_runner
 
         for deterministic in (False, True):
@@ -243,15 +212,20 @@ class TestKDABackendDeterministicWiring(unittest.TestCase):
                 )
             )
             with (
+                self.subTest(deterministic=deterministic),
+                ops.set_batch_invariant_mode(False),
                 patch.object(model_runner, "get_exec", return_value=exec_cfg),
-                patch(
-                    "sglang.srt.batch_invariant_ops.enable_batch_invariant_mode"
-                ) as enable,
+                # Exercise the real mode switch without registering device kernels.
+                patch.object(ops, "get_dispatch_device_backend", return_value="CPU"),
+                patch.object(ops, "_is_npu", False),
+                patch.object(torch.library, "Library"),
             ):
                 model_runner.ModelRunner.maybe_enable_batch_invariant_mode(
                     SimpleNamespace()
                 )
-            self.assertEqual(enable.called, deterministic)
+                self.assertIs(
+                    kda_backend.is_batch_invariant_mode_enabled(), deterministic
+                )
 
 
 def _backends(*, prefill, decode, verify):
