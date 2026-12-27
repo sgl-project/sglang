@@ -341,13 +341,18 @@ class TestGetConvWeightsT(CustomTestCase):
         weight = gdn.conv1d.weight
         weight.weight_loader(weight, torch.zeros_like(weight))
         with torch.inference_mode():
+            # A captured graph keeps reading the original [width, channels] buffer.
             captured = backend._get_conv_weights_t(gdn.attn)
 
-        # A captured graph keeps reading the original [width, channels] buffer.
+        # Test both ways SGLang updates weights. Both must refresh the same buffer.
+
+        # 1. Regular weight updates go through the parameter's weight loader.
         updated = torch.arange(weight.numel(), dtype=weight.dtype).view_as(weight)
         weight.weight_loader(weight, updated)
         torch.testing.assert_close(captured, updated.squeeze(1).T)
 
+        # 2. Direct weight updates skip the parameter's weight loader
+        #    and use a separate callback to refresh the buffer.
         _model_load_weights_direct(gdn, [("conv1d.weight", -updated)])
         torch.testing.assert_close(captured, -updated.squeeze(1).T)
 
