@@ -251,6 +251,12 @@ pub async fn serve(
         .with_state(state)
         .merge(hicache::routes(hicache_manager))
         .layer(axum::extract::DefaultBodyLimit::disable());
+    // Python's generation wrappers (`/vertex_generate`, `/invocations`)
+    // rewrite the request and send it back through the router, so a wrapped
+    // generate is relayed and parsed like a direct one. Mounted before these
+    // layers so they decompress the body and wrap the call, as Python's global
+    // middleware does.
+    app = wrappers::apply(app);
     if let Some(http_layer) = http_layer {
         app = pre_generate::apply(app, &http_layer, core.clone(), processing);
     }
@@ -259,10 +265,6 @@ pub async fn serve(
     if keep_received_body {
         app = request_decompression::keep_received_bodies(app, core);
     }
-    // Python's generation wrappers (`/vertex_generate`, `/invocations`)
-    // rewrite the request and send it back through everything above, so a
-    // wrapped generate is relayed and parsed like a direct one.
-    app = wrappers::apply(app);
     // `POST /v1/responses` plans a chat request and sends it back through
     // the chat route, so the served model's own chat path answers it.
     app = responses::mount(app, responses_state);

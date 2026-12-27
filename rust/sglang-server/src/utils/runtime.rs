@@ -2452,6 +2452,61 @@ mod tests {
                 assert!(seen_body == plain, "{path}: the layer saw another body");
             }
         }
+        // The generation wrappers are mounted inside the layers too: their
+        // compressed bodies are decompressed before the wrapper parses them,
+        // and the embedding package's layer sees the wrapper call.
+        seen.lock().unwrap().clear();
+        for (path, body, status) in [
+            ("/vertex_generate", r#"{"instances":[]}"#, "HTTP/1.1 200"),
+            ("/invocations", r#"{"model":"m"}"#, "HTTP/1.1 400"),
+        ] {
+            let expected = (
+                path.to_owned(),
+                false,
+                Some(body.len().to_string()),
+                body.as_bytes().to_vec(),
+            );
+            let plain = http_request(addr, path, None, body.as_bytes());
+            assert!(
+                status_and_body(&plain).0.starts_with(status),
+                "{path}: {plain}"
+            );
+            assert_eq!(seen.lock().unwrap().pop(), Some(expected.clone()), "{path}");
+            let compressed = http_request(addr, path, Some("zstd"), &zstd(body.as_bytes()));
+            assert_eq!(
+                status_and_body(&compressed),
+                status_and_body(&plain),
+                "{path}"
+            );
+            assert_eq!(seen.lock().unwrap().pop(), Some(expected), "{path}");
+        }
+        // A wrapper that dispatches into the router still works inside the
+        // layers: the extension layer sees the wrapper call once, not the
+        // rewritten inner `/generate`.
+        let wrapped_body = zstd(
+            br#"{"instances":[{"input_ids":[1,2]}],"parameters":{"stream":false,"sampling_params":{"max_new_tokens":8}}}"#,
+        );
+        let wrapped = std::thread::spawn(move || {
+            http_request(addr, "/vertex_generate", Some("zstd"), &wrapped_body)
+        });
+        assert!(
+            rt.to_scheduler_rx.wait(Duration::from_secs(5)),
+            "the wrapped request did not reach the scheduler ring"
+        );
+        let requests = rt.to_scheduler_rx.drain(1);
+        let rid = scheduler_rid(&requests[0].header);
+        assert!(
+            rt.from_scheduler_tx
+                .push(terminal_token_frame(rid, &[9, 10]))
+        );
+        let response = wrapped.join().unwrap();
+        let (status, body) = status_and_body(&response);
+        assert_eq!(status, "HTTP/1.1 200 OK", "{response}");
+        assert!(body.contains(r#""predictions""#), "{response}");
+        assert!(body.contains(r#""output_ids":[9,10]"#), "{response}");
+        let seen_wrapped = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(seen_wrapped.0, "/vertex_generate");
+        assert!(!seen_wrapped.1);
         let empty = http_request(addr, "/generate", None, b"");
         assert!(
             status_and_body(&empty).0.starts_with("HTTP/1.1 400"),
