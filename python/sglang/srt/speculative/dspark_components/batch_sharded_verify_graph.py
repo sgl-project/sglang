@@ -86,7 +86,6 @@ class LocalVerifyGraphs:
             uniform_samples=self.accept[:n],
             uniform_samples_final=self.final[:n],
         )
-        self.lens[:n].copy_(lengths)
         if self.bonus_sampler is None:
             bonus = gather_two_level_bonus_triton(
                 accept_index=indices, predicts=predictions, correct_len=lengths
@@ -94,9 +93,9 @@ class LocalVerifyGraphs:
         else:
             # A forced length changes the bonus row, not the verification.
             # Reuse its distribution here while the graph still owns it.
-            bonus = self.bonus_sampler(
-                target_probs, self.bonus_rows.expand(n), self.seed
-            )
+            lengths = self.bonus_rows.expand(n)
+            bonus = self.bonus_sampler(target_probs, lengths, self.seed)
+        self.lens[:n].copy_(lengths)
         self.bonus[:n].copy_(bonus)
 
     def capture(self):

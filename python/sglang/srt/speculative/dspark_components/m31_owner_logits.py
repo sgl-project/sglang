@@ -347,8 +347,9 @@ class Tp4OwnerLogits:
             gamma=GAMMA,
             verify_num_draft_tokens=STRIDE,
             tp_sync=executor._tp_sync,
-            sync_site=SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
-            simulated_num_correct_drafts=executor._simulated_num_correct_drafts,
+            # Each graph produces both the length and its bonus. The owner
+            # exchange has already shared those decisions with every rank.
+            sync_site=SpecTpSyncSite.DSPARK_ACCEPT_GRAPH,
         )
 
     def gather(self, layout, lengths, bonus):
