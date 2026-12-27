@@ -379,6 +379,7 @@ class TestMiniMaxH3AscendSparseMetadata(_MockedMindIETestCase):
         model.final_layer = SimpleNamespace(_pdd_heads=object())
         server_args = SimpleNamespace(
             num_gpus=1,
+            enable_breakable_cuda_graph=False,
             attention_backend_config={"skip_first_steps": 0, "skip_last_steps": 1},
         )
         stage = SimpleNamespace(
