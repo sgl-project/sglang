@@ -283,14 +283,25 @@ def _w4a16_tuned_matmuls(matmul, table: dict, num_tokens: int):
     return tuned(w13_flags), tuned(w2_flags)
 
 
-def _clamped_swiglu_oai(
-    gate_up: torch.Tensor, intermediate_size: int, alpha: float, limit: float
+def _clamped_swiglu(
+    gate_up: torch.Tensor, intermediate_size: int, alpha: float | None, limit: float
 ) -> torch.Tensor:
-    """Clamped SwiGLU-OAI (gpt-oss / MiniMax-M3) over split gate/up halves.
-    Mirrors aiter.fused_moe.swiglu(); assumes gemm1_beta == 1."""
+    """Clamped SwiGLU over split gate/up halves.
+
+    Both supported variants share the same gate/up clamp but differ in the
+    combine:
+      * SwiGLU-OAI (gpt-oss / MiniMax-M3) when ``alpha`` is set: assumes
+        gemm1_beta == 1 and returns ``gate * sigmoid(alpha*gate) * (up + 1)``;
+        mirrors aiter.fused_moe.swiglu().
+      * Clamped SiLU G1U1 (GLM-5.3-Flash) when ``alpha`` is None: returns
+        ``silu(gate) * up`` with no alpha and no (up + 1) bias; mirrors
+        Glm5Next.swiglu_clamped().
+    """
     gate_up = gate_up.view(-1, 2 * intermediate_size)
     gate = gate_up[..., :intermediate_size].clamp(max=limit)
     up = gate_up[..., intermediate_size:].clamp(min=-limit, max=limit)
+    if alpha is None:
+        return torch.nn.functional.silu(gate) * up
     return gate * torch.sigmoid(alpha * gate) * (up + 1)
 
 
@@ -1476,17 +1487,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 "Disable --moe-a2a-backend for this path."
             )
         # Resolve the activation once, here, so the eager forward does no per-call
-        # work. The clamped SwiGLU-OAI (up + 1) bias is correct only for the
-        # OpenAI variant, which sets gemm1_alpha; a clamp configured without an
-        # alpha is a different mode and is not supported (it would wrongly apply
-        # the +1 bias, e.g. gate=1, up=0 -> ~0.846 instead of 0).
+        # work. Both clamped variants share the gate/up clamp; the (up + 1) bias
+        # applies only to the SwiGLU-OAI variant (gemm1_alpha set, e.g. gpt-oss /
+        # MiniMax-M3). A clamp with no alpha is the GLM-5.3-Flash "clamped SiLU
+        # G1U1" mode -- silu(gate) * up, no alpha and no +1 bias -- handled in
+        # _clamped_swiglu via alpha=None.
         clamp_limit = float(cfg.gemm1_clamp_limit or cfg.swiglu_limit or 0.0)
         alpha = cfg.gemm1_alpha
-        if clamp_limit and alpha is None:
-            raise NotImplementedError(
-                "W4A16 clamped MoE supports only the SwiGLU-OAI variant "
-                "(gemm1_alpha set); got a clamp with no alpha."
-            )
         self._w4a16_clamp_limit = clamp_limit
         self._w4a16_alpha = float(alpha) if alpha is not None else None
         logger.info_once(
@@ -1633,7 +1640,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             precision_config=self.w13_precision_config,
         )
         if self._w4a16_clamp_limit:
-            act = _clamped_swiglu_oai(
+            act = _clamped_swiglu(
                 gate_up,
                 self.intermediate_size,
                 self._w4a16_alpha,
