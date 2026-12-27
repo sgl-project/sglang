@@ -27,7 +27,8 @@ a SAVE capture). The adapter catches exactly that type, logs the step and the
 reason, tells Foundry (``api.deactivate``) and from then on every method is a
 no-op: ``capture_scope`` yields, ``capture_one`` returns None (capture
 natively), ``replay_saved_memory_pool_config`` returns None (resolve
-natively). Any other exception from Foundry propagates.
+natively). Any other exception from Foundry propagates. SGLang takes the same
+fallback through ``deactivate`` for a configuration it knows can't persist.
 """
 
 import logging
@@ -108,9 +109,27 @@ class FoundryAdapter:
         capture body, which LOAD does not call."""
         return None
 
+    def deactivate(self, *, step: str, reason: str) -> None:
+        """SGLang found that this configuration can't persist: fall back natively,
+        as after Foundry's ``Unsupported``."""
+
     # End of the scheduler's init.
     def log_init_summary(self) -> None:
         pass
+
+
+class _Declined:
+    """SGLang's own ``Unsupported``: a configuration SGLang knows can't persist."""
+
+    inherited = False
+    quiet = False
+
+    def __init__(self, step: str, reason: str):
+        self.step = step
+        self.reason = reason
+
+    def __str__(self) -> str:
+        return f"unsupported at {self.step}: {self.reason}"
 
 
 class _FoundryAdapterReal(FoundryAdapter):
@@ -243,6 +262,10 @@ class _FoundryAdapterReal(FoundryAdapter):
         return self._guarded(
             self._api.capture_one_breakable, shape_key=shape_key, capture=capture
         )
+
+    def deactivate(self, *, step, reason):
+        if self._unsupported is None:
+            self._deactivate(_Declined(step, reason))
 
     def log_init_summary(self) -> None:
         if self._unsupported is None:

@@ -15,8 +15,8 @@ class UocrPrefillAdder(PrefillAdder):
             nothing_running=self.running_batch.is_empty() and not self.counted_reqs,
         )
 
-    def batch_is_full_after_rejection(self, req) -> bool:
-        full = super().batch_is_full_after_rejection(req)
+    def batch_is_full_after_no_token(self, req) -> bool:
+        full = super().batch_is_full_after_no_token(req)
         if self.tree_cache.uocr_doc_reuse.on_no_token(
             req=req, adder=self, nothing_running=self.running_batch.is_empty()
         ):

@@ -67,7 +67,7 @@ class TestCpDecodeDispatch(CustomTestCase):
                 attn_cp_size=2,
                 enable_prefill_cp=True,
                 cp_strategy="interleave",
-                enable_cp_decode_attn_tp=True,
+                cp_decode_attn_mode="tp",
                 device="cuda",
                 boundary_reduction="rs+rsv",
                 flashinfer_allreduce_fusion_backend="auto",

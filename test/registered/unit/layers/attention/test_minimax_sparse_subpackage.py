@@ -27,10 +27,51 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
-    def _runner(self, quantization=None):
-        return SimpleNamespace(
-            model_config=SimpleNamespace(quantization=quantization),
+    def _make_backend(self, pool_cls, backend_cls):
+        hf_config = SimpleNamespace(
+            text_config=None,
+            sparse_attention_config={
+                "sparse_index_dim": 128,
+                "sparse_block_size": 128,
+                "sparse_topk_blocks": 16,
+                "sparse_num_index_heads": 4,
+                "sparse_init_block": 0,
+                "sparse_local_block": 1,
+                "sparse_attention_freq": [1, 1, 1, 1],
+                "sparse_disable_index_value": [1, 1, 1, 1],
+                "sparse_score_type": "max",
+            },
         )
+        pool = object.__new__(pool_cls)
+        pool.page_size = 128
+        pool.main_pool = SimpleNamespace(dtype=torch.bfloat16, head_num=1)
+        pool.index_k_pool = SimpleNamespace(dtype=torch.bfloat16)
+        runner = SimpleNamespace(
+            token_to_kv_pool=pool,
+            hisparse_coordinator=None,
+            req_to_token_pool=SimpleNamespace(
+                row_width=1024, req_to_token=torch.zeros(1, 128)
+            ),
+            model_config=SimpleNamespace(
+                context_len=1024,
+                num_attention_heads=64,
+                head_dim=128,
+                dtype=torch.bfloat16,
+                hf_config=hf_config,
+                quantization=None,
+                get_total_num_kv_heads=lambda: 4,
+            ),
+            server_args=SimpleNamespace(m3_fp8_attn_gemm=False, kv_cache_dtype="auto"),
+        )
+        with (
+            get_context().override_server_args(
+                speculative_algorithm=None,
+                speculative_eagle_topk=None,
+                speculative_num_draft_tokens=None,
+            ),
+            envs.SGLANG_DISABLE_MSA.override(True),
+        ):
+            return backend_cls(runner)
 
     def test_package_import_keeps_concrete_backends_lazy(self):
         """Importing ``minimax_sparse`` must not eagerly load ``msa_v1_backend`` /
@@ -51,20 +92,6 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
     def test_indexer_cp_reads_subclass_fields_after_subclass_init(self):
         """``make_indexer_cp`` inspects ``use_dense_sparse_decode`` and ``kv_is_nvfp4``,
         which subclasses set after ``super().__init__()``."""
-        hf_config = SimpleNamespace(
-            text_config=None,
-            sparse_attention_config={
-                "sparse_index_dim": 128,
-                "sparse_block_size": 128,
-                "sparse_topk_blocks": 16,
-                "sparse_num_index_heads": 4,
-                "sparse_init_block": 0,
-                "sparse_local_block": 1,
-                "sparse_attention_freq": [1, 1, 1, 1],
-                "sparse_disable_index_value": [1, 1, 1, 1],
-                "sparse_score_type": "max",
-            },
-        )
         seen = []
 
         def record_make_indexer_cp(backend, runner, sparse_cfg):
@@ -75,33 +102,7 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
             (MiniMaxSparseKVPool, MiniMaxBF16SparseAttnBackend, False),
             (MiniMaxM3Nvfp4KVPool, MiniMaxROCmSparseAttnBackend, True),
         ):
-            pool = object.__new__(pool_cls)
-            pool.page_size = 128
-            pool.main_pool = SimpleNamespace(dtype=torch.bfloat16, head_num=1)
-            runner = SimpleNamespace(
-                token_to_kv_pool=pool,
-                hisparse_coordinator=None,
-                req_to_token_pool=SimpleNamespace(
-                    row_width=1024, req_to_token=torch.zeros(1, 128)
-                ),
-                model_config=SimpleNamespace(
-                    context_len=1024,
-                    num_attention_heads=64,
-                    hf_config=hf_config,
-                    quantization=None,
-                    get_total_num_kv_heads=lambda: 4,
-                ),
-                server_args=SimpleNamespace(
-                    m3_fp8_attn_gemm=False, kv_cache_dtype="auto"
-                ),
-            )
             with (
-                get_context().override_server_args(
-                    speculative_algorithm=None,
-                    speculative_eagle_topk=None,
-                    speculative_num_draft_tokens=None,
-                ),
-                envs.SGLANG_DISABLE_MSA.override(True),
                 envs.SGLANG_MINIMAX_M3_INDEXER_CP.override(True),
                 patch.object(
                     indexer_cp_mod,
@@ -109,7 +110,7 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
                     side_effect=record_make_indexer_cp,
                 ),
             ):
-                backend = backend_cls(runner)
+                backend = self._make_backend(pool_cls, backend_cls)
             self.assertEqual(backend.indexer_cp, "cp-sentinel")
             self.assertEqual(seen[-1], (False, expect_nvfp4))
 
@@ -150,77 +151,50 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
         self.assertEqual(batch.seq_lens.tolist(), [10, 20])
 
 
-class TestRocmBackendGfx942Gates(CustomTestCase):
-    """``rocm_backend``'s gfx950-measured gates now also cover gfx942."""
+class TestRocmGroupedVerifyIndexerGate(CustomTestCase):
+    """Verify rows go to the grouped indexer on the archs it was measured on,
+    for max scoring under speculative decoding only."""
 
-    def _spec(self, speculative_algorithm=None, score_type="max"):
-        return SimpleNamespace(speculative_algorithm=speculative_algorithm), score_type
-
-    def _patched(self, gfx95, gfx942):
+    def _grouped(self, *, gfx95, gfx942, algorithm="DSPARK", score_type="max"):
         from sglang.srt.layers.attention.minimax_sparse import rocm_backend
 
-        return (
-            rocm_backend,
+        backend = SimpleNamespace(kv_pool=None, score_type=score_type)
+        spec = SimpleNamespace(speculative_algorithm=algorithm)
+        with (
             patch.object(rocm_backend, "is_gfx95_supported", return_value=gfx95),
             patch.object(rocm_backend, "is_gfx942_supported", return_value=gfx942),
-        )
-
-    def _backend(self, score_type):
-        return SimpleNamespace(score_type=score_type, kv_pool=None)
-
-    def test_grouped_verify_indexer_enabled_on_gfx942(self):
-        rocm_backend, p95, p942 = self._patched(gfx95=False, gfx942=True)
-        spec, score_type = self._spec(speculative_algorithm="EAGLE")
-        backend = self._backend(score_type)
-        with p95, p942:
+        ):
             rocm_backend.init_sparse_backend(backend, spec)
-        self.assertTrue(backend._use_grouped_verify_indexer)
+        return backend._use_grouped_verify_indexer
 
-    def test_grouped_verify_indexer_disabled_off_gfx95_and_gfx942(self):
-        rocm_backend, p95, p942 = self._patched(gfx95=False, gfx942=False)
-        spec, score_type = self._spec(speculative_algorithm="EAGLE")
-        backend = self._backend(score_type)
-        with p95, p942:
-            rocm_backend.init_sparse_backend(backend, spec)
-        self.assertFalse(backend._use_grouped_verify_indexer)
+    def test_on_for_gfx950_and_gfx942(self):
+        self.assertTrue(self._grouped(gfx95=True, gfx942=False))
+        self.assertTrue(self._grouped(gfx95=False, gfx942=True))
+        self.assertTrue(self._grouped(gfx95=False, gfx942=True, algorithm="EAGLE"))
+        self.assertFalse(self._grouped(gfx95=False, gfx942=False))
 
-    def test_grouped_verify_indexer_requires_speculative_and_max_score(self):
-        rocm_backend, p95, p942 = self._patched(gfx95=False, gfx942=True)
-        with p95, p942:
-            spec, score_type = self._spec(speculative_algorithm=None)
-            backend = self._backend(score_type)
-            rocm_backend.init_sparse_backend(backend, spec)
-            self.assertFalse(backend._use_grouped_verify_indexer)
+    def test_needs_speculative_max_scoring(self):
+        self.assertFalse(self._grouped(gfx95=False, gfx942=True, algorithm=None))
+        self.assertFalse(self._grouped(gfx95=False, gfx942=True, score_type="lse"))
+        self.assertFalse(self._grouped(gfx95=False, gfx942=True, score_type="sum"))
 
-            spec, score_type = self._spec(
-                speculative_algorithm="EAGLE", score_type="sum"
-            )
-            backend = self._backend(score_type)
-            rocm_backend.init_sparse_backend(backend, spec)
-            self.assertFalse(backend._use_grouped_verify_indexer)
 
-    def test_dense_metadata_unused_on_gfx942_with_no_dense_layers(self):
-        rocm_backend, p95, p942 = self._patched(gfx95=False, gfx942=True)
-        with p95, p942:
-            self.assertTrue(
-                rocm_backend.dense_metadata_unused(
-                    SimpleNamespace(dense_layer_ids=[])
+class TestRocmDenseMetadataGate(CustomTestCase):
+    def test_only_all_sparse_models_on_gfx950_and_gfx942_skip_dense_metadata(self):
+        from sglang.srt.layers.attention.minimax_sparse import rocm_backend
+
+        for gfx95, gfx942 in ((True, False), (False, True), (False, False)):
+            with (
+                self.subTest(gfx95=gfx95, gfx942=gfx942),
+                patch.object(rocm_backend, "is_gfx95_supported", return_value=gfx95),
+                patch.object(rocm_backend, "is_gfx942_supported", return_value=gfx942),
+            ):
+                backend = SimpleNamespace(dense_layer_ids=[])
+                self.assertEqual(
+                    rocm_backend.dense_metadata_unused(backend), gfx95 or gfx942
                 )
-            )
-            self.assertFalse(
-                rocm_backend.dense_metadata_unused(
-                    SimpleNamespace(dense_layer_ids=[0])
-                )
-            )
-
-    def test_dense_metadata_used_off_gfx95_and_gfx942(self):
-        rocm_backend, p95, p942 = self._patched(gfx95=False, gfx942=False)
-        with p95, p942:
-            self.assertFalse(
-                rocm_backend.dense_metadata_unused(
-                    SimpleNamespace(dense_layer_ids=[])
-                )
-            )
+                backend.dense_layer_ids = [0]
+                self.assertFalse(rocm_backend.dense_metadata_unused(backend))
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 from sglang.kernels import spec
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 if TYPE_CHECKING:
     import torch
@@ -42,6 +42,13 @@ for _name in ("pack_moe_fp8", "unpack_moe_fp8"):
         module="moe_fp8_packet",
     )
 del _name
+
+register_op(
+    "quantization.fp8_linear_prepack_cpu",
+    KernelBackend.AOT,
+    frozenset({CapabilityRequirement.CPU}),
+    target="sglang.kernels.ops.quantization:fp8_linear_prepack_cpu",
+)
 
 
 def sgl_per_token_quant_fp8(
@@ -84,9 +91,19 @@ def sgl_per_token_group_quant_8bit(
     )
 
 
+def fp8_linear_prepack_cpu(weight, scales, block_size, weight_only=False):
+    import sgl_kernel  # noqa: F401
+    import torch
+
+    return torch.ops.sgl_kernel.fp8_linear_prepack_cpu(
+        weight, scales, block_size, weight_only
+    )
+
+
 __all__ = [
     "sgl_per_token_quant_fp8",
     "sgl_per_token_group_quant_8bit",
+    "fp8_linear_prepack_cpu",
 ]
 
 

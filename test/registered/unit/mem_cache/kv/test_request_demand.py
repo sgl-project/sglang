@@ -13,14 +13,17 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
-    branch_checkpoint,
-    prefill_checkpoint_boundary,
 )
+from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.kv.alloc.demand import (
     WindowRetirement,
     largest_fitting_chunk,
     request_demand,
+)
+from sglang.srt.mem_cache.prefill_checkpoint import (
+    branch_checkpoint,
+    prefill_checkpoint_boundary,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -170,7 +173,7 @@ def _retired_peak(
         envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
         envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
         patch(
-            "sglang.srt.managers.schedule_batch.window_retirement",
+            "sglang.srt.mem_cache.window_retirement.window_retirement",
             return_value=WindowRetirement(
                 max(chunk or 0, 0) if overlap and not shares else 0,
                 0,
@@ -180,7 +183,7 @@ def _retired_peak(
             ),
         ),
         patch(
-            "sglang.srt.managers.schedule_batch.get_schedule",
+            "sglang.srt.mem_cache.window_retirement.get_schedule",
             return_value=SimpleNamespace(
                 chunked_prefill_size=chunk, launches_before_result=overlap
             ),
@@ -196,7 +199,7 @@ def _retired_peak(
             # The tree takes each chunk once it ran; with state checkpoints,
             # only up to the latest checkpoint, and nothing without one.
             if not checkpoint_grid:
-                batch._evict_swa(req, end)
+                retire_window(req, end, cache)
                 return
             boundary = prefill_checkpoint_boundary(
                 chunk_start, end - chunk_start, checkpoint_grid
@@ -208,7 +211,7 @@ def _retired_peak(
                 req.kv.mamba_last_track_seqlen = boundary if branch is None else branch
             cached = req.kv.mamba_last_track_seqlen or 0
             if cached > 0:
-                batch._evict_swa(req, cached - 1)
+                retire_window(req, cached - 1, cache)
 
         for idx, start in enumerate(range(0, prompt, chunk)):
             req.extend_batch_idx = idx
@@ -470,7 +473,7 @@ class TestWindowDemandBoundsTheRetiredPeak(CustomTestCase):
         shares = rng.random() < 0.5
         grid = page * rng.choice((0, 0, 1, 4, 16)) if shares else 0
         if grid:
-            # Every cut lands on the checkpoint grid (`mamba_prefill_chunk_grid`;
+            # Every cut lands on the checkpoint grid (`prefill_alignment`;
             # a configured chunk below it is refused at startup).
             chunk = grid * max(1, chunk // grid)
         prompt = rng.randint(1, 2048)
@@ -537,7 +540,7 @@ class TestWindowDemandBoundsTheRetiredPeak(CustomTestCase):
     def test_chunks_below_the_checkpoint_grid_retire_no_window_row(self):
         """REGRESSION: chunks below the checkpoint grid retire no window row,
         which the bound does not cover; the scheduler keeps them from running
-        (`mamba_prefill_chunk_grid`), and on the grid the bound holds."""
+        (`prefill_alignment`), and on the grid the bound holds."""
         c = dict(
             prompt=4096,
             new_tokens=1,
@@ -905,7 +908,9 @@ def _window_rows_beside_the_locked_prompt(
         envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
         envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(release),
         _decode_reserve(1),
-        patch("sglang.srt.managers.schedule_batch.get_schedule", return_value=schedule),
+        patch(
+            "sglang.srt.mem_cache.window_retirement.get_schedule", return_value=schedule
+        ),
         patch("sglang.srt.runtime_context.get_schedule", return_value=schedule),
     ):
         budget = ChainPrefillBudget(a, cache)

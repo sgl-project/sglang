@@ -1,11 +1,12 @@
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 import sglang.srt.model_executor.runner.prefill_cuda_graph_runner as runner_module
+from sglang.srt.layers import dp_attention
 from sglang.srt.layers.dp_attention import note_rank_barrier_in_prefill_graph
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.managers.scheduler_components.dp_attn import (
@@ -31,7 +32,6 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
         runner.enable_lora = False
         runner._capture_chunked_prefix = False
         runner.prefill_backend_name = Backend.TC_PIECEWISE
-        runner.has_mha_companion_layers = False
         runner.prefer_eager_mixed_prefill = False
         runner.capture_hidden_mode = CaptureHiddenMode.NULL
         runner.capture_num_tokens = [4, 16]
@@ -78,13 +78,14 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
         runner.prefer_eager_mixed_prefill = True
         self.assertFalse(runner.can_run_graph(batch))
 
-    def _megamoe_no_prefill_cp(self, graph_has_dp_gather=False):
-        return (
+    @contextmanager
+    def _megamoe_no_prefill_cp(self):
+        with (
             mock.patch.object(
                 forward_batch_info,
                 "get_flags",
                 return_value=SimpleNamespace(
-                    dp=SimpleNamespace(prefill_graph_has_dp_gather=graph_has_dp_gather)
+                    dp=SimpleNamespace(prefill_graph_has_dp_gather=False)
                 ),
             ),
             mock.patch(
@@ -99,18 +100,17 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
                 "sglang.srt.layers.cp.utils.is_mla_cp_enabled",
                 return_value=False,
             ),
-        )
+            mock.patch.object(dp_attention, "_is_hip", False),
+            mock.patch.object(dp_attention, "_is_gfx1250", False),
+        ):
+            yield
 
     def test_megamoe_idle_rank_replays_after_rank_barrier_capture(self):
         """An idle DP rank must not force every rank eager once the graphs hold
         rank-barrier breaks; those breaks capture only on steps every rank reaches."""
         runner = self._make_runner()
-        flags, a2a, dsa_cp, mla_cp = self._megamoe_no_prefill_cp()
         with (
-            flags,
-            a2a,
-            dsa_cp,
-            mla_cp,
+            self._megamoe_no_prefill_cp(),
             get_flags().dp.override(
                 capturing_prefill_graph=True,
                 prefill_graph_shape_has_rank_barrier=False,
@@ -380,11 +380,6 @@ class TestMaterializesDummyExtendNoHostSync(CustomTestCase):
             ),
             mock.patch.object(
                 forward_batch_info, "is_pin_memory_available", return_value=False
-            ),
-            mock.patch.object(
-                forward_batch_info,
-                "_mega_moe_materializes_idle_rank",
-                return_value=False,
             ),
             mock.patch.object(
                 forward_batch_info, "_dspark_fixed_block_alignment", return_value=None
