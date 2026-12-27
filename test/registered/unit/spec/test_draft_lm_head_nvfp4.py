@@ -73,6 +73,17 @@ class TestQuantizeNvfp4(CustomTestCase):
         nonzero = block_scales.float() > 0
         self.assertTrue(bool((top[nonzero] == 7).float().mean() > 0.95))
 
+    def test_chunked_quantization_avoids_full_weight_temporary(self):
+        weight = _head(rows=2049, cols=512).weight.data
+        weight[-1, -1] = -1
+        expected = quantize_nvfp4(weight)
+        torch.cuda.reset_peak_memory_stats()
+        baseline = torch.cuda.memory_allocated()
+        actual = quantize_nvfp4(weight, chunk_rows=32)
+        self.assertLess(torch.cuda.max_memory_allocated() - baseline, weight.nbytes)
+        for got, want in zip(actual, expected):
+            self.assertTrue(torch.equal(got.float(), want.float()))
+
     def test_rejects_k_not_multiple_of_block(self):
         with self.assertRaises(ValueError):
             quantize_nvfp4(torch.zeros(8, 40, device="cuda", dtype=torch.bfloat16))
@@ -218,8 +229,7 @@ class TestDraftHeadPlacement(CustomTestCase):
             make_nvfp4_draft_lm_head(_head(), memory_saver_adapter=Adapter())
         self.assertEqual(regions, [(GPU_MEMORY_TYPE_WEIGHTS, True)])
 
-    def test_only_sm_12_0_gets_the_packed_copy(self):
-        """SM 12.1 (DGX Spark) keeps the draft on the shared BF16 head."""
+    def test_qwen_requires_sm120(self):
         head = _head()
         with (
             mock.patch(
@@ -280,6 +290,9 @@ class TestDraftHeadPlacement(CustomTestCase):
             with envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.override(True):
                 self.assertFalse(applies())
             sm.return_value = (12, 1)
+            self.assertTrue(applies())
+            self.assertTrue(applies("MistralLarge5MTP"))
+            sm.return_value = (12, 2)
             self.assertFalse(applies())
             sm.return_value = (12, 0)
             parallel.return_value.tp_size = 2
