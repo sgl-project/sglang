@@ -107,7 +107,7 @@ def output_rank_saved(saved: bool) -> bool:
 class EncodeWhileDecoding:
     """Feed each run of finished frames to the MP4 encoder while the VAE decodes the rest.
 
-    ``audio`` may be a zero-argument callable (``CudaVideoEncoder.open``).
+    ``audio`` may be a zero-argument callable resolved by either encoder path.
     """
 
     def __init__(
@@ -208,13 +208,16 @@ class EncodeWhileDecoding:
                     _maybe_mux_audio_into_mp4,
                 )
 
-                _maybe_mux_audio_into_mp4(
-                    save_file_path=self.save_file_path,
-                    audio=self._audio,
-                    frames=range(self._encoded_frames),
-                    fps=self._batch.fps,
-                    audio_sample_rate=self._audio_sample_rate,
-                )
+                # NVENC writes a silent MP4, so deferred audio resolves here.
+                audio = self._audio() if callable(self._audio) else self._audio
+                if audio is not None:
+                    _maybe_mux_audio_into_mp4(
+                        save_file_path=self.save_file_path,
+                        audio=audio,
+                        frames=range(self._encoded_frames),
+                        fps=self._batch.fps,
+                        audio_sample_rate=self._audio_sample_rate,
+                    )
         except Exception:
             self._fail()
             return None
