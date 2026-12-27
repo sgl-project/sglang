@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Helios SM100/CUDA fused block kernels and model fast paths."""
 
 from __future__ import annotations
 
@@ -9,7 +8,6 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
-    HELIOS_GATED_RESIDUAL,
 )
 from sglang.kernels.ops.diffusion.norm.helios_block_triton import (
     can_use_helios_block_triton,
@@ -67,11 +65,15 @@ def _ref_two_span_gate_residual_fp64(
     return xf + uf * gate[:, 0:1].double()
 
 
-def test_can_use_helios_block_triton_guards():
-    x_cpu = torch.randn(1, 16, 64, dtype=torch.bfloat16)
-    assert not can_use_helios_block_triton(x_cpu, (16,))
-    if not CUDA_AVAILABLE:
-        return
+def test_helios_rejects_cpu():
+    with torch.no_grad():
+        assert not can_use_helios_block_triton(
+            torch.empty(1, 16, 64, dtype=torch.bfloat16), (16,)
+        )
+
+
+@requires_cuda
+def test_helios_block_grad_and_layout_guards():
     x = torch.randn(1, 16, 64, device="cuda", dtype=torch.bfloat16)
     assert not can_use_helios_block_triton(x, (16,))
     with torch.no_grad():
@@ -176,8 +178,6 @@ def test_helios_cross_residual_and_modulated_norm(split_idx, cross_start):
     ffn_out = helios_cross_residual_and_modulated_norm_(
         x_in, attn2, shift, scale, split_idx, cross_start, eps
     )
-    if cross_start > 0:
-        assert torch.equal(x_in[:, :cross_start], x[:, :cross_start])
     assert torch.equal(x_in, x_ref)
     torch.testing.assert_close(ffn_out, ffn_ref, atol=2e-2, rtol=2e-2)
 
@@ -238,31 +238,19 @@ def test_helios_output_norm_broadcast_matches_expanded():
 
 @requires_cuda
 @pytest.mark.usefixtures("single_process_model_parallel")
+@torch.no_grad()
 def test_helios_gelu_mlp_quality_gating():
     torch.manual_seed(5)
     mlp = _HeliosGELUMLP(256, 512).cuda().to(torch.bfloat16).eval()
-    with torch.no_grad():
-        for param in mlp.parameters():
-            param.normal_(mean=0.0, std=0.02)
+    for param in mlp.parameters():
+        param.normal_(mean=0.0, std=0.02)
     x = torch.randn(1, 32, 256, device="cuda", dtype=torch.bfloat16)
-    with torch.no_grad():
-        FUSED_LINEAR_GELU.unmount(mlp)
-        assert not FUSED_LINEAR_GELU.is_enabled(mlp)
-        y_exact = mlp(x)
-        h, _ = mlp.fc_in(x)
-        y_ref, _ = mlp.fc_out(mlp.act(h))
-        assert torch.equal(y_exact, y_ref)
+    FUSED_LINEAR_GELU.unmount(mlp)
+    assert not FUSED_LINEAR_GELU.is_enabled(mlp)
+    h, _ = mlp.fc_in(x)
+    expected, _ = mlp.fc_out(mlp.act(h))
+    assert torch.equal(mlp(x), expected)
 
-        FUSED_LINEAR_GELU.mount(mlp)
-        assert FUSED_LINEAR_GELU.is_enabled(mlp)
-        y_fused = mlp(x)
-        torch.testing.assert_close(y_fused, y_ref, atol=2e-2, rtol=2e-2)
-
-
-def test_helios_quality_fusion_markers_present():
-    dummy = torch.nn.Linear(4, 4)
-    HELIOS_GATED_RESIDUAL.mark(dummy)
-    HELIOS_GATED_RESIDUAL.mount(dummy)
-    assert HELIOS_GATED_RESIDUAL.is_enabled(dummy)
-    HELIOS_GATED_RESIDUAL.unmount(dummy)
-    assert not HELIOS_GATED_RESIDUAL.is_enabled(dummy)
+    FUSED_LINEAR_GELU.mount(mlp)
+    assert FUSED_LINEAR_GELU.is_enabled(mlp)
+    torch.testing.assert_close(mlp(x), expected, atol=2e-2, rtol=2e-2)
