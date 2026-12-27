@@ -10,7 +10,7 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
-    decline_unrepresentable_numbers, has_huge_integer_tool_arguments,
+    decline_unrepresentable_numbers, has_negative_zero_or_huge_int_float,
     has_unrepresentable_raw_numbers, join_text_parts, prepare_model_jinja_args, render_model_jinja,
     template_tools,
 };
@@ -59,8 +59,7 @@ pub(crate) fn render(
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
-    let has_unrepresentable_number = has_unrepresentable_raw_numbers(messages, tools.as_deref())
-        || has_huge_integer_tool_arguments(messages);
+    let has_unrepresentable_number = has_unrepresentable_raw_numbers(messages, tools.as_deref());
     let mut messages = messages
         .iter()
         .map(|message| template_message(message, content_parts))
@@ -75,6 +74,8 @@ pub(crate) fn render(
         return Err(DEVELOPER_ERROR.into());
     }
     messages.iter_mut().for_each(join_text_parts);
+    let has_unrepresentable_number =
+        has_unrepresentable_number || messages.iter().any(has_negative_zero_or_huge_int_float);
     decline_unrepresentable_numbers(has_unrepresentable_number, &messages)?;
     let prompt = render_model_jinja(
         formatter,
