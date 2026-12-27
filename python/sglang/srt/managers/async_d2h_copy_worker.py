@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+from concurrent.futures import Future
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -60,10 +61,16 @@ class AsyncD2HCopyWorker:
         self.d2h_copy_stream = device_module.Stream()
         self._device_index = device_module.current_device()
         self._queue: queue.Queue = queue.Queue()
+        startup: Future[None] = Future()
         self._thread = threading.Thread(
-            target=self._loop, name="sglang-d2h-copy-worker", daemon=True
+            target=self._loop,
+            args=(startup,),
+            name="sglang-d2h-copy-worker",
+            daemon=True,
         )
         self._thread.start()
+        # Never accept a copy whose completion has no worker to signal it.
+        startup.result()
 
     def submit(self, copy_fn: Callable[[], None]) -> HostCopyDone:
         """Record readiness on the CURRENT stream and enqueue the copy.
@@ -76,8 +83,13 @@ class AsyncD2HCopyWorker:
         self._queue.put((src_ready, copy_fn, done))
         return done
 
-    def _loop(self):
-        self.device_module.set_device(self._device_index)
+    def _loop(self, startup: Future[None]):
+        try:
+            self.device_module.set_device(self._device_index)
+        except BaseException as error:
+            startup.set_exception(error)
+            return
+        startup.set_result(None)
         while True:
             item = self._queue.get()
             if item is None:

@@ -30,6 +30,21 @@ register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 
+class TestAsyncD2HWorkerStartup(CustomTestCase):
+    def test_device_binding_failure_reaches_scheduler(self):
+        """The scheduler must not receive a worker that cannot signal submitted copies."""
+
+        def bind_device(index):
+            raise RuntimeError(f"Cannot bind device {index}")
+
+        device = SimpleNamespace(
+            Stream=object, current_device=lambda: 2, set_device=bind_device
+        )
+        with self.assertRaisesRegex(RuntimeError, "Cannot bind device 2"):
+            worker = AsyncD2HCopyWorker(device)
+            self.addCleanup(worker.shutdown)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "AsyncD2HCopyWorker requires CUDA")
 class TestAsyncD2HCopyWorker(CustomTestCase):
     def setUp(self):
