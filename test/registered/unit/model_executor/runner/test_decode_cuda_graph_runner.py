@@ -428,25 +428,27 @@ class TestExceededMaxBsWarning(CustomTestCase):
     """Falling back to eager because batch_size > max_bs warns once."""
 
     def _make_runner(self, max_bs: int):
-        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
-        runner.max_bs = max_bs
-        runner.disable_padding = False
-        runner.ragged_verify_mode = False
-        runner.require_mlp_tp_gather = False
-        runner.require_mlp_sync = False
-        runner.is_encoder_decoder = False
-        runner.enable_two_batch_overlap = False
-        runner.enable_ngram_cuda_graph = False
-        runner.captured_req_width = 1
-        runner.model_runner = SimpleNamespace(
-            model=None,
-            spec_algorithm=SimpleNamespace(is_ngram=lambda: False),
+        runner = SimpleNamespace(
+            max_bs=max_bs,
+            disable_padding=False,
+            ragged_verify_mode=False,
+            require_mlp_tp_gather=False,
+            require_mlp_sync=False,
+            is_encoder_decoder=False,
+            enable_two_batch_overlap=False,
+            enable_ngram_cuda_graph=False,
+            captured_req_width=1,
+            model_runner=SimpleNamespace(
+                model=None,
+                spec_algorithm=SimpleNamespace(is_ngram=lambda: False),
+            ),
+            _resolve_lora_variant=lambda _: None,
+            _resolve_attention_variant=lambda *_: None,
+            _make_graph_key=lambda *key, **kw: key,
+            _with_logits_variant=lambda key, _: key,
+            _resolve_logits_variant=lambda _: None,
         )
-        runner._resolve_lora_variant = lambda _: None
-        runner._resolve_attention_variant = lambda *_: None
-        runner._make_graph_key = lambda *key, **kw: key
-        runner._with_logits_variant = lambda key, _: key
-        runner._resolve_logits_variant = lambda _: None
+        runner.can_run_graph = DecodeCudaGraphRunner.can_run_graph.__get__(runner)
         return runner
 
     def _make_batch(self, bs: int):
