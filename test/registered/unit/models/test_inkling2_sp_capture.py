@@ -146,10 +146,10 @@ class TestSpPrefillCaptures(CustomTestCase):
             yield sp
 
         backend = SimpleNamespace(conv_state_metadata=lambda layer, batch: _CONV_META)
+        # The stand-in layers gather no MoE parts, so any rows per rank serve.
+        sp_comms = SimpleNamespace(max_tokens=2 * TOKENS, world=world, rows_multiple=1)
         with (
-            mock.patch.object(
-                inkling2_sp_hip, "_COMMS", SimpleNamespace(max_tokens=2 * TOKENS)
-            ),
+            mock.patch.object(inkling2_sp_hip, "_COMMS", sp_comms),
             mock.patch.object(inkling2_sp_hip, "step", step),
             mock.patch.object(inkling2, "get_attn_backend", lambda: backend),
         ):
