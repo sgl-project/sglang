@@ -313,6 +313,94 @@ class TestNixlAbortNotification(
                 self.agent.initialize_xfer.assert_not_called()
                 manager.conclude_failure.assert_not_called()
 
+    def test_settled_last_chunk_failure_cleans_up_room_and_releases_hold(self):
+        """A settled failure on the last chunk drops per-room bookkeeping and
+        unblocks deferred-allocation room reuse."""
+        manager = _manager()
+        self._prepare_worker(manager)
+        manager._staging_outstanding = {}
+        manager.defer_decode_allocation = True
+        manager.req_to_decode_prefix_len = {ROOM: 4}
+        manager.enable_staging = True
+        manager._staging_ctx = SimpleNamespace(
+            prefetched_rooms={ROOM},
+            prefetch_requested={(ROOM, 0)},
+        )
+        self.agent.check_xfer_state.return_value = "DONE"
+        chunk = _chunk()
+        chunk.is_last_chunk = True
+        chunk.prefill_aux_index = None
+        chunk.send_record = manager.send_record(ROOM)
+        manager.note_send_enqueued(ROOM)
+
+        with patch("sglang.srt.disaggregation.nixl.conn.logger.exception"):
+            self._run_chunk(manager, chunk)
+
+        self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
+        self.assertEqual(manager.send_counts(ROOM), (1, 1))
+        self.assertNotIn(ROOM, manager._staging_outstanding)
+        self.assertFalse(manager.staging_holds_success(ROOM))
+        self.assertNotIn(ROOM, manager.transfer_infos)
+        self.assertNotIn(ROOM, manager.req_to_decode_prefix_len)
+        self.assertEqual(manager._staging_ctx.prefetched_rooms, set())
+        self.assertEqual(manager._staging_ctx.prefetch_requested, set())
+
+    def test_concurrent_clear_mid_transfer_cleans_up_room_bookkeeping(self):
+        """Clearing a room mid-transfer must still tear down worker bookkeeping
+        and drop the staging entry once the in-flight chunk finishes."""
+        manager = _manager()
+        self._prepare_worker(manager)
+        del manager.check_status
+        manager._staging_outstanding = {}
+        manager.defer_decode_allocation = True
+        manager.req_to_decode_prefix_len = {ROOM: 4}
+        manager.enable_staging = True
+        manager._staging_ctx = SimpleNamespace(
+            prefetched_rooms={ROOM},
+            prefetch_requested={(ROOM, 0)},
+        )
+
+        def clear_during_poll(_handle):
+            manager.request_status.pop(ROOM, None)
+            return "DONE"
+
+        self.agent.check_xfer_state.side_effect = clear_during_poll
+        self._run_chunk(manager, _chunk())
+
+        self.assertNotIn(ROOM, manager._staging_outstanding)
+        self.assertFalse(manager.staging_holds_success(ROOM))
+        self.assertNotIn(ROOM, manager.transfer_infos)
+        self.assertNotIn(ROOM, manager.req_to_decode_prefix_len)
+        self.assertEqual(manager._staging_ctx.prefetched_rooms, set())
+        self.assertEqual(manager._staging_ctx.prefetch_requested, set())
+
+    def test_skipped_chunk_after_unconfirmed_write_preserves_outstanding_count(self):
+        """Skipping a follow-up chunk after an unconfirmed write must not wipe
+        the earlier chunk's outstanding count."""
+        for cleared in (False, True):
+            with self.subTest(cleared=cleared):
+                manager = _manager()
+                self._prepare_worker(manager)
+                manager._staging_outstanding = {}
+                manager.req_to_decode_prefix_len = {ROOM: 4}
+                self.agent.check_xfer_state.return_value = "ERR"
+
+                self._run_chunk(manager, _chunk())
+                self.assertEqual(manager._staging_outstanding[ROOM], 1)
+
+                if cleared:
+                    manager.request_status.pop(ROOM, None)
+                follow_up = _chunk()
+                follow_up.is_last_chunk = True
+                follow_up.send_record = manager.send_record(ROOM)
+                manager.note_send_enqueued(ROOM)
+                self._run_chunk(manager, follow_up)
+                self._dispatch_abort(manager)
+
+                self.assertEqual(manager._staging_outstanding.get(ROOM, 0), 1)
+                self.assertEqual(manager.send_counts(ROOM), (1, 1))
+                self.assertEqual(manager._sent, [])
+
 
 if __name__ == "__main__":
     unittest.main()

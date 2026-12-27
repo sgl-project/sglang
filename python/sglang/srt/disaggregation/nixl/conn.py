@@ -932,7 +932,45 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         # so a raise after this point must not uncount twice.
         self.note_send_finished(room, kv_chunk.send_record)
         kv_chunk.staging_counted = False
-        self._add_staging_outstanding(room, -1)
+        self._add_staging_outstanding(room, -1, if_counted=True)
+
+    def _cleanup_room_if_concluded(self, room: int, *, is_last_chunk: bool) -> None:
+        # Tear down only when no chunk is still outstanding and the room has
+        # concluded: already cleared, Success, or a Failed last chunk. Read
+        # request_status once: check_status() defaults missing rooms to
+        # WaitingForInput, and the scheduler can clear a room concurrently.
+        status = self.request_status.get(room)
+        if self._staging_outstanding.get(room, 0) <= 0 and (
+            status is None
+            or status == KVPoll.Success
+            or (is_last_chunk and status == KVPoll.Failed)
+        ):
+            self.transfer_infos.pop(room, None)
+            self.req_to_decode_prefix_len.pop(room, None)
+            if self.enable_staging and self._staging_ctx is not None:
+                self._staging_ctx.prefetched_rooms.discard(room)
+                # Snapshot first: the scheduler thread adds concurrently.
+                for k in list(self._staging_ctx.prefetch_requested):
+                    if k[0] == room:
+                        self._staging_ctx.prefetch_requested.discard(k)
+            # Last: under deferred allocation this releases the room's
+            # Success, and a recompute may then reuse the room.
+            self._pop_staging_outstanding(room)
+
+    def _skip_chunk(self, room: int, kv_chunk: TransferKVChunk) -> None:
+        self.note_send_finished(room, kv_chunk.send_record)
+        if kv_chunk.staging_counted:
+            kv_chunk.staging_counted = False
+            self._add_staging_outstanding(room, -1, if_counted=True)
+        if self.enable_deferred_decode_kv_release:
+            # Skipped => nothing written by this chunk; ack if drained.
+            self._maybe_ack_drained_abort(room)
+        self._cleanup_room_if_concluded(room, is_last_chunk=kv_chunk.is_last_chunk)
+        # Drop a zero entry left by a non-last skipped chunk without wiping a
+        # positive count kept for an earlier unconfirmed write.
+        remaining = self._staging_outstanding.get(room)
+        if remaining is not None and remaining <= 0:
+            self._pop_staging_outstanding(room)
 
     def check_status(self, bootstrap_room: int):
         return self.request_status.get(bootstrap_room, KVPoll.WaitingForInput)
@@ -1464,11 +1502,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         "Skipping chunk for room %s because it has been cleared",
                         room,
                     )
-                    self.note_send_finished(room, kv_chunk.send_record)
-                    self._pop_staging_outstanding(room)
-                    if self.enable_deferred_decode_kv_release:
-                        # clear() keeps the target while a chunk is counted.
-                        self._maybe_ack_drained_abort(room)
+                    self._skip_chunk(room, kv_chunk)
                     continue
 
                 # Counted at dequeue, before the status check, so
@@ -1503,11 +1537,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     kv_chunk.indices_event.synchronize()
                     kv_chunk.indices_event = None
                 if self.check_status(room) == KVPoll.Failed:
-                    self.note_send_finished(room, kv_chunk.send_record)
-                    self._pop_staging_outstanding(room)
-                    if self.enable_deferred_decode_kv_release:
-                        # Skipped => nothing written for this aborted room; ack.
-                        self._maybe_ack_drained_abort(room)
+                    self._skip_chunk(room, kv_chunk)
                     continue
 
                 if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
@@ -1520,10 +1550,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         "has been cleared",
                         room,
                     )
-                    self.note_send_finished(room, kv_chunk.send_record)
-                    self._pop_staging_outstanding(room)
-                    if self.enable_deferred_decode_kv_release:
-                        self._maybe_ack_drained_abort(room)
+                    self._skip_chunk(room, kv_chunk)
                     continue
 
                 # Lazily build a per-worker staging strategy bound to this
@@ -1700,29 +1727,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     self._maybe_ack_drained_abort(room)
                 if kv_chunk.is_last_chunk:
                     self.conclude_transfer(bootstrap_room=room, status=KVPoll.Success)
-
-                # Drop per-room state only when no chunk is still outstanding and
-                # the room has concluded: Success, or a Failed *last* chunk. A
-                # non-last Failed chunk keeps the room (more chunks may follow); a
-                # late chunk for an already-Failed room is skipped at loop top.
-                if self._staging_outstanding.get(room, 0) <= 0 and (
-                    self.check_status(room) == KVPoll.Success
-                    or (
-                        kv_chunk.is_last_chunk
-                        and self.check_status(room) == KVPoll.Failed
-                    )
-                ):
-                    self.transfer_infos.pop(room, None)
-                    self.req_to_decode_prefix_len.pop(room, None)
-                    if self.enable_staging and self._staging_ctx is not None:
-                        self._staging_ctx.prefetched_rooms.discard(room)
-                        # Snapshot first: the scheduler thread adds concurrently.
-                        for k in list(self._staging_ctx.prefetch_requested):
-                            if k[0] == room:
-                                self._staging_ctx.prefetch_requested.discard(k)
-                    # Last: under deferred allocation this releases the room's
-                    # Success, and a recompute may then reuse the room.
-                    self._pop_staging_outstanding(room)
+                self._cleanup_room_if_concluded(
+                    room, is_last_chunk=kv_chunk.is_last_chunk
+                )
             except Exception as e:
                 # Catch all exceptions to prevent silently killing this
                 # worker thread, but still propagate via failure_exception().
@@ -1747,10 +1754,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         self.poison_deferred_ack_room(room)
                     self.conclude_failure(bootstrap_room=room, failure_reason=str(e))
                     if kv_chunk.staging_counted:
+                        self.note_send_finished(room, kv_chunk.send_record)
                         kv_chunk.staging_counted = False
-                        self._add_staging_outstanding(room, -1)
+                        self._add_staging_outstanding(room, -1, if_counted=True)
                     if self.enable_deferred_decode_kv_release:
                         self._maybe_ack_drained_abort(room)
+                    self._cleanup_room_if_concluded(
+                        room, is_last_chunk=kv_chunk.is_last_chunk
+                    )
                 self._reload_invalidated_peers(room_transfer_infos or {})
 
     def init_engine(self):
