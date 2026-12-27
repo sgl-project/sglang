@@ -1,9 +1,10 @@
-"""ROCm coverage for the QSA packed-varlen decode fallback.
+"""ROCm coverage for the QSA packed-varlen decode fallback and indexer scoring.
 
-On HIP there is neither flash_attn (FA2) nor flash-attn-4, so
+On HIP there is neither flash_attn (FA2) nor the FA4 CuTe kernels, so
 ``_resolve_flash_attn_varlen_func`` resolves to aiter's FA2-compatible varlen
-kernel. The first two tests are device-independent (fake modules); the last one
+kernel. The first two tests are device-independent (fake modules); the third
 runs the real aiter kernel against a torch reference and only executes on ROCm.
+The last one checks the grouped verify scoring of the indexer on gfx950.
 """
 
 import sys
@@ -16,8 +17,10 @@ from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
+# backend-specific: gfx950 grouped scoring needs an MI35x runner.
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
-register_amd_ci(est_time=60, stage="jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=60, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 
 def _fake_aiter(varlen_func):
@@ -119,6 +122,68 @@ def test_qsa_hip_aiter_varlen_matches_torch_reference():
         scores = torch.einsum("hd,khd->hk", q[row].float(), keys) * scale
         expected = torch.einsum("hk,khd->hd", scores.softmax(dim=-1), values)
         torch.testing.assert_close(out[row].float(), expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("requests", [1, 7, 16, 32])
+@pytest.mark.parametrize("min_scored_len", [0, 512])
+@pytest.mark.parametrize("padded_heads", [8, 16])
+def test_qsa_gfx950_grouped_verify_scoring_is_bitwise(
+    requests, min_scored_len, padded_heads, monkeypatch
+):
+    """The indexer scores the four verify rows of a request from one key load on
+    gfx950; every written logit must equal the per-row kernel's bit for bit."""
+    from sglang.srt.layers.attention.qsa import mqa
+    from sglang.srt.utils import is_gfx95_supported
+
+    if not (mqa.HAS_TILELANG and is_gfx95_supported()):
+        pytest.skip("gfx950 TileLang-only path")
+    torch.manual_seed(requests)
+    device = torch.device("cuda")
+    rows, max_pages, page_size = 4 * requests, 256, 16
+    max_model_len = max_pages * page_size
+    # Verify rows of a request share its pages and end one token apart.
+    lens = torch.randint(1, max_model_len - 3, (requests,))
+    # Ensure even a one-request case compares scored rows.
+    lens[0] = max(1, min_scored_len - 1)
+    lens = (lens.repeat_interleave(4) + torch.arange(4).repeat(requests)).to(
+        device, torch.int32
+    )
+    page_table = torch.randint(0, 1024, (requests, max_pages), dtype=torch.int32)
+    page_table = page_table.repeat_interleave(4, dim=0).to(device)
+    cache = torch.randn(1024, page_size, 1, 128, device=device).to(torch.bfloat16)
+    # The indexer projects 4 heads, zero-padded to the kernel's head alignment.
+    q = torch.zeros(rows, padded_heads, 128, device=device, dtype=torch.bfloat16)
+    q[:, :4] = torch.randn(rows, 4, 128, device=device).to(torch.bfloat16)
+
+    args = (q, cache, page_table, lens, max_model_len)
+    ref = mqa.tilelang_qsa_mqa_decode(*args, min_scored_len=min_scored_len)
+    grouped_kernel = mqa._tilelang_qsa_mqa_decode_grouped_kernel
+    launches = 0
+
+    def track_grouped_kernel(**kwargs):
+        kernel = grouped_kernel(**kwargs)
+
+        def launch(*args):
+            nonlocal launches
+            kernel(*args)
+            launches += 1
+
+        return launch
+
+    monkeypatch.setattr(
+        mqa, "_tilelang_qsa_mqa_decode_grouped_kernel", track_grouped_kernel
+    )
+    out = mqa.tilelang_qsa_mqa_decode(
+        *args, min_scored_len=min_scored_len, rows_per_request=4, num_query_heads=4
+    )
+    assert launches == 1
+    for row in range(rows):
+        length = int(lens[row])
+        if length <= min_scored_len:
+            continue
+        assert torch.equal(
+            out[row, :length].view(torch.int32), ref[row, :length].view(torch.int32)
+        )
 
 
 if __name__ == "__main__":

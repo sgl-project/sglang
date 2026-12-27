@@ -16,7 +16,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=78, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=90, stage="extra-a", runner_config="2-gpu-large")
 
 
 @unittest.skipIf(is_in_amd_ci(), "This test case cannot run on ROCm.")
@@ -33,9 +33,7 @@ class TestDPAttentionDP2TP2(
     def setUpClass(cls):
         cls.model = DEFAULT_MODEL_NAME_FOR_TEST_MLA
         cls.base_url = DEFAULT_URL_FOR_TEST
-        cls._env_override = envs.SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP.override(
-            True
-        )
+        cls._env_override = envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.override(True)
         cls._env_override.__enter__()
         cls.process = popen_launch_server(
             cls.model,

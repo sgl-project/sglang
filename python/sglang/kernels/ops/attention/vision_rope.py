@@ -1,4 +1,4 @@
-"""Fused interleaved complex RoPE for vision attention Q/K tensors."""
+"""Fused RoPE kernels for vision attention Q/K tensors."""
 
 from __future__ import annotations
 
@@ -8,7 +8,186 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
+
 PreparedInplaceComplexRoPE = Tuple[torch.Tensor, torch.Tensor]
+
+_NEOX_ROPE_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_NEOX_ROPE_MAX_HEAD_DIM = 512
+
+
+@triton.jit(do_not_specialize=["n_tokens"])
+def _fused_qk_neox_rope_kernel(
+    q_ptr,
+    k_ptr,
+    cos_ptr,
+    sin_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    n_tokens,
+    sq_t,
+    sq_h,
+    sk_t,
+    sk_h,
+    sc_t,
+    ss_t,
+    HQ: tl.constexpr,
+    HK: tl.constexpr,
+    HALF_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_HQ: tl.constexpr,
+    BLOCK_HK: tl.constexpr,
+    Q_HEAD_CONTIG: tl.constexpr,
+    K_HEAD_CONTIG: tl.constexpr,
+    COS_IS_FULL: tl.constexpr,
+) -> None:
+    # one CTA per token: load cos/sin once into registers and rotate all Q/K heads
+    token = tl.program_id(0).to(tl.int64)
+    if token >= n_tokens:
+        return
+    d = tl.arange(0, BLOCK_D)[None, :]
+    d_mask = d < HALF_DIM
+    head_dim: tl.constexpr = 2 * HALF_DIM
+
+    cos_row = cos_ptr + token * sc_t
+    sin_row = sin_ptr + token * ss_t
+    c1 = tl.load(cos_row + d, mask=d_mask, other=0.0).to(tl.float32)
+    s1 = tl.load(sin_row + d, mask=d_mask, other=0.0).to(tl.float32)
+    if COS_IS_FULL:
+        c2 = tl.load(cos_row + HALF_DIM + d, mask=d_mask, other=0.0).to(tl.float32)
+        s2 = tl.load(sin_row + HALF_DIM + d, mask=d_mask, other=0.0).to(tl.float32)
+    else:
+        c2 = c1
+        s2 = s1
+
+    out_dtype = q_out_ptr.dtype.element_ty
+    q_token_src = q_ptr + token * sq_t
+    q_token_dst = q_out_ptr + token * (HQ * head_dim)
+    for h0 in tl.static_range(0, HQ, BLOCK_HQ):
+        hq = h0 + tl.arange(0, BLOCK_HQ)[:, None]
+        qm = (hq < HQ) & d_mask
+        # constexpr head_dim stride lets Triton vectorize loads/stores along d
+        q_src = q_token_src + (hq * head_dim if Q_HEAD_CONTIG else hq * sq_h)
+        q_dst = q_token_dst + hq * head_dim
+        q1 = tl.load(q_src + d, mask=qm, other=0.0).to(tl.float32)
+        q2 = tl.load(q_src + HALF_DIM + d, mask=qm, other=0.0).to(tl.float32)
+        # match rotate_half(x) * sin + x * cos in fp32 before casting back
+        tl.store(q_dst + d, (q1 * c1 + (-q2) * s1).to(out_dtype), mask=qm)
+        tl.store(q_dst + HALF_DIM + d, (q2 * c2 + q1 * s2).to(out_dtype), mask=qm)
+
+    k_token_src = k_ptr + token * sk_t
+    k_token_dst = k_out_ptr + token * (HK * head_dim)
+    for h0 in tl.static_range(0, HK, BLOCK_HK):
+        hk = h0 + tl.arange(0, BLOCK_HK)[:, None]
+        km = (hk < HK) & d_mask
+        k_src = k_token_src + (hk * head_dim if K_HEAD_CONTIG else hk * sk_h)
+        k_dst = k_token_dst + hk * head_dim
+        k1 = tl.load(k_src + d, mask=km, other=0.0).to(tl.float32)
+        k2 = tl.load(k_src + HALF_DIM + d, mask=km, other=0.0).to(tl.float32)
+        tl.store(k_dst + d, (k1 * c1 + (-k2) * s1).to(out_dtype), mask=km)
+        tl.store(k_dst + HALF_DIM + d, (k2 * c2 + k1 * s2).to(out_dtype), mask=km)
+
+
+def can_use_fused_qk_neox_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> bool:
+    """whether inputs satisfy the fused NeoX vision RoPE Triton kernel contract"""
+    if not (
+        q.is_cuda
+        and k.is_cuda
+        and cos.is_cuda
+        and sin.is_cuda
+        and q.device == k.device == cos.device == sin.device
+    ):
+        return False
+    if not (q.ndim == 3 and k.ndim == 3 and cos.ndim == 2 and sin.ndim == 2):
+        return False
+    if not (
+        q.dtype == k.dtype
+        and q.dtype in _NEOX_ROPE_SUPPORTED_DTYPES
+        and cos.dtype in _NEOX_ROPE_SUPPORTED_DTYPES
+        and sin.dtype in _NEOX_ROPE_SUPPORTED_DTYPES
+    ):
+        return False
+    n_tokens, n_q_heads, head_dim = q.shape
+    n_k_heads = k.shape[1]
+    if not (
+        n_tokens > 0
+        and n_q_heads > 0
+        and n_k_heads > 0
+        and head_dim > 0
+        and head_dim % 2 == 0
+        and head_dim <= _NEOX_ROPE_MAX_HEAD_DIM
+        and k.shape[0] == n_tokens
+        and k.shape[2] == head_dim
+        and cos.shape == sin.shape
+        and cos.shape[0] == n_tokens
+        and cos.shape[1] in (head_dim, head_dim // 2)
+    ):
+        return False
+    return (
+        q.stride(2) == 1
+        and k.stride(2) == 1
+        and cos.stride(1) == 1
+        and sin.stride(1) == 1
+    )
+
+
+def apply_fused_qk_neox_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Rotate NeoX-style vision Q/K tensors in one Triton launch.
+
+    Accepts strided Q/K views (e.g. from ``qkv.unbind(1)``), supports both
+    power-of-2 and non-power-of-2 even head dims (e.g. 64, 72, 80, 96, 128),
+    and consumes half-width ``[T, D // 2]`` or full-width ``[T, D]`` cos/sin
+    tables without duplicating them.
+    """
+    n_tokens, n_q_heads, head_dim = q.shape
+    n_k_heads = k.shape[1]
+    half_dim = head_dim // 2
+    block_d = triton.next_power_of_2(half_dim)
+    # keep head-tile <= 2048 half-dim elements to avoid register spills on large dims
+    max_block_h = max(1, 2048 // block_d)
+    block_hq = min(triton.next_power_of_2(n_q_heads), max_block_h)
+    block_hk = min(triton.next_power_of_2(n_k_heads), max_block_h)
+    num_warps = 8 if max(block_hq, block_hk) * block_d >= 1024 else 4
+
+    q_out = torch.empty((n_tokens, n_q_heads, head_dim), dtype=q.dtype, device=q.device)
+    k_out = torch.empty((n_tokens, n_k_heads, head_dim), dtype=k.dtype, device=k.device)
+
+    _fused_qk_neox_rope_kernel[(n_tokens,)](
+        q,
+        k,
+        cos,
+        sin,
+        q_out,
+        k_out,
+        n_tokens,
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        cos.stride(0),
+        sin.stride(0),
+        HQ=n_q_heads,
+        HK=n_k_heads,
+        HALF_DIM=half_dim,
+        BLOCK_D=block_d,
+        BLOCK_HQ=block_hq,
+        BLOCK_HK=block_hk,
+        Q_HEAD_CONTIG=q.stride(1) == head_dim,
+        K_HEAD_CONTIG=k.stride(1) == head_dim,
+        COS_IS_FULL=cos.shape[1] == head_dim,
+        num_warps=num_warps,
+    )
+    return q_out, k_out
 
 
 @triton.jit(do_not_specialize=["n_pairs"])
@@ -90,8 +269,8 @@ def can_use_fused_qk_complex_rope(
         and freqs_cis.dtype == torch.complex64
     ):
         return False
-    major, _ = torch.cuda.get_device_capability(device)
-    return major >= 9
+    # props.major is the gfx major on ROCm, which also selects the fused path.
+    return current_arch().props.major >= 9
 
 
 def apply_fused_qk_complex_rope(

@@ -11,7 +11,7 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import (
     nvfp4_marlin_process_global_scale,
     prepare_nvfp4_layer_for_marlin,
 )
-from sglang.srt.utils.common import (
+from sglang.srt.utils.device import (
     is_sm80_supported,
     is_sm90_supported,
     is_sm120_supported,
@@ -19,7 +19,7 @@ from sglang.srt.utils.common import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_marlin_utils import make_nvfp4_weight_and_ref
 
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-large")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 
 

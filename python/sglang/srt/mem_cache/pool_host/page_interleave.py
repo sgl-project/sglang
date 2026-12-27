@@ -68,10 +68,15 @@ class PageInterleaveHostPool:
     def available_size(self) -> int:
         return self._slots.available_size()
 
+    def least_full_class(self) -> int:
+        return self._slots.least_full_class()
+
     @synchronized
     def alloc(
         self, need_size: int, start_owner: Optional[int] = None
     ) -> Optional[torch.Tensor]:
+        if need_size == 0:
+            return torch.empty((0,), dtype=torch.int64)
         assert start_owner is not None, (
             "sharded host slots must follow the owners of the device pages "
             "they back up; pass the first page's owner class"
@@ -100,3 +105,12 @@ class PageInterleaveHostPool:
             self.placement.local_index(host_indices[owned]),
             self.placement.local_index(device_owned),
         )
+
+    def owned_storage_pages(
+        self, host_indices: torch.Tensor
+    ) -> tuple[list[int], torch.Tensor]:
+        """This rank's pages of a storage batch: their positions in the batch
+        and their local host rows (whole pages, in batch order)."""
+        mask = self.placement.local_mask(host_indices, self.shard_rank)
+        positions = torch.nonzero(mask[:: self.page_size]).squeeze(1).tolist()
+        return positions, self.placement.local_index(host_indices[mask])

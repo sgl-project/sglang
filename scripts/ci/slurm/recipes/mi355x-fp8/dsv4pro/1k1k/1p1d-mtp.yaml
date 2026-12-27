@@ -21,7 +21,6 @@ backend:
       data-parallel-size: 1
 
 runtime:
-  image: lmsysorg/sglang-rocm:v0.5.13.post1-rocm720-mi35x-20260623
   attention_backend: dsv4
   # RoCE HCAs MORI uses for cross-node KV transfer.
   ib_devices: rdma0,rdma1,rdma2,rdma3
@@ -46,7 +45,7 @@ mtp:
   num_draft_tokens: 4
 
 bench:
-  # bench_serving --max-concurrency sweep; one result JSON per concurrency.
+  # server_traffic --max-concurrency sweep; one result JSON per concurrency.
   # conc256 is excluded for this leg only: at conc256 the disagg-decode SWA
   # hybrid KV pool fills, the scheduler retracts running requests, and the
   # retract->offload_kv_cache path calls get_cpu_copy() which is unimplemented
