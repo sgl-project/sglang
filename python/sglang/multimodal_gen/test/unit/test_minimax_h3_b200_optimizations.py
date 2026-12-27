@@ -148,6 +148,7 @@ def test_cuda_cross_block_mlp_gated_residual_matches_unfused_bitexact():
 @pytest.mark.parametrize("num_heads", [56, 3])
 def test_chunked_qknorm_rope_half_warp_bitexact(num_tokens, num_heads):
     from sglang.kernels.ops.diffusion.rope.qknorm_rope_jit import (
+        _jit_qknorm_rope_module,
         fused_inplace_qknorm_rope,
         fused_qknorm_rope_out_of_place_qkv,
     )
@@ -163,24 +164,21 @@ def test_chunked_qknorm_rope_half_warp_bitexact(num_tokens, num_heads):
     cs = torch.randn(num_tokens, rope_dim, dtype=torch.bfloat16, device=device)
     pos = torch.arange(num_tokens, dtype=torch.long, device=device)
 
-    # PyTorch reference (FP32 RMSNorm rounded to BF16, then NeoX rotary on [:rope_dim])
-    def _ref_one(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        xf = x.float()
-        rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-        xn = (xf * rstd * w.float()).to(torch.bfloat16)
-        half = rope_dim // 2
-        cos = cs[pos, :half].unsqueeze(1)
-        sin = cs[pos, half:].unsqueeze(1)
-        x1 = xn[..., :half]
-        x2 = xn[..., half:rope_dim]
-        out_rot = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
-        return torch.cat((out_rot, xn[..., rope_dim:]), dim=-1)
-
     q_src, k_src, v_src = qkv.unbind(dim=1)
-    q_ref = _ref_one(q_src, qw)
-    k_ref = _ref_one(k_src, kw)
-
     norm_args = (qw, kw, cs, pos)
+    # The single-row kernel fixes the reduction order for bitwise comparison.
+    reference = _jit_qknorm_rope_module(
+        head_dim,
+        rope_dim,
+        is_neox=True,
+        dtype=qkv.dtype,
+        cache_dtype=cs.dtype,
+        round_norm_before_rope=True,
+        half_warp=False,
+    )
+    q_ref, k_ref = q_src.clone(), k_src.clone()
+    reference.qknorm_rope(q_ref, k_ref, *norm_args, 1e-6)
+
     options = dict(
         is_neox=True,
         eps=1e-6,
@@ -191,8 +189,8 @@ def test_chunked_qknorm_rope_half_warp_bitexact(num_tokens, num_heads):
     qkv_opt = qkv.clone()
     q_opt, k_opt, _ = qkv_opt.unbind(dim=1)
     fused_inplace_qknorm_rope(q_opt, k_opt, *norm_args, **options)
-    torch.testing.assert_close(q_opt, q_ref, rtol=1e-2, atol=2e-2)
-    torch.testing.assert_close(k_opt, k_ref, rtol=1e-2, atol=2e-2)
+    assert torch.equal(q_opt, q_ref)
+    assert torch.equal(k_opt, k_ref)
 
     q_out = torch.empty(
         (num_tokens, num_heads, head_dim), dtype=torch.bfloat16, device=device
