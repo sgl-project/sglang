@@ -1310,7 +1310,6 @@ def _fwd_kernel_unified(
     window_start_pos,
     tree_indices,
     tree_lengths,
-    tree_positions,
     tree_stride,
     tree_state,
     state_stride_q,
@@ -1408,15 +1407,18 @@ def _fwd_kernel_unified(
         group_head = (cur_head % head_blocks) * BLOCK_M + offs_m
         q_head = cur_kv_head * kv_group_num + group_head
         mask_m = group_head < kv_group_num
-        q_position = tl.load(tree_positions + cur_seq_q_start_idx + cur_block_m)
+        # The packed path includes self. Use its logical KV position even if
+        # the model shifts the position tensor in place for RoPE.
+        q_position = cur_window_start + cur_seq_kv_len - 1
     else:
         q_row = cur_block_m * BLOCK_M + offs_m
         q_head = tl.full((BLOCK_M,), cur_head, tl.int32)
         mask_m = q_row < cur_seq_q_len
         if TREE_PREFIX_STAGE:
-            q_position = tl.load(
-                tree_positions + cur_seq_q_start_idx + q_row, mask_m, other=0
+            path_len = tl.load(
+                tree_lengths + cur_seq_q_start_idx + q_row, mask_m, other=0
             )
+            q_position = cur_window_start + cur_seq_prefix_len + path_len - 1
         else:
             q_position = cur_seq_prefix_len + q_row
     mask_d = offs_d < Lq
@@ -1733,9 +1735,7 @@ def _fwd_kernel_unified(
         deno += tl.exp(cur_sink - e_max)
 
     if STORE_LSE:
-        offs_lse = (
-            (cur_seq_q_start_idx + q_row) * stride_lse_bs + q_head * stride_lse_h
-        )
+        offs_lse = (cur_seq_q_start_idx + q_row) * stride_lse_bs + q_head * stride_lse_h
         lse = tl.where(deno == 0.0, float("-inf"), tl.log(deno) + e_max)
         tl.store(LSE + offs_lse, lse, mask=mask_m)
 
@@ -1779,7 +1779,6 @@ def extend_attention_fwd_unified(
     lse=None,
     tree_indices=None,
     tree_lengths=None,
-    tree_positions=None,
 ):
     """
     Unified prefix/extend attention with a fixed reduction order.
@@ -1810,7 +1809,6 @@ def extend_attention_fwd_unified(
         tree_indices: Optional ordered ancestor columns within the extend region,
                       [num_tokens, max_len_extend]. The prefix must be fully visible.
         tree_lengths: Number of ancestors, including self, for each tree query.
-        tree_positions: Absolute positions of the tree queries [num_tokens].
     """
     Lq, Lv = q.shape[-1], v_buffer.shape[-1]
 
@@ -1844,7 +1842,7 @@ def extend_attention_fwd_unified(
     grid = (batch_size, head_num, triton.cdiv(max_len_extend, BLOCK_M))
     tree_state = None
     if USE_TREE:
-        assert tree_lengths is not None and tree_positions is not None
+        assert tree_lengths is not None
         # Accumulator, denominator, and running maximum, without normalization.
         # Storage depends on the queries, not on the cached context length.
         tree_state = torch.empty(
@@ -1882,7 +1880,6 @@ def extend_attention_fwd_unified(
         window_start_pos,
         tree_indices,
         tree_lengths,
-        tree_positions,
         tree_indices.stride(0) if USE_TREE else 0,
         tree_state,
         tree_state.stride(0) if USE_TREE else 0,

@@ -2678,11 +2678,6 @@ class TritonAttnBackend(AttentionBackend):
             lse=lse,
             tree_indices=self.forward_metadata.tree_indices,
             tree_lengths=self.forward_metadata.tree_lengths,
-            tree_positions=(
-                forward_batch.positions
-                if self.forward_metadata.tree_indices is not None
-                else None
-            ),
         )
 
         return o

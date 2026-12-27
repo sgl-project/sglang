@@ -9,11 +9,14 @@ from sglang.kernels.ops.attention.extend_attention import (
 )
 from sglang.kernels.ops.attention.metadata import prepare_tree_suffix_indices
 from sglang.kernels.ops.attention.score_mod import relative_bias_score_mod
-from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
+    DenseAttentionCase,
+    build_dense_attention_fixture,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -30,15 +33,23 @@ class TestUnifiedTreeAttention(CustomTestCase):
         return torch.tensor(values, dtype=dtype, device=self.device)
 
     def test_in_graph_tree_preparation_resets_anchor(self):
-        backend = object.__new__(TritonAttnBackend)
-        backend.enable_deterministic = True
-        batch = SimpleNamespace(
+        case = DenseAttentionCase(
+            name="tree_verify",
+            backend="triton",
             forward_mode=ForwardMode.TARGET_VERIFY,
-            spec_info=SimpleNamespace(spec_input_type=SpecInputType.NGRAM_VERIFY),
-            seq_lens=self._tensor([1]),
-            positions=self._tensor([1, 2]),
-            batch_size=1,
+            num_heads=4,
+            num_kv_heads=2,
+            page_size=1,
+            prefix_lens=(1,),
+            extend_lens=(2,),
         )
+        fixture = build_dense_attention_fixture(self, case, device=self.device)
+        self.addCleanup(fixture.runner._server_args_override.restore)
+        backend = fixture.backend
+        backend.enable_deterministic = True
+        batch = fixture.forward_batch
+        batch.seq_lens = self._tensor(case.prefix_lens)
+        batch.spec_info = SimpleNamespace(spec_input_type=SpecInputType.NGRAM_VERIFY)
         for sliding_only in (False, True):
             with self.subTest(sliding_only=sliding_only):
                 backend._anchor_window_fill = object()
@@ -115,7 +126,6 @@ class TestUnifiedTreeAttention(CustomTestCase):
             mask_indptr=mask_indptr,
             tree_indices=tree_indices,
             tree_lengths=tree_lengths,
-            tree_positions=prefix_len + tree_lengths.to(torch.int64) - 1,
         )
 
     def test_tree_lse(self):
@@ -280,7 +290,6 @@ class TestUnifiedTreeAttention(CustomTestCase):
             "custom_mask",
             "tree_indices",
             "tree_lengths",
-            "tree_positions",
         ):
             combined[key] = torch.cat([first[key], second[key]])
         first_kv = first["k_buffer"].shape[0]
@@ -353,6 +362,18 @@ class TestUnifiedTreeAttention(CustomTestCase):
         self.assertEqual(lengths[real_queries - 1].item(), 2)
         self.assertEqual(indices[real_queries - 1, :2].tolist(), [0, 11])
         self.assertEqual(lengths[real_queries:].tolist(), [0] * padded_queries)
+
+    def test_tree_window_boundary(self):
+        """Key 0 leaves the window at position 1024, regardless of sibling rows."""
+        prefix = 1022
+        q = torch.zeros(1, 1, 64, dtype=torch.bfloat16, device=self.device)
+        k = q.expand(prefix + 3, -1, -1).contiguous()
+        v = torch.zeros_like(k)
+        v[0] = 1
+        inputs = self._tree_inputs(prefix, [0, 2, 3], k, v, q)
+        extend_attention_fwd_unified(**inputs, sliding_window_size=1023)
+        self.assertTrue((inputs["o"][2] == 1 / 1024).all())
+        self.assertTrue((inputs["o"][3] == 0).all())
 
     def test_windowed_tree_attention_features(self):
         """Logical positions must survive a trimmed prefix, paged/noncontiguous
