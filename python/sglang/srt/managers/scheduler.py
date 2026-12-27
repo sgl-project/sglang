@@ -422,7 +422,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     forward_steps_of,
     record_forward_writes,
 )
-from sglang.srt.mem_cache.kv_cache_builder import KVCacheBuilder
+from sglang.srt.mem_cache.kv_cache_builder import KVCacheBuilder, build_kv_cache
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.prefill_plan import prefill_alignment
@@ -773,9 +773,10 @@ class Scheduler(
 
         # Init cache and memory pool
         self.init_kv_event_lora_names()
-        result = self._kv_cache_builder.build_kv_cache(
+        result = build_kv_cache(
             server_args=self.server_args,
             model_config=self.model_config,
+            tp_worker=self.tp_worker,
             page_size=self.page_size,
             spec_algorithm=self.spec_algorithm,
             enable_metrics=get_observability().enable_metrics,
@@ -790,8 +791,17 @@ class Scheduler(
             ),
             kv_event_lora_names=self.kv_event_lora_names,
             enable_hierarchical_cache=self.enable_hierarchical_cache,
+            hicache_draft_plan=(
+                self.draft_worker.hicache_draft_plan
+                if self.draft_worker is not None
+                else None
+            ),
+            draft_window_reaches=(
+                self.draft_worker.draft_window_reaches
+                if self.draft_worker is not None
+                else None
+            ),
         )
-        del self._kv_cache_builder
         self.is_hybrid_swa = result.is_hybrid_swa
         self.is_hybrid_ssm = result.is_hybrid_ssm
         self.sliding_window_size = result.sliding_window_size
@@ -1366,13 +1376,9 @@ class Scheduler(
         else:
             self.external_corpus_manager = None
 
-    def init_memory_pools(self):
+    def init_memory_pools(self, kv_cache_builder: KVCacheBuilder):
         """Allocate KV cache pools for target and draft workers."""
-        self._kv_cache_builder = KVCacheBuilder(
-            tp_worker=self.tp_worker,
-            draft_worker=self.draft_worker,
-        )
-        self._kv_cache_builder.allocate_pools()
+        kv_cache_builder.allocate_pools()
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
@@ -1438,8 +1444,12 @@ class Scheduler(
         self.maybe_init_draft_worker()
 
         # Prepare KV cache pools for all workers
+        kv_cache_builder = KVCacheBuilder(
+            tp_worker=self.tp_worker,
+            draft_worker=self.draft_worker,
+        )
         tic = time.perf_counter()
-        self.init_memory_pools()
+        self.init_memory_pools(kv_cache_builder)
         self.kv_cache_allocation_time = time.perf_counter() - tic
         if self.enable_unified_memory:
             # The first compaction move must not happen while serving with a
@@ -1451,7 +1461,7 @@ class Scheduler(
         self.init_all_cuda_graphs()
 
         model_runner = self.tp_worker.model_runner
-        self._kv_cache_builder.prepare_post_capture()
+        kv_cache_builder.prepare_post_capture()
         self.init_streams(model_runner)
         device_module = torch.get_device_module(model_runner.device)
         # Warm up on the forward stream so the allocations stay reusable.
@@ -1463,7 +1473,7 @@ class Scheduler(
                 self.draft_worker.prewarm_sampling()
             if model_runner.token_to_kv_pool.post_capture_active:
                 measure_post_capture_transient(self)
-        self.kv_cache_allocation_time += self._kv_cache_builder.finalize_post_capture()
+        self.kv_cache_allocation_time += kv_cache_builder.finalize_post_capture()
 
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.finalize_startup_weight_load()

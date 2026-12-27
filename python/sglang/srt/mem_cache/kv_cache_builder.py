@@ -660,7 +660,7 @@ def build_kv_cache(
 
 
 class KVCacheBuilder:
-    """Short-lived startup builder; discarded after Scheduler builds the tree cache."""
+    """Short-lived startup builder for pool allocation and post-capture resize."""
 
     def __init__(self, *, tp_worker: BaseTpWorker, draft_worker=None) -> None:
         self.tp_worker = tp_worker
@@ -748,39 +748,3 @@ class KVCacheBuilder:
             resize_time = time.perf_counter() - tic
         agree_on_stage_request_capacity(tp_worker=self.tp_worker)
         return resize_time
-
-    def build_kv_cache(
-        self,
-        *,
-        server_args: ServerArgs,
-        model_config: ModelConfig,
-        page_size: int,
-        spec_algorithm: SpeculativeAlgorithm,
-        enable_metrics: bool,
-        enable_kv_cache_events: bool,
-        enable_hierarchical_cache: bool,
-        dynamo_kv_event_format: bool = False,
-        kv_event_lora_names: Optional[KvEventLoraNames] = None,
-    ) -> KVCacheBuildResult:
-        return build_kv_cache(
-            server_args=server_args,
-            model_config=model_config,
-            tp_worker=self.tp_worker,
-            page_size=page_size,
-            spec_algorithm=spec_algorithm,
-            enable_metrics=enable_metrics,
-            enable_kv_cache_events=enable_kv_cache_events,
-            enable_hierarchical_cache=enable_hierarchical_cache,
-            hicache_draft_plan=(
-                self.draft_worker.hicache_draft_plan
-                if self.draft_worker is not None
-                else None
-            ),
-            dynamo_kv_event_format=dynamo_kv_event_format,
-            kv_event_lora_names=kv_event_lora_names,
-            draft_window_reaches=(
-                self.draft_worker.draft_window_reaches
-                if self.draft_worker is not None
-                else None
-            ),
-        )
