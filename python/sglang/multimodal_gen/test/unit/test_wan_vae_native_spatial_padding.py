@@ -23,6 +23,9 @@ from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
     _run_cached_causal_conv,
     _split_native_spatial_padding,
 )
+from sglang.multimodal_gen.test.quality_tier_admission import (
+    assert_error_no_worse_than_reference,
+)
 
 # ROCm keeps the spatial padding in F.pad even with the fast path enabled.
 _ENABLED_PADDING = (0, 1, 1) if torch.version.hip is None else (0, 0, 0)
@@ -44,6 +47,24 @@ def _make_cl3d_conv(
     if gate is not None:
         conv._sgl_gate = gate
     return conv
+
+
+@torch.inference_mode()
+def _check_lossless_bf16(conv, x, baseline, candidate, residual=None):
+    # Native padding can change cuDNN's reduction order. Score both paths
+    # against one causal convolution over the full sequence.
+    reference = F.conv3d(
+        F.pad(x.double(), conv._padding), conv.weight.double(), conv.bias.double()
+    )
+    if residual is not None:
+        reference += residual.double()
+    assert torch.isfinite(baseline).all() and torch.isfinite(candidate).all()
+    assert_error_no_worse_than_reference(
+        reference_fp64=reference,
+        baseline=baseline,
+        candidate=candidate,
+        max_error_ratio=1.05,
+    )
 
 
 @pytest.fixture
@@ -109,25 +130,29 @@ def test_cached_spatial_padding_preserves_frames_and_history(
             for x, r in zip(chunks, residuals, strict=True)
         ]
         assert paddings == [expected_padding] * len(chunks)
-        return outputs, cache[0]
+        return torch.cat(outputs, dim=2), cache[0]
 
     del conv._sgl_gate
     outs_ref, cache_ref = run((0, 0, 0))
     conv._sgl_gate = gate
     gate.enabled = False
     outs_exact, cache_exact = run((0, 0, 0))
-    for exact, ref in zip(outs_exact, outs_ref, strict=True):
-        assert torch.equal(exact, ref)
+    assert torch.equal(outs_exact, outs_ref)
     assert torch.equal(cache_exact, cache_ref)
 
     gate.enabled = True
     outs_fast, cache_fast = run(_ENABLED_PADDING)
     assert torch.equal(cache_fast, cache_ref)
-    for fast, ref in zip(outs_fast, outs_ref, strict=True):
-        if dtype == torch.bfloat16:
-            assert torch.equal(fast, ref)
-        else:
-            assert torch.allclose(fast, ref, atol=2e-3, rtol=1e-3)
+    if dtype == torch.bfloat16:
+        _check_lossless_bf16(
+            conv,
+            torch.cat(chunks, dim=2),
+            outs_ref,
+            outs_fast,
+            torch.cat(residuals, dim=2),
+        )
+    else:
+        torch.testing.assert_close(outs_fast, outs_ref, atol=2e-3, rtol=1e-3)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -182,7 +207,7 @@ def test_uncached_forward_spatial_padding(pad_t: int, paddings):
         gate.enabled = True
         out = conv(x)
         assert paddings == [_ENABLED_PADDING]
-        assert torch.equal(out, ref)
+        _check_lossless_bf16(conv, x, ref, out)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
