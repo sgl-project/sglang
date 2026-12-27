@@ -1062,11 +1062,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             else:
                 num_k_heads_tp = triton.cdiv(self.num_k_heads, self.attn_tp_size)
                 num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
-            # The strided views feed only prefill GDN; DP-relabeled decode rows
-            # run the decode kernels, so pick the layout from the logical mode.
-            use_strided_prefill_z = (
-                _is_cuda or _is_hip
-            ) and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            # Strided views feed both prefill and target_verify GDN without
+            # intermediate contiguous copies.
+            use_strided_prefill_z = (_is_cuda or _is_hip) and (
+                forward_batch.logical_forward_mode.is_extend_without_speculative()
+                or forward_batch.logical_forward_mode.is_target_verify()
+            )
             split_fn = (
                 qwen3_5_gdn_prefill_projection_views
                 if use_strided_prefill_z
@@ -1139,6 +1140,34 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 return_stats=False,
             )
             return self.out_proj(fp8)[0]
+
+        if (
+            _is_cuda
+            and nv == 32
+            and self.head_v_dim == 128
+            and core_attn_out.dtype == torch.bfloat16
+            and core_attn_out.is_contiguous()
+            and self.norm.weight.dtype == torch.bfloat16
+            and self.norm.activation in ("silu", "swish")
+            and getattr(self.out_proj, "input_is_parallel", False)
+            and getattr(self.out_proj, "weight_scale_inv", None) is not None
+            and self.out_proj.weight_scale_inv.dtype == torch.int32
+            and self.out_proj.weight.shape[1] == 4096
+            and self.out_proj.weight.shape[0] % 64 == 0
+            and (
+                (z.dim() == 3 and z.stride(1) == 128 and z.stride(2) == 1)
+                or (z.dim() == 2 and z.is_contiguous())
+            )
+        ):
+            from sglang.kernels.ops.attention.fla.layernorm_gated import (
+                rms_norm_gated_fp8_ue8m0_4096,
+            )
+
+            q_out, s_out = rms_norm_gated_fp8_ue8m0_4096(
+                core_attn_out, self.norm.weight, z, self.norm.eps
+            )
+            output, _ = self.out_proj((q_out, s_out))
+            return output
 
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
