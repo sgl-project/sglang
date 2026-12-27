@@ -71,6 +71,8 @@ def should_spill_transformed_weights(weight_dirs: Iterable[str]) -> bool:
     pressure (11.2 GiB for the MiniMax-H3 DiT's reordered q/k/v). Spill exactly
     then, and keep the faster anonymous copy when the checkpoint fits.
     """
+    if envs.SGLANG_DIFFUSION_DISABLE_HOST_SPILL:
+        return False
     if host_copies_are_redundant():
         return True
     weight_dirs = list(weight_dirs)
@@ -171,6 +173,13 @@ class HostSpill:
         if sealed is None:
             return
         try:
+            # The marker must not survive a host crash the bytes did not: a
+            # sealed file of the right size is reused without being read.
+            data_fd = os.open(self._path(key), os.O_RDONLY)
+            try:
+                os.fsync(data_fd)
+            finally:
+                os.close(data_fd)
             with open(sealed, "w") as handle:
                 handle.write("ok\n")
         except OSError as exc:
