@@ -1,6 +1,7 @@
 """--prefill-only-disable-kv-cache admits out-of-tree platforms that declare
 PlatformCapabilities.prefill_only_noop_kv_pool."""
 
+from contextlib import nullcontext
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,6 +14,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.mem_cache import kv_cache_configurator as kcc  # noqa: E402
+from sglang.srt.mem_cache.memory_pool import NoOpMHATokenToKVPool  # noqa: E402
 from sglang.srt.platforms.interface import PlatformCapabilities  # noqa: E402
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -61,6 +63,24 @@ class TestPrefillOnlyNoopKVPoolCapability(CustomTestCase):
                 _platform(out_of_tree=True, prefill_only_noop_kv_pool=True),
                 use_mla_backend=True,
             )
+
+    def test_noop_pool_constructs_unsigned_pointer_table_without_device_cat(self):
+        pool = NoOpMHATokenToKVPool.__new__(NoOpMHATokenToKVPool)
+        pool.device = "cpu"
+        pool.page_size = 1
+        pool.head_dim = pool.v_head_dim = pool.head_num = 1
+        pool.store_dtype = torch.bfloat16
+        pool.layer_num = 2
+        pool.memory_saver_adapter = SimpleNamespace(region=lambda _: nullcontext())
+        with patch.object(
+            torch, "cat", side_effect=AssertionError("unexpected pointer cat")
+        ):
+            pool._create_buffers()
+        self.assertEqual(pool.data_ptrs.dtype, torch.uint64)
+        self.assertEqual(
+            pool.data_ptrs.tolist(),
+            [buffer.data_ptr() for buffer in pool.k_buffer + pool.v_buffer],
+        )
 
 
 if __name__ == "__main__":
