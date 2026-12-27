@@ -435,6 +435,7 @@ class StaticKVStorage:
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
         reprefill_tail_tokens: int = 0,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         if tracking is not None:
             advance_tracking(self, req, tracking)
@@ -455,7 +456,14 @@ class StaticKVStorage:
             eviction_interval=eviction_interval,
             reprefill_tail_tokens=reprefill_tail_tokens,
             window_sub_pool=window_sub_pool or _WINDOW,
+            retain_ranges=retain_ranges,
         )
+
+    def free_window_rows(
+        self, sub_pool: str, ids: torch.Tensor, *, start_pos: int
+    ) -> None:
+        """See `KVStorage.free_window_rows`: a static pool has one window."""
+        self._allocator.free_swa_segment(ids, start_pos=start_pos)
 
     def record_forward(
         self,
@@ -798,7 +806,8 @@ class StaticKVStorage:
         return self._states().wire_entries
 
     def reject_untransferred_kv_scales(self, *, draft_token_to_kv_pool) -> None:
-        """Raise before PD sends KV in the per token (FP4) scale layout without
+        """Raise before PD sends KV in the per token (FP4) or paged
+        per-token, per-head (MLU int8) scale layout without
         its scales. MXFP8 and ModelSlim layouts are not checked."""
         from sglang.srt.disaggregation.base.conn import StateType
         from sglang.srt.mem_cache.kv.router import PlainPoolRouter
@@ -815,8 +824,9 @@ class StaticKVStorage:
             has_per_token_kv_scales(view) for view in views_of(draft_token_to_kv_pool)
         ):
             raise ValueError(
-                "PD disaggregation does not transfer the FP4 KV scales of a "
-                "speculative draft pool. Set --speculative-draft-kv-cache-dtype "
+                "PD disaggregation does not transfer the FP4 or MLU int8 "
+                "KV scales of a speculative draft pool. "
+                "Set --speculative-draft-kv-cache-dtype "
                 "to auto, bf16, fp8_e4m3 or fp8_e5m2."
             )
         states = self._states()
@@ -832,8 +842,8 @@ class StaticKVStorage:
                 view.get_kv_scale_buf_infos()[0]
             ):
                 raise ValueError(
-                    "PD disaggregation does not transfer the FP4 KV scales of "
-                    f"{type(pool).__name__}"
+                    "PD disaggregation does not transfer the FP4 or MLU int8 "
+                    f"KV scales of {type(pool).__name__}"
                     + ("" if view is pool else f" (its {type(view).__name__} layers)")
                     + "; the decode server would read the KV without them."
                 )
@@ -983,7 +993,8 @@ def _is_dsv4_npu(pool) -> bool:
 
 
 def has_per_token_kv_scales(kv_cache) -> bool:
-    """Whether an MHA pool keeps its KV scales in the per token (FP4) layout."""
+    """Whether an MHA pool keeps its KV scales in the per token (FP4) or
+    paged per-token, per-head (MLU int8) layout."""
     from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 
@@ -992,7 +1003,10 @@ def has_per_token_kv_scales(kv_cache) -> bool:
     # Read the layout the host pool validates; a subclass such as the NPU
     # ModelSlim pool reports it here, not in _mha_scale_buffers().
     scales = kv_cache._mha_buffer_info().scales
-    return scales is not None and scales.layout == KVScaleLayout.TOKEN
+    return scales is not None and scales.layout in (
+        KVScaleLayout.TOKEN,
+        KVScaleLayout.PAGED_PER_TOKEN_HEAD,
+    )
 
 
 def registers_plain_block_scales(token_to_kv_pool) -> bool:

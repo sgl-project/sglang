@@ -55,7 +55,6 @@ def _limits_worker(rank, path):
     from sglang.srt.managers.req_types import FINISH_ABORT
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache import kv_cache_builder
-    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
@@ -71,10 +70,7 @@ def _limits_worker(rank, path):
     allocator = build_unified_bundle(
         _FULL_WINDOW_STAGES[rank]
     ).token_to_kv_pool_allocator
-    configurator = KVCacheConfigurator.__new__(KVCacheConfigurator)
-    configurator.is_hybrid_swa = True
     runner = ModelRunner.__new__(ModelRunner)
-    runner.kv_cache_configurator = configurator
     runner.is_hybrid_swa = True
     runner.max_total_num_tokens = runner.full_max_total_num_tokens = 64
     runner.swa_max_total_num_tokens = 64
@@ -297,6 +293,7 @@ def _loop_worker(rank, path, level, drift_round):
             self.enable_unified_cache_external_linker = False
             self.recv_skipper = None
             self.uocr_runtime = None
+            self.mm_feature_receive_budget = None
             self.device = "cpu"
             self.spec_algorithm = NS(is_none=lambda: True)
             self.pp_group = NS(
@@ -310,7 +307,12 @@ def _loop_worker(rank, path, level, drift_round):
                 take_inputs=lambda reqs, stop_at_pause: list(reqs),
                 may_launch=lambda: True,
             )
-            self.request_receiver = NS(recv_requests=self._recv_requests)
+            self.request_receiver = NS(
+                recv_requests=self._recv_requests,
+                send_pp_reqs=lambda reqs: self._pp_send_pyobj_to_next_stage(
+                    reqs, async_send=True
+                ),
+            )
             self.flush_wrapper = NS(prepare_pp_probe=lambda vote: False)
             self.checkpoint_manager = NS(pp_step=lambda all_ranks: None)
             self.metrics_reporter = NS(record_scheduler_active=lambda start: None)
