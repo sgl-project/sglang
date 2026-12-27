@@ -1,5 +1,3 @@
-"""Unit tests for Qwen3.5/Qwen3.8 AuxHiddenStatePacker, LogitsProcessor, and BCG buffer reuse."""
-
 from __future__ import annotations
 
 import unittest
@@ -38,12 +36,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class _StubQwen3_5Layer(nn.Module):
-    """Minimal decoder layer mirroring Qwen3_5 residual capture semantics.
-
-    Captures a borrowed, subsequently mutated residual tensor before mutating it
-    in place, verifying that AuxHiddenStatePacker snapshots values directly into
-    its packed column slice without cloning.
-    """
+    """Mutate the borrowed residual after capture to catch aliasing."""
 
     @staticmethod
     def stage_facts(config, layer_id):
@@ -64,14 +57,11 @@ class _StubQwen3_5Layer(nn.Module):
     ) -> torch.Tensor:
         if captured_last_layer_outputs is not None:
             captured_last_layer_outputs.capture(hidden_states, owned=False)
-        # Mutate in place to verify prior captures own independent storage.
         hidden_states.add_(self.delta)
         return hidden_states
 
 
 class _SubclassedQwen3_5(qwen3_5.Qwen3_5ForCausalLM):
-    """Subclass overriding forward (like InternS2MobiusForCausalLM) must not advertise packed aux."""
-
     def forward(self, *args, **kwargs):
         return super().forward(*args, **kwargs)
 
@@ -125,22 +115,23 @@ def _build_qwen3_5_backbone(
     return model, config
 
 
-def _make_forward_batch(
-    *,
-    num_tokens: int,
-    aux_hidden_states_buffer: torch.Tensor | None = None,
-    forward_mode: ForwardMode = ForwardMode.EXTEND,
-):
-    return SimpleNamespace(
-        forward_mode=forward_mode,
-        aux_hidden_states_buffer=aux_hidden_states_buffer,
+def _run_backbone(model, input_ids, *, buffer=None, mode=ForwardMode.EXTEND, **kwargs):
+    batch = SimpleNamespace(
+        forward_mode=mode,
+        aux_hidden_states_buffer=buffer,
         residual_stream=None,
     )
+    with (
+        patch.object(residual_batch, "start"),
+        patch.object(residual_batch, "final_norm", side_effect=lambda h, *a, **kw: h),
+    ):
+        return model.forward(
+            input_ids, torch.arange(input_ids.numel()), batch, **kwargs
+        )
 
 
 class TestQwen3_5AuxHiddenStatesPacker(CustomTestCase):
     def test_packed_aux_matches_list_cat_bit_exact_without_clones(self):
-        """Captured layers pack directly in ascending layer order, bit-exact for BF16 & FP32."""
         for dtype in (torch.bfloat16, torch.float32):
             with self.subTest(dtype=dtype):
                 model, config = _build_qwen3_5_backbone(
@@ -155,10 +146,8 @@ class TestQwen3_5AuxHiddenStatesPacker(CustomTestCase):
                 )
 
                 input_ids = torch.tensor([1, 5, 9, 13, 21, 33], dtype=torch.long)
-                positions = torch.arange(input_ids.numel(), dtype=torch.long)
                 inputs = model.embed_tokens(input_ids)
 
-                # Reference: compute each layer's pre-layer residual independently.
                 ref_captures = AuxHiddenStateList()
                 cur = inputs.clone()
                 for idx, layer in enumerate(model.layers):
@@ -167,20 +156,13 @@ class TestQwen3_5AuxHiddenStatesPacker(CustomTestCase):
                     cur = cur + layer.delta
                 expected_aux = pack_aux_hidden_states(ref_captures)
 
-                fb = _make_forward_batch(num_tokens=input_ids.numel())
-                with (
-                    patch.object(residual_batch, "start"),
-                    patch.object(
-                        residual_batch, "final_norm", side_effect=lambda h, *a, **kw: h
-                    ),
-                    patch.object(
-                        torch.Tensor,
-                        "clone",
-                        side_effect=AssertionError("unexpected aux clone"),
-                    ),
+                with patch.object(
+                    torch.Tensor,
+                    "clone",
+                    side_effect=AssertionError("unexpected aux clone"),
                 ):
-                    hidden, packed_aux = model.forward(
-                        input_ids, positions, fb, input_embeds=inputs
+                    hidden, packed_aux = _run_backbone(
+                        model, input_ids, input_embeds=inputs
                     )
 
                 self.assertIsInstance(packed_aux, torch.Tensor)
@@ -192,15 +174,7 @@ class TestQwen3_5AuxHiddenStatesPacker(CustomTestCase):
         self.assertFalse(model.packs_aux_hidden_states)
         self.assertEqual(model.get_aux_hidden_states_width(), 0)
         input_ids = torch.tensor([0, 1, 2], dtype=torch.long)
-        positions = torch.arange(3, dtype=torch.long)
-        fb = _make_forward_batch(num_tokens=3)
-        with (
-            patch.object(residual_batch, "start"),
-            patch.object(
-                residual_batch, "final_norm", side_effect=lambda h, *a, **kw: h
-            ),
-        ):
-            out = model.forward(input_ids, positions, fb)
+        out = _run_backbone(model, input_ids)
         self.assertIsInstance(out, torch.Tensor)
         self.assertEqual(out.shape, (3, 16))
 
@@ -227,41 +201,24 @@ class TestQwen3_5AuxHiddenStatesPacker(CustomTestCase):
         )
 
         input_ids = torch.tensor([2, 4, 6, 8], dtype=torch.long)
-        positions = torch.arange(4, dtype=torch.long)
-        fb = _make_forward_batch(num_tokens=4, aux_hidden_states_buffer=shared[:4])
-        with (
-            patch.object(residual_batch, "start"),
-            patch.object(
-                residual_batch, "final_norm", side_effect=lambda h, *a, **kw: h
-            ),
-        ):
-            _, packed_aux = model.forward(input_ids, positions, fb)
+        _, packed_aux = _run_backbone(model, input_ids, buffer=shared[:4])
 
         self.assertEqual(packed_aux.data_ptr(), shared.data_ptr())
         self.assertEqual(packed_aux.shape, (4, 3 * config.hidden_size))
+        self.assertTrue(shared[:4].isfinite().all())
         self.assertTrue(shared[4:].isnan().all())
 
-        # Zero-token idle batch works cleanly with 0-row buffer view.
-        empty_ids = torch.empty((0,), dtype=torch.long)
-        empty_pos = torch.empty((0,), dtype=torch.long)
-        fb_empty = _make_forward_batch(
-            num_tokens=0,
-            aux_hidden_states_buffer=shared[:0],
-            forward_mode=ForwardMode.IDLE,
+        hidden_empty, aux_empty = _run_backbone(
+            model,
+            input_ids[:0],
+            buffer=shared[:0],
+            mode=ForwardMode.IDLE,
         )
-        with (
-            patch.object(residual_batch, "start"),
-            patch.object(
-                residual_batch, "final_norm", side_effect=lambda h, *a, **kw: h
-            ),
-        ):
-            hidden_empty, aux_empty = model.forward(empty_ids, empty_pos, fb_empty)
         self.assertEqual(hidden_empty.shape, (0, config.hidden_size))
         self.assertEqual(aux_empty.shape, (0, 3 * config.hidden_size))
 
     def test_pp_last_rank_and_subclassed_forward_safety(self):
-        # PP > 1 last rank captures only local layers and disables shared decode buffer.
-        model_pp, config = _build_qwen3_5_backbone(
+        model_pp, _ = _build_qwen3_5_backbone(
             num_layers=8, hidden_size=16, pp_size=2, pp_rank=1
         )
         model_pp.set_eagle3_layers_to_capture([2, 4, 6])
@@ -269,7 +226,6 @@ class TestQwen3_5AuxHiddenStatesPacker(CustomTestCase):
         self.assertFalse(model_pp.packs_aux_hidden_states)
         self.assertEqual(model_pp.get_aux_hidden_states_width(), 0)
 
-        # Subclass overriding forward must not advertise packed aux width.
         sub, _ = _build_qwen3_5_backbone(
             num_layers=4, hidden_size=16, cls=_SubclassedQwen3_5
         )
@@ -282,39 +238,32 @@ class TestQwen3_5AuxHiddenStatesPacker(CustomTestCase):
         backbone.set_dflash_layers_to_capture([1, 3, 5])
         expected_width = 3 * config.hidden_size
 
-        # Verify wrapper classes expose get_aux_hidden_states_width matching protocol.
         for wrapper_cls in (
             qwen3_5.Qwen3_5ForConditionalGeneration,
             qwen3_5.Qwen3_5MoeForConditionalGeneration,
             qwen3_5_text.Qwen3_5ForCausalLM,
             qwen3_5_text.Qwen3_5MoeForCausalLM,
         ):
-            self.assertTrue(hasattr(wrapper_cls, "get_aux_hidden_states_width"))
+            with self.subTest(wrapper=wrapper_cls.__name__):
+                wrapper = SimpleNamespace(model=backbone)
+                self.assertEqual(
+                    wrapper_cls.get_aux_hidden_states_width(wrapper), expected_width
+                )
 
-        self.assertEqual(
-            resolve_aux_hidden_states_width(
-                model=backbone,
-                spec_algorithm=SpeculativeAlgorithm.DFLASH,
-                is_draft_worker=False,
-            ),
-            expected_width,
-        )
-        self.assertEqual(
-            resolve_aux_hidden_states_width(
-                model=backbone,
-                spec_algorithm=SpeculativeAlgorithm.DFLASH,
-                is_draft_worker=True,
-            ),
-            0,
-        )
-        self.assertEqual(
-            resolve_aux_hidden_states_width(
-                model=backbone,
-                spec_algorithm=SpeculativeAlgorithm.EAGLE3,
-                is_draft_worker=False,
-            ),
-            0,
-        )
+        for algorithm, draft, width in (
+            (SpeculativeAlgorithm.DFLASH, False, expected_width),
+            (SpeculativeAlgorithm.DFLASH, True, 0),
+            (SpeculativeAlgorithm.EAGLE3, False, 0),
+        ):
+            with self.subTest(algorithm=algorithm, draft=draft):
+                self.assertEqual(
+                    resolve_aux_hidden_states_width(
+                        model=backbone,
+                        spec_algorithm=algorithm,
+                        is_draft_worker=draft,
+                    ),
+                    width,
+                )
 
 
 class TestLogitsProcessorPackedAuxModes(CustomTestCase):
@@ -354,58 +303,34 @@ class TestLogitsProcessorPackedAuxModes(CustomTestCase):
         captures = [torch.randn(9, 16, dtype=torch.bfloat16) for _ in range(5)]
         packed = torch.cat(captures, dim=-1)
 
-        # Mixed-length batch [2, 3, 4], without and with input logprobs.
-        for return_logprob in (False, True):
-            meta_full = LogitsMetadata(
+        def run(mode, logprobs, aux):
+            metadata = LogitsMetadata(
                 forward_mode=ForwardMode.EXTEND,
-                capture_hidden_mode=CaptureHiddenMode.FULL,
-                extend_return_logprob=return_logprob,
-                extend_seq_lens=torch.tensor([2, 3, 4], dtype=torch.int64),
+                capture_hidden_mode=mode,
+                extend_return_logprob=logprobs,
+                extend_seq_lens=torch.tensor([2, 3, 4]),
                 extend_seq_lens_cpu=[2, 3, 4],
                 extend_logprob_start_lens_cpu=[0, 1, 4],
             )
-            stored_packed, aux_pruned = self._run_pruning_and_store(
-                hidden_states=hidden, aux_hidden_states=packed, metadata=meta_full
+            return self._run_pruning_and_store(
+                hidden_states=hidden, aux_hidden_states=aux, metadata=metadata
             )
-            stored_list, _ = self._run_pruning_and_store(
-                hidden_states=hidden, aux_hidden_states=captures, metadata=meta_full
-            )
-            # FULL mode returns packed tensor directly with zero pruning work.
-            self.assertIs(stored_packed, packed)
-            self.assertIsNone(aux_pruned)
-            self.assertTrue(torch.equal(stored_packed, stored_list))
 
-            meta_last = LogitsMetadata(
-                forward_mode=ForwardMode.EXTEND,
-                capture_hidden_mode=CaptureHiddenMode.LAST,
-                extend_return_logprob=return_logprob,
-                extend_seq_lens=torch.tensor([2, 3, 4], dtype=torch.int64),
-                extend_seq_lens_cpu=[2, 3, 4],
-                extend_logprob_start_lens_cpu=[0, 1, 4],
-            )
-            last_packed, _ = self._run_pruning_and_store(
-                hidden_states=hidden, aux_hidden_states=packed, metadata=meta_last
-            )
-            last_list, _ = self._run_pruning_and_store(
-                hidden_states=hidden, aux_hidden_states=captures, metadata=meta_last
-            )
-            self.assertEqual(last_packed.shape, (3, 5 * 16))
-            self.assertTrue(torch.equal(last_packed, last_list))
-            self.assertTrue(torch.equal(last_packed, packed[torch.tensor([1, 4, 8])]))
+        for logprobs in (False, True):
+            with self.subTest(logprobs=logprobs):
+                full, pruned = run(CaptureHiddenMode.FULL, logprobs, packed)
+                from_list, _ = run(CaptureHiddenMode.FULL, logprobs, captures)
+                self.assertIs(full, packed)
+                self.assertIsNone(pruned)
+                self.assertTrue(torch.equal(full, from_list))
 
-            meta_null = LogitsMetadata(
-                forward_mode=ForwardMode.EXTEND,
-                capture_hidden_mode=CaptureHiddenMode.NULL,
-                extend_return_logprob=return_logprob,
-                extend_seq_lens=torch.tensor([2, 3, 4], dtype=torch.int64),
-                extend_seq_lens_cpu=[2, 3, 4],
-                extend_logprob_start_lens_cpu=[0, 1, 4],
-            )
-            stored_null, aux_pruned_null = self._run_pruning_and_store(
-                hidden_states=hidden, aux_hidden_states=packed, metadata=meta_null
-            )
-            self.assertIsNone(stored_null)
-            self.assertIsNone(aux_pruned_null)
+                last, _ = run(CaptureHiddenMode.LAST, logprobs, packed)
+                from_list, _ = run(CaptureHiddenMode.LAST, logprobs, captures)
+                self.assertTrue(torch.equal(last, from_list))
+                self.assertTrue(torch.equal(last, packed[[1, 4, 8]]))
+                self.assertEqual(
+                    run(CaptureHiddenMode.NULL, logprobs, packed), (None, None)
+                )
 
     def test_verify_and_decode_full_mode_returns_packed_directly(self):
         hidden = torch.randn(16, 8, dtype=torch.bfloat16)
@@ -425,7 +350,7 @@ class TestLogitsProcessorPackedAuxModes(CustomTestCase):
 
 class TestPrefillAuxBufferAndBcgZeroCopy(CustomTestCase):
     def test_prefill_input_buffers_allocates_optional_aux_hidden_states(self):
-        bufs_off = PrefillInputBuffers.create(
+        kwargs = dict(
             device=torch.device("cpu"),
             max_bs=4,
             max_num_tokens=16,
@@ -434,21 +359,10 @@ class TestPrefillAuxBufferAndBcgZeroCopy(CustomTestCase):
             hidden_size=8,
             dtype=torch.bfloat16,
             enable_mamba_track=False,
-            aux_hidden_states_width=0,
         )
+        bufs_off = PrefillInputBuffers.create(**kwargs, aux_hidden_states_width=0)
         self.assertIsNone(bufs_off.aux_hidden_states)
-
-        bufs_on = PrefillInputBuffers.create(
-            device=torch.device("cpu"),
-            max_bs=4,
-            max_num_tokens=16,
-            cache_loc_dtype=torch.int64,
-            is_multimodal=False,
-            hidden_size=8,
-            dtype=torch.bfloat16,
-            enable_mamba_track=False,
-            aux_hidden_states_width=40,
-        )
+        bufs_on = PrefillInputBuffers.create(**kwargs, aux_hidden_states_width=40)
         self.assertIsNotNone(bufs_on.aux_hidden_states)
         self.assertEqual(bufs_on.aux_hidden_states.shape, (16, 40))
         self.assertEqual(bufs_on.aux_hidden_states.dtype, torch.bfloat16)
@@ -478,11 +392,9 @@ class TestPrefillAuxBufferAndBcgZeroCopy(CustomTestCase):
         self.assertNotEqual(full_buf[0].data_ptr(), hidden_out.data_ptr())
         self.assertIs(full_buf[1], aux_buf)
 
-        # Unrelated tensor is NOT aliased.
         other = torch.zeros((8, 40), dtype=torch.bfloat16)
         self.assertIsNone(runner.cuda_graph_preallocated_output_buffer(other))
 
-        # _copy_output_to_buffer copies hidden_out but skips self-copy on aux_slice.
         copied_ptrs = []
         orig_copy_ = torch.Tensor.copy_
 
@@ -493,8 +405,7 @@ class TestPrefillAuxBufferAndBcgZeroCopy(CustomTestCase):
         with patch.object(torch.Tensor, "copy_", track_copy):
             backend._copy_output_to_buffer((hidden_out, aux_slice), full_buf, 8)
 
-        self.assertEqual(len(copied_ptrs), 1)
-        self.assertEqual(copied_ptrs[0][0], full_buf[0].data_ptr())
+        self.assertEqual(copied_ptrs, [(full_buf[0].data_ptr(), hidden_out.data_ptr())])
         self.assertTrue(torch.equal(full_buf[0][:8], hidden_out))
         self.assertTrue(
             torch.equal(full_buf[1][:8], torch.full((8, 40), 7.0, dtype=torch.bfloat16))
@@ -520,29 +431,36 @@ class TestAuxPackerWideCopyEdgeCases(CustomTestCase):
                         packed = packer.finalize()
                         self.assertTrue(torch.equal(packed, torch.cat(xs, dim=-1)))
 
-            # Non-contiguous input view + all uint16 bit patterns + float64 sNaN patterns.
-            raw = (
-                torch.arange(65536, dtype=torch.int32, device=dev)
-                .to(torch.uint16)
-                .view(1024, 64)
-            )
-            snan64 = torch.tensor(
-                [0x7FF0000000000001, -0x000FFFFFFFFFFFFF],
-                dtype=torch.int64,
-                device=dev,
-            ).view(torch.uint16)
-            raw[0, :8] = snan64
-            raw_bf16 = raw.view(torch.bfloat16)
-            p = AuxHiddenStatePacker(3)
-            p.capture(raw_bf16)
-            p.capture(raw_bf16.flip(0))
-            # Non-contiguous column view (stride != width).
-            p.capture(raw_bf16[:, :64])
-            out = p.finalize()
-            expected = torch.cat([raw_bf16, raw_bf16.flip(0), raw_bf16], dim=-1)
-            self.assertTrue(
-                torch.equal(out.view(torch.uint16), expected.view(torch.uint16))
-            )
+    def test_strided_bf16_preserves_raw_bits(self):
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for device in devices:
+            with self.subTest(device=device):
+                bits = (
+                    torch.arange(65536, dtype=torch.int32, device=device)
+                    .to(torch.uint16)
+                    .view(-1, 64)
+                )
+                # Include signaling NaNs for implementations that copy 64-bit words.
+                snan = torch.tensor(
+                    [0x7FF0000000000001, -0x000FFFFFFFFFFFFF],
+                    dtype=torch.int64,
+                    device=device,
+                ).view(torch.uint16)
+                x = torch.cat((bits, snan.repeat(8).view(1, 64))).view(torch.bfloat16)
+                padded = x.new_empty((x.size(0), 72))
+                strided = padded[:, :64]
+                strided.copy_(x)
+                self.assertFalse(strided.is_contiguous())
+                packer = AuxHiddenStatePacker(3)
+                for src in (x, x.flip(0), strided):
+                    packer.capture(src)
+                expected = torch.cat([x, x.flip(0), x], dim=-1)
+                self.assertTrue(
+                    torch.equal(
+                        packer.finalize().view(torch.uint16),
+                        expected.view(torch.uint16),
+                    )
+                )
 
 
 if __name__ == "__main__":
