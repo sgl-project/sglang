@@ -1889,7 +1889,7 @@ def _prepare_decode_moe_comm(mlp):
 
 def _sp_moe_keeps_local_rows() -> bool:
     a2a = get_moe_a2a_backend()
-    return a2a.is_deepep() or a2a.is_megamoe()
+    return a2a.is_deepep() or a2a.is_deepep_v2() or a2a.is_megamoe()
 
 
 class Qwen4ExpLayerExtensionMixin:
