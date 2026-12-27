@@ -32,6 +32,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm.inkling2_linear import fit_num_stages
 from sglang.kernels.ops.gemm.tlx_router_gemm import router_gemm as tlx_router_gemm
 from sglang.srt.utils import get_device_name, log_info_on_rank0
 
@@ -427,6 +428,9 @@ def _router_gemm_bf16x3(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | None
     bm, bn, bk, sk, warps, stages = PREFILL_BF16X3_CONFIG
     if n % bn or k % (sk * bk):
         return None
+    # A stage holds one x tile and three weight tiles; gfx942's 64 KB LDS takes two stages.
+    stage_bytes = (bm + 3 * bn) * bk * x.element_size()
+    stages = fit_num_stages(stages, stage_bytes, x.device)
     # Split per call, not cached: expert placement permutes the router columns in place.
     w3 = torch.empty((3, k, n), dtype=torch.bfloat16, device=x.device)
     _router_split_bf16x3[(triton.cdiv(k * n, 4096),)](w, w3, k * n, 4096, num_warps=8)
