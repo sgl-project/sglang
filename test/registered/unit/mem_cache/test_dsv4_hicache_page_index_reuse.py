@@ -1,5 +1,3 @@
-"""GPU unit tests for per-transfer physical page index reuse in DeepSeekV4PagedHostPool."""
-
 from __future__ import annotations
 
 import unittest
@@ -9,13 +7,12 @@ import torch
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
 
 class _CountingDeepSeekV4PagedHostPool(DeepSeekV4PagedHostPool):
-    """Real DeepSeekV4PagedHostPool subclass that counts _to_page_indices calls."""
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.to_page_calls = 0
@@ -25,146 +22,105 @@ class _CountingDeepSeekV4PagedHostPool(DeepSeekV4PagedHostPool):
         return super()._to_page_indices(indices)
 
 
-def _page_tokens(pages: list[int], page_size: int, device: str = "cpu") -> torch.Tensor:
-    offs = torch.arange(page_size, dtype=torch.int64, device=device)
-    p = torch.tensor(pages, dtype=torch.int64, device=device)
-    return (p[:, None] * page_size + offs[None, :]).reshape(-1)
+_PAGE_SIZE = 64
 
 
-_KEEP_ALIVE_POOLS = []
+def _page_tokens(pages):
+    offsets = torch.arange(_PAGE_SIZE)
+    return (torch.tensor(pages)[:, None] * _PAGE_SIZE + offsets).flatten()
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-class TestDSV4HiCachePageIndexReuse(unittest.TestCase):
-    def _make_pool(
-        self,
-        *,
-        num_layers: int = 6,
-        num_pages: int = 16,
-        page_size: int = 64,
-        item_bytes: int = 4096,
-        layout: str = "page_first_direct",
-        page_aligned_only: bool = True,
-    ):
-        dev_bufs = [
+class TestDSV4HiCachePageIndexReuse(CustomTestCase):
+    def _make_pool(self, num_layers=6, layout="page_first_direct"):
+        num_pages, item_bytes = 16, 4096
+        buffers = [
             torch.zeros((num_pages, item_bytes), dtype=torch.uint8, device="cuda")
             for _ in range(num_layers)
         ]
         pool = _CountingDeepSeekV4PagedHostPool(
             pool_name="test_dsv4_pool",
-            device_buffers=dev_bufs,
+            device_buffers=buffers,
             item_bytes=item_bytes,
             num_host_pages=num_pages,
-            slot_page_size=page_size,
+            slot_page_size=_PAGE_SIZE,
             layout=layout,
             allocator_type="pinned",
-            page_aligned_only=page_aligned_only,
+            page_aligned_only=True,
         )
-        # Fill distinct non-zero payload per (page, layer)
-        if layout == "layer_first":
-            for layer_id in range(num_layers):
-                for p in range(num_pages):
-                    pool.kv_buffer[layer_id][p].fill_((layer_id * 17 + p * 3 + 1) % 251)
-        else:
-            for p in range(num_pages):
-                for layer_id in range(num_layers):
-                    pool.kv_buffer[p, layer_id].fill_((layer_id * 17 + p * 3 + 1) % 251)
-        _KEEP_ALIVE_POOLS.append(pool)
-        return pool, dev_bufs
+        self.addCleanup(pool.destroy)
+        for layer in range(num_layers):
+            for page in range(num_pages):
+                dst = (
+                    pool.kv_buffer[layer][page]
+                    if layout == "layer_first"
+                    else pool.kv_buffer[page, layer]
+                )
+                dst.fill_(layer * num_pages + page + 1)
+        return pool, buffers
+
+    def _assert_pages(self, buffers, pairs):
+        for layer, buf in enumerate(buffers):
+            for host, device in pairs:
+                expected = layer * buf.size(0) + host + 1
+                self.assertTrue((buf[device] == expected).all(), (layer, host, device))
 
     def test_direct_reuses_page_indices_and_copies_exact_bytes(self):
         for layout in ("page_first_direct", "layer_first"):
             with self.subTest(layout=layout):
-                num_layers, page_size = 8, 64
-                pool, dev_bufs = self._make_pool(
-                    num_layers=num_layers, page_size=page_size, layout=layout
+                pool, buffers = self._make_pool(num_layers=8, layout=layout)
+                pairs = [(3, 5), (1, 0), (7, 12)]
+                host, device = zip(*pairs)
+                transfer = L2Transfer(
+                    pool, None, _page_tokens(host), _page_tokens(device)
                 )
-                engine = L2TransferEngine("direct")
-                h_idx = _page_tokens([3, 1, 7], page_size)
-                d_idx = _page_tokens([5, 0, 12], page_size)
-
-                t = L2Transfer(pool, None, h_idx, d_idx)
-                engine.submit_host_to_device([t], transfer_layer_id_max=num_layers)
+                L2TransferEngine("direct").submit_host_to_device(
+                    [transfer], transfer_layer_id_max=len(buffers)
+                )
                 torch.cuda.synchronize()
-
-                # Exactly 2 calls total (1 host + 1 device), NOT 2 * num_layers.
+                # Convert each index tensor once, independent of the layer count.
                 self.assertEqual(pool.to_page_calls, 2)
-                for layer_id in range(num_layers):
-                    for hp, dp in ((3, 5), (1, 0), (7, 12)):
-                        expected = (layer_id * 17 + hp * 3 + 1) % 251
-                        self.assertTrue(torch.all(dev_bufs[layer_id][dp] == expected))
+                self._assert_pages(buffers, pairs)
 
-    def test_consecutive_reloads_concurrent_same_pool_and_distinct_pools(self):
-        num_layers, page_size = 6, 64
-        pool_a, dev_a = self._make_pool(num_layers=num_layers, page_size=page_size)
-        pool_b, dev_b = self._make_pool(num_layers=num_layers, page_size=page_size)
+    def test_transfers_and_remapped_device_pages(self):
+        pool_a, dev_a = self._make_pool()
+        pool_b, dev_b = self._make_pool()
         engine = L2TransferEngine("direct")
-
-        # 1) Two concurrent transfers on the same pool + one on a distinct pool
-        t1 = L2Transfer(
-            pool_a,
-            None,
-            _page_tokens([0, 2], page_size),
-            _page_tokens([4, 6], page_size),
-        )
-        t2 = L2Transfer(
-            pool_a,
-            None,
-            _page_tokens([1, 5], page_size),
-            _page_tokens([8, 9], page_size),
-        )
-        t3 = L2Transfer(
-            pool_b, None, _page_tokens([3], page_size), _page_tokens([10], page_size)
-        )
-        engine.submit_host_to_device([t1, t2, t3], transfer_layer_id_max=num_layers)
+        transfers = [
+            L2Transfer(pool_a, None, _page_tokens([0, 2]), _page_tokens([4, 6])),
+            L2Transfer(pool_a, None, _page_tokens([1, 5]), _page_tokens([8, 9])),
+            L2Transfer(pool_b, None, _page_tokens([3]), _page_tokens([10])),
+        ]
+        engine.submit_host_to_device(transfers, transfer_layer_id_max=len(dev_a))
         torch.cuda.synchronize()
-
-        self.assertEqual(pool_a.to_page_calls, 4)  # 2 transfers * 2 index tensors
+        self.assertEqual(pool_a.to_page_calls, 4)
         self.assertEqual(pool_b.to_page_calls, 2)
-        for layer_id in range(num_layers):
-            for hp, dp in ((0, 4), (2, 6), (1, 8), (5, 9)):
-                self.assertTrue(
-                    torch.all(dev_a[layer_id][dp] == (layer_id * 17 + hp * 3 + 1) % 251)
-                )
-            self.assertTrue(
-                torch.all(dev_b[layer_id][10] == (layer_id * 17 + 3 * 3 + 1) % 251)
-            )
+        self._assert_pages(dev_a, [(0, 4), (2, 6), (1, 8), (5, 9)])
+        self._assert_pages(dev_b, [(3, 10)])
 
-        # 2) Consecutive reload with dynamic virtual-to-physical translation changing between runs
+        # Reuse one transfer but change the virtual-to-physical mapping.
         offset = 0
-        t_dyn = L2Transfer(
+        transfer = L2Transfer(
             pool_a,
             None,
-            _page_tokens([6], page_size),
-            _page_tokens([0], page_size),
+            _page_tokens([6]),
+            _page_tokens([0]),
             device_translate=lambda idx: idx + offset,
         )
-        engine.submit_host_to_device([t_dyn], transfer_layer_id_max=num_layers)
-        torch.cuda.synchronize()
-        for layer_id in range(num_layers):
-            self.assertTrue(
-                torch.all(dev_a[layer_id][0] == (layer_id * 17 + 6 * 3 + 1) % 251)
-            )
-
-        offset = 2 * page_size  # virtual page 0 now maps to physical page 2
-        engine.submit_host_to_device([t_dyn], transfer_layer_id_max=num_layers)
-        torch.cuda.synchronize()
-        for layer_id in range(num_layers):
-            self.assertTrue(
-                torch.all(dev_a[layer_id][2] == (layer_id * 17 + 6 * 3 + 1) % 251)
-            )
+        for page in (0, 2):
+            offset = page * _PAGE_SIZE
+            engine.submit_host_to_device([transfer], transfer_layer_id_max=len(dev_a))
+            torch.cuda.synchronize()
+            self._assert_pages(dev_a, [(6, page)])
         self.assertEqual(pool_a.to_page_calls, 8)
 
-    def test_unaligned_indices_fallback_and_error(self):
-        num_layers, page_size = 4, 64
-        pool, _ = self._make_pool(
-            num_layers=num_layers, page_size=page_size, page_aligned_only=True
-        )
+    def test_unaligned_indices_are_rejected(self):
+        pool, buffers = self._make_pool(num_layers=4)
         engine = L2TransferEngine("direct")
         unaligned = torch.arange(10, dtype=torch.int64)
         t = L2Transfer(pool, None, unaligned, unaligned)
         with self.assertRaises(ValueError):
-            engine.submit_host_to_device([t], transfer_layer_id_max=num_layers)
+            engine.submit_host_to_device([t], transfer_layer_id_max=len(buffers))
         self.assertEqual(pool.to_page_calls, 0)
 
 
