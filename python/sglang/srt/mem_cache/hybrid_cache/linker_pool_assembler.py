@@ -895,9 +895,12 @@ def _build_mamba_device_pool_group(
         HybridLinearKVPool,
         MLATokenToKVPool,
     )
+    from sglang.srt.mem_cache.sparse_mqa_kv_pool import SparseMqaTokenToKVPool
 
     full_kv_pool = kvcache.full_kv_pool
-    if type(kvcache) is not HybridLinearKVPool or type(full_kv_pool) not in (
+    if type(kvcache) not in (HybridLinearKVPool, SparseMqaTokenToKVPool) or type(
+        full_kv_pool
+    ) not in (
         MLATokenToKVPool,
         DSATokenToKVPool,
     ):

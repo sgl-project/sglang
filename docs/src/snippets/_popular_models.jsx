@@ -113,7 +113,7 @@ export const PopularModels = ({
                   height: "clamp(5px, 0.4rem, 7px)",
                   borderRadius: "999px",
                   background:
-                    i === active ? "rgba(255, 255, 255, 0.92)" : "rgba(255, 255, 255, 0.34)",
+                    i === active ? "rgba(255, 255, 255, 0.92)" : "rgba(255, 255, 255, 0.55)",
                   transition: reduceMotion
                     ? "none"
                     : "width 0.25s ease, background 0.25s ease",
@@ -387,9 +387,9 @@ export const PopularModels = ({
     <div className="not-prose">
       <div
         onMouseEnter={() => setPaused(true)}
-        onMouseLeave={() => setPaused(false)}
+        onMouseLeave={(e) => setPaused(Boolean(e.currentTarget.querySelector(":focus-visible")))}
         onFocus={() => setPaused(true)}
-        onBlur={() => setPaused(false)}
+        onBlur={(e) => setPaused(e.currentTarget.contains(e.relatedTarget) || e.currentTarget.matches(":hover"))}
         role="region"
         className="sg-popular-models"
         aria-roledescription="carousel"

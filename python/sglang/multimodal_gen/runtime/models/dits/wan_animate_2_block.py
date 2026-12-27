@@ -146,7 +146,7 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
         if self.use_offline_qk_rotation:
             raise ValueError(
                 "Wan-Animate-2 blocks do not apply the offline Q/K rotation that "
-                "SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION selects for this checkpoint."
+                "is required by this checkpoint."
             )
         # Additive score bias on the keys of generation frame 1 (_score_mod_impl); 0.0 skips it.
         self.log_scale = log_scale

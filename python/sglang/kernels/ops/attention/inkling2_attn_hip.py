@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.inkling2_attn import _sigmoid
+from sglang.srt.utils import is_gfx95_supported
 
 LOG2E = 1.4426950408889634
 LOG2E_C = tl.constexpr(LOG2E)
@@ -491,6 +492,21 @@ VERIFY_MIN_CHUNK = 64
 REL_VERIFY_MAX_EXTEND = 16
 
 
+def _verify_launch(window, batch, kv_heads, gfx950):
+    """Launch shape of rel_verify_attention: (splits, block_n, split kernel kwargs,
+    combine kernel kwargs)."""
+    # Swept on MI350X (8-token verify, 8k-128k prefixes): long full-attention
+    # prefixes at small batch want more splits and wider key tiles.
+    small = window < 0 and batch * kv_heads <= 4
+    # gfx950: 16x16 MFMA in the split kernel, 2-warp combine, and 16 splits on window
+    # layers (a window lists at most its window's keys, so 32 splits half-fill).
+    tuned = gfx950 and not small
+    splits = 128 if small else (16 if tuned and window >= 0 else 32)
+    split_kw = {"matrix_instr_nonkdim": 16} if tuned else {}
+    combine_kw = {"num_warps": 2} if tuned else {}
+    return splits, 64 if small else 32, split_kw, combine_kw
+
+
 def rel_verify_attention(
     q,
     k_ext,
@@ -524,11 +540,9 @@ def rel_verify_attention(
     lp = triton.next_power_of_2(max_extend_len)
     bm = max(16, triton.next_power_of_2(group * lp))
     batch = qo_indptr.shape[0] - 1
-    # Swept on MI350X (8-token verify, 8k-128k prefixes): long full-attention
-    # prefixes at small batch want more splits and wider key tiles.
-    small = window < 0 and batch * kv_heads <= 4
-    splits = 128 if small else 32
-    block_n = 64 if small else 32
+    splits, block_n, split_kw, combine_kw = _verify_launch(
+        window, batch, kv_heads, is_gfx95_supported()
+    )
     kb = k_buf.view(-1, page_size, kv_heads, d)
     vb = v_buf.view(-1, page_size, kv_heads, d)
     mid_o = torch.empty(
@@ -547,7 +561,7 @@ def rel_verify_attention(
         rel_bias.stride(0), rel_bias.stride(1),
         group, lp, d, page_size, rel_bias.shape[-1], window,
         splits, VERIFY_MIN_CHUNK, causal, bm, block_n,
-        num_warps=4,
+        num_warps=4, **split_kw,
     )  # fmt: skip
     epilogue = {}
     if gate_sink is not None:
@@ -560,6 +574,6 @@ def rel_verify_attention(
     _rel_verify_combine[(batch, kv_heads, group * lp)](
         mid_o, mid_l, o, lse, qo_indptr,
         o.stride(0), o.stride(1), lse.stride(0),
-        group, lp, d, splits, bm, **epilogue,
+        group, lp, d, splits, bm, **epilogue, **combine_kw,
     )  # fmt: skip
     return o, lse
