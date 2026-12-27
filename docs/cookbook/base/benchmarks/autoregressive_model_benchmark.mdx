@@ -11,10 +11,10 @@ metatags:
 
 ### Basic Usage (Random Data)
 
-Run a benchmark using randomly generated prompts with a local SGLang server.
+Generate prompts from token IDs without downloading a dataset. The `random` dataset samples ShareGPT text by default, so this example uses `random-ids` with a local SGLang server.
 
 ```bash Command
-python -m sglang.benchmark.server_traffic --backend sglang --port 30000 --dataset-name random --num-prompts 100
+python -m sglang.benchmark.server_traffic --backend sglang --port 30000 --dataset-name random-ids --tokenize-prompt --num-prompts 100
 ```
 
 ### Real-World Data (ShareGPT)
@@ -49,7 +49,7 @@ These parameters define the target server and the inference engine being used.
   <tbody>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--backend`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>**Required.** Specifies the backend engine. Options: `sglang`, `sglang-native`, `sglang-oai`, `sglang-oai-chat`, `vllm`, `vllm-chat`, `lmdeploy`, `lmdeploy-chat`, `trt`, `truss`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The backend defaults to `sglang`. Supported backends include `sglang`, `sglang-native`, `sglang-oai`, `sglang-oai-chat`, `sglang-embedding`, `vllm`, `vllm-chat`, `vllm-embedding`, `lmdeploy`, `lmdeploy-chat`, `trt` and `truss`.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--base-url`</td>
@@ -65,7 +65,7 @@ These parameters define the target server and the inference engine being used.
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--model`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Model name or path. If unset, it queries `/v1/models` for configuration.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Set the model name or path. The `trt` and `truss` backends require `--model`. Other Python backends try the first entry from `/v1/models` when it is omitted.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--served-model-name`</td>
@@ -111,7 +111,7 @@ Controls the source of the prompts used for benchmarking.
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--tokenize-prompt`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Uses integer IDs instead of strings for inputs. Useful for precise length control.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use token IDs with `--backend sglang` and `random`, `random-ids`, or single-turn `generated-shared-prefix` (`--gsp-num-turns 1`). The default `sharegpt` dataset does not support this option.</td>
     </tr>
   </tbody>
 </table>
@@ -196,7 +196,7 @@ Controls how fast requests are sent to the server.
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--print-requests`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Prints requests to stdout as they are sent (useful for debugging).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Log request starts and finishes with `--backend sglang-oai-chat`. The Python client replaces the `prompt` and `generated_text` fields with `...`. Other fields can still contain text.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--disable-tqdm`</td>
@@ -235,9 +235,9 @@ Used to simulate multi-LoRA serving scenarios.
 - `--lora-name`: A list of LoRA adapter names (e.g., `--lora-name` adapter1 adapter2).
 - `--lora-request-distribution`: How requests are assigned to adapters:
   - `uniform`: Equal probability.
-  - `distinct`: New adapter for every request.
-  - `skewed`: Follows a Zipf distribution (simulating hot/cold adapters).
-- `--lora-zipf-alpha`: The alpha parameter for the Zipf distribution (if `skewed` is used).
+  - `distinct` cycles through the adapter names in the order given.
+  - `skewed` assigns weight `alpha ** (-i)` to the adapter at zero-based index `i`. For example, with three adapters and `alpha = 2`, the relative weights are `4:2:1`.
+- `--lora-zipf-alpha` sets the probability ratio between consecutive adapters for `skewed`. The value must exceed 1 and defaults to 1.5.
 
 #### 2.6.3 Profiling
 
@@ -268,23 +268,23 @@ In PD mode, `prefill` and `decode` must be profiled separately.
 Designed to test system prompt caching/prefix sharing performance.
 
 - `--gsp-num-groups`: Number of unique system prompts.
-- `--gsp-prompts-per-group`: How many user questions share the same system prompt.
+- `--gsp-prompts-per-group` sets the number of prompts per group under uniform sampling. The total number of sessions is `--gsp-num-groups` times `--gsp-prompts-per-group`, independent of `--num-prompts`. With `--gsp-group-distribution zipf`, group sizes vary while the total stays the same.
 - `--gsp-system-prompt-len`: Length of the shared prefix.
-- `--gsp-fast-prepare`: Skips some statistics calculation for faster startup.
+- `--gsp-fast-prepare` skips token counting for text prompts and records a placeholder length of 1 per dataset row. Leave it off when measuring input token throughput for single-turn text workloads. Token ID inputs retain their actual lengths.
 
 #### 2.7.2 Mooncake
 
 Designed for trace replay.
 
 - `--mooncake-slowdown-factor`: Slows down the trace replay (e.g., 2.0 = 2x slower).
-- `--mooncake-num-rounds`: Number of conversation rounds (supports multi-turn).
-- `--use-trace-timestamps`: Schedules requests based on timestamps found in the trace file.
+- `--mooncake-num-rounds` sets the number of prompts scheduled in a burst for each session. Later prompts use placeholder assistant replies. They can be scheduled before earlier responses arrive.
+- Mooncake automatically uses session timestamps and ignores `--request-rate`. For other datasets, `--use-trace-timestamps` requires a timestamp on every request.
 
 ## 3. Metrics
 
 After running the benchmark, the tool generally reports:
 
 - `E2E` (End-to-End Latency): The total time from sending the request to receiving the final token.
-- `TTFT` (Time To First Token): The time between sending the request and seeing the first word appear. This represents the Prefill time (processing the image and text prompt).
+- `TTFT` (Time To First Token) measures the time from sending a streaming request to the first chunk the client records. It includes network time, queueing and server processing.
 - `TPOT` (Time per Output Token): The average time it takes to generate one token (excluding the first one). This is calculated per request.
-- `ITL` (Inter-Token Latency): The time gap between two distinct streaming packets. While TPOT is an average, ITL measures the "jitter" or smoothness of the stream.
+- `ITL` (Inter-Token Latency) measures gaps between output tokens during streaming. When the client records several new tokens in a later chunk, it divides the elapsed time between chunks evenly across them. For example, three new tokens after 30 ms yield three 10 ms samples.
