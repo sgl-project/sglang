@@ -559,6 +559,12 @@ class UnifiedRadixCache(BasePrefixCache):
             for work in self.work_rounds.popleft():
                 work.wait()
 
+    def drain_pp_sync_work(self) -> None:
+        while self.work_rounds:
+            for work in self.work_rounds.popleft():
+                work.wait()
+        self.work_rounds.append([])
+
     def _all_reduce(self, data: torch.Tensor, tp_reduce_op: torch.distributed.ReduceOp):
         """
         Synchronize data across all TP and PP ranks.
