@@ -247,7 +247,7 @@ def _process_kv_block_aggressive(
     kv_6 = tl.where(valid_2d, kv_6, 0.0)
     qk += tl.dot(q_6, tl.trans(kv_6)).to(tl.float32)
 
-    kv_7 = (rope_lo | (rope_hi << 8)).to(tl.bfloat16, bitcast=True)
+    kv_7 = (rope_lo | (rope_hi << 8)).to(tl.uint16).to(tl.bfloat16, bitcast=True)
     kv_7 = tl.where(valid_2d, kv_7, 0.0)
     qk += tl.dot(q_7, tl.trans(kv_7)).to(tl.float32)
 
