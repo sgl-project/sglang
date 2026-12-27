@@ -49,10 +49,6 @@ class BaseSpecWorker(ABC):
         """All draft ``ModelRunner`` instances owned by this worker; () when none."""
         return ()
 
-    def draft_kv_runners(self) -> tuple[ModelRunner, ...]:
-        """Draft ``ModelRunner`` instances that own draft KV pools; () when none."""
-        return self.draft_model_runners()
-
     def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; [] when the draft owns no weights."""
         runners = self.draft_model_runners()
@@ -64,13 +60,14 @@ class BaseSpecWorker(ABC):
 
     @property
     def primary_draft_kv_pool(self) -> Optional[object]:
-        draft_runners = self.draft_kv_runners()
-        if not draft_runners:
-            return None
-        # A fused draft's KV lives in the target's pool: it has none of its own.
-        if draft_runners[0].runner_ids.is_fused_draft:
-            return None
-        return draft_runners[0].token_to_kv_pool
+        for runner in self.draft_model_runners():
+            if not runner.owns_kv_pool:
+                continue
+            # A fused draft's KV lives in the target's unified arena, not a standalone pool.
+            if runner.runner_ids.is_fused_draft:
+                return None
+            return runner.token_to_kv_pool
+        return None
 
     @property
     def target_worker(self) -> TpModelWorker:
@@ -133,7 +130,7 @@ class BaseSpecWorker(ABC):
     def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
         return build_hicache_draft_plan(
             self.target_worker.model_runner,
-            self.draft_kv_runners(),
+            self.draft_model_runners(),
         )
 
     def init_hicache_draft_plan(self) -> None:
@@ -178,7 +175,9 @@ class BaseSpecWorker(ABC):
         ):
             # Multi-layer EAGLE needs every runner.
             draft_pools = tuple(
-                runner.token_to_kv_pool for runner in self.draft_kv_runners()
+                runner.token_to_kv_pool
+                for runner in self.draft_model_runners()
+                if runner.owns_kv_pool
             )
             if draft_pools:
                 token_to_kv_pool_allocator.register_cpu_retraction_draft_pools(
