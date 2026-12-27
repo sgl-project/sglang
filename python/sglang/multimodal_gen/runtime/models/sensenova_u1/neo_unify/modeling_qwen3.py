@@ -723,51 +723,33 @@ def _can_use_fused_qknorm_3d_rope(
     cos_w: torch.Tensor,
     sin_w: torch.Tensor,
 ) -> bool:
-    if (
-        not q.is_cuda
-        or torch.version.hip is not None
-        or q.dtype is not torch.bfloat16
-        or k.dtype is not torch.bfloat16
-        or v.dtype is not torch.bfloat16
-        or torch.is_grad_enabled()
-        or torch.compiler.is_compiling()
-        or not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous())
-        or q.ndim != 4
-        or k.ndim != 4
-        or v.ndim != 4
-        or q.shape[-1] != 128
-        or k.shape[-1] != 128
-        or v.shape[-1] != 128
-        or q.shape[:2] != k.shape[:2]
-        or k.shape != v.shape
-        or q.numel() == 0
-    ):
-        return False
-    b, s = q.shape[0], q.shape[1]
     if not (
-        cos_t.is_cuda
-        and sin_t.is_cuda
-        and cos_h.is_cuda
-        and sin_h.is_cuda
-        and cos_w.is_cuda
-        and sin_w.is_cuda
-        and cos_t.dtype is torch.bfloat16
-        and sin_t.dtype is torch.bfloat16
-        and cos_h.dtype is torch.bfloat16
-        and sin_h.dtype is torch.bfloat16
-        and cos_w.dtype is torch.bfloat16
-        and sin_w.dtype is torch.bfloat16
-        and cos_t.is_contiguous()
-        and sin_t.is_contiguous()
-        and cos_h.is_contiguous()
-        and sin_h.is_contiguous()
-        and cos_w.is_contiguous()
-        and sin_w.is_contiguous()
-        and cos_t.shape == sin_t.shape == (b, s, 64)
-        and cos_h.shape == sin_h.shape == (b, s, 32)
-        and cos_w.shape == sin_w.shape == (b, s, 32)
+        q.is_cuda
+        and torch.version.hip is None
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and q.ndim == k.ndim == 4
+        and q.shape[-1] == k.shape[-1] == 128
+        and q.shape[:2] == k.shape[:2]
+        and k.shape == v.shape
+        and q.numel() > 0
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
     ):
         return False
+    b, s = q.shape[:2]
+    for cos, sin, width in ((cos_t, sin_t, 64), (cos_h, sin_h, 32), (cos_w, sin_w, 32)):
+        if not (
+            cos.is_cuda
+            and sin.is_cuda
+            and cos.dtype == sin.dtype == torch.bfloat16
+            and cos.shape == sin.shape == (b, s, width)
+            and cos.is_contiguous()
+            and sin.is_contiguous()
+        ):
+            return False
     norms = (
         attn.q_norm_mot_gen,
         attn.q_norm_hw_mot_gen,
