@@ -276,5 +276,50 @@ def test_hyv4_flash_expert_weight_loading(monkeypatch, precision):
         )
 
 
+def test_hyv4_dispatch_accepts_dsa_npu_and_rejects_mha(monkeypatch):
+    """HYV4Attention accepts DSA_NPU on Ascend and still rejects dense MHA paths."""
+    from types import SimpleNamespace
+
+    from sglang.srt.models.deepseek_common.attention_forward_methods import (
+        AttnForwardMethod,
+    )
+    from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
+
+    class _StubHYV4Attention(hunyuan_v4.HYV4Attention):
+        def __init__(self):
+            nn.Module.__init__(self)
+
+    attention = _StubHYV4Attention()
+    backend = SimpleNamespace(use_mha=True)
+    monkeypatch.setattr(
+        hunyuan_v4,
+        "get_attn_backend",
+        lambda: SimpleNamespace(resolve=lambda _mode: backend),
+    )
+    batch = SimpleNamespace(forward_mode=SimpleNamespace())
+
+    monkeypatch.setattr(
+        DeepseekV2AttentionMLA,
+        "dispatch_attn_forward_method",
+        lambda _self, _batch: AttnForwardMethod.DSA_NPU,
+    )
+    assert attention.dispatch_attn_forward_method(batch) is AttnForwardMethod.DSA_NPU
+    assert backend.use_mha is False
+
+    monkeypatch.setattr(
+        DeepseekV2AttentionMLA,
+        "dispatch_attn_forward_method",
+        lambda _self, _batch: AttnForwardMethod.MHA_NPU,
+    )
+    with pytest.raises(RuntimeError, match="sparse MLA"):
+        attention.dispatch_attn_forward_method(batch)
+
+
+def test_gate_fallback_backend_is_eager_off_cuda(monkeypatch):
+    """Non-CUDA devices resolve the gate fallback directly to eager."""
+    monkeypatch.setattr(hunyuan_v4, "is_cuda", lambda: False)
+    assert hunyuan_v4.HYV4Attention._resolve_gate_fallback_backend() == "eager"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

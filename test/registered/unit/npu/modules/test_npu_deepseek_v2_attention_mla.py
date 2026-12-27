@@ -808,6 +808,17 @@ class TestForwardDsaPrepare(CustomTestCase):
         self.assertEqual(result[4], "previous-topk")
         m.indexer.assert_not_called()
 
+    def test_appends_output_gate_when_prepare_hook_present(self):
+        m = _module()
+        m.indexer = MagicMock(return_value="topk")
+        gate = torch.full((_TOKENS, _HEADS * _V_DIM), 3.0, dtype=_DTYPE)
+        m.prepare_attention_output_gate = MagicMock(return_value=gate)
+
+        result = self._run(m)
+
+        self.assertEqual(len(result), 10)
+        self.assertIs(result[9], gate)
+
 
 class TestDcpGatherExtendKv(CustomTestCase):
     def _metadata(self, plan) -> Any:
@@ -1001,6 +1012,113 @@ class TestForwardDsaCore(CustomTestCase):
         gather.assert_called_once()
         self.assertIsNone(metadata.extend_kv)
         self.assertEqual(tuple(result[0].shape), (_TOKENS, 6))
+
+    def test_applies_output_gate_and_forwards_learnable_sink(self):
+        m = _module()
+        sink = torch.linspace(-0.5, 0.5, _HEADS, dtype=torch.float32)
+        m.learnable_sink_param = sink
+        gate = torch.full((_TOKENS, _HEADS * _V_DIM), 0.5, dtype=_DTYPE)
+        m.apply_attention_output_gate = lambda out, g: out * torch.sigmoid(g)
+        bmm_out = torch.ones(_TOKENS, _HEADS, _V_DIM, dtype=_DTYPE)
+        captured_kwargs = {}
+
+        def _capture_attn(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return _zeros(_TOKENS, _HEADS, _KV_LORA)
+
+        with (
+            patch.object(mod, "_dsa_dcp_extend_gathers_kv", return_value=False),
+            patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
+            patch.object(
+                mod.forward_context,
+                "get_attn_backend",
+                return_value=SimpleNamespace(page_size=1),
+            ),
+            patch.object(mod, "get_mla_dcp_backend", return_value=_dcp_backend()),
+            patch.object(mod, "forward_mla_attention_npu", side_effect=_capture_attn),
+            patch.object(mod, "batch_matmul_transpose", return_value=bmm_out),
+        ):
+            mod.forward_dsa_core_npu(
+                m,
+                q_pe=_zeros(_TOKENS, _HEADS, _ROPE),
+                k_pe=_zeros(_TOKENS, 1, _ROPE),
+                q_nope_out=_zeros(_TOKENS, _HEADS, _KV_LORA),
+                k_nope=_zeros(_TOKENS, 1, _KV_LORA),
+                topk_indices="topk",
+                forward_batch=_forward_batch(
+                    attn_dcp_metadata=SimpleNamespace(extend_gather_plan=None)
+                ),
+                zero_allocator="zero",
+                positions=torch.arange(_TOKENS),
+                mla_preprocess_used=False,
+                gate=gate,
+            )
+
+        self.assertIs(captured_kwargs.get("sinks"), sink)
+        expected = torch.ones(_TOKENS, _HEADS * _V_DIM, dtype=_DTYPE) * torch.sigmoid(
+            gate
+        )
+        torch.testing.assert_close(m.o_proj.last_input, expected)
+
+    def test_gathers_learnable_sink_for_dsa_token_shard(self):
+        m = _module()
+        local_sink = torch.linspace(0.1, 0.2, _HEADS, dtype=torch.float32)
+        global_sink = torch.linspace(0.1, 0.4, _HEADS * 2, dtype=torch.float32)
+        m.learnable_sink_param = local_sink
+        captured_kwargs = {}
+
+        def _capture_token_shard_attn(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return _zeros(2, _HEADS * 2, _KV_LORA)
+
+        m.attn_mqa_for_dsa_token_shard = MagicMock(
+            side_effect=_capture_token_shard_attn
+        )
+        fake_plan = SimpleNamespace(rows=2)
+        fake_tp_group = SimpleNamespace(all_gather=MagicMock(return_value=global_sink))
+        fake_parallel = SimpleNamespace(attn_tp_group=fake_tp_group)
+        bmm_out = torch.ones(_TOKENS, _HEADS, _V_DIM, dtype=_DTYPE)
+
+        with (
+            patch.object(mod, "_dsa_dcp_extend_gathers_kv", return_value=False),
+            patch.object(mod, "get_dsa_token_shard_plan", return_value=fake_plan),
+            patch.object(
+                mod,
+                "dsa_token_shard_redistribute_heads",
+                side_effect=lambda x, p: _zeros(p.rows, _HEADS * 2, x.shape[-1]),
+            ),
+            patch.object(
+                mod,
+                "dsa_token_shard_restore_tokens",
+                return_value=_zeros(_TOKENS, _HEADS, _KV_LORA),
+            ),
+            patch.object(mod, "get_parallel", return_value=fake_parallel),
+            patch.object(
+                mod.forward_context,
+                "get_attn_backend",
+                return_value=SimpleNamespace(page_size=1),
+            ),
+            patch.object(mod, "get_mla_dcp_backend", return_value=_dcp_backend()),
+            patch.object(mod, "batch_matmul_transpose", return_value=bmm_out),
+        ):
+            mod.forward_dsa_core_npu(
+                m,
+                q_pe=_zeros(_TOKENS, _HEADS, _ROPE),
+                k_pe=_zeros(_TOKENS, 1, _ROPE),
+                q_nope_out=_zeros(_TOKENS, _HEADS, _KV_LORA),
+                k_nope=_zeros(_TOKENS, 1, _KV_LORA),
+                topk_indices=torch.zeros((2, 4), dtype=torch.int32),
+                forward_batch=_forward_batch(
+                    attn_dcp_metadata=SimpleNamespace(extend_gather_plan=None),
+                    npu_indexer_topk_is_local=True,
+                ),
+                zero_allocator="zero",
+                positions=torch.arange(_TOKENS),
+                mla_preprocess_used=False,
+            )
+
+        fake_tp_group.all_gather.assert_called_once()
+        self.assertIs(captured_kwargs.get("sinks"), global_sink)
 
 
 if __name__ == "__main__":

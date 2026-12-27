@@ -138,6 +138,84 @@ def _expand_dsa_sparse_indices(topk_indices: torch.Tensor) -> torch.Tensor:
     return topk_indices
 
 
+def _apply_sparse_attention_sinks(
+    attn_out: torch.Tensor,
+    softmax_max: torch.Tensor,
+    softmax_sum: torch.Tensor,
+    sinks: torch.Tensor,
+) -> torch.Tensor:
+    # Both (kv_heads, T, H) and (H, T, 1) permute to [T, H].
+    max_f32 = softmax_max.float()
+    sum_f32 = softmax_sum.float()
+    valid = sum_f32 > 0
+    safe_sum = torch.where(valid, sum_f32, torch.ones_like(sum_f32))
+    lse = torch.where(
+        valid,
+        max_f32 + torch.log(safe_sum),
+        torch.full_like(max_f32, float("-inf")),
+    )
+    if lse.ndim == 3:
+        lse = lse.permute(1, 0, 2).reshape(lse.shape[1], -1)
+        valid = valid.permute(1, 0, 2).reshape(valid.shape[1], -1)
+    num_q_heads = attn_out.shape[1]
+    lse = lse[:, :num_q_heads]
+    valid = valid[:, :num_q_heads]
+    sink_logits = sinks.reshape(1, num_q_heads).to(
+        device=attn_out.device, dtype=torch.float32
+    )
+    scale = torch.sigmoid(lse - sink_logits)
+    scaled = attn_out.float() * scale.unsqueeze(-1)
+    return torch.where(valid.unsqueeze(-1), scaled, torch.zeros_like(scaled)).to(
+        attn_out.dtype
+    )
+
+
+def _remap_paged_sparse_indices_to_tnd(
+    topk_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    actual_seq_qlen: torch.Tensor,
+    actual_seq_lengths_kv: torch.Tensor,
+    page_size: int,
+) -> torch.Tensor:
+    device = topk_indices.device
+    num_tokens = topk_indices.shape[0]
+    kv_lens = actual_seq_lengths_kv.to(device=device, dtype=torch.long)
+    num_reqs = actual_seq_qlen.numel()
+    tok_ids = torch.arange(num_tokens, device=device, dtype=torch.long)
+
+    if num_reqs == num_tokens:
+        # Decode (1 token/req): avoid searchsorted and H2D copies under ACLGraph.
+        req_ids = tok_ids
+        kv_limit = kv_lens.clamp(min=0)
+    else:
+        q_cu = actual_seq_qlen.to(device=device, dtype=torch.long)
+        req_q_lens = torch.diff(q_cu, prepend=q_cu.new_zeros(1))
+        req_starts = q_cu - req_q_lens
+        req_ids = torch.searchsorted(q_cu, tok_ids, right=True)
+        in_range_tok = req_ids < num_reqs
+        req_ids = req_ids.clamp(max=max(num_reqs - 1, 0))
+        pos_in_req = tok_ids - req_starts[req_ids]
+        kv_limit = kv_lens[req_ids] - req_q_lens[req_ids] + pos_in_req + 1
+        kv_limit = torch.where(
+            in_range_tok, kv_limit.clamp(min=0), kv_limit.new_zeros(())
+        )
+
+    valid = (topk_indices >= 0) & (topk_indices < kv_limit.view(num_tokens, 1, 1))
+    safe_idx = torch.where(
+        valid,
+        topk_indices.to(torch.long),
+        topk_indices.new_zeros((), dtype=torch.long),
+    )
+    blk_idx = torch.div(safe_idx, page_size, rounding_mode="floor")
+    blk_off = safe_idx - blk_idx * page_size
+    max_blk = max(block_table.shape[1] - 1, 0)
+    phys_pages = block_table.to(device=device, dtype=torch.long)[
+        req_ids.view(num_tokens, 1, 1), blk_idx.clamp(max=max_blk)
+    ]
+    phys_slots = (phys_pages * page_size + blk_off).to(topk_indices.dtype)
+    return torch.where(valid, phys_slots, topk_indices.new_full((), -1))
+
+
 def _reshape_kv_for_fia_nz(
     tensor: torch.Tensor, num_heads: int, head_dim: int, page_size: int
 ) -> torch.Tensor:
@@ -1887,6 +1965,7 @@ class AscendAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         dcp_metadata: NPUDecodeContextParallelMetadata,
         dsa_token_shard_plan: Optional[DsaTokenShardPlan],
+        sinks: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """DCP extend over the context the model gathered, one contiguous run
         per request: TND keys, cumulative lengths, no block table.
@@ -1932,7 +2011,7 @@ class AscendAttnBackend(AttentionBackend):
                 seq_lengths_kv = dsa_token_shard_cumulative_key_lens(
                     forward_batch, dsa_token_shard_plan, q_nope.device
                 )
-        attn_out, _, _ = torch_npu.npu_sparse_flash_attention(
+        attn_out, softmax_max, softmax_sum = torch_npu.npu_sparse_flash_attention(
             query=q_nope,
             key=key_nope,
             value=key_nope,
@@ -1954,8 +2033,12 @@ class AscendAttnBackend(AttentionBackend):
             layout_kv="TND",
             sparse_mode=sparse_mode,
             attention_mode=2,
-            return_softmax_lse=False,
+            return_softmax_lse=sinks is not None,
         )
+        if sinks is not None:
+            return _apply_sparse_attention_sinks(
+                attn_out, softmax_max, softmax_sum, sinks
+            )
         return attn_out
 
     def _prepare_paged_mtp_metadata(
@@ -2401,6 +2484,7 @@ class AscendAttnBackend(AttentionBackend):
         scaling,
         actual_seq_qlen,
         actual_seq_lengths_kv,
+        sinks: Optional[torch.Tensor] = None,
     ):
         # Before arch35, sparse attention requires a power-of-two head group.
         # Arch35 supports K3.1's 96 query heads without padding.
@@ -2411,6 +2495,61 @@ class AscendAttnBackend(AttentionBackend):
         if head_padding:
             q_nope = torch.nn.functional.pad(q_nope, (0, 0, 0, head_padding))
             q_pe = torch.nn.functional.pad(q_pe, (0, 0, 0, head_padding))
+        # On Ascend A3, PA_BSND rejects return_softmax_lse (EZ0026) and native
+        # sinks is Ascend950-only (EZ9903); remap paged indices to flat TND.
+        if sinks is not None:
+            num_pages, page_size, kv_heads = (
+                k_nope.shape[0],
+                k_nope.shape[1],
+                k_nope.shape[2],
+            )
+            num_slots = num_pages * page_size
+            # Keep seq_lens device-resident to avoid H2D copies during ACLGraph capture.
+            kv_lens_for_remap = actual_seq_lengths_kv
+            fm_seq_lens = self.forward_metadata.seq_lens
+            if (
+                kv_lens_for_remap.device != q_nope.device
+                and fm_seq_lens is not None
+                and fm_seq_lens.device == q_nope.device
+                and fm_seq_lens.numel() >= actual_seq_lengths_kv.numel()
+            ):
+                kv_lens_for_remap = fm_seq_lens[: actual_seq_lengths_kv.numel()]
+            phys_indices = _remap_paged_sparse_indices_to_tnd(
+                topk_indices=topk_indices,
+                block_table=self.forward_metadata.block_tables,
+                actual_seq_qlen=actual_seq_qlen,
+                actual_seq_lengths_kv=kv_lens_for_remap,
+                page_size=page_size,
+            )
+            k_nope_flat = k_nope.reshape(num_slots, kv_heads, k_nope.shape[-1])
+            k_pe_flat = k_pe.reshape(num_slots, kv_heads, k_pe.shape[-1])
+            attn_out, softmax_max, softmax_sum = torch_npu.npu_sparse_flash_attention(
+                query=q_nope,
+                key=k_nope_flat,
+                value=k_nope_flat,
+                query_rope=q_pe,
+                key_rope=k_pe_flat,
+                sparse_indices=phys_indices,
+                scale_value=scaling,
+                actual_seq_lengths_query=torch.full(
+                    (1,), q_nope.shape[0], device=q_nope.device, dtype=torch.int32
+                ),
+                actual_seq_lengths_kv=torch.full(
+                    (1,), num_slots, device=q_nope.device, dtype=torch.int32
+                ),
+                sparse_block_size=1,
+                layout_query="TND",
+                layout_kv="TND",
+                sparse_mode=0,
+                attention_mode=2,
+                return_softmax_lse=True,
+            )
+            if head_padding:
+                attn_out = attn_out[:, :num_q_heads]
+            return _apply_sparse_attention_sinks(
+                attn_out, softmax_max, softmax_sum, sinks
+            )
+
         attn_out, _, _ = torch_npu.npu_sparse_flash_attention(
             query=q_nope,
             key=k_nope,
@@ -2584,6 +2723,7 @@ class AscendAttnBackend(AttentionBackend):
         q_rope: Optional[torch.Tensor] = None,
         k_rope: Optional[torch.Tensor] = None,
         topk_indices: torch.Tensor = None,
+        sinks: Optional[torch.Tensor] = None,
     ):
 
         is_prefill = (
@@ -2693,6 +2833,10 @@ class AscendAttnBackend(AttentionBackend):
             and is_dsa_enable_prefill_cp()
             and forward_batch.attn_cp_metadata is not None
         ):
+            if sinks is not None:
+                raise NotImplementedError(
+                    "Sparse attention sinks are not supported with prefill CP."
+                )
             attn_out = self.do_cp_balance_attn(
                 q_nope,
                 k_nope,
@@ -2724,12 +2868,17 @@ class AscendAttnBackend(AttentionBackend):
                     forward_batch,
                     dcp_metadata,
                     dsa_token_shard_plan,
+                    sinks=sinks,
                 )
 
             if topk_indices is not None:
                 topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
             topk_indices = _expand_dsa_sparse_indices(topk_indices)
             if self.dsa_dcp_target:
+                if sinks is not None:
+                    raise NotImplementedError(
+                        "Sparse attention sinks are not supported with NPU DCP."
+                    )
                 if self.kv_cache_dtype not in (torch.bfloat16, torch.float16):
                     raise NotImplementedError(
                         f"KV cache dtype {self.kv_cache_dtype} with decode "
@@ -2752,6 +2901,10 @@ class AscendAttnBackend(AttentionBackend):
                 )
             # The pool decides the layout: k_nope is then the packed record.
             if self.token_to_kv_pool.dsa_kv_cache_store_fp8:
+                if sinks is not None:
+                    raise NotImplementedError(
+                        "Sparse attention sinks are not supported with FP8 sparse KV."
+                    )
                 attn_out = self._forward_fp8_sparse(
                     q_nope,
                     q_pe,
@@ -2772,6 +2925,7 @@ class AscendAttnBackend(AttentionBackend):
                     scaling=layer.scaling,
                     actual_seq_qlen=actual_seq_qlen,
                     actual_seq_lengths_kv=actual_seq_lengths_kv,
+                    sinks=sinks,
                 )
 
         return attn_out
@@ -2849,8 +3003,14 @@ class AscendAttnBackend(AttentionBackend):
                 q_rope=q_rope,
                 k_rope=k_rope,
             )
+        if sinks is None:
+            sinks = kwargs.get("attn_sink")
         if topk_indices is not None:
             if self.enable_sparsity_driven_kv_offload:
+                if sinks is not None:
+                    raise NotImplementedError(
+                        "Sparse attention sinks are not supported with sparsity-driven KV offload."
+                    )
                 return self.sparse_kv_attention(
                     self,
                     q,
@@ -2873,6 +3033,7 @@ class AscendAttnBackend(AttentionBackend):
                 q_rope,
                 k_rope,
                 topk_indices,
+                sinks=sinks,
             )
         if (
             forward_batch.forward_mode.is_target_verify()
@@ -4777,8 +4938,14 @@ class AscendAttnBackend(AttentionBackend):
             # Only override it for the existing non-sparse MLA path.
             if topk_indices is None:
                 save_kv_cache = False
+        if sinks is None:
+            sinks = kwargs.get("attn_sink")
         if topk_indices is not None:
             if self.enable_sparsity_driven_kv_offload:
+                if sinks is not None:
+                    raise NotImplementedError(
+                        "Sparse attention sinks are not supported with sparsity-driven KV offload."
+                    )
                 return self.sparse_kv_attention(
                     self,
                     q,
@@ -4801,6 +4968,7 @@ class AscendAttnBackend(AttentionBackend):
                 q_rope,
                 k_rope,
                 topk_indices,
+                sinks=sinks,
             )
 
         if (
