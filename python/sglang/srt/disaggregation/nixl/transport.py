@@ -46,6 +46,10 @@ class StridedRun(msgspec.Struct, frozen=True):
 
 
 _DONE = Result(Status.DONE)
+_FAST_POLL_ITERS = 8
+_INITIAL_POLL_SLEEP_S = 50e-6
+# Matches NetworkTransferWaiter's GIL-release cap.
+_MAX_POLL_SLEEP_S = 500e-6
 
 # (ptr, length, device): one engine registration.
 _Region = Tuple[int, int, int]
@@ -578,6 +582,8 @@ class NixlTransport(Transport):
             ) from exc
         if state == "ERR":
             raise NixlTransferError("NIXL rejected the post", rejected=True)
+        poll_iters = 0
+        sleep_s = _INITIAL_POLL_SLEEP_S
         while state != "DONE":
             try:
                 state = self._agent.check_xfer_state(xfer)
@@ -586,7 +592,12 @@ class NixlTransport(Transport):
             if state == "ERR":
                 raise NixlTransferError("NIXL reported ERR")
             if state != "DONE":
-                time.sleep(0)
+                if poll_iters < _FAST_POLL_ITERS:
+                    time.sleep(0)
+                else:
+                    time.sleep(sleep_s)
+                    sleep_s = min(sleep_s * 2, _MAX_POLL_SLEEP_S)
+                poll_iters += 1
 
     def status(self, handle: NixlHandle) -> Result:
         return handle.result

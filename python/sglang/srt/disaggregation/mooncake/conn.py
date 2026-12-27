@@ -280,6 +280,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
     wire_bodies = mooncake_v1.BODIES
+    _peer_info_types = (KVArgsRegisterInfo, TransferInfo)
+    _transfers_device_kv_indices = True
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
@@ -2193,14 +2195,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if ret != 0 or not draft_slices:
             return ret
         return send_draft_slices(draft_slices)
-
-    def _dcp_pack_sources(
-        self, pack_buffer, packed_ptrs: Sequence[int]
-    ) -> List[Tuple[MooncakeBufferKey, int]]:
-        """(key, offset) of each packed entry inside the registered pack buffer."""
-        pack_base = pack_buffer.get_ptr()
-        pack_key = self._staging_keys[pack_base]
-        return [(pack_key, ptr - pack_base) for ptr in packed_ptrs]
 
     def _dcp_target_copies(
         self,
@@ -4131,16 +4125,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._note_sender_wire_version(inbound.body, inbound.version)
         return self._from_versioned_to_prefill(inbound)
 
-    def _note_sender_wire_version(self, body, version: WireVersion) -> None:
-        if isinstance(body, (WireRegister, WireTransfer)):
-            self.note_peer_wire_version(body.host, body.port, version)
-        elif isinstance(body, (KVArgsRegisterInfo, TransferInfo)):
-            self.note_peer_wire_version(body.endpoint, body.dst_port, version)
-        elif isinstance(body, AbortNotification):
-            # An ABORT can precede the decode rank's REGISTER.
-            if body.decode_ip is not None and body.decode_port is not None:
-                self.note_peer_wire_version(body.decode_ip, body.decode_port, version)
-
     def _from_versioned_to_prefill(self, inbound: Inbound) -> Optional[PrefillInbound]:
         """An hv1 message to this prefill rank as its legacy parse would give
         it; a decode rank's address stands in for its legacy session key."""
@@ -4536,18 +4520,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
         body, blobs = mooncake_v1.encode_register(self._registration())
-        return self.wire_codec.encode(body, version=version, blobs=blobs)
-
-    def build_transfer_frames(
-        self, *, version: WireVersion, bootstrap_room: int, **fields
-    ) -> List[bytes]:
-        if version.header_ver == 0:
-            return self.build_receiver_metadata_message(
-                bootstrap_room=bootstrap_room, **fields
-            )
-        body, blobs = common_v1.encode_transfer(
-            room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
-        )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_receiver_metadata_message(

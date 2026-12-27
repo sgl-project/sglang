@@ -44,6 +44,7 @@ from sglang.srt.disaggregation.nixl.conn import (
 from sglang.srt.disaggregation.nixl.peer import KVXferPreparedSegment
 from sglang.srt.disaggregation.nixl.peer_info import TransferInfo
 from sglang.srt.disaggregation.nixl.transport import (
+    _FAST_POLL_ITERS,
     NixlTransferError,
     NixlTransport,
     Registration,
@@ -1231,6 +1232,25 @@ class TestNixlTransportWrites(CustomTestCase):
                 )
         agent.add_remote_agent.assert_not_called()
         self.assertFalse(transport._remotes)
+
+    def test_transfer_sync_backs_off_after_fast_polls(self):
+        states = iter(["PROC"] * (_FAST_POLL_ITERS + 6) + ["DONE"])
+        agent = SimpleNamespace(
+            transfer=lambda xfer: "PROC",
+            check_xfer_state=lambda xfer: next(states),
+        )
+        transport = NixlTransport(agent=agent)
+        sleeps = []
+        with patch(
+            "sglang.srt.disaggregation.nixl.transport.time.sleep",
+            side_effect=sleeps.append,
+        ):
+            transport._transfer_sync("xfer")
+        self.assertEqual(
+            sleeps,
+            [0] * _FAST_POLL_ITERS + [50e-6, 100e-6, 200e-6, 400e-6, 500e-6, 500e-6],
+        )
+        self.assertEqual(list(states), [])
 
 
 class DlistCaptureAgent:

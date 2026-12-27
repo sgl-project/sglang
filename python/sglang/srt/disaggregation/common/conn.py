@@ -40,6 +40,7 @@ from sglang.srt.disaggregation.base.conn import (
     StateType,
 )
 from sglang.srt.disaggregation.common import legacy
+from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
@@ -65,6 +66,7 @@ from sglang.srt.disaggregation.common.messages import (
     Watermark,
     WireChunkReady,
     WireError,
+    WireRegister,
     WireStagingReq,
     WireStagingRsp,
     WireTransfer,
@@ -360,6 +362,9 @@ class CommonKVManager(BaseKVManager):
     supported_versions: SupportedVersions = LEGACY_VERSIONS
     # (Msg Type, Transport Ver) -> body struct of each hv1 message it speaks.
     wire_bodies: Dict[Tuple[MsgType, int], type] = {}
+    # Backend-local decoded REGISTER/TRANSFER structs carrying (endpoint, dst_port).
+    _peer_info_types: Tuple[type, ...] = ()
+    _transfers_device_kv_indices: bool = False
     # Prefill only: the version each decode rank (host, port) last spoke, which
     # replies to it use. Created on first use.
     _peer_wire_versions: Optional[Dict[Tuple[str, int], WireVersion]] = None
@@ -1151,6 +1156,20 @@ class CommonKVManager(BaseKVManager):
             LEGACY_WIRE if versions is None else versions.get((host, port), LEGACY_WIRE)
         )
 
+    def _note_sender_wire_version(self, body, version: WireVersion) -> None:
+        if isinstance(body, (WireRegister, WireTransfer)):
+            self.note_peer_wire_version(host=body.host, port=body.port, version=version)
+        elif isinstance(body, self._peer_info_types):
+            self.note_peer_wire_version(
+                host=body.endpoint, port=body.dst_port, version=version
+            )
+        elif isinstance(body, AbortNotification):
+            # An ABORT can precede the decode rank's REGISTER.
+            if body.decode_ip is not None and body.decode_port is not None:
+                self.note_peer_wire_version(
+                    host=body.decode_ip, port=body.decode_port, version=version
+                )
+
     def encode_shared(self, body, *, version: WireVersion) -> List[bytes]:
         """A shared message whose legacy frames are the same on every backend."""
         if version.header_ver == 0:
@@ -1268,9 +1287,19 @@ class CommonKVManager(BaseKVManager):
         """This rank's REGISTER in ``version``; legacy-only backends ignore it."""
         return self.build_receiver_registration_message()
 
-    def build_transfer_frames(self, *, version: WireVersion, **fields) -> List[bytes]:
-        """A TRANSFER in ``version``; legacy-only backends ignore it."""
-        return self.build_receiver_metadata_message(**fields)
+    def build_transfer_frames(
+        self, *, version: WireVersion, bootstrap_room: int, **fields
+    ) -> List[bytes]:
+        if not self._transfers_device_kv_indices:
+            fields.pop("device_kv_indices", None)
+        if version.header_ver == 0:
+            return self.build_receiver_metadata_message(
+                bootstrap_room=bootstrap_room, **fields
+            )
+        body, blobs = common_v1.encode_transfer(
+            room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
+        )
+        return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_receiver_registration_message(self) -> List[bytes]:
         raise NotImplementedError
