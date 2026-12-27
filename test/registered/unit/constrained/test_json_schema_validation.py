@@ -112,6 +112,144 @@ class TestXGrammarJSONSchemaValidation(unittest.TestCase):
             }
         )
 
+    def test_accepts_single_branch_all_of(self):
+        validate_xgrammar_json_schema(
+            {
+                "$defs": {
+                    "Item": {
+                        "type": "object",
+                        "properties": {"id": {"type": "integer"}},
+                        "required": ["id"],
+                    }
+                },
+                "allOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "item": {"allOf": [{"$ref": "#/$defs/Item"}]},
+                            "tags": {
+                                "type": "array",
+                                "items": {"allOf": [{"type": "string"}]},
+                            },
+                        },
+                        "required": ["item"],
+                    }
+                ],
+            }
+        )
+        # Leave malformed non-array allOf to XGrammar's native schema parser.
+        for malformed in ("not-an-array", None, {}, 1):
+            validate_xgrammar_json_schema({"allOf": malformed})
+        with self.assertRaisesRegex(
+            UnsupportedJSONSchemaFeature,
+            r"JSON Schema at #/allOf/0 is not supported by xgrammar: "
+            r"keyword\(s\) multipleOf would be ignored",
+        ):
+            validate_xgrammar_json_schema(
+                {"allOf": [{"type": "integer", "multipleOf": 2}]}
+            )
+
+    def test_rejects_non_singleton_all_of(self):
+        """Empty and multi-branch allOf must be rejected instead of unconstrained."""
+        cases = (
+            (
+                {
+                    "allOf": [
+                        {"type": "integer", "minimum": 5},
+                        {"type": "integer", "maximum": 10},
+                    ]
+                },
+                r"JSON Schema at # is not supported by xgrammar: allOf with 2 branches",
+            ),
+            (
+                {
+                    "allOf": [
+                        {"type": "object", "properties": {"a": {"type": "integer"}}},
+                        {"type": "object", "properties": {"b": {"type": "string"}}},
+                        {"required": ["a", "b"]},
+                    ]
+                },
+                r"JSON Schema at # is not supported by xgrammar: allOf with 3 branches",
+            ),
+            (
+                {"allOf": []},
+                r"JSON Schema at # is not supported by xgrammar: allOf with 0 branches",
+            ),
+            (
+                {
+                    "$defs": {
+                        "Base": {
+                            "type": "object",
+                            "properties": {"name": {"type": "string"}},
+                            "required": ["name"],
+                        },
+                        "Person": {
+                            "allOf": [
+                                {"$ref": "#/$defs/Base"},
+                                {
+                                    "type": "object",
+                                    "properties": {"age": {"type": "integer"}},
+                                    "required": ["age"],
+                                },
+                            ]
+                        },
+                    },
+                    "$ref": "#/$defs/Person",
+                },
+                r"JSON Schema at #/\$defs/Person is not supported by xgrammar: "
+                r"allOf with 2 branches",
+            ),
+            (
+                {
+                    "type": "object",
+                    "properties": {
+                        "values": {
+                            "type": "array",
+                            "items": {"allOf": [{"type": "integer"}, {"minimum": 0}]},
+                        }
+                    },
+                },
+                r"JSON Schema at #/properties/values/items is not supported by "
+                r"xgrammar: allOf with 2 branches",
+            ),
+            (
+                {
+                    "allOf": [
+                        {
+                            "allOf": [
+                                {"type": "string", "minLength": 1},
+                                {"type": "string", "maxLength": 4},
+                            ]
+                        }
+                    ]
+                },
+                r"JSON Schema at #/allOf/0 is not supported by xgrammar: "
+                r"allOf with 2 branches",
+            ),
+            (
+                {
+                    "properties": {
+                        "a/b~c": {"allOf": [{"type": "integer"}, {"maximum": 10}]}
+                    }
+                },
+                r"JSON Schema at #/properties/a~1b~0c is not supported by xgrammar: "
+                r"allOf with 2 branches",
+            ),
+        )
+        for schema, pattern in cases:
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(UnsupportedJSONSchemaFeature, pattern):
+                    validate_xgrammar_json_schema(schema)
+
+        validate_xgrammar_json_schema(
+            {
+                "const": {"allOf": []},
+                "default": {"allOf": [{"type": "integer"}, {"minimum": 1}]},
+                "enum": [{"allOf": []}],
+                "examples": [{"allOf": [{"type": "string"}, {"minLength": 1}]}],
+            }
+        )
+
 
 class TestOutlinesJSONSchemaValidation(unittest.TestCase):
     def test_accepts_supported_schema(self):
@@ -194,12 +332,16 @@ class TestBackendJSONSchemaPrevalidation(unittest.TestCase):
         backend = object.__new__(XGrammarGrammarBackend)
         backend.grammar_compiler = MagicMock()
 
-        result = backend.dispatch_json(
-            '{"type":"string","pattern":"^[a-z]+$","minLength":2}'
-        )
-
-        self.assertIsInstance(result, InvalidGrammarObject)
-        backend.grammar_compiler.compile_json_schema.assert_not_called()
+        for schema in (
+            '{"type":"string","pattern":"^[a-z]+$","minLength":2}',
+            '{"allOf":[{"type":"integer","minimum":5},{"type":"integer","maximum":10}]}',
+            '{"allOf":[]}',
+        ):
+            with self.subTest(schema=schema):
+                backend.grammar_compiler.reset_mock()
+                result = backend.dispatch_json(schema)
+                self.assertIsInstance(result, InvalidGrammarObject)
+                backend.grammar_compiler.compile_json_schema.assert_not_called()
 
     def test_outlines_rejects_before_regex_compilation(self):
         backend = object.__new__(OutlinesGrammarBackend)
