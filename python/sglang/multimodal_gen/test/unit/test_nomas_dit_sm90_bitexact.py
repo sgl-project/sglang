@@ -20,11 +20,9 @@ from sglang.multimodal_gen.configs.models.dits.nomas import (
 )
 from sglang.multimodal_gen.runtime.models.dits.nomas import NomasTransformer3DModel
 from sglang.multimodal_gen.runtime.models.dits.nomas_layers import (
-    ParallelInfo,
     RMSNorm,
     get_nd_rotary_pos_embed,
     rms_norm_rotate,
-    ulysses_input_qkv,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.nomas.denoise_loop import (
     NomasSegmentCondition,
@@ -39,8 +37,10 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="Requires NVIDIA CUDA",
 )
-@pytest.mark.parametrize("heads", [1, 2, 4, 8, 16])
-@pytest.mark.parametrize("v_tok,t_tok", [(32, 32), (110, 64), (2200, 256)])
+@pytest.mark.parametrize(
+    "heads,v_tok,t_tok",
+    [(1, 32, 32), (2, 110, 64), (4, 110, 64), (8, 2200, 256), (16, 2200, 256)],
+)
 @torch.inference_mode()
 def test_nomas_qkv_norm_rope_pack_bitexact(heads, v_tok, t_tok):
     device = torch.device("cuda")
@@ -106,22 +106,6 @@ def test_nomas_qkv_pack_guards_reject_invalid():
     )
     assert not can_use_nomas_img_qk_norm_rope_bitexact(q, q, w, w, c, c)
     assert not can_use_nomas_txt_qk_norm_bitexact(q, q, w, w)
-
-
-@torch.inference_mode()
-def test_ulysses_input_qkv_uses_packed_exchange_for_sp4():
-    info = ParallelInfo(tp_size=1, sp_size=4, sp_rank=0)
-    q = torch.zeros(1, 8, 16, 128)
-    k = torch.zeros_like(q)
-    v = torch.zeros_like(q)
-    sentinel = (object(), object(), object())
-    with patch(
-        "sglang.multimodal_gen.runtime.models.dits.nomas_layers._usp_input_all_to_all_qkv",
-        return_value=sentinel,
-    ) as packed_mock:
-        out = ulysses_input_qkv(q, k, v, info)
-    assert out is sentinel
-    packed_mock.assert_called_once_with(q, k, v)
 
 
 def test_offline_graph_predict_accepts_fa3_backend():

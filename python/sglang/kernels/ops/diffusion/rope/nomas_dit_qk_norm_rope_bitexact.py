@@ -244,17 +244,53 @@ def _block_h_for(heads: int) -> int:
     return 1
 
 
-def _is_valid_head128(t: torch.Tensor, heads: int) -> bool:
+def _can_fuse_qk(q: torch.Tensor) -> bool:
+    return (
+        q.is_cuda
+        and torch.version.hip is None
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and q.ndim == 4
+    )
+
+
+def _valid_heads(t: torch.Tensor, tokens: int, heads: int) -> bool:
     return (
         t.is_cuda
         and t.dtype == torch.bfloat16
-        and t.ndim == 4
-        and t.shape[0] == 1
-        and t.shape[1] > 0
-        and t.shape[2] == heads
-        and t.shape[3] == 128
+        and t.shape == (1, tokens, heads, 128)
         and t.stride(3) == 1
         and t.stride(2) == 128
+    )
+
+
+def _valid_norm_weights(device: torch.device, *weights: torch.Tensor) -> bool:
+    return all(
+        w.device == device
+        and w.dtype == torch.bfloat16
+        and w.shape == (128,)
+        and w.is_contiguous()
+        for w in weights
+    )
+
+
+def _valid_qk_pair(q, k, w_q, w_k) -> bool:
+    tokens, heads = q.shape[1:3]
+    return (
+        tokens * heads >= 16
+        and _valid_heads(q, tokens, heads)
+        and _valid_heads(k, tokens, heads)
+        and _valid_norm_weights(q.device, w_q, w_k)
+    )
+
+
+def _valid_rope(q: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> bool:
+    return (
+        cos.device == sin.device == q.device
+        and cos.dtype == sin.dtype == torch.float32
+        and cos.shape == sin.shape == (q.shape[1], 128)
+        and cos.is_contiguous()
+        and sin.is_contiguous()
     )
 
 
@@ -272,43 +308,16 @@ def can_use_nomas_qkv_norm_rope_pack_bitexact(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> bool:
-    if (
-        not qi.is_cuda
-        or torch.version.hip is not None
-        or torch.is_grad_enabled()
-        or torch.compiler.is_compiling()
-        or qi.ndim != 4
-    ):
+    if not _can_fuse_qk(qi) or qt.ndim != 4:
         return False
-    _, v_tok, heads, dim = qi.shape
-    if dim != 128 or heads <= 0 or v_tok * heads < 16:
-        return False
-    if not all(_is_valid_head128(t, heads) for t in (qi, ki, vi, qt, kt, vt)):
-        return False
+    v_tok, heads = qi.shape[1:3]
     t_tok = qt.shape[1]
-    if t_tok * heads < 16:
-        return False
-    if ki.shape[1] != v_tok or vi.shape[1] != v_tok:
-        return False
-    if kt.shape[1] != t_tok or vt.shape[1] != t_tok:
-        return False
-    if not all(
-        w.device == qi.device
-        and w.dtype == torch.bfloat16
-        and w.shape == (128,)
-        and w.is_contiguous()
-        for w in (w_qi, w_ki, w_qt, w_kt)
-    ):
-        return False
     return (
-        cos.device == qi.device
-        and sin.device == qi.device
-        and cos.dtype == torch.float32
-        and sin.dtype == torch.float32
-        and cos.shape == (v_tok, 128)
-        and sin.shape == (v_tok, 128)
-        and cos.is_contiguous()
-        and sin.is_contiguous()
+        min(v_tok, t_tok) * heads >= 16
+        and all(_valid_heads(t, v_tok, heads) for t in (qi, ki, vi))
+        and all(_valid_heads(t, t_tok, heads) for t in (qt, kt, vt))
+        and _valid_norm_weights(qi.device, w_qi, w_ki, w_qt, w_kt)
+        and _valid_rope(qi, cos, sin)
     )
 
 
@@ -378,38 +387,10 @@ def can_use_nomas_img_qk_norm_rope_bitexact(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> bool:
-    if (
-        not qi.is_cuda
-        or torch.version.hip is not None
-        or torch.is_grad_enabled()
-        or torch.compiler.is_compiling()
-        or qi.ndim != 4
-    ):
-        return False
-    _, v_tok, heads, dim = qi.shape
-    if dim != 128 or heads <= 0 or v_tok * heads < 16:
-        return False
-    if not (_is_valid_head128(qi, heads) and _is_valid_head128(ki, heads)):
-        return False
-    if ki.shape[1] != v_tok:
-        return False
-    if not all(
-        w.device == qi.device
-        and w.dtype == torch.bfloat16
-        and w.shape == (128,)
-        and w.is_contiguous()
-        for w in (w_qi, w_ki)
-    ):
-        return False
     return (
-        cos.device == qi.device
-        and sin.device == qi.device
-        and cos.dtype == torch.float32
-        and sin.dtype == torch.float32
-        and cos.shape == (v_tok, 128)
-        and sin.shape == (v_tok, 128)
-        and cos.is_contiguous()
-        and sin.is_contiguous()
+        _can_fuse_qk(qi)
+        and _valid_qk_pair(qi, ki, w_qi, w_ki)
+        and _valid_rope(qi, cos, sin)
     )
 
 
@@ -456,28 +437,7 @@ def can_use_nomas_txt_qk_norm_bitexact(
     w_qt: torch.Tensor,
     w_kt: torch.Tensor,
 ) -> bool:
-    if (
-        not qt.is_cuda
-        or torch.version.hip is not None
-        or torch.is_grad_enabled()
-        or torch.compiler.is_compiling()
-        or qt.ndim != 4
-    ):
-        return False
-    _, tokens, heads, dim = qt.shape
-    if dim != 128 or heads <= 0 or tokens * heads < 16:
-        return False
-    if not (_is_valid_head128(qt, heads) and _is_valid_head128(kt, heads)):
-        return False
-    if kt.shape[1] != tokens:
-        return False
-    return all(
-        w.device == qt.device
-        and w.dtype == torch.bfloat16
-        and w.shape == (128,)
-        and w.is_contiguous()
-        for w in (w_qt, w_kt)
-    )
+    return _can_fuse_qk(qt) and _valid_qk_pair(qt, kt, w_qt, w_kt)
 
 
 @replay_launches
