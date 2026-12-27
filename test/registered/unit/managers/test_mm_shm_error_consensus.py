@@ -141,7 +141,9 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
 
     def test_mixed_requests_reject_bad_pixels_before_vision(self):
         """#26751: grayscale/RGBA patch width must not kill a healthy encoder."""
-        from sglang.srt.models.gemma4_vision import Gemma4VisionPatchEmbedder
+        from sglang.srt.models.gemma_common.gemma4_vision import (
+            Gemma4VisionPatchEmbedder,
+        )
 
         projection = Gemma4VisionPatchEmbedder(
             SimpleNamespace(
@@ -196,7 +198,7 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
 
     def test_patch_count_must_fill_the_pooling_kernel(self):
         """The Gemma 4 pooler raises unless patches are a multiple of k**2."""
-        from sglang.srt.models.gemma4_vision import Gemma4VisionPooler
+        from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionPooler
 
         pooler = Gemma4VisionPooler(SimpleNamespace(hidden_size=8))
         for patches in (2, 6):
@@ -312,7 +314,7 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
             raw = wire.dumps(relayed)
             received = wire.loads(raw)
             for req in received:
-                req.unwrap_pickle_fields()
+                req.decode_ipc_fields()
 
         self._finalize(received)
         self.assertIsInstance(received[0].mm_inputs, MMInputsProcessError)
@@ -546,7 +548,7 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
             ),
             patch.object(io_struct, "_USE_PICKLE_IPC", True),
         ):
-            req.wrap_pickle_fields()
+            req.encode_ipc_fields()
             sock_bytes = io_struct.msgpack_encode(req)
             self.assertLess(len(sock_bytes), 4096)
             sock_req = io_struct.msgpack_decode(sock_bytes)
@@ -554,12 +556,12 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
             prep_bytes = io_struct.PreparedRequestBatchWire.dumps([sock_req])
             self.assertLess(len(prep_bytes), 4096)
             (prep_req,) = io_struct.PreparedRequestBatchWire.loads(prep_bytes)
-            prep_req.unwrap_pickle_fields()
+            prep_req.decode_ipc_fields()
 
             relay_bytes = io_struct.RequestBatchWire.dumps([prep_req])
             self.assertLess(len(relay_bytes), 4096)
             (relay_req,) = io_struct.RequestBatchWire.loads(relay_bytes)
-            relay_req.unwrap_pickle_fields()
+            relay_req.decode_ipc_fields()
 
             for decoded_req in (prep_req, relay_req):
                 restored_crop = decoded_req.mm_inputs.mm_items[0].model_specific_data[
@@ -634,8 +636,8 @@ class TestShmRequestFailureConsensus(CustomTestCase):
                 return_value=parallel,
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
-                return_value=True,
+                "sglang.srt.managers.scheduler_components.request_receiver.classify_shm_features",
+                return_value=(True, True),
             ),
             patch(
                 "sglang.srt.managers.scheduler_components.request_receiver.unwrap_shm_features"
@@ -667,8 +669,8 @@ class TestShmRequestFailureConsensus(CustomTestCase):
                 return_value=parallel,
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
-                return_value=True,
+                "sglang.srt.managers.scheduler_components.request_receiver.classify_shm_features",
+                return_value=(True, True),
             ),
             patch(
                 "sglang.srt.managers.scheduler_components.request_receiver.unwrap_shm_features",

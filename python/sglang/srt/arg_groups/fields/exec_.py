@@ -238,7 +238,8 @@ class ExecFeatures(msgspec.Struct):
         "The maximum number of token IDs in a returned sampling mask. Requests "
         "are aborted if their realized sampling support exceeds this limit. "
         "Use the same value on disaggregated prefill and decode nodes; clients "
-        "should set top_k below the limit to leave headroom for cutoff ties.",
+        "should set top_k below the limit to leave headroom for cutoff ties, or "
+        "lower top_p for top-p-only requests.",
     ] = 4096
     enable_mis: A[
         bool,
@@ -713,7 +714,7 @@ class ExecMamba(msgspec.Struct):
     linear_attn_verify_backend: A[
         Optional[str],
         Arg(
-            help="Override the kernel backend for linear attention speculative target-verify. If not set, follows the decode backend (flashinfer decode -> flashinfer verify, otherwise triton). KDA supports triton, nv_cutedsl, and flashinfer verify backends. aiter (ROCm, GDN only) runs linear-chain verify on aiter's FlyDSL kernels.",
+            help="Override the kernel backend for linear attention speculative target-verify. If not set, follows the decode backend (flashinfer decode -> flashinfer verify, except KDA with --enable-linear-replayssm-spec which falls back to triton; otherwise triton). KDA supports triton, nv_cutedsl, and flashinfer verify backends (flashinfer verify is unsupported with --enable-linear-replayssm-spec). aiter (ROCm, GDN only) runs linear-chain verify on aiter's FlyDSL kernels.",
             choices=LINEAR_ATTN_KERNEL_BACKEND_CHOICES + ["nv_cutedsl", "aiter"],
         ),
     ] = None
@@ -1023,6 +1024,7 @@ class ExecMoe(msgspec.Struct):
             "pplx",
             "flashinfer_megamoe",
             "mscclpp",
+            "mlu",
         ]
         | None,
         Arg(
@@ -1043,6 +1045,7 @@ class ExecMoe(msgspec.Struct):
                 "ascend_ops",
                 "flashinfer_megamoe",
                 "mscclpp",
+                "mlu",
             ],
             resolvable=True,
             fallback="none",
