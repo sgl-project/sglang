@@ -52,7 +52,6 @@ from sglang.srt.configs.muse_spark import (
     should_skip_weight_loading,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
-from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
@@ -952,7 +951,7 @@ class MuseSpark1xMoE(nn.Module):
             self.side_stream = torch.cuda.Stream()
         return self.side_stream
 
-    def _fuse_ag_norm_quant(self, hidden_states: torch.Tensor) -> bool:
+    def _fuse_ag_norm_quant(self) -> bool:
         """The gathered rows feed the static-scale NVFP4 experts through the pre-expert norm."""
         return (
             self.nvfp4_checkpoint
@@ -1164,7 +1163,7 @@ class MuseSpark1xMoE(nn.Module):
                 tp_size=self.tp_size,
                 sp_active=sp_active,
             )
-            and self._fuse_ag_norm_quant(hidden_states)
+            and self._fuse_ag_norm_quant()
         ):
             fp4, sf = gemm_ag_norm_fp4_quant(
                 muse_workspace(),
@@ -1517,11 +1516,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             self.post_feedforward_residual_gate,
             next_pre_attn_norm,
         )
-        if (
-            self.is_moe_layer
-            and self.operator_dtype == torch.bfloat16
-            and envs.SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION.get()
-        ):
+        if self.is_moe_layer and self.operator_dtype == torch.bfloat16:
             self.mlp.set_unpool_gather_boundary(self._fused_ffn_boundary)
 
     def forward(

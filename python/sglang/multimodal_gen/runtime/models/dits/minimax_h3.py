@@ -1913,7 +1913,6 @@ class MiniMaxH3Attention(nn.Module):
         rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
         cu_seqlens: torch.Tensor,
         cu_seqlens_host: tuple[int, ...] | None,
-        max_seqlen: int,
     ) -> torch.Tensor:
         """Run MPS attention without materializing the full QKV activation.
 
@@ -2155,7 +2154,6 @@ class MiniMaxH3Attention(nn.Module):
                 rope_cache=rope_cache,
                 cu_seqlens=cu_seqlens,
                 cu_seqlens_host=cu_seqlens_host,
-                max_seqlen=max_seqlen,
             )
 
         total = x.shape[0]

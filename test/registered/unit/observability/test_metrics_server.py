@@ -189,10 +189,6 @@ class TestDedicatedMetricsServer(CustomTestCase):
                 else:
                     self.assertNotIn("/metrics", routes)
 
-    @staticmethod
-    async def _noop_async():
-        return None
-
     def test_multi_worker_setup_starts_dedicated_metrics_server_once_in_parent(self):
         """With tokenizer_worker_num > 1, _setup_and_run_http_server owns one metrics listener in the parent."""
         from sglang.srt.entrypoints import http_server
