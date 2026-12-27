@@ -597,7 +597,7 @@ class TestPrefillMetadata(CustomTestCase):
         runner.model_config.hf_config = SimpleNamespace(
             architectures=["LlamaForCausalLM"]
         )
-        runner.kv_cache_configurator.modelslim_cache_layout = None
+        runner.modelslim_cache_layout = None
         runner.req_to_token_pool.req_to_token = torch.arange(384).reshape(2, 192)
         runner.is_hybrid_swa = runner.use_mla_backend = False
         runner.spec_algorithm.is_dspark.return_value = False
