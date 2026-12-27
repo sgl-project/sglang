@@ -5,7 +5,7 @@
 
 Every helper these lines call has its own test; here SGLang's own functions
 run and reach them: ``ModelRunner.forward`` and ``_forward_raw``,
-``alloc_memory_pool`` and ``init_kv_cache_configurator``,
+``bind_memory_pool`` and ``build_kv_cache_configurator``,
 ``DecodeCudaGraphRunner.execute`` and ``ForwardBatch.init_new``.
 
 Critical-path bookkeeping: each call site is one line in a file that a sync
@@ -34,10 +34,11 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig  # noqa: E402
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput  # noqa: E402
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
+from sglang.srt.mem_cache import kv_pool_setup  # noqa: E402
 from sglang.srt.mem_cache.kv_cache_configurator import (  # noqa: E402
+    KVCacheConfigResult,
     KVCacheConfigurator,
 )
-from sglang.srt.model_executor import model_runner as model_runner_module  # noqa: E402
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch  # noqa: E402
 from sglang.srt.model_executor.forward_mode import (  # noqa: E402
     CaptureHiddenMode,
@@ -254,8 +255,10 @@ class TestRunnerRuntimeConstruction(CustomTestCase):
         _publish_context(self)
 
     def test_the_runtime_is_built_from_the_pools_this_allocation_configured(self):
-        pools = SimpleNamespace(
+        pools = KVCacheConfigResult(
             max_total_num_tokens=8,
+            full_max_total_num_tokens=None,
+            swa_max_total_num_tokens=None,
             max_running_requests=2,
             req_to_token_pool=object(),
             token_to_kv_pool=object(),
@@ -267,9 +270,6 @@ class TestRunnerRuntimeConstruction(CustomTestCase):
         runner = SimpleNamespace(
             pre_model_load_memory=0,
             is_hybrid_swa=False,
-            model=None,
-            init_kv_cache_configurator=lambda draft_parallel_layout: None,
-            kv_cache_configurator=SimpleNamespace(configure=lambda **kwargs: pools),
             _init_post_memory_pool_components=lambda: events.append("post_pool"),
         )
         # What the engine is built from, as the runner holds it at that moment.
@@ -282,8 +282,11 @@ class TestRunnerRuntimeConstruction(CustomTestCase):
                 runner.max_running_requests,
             )
         )
-        ModelRunner.alloc_memory_pool(runner)
-        # Before the post-pool step, which captures the decode graph.
+        result = kv_pool_setup.allocate_runner_memory_pool(
+            runner, configurator=SimpleNamespace(configure=lambda **kwargs: pools)
+        )
+        ModelRunner.bind_memory_pool(runner, result)
+        # The hooks must be in place before post-pool setup and graph capture.
         self.assertEqual(
             events,
             [
@@ -305,25 +308,19 @@ class TestRunnerRuntimeConstruction(CustomTestCase):
         ):
             with self.subTest(enable_scala=enable_scala):
                 runner = MagicMock(
-                    is_draft_worker=False, spec_algorithm=SpeculativeAlgorithm.NONE
+                    is_draft_worker=False,
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                    model=torch.nn.Identity(),
                 )
                 runner.model_config.hf_config = KimiLinearConfig()
                 runner.server_args = SimpleNamespace(enable_scala=enable_scala)
-                with (
-                    patch.object(
-                        model_runner_module, "megakernel_state", return_value=None
-                    ),
-                    patch.object(
-                        model_runner_module,
-                        "is_post_capture_kv_active",
-                        return_value=False,
-                    ),
+                with patch.object(
+                    kv_pool_setup, "is_post_capture_kv_active", return_value=False
                 ):
-                    ModelRunner.init_kv_cache_configurator(runner)
-                self.assertIs(type(runner.kv_cache_configurator), configurator_cls)
+                    configurator = kv_pool_setup.build_kv_cache_configurator(runner)
+                self.assertIs(type(configurator), configurator_cls)
                 self.assertIs(
-                    runner.kv_cache_configurator.mambaish_config,
-                    runner.model_config.hf_config,
+                    configurator.mambaish_config, runner.model_config.hf_config
                 )
 
 

@@ -354,6 +354,9 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
     _prefill_attention_pairs,
 )
+from sglang.srt.managers.scheduler_components.mm_request_processor import (
+    MultimodalRequestProcessor,
+)
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
@@ -410,7 +413,6 @@ from sglang.srt.managers.utils import (
     make_abort_req,
     validate_input_length,
 )
-from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.base import retire_scala_pages, scala_ledger_of
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
@@ -422,6 +424,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     forward_steps_of,
     record_forward_writes,
 )
+from sglang.srt.mem_cache.kv_cache_builder import KVCacheBuilder, build_kv_cache
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.prefill_plan import prefill_alignment
@@ -443,7 +446,6 @@ from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
 from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
-from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
@@ -786,7 +788,7 @@ class Scheduler(
 
         # Init cache and memory pool
         self.init_kv_event_lora_names()
-        result = kv_cache_builder.build_kv_cache(
+        result = build_kv_cache(
             server_args=self.server_args,
             model_config=self.model_config,
             tp_worker=self.tp_worker,
@@ -1390,41 +1392,9 @@ class Scheduler(
         else:
             self.external_corpus_manager = None
 
-    def init_target_memory_pool(self):
-        """Allocate target KV cache pools if they have not been allocated yet."""
-        if (
-            self.tp_worker.model_runner.memory_pool_config is not None
-            and self.tp_worker.model_runner.req_to_token_pool is not None
-            and self.tp_worker.model_runner.token_to_kv_pool_allocator is not None
-        ):
-            return
-        preloaded_weights_bytes = self.tp_worker.preloaded_weights_bytes
-        if self.draft_worker is not None:
-            preloaded_weights_bytes += self.draft_worker.preloaded_weights_bytes
-        self.tp_worker.model_runner.account_preloaded_weights(preloaded_weights_bytes)
-        self.tp_worker.alloc_memory_pool(
-            draft_parallel_layout=(
-                self.draft_worker.draft_parallel_layout
-                if self.draft_worker is not None
-                else None
-            )
-        )
-
-    def init_memory_pools(self):
+    def init_memory_pools(self, kv_cache_builder: KVCacheBuilder):
         """Allocate KV cache pools for target and draft workers."""
-        self.init_target_memory_pool()
-        # Lands the retraction backend on the disagg bag before the draft
-        # worker's HiCache plan reads it.
-        kv_cache_builder.resolve_decode_retraction_backup(tp_worker=self.tp_worker)
-        if self.draft_worker is not None:
-            pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
-            self.draft_worker.alloc_memory_pool(
-                memory_pool_config=self.tp_worker.model_runner.memory_pool_config,
-                req_to_token_pool=pool,
-                token_to_kv_pool_allocator=allocator,
-                sampling_params_pool=sampling_params_pool,
-            )
-            self.draft_worker.init_hicache_draft_plan()
+        kv_cache_builder.allocate_pools()
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
@@ -1490,8 +1460,12 @@ class Scheduler(
         self.maybe_init_draft_worker()
 
         # Prepare KV cache pools for all workers
+        kv_cache_builder = KVCacheBuilder(
+            tp_worker=self.tp_worker,
+            draft_worker=self.draft_worker,
+        )
         tic = time.perf_counter()
-        self.init_memory_pools()
+        self.init_memory_pools(kv_cache_builder)
         self.kv_cache_allocation_time = time.perf_counter() - tic
         if self.enable_unified_memory:
             # The first compaction move must not happen while serving with a
@@ -1503,15 +1477,7 @@ class Scheduler(
         self.init_all_cuda_graphs()
 
         model_runner = self.tp_worker.model_runner
-        if model_runner.token_to_kv_pool.post_capture_active:
-            kv_cache_builder.prepare_hicache_staging(
-                tp_worker=self.tp_worker,
-                draft_plan=(
-                    self.draft_worker.hicache_draft_plan
-                    if self.draft_worker is not None
-                    else None
-                ),
-            )
+        kv_cache_builder.prepare_post_capture()
         self.init_streams(model_runner)
         device_module = torch.get_device_module(model_runner.device)
         # Warm up on the forward stream so the allocations stay reusable.
@@ -1523,17 +1489,7 @@ class Scheduler(
                 self.draft_worker.prewarm_sampling()
             if model_runner.token_to_kv_pool.post_capture_active:
                 measure_post_capture_transient(self)
-        if model_runner.token_to_kv_pool.post_capture_active:
-            tic = time.perf_counter()
-            model_runner.post_capture_resize_kv_pool(
-                draft_runners=(
-                    self.draft_worker.draft_model_runners()
-                    if self.draft_worker is not None
-                    else ()
-                )
-            )
-            self.kv_cache_allocation_time += time.perf_counter() - tic
-        kv_cache_builder.agree_on_stage_request_capacity(tp_worker=self.tp_worker)
+        self.kv_cache_allocation_time += kv_cache_builder.finalize_post_capture()
 
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.finalize_startup_weight_load()
@@ -3561,15 +3517,15 @@ class Scheduler(
             recv_from_tokenizer=self.recv_from_tokenizer,
             recv_skipper=self.recv_skipper,
             input_blocker=self.input_blocker,
-            mm_receiver=self.mm_receiver,
-            model_config=self.model_config,
+            mm_request_processor=MultimodalRequestProcessor.from_config(
+                model_config=self.model_config,
+                mm_receiver=self.mm_receiver,
+            ),
             max_recv_per_poll=self.max_recv_per_poll,
-            request_retirer=self.request_retirer,
             get_last_batch=lambda: self.last_batch,
             rust_server_mode=envs.SGLANG_RUST_SERVER.get(),
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
-            mm_input_validator=resolve_mm_input_validator(self.model_config),
         )
 
     def init_dp_attn_adapter(self) -> None:

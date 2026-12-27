@@ -125,6 +125,20 @@ The [model walk and manifest format](load_diff/format.py) are shared by the owne
 5. **Self-test vs. independent validation.**
    `_verify_install()` re-walks the installed model to verify that `install()` faithfully replayed `export()` (exact view geometry, registrations, replayed values, and per-storage BLAKE3 digests). It is a self-test, not independent validation; independent raw-vs-snapshot verification is designed for `validator.py` (Part E1, currently a stub), which shares no code with `load_diff`.
 
+## Rebuildable NamedTuples & Shared Scratch Storage (Part D1 Extension)
+
+The load-diff format stays at version 1. Readers accept existing snapshots, and
+writers keep the original four-field `Local` array unless an entry shares
+storage with an earlier one. Older readers reject snapshots that use the fifth
+`same_as` field or the new `ntuple` tag.
+
+The model walk rejects NamedTuples with an instance `__dict__`, even when
+loading retains the original tuple. Otherwise changes to attributes outside
+the tuple items would be lost. Readers also reject such classes before rebuilding them.
+
+- **Rebuildable NamedTuples (`["ntuple", mod, qual, items]`)**: Some models (e.g. DeepSeek-V4.1 `HcSubLayer`) rebuild lightweight `NamedTuple` holders after weight loading. Reconstruction is restricted strictly to `REBUILDABLE_CLASSES` already loaded in `sys.modules` via `tuple.__new__` (never running custom constructors, rejecting instances with `__dict__`). `check_install()` validates allowlist membership, exact `_fields` arity, and any nested `["ref", ...]` / `["module", ...]` targets before bytes move; during `install()`, allowlist membership, `_fields` arity, and nested `["ref", ...]` paths are re-checked before decoding each operation (nested `["module", ...]` targets resolve during decoding). Shared rebuilt `NamedTuple` instances preserve identity via `["ref", ...]`.
+- **Process-local `same_as` sharing**: `Local.same_as` preserves distinct tensor objects (e.g. `workspace` and `workspace.detach()`) backed by a single reader-owned scratch storage, enforcing canonical root references and matching `(dtype, shape, where)` in `validate_manifest()` and verifying storage sharing in `_verify_install()`.
+
 ## Coordinating weight loads (Part C)
 
 ### Motivation
