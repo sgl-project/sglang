@@ -7,7 +7,7 @@ import unittest
 import torch
 
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
-from sglang.srt.mem_cache.kv_pool_runtime import (
+from sglang.srt.mem_cache.kv_pool_setup import (
     scale_pool_config,
 )
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool

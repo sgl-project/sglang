@@ -6,7 +6,7 @@ import torch
 
 from sglang.srt.hardware_backend.npu import disaggregation
 from sglang.srt.hardware_backend.npu.attention import dsa_index_k
-from sglang.srt.mem_cache import kv_cache_configurator, kv_pool_runtime
+from sglang.srt.mem_cache import kv_cache_configurator, kv_pool_setup
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.pool_configurator_fixtures import make_model_runner
@@ -32,10 +32,10 @@ class TestNpuDcpIndexK(unittest.TestCase):
                 enable_dsa_cache_layer_split=False,
             ),
             patch.object(
-                kv_pool_runtime, "is_post_capture_kv_active", return_value=False
+                kv_pool_setup, "is_post_capture_kv_active", return_value=False
             ),
         ):
-            configurator = kv_pool_runtime.build_kv_cache_configurator(runner)
+            configurator = kv_pool_setup.build_kv_cache_configurator(runner)
             pool_class = configurator._hybrid_full_attention_pool_class(
                 mha_pool_class=object, mla_pool_class=object, dsa_pool_class=object
             )

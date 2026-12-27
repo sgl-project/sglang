@@ -48,7 +48,7 @@ from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftMode
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
-from sglang.srt.mem_cache.kv_pool_runtime import (
+from sglang.srt.mem_cache.kv_pool_setup import (
     allocate_runner_memory_pool,
     compute_post_capture_kv_resize,
 )

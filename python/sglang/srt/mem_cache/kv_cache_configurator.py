@@ -4729,7 +4729,7 @@ class KVCacheConfigurator:
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
         elif self.post_capture_mamba_active:
-            # Sized with the KV pool after capture (kv_pool_runtime): reserve VA
+            # Sized with the KV pool after capture (kv_pool_setup): reserve VA
             # for as many slots as the whole budget could hold and back none now.
             per_slot = stage_per_req + extra_per_slot
             reserved_slots = max(
