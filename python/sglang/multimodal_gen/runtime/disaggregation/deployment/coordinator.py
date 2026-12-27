@@ -318,7 +318,7 @@ class DeploymentServer:
                 }
                 try:
                     frames = await asyncio.wait_for(socket.recv_multipart(), 0.2)
-                except TimeoutError:
+                except asyncio.TimeoutError:
                     continue
                 message = await decode_request(
                     socket, frames, self._request_globals, coordinator=True
