@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
-from triton.language.extra.cuda import libdevice
+from triton.language.extra import libdevice
 
 # 1024 * 127 * 127 < 2**24: every partial sum of one group is an exact FP32 integer.
 MAX_EXACT_BF16_GROUP = 1024
