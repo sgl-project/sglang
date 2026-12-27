@@ -17,7 +17,6 @@ from sglang_simulator.simulation.sglang.parallel import is_pp_rank_zero
 from sglang_simulator.utils.logger import get_logger
 
 from sglang.srt.mem_cache.hicache_storage import (
-    HiCacheFile,
     HiCacheStorage,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
@@ -51,7 +50,7 @@ class _WriteSchedule(msgspec.Struct):
 
 class _LocalState(threading.local):
     write_schedule: Optional[_WriteSchedule] = None
-    conn_state: Optional[tuple[sqlite3.Connection, tuple[int, int]]] = None
+    conn: Optional[sqlite3.Connection] = None
 
 
 def _iter_chunks(items: Sequence[str]) -> Iterator[Sequence[str]]:
@@ -77,30 +76,49 @@ def get_controller_storage(controller: Any) -> Optional[MockHiCacheStorage]:
     return backend if isinstance(backend, MockHiCacheStorage) else None
 
 
-class _LaneKeyScope(HiCacheFile):
-    """Reuse ``HiCacheFile`` key scoping and unified-plan validation without disk IO."""
-
-    def __init__(self, storage_config: HiCacheStorageConfig):
-        self._init_config_suffix(storage_config)
-
-    def component_entries(
-        self,
-        key: str,
-        pool_name: Optional[str],
-        *,
-        default_page_bytes: int = 0,
-        force_tp_sharded: bool = False,
-    ) -> tuple[tuple[str, int], ...]:
-        if force_tp_sharded and self._unified_suffixes is None:
-            base = key if pool_name in _DEFAULT_KV_POOLS else f"{key}.{pool_name}"
-            return ((f"{base}{self.tp_config_suffix}", int(default_page_bytes)),)
-        stems = self._get_component_keys(key, pool_name)
-        if self._unified_chunk_sizes:
-            return tuple(
-                (stem, int(self._unified_chunk_sizes[stem[len(key) :]]))
-                for stem in stems
+def _resolve_lane_entries(
+    cfg: HiCacheStorageConfig,
+    key: str,
+    pool_name: Optional[str],
+    default_bytes: int,
+    force_tp: bool,
+) -> list[tuple[str, int]]:
+    if cfg.unified_pool_plans is not None:
+        target = PoolName.KV if pool_name in _DEFAULT_KV_POOLS else pool_name
+        plan = cfg.unified_pool_plans[target]
+        return [
+            (f"{key}_{s}", int(n)) for s, (_, n) in zip(plan.suffixes, plan.chunk_spans)
+        ]
+    if cfg.unified_suffixes is not None:
+        if pool_name not in _DEFAULT_KV_POOLS:
+            raise NotImplementedError(
+                "Unified storage key scheme does not support sidecar pools."
             )
-        return tuple((stem, int(default_page_bytes)) for stem in stems)
+        if cfg.unified_chunk_spans is not None:
+            return [
+                (f"{key}_{s}", int(n))
+                for s, (_, n) in zip(cfg.unified_suffixes, cfg.unified_chunk_spans)
+            ]
+        return [(f"{key}_{cfg.unified_suffixes[0]}", default_bytes)]
+
+    model = "-".join(cfg.model_name.split("/")) if cfg.model_name else ""
+    shard = (f"_{cfg.pp_size}_{cfg.pp_rank}" if cfg.pp_size > 1 else "") + (
+        f"_cp{cfg.attn_cp_rank}_{cfg.attn_cp_size}" if cfg.attn_cp_size > 1 else ""
+    )
+    dcp = (
+        f"_tp{cfg.tp_size}_dcp{cfg.dcp_rank}_{cfg.dcp_size}_page{cfg.logical_page_size}"
+        if cfg.dcp_size > 1
+        else ""
+    )
+    base = key if pool_name in _DEFAULT_KV_POOLS else f"{key}.{pool_name}"
+    use_tp = (
+        force_tp
+        or not cfg.is_rank_replicated
+        or pool_name == PoolName.MAMBA
+        or base.endswith(f".{PoolName.MAMBA.value}")
+    )
+    tp_part = f"_{cfg.tp_rank}_{cfg.tp_size}" if use_tp else ""
+    return [(f"{base}_{model}{tp_part}{shard}{dcp}", default_bytes)]
 
 
 class C_StorageBackendFactory(BaseHook):
@@ -168,13 +186,11 @@ class MockHiCacheStorage(HiCacheStorage):
         self._offline_coord_active = False
         self._offline_instance_id: Optional[str] = None
         self._last_published_clock = -1.0
-
-        configs = (
+        self._configs: tuple[HiCacheStorageConfig, ...] = (
             ()
             if storage_config is None
             else (storage_config._sim_folded_configs or (storage_config,))
         )
-        self._lane_scopes = tuple(_LaneKeyScope(cfg) for cfg in configs)
 
         self.storage_file_path = os.path.abspath(
             storage_path or Envs.hicache_storage_keys_path()
@@ -243,7 +259,7 @@ class MockHiCacheStorage(HiCacheStorage):
                 conn.execute("DELETE FROM hicache_clock_frontier")
                 conn.executemany(
                     "INSERT INTO hicache_clock_frontier "
-                    "(instance_id, clock, finished, owner_pid) VALUES (?, ?, 0, 0)",
+                    "(instance_id, clock, finished) VALUES (?, ?, 0)",
                     [
                         (os.path.realpath(inst_id), float(init_clock))
                         for inst_id, init_clock in instance_initial_clocks.items()
@@ -263,15 +279,15 @@ class MockHiCacheStorage(HiCacheStorage):
     @classmethod
     def snapshot_state(
         cls, storage_path: Optional[str] = None
-    ) -> tuple[list[tuple[str, int, float, int]], list[tuple[str, int]]]:
+    ) -> list[tuple[str, int, float, int]]:
         store = cls(storage_path=storage_path)
         try:
-            conn = store._conn()
             return (
-                conn.execute(
+                store._conn()
+                .execute(
                     "SELECT storage_key, byte_size, ready_at, access_seq FROM hicache_entries"
-                ).fetchall(),
-                conn.execute("SELECT meta_key, int_val FROM hicache_meta").fetchall(),
+                )
+                .fetchall()
             )
         finally:
             store.close()
@@ -280,39 +296,20 @@ class MockHiCacheStorage(HiCacheStorage):
     def restore_state(
         cls,
         storage_path: Optional[str],
-        snapshot: tuple[list[tuple[str, int, float, int]], list[tuple[str, int]]],
+        snapshot: Sequence[tuple[str, int, float, int]],
     ) -> None:
-        entries, meta = snapshot
         store = cls(storage_path=storage_path)
         try:
             with _write_tx(store._conn()) as conn:
                 conn.execute("DELETE FROM hicache_entries")
-                conn.execute("DELETE FROM hicache_meta")
-                if entries:
+                if snapshot:
                     conn.executemany(
                         "INSERT INTO hicache_entries "
                         "(storage_key, byte_size, ready_at, access_seq) VALUES (?, ?, ?, ?)",
-                        entries,
-                    )
-                if meta:
-                    conn.executemany(
-                        "INSERT INTO hicache_meta (meta_key, int_val) VALUES (?, ?)",
-                        meta,
+                        snapshot,
                     )
         finally:
             store.close()
-
-    @staticmethod
-    def _pid_is_alive(pid: int) -> bool:
-        if pid <= 0:
-            return True
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
 
     def on_offline_profile_start(self, instance_id: str) -> None:
         if Envs.simulation_mode() != "OFFLINE" or not is_pp_rank_zero():
@@ -329,9 +326,8 @@ class MockHiCacheStorage(HiCacheStorage):
                 now = self.current_clock()
                 conn.execute(
                     "UPDATE hicache_clock_frontier "
-                    "SET clock = MAX(clock, ?), owner_pid = ?, finished = 0 "
-                    "WHERE instance_id = ?",
-                    (now, os.getpid(), norm_id),
+                    "SET clock = MAX(clock, ?), finished = 0 WHERE instance_id = ?",
+                    (now, norm_id),
                 )
                 row = conn.execute(
                     "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
@@ -353,9 +349,8 @@ class MockHiCacheStorage(HiCacheStorage):
             return
         with _write_tx(self._conn()) as conn:
             conn.execute(
-                "UPDATE hicache_clock_frontier "
-                "SET clock = MAX(clock, ?), owner_pid = ? WHERE instance_id = ?",
-                (now, os.getpid(), self._offline_instance_id),
+                "UPDATE hicache_clock_frontier SET clock = MAX(clock, ?) WHERE instance_id = ?",
+                (now, self._offline_instance_id),
             )
         self._last_published_clock = now
 
@@ -363,7 +358,7 @@ class MockHiCacheStorage(HiCacheStorage):
         if not self._offline_coord_active or not is_pp_rank_zero():
             return
         query_clock = self.current_clock()
-        # Publish before waiting so wait edges satisfy P_sibling < query_clock <= P_self (acyclic).
+        # Publish before waiting so wait edges stay strictly acyclic (P_sibling < query_clock <= P_self).
         self.publish_offline_frontier(query_clock)
         conn = self._conn()
         wait_start = time.time()
@@ -372,27 +367,11 @@ class MockHiCacheStorage(HiCacheStorage):
         try:
             while True:
                 rows = conn.execute(
-                    "SELECT instance_id, clock, finished, owner_pid "
-                    "FROM hicache_clock_frontier "
+                    "SELECT clock FROM hicache_clock_frontier "
                     "WHERE instance_id != ? AND finished = 0",
                     (self._offline_instance_id,),
                 ).fetchall()
-                if not rows:
-                    return
-                dead_ids = [
-                    inst_id
-                    for inst_id, _, _, pid in rows
-                    if int(pid) > 0 and not self._pid_is_alive(int(pid))
-                ]
-                if dead_ids:
-                    with _write_tx(conn):
-                        conn.executemany(
-                            "UPDATE hicache_clock_frontier SET finished = 1 WHERE instance_id = ?",
-                            [(inst_id,) for inst_id in dead_ids],
-                        )
-                    dead_set = set(dead_ids)
-                    rows = [r for r in rows if r[0] not in dead_set]
-                if all(float(r[1]) >= query_clock - 1e-9 for r in rows):
+                if not rows or all(float(r[0]) >= query_clock - 1e-9 for r in rows):
                     return
                 if time.time() - wait_start > timeout_s:
                     logger.warning(
@@ -442,21 +421,11 @@ class MockHiCacheStorage(HiCacheStorage):
 
         return isinstance(pool, MHATokenToKVPoolHost)
 
-    def local_page_bytes(
+    def _pool_page_bytes(
         self, pool_name: Optional[str] = None, value: Optional[Any] = None
     ) -> int:
         if isinstance(value, torch.Tensor) and value.numel() > 0:
             return int(value.numel() * value.element_size())
-
-        if self._lane_scopes:
-            primary = self._lane_scopes[0]
-            if primary._unified_pool_plans is not None:
-                target = PoolName.KV if pool_name in _DEFAULT_KV_POOLS else pool_name
-                plan = primary._unified_pool_plans.get(target)
-                if plan is not None:
-                    return int(plan.page_bytes)
-            elif primary._unified_chunk_sizes and pool_name in _DEFAULT_KV_POOLS:
-                return int(sum(primary._unified_chunk_sizes.values()))
 
         if pool_name in _DEFAULT_KV_POOLS:
             pool = self.registered_pools.get(PoolName.KV.value) or self.mem_pool_host
@@ -494,16 +463,14 @@ class MockHiCacheStorage(HiCacheStorage):
     def _resolve_keys(
         self, key: str, pool_name: Optional[str] = None
     ) -> tuple[str, ...]:
-        if not self._lane_scopes:
+        if not self._configs:
             return (self._pool_storage_key(key, pool_name),)
         force_tp = self._is_mha_draft_sidecar(pool_name)
         return tuple(
             dict.fromkeys(
                 stem
-                for scope in self._lane_scopes
-                for stem, _ in scope.component_entries(
-                    key, pool_name, force_tp_sharded=force_tp
-                )
+                for cfg in self._configs
+                for stem, _ in _resolve_lane_entries(cfg, key, pool_name, 0, force_tp)
             )
         )
 
@@ -513,24 +480,29 @@ class MockHiCacheStorage(HiCacheStorage):
         pool_name: Optional[str] = None,
         value: Optional[Any] = None,
     ) -> tuple[dict[str, int], int]:
-        lane_bytes = self.local_page_bytes(pool_name, value)
-        if not self._lane_scopes:
-            return {self._pool_storage_key(key, pool_name): lane_bytes}, lane_bytes
+        fallback_bytes = self._pool_page_bytes(pool_name, value)
+        if not self._configs:
+            return (
+                {self._pool_storage_key(key, pool_name): fallback_bytes},
+                fallback_bytes,
+            )
 
         force_tp = self._is_mha_draft_sidecar(pool_name)
+        per_lane = [
+            _resolve_lane_entries(cfg, key, pool_name, fallback_bytes, force_tp)
+            for cfg in self._configs
+        ]
         entries: dict[str, int] = {}
-        for scope in self._lane_scopes:
-            for stem, size in scope.component_entries(
-                key,
-                pool_name,
-                default_page_bytes=lane_bytes,
-                force_tp_sharded=force_tp,
-            ):
+        for lane in per_lane:
+            for stem, size in lane:
                 entries.setdefault(stem, size)
+        lane_bytes = sum(size for _, size in per_lane[0])
         return entries, lane_bytes
 
-    def _open_configured_connection(self, path: str) -> sqlite3.Connection:
-        conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
+    def _open_configured_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            self.storage_file_path, timeout=30.0, isolation_level=None
+        )
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
@@ -542,16 +514,10 @@ class MockHiCacheStorage(HiCacheStorage):
             "access_seq INTEGER NOT NULL DEFAULT 0)"
         )
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS hicache_meta ("
-            "meta_key TEXT PRIMARY KEY, "
-            "int_val INTEGER NOT NULL DEFAULT 0)"
-        )
-        conn.execute(
             "CREATE TABLE IF NOT EXISTS hicache_clock_frontier ("
             "instance_id TEXT PRIMARY KEY, "
             "clock REAL NOT NULL, "
-            "finished INTEGER NOT NULL DEFAULT 0, "
-            "owner_pid INTEGER NOT NULL DEFAULT 0)"
+            "finished INTEGER NOT NULL DEFAULT 0)"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_hicache_lru ON hicache_entries (access_seq)"
@@ -579,7 +545,7 @@ class MockHiCacheStorage(HiCacheStorage):
                             )
                         os.unlink(self.storage_file_path)
 
-                conn = self._open_configured_connection(self.storage_file_path)
+                conn = self._open_configured_connection()
                 try:
                     if legacy_keys:
                         with _write_tx(conn):
@@ -588,70 +554,19 @@ class MockHiCacheStorage(HiCacheStorage):
                                 "(storage_key, byte_size, ready_at, access_seq) VALUES (?, 0, 0.0, ?)",
                                 [(k, idx) for idx, k in enumerate(legacy_keys, 1)],
                             )
-                            self._save_meta(conn, len(legacy_keys) + 1, 0)
                 finally:
                     conn.close()
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def _conn(self) -> sqlite3.Connection:
-        cached = self._local.conn_state
-        try:
-            st = os.stat(self.storage_file_path)
-            inode = (st.st_dev, st.st_ino)
-            is_nonempty = st.st_size >= len(_SQLITE_HEADER)
-        except FileNotFoundError:
-            inode = None
-            is_nonempty = False
-
-        if cached is not None:
-            conn, cached_inode = cached
-            if inode is not None and is_nonempty and inode == cached_inode:
-                return conn
-            with self._connections_lock:
-                if conn in self._connections:
-                    self._connections.remove(conn)
-            conn.close()
-            self._local.conn_state = None
-
-        if inode is None or not is_nonempty:
-            self._ensure_db_initialized()
-            st = os.stat(self.storage_file_path)
-            inode = (st.st_dev, st.st_ino)
-
-        conn = self._open_configured_connection(self.storage_file_path)
+        if self._local.conn is not None:
+            return self._local.conn
+        conn = self._open_configured_connection()
         with self._connections_lock:
             self._connections.append(conn)
-        self._local.conn_state = (conn, inode)
+        self._local.conn = conn
         return conn
-
-    @staticmethod
-    def _load_meta(conn: sqlite3.Connection) -> tuple[int, int]:
-        rows = dict(
-            conn.execute("SELECT meta_key, int_val FROM hicache_meta").fetchall()
-        )
-        next_seq = rows.get("next_seq")
-        total_bytes = rows.get("total_bytes")
-        if next_seq is None:
-            max_seq = conn.execute(
-                "SELECT COALESCE(MAX(access_seq), 0) FROM hicache_entries"
-            ).fetchone()[0]
-            next_seq = int(max_seq) + 1
-        if total_bytes is None:
-            total_bytes = int(
-                conn.execute(
-                    "SELECT COALESCE(SUM(byte_size), 0) FROM hicache_entries"
-                ).fetchone()[0]
-            )
-        return int(next_seq), int(total_bytes)
-
-    @staticmethod
-    def _save_meta(conn: sqlite3.Connection, next_seq: int, total_bytes: int) -> None:
-        conn.execute(
-            "INSERT OR REPLACE INTO hicache_meta (meta_key, int_val) "
-            "VALUES ('next_seq', ?), ('total_bytes', ?)",
-            (next_seq, total_bytes),
-        )
 
     def get_used_bytes(self) -> int:
         return int(
@@ -667,12 +582,18 @@ class MockHiCacheStorage(HiCacheStorage):
         if not unique:
             return
         with _write_tx(self._conn()) as conn:
-            next_seq, total_bytes = self._load_meta(conn)
+            next_seq = (
+                int(
+                    conn.execute(
+                        "SELECT COALESCE(MAX(access_seq), 0) FROM hicache_entries"
+                    ).fetchone()[0]
+                )
+                + 1
+            )
             conn.executemany(
                 "UPDATE hicache_entries SET access_seq = ? WHERE storage_key = ?",
                 [(next_seq + idx, key) for idx, key in enumerate(unique)],
             )
-            self._save_meta(conn, next_seq + len(unique), total_bytes)
 
     def touch_operation(self, operation: Any, completed_pages: int) -> None:
         if completed_pages <= 0 or self._effective_capacity_bytes() is None:
@@ -718,7 +639,11 @@ class MockHiCacheStorage(HiCacheStorage):
         base_now = self.current_clock()
 
         with _write_tx(self._conn()) as conn:
-            next_seq, total_bytes = self._load_meta(conn)
+            max_seq, total_bytes = conn.execute(
+                "SELECT COALESCE(MAX(access_seq), 0), COALESCE(SUM(byte_size), 0) "
+                "FROM hicache_entries"
+            ).fetchone()
+            next_seq, total_bytes = int(max_seq) + 1, int(total_bytes)
             admitted: list[bool] = []
 
             for component_map, lane_bytes in pages:
@@ -784,7 +709,6 @@ class MockHiCacheStorage(HiCacheStorage):
                 total_bytes += delta
                 admitted.append(True)
 
-            self._save_meta(conn, next_seq, total_bytes)
             return admitted
 
     def get(
@@ -1000,13 +924,12 @@ class MockHiCacheStorage(HiCacheStorage):
     def clear(self) -> bool:
         with _write_tx(self._conn()) as conn:
             conn.execute("DELETE FROM hicache_entries")
-            self._save_meta(conn, 1, 0)
         return True
 
     def close(self) -> None:
         with self._connections_lock:
             conns = list(self._connections)
             self._connections.clear()
-        self._local.conn_state = None
+        self._local.conn = None
         for conn in conns:
             conn.close()

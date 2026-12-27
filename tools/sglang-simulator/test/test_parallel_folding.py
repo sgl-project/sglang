@@ -10,6 +10,7 @@ from sglang_simulator.simulation.sglang.hook_bootstrap import (
     install_simulator_runtime_hooks,
 )
 from sglang_simulator.simulation.sglang.parallel import (
+    iter_folded_parallel_layouts,
     model_parallel_layout,
     simulation_server_args,
 )
@@ -336,3 +337,42 @@ def test_dcp_pool_sizing(monkeypatch, tp, dcp, budget_mb, rows):
             assert kvc._derive_pool_sizes(config=config) == sizes
             kvc.is_hybrid_swa = True
             assert kvc._derive_pool_sizes(config=config).max_total_num_tokens == rows
+
+
+def test_iter_folded_parallel_layouts_enumerates_replica_lanes():
+    from sglang.srt.runtime_context import get_parallel
+
+    topology = SimpleNamespace(
+        tp_size=8,
+        ep_size=2,
+        attn_dp_size=2,
+        attn_cp_size=2,
+        dcp_size=1,
+        enable_cp_tp_group_sharing=False,
+        ep_join_rank_offset=0,
+    )
+    server_args = SimpleNamespace(_simulator_parallel=topology)
+    seen = []
+    with get_parallel().override(
+        pp_size=1,
+        pp_rank=0,
+        tp_size=2,
+        tp_rank=1,
+        attn_dp_size=2,
+        attn_dp_rank=1,
+        attn_cp_size=1,
+        attn_cp_rank=0,
+        attn_tp_size=1,
+        attn_tp_rank=0,
+        tp_group=SimpleNamespace(world_size=2, ranks=[0, 1]),
+        attn_tp_group=SimpleNamespace(),
+        attn_cp_group=SimpleNamespace(),
+        moe_ep_group=SimpleNamespace(),
+        moe_tp_group=SimpleNamespace(),
+    ):
+        for ctx in iter_folded_parallel_layouts(server_args):
+            with ctx:
+                p = get_parallel()
+                seen.append((p.tp_rank, p.attn_cp_rank, p.attn_tp_rank, p.attn_tp_size))
+
+    assert seen == [(4, 0, 0, 2), (5, 0, 1, 2), (6, 1, 0, 2), (7, 1, 1, 2)]
