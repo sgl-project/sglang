@@ -16,7 +16,7 @@ use std::sync::Mutex;
 mod session_aware;
 mod slo;
 
-type PickCall = (String, Stage, u64, Option<u64>);
+type PickCall = (String, Stage, u64, Option<u64>, u64);
 
 #[derive(Debug)]
 struct FirstPolicy {
@@ -49,6 +49,7 @@ impl Policy for FirstPolicy {
                 request.stage,
                 request.input_tokens,
                 request.expected_peak_tokens,
+                request.total_input_tokens,
             ));
             if self.invalid {
                 return Err(PickError::InvalidSignal("invalid policy input".into()));
@@ -392,6 +393,86 @@ async fn generate_batch_context_limit_pairs_each_prompt_with_its_output_budget()
             .unwrap();
         assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
     }
+}
+
+/// Passthrough completion batches fit a bucket by their longest row, not their combined text.
+#[tokio::test]
+async fn completion_text_batch_passthrough_context_is_per_prompt() {
+    let worker = MockWorker::start(vec![]).await;
+    let policy = Arc::new(FirstPolicy::default());
+    let mut bucket = Bucket::new("short", BucketGroups::Plain(group("w", policy.clone())));
+    bucket.max_context_tokens = Some(64);
+    let app = build_router(context(&[("w", Stage::Plain, &worker)], vec![bucket]));
+    let a = "a".repeat(56);
+    let b = "b".repeat(17);
+    for flag in ["return_cached_tokens_details", "return_spec_tokens_details"] {
+        for (prompt, expected) in [
+            (serde_json::json!(a), StatusCode::OK),
+            (
+                serde_json::json!([a, "b".repeat(57)]),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!(format!("{a}\n{b}")),
+                StatusCode::BAD_REQUEST,
+            ),
+            (serde_json::json!([b, a]), StatusCode::OK),
+        ] {
+            let mut body =
+                serde_json::json!({"model": "tiny", "prompt": prompt, "max_tokens": 8, "n": 2});
+            body[flag] = true.into();
+            let calls_before = policy.calls.lock().unwrap().len();
+            let request = Request::post("/v1/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                status,
+                expected,
+                "{flag}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            if status == StatusCode::OK {
+                let forwarded = worker.captured_json().await;
+                assert_eq!(forwarded["prompt"], body["prompt"]);
+                assert_eq!(forwarded["max_tokens"], body["max_tokens"]);
+                assert_eq!(forwarded[flag], body[flag]);
+                if body["prompt"].is_array() {
+                    let calls = policy.calls.lock().unwrap();
+                    let call = calls.last().unwrap();
+                    assert_eq!((call.2, call.3, call.4), (56, Some(64), 146));
+                }
+            } else {
+                assert_eq!(policy.calls.lock().unwrap().len(), calls_before);
+            }
+        }
+    }
+}
+
+/// Load-only policies estimate independent rows and count every requested sample.
+#[tokio::test]
+async fn completion_text_batch_passthrough_load_estimates_each_row() {
+    let worker = MockWorker::start(vec![]).await;
+    let policy = Arc::new(FirstPolicy::default());
+    let bucket = Bucket::new("plain", BucketGroups::Plain(group("w", policy.clone())));
+    let app = build_router(context(&[("w", Stage::Plain, &worker)], vec![bucket]));
+    let body = serde_json::json!({
+        "model": "tiny", "prompt": ["a".repeat(16), "b".repeat(32)],
+        "max_tokens": 4, "n": 2, "return_cached_tokens_details": true
+    });
+    let request = Request::post("/v1/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+    let calls = policy.calls.lock().unwrap();
+    let call = calls.last().unwrap();
+    assert_eq!((call.2, call.3, call.4), (8, Some(12), 24));
 }
 
 #[tokio::test]

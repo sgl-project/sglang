@@ -149,6 +149,22 @@ impl Preprocessor {
         }
     }
 
+    fn completion_text_batch_counts(
+        &self,
+        model: &ModelId,
+        prompt: &Value,
+    ) -> Option<(usize, usize)> {
+        let tokenizer = self.tokenizers.get(&model.0)?;
+        crate::off_worker::run(|| {
+            text_prompt_batch_counts(prompt, |text| {
+                self.tokenizers
+                    .encode_prompt(&model.0, text)
+                    .or_else(|| crate::tokenizer::adapter::encode(&tokenizer, text).ok())
+                    .map(|ids| ids.len().max(1))
+            })
+        })
+    }
+
     /// Apply `--override-sampling-params` to each prompt's `sampling_params`, as chat
     /// does to its top-level fields; `true` when a default was added.
     fn apply_sampling_overrides(&self, value: &mut Value) -> Result<bool, ApiError> {
@@ -387,7 +403,20 @@ impl Preprocessor {
         // Routing tokens can replace engine tokenization only for supported chat templates.
         let forwarding = forwarding_scope
             .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
-        let input_tokens = input_token_count(tokens.as_ref(), &body);
+        let (input_tokens, sequence_tokens) = match (path, fields.text_prompt_batch_estimate) {
+            (COMPLETIONS_PATH, Some(estimate)) => {
+                let (total, longest) = parsed_body
+                    .as_ref()
+                    .and_then(|body| self.completion_text_batch_counts(&model, &body["prompt"]))
+                    .unwrap_or(estimate);
+                let samples = sample_count(&fields, &sampling_defaults) as usize;
+                (total.saturating_mul(samples), longest)
+            }
+            _ => {
+                let input = input_token_count(tokens.as_ref(), &body);
+                (input, input)
+            }
+        };
         let output_tokens = fields.requested_max_output_tokens();
         let streaming = fields.stream.unwrap_or(false);
         let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
@@ -403,9 +432,9 @@ impl Preprocessor {
             streaming,
             output_tokens,
             input_token_count: input_tokens,
-            sequence_token_count: input_tokens,
+            sequence_token_count: sequence_tokens,
             expected_peak_sequence_tokens: output_tokens
-                .map(|output| (input_tokens as u64).saturating_add(output)),
+                .map(|output| (sequence_tokens as u64).saturating_add(output)),
             body,
             tokens,
             cache_namespace: parsed_body
@@ -922,6 +951,18 @@ fn caller_token_rows(input: &Value) -> Option<Vec<Vec<u32>>> {
     }
 }
 
+fn text_prompt_batch_counts(
+    prompt: &Value,
+    count: impl Fn(&str) -> Option<usize>,
+) -> Option<(usize, usize)> {
+    let rows = prompt.as_array().filter(|rows| !rows.is_empty())?;
+    rows.iter()
+        .try_fold((0usize, 0usize), |(total, longest), row| {
+            let len = count(row.as_str()?)?;
+            Some((total.saturating_add(len), longest.max(len)))
+        })
+}
+
 /// Routing and sampling fields retained by the lightweight request parser.
 #[derive(Debug, Default)]
 pub(super) struct RoutingFields {
@@ -934,6 +975,8 @@ pub(super) struct RoutingFields {
     caller_set_rid: bool,
     /// A completions `prompt` listing several prompts, as strings or id lists.
     prompt_batch: bool,
+    /// Total and longest text prompt estimates for load-only or tokenizer-less routing.
+    text_prompt_batch_estimate: Option<(usize, usize)>,
     /// Media content parts of chat `messages`, counted without retaining them.
     media: MediaCounts,
     return_routed_experts: bool,
@@ -1187,6 +1230,9 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                     let prompt = map.next_value::<Value>()?;
                     fields.prompt_batch =
                         prompt.get(0).is_some_and(|p| p.is_string() || p.is_array());
+                    fields.text_prompt_batch_estimate = text_prompt_batch_counts(&prompt, |text| {
+                        Some(estimate_prefill_tokens(text.len()))
+                    });
                 }
                 RequestKey::Messages => {
                     fields.media = map.next_value::<MessagesMedia>()?.0;
