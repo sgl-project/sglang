@@ -152,12 +152,14 @@ fn check_case(
         (formatter.render_request_with_media(request.clone(), &defaults))
             .map(|rendered| (rendered.prompt, rendered.prefix, Some(rendered.media)))
             .map_err(classify)
-    } else if matches!(formatter, ChatFormatter::HuggingFace { jinja: None, .. }) {
-        typed_fallback()
     } else {
         match formatter.render_request(request.clone(), &defaults) {
             Ok((prompt, prefix)) => Ok((prompt, prefix, None)),
-            Err(TemplateError::NeedsRenderFallback { .. }) if multimodal => typed_fallback(),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message.contains("this formatter's requests") || multimodal =>
+            {
+                typed_fallback()
+            }
             Err(error) => Err(classify(error)),
         }
     };

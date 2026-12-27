@@ -43,17 +43,20 @@ fn encode_rendered(
     defaults: &HashMap<String, Value>,
     tokenizer: &DynamoTokenizer,
 ) -> Vec<i32> {
-    let (prompt, continuation) =
-        if matches!(formatter, ChatFormatter::HuggingFace { jinja: None, .. }) {
+    let (prompt, continuation) = match formatter.render_request(request.clone(), defaults) {
+        Ok(rendered) => rendered,
+        Err(TemplateError::NeedsRenderFallback { ref message })
+            if message.contains("this formatter's requests") =>
+        {
             formatter
                 .render_template(
                     &typed_request(request),
                     &TemplateArgs::new(request, defaults),
                 )
                 .unwrap()
-        } else {
-            formatter.render_request(request.clone(), defaults).unwrap()
-        };
+        }
+        Err(error) => panic!("unexpected render_request error: {error}"),
+    };
     let segments = prompt
         .encode_segments()
         .unwrap_or_else(|| vec![EncodeSegment::new(prompt.as_str(), true)]);

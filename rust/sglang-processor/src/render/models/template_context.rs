@@ -213,6 +213,98 @@ pub(super) fn has_negative_zero(value: &Value) -> bool {
     }
 }
 
+/// Whether a JSON text contains an integer literal (no `.`, `e`, or `E`) outside
+/// `i64::MIN..=u64::MAX`, which Python `msgspec.json.decode` keeps as an exact
+/// arbitrary-precision `int` while `serde_json::Value` coerces to `f64`.
+fn json_has_huge_integer_literal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                if bytes[i] == b'-' {
+                    i += 1;
+                }
+                let mut is_float = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'0'..=b'9' => i += 1,
+                        b'.' | b'e' | b'E' => {
+                            is_float = true;
+                            i += 1;
+                            if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                                i += 1;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if !is_float {
+                    let token = &text[start..i];
+                    if token != "-"
+                        && token.parse::<i64>().is_err()
+                        && token.parse::<u64>().is_err()
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Whether raw messages or tools contain `-0` or `>64-bit` JSON numbers in the
+/// parsed request body that `serde_json` cannot match with Python.
+pub(super) fn has_unrepresentable_raw_numbers(messages: &[Value], tools: Option<&[Value]>) -> bool {
+    messages
+        .iter()
+        .chain(tools.into_iter().flatten())
+        .any(has_negative_zero_or_huge_int_float)
+}
+
+/// Whether any assistant `tool_calls[].function.arguments` JSON string contains
+/// a `>64-bit` integer literal that Python preserves as arbitrary-precision `int`.
+pub(super) fn has_huge_integer_tool_arguments(messages: &[Value]) -> bool {
+    messages
+        .iter()
+        .filter(|message| {
+            message["role"]
+                .as_str()
+                .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+        })
+        .filter_map(|message| message.get("tool_calls").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|call| call.get("function")?.get("arguments")?.as_str())
+        .any(json_has_huge_integer_literal)
+}
+
+/// Decline when raw numbers or parsed tool-argument `-0` values cannot match Python.
+pub(super) fn decline_unrepresentable_numbers(
+    had_raw: bool,
+    messages: &[Value],
+) -> Result<(), RenderError> {
+    if had_raw || messages.iter().any(has_negative_zero) {
+        return Err(RenderError::Declined("-0 or >64-bit integer".into()));
+    }
+    Ok(())
+}
+
 /// Whether `value` from the raw request body holds a number `serde_json` cannot
 /// match with Python's Pydantic model: `-0` (parsed as `-0.0` where Python reads
 /// `0`) or an `f64` outside `i64::MIN..=u64::MAX` (where `serde_json` coerces
@@ -345,9 +437,12 @@ impl OAIChatLikeRequest for BorrowedTemplateRequest<'_> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
-    use super::{has_negative_zero, has_negative_zero_or_huge_int_float};
+    use super::{
+        has_huge_integer_tool_arguments, has_negative_zero, has_negative_zero_or_huge_int_float,
+        json_has_huge_integer_literal,
+    };
 
     #[test]
     fn huge_int_float_guard_catches_out_of_64bit_range_without_rejecting_normal_floats() {
@@ -373,7 +468,6 @@ mod tests {
             "1e+16",
             "-9223372036854775808",
             "18446744073709551615",
-            r#"{"arguments": "{\"x\": 123456789012345678901234567890}"}"#,
         ] {
             let value: Value = serde_json::from_str(accepted).unwrap();
             assert!(
@@ -382,5 +476,31 @@ mod tests {
             );
             assert!(!has_negative_zero(&value));
         }
+
+        // Stringified assistant tool arguments decline >64-bit integer literals
+        // (Python `msgspec.json.decode` keeps exact `int`) while allowing float
+        // literals (`1e20`) and quoted strings.
+        assert!(json_has_huge_integer_literal(
+            r#"{"x": 123456789012345678901234567890}"#
+        ));
+        assert!(json_has_huge_integer_literal(
+            r#"{"x": -9223372036854775809}"#
+        ));
+        assert!(!json_has_huge_integer_literal(
+            r#"{"x": 1e20, "y": "123456789012345678901234567890"}"#
+        ));
+        assert!(!json_has_huge_integer_literal(
+            r#"{"x": 18446744073709551615}"#
+        ));
+        let huge_msg = json!({
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "foo", "arguments": r#"{"x": 123456789012345678901234567890}"#}}]
+        });
+        assert!(has_huge_integer_tool_arguments(&[huge_msg]));
+        let float_msg = json!({
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "foo", "arguments": r#"{"x": 1e20}"#}}]
+        });
+        assert!(!has_huge_integer_tool_arguments(&[float_msg]));
     }
 }

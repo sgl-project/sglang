@@ -1,6 +1,5 @@
 //! Native port of Python's `conversation.py` legacy chat templates.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -14,7 +13,7 @@ use dynamo_renderer::OAIChatLikeRequest;
 use serde_json::Value;
 
 use super::thinking::{ThinkingPolicy, fixed_checkpoint_policy, legacy_template_toggle};
-use super::{OneOrMany, TemplateError, requested_thinking};
+use super::{OneOrMany, TemplateError};
 
 mod builtins;
 
@@ -249,7 +248,6 @@ impl LegacyFormatter {
     pub(super) fn render_raw_with_continuation(
         &self,
         body: &Value,
-        default_kwargs: &std::collections::HashMap<String, Value>,
         continuing: bool,
     ) -> Result<String, TemplateError> {
         let mut system_message = self.spec.system_message.clone();
@@ -317,21 +315,8 @@ impl LegacyFormatter {
             }
         }
         let continuing = continuing && last_is_assistant;
-        // Python precedence (`protocol.py::normalize_reasoning_inputs` +
-        // `serving_chat.py::_apply_request_defaults`): explicit kwargs (including
-        // null), then request-derived thinking, then server defaults.
-        let enable_thinking = body["chat_template_kwargs"]
-            .get("enable_thinking")
-            .map(Cow::Borrowed)
-            .or_else(|| requested_thinking(body).map(|value| Cow::Owned(Value::Bool(value))))
-            .or_else(|| default_kwargs.get("enable_thinking").map(Cow::Borrowed));
-        self.finalize_prompt(
-            &system_message,
-            &mut messages,
-            continuing,
-            true,
-            enable_thinking.as_deref(),
-        )
+        // `render_legacy_request` already enforced `may_append_reasoning_prefix`.
+        self.finalize_prompt(&system_message, &mut messages, continuing, true, None)
     }
 
     fn finalize_prompt(
@@ -1798,132 +1783,129 @@ mod tests {
         use serde_json::Value;
         use std::collections::HashMap;
 
-        let legacy_with = |parser: &str, checkpoint: Option<&str>| {
-            let mut formatter = LegacyFormatter::new(builtin_template("chatml").unwrap());
-            formatter.configure_reasoning(parser, checkpoint);
-            formatter
-        };
         let empty = HashMap::new();
         let enable_true = HashMap::from([("enable_thinking".to_owned(), Value::Bool(true))]);
         let enable_false = HashMap::from([("enable_thinking".to_owned(), Value::Bool(false))]);
         let thinking_false = HashMap::from([("thinking".to_owned(), Value::Bool(false))]);
         let minimax_enabled =
             HashMap::from([("thinking_mode".to_owned(), Value::String("enabled".into()))]);
-
-        // `ergo` thinks internally -> Never appends a legacy prefix even with checkpoint toggles.
-        let ergo = legacy_with("ergo", Some("{{ enable_thinking | default(true) }}"));
-        assert!(!ergo.may_append_reasoning_prefix(&empty, None));
-        assert!(!ergo.may_append_reasoning_prefix(&enable_true, None));
-
-        // `response_template` defaults to explicit `enable_thinking` (false unless true),
-        // while a checkpoint template toggle still overrides the detector default.
-        let rt_plain = legacy_with("response_template", None);
-        assert!(!rt_plain.may_append_reasoning_prefix(&empty, None));
-        assert!(!rt_plain.may_append_reasoning_prefix(&enable_false, None));
-        assert!(rt_plain.may_append_reasoning_prefix(&enable_true, None));
-
-        let rt_ckpt = legacy_with(
-            "response_template",
-            Some("{{ enable_thinking | default(true) }}"),
-        );
-        assert!(rt_ckpt.may_append_reasoning_prefix(&empty, None));
-        assert!(!rt_ckpt.may_append_reasoning_prefix(&enable_false, None));
-
-        // Rule 7 (`is_qwen4_template`) overrides default-off parsers like `gemma4`.
+        let effort_none = Value::String("none".into());
+        let effort_high = Value::String("high".into());
         let qwen4_ckpt =
             "Reasoning effort is set to high {{ preserve_thinking }} <function=f><parameter=x>";
-        let gemma_qwen4 = legacy_with("gemma4", Some(qwen4_ckpt));
-        assert!(gemma_qwen4.may_append_reasoning_prefix(&empty, None));
-        assert!(!gemma_qwen4.may_append_reasoning_prefix(&enable_false, None));
 
-        // `hunyuan` fails closed BEFORE checkpoint `default(false)` toggles so
-        // Hunyuan effort-driven reasoning is never silently omitted on legacy templates.
-        let hunyuan_toggle_false =
-            legacy_with("hunyuan", Some("{{ enable_thinking | default(false) }}"));
-        assert!(hunyuan_toggle_false.may_append_reasoning_prefix(&empty, None));
-        assert!(hunyuan_toggle_false.may_append_reasoning_prefix(&enable_false, None));
-        let hunyuan_plain = legacy_with("hunyuan", None);
-        assert!(hunyuan_plain.may_append_reasoning_prefix(&empty, None));
-
-        // Sanity-check representative existing policies.
-        let qwen3 = legacy_with("qwen3", Some("{{ enable_thinking | default(true) }}"));
-        assert!(!qwen3.may_append_reasoning_prefix(&enable_true, None));
-
-        let kimi = legacy_with("kimi_k2", None);
-        assert!(kimi.may_append_reasoning_prefix(&empty, None));
-        assert!(!kimi.may_append_reasoning_prefix(&thinking_false, None));
-
-        let nemotron = legacy_with("nemotron_3", None);
-        assert!(nemotron.may_append_reasoning_prefix(&empty, None));
-        assert!(!nemotron.may_append_reasoning_prefix(&enable_false, None));
-
-        let gemma4 = legacy_with("gemma4", None);
-        assert!(!gemma4.may_append_reasoning_prefix(&empty, None));
-        assert!(gemma4.may_append_reasoning_prefix(&enable_true, None));
-
-        let mistral = legacy_with("mistral", None);
-        assert!(!mistral.may_append_reasoning_prefix(&empty, None));
-        assert!(!mistral.may_append_reasoning_prefix(&empty, Some(&Value::String("none".into()))));
-        assert!(mistral.may_append_reasoning_prefix(&empty, Some(&Value::String("high".into()))));
-
-        let m3 = legacy_with("minimax-m3", Some("{{ enable_thinking | default(false) }}"));
-        assert!(!m3.may_append_reasoning_prefix(&empty, None));
-        assert!(m3.may_append_reasoning_prefix(&minimax_enabled, None));
-
-        let r1 = legacy_with("deepseek-r1", None);
-        assert!(r1.may_append_reasoning_prefix(&empty, None));
-
-        // Checkpoint `ReasoningEffort` (`[THINK]{{ reasoning_effort }}`) overrides `kimi_k2` toggle.
-        let kimi_effort = legacy_with("kimi_k2", Some("[THINK]{{ reasoning_effort }}"));
-        assert!(!kimi_effort.may_append_reasoning_prefix(&empty, None));
-        assert!(
-            !kimi_effort.may_append_reasoning_prefix(&empty, Some(&Value::String("none".into())))
-        );
-        assert!(
-            kimi_effort.may_append_reasoning_prefix(&empty, Some(&Value::String("high".into())))
-        );
-
-        // Malformed checkpoint template referencing `enable_thinking` fails closed to `Always`
-        // even for a default-off parser (`gemma4`).
-        let gemma_malformed = legacy_with(
-            "gemma4",
-            Some("{% generation extra %}{{ enable_thinking }}{% endgeneration %}"),
-        );
-        assert!(gemma_malformed.may_append_reasoning_prefix(&empty, None));
-        assert!(gemma_malformed.may_append_reasoning_prefix(&enable_false, None));
-
-        // `minicpmv-4.5` with `has_enable_thinking_suffix && has_reasoning_parser` always declines
-        // even when paired with an internal-thinking (`qwen3`) or default-off (`gemma4`) parser.
-        for parser in ["qwen3", "gemma4"] {
-            let mut minicpm = LegacyFormatter::new(builtin_template("minicpmv-4.5").unwrap());
-            minicpm.configure_reasoning(parser, None);
-            assert!(
-                minicpm.may_append_reasoning_prefix(&empty, None),
-                "minicpmv-4.5 + {parser}"
-            );
-            let wrapped = ChatFormatter::Legacy(Box::new(minicpm));
-            match wrapped.render_request(
-                serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
+        for (parser, ckpt, kwargs, effort, want) in [
+            (
+                "ergo",
+                Some("{{ enable_thinking | default(true) }}"),
+                &enable_true,
+                None,
+                false,
+            ),
+            ("response_template", None, &empty, None, false),
+            ("response_template", None, &enable_true, None, true),
+            (
+                "response_template",
+                Some("{{ enable_thinking | default(true) }}"),
                 &empty,
-            ) {
-                Err(TemplateError::NeedsRenderFallback { ref message })
-                    if message.contains("legacy reasoning prefix") => {}
-                other => panic!("minicpmv-4.5 + {parser}: expected fallback, got {other:?}"),
-            }
+                None,
+                true,
+            ),
+            (
+                "response_template",
+                Some("{{ enable_thinking | default(true) }}"),
+                &enable_false,
+                None,
+                false,
+            ),
+            ("gemma4", Some(qwen4_ckpt), &empty, None, true),
+            ("gemma4", Some(qwen4_ckpt), &enable_false, None, false),
+            (
+                "hunyuan",
+                Some("{{ enable_thinking | default(false) }}"),
+                &enable_false,
+                None,
+                true,
+            ),
+            ("hunyuan", None, &empty, None, true),
+            (
+                "qwen3",
+                Some("{{ enable_thinking | default(true) }}"),
+                &enable_true,
+                None,
+                false,
+            ),
+            ("kimi_k2", None, &empty, None, true),
+            ("kimi_k2", None, &thinking_false, None, false),
+            (
+                "kimi_k2",
+                Some("[THINK]{{ reasoning_effort }}"),
+                &empty,
+                Some(&effort_none),
+                false,
+            ),
+            (
+                "kimi_k2",
+                Some("[THINK]{{ reasoning_effort }}"),
+                &empty,
+                Some(&effort_high),
+                true,
+            ),
+            ("nemotron_3", None, &empty, None, true),
+            ("nemotron_3", None, &enable_false, None, false),
+            ("gemma4", None, &empty, None, false),
+            ("gemma4", None, &enable_true, None, true),
+            (
+                "gemma4",
+                Some("{% generation extra %}{{ enable_thinking }}{% endgeneration %}"),
+                &enable_false,
+                None,
+                true,
+            ),
+            ("mistral", None, &empty, Some(&effort_none), false),
+            ("mistral", None, &empty, Some(&effort_high), true),
+            (
+                "minimax-m3",
+                Some("{{ enable_thinking | default(false) }}"),
+                &empty,
+                None,
+                false,
+            ),
+            (
+                "minimax-m3",
+                Some("{{ enable_thinking | default(false) }}"),
+                &minimax_enabled,
+                None,
+                true,
+            ),
+            ("deepseek-r1", None, &empty, None, true),
+        ] {
+            let mut formatter = LegacyFormatter::new(builtin_template("chatml").unwrap());
+            formatter.configure_reasoning(parser, ckpt);
+            assert_eq!(
+                formatter.may_append_reasoning_prefix(kwargs, effort),
+                want,
+                "parser={parser} ckpt={ckpt:?}"
+            );
         }
 
-        // Legacy `!continuing_assistant` bypass on both `render_request` and `render_template`:
-        // `chatml` + `deepseek-r1` succeeds on trailing assistant continuation, declines on trailing user.
+        // `minicpmv-4.5` with `has_enable_thinking_suffix && has_reasoning_parser` always declines.
+        let mut minicpm = LegacyFormatter::new(builtin_template("minicpmv-4.5").unwrap());
+        minicpm.configure_reasoning("gemma4", None);
+        assert!(matches!(
+            ChatFormatter::Legacy(Box::new(minicpm))
+                .render_request(serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}), &empty),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message.contains("legacy reasoning prefix")
+        ));
+
+        // Legacy `!continuing_assistant` bypass: trailing assistant succeeds, trailing user declines.
         let mut r1_legacy = LegacyFormatter::new(builtin_template("chatml").unwrap());
         r1_legacy.configure_reasoning("deepseek-r1", None);
         let r1_fmt = ChatFormatter::Legacy(Box::new(r1_legacy));
-
         let trailing_asst = serde_json::json!({
             "model": "m",
-            "messages": [
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": "Hel"},
-            ],
+            "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hel"}],
             "continue_final_message": true,
         });
         let typed_asst: CreateChatCompletionRequest =
@@ -1943,14 +1925,13 @@ mod tests {
             r1_fmt
                 .render_template(
                     &typed_asst,
-                    &crate::render::TemplateArgs::new(&trailing_asst, &empty),
+                    &crate::render::TemplateArgs::new(&trailing_asst, &empty)
                 )
                 .unwrap()
                 .0
                 .as_str(),
             expected_cont
         );
-
         let trailing_user = serde_json::json!({
             "model": "m",
             "messages": [{"role": "user", "content": "hi"}],
@@ -1958,18 +1939,18 @@ mod tests {
         });
         let typed_user: CreateChatCompletionRequest =
             serde_json::from_value(trailing_user.clone()).unwrap();
-        match r1_fmt.render_request(trailing_user.clone(), &empty) {
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message.contains("legacy reasoning prefix") => {}
-            other => panic!("r1 trailing user render_request: {other:?}"),
-        }
-        match r1_fmt.render_template(
-            &typed_user,
-            &crate::render::TemplateArgs::new(&trailing_user, &empty),
-        ) {
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message.contains("legacy reasoning prefix") => {}
-            other => panic!("r1 trailing user render_template: {other:?}"),
+        for res in [
+            r1_fmt.render_request(trailing_user.clone(), &empty),
+            r1_fmt.render_template(
+                &typed_user,
+                &crate::render::TemplateArgs::new(&trailing_user, &empty),
+            ),
+        ] {
+            assert!(matches!(
+                res,
+                Err(TemplateError::NeedsRenderFallback { ref message })
+                    if message.contains("legacy reasoning prefix")
+            ));
         }
     }
 }

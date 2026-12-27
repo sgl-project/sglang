@@ -850,7 +850,10 @@ fn validate(
         return invalid;
     }
     if !request.messages.iter().all(|message| {
-        crate::chat_protocol::valid_message(message, crate::chat_protocol::text_part)
+        crate::chat_protocol::valid_message(
+            message,
+            crate::chat_protocol::text_or_assistant_thinking_part,
+        )
     }) {
         return invalid;
     }
@@ -1578,7 +1581,6 @@ mod tests {
             json!([{"role": "USER", "content": "hi"}]),
             json!([{"role": "bot", "content": "hi"}]),
             json!([{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]),
-            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}]}]),
             json!([{"role": "user", "content": [{"type": "tool_reference"}]}]),
             json!([{"role": "user", "content": [{"type": "text"}]}]),
             json!([{"role": "user", "content": 1}]),
@@ -1589,6 +1591,29 @@ mod tests {
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": null}]}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"type": null, "function": {}}]}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": {"arguments": 1}}]}]),
+        ] {
+            assert_eq!(
+                unsupported(messages.clone()),
+                Some("invalid_request"),
+                "{messages}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_thinking_parts_are_validated_by_role_and_payload() {
+        for messages in [
+            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}, {"type": "text", "text": "a"}]}]),
+            json!([{"role": "Assistant", "content": [{"type": "reasoning", "text": "r", "thinking": null}]}]),
+        ] {
+            assert_eq!(unsupported(messages.clone()), None, "{messages}");
+        }
+        for messages in [
+            json!([{"role": "user", "content": [{"type": "thinking", "thinking": "t"}]}]),
+            json!([{"role": "system", "content": [{"type": "reasoning", "text": "r"}]}]),
+            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "text": "both"}]}]),
+            json!([{"role": "assistant", "content": [{"type": "thinking"}]}]),
+            json!([{"role": "assistant", "content": [{"type": "reasoning", "thinking": 1}]}]),
         ] {
             assert_eq!(
                 unsupported(messages.clone()),

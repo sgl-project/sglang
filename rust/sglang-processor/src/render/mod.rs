@@ -70,6 +70,20 @@ pub struct ChatPrepareOptions {
     pub allow_unverified_schema_regex: bool,
 }
 
+/// Rendering mode for a `ChatFormatter::HuggingFace` formatter.
+#[derive(Clone)]
+pub enum HuggingFaceMode {
+    /// Strict Jinja renderer with full SGLang prompt parity.
+    Strict(Box<JinjaTemplate>),
+    /// Unported HuggingFace Jinja template rendered through typed compatibility
+    /// fallback; still a Jinja chat template for explicit `add_generation_prompt`.
+    CompatJinja,
+    /// Native or downgraded `chat_encoding_spec` formatter (`deepseekv32`,
+    /// `inkling`, `kimi_k3` downgrade, template-less `DeepSeekV3`); rejects
+    /// explicit `add_generation_prompt` (`serving_tokenize.py`).
+    EncodingSpec,
+}
+
 /// A chat prompt formatter: either the model's HuggingFace Jinja template or a
 /// legacy SGLang conversation template.
 #[derive(Clone)]
@@ -80,7 +94,7 @@ pub enum ChatFormatter {
         /// The template's own errors for a developer turn, which Dynamo would
         /// render as a system turn instead.
         developer_errors: DeveloperErrors,
-        jinja: Option<JinjaTemplate>,
+        mode: HuggingFaceMode,
         /// Preserved text-part flattening flag when strict Jinja rendering is
         /// disabled (true when the template uses the string content format).
         compat_flatten_text_parts: bool,
@@ -274,12 +288,12 @@ impl ChatFormatter {
     /// `chat_template_kwargs`, returning the prompt and the
     /// `continue_final_message` prefix SGLang tokenizes separately.
     /// Validates effective tool declarations, Draft 2020-12 tool `parameters`
-    /// schemas (declining unverified schema regexes), and `tool_choice` before
+    /// schemas (declining Python-only schema regexes), and `tool_choice` before
     /// dispatching; callers that need full chat-field validation first can use
     /// [`Self::validate_chat_input`]. Generic HuggingFace Jinja templates
-    /// (`HuggingFace { jinja: Some(_), .. }`), Beam, DeepSeek-V4, V4.1,
+    /// (`HuggingFace { mode: HuggingFaceMode::Strict(_), .. }`), Beam, DeepSeek-V4, V4.1,
     /// GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8 and StepFun render this
-    /// way; downgraded/native `HuggingFace { jinja: None, .. }` and Kimi K2.5
+    /// way; downgraded/native or unported `HuggingFace` and Kimi K2.5
     /// decline with [`TemplateError::NeedsRenderFallback`] and use
     /// [`Self::render_prompt`] or [`Self::render_template`].
     pub fn render_request(
@@ -291,7 +305,10 @@ impl ChatFormatter {
         if let Some(messages) = request["messages"].as_array()
             && !matches!(
                 self,
-                ChatFormatter::HuggingFace { jinja: None, .. } | ChatFormatter::KimiK25 { .. }
+                ChatFormatter::HuggingFace {
+                    mode: HuggingFaceMode::CompatJinja | HuggingFaceMode::EncodingSpec,
+                    ..
+                } | ChatFormatter::KimiK25 { .. }
             )
         {
             self::models::validate_tools_only(&request, messages, false)?;
@@ -356,7 +373,7 @@ impl ChatFormatter {
             .map(text),
             ChatFormatter::HuggingFace {
                 formatter,
-                jinja: Some(jinja),
+                mode: HuggingFaceMode::Strict(jinja),
                 ..
             } => jinja
                 .render(formatter, &request, default_kwargs)
@@ -629,14 +646,18 @@ impl ChatFormatter {
     /// Return the effective tool declarations for generation with supplied IDs.
     pub fn validate_chat_input(
         request: &Value,
+        defaults: &HashMap<String, Value>,
         options: ChatPrepareOptions,
     ) -> Result<Vec<Value>, TemplateError> {
-        let messages = Self::validate_chat_fields(request)?;
+        let messages = Self::validate_chat_fields(request, Some(defaults))?;
         self::models::validated_tools(request, messages, options.allow_unverified_schema_regex)
             .map_err(TemplateError::from)
     }
 
-    fn validate_chat_fields(request: &Value) -> Result<&[Value], TemplateError> {
+    fn validate_chat_fields<'a>(
+        request: &'a Value,
+        defaults: Option<&HashMap<String, Value>>,
+    ) -> Result<&'a [Value], TemplateError> {
         let messages = request["messages"]
             .as_array()
             .filter(|messages| !messages.is_empty())
@@ -657,7 +678,7 @@ impl ChatFormatter {
                 message: "chat_template_kwargs must be an object".into(),
             });
         }
-        if let Some(message) = self::models::request_chat_template_error(request, None) {
+        if let Some(message) = self::models::request_chat_template_error(request, defaults) {
             return Err(TemplateError::Renderer {
                 message: message.into(),
             });
@@ -1181,6 +1202,8 @@ mod tests {
                 {
                     "role": "assistant",
                     "content": [
+                        {"type": "thinking", "thinking": "plan"},
+                        {"type": "reasoning", "text": "step", "thinking": null},
                         {"type": "text", "text": "done"},
                     ],
                     "phase": "commentary",
@@ -1208,8 +1231,10 @@ mod tests {
             "reasoning_effort": "off",
             "continue_final_message": "false",
         });
+        let empty = HashMap::new();
         let tools =
-            ChatFormatter::validate_chat_input(&valid, ChatPrepareOptions::default()).unwrap();
+            ChatFormatter::validate_chat_input(&valid, &empty, ChatPrepareOptions::default())
+                .unwrap();
         assert_eq!(tools.len(), 2);
         assert_eq!(tools[0]["function"]["name"], "req_tool");
         assert_eq!(tools[0]["defer_loading"], true);
@@ -1238,7 +1263,8 @@ mod tests {
                 },
             }],
         });
-        match ChatFormatter::validate_chat_input(&with_regex, ChatPrepareOptions::default()) {
+        match ChatFormatter::validate_chat_input(&with_regex, &empty, ChatPrepareOptions::default())
+        {
             Err(TemplateError::NeedsRenderFallback { message }) => {
                 assert_eq!(
                     message,
@@ -1249,6 +1275,7 @@ mod tests {
         }
         let allowed = ChatFormatter::validate_chat_input(
             &with_regex,
+            &empty,
             ChatPrepareOptions {
                 allow_unverified_schema_regex: true,
             },
@@ -1264,6 +1291,10 @@ mod tests {
             (
                 json!({"messages": [{"role": "user", "content": "ok"}, {"role": "user", "content": [{"type": "thinking", "thinking": "nope"}]}]}),
                 "invalid chat message at index 1",
+            ),
+            (
+                json!({"messages": [{"role": "assistant", "content": [{"type": "thinking", "thinking": "a", "text": "b"}]}]}),
+                "invalid chat message at index 0",
             ),
             (
                 json!({"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AA==", "format": "ogg"}}]}]}),
@@ -1294,7 +1325,7 @@ mod tests {
                 "Tools cannot be empty if tool choice is set to required.",
             ),
         ] {
-            match ChatFormatter::validate_chat_input(&req, ChatPrepareOptions::default()) {
+            match ChatFormatter::validate_chat_input(&req, &empty, ChatPrepareOptions::default()) {
                 Err(TemplateError::Renderer { message }) => {
                     assert!(
                         message.contains(expected),
@@ -1305,23 +1336,25 @@ mod tests {
             }
         }
 
-        // `request_chat_template_error` allows a request carrying the exact
-        // server-default `chat_template` value, matching `serving_base.py`.
-        let req = json!({"chat_template_kwargs": {"chat_template": "T"}});
+        // `validate_chat_input` forwards server defaults to `request_chat_template_error`,
+        // allowing an exact match while rejecting a different override (`serving_base.py`).
+        let req = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"chat_template": "T"},
+        });
         let matching = HashMap::from([("chat_template".into(), json!("T"))]);
         let different = HashMap::from([("chat_template".into(), json!("OTHER"))]);
         assert_eq!(
-            super::models::request_chat_template_error(&req, Some(&matching)),
-            None
+            ChatFormatter::validate_chat_input(&req, &matching, ChatPrepareOptions::default())
+                .unwrap(),
+            Vec::<serde_json::Value>::new()
         );
-        assert_eq!(
-            super::models::request_chat_template_error(&req, Some(&different)),
-            Some("Request-supplied chat_template is not allowed.")
-        );
-        assert_eq!(
-            super::models::request_chat_template_error(&req, None),
-            Some("Request-supplied chat_template is not allowed.")
-        );
+        match ChatFormatter::validate_chat_input(&req, &different, ChatPrepareOptions::default()) {
+            Err(TemplateError::Renderer { message }) => {
+                assert_eq!(message, "Request-supplied chat_template is not allowed.");
+            }
+            other => panic!("expected mismatched chat_template rejection, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1370,6 +1403,71 @@ mod tests {
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("input_ids") => {}
             other => panic!("minimax render_request_with_media with input_ids: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn explicit_models_decline_assistant_thinking_parts() {
+        let formatters = [
+            (
+                "beam",
+                ChatFormatter::from_tokenizer_config(&json!({
+                    "chat_template": "{#- <|channel|> <rfl:parameter -#}{{ messages[0].content }}"
+                }))
+                .unwrap(),
+            ),
+            (
+                "glm53",
+                ChatFormatter::from_tokenizer_config(&json!({
+                    "chat_template": "{# [gMASK]<sop> Reasoning Effort: <tool_call> <arg_key> <arg_value> #}{{ messages[0].content }}"
+                }))
+                .unwrap(),
+            ),
+            ("kimi_k3", ChatFormatter::KimiK3),
+            (
+                "minimax_m3",
+                ChatFormatter::from_tokenizer_config_with_type(
+                    &json!({"chat_template": "{{ messages[0].content }}"}),
+                    Some("minimax_m3_vl"),
+                )
+                .unwrap(),
+            ),
+            (
+                "qwen38",
+                ChatFormatter::from_tokenizer_config(&json!({
+                    "chat_template": "{# <|im_start|> <function= <parameter= preserve_thinking Reasoning effort is set to image #}{{ messages[0].content }}"
+                }))
+                .unwrap(),
+            ),
+            (
+                "step3p5",
+                ChatFormatter::from_tokenizer_config(&json!({
+                    "chat_template": "{# <|im_start|>tool_response <im_patch> <function= <parameter= image #}{{ messages[0].content }}"
+                }))
+                .unwrap(),
+            ),
+        ];
+        for (name, formatter) in &formatters {
+            for part in [
+                json!({"type": "thinking", "thinking": "step 1"}),
+                json!({"type": "reasoning", "text": "step 2"}),
+            ] {
+                let req = json!({
+                    "messages": [
+                        {"role": "user", "content": "Hi"},
+                        {"role": "assistant", "content": [part, {"type": "text", "text": "Answer"}]},
+                        {"role": "user", "content": "Next"},
+                    ]
+                });
+                assert!(
+                    matches!(
+                        formatter.render_request(req, &HashMap::new()),
+                        Err(TemplateError::NeedsRenderFallback { ref message })
+                            if message.contains("thinking content parts")
+                    ),
+                    "{name}: expected thinking content parts decline"
+                );
+            }
         }
     }
 }
