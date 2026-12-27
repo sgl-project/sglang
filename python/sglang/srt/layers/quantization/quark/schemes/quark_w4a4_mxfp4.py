@@ -26,7 +26,11 @@ from sglang.srt.layers.quantization.quark.schemes import QuarkLinearScheme
 from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.custom_op import direct_register_custom_op
-from sglang.srt.utils.device import is_gfx95_supported, is_gfx1250_supported
+from sglang.srt.utils.device import (
+    is_gfx95_supported,
+    is_gfx942_supported,
+    is_gfx1250_supported,
+)
 
 NVFP4_BLOCK_SIZE = 16
 
@@ -116,7 +120,11 @@ def _asm_fp4_prequantized_input(
 # dequantize their FP4 weights to bf16 once at load and run a plain bf16 GEMM.
 # This trades a little memory for correctness on hardware that cannot execute
 # the fp4 kernel at all.
-_dequant_linear_to_bf16 = is_gfx1250_supported()
+# gfx942 (CDNA3, MI300X / MI325X) likewise has no FP4 instances -- the aiter
+# a4w4 triton GEMM asserts "MXFP4 is not available on your device" -- so it uses
+# the same bf16-dequant dense path. (The MoE already runs W4A16 there; see the
+# _use_triton_w4a16 gfx942 gate in quark_w4a4_mxfp4_moe.py.)
+_dequant_linear_to_bf16 = is_gfx1250_supported() or is_gfx942_supported()
 
 # MXFP4 (OCP MX FP4 / e2m1) decode table, indexed by the 4-bit code.
 _MXFP4_VALUES = [
