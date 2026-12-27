@@ -17,7 +17,6 @@ import requests
 
 from sglang.benchmark.server_batch import ServerBatchArgs
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
@@ -29,6 +28,7 @@ from sglang.test.test_utils import (
     is_in_amd_ci,
     popen_launch_server,
     run_bench_server_batch,
+    terminate_and_kill_process_tree,
 )
 
 register_cuda_ci(est_time=258, stage="base-c", runner_config="4-gpu-h100")
@@ -55,7 +55,7 @@ class TestPPAccuracy(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
         args = SimpleNamespace(
@@ -124,7 +124,7 @@ class TestDPAttentionDP2PP2(CustomTestCase):
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
         args = SimpleNamespace(
@@ -163,7 +163,7 @@ class TestPPMixedChunk(CustomTestCase):
     @classmethod
     def tearDownClass(cls):
         if hasattr(cls, "process"):
-            kill_process_tree(cls.process.pid)
+            terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
         args = SimpleNamespace(

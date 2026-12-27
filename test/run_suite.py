@@ -141,6 +141,7 @@ PER_COMMIT_SUITES = {
     HWBackend.MLU: [
         "extra-test-1-mlu",
         "extra-test-2-mlu",
+        "extra-test-4-mlu",
     ],
 }
 
@@ -189,6 +190,7 @@ NIGHTLY_SUITES = {
     ],
     HWBackend.MLU: [
         "nightly-test-1-mlu",
+        "nightly-test-2-mlu",
     ],
     HWBackend.CPU: [
         "nightly-test-cpu-intel",
