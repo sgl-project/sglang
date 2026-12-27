@@ -101,6 +101,13 @@ def _capture_register_enabled() -> bool:
     return not envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
 
 
+def _tlx_max_bytes() -> int:
+    """Maximum message size in bytes for ``TlxAllReduce`` (``SGLANG_TLX_ALLREDUCE_MAX_BYTES``)."""
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_TLX_ALLREDUCE_MAX_BYTES.get()
+
+
 # Constructor parameters the tuner fills in, by name, from the process group, device and FlyDSL
 # schedule of the opener. A name not here is filled only if it has a default. Each value is
 # computed when that parameter is asked for, so a class that does not take it reads nothing.
@@ -112,6 +119,7 @@ CONSTRUCT_PARAM_VAL: Dict[str, Callable[[ProcessGroup, torch.device, str], Any]]
     "device": lambda group, device, algorithm: device,
     "rank": lambda group, device, algorithm: dist.get_rank(group=group),
     "world_size": lambda group, device, algorithm: dist.get_world_size(group=group),
+    "max_bytes": lambda group, device, algorithm: _tlx_max_bytes(),
     "enable_register_for_capturing": lambda group, device, algorithm: (
         _capture_register_enabled()
     ),
@@ -124,7 +132,7 @@ CALLABLE_ADAPTER_MAP: Dict[str, str] = {
     HIP_QR_METHOD: "QuickARBackend",
     "custom_all_reduce": "CustomARBackend",
     "all_reduce": "PlainARBackend",
-    "allreduce": "QuantARBackend",
+    "allreduce": "AiterOpsFlydsl",
     "fly_ar": "FlyDSLBackend",
     "pcie_ipc_all_reduce": "PcieIpcBackend",
     LAMPORT_METHOD: "LamportARBackend",
@@ -354,7 +362,7 @@ class QuickARBackend(AllReduceBackend):
         return self.comm.quick_all_reduce(tensor)
 
 
-class QuantARBackend(AllReduceBackend):
+class AiterOpsFlydsl(AllReduceBackend):
     """FlyDSL-style quantized all-reduce, from ``min_bytes`` up, writing into a fresh tensor."""
 
     def __init__(self, comm: Any, params: ScannedParams) -> None:
@@ -434,6 +442,7 @@ class PlainARBackend(AllReduceBackend):
         self._has_symm_mem_check = hasattr(comm, "should_torch_symm_mem_allreduce")
         self._has_mscclpp_check = hasattr(comm, "should_mscclpp_allreduce")
         self._has_custom_ar_check = hasattr(comm, "should_custom_ar")
+        self._has_all_reduce_check = hasattr(comm, "should_all_reduce")
 
     def _check(self, tensor: torch.Tensor) -> Optional[str]:
         if self._outplace:
@@ -446,6 +455,8 @@ class PlainARBackend(AllReduceBackend):
             return _declined(tensor, "should_mscclpp_allreduce")
         if self._has_custom_ar_check and not self.comm.should_custom_ar(tensor):
             return _declined(tensor, "should_custom_ar")
+        if self._has_all_reduce_check and not self.comm.should_all_reduce(tensor):
+            return _declined(tensor, "should_all_reduce")
         return None
 
     def _reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
@@ -545,7 +556,7 @@ def open_backend(
     if adapter_name is not None:
         adapter_cls: type[AllReduceBackend] = globals()[adapter_name]
     else:
-        adapter_cls = QuantARBackend if params["quant_suffix"] else PlainARBackend
+        adapter_cls = AiterOpsFlydsl if params["quant_suffix"] else PlainARBackend
 
     qualname = params["qualname"]
     backend: Optional[AllReduceBackend] = None

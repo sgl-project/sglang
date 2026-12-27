@@ -7,7 +7,7 @@ The tuner times every all-reduce backend it can build, a communicator class from
 | `scan_comms.py` | Reads the AITER and SGLang source trees and lists the communicator classes, the collective kind each one offers (`resolve_kind`) and the quantization regimes it declares. Source only: no import, no torch, no GPU. Both a standalone script and the library the other modules get their competitor list from. |
 | `all_reduce_tuner.py` | The top-level command. Makes the directory of the sweep, `--output-dir` with the time it started, then runs `round.py` `--n-rounds` times, each with its own seed, and `summary_round.py`. Everything the sweep writes goes inside that one directory. |
 | `round.py` | One round: every backend in every mode, once, each in its own `torchrun`, in a random order. It also owns what the others share: the common options, the layout of the raw results, the `.meta.json` and `notes.jsonl`. |
-| `all_reduce_backends.py` | Common `AllReduceBackend` interface and the seven family adapters (`CustomARBackend`, `QuickARBackend`, `QuantARBackend`, `FlyDSLBackend`, `PcieIpcBackend`, `PlainARBackend`, `LamportARBackend`), plus `open_backend()`. |
+| `all_reduce_backends.py` | Common `AllReduceBackend` interface and the seven family adapters (`CustomARBackend`, `QuickARBackend`, `AiterOpsFlydsl`, `FlyDSLBackend`, `PcieIpcBackend`, `PlainARBackend`, `LamportARBackend`), plus `open_backend()`. |
 | `all_reduce_worker.py` | One `torchrun`, one rank per GPU. Opens one backend via `all_reduce_backends.py`, times it at every size, measures its precision and writes one CSV. |
 | `summary_round.py` | Pools the rounds (stdlib only, no `pandas`), takes the last arrival of every call and writes `summary_<mode>.csv` and `summary_<mode>.json` (`metadata`, `champions_by_size`, `notes`). |
 
@@ -392,7 +392,7 @@ flowchart TD
       direction LR
       custom["custom: CustomARBackend<br/>should_custom_ar, lift_cap, 16B probe, staging pool"]
       quick["quick: QuickARBackend<br/>env: quant_env + cast_env"]
-      quant["quant: QuantARBackend<br/>min_bytes floor, preload(), empty_like out"]
+      quant["quant: AiterOpsFlydsl<br/>min_bytes floor, preload(), empty_like out"]
       fly["fly: FlyDSLBackend<br/>env: AITER_FLY_AR=1, fly_ar()"]
       pcie["pcie: PcieIpcBackend<br/>view(1, -1) / view(-1)"]
       plain["plain / outplace: PlainARBackend<br/>all_reduce / outplace_all_reduce"]
