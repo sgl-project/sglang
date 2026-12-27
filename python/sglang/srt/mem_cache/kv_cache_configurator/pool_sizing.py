@@ -180,7 +180,7 @@ def _int8_kv_overhead(row_elements: int, scales_per_row: int, num_layers: int) -
 
 
 def _dense_draft_cell_size(kvc: KVCacheConfigurator, num_layers: int) -> int:
-    """Size a private draft pool independently of the int8 target's workspace."""
+    """Size a dense draft pool using its own KV layout and dtype."""
     draft_model = kvc.spec_aux_config.draft_model_config
     model = draft_model or kvc.model_config
     spec = get_spec()
@@ -469,6 +469,14 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     self._cell_size += SparseMqaTokenToKVPool.bytes_per_token(
                         dtype=_eagle_draft_kv_cache_dtype(kvc), num_layers=1
                     )
+                elif (
+                    get_platform().is_mlu
+                    and is_deepseek_dsa(kvc.model_config.hf_config)
+                    and (draft := kvc.spec_aux_config.draft_model_config) is not None
+                    and not is_deepseek_dsa(draft.hf_config)
+                ):
+                    draft_kv_size = _dense_draft_cell_size(kvc, draft_num_layers)
+                    self._cell_size += draft_kv_size * draft_loc_space_scale * dcp_size
                 elif is_deepseek_dsa(kvc.model_config.hf_config):
                     draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
                     if (

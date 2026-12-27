@@ -19,7 +19,10 @@ from sglang.srt.mem_cache.static_kv_storage import has_per_token_kv_scales
 from sglang.srt.platforms.mlu import MluSRTPlatform
 from sglang.srt.runtime_context import get_context, get_parallel, get_spec
 from sglang.test.ci.ci_register import register_mlu_ci
-from sglang.test.pool_configurator_fixtures import make_model_runner
+from sglang.test.pool_configurator_fixtures import (
+    configure_dsa_model,
+    make_model_runner,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=60, suite="extra-test-1-mlu")
@@ -414,6 +417,46 @@ class TestMLUMLATokenToKVPool(CustomTestCase):
             with self.subTest(dtype=dtype, use_dsa=use_dsa):
                 with self.assertRaises(NotImplementedError):
                     self._create_pool(dtype=dtype, use_dsa=use_dsa)
+
+
+class TestMLUDSAPoolConfigurator(CustomTestCase):
+    def test_dense_draft_kv_size(self):
+        """Dense drafts have their own KV layout and no DSA indexer."""
+        mr = make_model_runner(self, num_layers=4, use_mla_backend=True)
+        configure_dsa_model(mr)
+        mr.kv_cache_dtype = torch.bfloat16
+        mr.kv_cache_dtype_str = "auto"
+        mha = SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+            attention_arch=AttentionArch.MHA,
+            get_num_kv_heads=lambda tp: 8 // tp,
+            head_dim=128,
+            v_head_dim=128,
+        )
+        mla = SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_config=SimpleNamespace(architectures=["DeepseekV2ForCausalLM"]),
+            attention_arch=AttentionArch.MLA,
+            kv_lora_rank=256,
+            qk_rope_head_dim=64,
+        )
+        with get_parallel().override(attn_tp_size=1, attn_cp_size=1):
+            target_bytes = create_memory_pool_configurator(mr)._cell_size
+            mr.spec_algorithm.is_eagle.return_value = True
+            mr.spec_algorithm.is_none.return_value = False
+            mr.spec_aux_config.eagle_draft_num_layers = 2
+            mr.draft_attn_tp_size = 2
+            for draft, elements_per_layer in (
+                (mha, 4 * (128 + 128)),
+                (mla, 256 + 64),
+            ):
+                with self.subTest(arch=draft.attention_arch):
+                    mr.spec_aux_config.draft_model_config = draft
+                    self.assertEqual(
+                        create_memory_pool_configurator(mr)._cell_size - target_bytes,
+                        2 * elements_per_layer * torch.bfloat16.itemsize,
+                    )
 
 
 class TestMLUInt8PoolConfigurator(CustomTestCase):

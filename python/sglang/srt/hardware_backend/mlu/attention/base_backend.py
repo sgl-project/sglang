@@ -111,19 +111,8 @@ class MLUAttentionBackend(AttentionBackend):
                 else self.forward_metadata.block_tables.shape[0]
             )
             if 0 < num_tokens < q.shape[0]:
-                if is_verify and not kwargs.get("return_lse"):
-                    return self._forward_padded_verify(
-                        q,
-                        k,
-                        v,
-                        layer,
-                        forward_batch,
-                        num_tokens,
-                        save_kv_cache,
-                        **kwargs,
-                    )
-                return _attention_on_real_rows(
-                    layer, num_tokens, q, k, v, forward_batch, save_kv_cache, **kwargs
+                return self._forward_with_dp_padding(
+                    q, k, v, layer, forward_batch, num_tokens, save_kv_cache, **kwargs
                 )
         return super().forward(q, k, v, layer, forward_batch, save_kv_cache, **kwargs)
 
@@ -205,7 +194,7 @@ class MLUAttentionBackend(AttentionBackend):
         )
         return k_out, v_out
 
-    def _forward_padded_verify(
+    def _forward_with_dp_padding(
         self,
         q: torch.Tensor,
         k: torch.Tensor | None,
@@ -215,7 +204,14 @@ class MLUAttentionBackend(AttentionBackend):
         num_tokens: int,
         save_kv_cache: bool,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if not forward_batch.forward_mode.is_target_verify() or kwargs.get(
+            "return_lse"
+        ):
+            return _attention_on_real_rows(
+                layer, num_tokens, q, k, v, forward_batch, save_kv_cache, **kwargs
+            )
+
         # Both native verify paths write directly into the live output rows.
         output = _new_attention_output(layer, q, v)
         cache_loc = forward_batch.out_cache_loc

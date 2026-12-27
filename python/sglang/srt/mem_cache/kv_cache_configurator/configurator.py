@@ -2514,7 +2514,17 @@ class KVCacheConfigurator:
         return enable_page_major
 
     def _resolve_kv_pool_class(self, *, kind: KVPoolKind, default: type) -> type:
-        pool_cls = current_platform.get_kv_pool_cls(kind=kind)
+        # Native MLU MHA stores HND pages. A Triton draft on a native DSA
+        # target reads token-major rows in its own pool.
+        if (
+            kind == "mha"
+            and self.is_draft_worker
+            and get_platform().is_mlu
+            and get_spec().speculative_draft_attention_backend == "triton"
+        ):
+            pool_cls = None
+        else:
+            pool_cls = current_platform.get_kv_pool_cls(kind=kind)
         if pool_cls is None:
             if registered_kv_cache_storage_dtype(self.kv_cache_dtype_str) is None:
                 return default

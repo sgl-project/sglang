@@ -413,6 +413,9 @@ class EagleDraftWorker:
             getattr(hf_config, "index_share_for_mtp_iteration", False)
             and self.topk == 1
         )
+        # The slots from draft extend exclude KV written by later draft steps.
+        if _is_mlu and getattr(hf_config, "dsa_draft_attends_to_own_chain", False):
+            self.index_share_for_mtp_iteration = False
         # GLM-5.2 MTP IndexShare: seed reused indexer top-k from draft-extend
         # (last verified token), not draft-decode step 0.
         self.dsa_index_topk = getattr(hf_config, "index_topk", None)

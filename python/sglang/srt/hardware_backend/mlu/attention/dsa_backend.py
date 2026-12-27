@@ -19,6 +19,7 @@ from sglang.srt.hardware_backend.mlu.attention.mla_backend import MLUMLABackend
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.utils import compute_dsa_seqlens
+from sglang.srt.layers.attention.graph_utils import pad_with_zero_rows
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_needs_budget_check,
     mqa_logits_row_bytes,
@@ -29,12 +30,41 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
 MLUDSAPagedScheduleChunks = list[tuple[int, int, torch.Tensor]]
+
+
+def _paged_mqa_rows_per_chunk(
+    *,
+    num_rows: int,
+    page_table: torch.Tensor,
+    page_size: int,
+    get_budget_bytes: Callable[[int], int] | None = None,
+) -> int:
+    max_context_len = page_table.shape[1] * page_size
+    if not mqa_logits_needs_budget_check(num_rows=num_rows, num_cols=max_context_len):
+        return num_rows
+
+    device_index = page_table.device.index
+    if device_index is None:
+        device_index = torch.mlu.current_device()
+    # Graph buckets need a fixed budget. Eager batches can use current free memory.
+    budget = (
+        mqa_logits_static_budget_bytes(device_index=device_index)
+        if get_budget_bytes is None
+        else get_budget_bytes(device_index)
+    )
+    rows_per_chunk = mqa_logits_rows_per_chunk(
+        num_rows=num_rows,
+        row_bytes=mqa_logits_row_bytes(max_context_len),
+        budget_bytes=budget,
+    )
+    return rows_per_chunk or num_rows
 
 
 def _build_dsa_paged_mqa_schedule_metadata(
@@ -85,12 +115,57 @@ class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
         tuple[torch.device, torch.dtype, torch.Size, tuple[int, ...]] | None
     ) = None
     # Fixed per capture bucket; eager batches retain their existing budget policy.
+    graph_schedule_chunks: MLUDSAPagedScheduleChunks | None = None
     graph_chunk_size: int | None = None
     paged_mqa_schedule_metadata: torch.Tensor | None = None
     paged_mqa_schedule_chunk_metadata: dict[
         tuple[int, int, int, int, torch.dtype],
         MLUDSAPagedScheduleChunks,
     ] = msgspec.field(default_factory=dict)
+
+    def prepare_paged_mqa_schedule(
+        self,
+        *,
+        num_rows: int,
+        rows_per_chunk: int,
+        page_size: int,
+        head_num: int,
+        q_dtype: torch.dtype,
+        seq_lens: torch.Tensor,
+    ) -> MLUDSAPagedScheduleChunks | None:
+        """Cache MQA schedules across layers and return None for a single chunk."""
+        if rows_per_chunk >= num_rows:
+            if self.paged_mqa_schedule_metadata is None:
+                self.paged_mqa_schedule_metadata = (
+                    _build_dsa_paged_mqa_schedule_metadata(
+                        seq_lens[:num_rows],
+                        page_size=page_size,
+                        head_num=head_num,
+                        q_dtype=q_dtype,
+                    )
+                )
+            return None
+        key = (num_rows, rows_per_chunk, page_size, head_num, q_dtype)
+        cache = self.paged_mqa_schedule_chunk_metadata
+        if key not in cache:
+            chunks = []
+            for start in range(0, num_rows, rows_per_chunk):
+                end = min(start + rows_per_chunk, num_rows)
+                schedule = _build_dsa_paged_mqa_schedule_metadata(
+                    seq_lens[start:end],
+                    page_size=page_size,
+                    head_num=head_num,
+                    q_dtype=q_dtype,
+                )
+                chunks.append((start, end, schedule))
+            cache[key] = chunks
+        return cache[key]
+
+    def get_active_token_count(self, num_tokens: int, *, is_prefill: bool) -> int:
+        # Index K and latent KV must skip the same DP padding rows.
+        return (
+            self.query_len_sum if is_prefill else min(num_tokens, self.seq_lens.numel())
+        )
 
     def get_slot_mapping(
         self, out_cache_loc: torch.Tensor, num_tokens: int
@@ -233,50 +308,22 @@ class MLUDSAIndexerMetadata(
         """
         if row_count == 0:
             return None
-        chunk_size = self.attn_metadata.graph_chunk_size
-        if chunk_size is None:
-            page_table = self.get_page_table_64()
-            max_seq_len = page_table.shape[1] * page_size
-            rows_per_chunk = None
-            if mqa_logits_needs_budget_check(num_rows=row_count, num_cols=max_seq_len):
-                device_index = page_table.device.index
-                if device_index is None:
-                    device_index = torch.mlu.current_device()
-                rows_per_chunk = mqa_logits_rows_per_chunk(
-                    num_rows=row_count,
-                    row_bytes=mqa_logits_row_bytes(max_seq_len),
-                    budget_bytes=get_budget_bytes(device_index),
-                )
-            chunk_size = rows_per_chunk or row_count
-        if chunk_size >= row_count:
-            if self.attn_metadata.paged_mqa_schedule_metadata is None:
-                self.attn_metadata.paged_mqa_schedule_metadata = (
-                    _build_dsa_paged_mqa_schedule_metadata(
-                        self.get_seqlens_int32()[:row_count],
-                        page_size=page_size,
-                        head_num=head_num,
-                        q_dtype=q_dtype,
-                    )
-                )
-            return None
-        key = (row_count, chunk_size, page_size, head_num, q_dtype)
-        cache = self.attn_metadata.paged_mqa_schedule_chunk_metadata
-        if key not in cache:
-            lengths = self.get_seqlens_int32()[:row_count].reshape(-1, 1)
-            cache[key] = [
-                (
-                    start,
-                    min(start + chunk_size, row_count),
-                    _build_dsa_paged_mqa_schedule_metadata(
-                        lengths[start : start + chunk_size],
-                        page_size=page_size,
-                        head_num=head_num,
-                        q_dtype=q_dtype,
-                    ),
-                )
-                for start in range(0, row_count, chunk_size)
-            ]
-        return cache[key]
+        if self.attn_metadata.graph_chunk_size is not None:
+            return self.attn_metadata.graph_schedule_chunks
+        rows_per_chunk = _paged_mqa_rows_per_chunk(
+            num_rows=row_count,
+            page_table=self.get_page_table_64(),
+            page_size=page_size,
+            get_budget_bytes=get_budget_bytes,
+        )
+        return self.attn_metadata.prepare_paged_mqa_schedule(
+            num_rows=row_count,
+            rows_per_chunk=rows_per_chunk,
+            page_size=page_size,
+            head_num=head_num,
+            q_dtype=q_dtype,
+            seq_lens=self.get_seqlens_int32(),
+        )
 
     def topk_transform(
         self,
@@ -351,9 +398,33 @@ class MLUDSABackend(MLUMLABackend):
                 f"MLU DSA supports 32 or 64 Indexer heads, got {self.indexer_n_heads}."
             )
 
+    def _use_grouped_verify(self, forward_batch: ForwardBatch) -> bool:
+        # Each verify query selects its own sparse KV slots.
+        return False
+
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
         mode = forward_batch.forward_mode
         if mode.is_idle():
+            return
+        if mode.is_target_verify() or mode.is_draft_extend_v2():
+            width = forward_batch.spec_info.num_tokens_per_req
+            # Bound eager indexer logits without syncing device-only lengths.
+            req_to_token = self.req_to_token
+            seq_lens_cpu = forward_batch.seq_lens_cpu
+            if seq_lens_cpu is not None and seq_lens_cpu.numel():
+                max_seq_len_kv = int(seq_lens_cpu.max())
+                # Draft extend already includes the draft tokens in seq_lens.
+                if mode.is_target_verify():
+                    max_seq_len_kv += width
+                req_to_token = req_to_token[:, :max_seq_len_kv]
+            self.forward_metadata = build_forward_metadata(
+                forward_batch,
+                req_to_token,
+                self.page_size,
+                metadata_cls=self.metadata_cls,
+            )
+            self.forward_metadata.page_size = self.page_size
+            self.forward_metadata.extend_lens_cpu = [width] * forward_batch.batch_size
             return
         if not (mode.is_decode() or mode == ForwardMode.EXTEND):
             raise NotImplementedError(
@@ -422,7 +493,9 @@ class MLUDSABackend(MLUMLABackend):
         self.forward_metadata.sparse_context_lens = None
         return MLUDSAIndexerMetadata(attn_metadata=self.forward_metadata)
 
-    def _build_dsa_paged_mqa_schedule_metadata(self, seq_lens: torch.Tensor):
+    def _build_dsa_paged_mqa_schedule_metadata(
+        self, seq_lens: torch.Tensor
+    ) -> torch.Tensor:
         return _build_dsa_paged_mqa_schedule_metadata(
             seq_lens,
             page_size=self.page_size,
@@ -439,90 +512,91 @@ class MLUDSABackend(MLUMLABackend):
         super().init_forward_metadata_out_graph(
             forward_batch=forward_batch, in_capture=in_capture
         )
-        bs = forward_batch.batch_size
+        self.bind_dsa_graph_metadata(forward_batch.batch_size)
+
+    def bind_dsa_graph_metadata(
+        self, batch_size: int, *, reuse_topk: bool = False
+    ) -> None:
+        """Reserve schedule buffers per capture bucket for in-place replay updates."""
         metadata = self.forward_metadata
         metadata.page_size = self.page_size
         # Persistent graph buckets must not retain a previous forward's lengths.
         metadata.sparse_context_lens = None
 
-        if metadata.graph_chunk_size is not None:
+        if reuse_topk or metadata.graph_chunk_size is not None:
             return
 
-        metadata.extend_lens_cpu = [1] * bs
-        max_context_len = metadata.block_tables.shape[1] * self.page_size
-        rows_per_chunk = None
-        if mqa_logits_needs_budget_check(num_rows=bs, num_cols=max_context_len):
-            device_index = torch.device(self.device).index
-            if device_index is None:
-                device_index = torch.mlu.current_device()
-            rows_per_chunk = mqa_logits_rows_per_chunk(
-                num_rows=bs,
-                row_bytes=mqa_logits_row_bytes(max_context_len),
-                budget_bytes=mqa_logits_static_budget_bytes(device_index=device_index),
-            )
-        metadata.graph_chunk_size = rows_per_chunk or bs
-        chunk_size = metadata.graph_chunk_size
-        # Initialize persistent schedule buffers once per capture bucket.
-        # The in-graph hook refreshes them before Indexer scoring.
-        seq_lens = forward_batch.seq_lens[:bs].to(
-            device=self.req_to_token.device, dtype=torch.int32
+        num_rows = metadata.seq_lens.numel()
+        metadata.extend_lens_cpu = [num_rows // batch_size] * batch_size
+        metadata.graph_chunk_size = _paged_mqa_rows_per_chunk(
+            num_rows=num_rows,
+            page_table=metadata.block_tables,
+            page_size=self.page_size,
         )
-        if chunk_size >= bs:
-            metadata.paged_mqa_schedule_metadata = (
-                self._build_dsa_paged_mqa_schedule_metadata(seq_lens)
-            )
-        else:
-            key = (
-                bs,
-                chunk_size,
-                self.page_size,
-                self.indexer_n_heads,
-                self.indexer_q_dtype,
-            )
-            cache = metadata.paged_mqa_schedule_chunk_metadata
-            cache[key] = [
-                (
-                    start,
-                    min(start + chunk_size, bs),
-                    self._build_dsa_paged_mqa_schedule_metadata(
-                        seq_lens[start : start + chunk_size]
-                    ),
-                )
-                for start in range(0, bs, chunk_size)
-            ]
+        metadata.graph_schedule_chunks = metadata.prepare_paged_mqa_schedule(
+            num_rows=num_rows,
+            rows_per_chunk=metadata.graph_chunk_size,
+            page_size=self.page_size,
+            head_num=self.indexer_n_heads,
+            q_dtype=self.indexer_q_dtype,
+            seq_lens=torch.ones_like(metadata.seq_lens),
+        )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         if forward_batch.forward_mode.is_idle():
             return
         super().init_forward_metadata_in_graph(forward_batch)
+        self.refresh_dsa_graph_metadata()
+
+    def refresh_dsa_graph_metadata(self) -> None:
+        # Capture must recreate these tensors after the per-query lengths are filled.
         metadata = self.forward_metadata
-        # Record these operations during capture instead of reusing warmup tensors.
+        metadata.sparse_context_lens = None
         metadata.scored_context_lens = None
         metadata.indexer_positions = None
         metadata.slot_mapping = None
+        # A seeded draft still writes KV, but never runs the paged indexer.
+        if metadata.graph_chunk_size is None:
+            return
         seq_lens = metadata.seq_lens
-        # Record schedule generation after sequence lengths are updated, keeping
-        # the persistent buffers consumed by Indexer scoring at fixed addresses.
-        if metadata.graph_chunk_size >= forward_batch.batch_size:
+        # The captured indexer reads schedules at fixed addresses.
+        if metadata.graph_schedule_chunks is None:
             metadata.paged_mqa_schedule_metadata.copy_(
                 self._build_dsa_paged_mqa_schedule_metadata(seq_lens)
             )
         else:
-            key = (
-                forward_batch.batch_size,
-                metadata.graph_chunk_size,
-                self.page_size,
-                self.indexer_n_heads,
-                self.indexer_q_dtype,
-            )
-            for start, end, schedule in metadata.paged_mqa_schedule_chunk_metadata[key]:
+            for start, end, schedule in metadata.graph_schedule_chunks:
                 schedule.copy_(
                     self._build_dsa_paged_mqa_schedule_metadata(seq_lens[start:end])
                 )
 
+    def _forward_with_dp_padding(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        num_tokens: int,
+        save_kv_cache: bool,
+        **kwargs,
+    ) -> torch.Tensor:
+        assert k is not None
+        # Trim queries and topk_indices together using the indexer's KV rows.
+        return self._forward_sparse(
+            q, k, v, layer, forward_batch, save_kv_cache, **kwargs
+        )
+
     def _forward_sparse(
-        self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs
-    ):
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor | None,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        **kwargs,
+    ) -> torch.Tensor:
         validate_attention(layer=layer, sinks=kwargs.get("sinks"))
         topk_indices = kwargs.get("topk_indices")
 
@@ -533,13 +607,19 @@ class MLUDSABackend(MLUMLABackend):
         k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
         v = None
         output_token_count = q.shape[0]
-        active_token_count = output_token_count
-        out_buffer = None
-        if is_prefill:
-            active_token_count = metadata.query_len_sum
+        active_token_count = metadata.get_active_token_count(
+            output_token_count, is_prefill=is_prefill
+        )
+        if active_token_count == 0:
+            return q.new_zeros(
+                (output_token_count, layer.tp_q_head_num * layer.v_head_dim)
+            )
+        if is_prefill or active_token_count < output_token_count:
             q = q[:active_token_count]
             k = k[:active_token_count]
             topk_indices = topk_indices[:active_token_count]
+        out_buffer = None
+        if is_prefill:
             # Write directly into the active rows of the BCG output buffer.
             attn_out = getattr(forward_batch, "_attn_output", None)
             heads, head_dim = layer.tp_q_head_num, layer.v_head_dim
@@ -613,11 +693,7 @@ class MLUDSABackend(MLUMLABackend):
         if active_token_count == output_token_count:
             return out
 
-        padded_out = out.new_zeros(
-            (output_token_count, layer.tp_q_head_num * layer.v_head_dim)
-        )
-        padded_out[:active_token_count].copy_(out)
-        return padded_out
+        return pad_with_zero_rows(out, output_token_count)
 
     # HybridLinearAttnBackend calls these entry points directly.
     forward_decode = _forward_sparse
