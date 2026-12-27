@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for LingBot-VLA-2.0 6B Blackwell SM100 fused Triton kernels & graphs."""
 
 from __future__ import annotations
 
@@ -120,19 +119,15 @@ def test_add_adaptive_rmsnorm_matches_eager() -> None:
     g1d = torch.randn((768,), device="cuda", dtype=torch.bfloat16)
     b1d = torch.randn((768,), device="cuda", dtype=torch.bfloat16)
 
-    eager = lingbot_vla_rmsnorm(
-        res + delta, w, 1e-6, g1d[None].expand(2, -1), b1d[None].expand(2, -1)
-    )
-    sum_out, norm_out = lingbot_vla_add_adaptive_rmsnorm(res, delta, w, g1d, b1d)
-    assert torch.equal(sum_out, res + delta)
-    assert _rms(norm_out, eager) < 2e-3
-
-    # Also test delta=None mode
-    eager_nodelta = lingbot_vla_rmsnorm(
-        res, w, 1e-6, g1d[None].expand(2, -1), b1d[None].expand(2, -1)
-    )
-    _, norm_nd = lingbot_vla_add_adaptive_rmsnorm(res, None, w, g1d, b1d)
-    assert _rms(norm_nd, eager_nodelta) < 2e-3
+    gamma = g1d.expand(res.shape[0], -1)
+    beta = b1d.expand(res.shape[0], -1)
+    for update, expected in ((delta, res + delta), (None, res)):
+        eager = lingbot_vla_rmsnorm(expected, w, 1e-6, gamma, beta)
+        sum_out, norm_out = lingbot_vla_add_adaptive_rmsnorm(res, update, w, g1d, b1d)
+        if update is None:
+            assert sum_out is res
+        torch.testing.assert_close(sum_out, expected, atol=0, rtol=0)
+        assert _rms(norm_out, eager) < 2e-3
 
 
 @pytest.mark.parametrize("batch", [1, 2])
@@ -216,29 +211,23 @@ def test_router_topk4_and_routed_experts_sm100_bit_exact(tokens: int) -> None:
         )
         + shared
     )
+    expert_inputs = (x, w_fast, ch_fast, w_gate, w_up, w_down)
     fast_moe = lingbot_vla_routed_experts_sm100(
-        x, w_fast, ch_fast, w_gate, w_up, w_down, shared_out=shared, residual=res
+        *expert_inputs, shared_out=shared, residual=res
     )
     assert torch.equal(ref_moe, fast_moe)
-
-    # Also test fused next-layer AdaptiveNorm epilogue
     nw = torch.randn((width,), device="cuda", dtype=torch.bfloat16)
     ng = torch.randn((width,), device="cuda", dtype=torch.bfloat16)
     nb = torch.randn((width,), device="cuda", dtype=torch.bfloat16)
     out_h, out_n = lingbot_vla_routed_experts_sm100(
-        x,
-        w_fast,
-        ch_fast,
-        w_gate,
-        w_up,
-        w_down,
+        *expert_inputs,
         shared_out=shared,
         residual=res,
         next_norm_weight=nw,
         next_gamma=ng,
         next_beta=nb,
     )
-    _, ref_n = lingbot_vla_add_adaptive_rmsnorm(out_h, None, nw, ng, nb)
+    _, ref_n = lingbot_vla_add_adaptive_rmsnorm(ref_moe, None, nw, ng, nb)
     assert torch.equal(out_h, ref_moe)
     assert torch.equal(out_n, ref_n)
 
