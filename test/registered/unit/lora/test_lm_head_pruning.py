@@ -23,6 +23,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.lora.backend.lmhead_mixing import LoRABackendLmHeadMixing
+from sglang.srt.lora.backend.torch_backend import TorchNativeLoRABackend
 from sglang.srt.lora.utils import get_lm_head_pruned_lens
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -160,6 +161,150 @@ class TestLMHeadPruning(CustomTestCase):
                 rows = project.call_args.args[0]
                 actual_lens = torch.bincount(rows[:, 0].long(), minlength=2).tolist()
                 self.assertEqual(get_lm_head_pruned_lens(batch), actual_lens)
+
+
+class TestTorchNativeLMHeadPruning(CustomTestCase):
+    def test_pruned_and_chunked_logits_use_each_rows_adapter(self):
+        """Pruned lm_head rows must use their request's adapter, not prefill row routing."""
+
+        def pageable(factory):
+            def allocate(*args, **kwargs):
+                kwargs.pop("pin_memory", None)
+                return factory(*args, **kwargs)
+
+            return allocate
+
+        # Isolate the host allocator only; routing, pruning, and GEMMs remain real.
+        # CPU-only runners cannot allocate accelerator-pinned memory.
+        with (
+            patch.object(torch.Tensor, "pin_memory", lambda tensor: tensor),
+            patch.object(torch, "tensor", pageable(torch.tensor)),
+            patch.object(torch, "zeros", pageable(torch.zeros)),
+            torch.no_grad(),
+        ):
+            self._check_pruned_logits()
+
+    def _check_pruned_logits(self):
+        lengths = [4, 2, 5, 6, 3]
+        adapters = [1, 1, 0, 2, 1]
+        ranks = [0, 2, 1]
+        scalings = [0.0, 0.5, 2.0]
+        seq_lens = torch.tensor(lengths, dtype=torch.int32)
+        backend = TorchNativeLoRABackend(max_device_loras=3, device=torch.device("cpu"))
+        generator = torch.Generator().manual_seed(7)
+        hidden = torch.randn(sum(lengths), 4, generator=generator)
+        a = torch.randn(3, 2, 4, generator=generator)
+        b = torch.randn(3, 6, 2, generator=generator)
+        weight = torch.randn(6, 4, generator=generator)
+        offsets = torch.tensor([0, 6], dtype=torch.int32)
+
+        def project(rows, info=None):
+            low_rank = backend.run_lora_a_sgemm(rows, a, pruned_batch_info=info)
+            return backend.run_lora_b_sgemm(
+                low_rank,
+                b,
+                offsets,
+                base_output=rows @ weight.T,
+                pruned_batch_info=info,
+            )
+
+        def reference(rows, slot):
+            logits = rows @ weight.T
+            rank = ranks[slot]
+            if rank:
+                logits += (rows @ a[slot, :rank].T @ b[slot, :, :rank].T) * scalings[
+                    slot
+                ]
+            return logits
+
+        def forward_batch(mode, starts=None):
+            tokens = sum(lengths) if mode == ForwardMode.EXTEND else len(lengths)
+            return ForwardBatch(
+                forward_mode=mode,
+                batch_size=len(lengths),
+                input_ids=torch.arange(tokens),
+                req_pool_indices=torch.arange(len(lengths)),
+                seq_lens=seq_lens,
+                out_cache_loc=torch.arange(tokens),
+                seq_lens_sum=sum(lengths),
+                return_logprob=starts is not None,
+                extend_seq_lens=seq_lens,
+                extend_seq_lens_cpu=lengths,
+                extend_logprob_start_lens_cpu=starts,
+            )
+
+        for return_logprob, chunk_size in ((False, 0), (True, 0), (True, 3)):
+            with (
+                self.subTest(return_logprob=return_logprob, chunk_size=chunk_size),
+                envs.SGLANG_LOGPROB_CHUNK_SIZE.override(chunk_size),
+            ):
+                starts = [0, 1, 5, 3, 2] if return_logprob else None
+                batch = forward_batch(ForwardMode.EXTEND, starts)
+                backend.prepare_lora_batch(
+                    batch, adapters, ranks, scalings, use_cuda_graph=False
+                )
+                full_info = backend.batch_info
+                full_lengths = full_info.seg_lens_cpu.clone()
+                full_adapters = full_info.weight_indices_cpu.clone()
+                metadata = LogitsMetadata(
+                    forward_mode=ForwardMode.EXTEND,
+                    extend_return_logprob=return_logprob,
+                    extend_seq_lens=seq_lens,
+                    extend_seq_lens_cpu=lengths,
+                    extend_logprob_start_lens_cpu=starts,
+                )
+                pruned = LogitsProcessor._get_pruned_states(
+                    None, hidden, None, None, metadata
+                )[0]
+                expected_rows = []
+                expected_logits = []
+                row_start = 0
+                for i, (length, slot) in enumerate(zip(lengths, adapters)):
+                    start = (
+                        min(starts[i], length - 1) if starts is not None else length - 1
+                    )
+                    rows = hidden[row_start + start : row_start + length]
+                    row_start += length
+                    expected_rows.append(rows)
+                    expected_logits.append(reference(rows, slot))
+                torch.testing.assert_close(pruned, torch.cat(expected_rows))
+                expected = torch.cat(expected_logits)
+
+                torch.testing.assert_close(
+                    project(pruned, backend.lm_head_batch_info), expected
+                )
+                if chunk_size:
+                    chunks = pruned.split(chunk_size)
+                    passes = backend.lm_head_pass_batch_infos
+                    self.assertEqual(len(passes), len(chunks))
+                    torch.testing.assert_close(
+                        torch.cat(
+                            [project(rows, info) for rows, info in zip(chunks, passes)]
+                        ),
+                        expected,
+                    )
+                else:
+                    self.assertIsNone(backend.lm_head_pass_batch_infos)
+                self.assertIs(backend.batch_info, full_info)
+                torch.testing.assert_close(full_info.seg_lens_cpu, full_lengths)
+                torch.testing.assert_close(full_info.weight_indices_cpu, full_adapters)
+
+        backend.prepare_lora_batch(
+            forward_batch(ForwardMode.DECODE),
+            adapters,
+            ranks,
+            scalings,
+            use_cuda_graph=False,
+        )
+        self.assertIsNone(backend.lm_head_batch_info)
+        self.assertIsNone(backend.lm_head_pass_batch_infos)
+        decode_rows = hidden[: len(adapters)]
+        torch.testing.assert_close(
+            project(decode_rows),
+            torch.cat(
+                [reference(row[None], slot) for row, slot in zip(decode_rows, adapters)]
+            ),
+        )
 
 
 if __name__ == "__main__":
