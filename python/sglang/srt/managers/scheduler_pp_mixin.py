@@ -1423,6 +1423,7 @@ class SchedulerPPMixin:
             ready_event.record(self.device_module.current_stream())
         staged = self.pp_copy_engine.send(tensors, ready_event=ready_event)
         if staged is None:
+            self._pp_copy_engine_proxy_staged = None
             logger.warning_once(
                 "A PP proxy exceeds a copy-engine staging slot; sending it over NCCL."
             )
