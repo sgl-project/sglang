@@ -133,6 +133,16 @@ def export(owner_change=None):
     return owner, export_of(owner, constructed)
 
 
+def _export_payload():
+    owner = Toy()
+    constructed = load_diff.record_construction(owner)
+    load(owner)
+    storages, payload = load_diff.export(
+        spec=SPEC, model=owner, constructed=constructed
+    )
+    return owner, storages, payload
+
+
 def reader(path="/reader/path"):
     with torch.device("meta"):
         return Toy(path)
@@ -150,6 +160,14 @@ def install(model, manifest, storages):
         skeleton=model,
         manifest=snapshot(storages, payload),
         storages=copies_of(storages),
+        spec=SPEC,
+    )
+
+
+def _check_manifest(storages, manifest):
+    return load_diff.check_install(
+        skeleton=reader(),
+        manifest=snapshot(storages, encode_manifest(manifest)),
         spec=SPEC,
     )
 
@@ -331,12 +349,7 @@ class TestRoundTrip(CustomTestCase):
         self.assertFalse(captured.is_meta)
 
     def test_through_the_interface(self):
-        owner = Toy()
-        constructed = load_diff.record_construction(owner)
-        load(owner)
-        storages, payload = load_diff.export(
-            spec=SPEC, model=owner, constructed=constructed
-        )
+        owner, storages, payload = _export_payload()
         self.assertIs(type(payload), bytes)
         self.assertTrue(storages and all(type(name) is str for name in storages))
         for tensor in storages.values():
@@ -363,12 +376,7 @@ class TestRoundTrip(CustomTestCase):
             load_diff.export(spec=SPEC, model=owner, constructed=None)
 
     def test_install_takes_exactly_the_manifests_storages(self):
-        owner = Toy()
-        constructed = load_diff.record_construction(owner)
-        load(owner)
-        storages, payload = load_diff.export(
-            spec=SPEC, model=owner, constructed=constructed
-        )
+        owner, storages, payload = _export_payload()
         name = next(iter(storages))
         fewer = {k: v for k, v in storages.items() if k != name}
         wrong_size = dict(snapshot(storages, payload).storages)
@@ -401,12 +409,7 @@ class TestRoundTrip(CustomTestCase):
                     )
 
     def test_install_refuses_none_for_a_storage_or_its_meta(self):
-        owner = Toy()
-        constructed = load_diff.record_construction(owner)
-        load(owner)
-        storages, payload = load_diff.export(
-            spec=SPEC, model=owner, constructed=constructed
-        )
+        owner, storages, payload = _export_payload()
         name = next(iter(storages))
         good = snapshot(storages, payload)
         no_meta = SnapshotManifest(
@@ -874,22 +877,14 @@ class TestReaderGuards(CustomTestCase):
         bad_param = copy.deepcopy(out.manifest)
         bad_param.ops.append(["set", ["", [["a", "_parameters"]]], ["dict", []]])
         with self.assertRaisesRegex(SnapshotError, "not a place to write"):
-            load_diff.check_install(
-                skeleton=reader(),
-                manifest=snapshot(out.storages, encode_manifest(bad_param)),
-                spec=SPEC,
-            )
+            _check_manifest(out.storages, bad_param)
         # 2. Dangling ref target must be rejected during check_install
         bad_ref = copy.deepcopy(out.manifest)
         bad_ref.ops.append(
             ["set", ["", [["a", "alias"]]], ["ref", ["", [["a", "nonexistent_attr"]]]]]
         )
         with self.assertRaisesRegex(SnapshotError, "does not exist"):
-            load_diff.check_install(
-                skeleton=reader(),
-                manifest=snapshot(out.storages, encode_manifest(bad_ref)),
-                spec=SPEC,
-            )
+            _check_manifest(out.storages, bad_ref)
 
     def test_preflight_checks_references_nested_in_container_values(self):
         _, out = export()
@@ -902,11 +897,7 @@ class TestReaderGuards(CustomTestCase):
                 value = ["ddict", "list", [["nested", ["tuple", [target]]]]]
                 manifest.ops.append(["set", ["", [["a", "extra"]]], value])
                 with self.assertRaisesRegex(SnapshotError, reason):
-                    load_diff.check_install(
-                        skeleton=reader(),
-                        manifest=snapshot(out.storages, encode_manifest(manifest)),
-                        spec=SPEC,
-                    )
+                    _check_manifest(out.storages, manifest)
 
     def test_scratch_overlap_tuple_key_pointer_and_pointer_table_refused(self):
         class WithScratch(nn.Module):

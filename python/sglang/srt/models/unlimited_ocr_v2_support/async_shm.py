@@ -63,6 +63,7 @@ class AsyncShmMaterializer:
         *,
         max_recv_per_poll: int,
         discard: Callable[[object], None],
+        max_bytes: int,
         max_items: int = _MAX_ITEMS,
         workers: int = _WORKERS,
     ) -> None:
@@ -71,14 +72,7 @@ class AsyncShmMaterializer:
             "max_recv_per_poll", max_recv_per_poll
         )
         self.max_items = _validate_positive("max_items", max_items)
-        self.max_bytes = (
-            _validate_positive(
-                "SGLANG_UOCR_ASYNC_SHM_MAX_MB",
-                envs.SGLANG_UOCR_ASYNC_SHM_MAX_MB.get(),
-            )
-            * 1024
-            * 1024
-        )
+        self.max_bytes = _validate_positive("max_bytes", max_bytes)
         if self.max_recv_per_poll > self.max_items:
             raise ValueError("max_recv_per_poll must not exceed max_items")
         workers = _validate_positive("workers", workers)
@@ -262,8 +256,6 @@ def create_async_shm_materializer(
     A negative ``max_recv_per_poll`` (unbounded scheduler polls) receives
     ``_RECV_BATCH`` values per poll instead; other models keep their polls.
     """
-    if not envs.SGLANG_ENABLE_UOCR_ASYNC_SHM_MATERIALIZATION.get():
-        return None
     recv_batch = _RECV_BATCH if max_recv_per_poll < 0 else max_recv_per_poll
     if (
         not is_unlimited_ocr
@@ -279,10 +271,16 @@ def create_async_shm_materializer(
         or rust_server
     ):
         return None
+    megabytes = envs.SGLANG_UOCR_ASYNC_SHM_MAX_MB.get()
+    if megabytes == 0:
+        return None
+    if megabytes < 0:
+        raise ValueError("SGLANG_UOCR_ASYNC_SHM_MAX_MB must be nonnegative")
     from sglang.srt.managers.mm_utils import discard_shm_features
 
     return AsyncShmMaterializer(
         max_recv_per_poll=recv_batch,
+        max_bytes=megabytes * 1024 * 1024,
         discard=discard_shm_features,
     )
 
