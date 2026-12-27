@@ -180,6 +180,18 @@ repos:
         language: system
         files: ^(python/sglang/(srt|kernels)/.*\.py|scripts/lint/check_srt_utils_imports\.py)$
         pass_filenames: false
+      - id: check-multimodal-gen-srt-imports
+        name: reject new internal sglang.srt imports in multimodal_gen
+        entry: python3 scripts/lint/check_multimodal_gen_srt_imports.py
+        language: system
+        files: ^(python/sglang/multimodal_gen/.*\.py|scripts/lint/check_multimodal_gen_srt_imports\.py)$
+        pass_filenames: false
+      - id: check-environ-conventions
+        name: enforce Envs conventions and reject new raw SGLANG_/SGL_ reads in srt
+        entry: python3 scripts/lint/check_environ_conventions.py
+        language: system
+        files: ^(python/sglang/srt/.*\.py|scripts/lint/check_environ_conventions\.py)$
+        pass_filenames: false
       - id: rustfmt-sgl-router
         name: rustfmt sgl-router
         entry: bash -c 'cd sgl-router && cargo fmt --all -- --check'
