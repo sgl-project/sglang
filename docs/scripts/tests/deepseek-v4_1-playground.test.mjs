@@ -4,15 +4,15 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const root = new URL("../../", import.meta.url);
-const configSource = readFileSync(
-  new URL("src/snippets/configs/deepseek-ai/deepseek-v4_1.jsx", root),
-  "utf8",
-);
-const configLiteral = configSource
-  .slice(configSource.indexOf("export const config =") + "export const config =".length)
-  .trim()
-  .replace(/;\s*$/, "");
-const config = new Function(`return (${configLiteral});`)();
+const loadConfig = (name) => {
+  const source = readFileSync(new URL(`src/snippets/configs/deepseek-ai/${name}.jsx`, root), "utf8");
+  const literal = source
+    .slice(source.indexOf("export const config =") + "export const config =".length)
+    .trim()
+    .replace(/;\s*$/, "");
+  return new Function(`return (${literal});`)();
+};
+const config = loadConfig("deepseek-v4_1");
 
 const playgroundSource = readFileSync(
   new URL("src/snippets/_playground.jsx", root),
@@ -125,13 +125,18 @@ for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
   });
 }
 
-for (const [hw, quant] of [["a3", "w4a8"], ["a5", "fp4"]]) {
-  test(`Flash-1214 ${hw} derives the verify window after changing DSpark block size`, () => {
-    const sel = { ...selection, hw, quant, variant: "flash-1214" };
-    const recipe = config.cells.find(({ match }) =>
-      Object.entries(sel).every(([key, value]) => value === match[key]),
-    );
-    const fc = config.playgroundFeatures.flagSelects.filter(({ id }) => id === "dsparkBlockSize");
+const v4Config = loadConfig("deepseek-v4");
+for (const [cfg, select, variant, hw] of [
+  [config, "dsparkBlockSize", "flash-1214", "a3"],
+  [config, "dsparkBlockSize", "flash-1214", "a5"],
+  [v4Config, "dsparkDraftTokens", "flash-official", "a3"],
+  [v4Config, "dsparkDraftTokens", "pro-official", "a3"],
+  [v4Config, "dsparkDraftTokens", "flash-official", "a5"],
+]) {
+  test(`${variant} ${hw} derives the verify window after changing DSpark block size`, () => {
+    const recipe = cfg.cells.find(({ match }) => match.hw === hw && match.variant === variant);
+    const sel = recipe.match;
+    const fc = cfg.playgroundFeatures.flagSelects.filter(({ id }) => id === select);
     const h = {
       dpAttnOnIn: () => true,
       evaluateChip: () => ({ disabled: false }),
@@ -141,7 +146,7 @@ for (const [hw, quant] of [["a3", "w4a8"], ["a5", "fp4"]]) {
     };
     for (const size of ["2", "auto"]) {
       const { flags } = applyFlagSelect({
-        flags: recipe.flags, env: recipe.env, value: { dsparkBlockSize: size }, fc,
+        flags: recipe.flags, env: recipe.env, value: { [select]: size }, fc,
         sel: { ...sel, specAlgorithm: "DSPARK" }, h,
       });
       assert.ok(flags.includes("--speculative-algorithm DSPARK"));
