@@ -619,7 +619,7 @@ impl ModelFiles {
 
     /// Fail if the model may ship `file` but it cannot be downloaded,
     /// which the readers below only warn about and report as absent.
-    pub(super) fn ensure_downloaded(&self, file: &str) -> Result<()> {
+    fn ensure_downloaded(&self, file: &str) -> Result<()> {
         if self.local_dir.is_none()
             && self
                 .repo_files

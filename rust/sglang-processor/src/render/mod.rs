@@ -943,6 +943,7 @@ impl ChatFormatter {
             Some("deepseek-v4") => matches!(self, Self::DeepSeekV4(Some(_))),
             Some("deepseek-v41") => matches!(self, Self::DeepSeekV41(Some(_))),
             Some("kimi_k3") => is_kimi_k3,
+            Some("minimax-m3") => matches!(self, Self::MiniMaxM3 { .. }),
             Some(
                 "deepseek-r1" | "deepseek-v3" | "glm45" | "qwen3" | "qwen3-thinking" | "step3"
                 | "step3p5",
@@ -958,6 +959,7 @@ impl ChatFormatter {
             Some("deepseekv4") => matches!(self, Self::DeepSeekV4(Some(_))),
             Some("deepseekv41") => matches!(self, Self::DeepSeekV41(Some(_))),
             Some("kimi_k3") => is_kimi_k3,
+            Some("minimax-m3") => matches!(self, Self::MiniMaxM3 { .. }),
             Some(
                 "qwen25" | "qwen3_coder" | "deepseekv3" | "deepseekv31" | "glm45" | "glm47"
                 | "hermes" | "llama3" | "mistral" | "pythonic" | "step3" | "step3p5" | "minimax-m2",
@@ -1884,6 +1886,10 @@ mod tests {
             ),
             (ChatForwardingScope::AllText, false, true)
         );
+        assert!(m3.compatible_with_parsers(Some("minimax-m3"), Some("minimax-m3"), true));
+        assert!(m31.compatible_with_parsers(Some("minimax-m3"), Some("minimax-m3"), true));
+        assert!(!jinja.compatible_with_parsers(Some("minimax-m3"), None, true));
+        assert!(!jinja.compatible_with_parsers(None, Some("minimax-m3"), true));
 
         assert_eq!(
             ChatFormatter::KimiK3.forwarding_scope(),

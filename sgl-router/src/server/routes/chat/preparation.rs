@@ -356,9 +356,7 @@ impl Preprocessor {
             .map_err(|_| "engine_settings_differ")
             .and_then(|s| s.ok_or("engine_settings_unknown"));
         let scope = self.forwarding_scope(&model, settings);
-        let mistral_common = settings
-            .ok()
-            .is_some_and(|s| s.supports_mistral_common_thinking);
+        let mistral_common = settings.is_ok_and(|s| s.supports_mistral_common_thinking);
         let mut lowered_fallback = false;
         let render = |request: &Value| match self.tokenizers.chat_tokens_outcome(
             &model.0,
@@ -1471,7 +1469,8 @@ fn can_forward_chat_tokens(value: &Value) -> bool {
     {
         return false;
     }
-    // Request controls whose rendering has not been verified against the engine.
+    // Request controls whose rendering has not been verified against the engine,
+    // or that workers explicitly forbid combining with `input_ids`.
     for key in [
         "chat_template",
         "chat_template_kwargs",
@@ -1480,6 +1479,7 @@ fn can_forward_chat_tokens(value: &Value) -> bool {
         "response_format",
         "task",
         "thinking",
+        "web_search_options",
     ] {
         if value.get(key).is_some_and(|v| !v.is_null()) {
             return false;
@@ -1513,6 +1513,7 @@ fn input_ids_forwarding(
     }
     let eligible = request_value.is_some_and(|v| {
         v.get("messages").is_some_and(|m| m.is_array())
+            && v.get("web_search_options").is_none_or(Value::is_null)
             && match scope {
                 ForwardingScope::AllText => {
                     !has_caller_input_ids(v) && !request_has_reasoning_alias_or_thinking_parts(v)
@@ -2573,6 +2574,8 @@ mod tests {
         let text_parts =
             json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]});
         let caller_ids = json!({"messages":[{"role":"user","content":"hi"}], "input_ids":[7]});
+        let web_search =
+            json!({"messages":[{"role":"user","content":"hi"}], "web_search_options":{}});
         let history = |assistant: Value| json!({"messages":[{"role":"user","content":"hi"}, assistant, {"role":"user","content":"next"}]});
         let reasoning_content =
             history(json!({"role":"assistant","content":"a","reasoning_content":"r"}));
@@ -2601,6 +2604,8 @@ mod tests {
             (all, Some(&text_parts), Some(true), Forwarded),
             (all, Some(&image), None, IneligibleMultimodal),
             (all, Some(&caller_ids), Some(false), Ineligible),
+            (all, Some(&web_search), Some(true), Ineligible),
+            (guarded, Some(&web_search), Some(true), Ineligible),
             (all, Some(&reasoning_content), Some(true), Forwarded),
             (all, Some(&reasoning_alias), Some(true), Ineligible),
             (all, Some(&thinking_part), Some(true), Ineligible),

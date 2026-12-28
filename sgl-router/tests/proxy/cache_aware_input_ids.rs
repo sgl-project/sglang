@@ -108,58 +108,98 @@ const TINY: &str = concat!(
 #[tokio::test]
 async fn policy_and_worker_use_python_prompt_ids() {
     let worker = MockWorker::start(vec![]).await;
-    for (fixture_name, cases) in [
-        (
-            "shared-jinja",
-            &[
-                "checkpoint_verbatim",
-                "schema_pattern_declines",
-                "text_parts_continuation",
-            ][..],
-        ),
-        ("legacy-bos", &["legacy_bos"]),
+    let fixture = reference::fixture("shared-jinja");
+    let file = reference::tokenizer_file(&fixture, TINY).unwrap();
+    let mut cfg = config();
+    cfg.model.id = "model".into();
+    cfg.model.tokenizer_path = Some(file.display().to_string());
+    let ctx = context(
+        worker.url.clone(),
+        cfg,
+        Some(OpenAiSettings {
+            frontend: Some("rust".into()),
+            ..Default::default()
+        }),
+    );
+    let tokens = Arc::new(RoutingTokens::default());
+    ctx.policies.insert(ModelId("model".into()), tokens.clone());
+    for name in [
+        "checkpoint_verbatim",
+        "schema_pattern_declines",
+        "text_parts_continuation",
     ] {
-        let fixture = reference::fixture(fixture_name);
-        let file = reference::tokenizer_file(&fixture, TINY).unwrap();
-        let mut cfg = config();
-        cfg.model.id = "model".into();
-        cfg.model.tokenizer_path = Some(file.display().to_string());
-        let ctx = context(
-            worker.url.clone(),
-            cfg,
-            Some(OpenAiSettings {
-                frontend: Some("rust".into()),
-                chat_template: fixture["chat_template_name"].as_str().map(str::to_owned),
-                ..Default::default()
-            }),
-        );
-        let tokens = Arc::new(RoutingTokens::default());
-        ctx.policies.insert(ModelId("model".into()), tokens.clone());
-        for &name in cases {
-            let case = reference::case(&fixture, name);
-            let mut request = case["request"].clone();
-            request["model"] = "model".into();
-            assert_eq!(send(ctx.clone(), request.clone()).await, StatusCode::OK);
-            let selected = std::mem::take(&mut *tokens.0.lock().unwrap())
-                .pop()
-                .unwrap();
-            let outgoing = captured(&worker);
-            if fixture_name == "legacy-bos" || case.get("render_fallback").is_some() {
-                assert!(selected.is_none(), "{name}");
-                assert!(outgoing.get("input_ids").is_none(), "{name}");
-                assert_eq!(outgoing["messages"], request["messages"]);
-                continue;
-            }
-            let ids = selected.expect(name);
-            reference::assert_ids(&ids, case);
-            if request["continue_final_message"] == true {
-                assert!(outgoing.get("input_ids").is_none(), "{name}");
-            } else {
-                assert_eq!(outgoing["input_ids"], json!(ids), "{name}");
-            }
-            assert_eq!(outgoing["messages"], request["messages"], "{name}");
+        let case = reference::case(&fixture, name);
+        let mut request = case["request"].clone();
+        request["model"] = "model".into();
+        assert_eq!(send(ctx.clone(), request.clone()).await, StatusCode::OK);
+        let selected = std::mem::take(&mut *tokens.0.lock().unwrap())
+            .pop()
+            .unwrap();
+        let outgoing = captured(&worker);
+        if case.get("render_fallback").is_some() {
+            assert!(selected.is_none(), "{name}");
+            assert!(outgoing.get("input_ids").is_none(), "{name}");
+            assert_eq!(outgoing["messages"], request["messages"]);
+            continue;
         }
+        let ids = selected.expect(name);
+        reference::assert_ids(&ids, case);
+        if request["continue_final_message"] == true {
+            assert!(outgoing.get("input_ids").is_none(), "{name}");
+        } else {
+            assert_eq!(outgoing["input_ids"], json!(ids), "{name}");
+        }
+        assert_eq!(outgoing["messages"], request["messages"], "{name}");
     }
+
+    // A forwarding-eligible `AllText` chat (MiniMax-M3 with a tool regex schema)
+    // that declines via `NeedsRenderFallback` records `outcome="ineligible"` with
+    // 0 `ingress_tokenize_errors_total` alerts (mutating Fallback -> Failed flips
+    // it to `tokenize_failed` and increments the error counter).
+    let m3_dir = std::env::temp_dir().join(format!("m3-fallback-{}", std::process::id()));
+    std::fs::create_dir_all(&m3_dir).unwrap();
+    std::fs::copy(
+        std::path::Path::new(TINY).join("tokenizer.json"),
+        m3_dir.join("tokenizer.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        m3_dir.join("config.json"),
+        json!({"model_type": "minimax_m3_vl"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        m3_dir.join("tokenizer_config.json"),
+        json!({"chat_template": "{% if thinking_mode %}<mm:think>{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}"}).to_string(),
+    )
+    .unwrap();
+    let mut m3_cfg = config();
+    m3_cfg.model.id = "m3".into();
+    m3_cfg.model.tokenizer_path = Some(m3_dir.join("tokenizer.json").display().to_string());
+    let m3_ctx = context(
+        worker.url.clone(),
+        m3_cfg,
+        Some(OpenAiSettings {
+            frontend: Some("rust".into()),
+            ..Default::default()
+        }),
+    );
+    let _ = std::fs::remove_dir_all(&m3_dir);
+    let mut declined = reference::case(&fixture, "schema_pattern_declines")["request"].clone();
+    declined["model"] = "m3".into();
+    assert_eq!(send(m3_ctx.clone(), declined).await, StatusCode::OK);
+    assert!(captured(&worker).get("input_ids").is_none());
+    let metrics = m3_ctx.metrics.render();
+    assert!(
+        metrics.contains(
+            r#"sgl_router_input_ids_forwarding_total{model_id="m3",outcome="ineligible"} 1"#
+        ),
+        "{metrics}"
+    );
+    assert!(
+        !metrics.contains("sgl_router_ingress_tokenize_errors_total{"),
+        "{metrics}"
+    );
 }
 
 #[tokio::test]

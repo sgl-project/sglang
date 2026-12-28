@@ -38,7 +38,7 @@ pub(crate) enum ChatTokenOutcome {
 }
 
 impl ChatTokenOutcome {
-    pub(crate) fn into_tokens(self) -> Option<prompt::RequestTokens> {
+    fn into_tokens(self) -> Option<prompt::RequestTokens> {
         match self {
             Self::Encoded(tokens) => Some(tokens),
             Self::Fallback | Self::Failed => None,
@@ -232,7 +232,14 @@ impl TokenizerRegistry {
                 pieces: TokenPieces::from_tokenizer_json(&json),
             }));
         }
-        let config_json = files.json("config.json").ok().flatten();
+        let config_json = match files.json("config.json") {
+            Ok(config) => config,
+            Err(e) => {
+                tracing::warn!(model = %m.id, error = %format!("{e:#}"),
+                    "failed to read config.json; chat model metadata unavailable");
+                None
+            }
+        };
         me.chat_model = ChatModel {
             model_type: config_json
                 .as_ref()
@@ -420,7 +427,7 @@ impl TokenizerRegistry {
             .map(|tokens| tokens.ids)
     }
 
-    pub(crate) fn chat_tokens(
+    fn chat_tokens(
         &self,
         model_id: &str,
         request: &serde_json::Value,

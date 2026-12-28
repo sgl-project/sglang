@@ -470,8 +470,7 @@ impl ChatFormatter {
             None
         };
         let qwen38_content_parts = qwen38 && chat_template.is_some_and(takes_content_parts);
-        let minimax_m31 =
-            minimax_m3 && !chat_template.unwrap_or_default().contains("thinking_mode");
+        let minimax_m31 = minimax_m3 && chat_template.is_some_and(|t| !t.contains("thinking_mode"));
         let (thinking, template_effort) = ThinkingTemplates::from_config_with_effort(&config);
         let unported_jinja =
             chat_template.is_some_and(super::thinking::needs_unported_jinja_normalizer);
