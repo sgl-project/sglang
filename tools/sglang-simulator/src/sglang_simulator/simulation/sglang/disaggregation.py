@@ -629,18 +629,14 @@ def install_transport_hooks():
         return original_get_kv_class(utils.TransferBackend.FAKE, class_type)
 
     def maybe_init_engine(*, gpu_id):
-        import sglang.srt.runtime_context as runtime_context
+        from sglang.srt.runtime_context import get_disagg, get_memory
 
-        if runtime_context.get_disagg().disaggregation_mode in ("prefill", "decode"):
+        memory = get_memory()
+        if get_disagg().disaggregation_mode in ("prefill", "decode") or (
+            memory.enable_hierarchical_cache
+            and memory.hicache_storage_backend == "mooncake"
+        ):
             return
-        get_memory = getattr(runtime_context, "get_memory", None)
-        if get_memory is not None:
-            memory = get_memory()
-            if (
-                memory.enable_hierarchical_cache
-                and memory.hicache_storage_backend == "mooncake"
-            ):
-                return
         return original_init(gpu_id=gpu_id)
 
     utils.get_kv_class = simulated_kv_class
