@@ -6,6 +6,7 @@ from typing import Optional
 
 from sglang_simulator.compat import (
     apply_simulator_server_args,
+    capture_dsv4_attn_backend,
     is_cpu_engine_enabled,
     validate_launch_runtime,
 )
@@ -103,8 +104,12 @@ if __name__ == "__main__":
         os.environ["SGLANG_SIMULATOR_CONFIG_PATH"] = simulation_args.sim_config_path
 
     ConfigManager.load_config()
+    target_dsv4_backend = capture_dsv4_attn_backend(raw_args)
     apply_simulator_server_args(raw_args)
-    server_args = simulation_server_args(ServerArgs.from_cli_args(raw_args))
+    server_args = ServerArgs.from_cli_args(raw_args)
+    if target_dsv4_backend is not None:
+        server_args._simulator_dsv4_attn_backend = target_dsv4_backend
+    server_args = simulation_server_args(server_args)
 
     try:
         # Use the same spawn-safe DP controller and TP workers as the Python engine.

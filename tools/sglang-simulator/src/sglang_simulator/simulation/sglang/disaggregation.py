@@ -9,6 +9,7 @@ import json
 import math
 import os
 import struct
+import sys
 import threading
 import time
 import urllib.request
@@ -397,9 +398,7 @@ class _RoomConnection:
             result.set_result(False)
         return result
 
-    def poll(self, timeout_ms: int = 0):
-        if timeout_ms > 0 and not self.socket.poll(timeout_ms):
-            return
+    def poll(self):
         while self.socket.poll(0):
             room, status = self.socket.recv_multipart()
             result = self.pending.pop(room, None)
@@ -437,7 +436,8 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             self.matched = False
             self.reply = None
             self.connection = None
-            self._polled_initial = False
+            self._recompute_future = None
+            self._recompute_error = None
             # SGLang reduces native poll results within the attention TP group
             # and aggregates PP stage status onto PP rank 0.
             parallel = get_parallel()
@@ -467,14 +467,6 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             if self.reply is None:
                 self.start_handoff()
             self.connection.poll()
-            if (
-                not self.reply.done()
-                and self.role == b"P"
-                and not self.matched
-                and not self._polled_initial
-            ):
-                self._polled_initial = True
-                self.connection.poll(1)
             if self.reply.done() and self.reply.result():
                 self.matched = True
                 self.reply = None
@@ -491,17 +483,22 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             return state
 
         def abort(self):
+            self._recompute_future = None
             if self.connection is not None and self.conclude_state != KVPoll.Failed:
                 self.connection.abort(self.room)
             super().abort()
 
         def clear(self):
+            self._recompute_future = None
             if self.conclude_state is None:
                 self.abort()
 
         def failure_exception(self):
+            detail = (
+                f" ({self._recompute_error})" if self._recompute_error is not None else ""
+            )
             raise RuntimeError(
-                f"Simulated KV handoff failed for bootstrap room {self.room.decode()}"
+                f"Simulated KV handoff failed for bootstrap room {self.room.decode()}{detail}"
             )
 
     class Sender(Handoff, fake_sender):
@@ -551,6 +548,24 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             return self.finish() if self.has_sent else super().poll()
 
     class Receiver(Handoff, fake_receiver):
+        def attach_recompute(self, future: Future) -> None:
+            if self.conclude_state is None:
+                self._recompute_future = future
+
+        def _check_recompute_failure(self):
+            fut = self._recompute_future
+            if fut is None or not fut.done():
+                return None
+            self._recompute_future = None
+            if fut.cancelled():
+                return None
+            exc = fut.exception()
+            if exc is not None and self.conclude_state is None:
+                self._recompute_error = exc
+                self.abort()
+                return KVPoll.Failed
+            return None
+
         def send_metadata(self, *args, **kwargs):
             out = super().send_metadata(*args, **kwargs)
             if (
@@ -562,13 +577,28 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             return out
 
         def poll(self):
-            if self.conclude_state is not None or not self.has_sent_metadata:
+            if self.conclude_state is not None:
+                self._recompute_future = None
+                return self.conclude_state
+            if not self.has_sent_metadata:
+                failed = self._check_recompute_failure()
+                if failed is not None:
+                    return failed
                 return super().poll()
             if not self.matched:
                 state = self.handoff()
                 if state != KVPoll.Success:
+                    if state == KVPoll.Transferring:
+                        failed = self._check_recompute_failure()
+                        if failed is not None:
+                            return failed
                     return state
-            return self.finish()
+            state = self.finish()
+            if state == KVPoll.Transferring:
+                failed = self._check_recompute_failure()
+                if failed is not None:
+                    return failed
+            return state
 
     def create_receiver(mgr, bootstrap_addr, bootstrap_room):
         address = NetworkAddress.parse(bootstrap_addr)
@@ -678,35 +708,34 @@ def install_transport_hooks():
             bootstrap_addr = kv_receiver.bootstrap_addr
 
             def _run():
-                try:
-                    addr = NetworkAddress.parse(bootstrap_addr)
-                    http_port = self._prefill_http_ports.get(bootstrap_addr)
-                    if not http_port:
-                        http_port = _query_prefill_http_port(addr.to_tcp())
-                        if http_port:
-                            self._prefill_http_ports[bootstrap_addr] = http_port
-                    if not http_port:
-                        raise RuntimeError(
-                            f"Cannot resolve simulated prefill HTTP port for {bootstrap_addr}"
-                        )
-                    url = (
-                        NetworkAddress(addr.host, http_port).to_url().rstrip("/")
-                        + "/generate"
+                addr = NetworkAddress.parse(bootstrap_addr)
+                http_port = self._prefill_http_ports.get(bootstrap_addr)
+                if not http_port:
+                    http_port = _query_prefill_http_port(addr.to_tcp())
+                    if http_port:
+                        self._prefill_http_ports[bootstrap_addr] = http_port
+                if not http_port:
+                    raise RuntimeError(
+                        f"Cannot resolve simulated prefill HTTP port for {bootstrap_addr}"
                     )
-                    req = urllib.request.Request(
-                        url,
-                        data=json.dumps(payload).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=300) as resp:
-                        if resp.status >= 400:
-                            raise RuntimeError(f"status={resp.status}")
-                        resp.read()
-                except Exception:
-                    kv_receiver.abort()
+                url = (
+                    NetworkAddress(addr.host, http_port).to_url().rstrip("/")
+                    + "/generate"
+                )
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=300) as resp:
+                    if resp.status >= 400:
+                        raise RuntimeError(f"status={resp.status}")
+                    resp.read()
 
-            self._recompute_executor.submit(_run)
+            fut = self._recompute_executor.submit(_run)
+            if hasattr(kv_receiver, "attach_recompute"):
+                kv_receiver.attach_recompute(fut)
 
     # The fake manager and KV layout are shared. Only live, paired requests
     # need endpoints that gate completion on the wall-clock link model.
@@ -742,10 +771,12 @@ def install_transport_hooks():
         maybe_init_engine
     )
     # bootstrap.py imports maybe_init_shared_mooncake_transfer_engine by value;
-    # rebind it there too so isolated (--network none) CPU runs skip real RDMA TE init.
-    from sglang.srt.distributed import bootstrap as _dist_bootstrap
-
-    if hasattr(_dist_bootstrap, "maybe_init_shared_mooncake_transfer_engine"):
+    # if it is already loaded, rebind its cached reference too so isolated CPU
+    # runs skip real RDMA TE init without forcing an eager import in unit tests.
+    _dist_bootstrap = sys.modules.get("sglang.srt.distributed.bootstrap")
+    if _dist_bootstrap is not None and hasattr(
+        _dist_bootstrap, "maybe_init_shared_mooncake_transfer_engine"
+    ):
         _dist_bootstrap.maybe_init_shared_mooncake_transfer_engine = maybe_init_engine
     if blocking:
         # Import after installing get_kv_class: this module captures the selector.

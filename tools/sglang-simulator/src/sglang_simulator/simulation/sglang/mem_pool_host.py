@@ -137,12 +137,21 @@ def _is_page_row_pool(pool) -> bool:
     return hasattr(pool, "row_bytes") and hasattr(pool, "page_bytes")
 
 
-def _dspark_swa_layer_scale(pool) -> float:
+def _dspark_swa_layer_scale(pool, device_pool=None) -> float:
     """Include packed DSpark draft SWA layers in HiCache H2D/D2H byte accounting."""
     if getattr(pool, "pool_name", None) != "swa":
         return 1.0
     base_layers = int(getattr(pool, "layer_num", 0) or 0)
-    draft_layers = StateManager.get_dspark_draft_swa_layers()
+    draft_layers = int(
+        getattr(pool, "_sim_dspark_draft_swa_layers", 0)
+        or getattr(device_pool, "_sim_dspark_draft_swa_layers", 0)
+        or getattr(
+            getattr(device_pool, "swa_kv_pool", None),
+            "_sim_dspark_draft_swa_layers",
+            0,
+        )
+        or 0
+    )
     if base_layers <= 0 or draft_layers <= 0:
         return 1.0
     return (base_layers + draft_layers) / base_layers
@@ -151,7 +160,7 @@ def _dspark_swa_layer_scale(pool) -> float:
 def get_transfer_size_per_unit(
     pool, device_pool, indices, *, layer_id=None, page_indexed: bool = False
 ) -> float:
-    scale = _dspark_swa_layer_scale(pool)
+    scale = _dspark_swa_layer_scale(pool, device_pool)
     layers = getattr(pool, "layer_num", 1) if layer_id is None else 1
     if _is_partial_page(pool, indices):
         return device_pool.get_bytes_per_token() * layers * scale

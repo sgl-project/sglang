@@ -403,3 +403,50 @@ def test_dp_step_regressor_decode_extrapolates_sublinearly():
     y_const = 0.008 + 1e-8 * X_const[:, 3]
     reg_const = DPStepRegressor(decode=True).fit(X_const, y_const, seed=42)
     assert reg_const.coef[1] == 0.0 and reg_const.coef[2] == 0.0
+
+
+def test_dp_step_regressor_legacy_two_coef_backward_compatible():
+    import pickle
+    import numpy as np
+    from sklearn.ensemble import GradientBoostingRegressor
+    from sglang_simulator.time_predictor.ml_dp import DPStepRegressor
+
+    # Construct a legacy v1 pickled DP Decode regressor (no _trend_version, 2 coefs).
+    rng = np.random.RandomState(7)
+    work = np.column_stack(
+        [
+            rng.choice([4.0, 8.0], size=40),
+            rng.choice([1.0, 2.0], size=40),
+            rng.uniform(10_000, 60_000, size=40),
+            rng.uniform(10_000, 120_000, size=40),
+        ]
+    )
+    kv_max = work[:, 2:].max(axis=0)
+    legacy_coef = np.array([2e-8, 3e-8], dtype=float)
+    base = 0.008 + 0.0005 * work[:, 1]
+    tree = GradientBoostingRegressor(
+        loss="absolute_error", n_estimators=20, max_depth=2, random_state=7
+    ).fit(work[:, :2], base)
+
+    legacy = DPStepRegressor(decode=True)
+    del legacy._trend_version
+    legacy.kv_max = kv_max
+    legacy.coef = legacy_coef
+    legacy.tree = tree
+
+    restored = pickle.loads(pickle.dumps(legacy))
+    # Include both in-range and above-kv_max samples to verify legacy clamping semantics.
+    X_eval = np.array(
+        [
+            [4.0, 1.0, 4.0 * 30_000.0, 30_000.0, 0.0, 1.0],
+            [16.0, 4.0, 16.0 * 200_000.0, 800_000.0, 0.0, 1.0],
+        ]
+    )
+    pred = restored.predict(X_eval)
+    eval_work = restored._work(X_eval)
+    expected = np.maximum(
+        tree.predict(eval_work[:, :2])
+        + np.minimum(eval_work[:, 2:], kv_max) @ legacy_coef,
+        0.0,
+    )
+    assert np.allclose(pred, expected, rtol=0.0, atol=1e-12)

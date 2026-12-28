@@ -99,6 +99,14 @@ def validate_pd_simulation_mode() -> None:
         )
 
 
+def capture_dsv4_attn_backend(target):
+    """Return the target CUDA-only DeepSeek-V4.1 attention backend before CPU neutralization."""
+    backend = _server_option(target, "dsv4_attn_backend")
+    if backend in _CUDA_ONLY_DSV4_ATTN_BACKENDS:
+        return backend
+    return None
+
+
 def _neutralize_engram_config(raw):
     """Replace CUDA-only Engram lookup modes with auto on CPU, preserving placement."""
     if raw is None:
@@ -132,8 +140,11 @@ def apply_simulator_server_args(target) -> None:
     )
     if device == "cpu" or is_cpu_engine_enabled():
         overrides.update(CPU_ATTENTION_OVERRIDES)
-        if _server_option(target, "dsv4_attn_backend") in _CUDA_ONLY_DSV4_ATTN_BACKENDS:
+        target_dsv4_backend = capture_dsv4_attn_backend(target)
+        if target_dsv4_backend is not None:
             overrides["dsv4_attn_backend"] = "flashmla"
+            if not isinstance(target, dict):
+                setattr(target, "_simulator_dsv4_attn_backend", target_dsv4_backend)
         raw_engram = _server_option(target, "engram_config")
         if raw_engram is not None:
             neut_engram = _neutralize_engram_config(raw_engram)

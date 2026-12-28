@@ -44,7 +44,10 @@ class SGLangSimulationEngine(Engine):
 
     def __init__(self, **kwargs):
         from msgspec.structs import asdict
-        from sglang_simulator.compat import apply_simulator_server_args
+        from sglang_simulator.compat import (
+            apply_simulator_server_args,
+            capture_dsv4_attn_backend,
+        )
         from sglang_simulator.simulation.manager import ConfigManager
         from sglang_simulator.simulation.sglang.parallel import simulation_server_args
 
@@ -52,5 +55,9 @@ class SGLangSimulationEngine(Engine):
 
         ConfigManager.load_config()
         fields = asdict(kwargs["server_args"]) if "server_args" in kwargs else kwargs
+        target_dsv4_backend = capture_dsv4_attn_backend(fields)
         apply_simulator_server_args(fields)
-        super().__init__(server_args=simulation_server_args(ServerArgs(**fields)))
+        server_args = ServerArgs(**fields)
+        if target_dsv4_backend is not None:
+            server_args._simulator_dsv4_attn_backend = target_dsv4_backend
+        super().__init__(server_args=simulation_server_args(server_args))

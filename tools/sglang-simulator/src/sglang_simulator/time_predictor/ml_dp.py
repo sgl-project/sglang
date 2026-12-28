@@ -6,9 +6,12 @@ import numpy as np
 class DPStepRegressor:
     """Fit a nonnegative work trend and learn the remaining step costs."""
 
+    _DECODE_TREND_VERSION = 2
+
     def __init__(self, *, decode, cuda_graph_bs=()):
         self.decode = decode
         self.cuda_graph_bs = tuple(cuda_graph_bs)
+        self._trend_version = self._DECODE_TREND_VERSION
 
     def _work(self, features):
         total, peak, attn, peak_attn, _, decode = np.asarray(features, dtype=float).T
@@ -22,8 +25,19 @@ class DPStepRegressor:
             attn = attn / total
         return np.column_stack((total, peak, attn, peak_attn))
 
+    def _is_legacy_decode_trend(self) -> bool:
+        if not self.decode:
+            return False
+        if getattr(self, "_trend_version", 1) < self._DECODE_TREND_VERSION:
+            return True
+        coef = getattr(self, "coef", None)
+        return coef is not None and len(coef) == 2
+
     def _trend_features(self, work):
         if self.decode:
+            if self._is_legacy_decode_trend():
+                # Legacy 2-coef models used clamped (attn, peak_attn) only.
+                return np.minimum(work[:, 2:], self.kv_max)
             # Sublinear batch terms (log1p(total), log1p(peak)) capture MoE/GEMM
             # scaling above the calibration batch size without exploding, while
             # unclamped peak_attn captures linear per-rank KV-read scaling.
@@ -49,6 +63,7 @@ class DPStepRegressor:
     def _fit_trend(self, work, latency):
         from scipy.optimize import least_squares
 
+        self._trend_version = self._DECODE_TREND_VERSION
         if self.decode:
             self.kv_max = work[:, 2:].max(axis=0)
         else:

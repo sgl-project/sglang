@@ -69,9 +69,95 @@ def _make_mock_model_loader(model_runner_type):
     return None
 
 
+def _dspark_draft_swa_layers(server_args, model_config) -> int:
+    if getattr(server_args, "_simulator_spec_algorithm", None) != "DSPARK":
+        return 0
+    if not getattr(server_args, "_simulator_verify_width", None):
+        return 0
+    hf_cfg = getattr(model_config, "hf_text_config", None) or getattr(
+        model_config, "hf_config", None
+    )
+    return len(getattr(hf_cfg, "dspark_target_layer_ids", ()) or ())
+
+
+def _attach_dspark_draft_swa_layers(pool, draft_layers: int) -> None:
+    if pool is None or draft_layers <= 0:
+        return
+    setattr(pool, "_sim_dspark_draft_swa_layers", draft_layers)
+    swa_pool = getattr(pool, "swa_kv_pool", None)
+    if swa_pool is not None:
+        setattr(swa_pool, "_sim_dspark_draft_swa_layers", draft_layers)
+
+
+@contextmanager
+def _dsv4_target_kv_layout_scope(server_args):
+    """Preserve deployment DeepSeek-V4.1 KV layout during pool sizing and creation.
+
+    CPU compatibility neutralizes CUDA-only ``dsv4_attn_backend`` values
+    (``flashmla_mega`` / ``trtllm``) to ``flashmla`` for worker startup, but
+    memory-pool sizing, meta-buffer allocation, and HiCache transfer accounting
+    must still use the target deployment's KV page layout.
+    """
+    target_backend = getattr(server_args, "_simulator_dsv4_attn_backend", None)
+    if target_backend not in ("flashmla_mega", "trtllm"):
+        yield
+        return
+
+    with ExitStack() as stack:
+        if target_backend == "flashmla_mega":
+            from sglang.srt.environ import envs
+            from sglang.srt.mem_cache import deepseek_v4_memory_pool
+            from sglang.srt.mem_cache.deepseek_v4_memory_pool import KVLayout
+
+            def _select_target_dsv4_kv_layout():
+                mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
+                option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
+                if mode != "v41_new":
+                    mode = "v41"
+                return (
+                    KVLayout.V41_NEW if mode == "v41_new" else KVLayout.V41
+                ), option
+
+            stack.enter_context(
+                patch.object(
+                    deepseek_v4_memory_pool,
+                    "select_dsv4_kv_layout",
+                    _select_target_dsv4_kv_layout,
+                )
+            )
+            for mod_name in (
+                "sglang.srt.mem_cache.kv_cache_configurator.configurator",
+                "sglang.srt.mem_cache.kv_cache_configurator",
+            ):
+                mod = sys.modules.get(mod_name)
+                if mod is not None and hasattr(mod, "select_dsv4_kv_layout"):
+                    stack.enter_context(
+                        patch.object(
+                            mod,
+                            "select_dsv4_kv_layout",
+                            _select_target_dsv4_kv_layout,
+                        )
+                    )
+            yield
+            return
+
+        # trtllm uses uniform FP8 pages (no V4.1 page pad). Temporarily restore
+        # the backend in runtime context so pool_sizing and DeepSeekV4TokenToKVPool
+        # select the exact uniform-FP8 path.
+        from sglang.srt.runtime_context import get_context, get_exec
+
+        ctx = get_context()
+        prev_backend = getattr(get_exec().kernel, "dsv4_attn_backend", "flashmla")
+        ctx.override("sim_dsv4_kv_layout", dsv4_attn_backend="trtllm")
+        try:
+            yield
+        finally:
+            ctx.override("sim_dsv4_kv_layout_restore", dsv4_attn_backend=prev_backend)
+
+
 @contextmanager
 def _dspark_swa_sizing_scope(server_args, model_config):
-    """Preserve DSPARK verify width during SWA pool sizing and record draft SWA layers."""
+    """Preserve DSPARK verify width during SWA pool sizing."""
     if getattr(server_args, "_simulator_spec_algorithm", None) != "DSPARK":
         yield
         return
@@ -79,13 +165,6 @@ def _dspark_swa_sizing_scope(server_args, model_config):
     if not width:
         yield
         return
-
-    hf_cfg = getattr(model_config, "hf_text_config", None) or getattr(
-        model_config, "hf_config", None
-    )
-    draft_layers = len(getattr(hf_cfg, "dspark_target_layer_ids", ()) or ())
-    if draft_layers > 0:
-        StateManager.set_dspark_draft_swa_layers(draft_layers)
 
     import importlib
     from sglang.srt.runtime_context import get_context
@@ -635,9 +714,10 @@ class C_KVCacheConfiguratorHook(BaseHook):
             limit = self._apply_token_constraints(get_schedule().max_total_tokens)
             if cap_tokens is not None:
                 limit = min(limit, cap_tokens)
-            return create_memory_pool_configurator(
-                self
-            ).calculate_pool_sizes_from_max_tokens(limit, get_schedule().page_size)
+            with _dsv4_target_kv_layout_scope(self.server_args):
+                return create_memory_pool_configurator(
+                    self
+                ).calculate_pool_sizes_from_max_tokens(limit, get_schedule().page_size)
 
         def resolve_memory_pool_config(self, pre_model_load_memory):
             # Request limits and finalization must use per-rank physical rows.
@@ -657,12 +737,21 @@ class C_KVCacheConfiguratorHook(BaseHook):
                 return replace(sizes, max_total_num_tokens=logical)
 
         def wrapped_build_kv(self, *args, **kwargs):
-            with MetaFactories(payload_only=True):
-                return original_build_kv(self, *args, **kwargs)
+            with (
+                _dsv4_target_kv_layout_scope(self.server_args),
+                MetaFactories(payload_only=True),
+            ):
+                pool = original_build_kv(self, *args, **kwargs)
+            draft_layers = _dspark_draft_swa_layers(
+                self.server_args, getattr(self, "model_config", None)
+            )
+            _attach_dspark_draft_swa_layers(pool, draft_layers)
+            return pool
 
         def configure(self, *args, **kwargs):
             with (
                 model_parallel_layout(self.server_args),
+                _dsv4_target_kv_layout_scope(self.server_args),
                 _dspark_swa_sizing_scope(self.server_args, getattr(self, "model_config", None)),
             ):
                 return wrapped_configure(self, *args, **kwargs)

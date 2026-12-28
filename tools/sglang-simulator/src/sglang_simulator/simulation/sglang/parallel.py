@@ -150,7 +150,10 @@ def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
             server_args.speculative_dspark_block_size = None
         server_args.enable_mixed_chunk = False
 
+    target_dsv4_backend = getattr(server_args, "_simulator_dsv4_attn_backend", None)
     resolved = _simulation_parallel_args(server_args)
+    if target_dsv4_backend is not None:
+        resolved._simulator_dsv4_attn_backend = target_dsv4_backend
     if distribution.enabled:
         resolved._simulator_verify_width = width
         resolved._simulator_spec_algorithm = algorithm
