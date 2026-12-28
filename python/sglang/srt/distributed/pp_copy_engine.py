@@ -144,7 +144,7 @@ def copy_engine_refusal(
     """Why the configuration keeps the PP transport on NCCL, the same on every
     rank; None when the copy engine may run if every rank can."""
     reasons = (
-        (backend == "nccl", "--pp-transport-backend nccl"),
+        (backend != "copy_engine", "--pp-transport-backend is not copy_engine"),
         (disaggregation_mode != "prefill", "not a PD prefill server"),
         (enable_memory_saver, "--enable-memory-saver"),
         (enable_pd_role_switch, "--enable-pd-role-switch"),
