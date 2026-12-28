@@ -46,7 +46,7 @@ PIPELINES_BY_MODULE = {
     "nomas_pipeline": ["NomasPipeline"],
     "pi05": ["Pi05Pipeline"],
     "praxis": ["PraxisPipeline"],
-    "qwen_image": ["QwenImagePipeline", "QwenImageEditPipeline", "QwenImageEditPlusPipeline", "QwenImageLayeredPipeline"],
+    "qwen_image": ["QwenImagePipeline", "QwenImageEditPipeline", "QwenImageEditPlusPipeline", "QwenImageTatamiPipeline", "QwenImageLayeredPipeline"],
     "qwen_image21": ["QwenImage21Pipeline"],
     "sana": ["SanaPipeline"],
     "sana_video": ["SanaVideoPipeline"],

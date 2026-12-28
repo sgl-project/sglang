@@ -176,7 +176,9 @@ def _sample_to_uint8_frames(sample: Any) -> list[Any]:
         # sample is raw tensor
         if sample.dim() == 3:
             sample = sample.unsqueeze(1)
-        sample = (sample * 255).clamp(0, 255).to(torch.uint8)
+        # a pipeline that quantizes its own output (16-bit maps) hands over integers
+        if sample.is_floating_point():
+            sample = (sample * 255).clamp(0, 255).to(torch.uint8)
         videos = sample.permute(1, 2, 3, 0).contiguous()
         if videos.device.type == "cuda":
             try:
@@ -355,6 +357,10 @@ def _encode_image_frame(
     ext = os.path.splitext(path)[1].lower()
     if ext == ".png":
         return encode_png(frame, output_compression)
+    if frame.dtype == np.uint16:
+        raise ValueError(
+            f'16-bit images need output_format="png", got "{ext.lstrip(".")}"'
+        )
     if ext in (".jpg", ".jpeg") and frame.ndim == 3 and frame.shape[-1] == 4:
         # Models such as Qwen-Image 2.1 produce RGBA even for opaque scenes.
         # JPEG needs RGB; composite on white instead of dropping alpha and

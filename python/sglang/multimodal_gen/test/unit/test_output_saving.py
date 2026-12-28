@@ -182,6 +182,20 @@ def test_rgba_jpeg_output_composites_on_white(tmp_path, extension, alpha):
     np.testing.assert_array_equal(frame, original)
 
 
+@pytest.mark.parametrize("extension", ["jpg", "webp"])
+def test_16_bit_frame_in_a_non_png_format_is_rejected(tmp_path, extension):
+    frame = np.full((4, 4), 40000, dtype=np.uint16)
+    output_path = tmp_path / f"gray16.{extension}"
+
+    with pytest.raises(ValueError, match='output_format="png"'):
+        save_materialized_output(
+            MaterializedOutput(sample=None, frames=[frame]),
+            DataType.IMAGE,
+            str(output_path),
+        )
+    assert not output_path.exists()
+
+
 def test_rgba_png_output_preserves_transparent_pixels(tmp_path):
     rgb = _rgb_frame()
     alpha = np.array([[0, 64, 128], [192, 254, 255]], dtype=np.uint8)
@@ -198,6 +212,53 @@ def test_rgba_png_output_preserves_transparent_pixels(tmp_path):
     with Image.open(output_path) as image:
         assert image.mode == "RGBA"
         np.testing.assert_array_equal(np.asarray(image), frame)
+
+
+@pytest.mark.parametrize("output_compression", [None, 100])
+def test_integer_tensor_sample_is_saved_at_its_own_bit_depth(
+    tmp_path, output_compression
+):
+    # 0x1234 tells a big-endian sample from a byte-swapped one
+    pixels = torch.tensor([[0, 255, 256], [0x1234, 32767, 65535]], dtype=torch.uint16)
+    output_path = tmp_path / "gray16.png"
+
+    post_process_sample(
+        pixels.reshape(1, 1, 2, 3),
+        DataType.IMAGE,
+        fps=1,
+        save_file_path=str(output_path),
+        output_compression=output_compression,
+    )
+
+    with Image.open(output_path) as image:
+        assert image.mode == "I;16"
+        np.testing.assert_array_equal(np.asarray(image), pixels.numpy())
+
+
+def test_16_bit_rgb_png_keeps_every_sample(tmp_path):
+    frame = np.arange(2 * 3 * 3, dtype=np.uint16).reshape(2, 3, 3) * 3641
+    data = png_encoder.encode_png(frame, None)
+
+    chunks = dict(_png_chunks(data))
+    width, height, bit_depth, color_type = struct.unpack(">IIBB", chunks[b"IHDR"][:10])
+    assert (width, height, bit_depth, color_type) == (3, 2, 16, 2)
+    rows = np.frombuffer(zlib.decompress(chunks[b"IDAT"]), np.uint8).reshape(2, -1)
+    np.testing.assert_array_equal(
+        rows[:, 1:].copy().view(">u2").reshape(2, 3, 3), frame
+    )
+
+
+def test_single_channel_float_sample_is_saved_as_8_bit_grayscale(tmp_path):
+    sample = torch.tensor([[0.0, 0.5], [0.999, 1.0]]).reshape(1, 1, 2, 2)
+    output_path = tmp_path / "gray8.png"
+
+    post_process_sample(sample, DataType.IMAGE, fps=1, save_file_path=str(output_path))
+
+    with Image.open(output_path) as image:
+        assert image.mode == "L"
+        np.testing.assert_array_equal(
+            np.asarray(image), np.array([[0, 127], [254, 255]], np.uint8)
+        )
 
 
 def test_warm_image_writer_takes_the_default_jpeg_path(tmp_path, monkeypatch):
@@ -540,6 +601,24 @@ def test_stored_png_reuses_only_block_layout(monkeypatch):
             assert layout[0] == rows.nbytes and layout[1]
         else:
             assert png_encoder._stored_layout is layout
+
+
+def test_large_16_bit_stored_png_matches_on_the_parallel_path(monkeypatch):
+    monkeypatch.setattr(png_encoder, "_stored_layout", (0, ()))
+    monkeypatch.setattr(png_encoder, "_thread_count", lambda: 4)
+    monkeypatch.setattr(
+        png_encoder.envs, "SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG", False
+    )
+    rng = np.random.default_rng(44)
+    for _ in range(2):  # the first encode learns the block layout, the second reuses it
+        frame = rng.integers(0, 65536, size=(2048, 4096), dtype=np.uint16)
+        data = png_encoder.encode_png(frame, None)
+        rows = np.zeros((2048, 1 + 4096 * 2), np.uint8)
+        rows[:, 1:] = frame.astype(">u2").view(np.uint8)
+        payload = b"".join(body for tag, body in _png_chunks(data) if tag == b"IDAT")
+        assert payload == zlib.compress(rows, 0)
+        np.testing.assert_array_equal(np.asarray(Image.open(io.BytesIO(data))), frame)
+    assert png_encoder._stored_layout[0] == rows.nbytes
 
 
 def test_stored_png_rejects_incompatible_layout():

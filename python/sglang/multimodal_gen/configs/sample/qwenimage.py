@@ -1,6 +1,7 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 # SPDX-License-Identifier: Apache-2.0
+import os
 from dataclasses import dataclass
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
@@ -26,6 +27,32 @@ class QwenImageEditPlusSamplingParams(QwenImageSamplingParams):
     guidance_scale: float = 4.0
     # true_cfg_scale: float = 4.0
     num_inference_steps: int = 40
+
+
+@dataclass
+class QwenImageTatamiSamplingParams(QwenImageSamplingParams):
+    prompt: str = " "
+    negative_prompt: str | None = None
+    # One conditional forward: the conditioning is fixed and there is no CFG.
+    guidance_scale: float = 1.0
+    num_inference_steps: int = 1
+
+    @classmethod
+    def default_image_output_format(cls) -> str:
+        # material maps feed renderers; JPEG artifacts are not acceptable
+        return "png"
+
+    def _validate_with_pipeline_config(self, pipeline_config) -> None:
+        super()._validate_with_pipeline_config(pipeline_config)
+        # Checked before generating so the request fails with HTTP 400, not
+        # with a 500 after the map is computed and cannot be encoded.
+        ext = os.path.splitext(self.output_file_name or "")[1].lstrip(".").lower()
+        if (
+            getattr(pipeline_config, "output_bit_depth", 8) == 16
+            and ext
+            and ext != "png"
+        ):
+            raise ValueError(f'16-bit images need output_format="png", got "{ext}"')
 
 
 @dataclass

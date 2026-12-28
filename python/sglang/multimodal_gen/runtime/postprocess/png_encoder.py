@@ -94,7 +94,7 @@ def _parallel_stored_payload(frame: np.ndarray, rows: np.ndarray, blocks, count:
 
 
 def _encode_png_stored(frame: np.ndarray) -> bytes:
-    """an 8-bit PNG of frame with unfiltered rows in stored (uncompressed) deflate blocks
+    """an 8- or 16-bit PNG of frame with unfiltered rows in stored (uncompressed) deflate blocks
 
     PIL still filters every row at compress_level 0, which cannot shrink stored
     blocks; skipping the filter writes the same pixels over ten times faster
@@ -102,7 +102,15 @@ def _encode_png_stored(frame: np.ndarray) -> bytes:
     height, width = frame.shape[:2]
     channels = 1 if frame.ndim == 2 else frame.shape[2]
     global _stored_layout
-    rows = np.empty((height, 1 + width * channels), np.uint8)
+    bit_depth = frame.dtype.itemsize * 8
+    row_bytes = width * channels * frame.dtype.itemsize
+    # PNG stores 16-bit samples big-endian
+    samples = (
+        frame
+        if bit_depth == 8
+        else frame.astype(">u2").view(np.uint8).reshape(height, row_bytes)
+    )
+    rows = np.empty((height, 1 + row_bytes), np.uint8)
     workers = 1
     if (
         16 << 20 <= frame.nbytes <= 64 << 20
@@ -111,16 +119,16 @@ def _encode_png_stored(frame: np.ndarray) -> bytes:
         workers = min(8, parallel_png_strip_count(frame))
     size, blocks = _stored_layout
     if workers > 1 and size == rows.nbytes and blocks:
-        payload = _parallel_stored_payload(frame, rows, blocks, workers)
+        payload = _parallel_stored_payload(samples, rows, blocks, workers)
     else:
         rows[:, 0] = 0
-        rows[:, 1:] = frame.reshape(height, width * channels)
+        rows[:, 1:] = samples.reshape(height, row_bytes)
         payload = zlib.compress(rows, 0)
         if workers > 1 and size != rows.nbytes:
             _stored_layout = (rows.nbytes, _stored_blocks(payload, rows.nbytes))
     crc = zlib.crc32(payload, zlib.crc32(b"IDAT"))
     header = struct.pack(
-        ">IIBBBBB", width, height, 8, _PNG_COLOR_TYPES[channels], 0, 0, 0
+        ">IIBBBBB", width, height, bit_depth, _PNG_COLOR_TYPES[channels], 0, 0, 0
     )
     return b"".join(
         (
@@ -141,7 +149,7 @@ def encode_png(frame: np.ndarray, output_compression: int | None) -> bytes:
         compress_level = max(0, min(9, round(output_compression / 100 * 9)))
     if frame.ndim == 3 and frame.shape[-1] == 1:
         frame = frame[..., 0]
-    if compress_level == 0 and frame.dtype == np.uint8:
+    if compress_level == 0 and frame.dtype in (np.uint8, np.uint16):
         return _encode_png_stored(frame)
     if (
         frame.dtype == np.uint8
