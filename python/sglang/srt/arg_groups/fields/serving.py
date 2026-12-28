@@ -310,7 +310,7 @@ class Serving(msgspec.Struct):
     preferred_sampling_params: A[
         Optional[str],
         Arg(
-            help="json-formatted sampling settings that will be returned in /get_model_info",
+            help="json-formatted sampling settings that will be returned in /model_info",
             type_parser=json.loads,
         ),
     ] = None

@@ -836,7 +836,7 @@ class PrefillBootstrapQueue:
 
             # A rank holding a draft pool hosts the draft runner and its config.
             draft_window_pages = dflash_draft_window_pages(
-                self.scheduler.draft_worker.draft_model_runner.model_config.hf_config,
+                self.scheduler.spec_worker.draft_model_runner.model_config.hf_config,
                 page_size=self.token_to_kv_pool.page_size,
             )
         setup_page_row_kv_args(
@@ -1506,7 +1506,7 @@ class SchedulerDisaggregationPrefillMixin:
         # Same condition as Scheduler._apply_war_barrier's whole-forward fallback.
         if not self._war_barrier_enabled:
             return False
-        ev = self.model_worker.last_shared_read_runner.shared_read_done_event
+        ev = self.active_worker.last_shared_read_runner.shared_read_done_event
         return ev is None or envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
 
     def _should_retry_disagg_prefill_batch(self: Scheduler) -> bool:
@@ -2807,7 +2807,11 @@ class SchedulerDisaggregationPrefillMixin:
         # decode bootstrap path; a yielded request has no bootstrap to delay, and
         # publishing backs its KV up to L3 so the retry fetches it back instead
         # of recomputing it once the device copy is evicted.
-        checkpoint_kv_cache(req, self.tree_cache)
+        if isinstance(self.tree_cache, UnifiedRadixCache):
+            with self.tree_cache.keeping_checkpoint_window():
+                checkpoint_kv_cache(req, self.tree_cache)
+        else:
+            checkpoint_kv_cache(req, self.tree_cache)
         # The cached prefix is evictable once the KV is released. Its length
         # (capped at what a retry can match) seeds the retry's storage baseline,
         # so an evicted prefix is looked up in L3 once before it is recomputed.
