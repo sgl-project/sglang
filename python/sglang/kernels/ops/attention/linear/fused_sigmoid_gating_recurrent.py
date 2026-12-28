@@ -268,6 +268,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     MATCH_CUTEDSL_DECODE: tl.constexpr = False,
     ROUND_STATE_TO_BF16: tl.constexpr = False,
     ROUND_BETA_TO_INPUT_DTYPE: tl.constexpr = False,
+    BETA_SCALE: tl.constexpr = 1.0,
     # Lossless GDN tuple verify: cache per-position corrected values
     # u (=beta*(v - k^T h)), the l2-normed k and the decay g instead of full
     # [K,V] states. Per-layer shapes [slots, cache_steps, HV, {V,K,-}] (no
@@ -448,6 +449,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             b_beta = 1.0 / (1.0 + tl.exp(-b_b))
             if ROUND_BETA_TO_INPUT_DTYPE:
                 b_beta = b_beta.to(b.dtype.element_ty).to(tl.float32)
+        if BETA_SCALE != 1.0:
+            b_beta *= BETA_SCALE
 
         # fused ring-write: stash this step's raw inputs + in-kernel gate/beta
         # into the per-slot ring for the commit fold to replay. Must sit here --
@@ -692,6 +695,8 @@ def fused_sigmoid_gating_delta_rule_update(
     match_cutedsl_decode: bool = False,
     # Match the input-dtype sigmoid materialized by packed GDN decode.
     round_beta_to_input_dtype: bool = False,
+    # GDN beta = beta_scale * sigmoid(b); 2.0 allows negative eigenvalues.
+    beta_scale: float = 1.0,
     # Lossless verify tuple ring (per-layer views [slots, steps, HV, ...]).
     u_states_buffer: Optional[torch.Tensor] = None,
     k_states_buffer: Optional[torch.Tensor] = None,
@@ -906,6 +911,7 @@ def fused_sigmoid_gating_delta_rule_update(
         MATCH_CUTEDSL_DECODE=match_cutedsl_decode,
         ROUND_STATE_TO_BF16=round_state_to_bf16,
         ROUND_BETA_TO_INPUT_DTYPE=round_beta_to_input_dtype,
+        BETA_SCALE=beta_scale,
         num_warps=num_warps,
         num_stages=num_stages,
         **pdl_kwargs,

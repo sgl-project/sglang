@@ -209,6 +209,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        beta_scale: float = 1.0,
         **kwargs,
     ) -> torch.Tensor:
         return fused_sigmoid_gating_delta_rule_update(
@@ -225,6 +226,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             use_qk_l2norm_in_kernel=True,
             softplus_beta=1.0,
             softplus_threshold=20.0,
+            beta_scale=beta_scale,
             **self._recurrent_kwargs,
         )
 
@@ -324,6 +326,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
         u_states_buffer: torch.Tensor = None,
         k_states_buffer: torch.Tensor = None,
         g_states_buffer: torch.Tensor = None,
+        beta_scale: float = 1.0,
         **kwargs,
     ) -> torch.Tensor:
         tuple_args = {}
@@ -355,6 +358,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             use_qk_l2norm_in_kernel=True,
             softplus_beta=1.0,
             softplus_threshold=20.0,
+            beta_scale=beta_scale,
             **self._recurrent_kwargs,
             is_kda=False,
             # target_verify specific parameters

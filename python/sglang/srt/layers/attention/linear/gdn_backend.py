@@ -1380,6 +1380,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
+            beta_scale=layer.beta_scale,
         )
 
         self._track_mamba_state_decode(
@@ -1796,6 +1797,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     u_states_buffer=u_tuple_cache,
                     k_states_buffer=k_tuple_cache,
                     g_states_buffer=g_tuple_cache,
+                    beta_scale=layer.beta_scale,
                 )
         else:
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
