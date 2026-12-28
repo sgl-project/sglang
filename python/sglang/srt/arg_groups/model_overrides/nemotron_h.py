@@ -38,7 +38,13 @@ def _nemotron_h_overrides(server_args: Any, hf_config: Any) -> dict:
     if get_platform().is_npu:
         if cfg.mamba_backend not in ("triton", "sgl_kernel_npu"):
             raise ValueError("Ascend Mamba requires the 'sgl_kernel_npu' backend")
-        overrides["mamba_backend"] = "sgl_kernel_npu"
+        if cfg.mamba_backend != "sgl_kernel_npu":
+            logger.info(
+                "Overriding --mamba-backend '%s' to 'sgl_kernel_npu' on Ascend NPU for %s",
+                cfg.mamba_backend,
+                model_arch,
+            )
+            overrides["mamba_backend"] = "sgl_kernel_npu"
 
     is_modelopt = model_config.quantization in [
         "modelopt",

@@ -255,11 +255,14 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
 
 
 class AscendMamba2AttnBackend(Mamba2AttnBackend):
-    """Mamba2 execution with Ascend's state metadata and cache handling."""
+    """Mamba2 execution using generic metadata with Ascend cache and verify handling."""
 
     def __init__(self, model_runner: ModelRunner):
         config = mamba2_config(model_runner.model_config)
+        # Mamba2AttnBackend.__init__ calls _mixer_conv_state() to derive conv_states_shape.
         self.conv_history_len = config.mamba2_cache_params.shape.conv_kernel - 1
+        self._verify_accepted_tokens: Optional[torch.Tensor] = None
+        self._verify_buffer_draft_token_num: Optional[int] = None
         super().__init__(model_runner)
         if self.topk > 1:
             raise ValueError(
@@ -301,15 +304,32 @@ class AscendMamba2AttnBackend(Mamba2AttnBackend):
             weight = conv.weight
             weight_t = weight.data.squeeze(1).T.contiguous()
             conv._ascend_verify_weight = weight_t
+
+            def refresh_verify_weight():
+                # Keep the storage used by previously captured verify graphs.
+                weight_t.copy_(weight.data.squeeze(1).T)
+
             weight_loader = getattr(weight, "weight_loader", None)
             if weight_loader is not None:
 
                 def load_weight(param, loaded_weight, *args, **kwargs):
                     weight_loader(param, loaded_weight, *args, **kwargs)
-                    # Keep the storage used by previously captured verify graphs.
-                    weight_t.copy_(param.data.squeeze(1).T)
+                    refresh_verify_weight()
 
                 weight.weight_loader = load_weight
+
+            # Direct weight updates bypass weight_loader and call this hook on
+            # every module in model.modules() (including mixer.conv1d).
+            prev_refresh = getattr(conv, "_refresh_after_direct_weight_update", None)
+            if prev_refresh is not None:
+
+                def chained_refresh():
+                    prev_refresh()
+                    refresh_verify_weight()
+
+                conv._refresh_after_direct_weight_update = chained_refresh
+            else:
+                conv._refresh_after_direct_weight_update = refresh_verify_weight
         return partial(self.verify_causal_conv, weight_t=weight_t)
 
     def verify_causal_conv(
@@ -346,7 +366,7 @@ class AscendMamba2AttnBackend(Mamba2AttnBackend):
         cache_indices = metadata.mamba_cache_indices[: metadata.num_decodes]
         if weight_t is None:
             weight_t = weight.T.contiguous()
-        accepted_buffer = getattr(self, "_verify_accepted_tokens", None)
+        accepted_buffer = self._verify_accepted_tokens
         if (
             accepted_buffer is not None
             and self._verify_buffer_draft_token_num == metadata.draft_token_num
@@ -416,17 +436,22 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
         ssm_states = mamba_caches.temporal
         intermediate_state_cache = mamba_caches.intermediate_ssm
         dst_indices_tensor = state_indices_tensor.to(torch.int64)  # [N]
-        # Read the same scratch rows that MambaMixer2 wrote during verify.
-        by_request_unit = mamba_pool.verify_scratch_by_request_unit
-        src_indices_tensor = verify_scratch_source_rows(
-            by_request_unit=by_request_unit,
-            state_slots=state_slots,
-            request_rows=req_pool_indices,
-            num_requests=request_number,
-            request_ids=(
-                self.linear_attn_backend._request_ids if by_request_unit else None
-            ),
-        )
+        is_mamba2 = isinstance(self.linear_attn_backend, AscendMamba2AttnBackend)
+        if is_mamba2:
+            # Read the same scratch rows that MambaMixer2 wrote during verify.
+            by_request_unit = mamba_pool.verify_scratch_by_request_unit
+            src_indices_tensor = verify_scratch_source_rows(
+                by_request_unit=by_request_unit,
+                state_slots=state_slots,
+                request_rows=req_pool_indices,
+                num_requests=request_number,
+                request_ids=(
+                    self.linear_attn_backend._request_ids if by_request_unit else None
+                ),
+            )
+        else:
+            # Ascend GDN always writes verify intermediates at sequential batch positions.
+            src_indices_tensor = None
         if src_indices_tensor is None:
             src_indices_tensor = torch.arange(
                 request_number, device=dst_indices_tensor.device, dtype=torch.int64
@@ -476,7 +501,7 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 mamba_steps_to_track,
             )
 
-        active_tail = getattr(self.linear_attn_backend, "conv_history_len", None)
+        active_tail = self.linear_attn_backend.conv_history_len if is_mamba2 else None
         if dst_indices_tensor.numel() > 0:
             conv_state_rollback(
                 conv_states,

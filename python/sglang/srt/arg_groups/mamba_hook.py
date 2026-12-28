@@ -70,6 +70,25 @@ def handle_mamba_backend(server_args: Any):
         else:
             raise ValueError(flashinfer_error)
 
+    if cfg.mamba_backend == "sgl_kernel_npu":
+        if not get_platform().is_npu:
+            raise ValueError("Mamba backend 'sgl_kernel_npu' requires an Ascend NPU.")
+        try:
+            from sgl_kernel_npu.operators.mamba import (  # noqa: F401
+                selective_state_update,
+                ssd_bmm_chunk_fwd,
+                ssd_chunk_cumsum_fwd,
+                ssd_chunk_scan_fwd,
+                ssd_chunk_state_fwd,
+                ssd_chunk_state_varlen,
+                ssd_state_passing_fwd,
+            )
+        except (ImportError, AttributeError) as exc:
+            raise ValueError(
+                "sgl_kernel_npu Mamba operators are not available; install a "
+                "compatible sgl-kernel-npu package."
+            ) from exc
+
 
 def handle_int8_mamba_checkpoint(server_args: Any):
     # The host-offload path (enabled by --enable-hierarchical-cache) and

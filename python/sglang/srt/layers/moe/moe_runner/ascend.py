@@ -65,7 +65,7 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
                 "NPUW4A4MXFP4MoEMethod does not support swiglu_limit."
             )
         return False  # Keep main's separate MXFP8/W4A8 clamped activation.
-    if config.activation == "situ":
+    if config.activation in ("situ", "relu2") or not config.is_gated:
         return False
     if isinstance(kernel, NPUMXFP8MoEMethod):
         return True
@@ -230,7 +230,18 @@ class AscendRunnerCore(MoeRunnerCore):
         )
 
         # W13 decides fusion; W2 determines the separate activation's format.
-        if _uses_fused_gmm1(w13_kernel, config):
+        if config.activation == "relu2":
+            if config.is_gated or not (
+                isinstance(w13_kernel, NPUUnquantMoEMethod)
+                and isinstance(kernel, NPUUnquantMoEMethod)
+            ):
+                raise NotImplementedError(
+                    "Ascend MoE runner only supports unquantized non-gated relu2 activation, "
+                    f"got is_gated={config.is_gated}, w13={type(w13_kernel).__name__}, "
+                    f"w2={type(kernel).__name__}."
+                )
+            self.activation = NPURelu2()
+        elif _uses_fused_gmm1(w13_kernel, config):
             # Fused methods (MXFP8, W4A8, and no-A2A W4A4) fold
             # gate/up + swiglu + requant into gmm1, so there is no separate
             # activation step — run() skips it. Left None on purpose so that
@@ -283,12 +294,6 @@ class AscendRunnerCore(MoeRunnerCore):
                         beta=beta,
                         linear_beta=config.gemm1_clamp_limit,
                     )
-            elif (
-                not is_quant_kernel
-                and config.activation == "relu2"
-                and not config.is_gated
-            ):
-                self.activation = NPURelu2()
             else:
                 self.activation = NPUSwigluDeepEPKernel(
                     need_quant=is_quant_kernel,
@@ -304,8 +309,6 @@ class AscendRunnerCore(MoeRunnerCore):
             # 1. Choose the base activation according to the quant method
             if isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)):
                 inner = NPUSwigluQuant(swiglu_limit=swiglu_limit)
-            elif config.activation == "relu2" and not config.is_gated:
-                inner = NPURelu2()
             elif config.activation == "situ":
                 # Grouped SiTU (Kimi-K3). need_quant=False: the MXFP4 / BF16
                 # gmm2 requantizes the activations itself, so no quant is

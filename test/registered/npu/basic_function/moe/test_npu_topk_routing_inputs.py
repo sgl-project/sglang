@@ -100,18 +100,22 @@ class TestNemotronRouting(CustomTestCase):
 class TestNPURelu2(CustomTestCase):
     def test_runner_selects_relu2_for_each_transport(self):
         from sglang.srt.hardware_backend.npu.moe.activation import NPURelu2
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUUnquantMoEMethod,
+        )
         from sglang.srt.layers.moe.moe_runner import ascend
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 
+        unquant = NPUUnquantMoEMethod()
         config = MoeRunnerConfig(
             activation="relu2",
             is_gated=False,
-            layer=SimpleNamespace(w13_kernel=object(), w2_kernel=object()),
+            layer=SimpleNamespace(w13_kernel=unquant, w2_kernel=unquant),
         )
         for transport in ("none", "deepep", "ascend_ops"):
             backend = SimpleNamespace(
-                is_deepep=lambda: transport == "deepep",
-                is_ascend_ops=lambda: transport == "ascend_ops",
+                is_deepep=lambda t=transport: t == "deepep",
+                is_ascend_ops=lambda t=transport: t == "ascend_ops",
             )
             with (
                 self.subTest(transport=transport),
@@ -120,6 +124,69 @@ class TestNPURelu2(CustomTestCase):
                 self.assertIsInstance(
                     ascend.AscendRunnerCore(config).activation, NPURelu2
                 )
+
+    def test_runner_rejects_quantized_or_gated_relu2(self):
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUMXFP8MoEMethod,
+            NPUUnquantMoEMethod,
+            NPUW8A8Int8MoEMethod,
+        )
+        from sglang.srt.layers.moe.moe_runner import ascend
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+        unquant = NPUUnquantMoEMethod()
+        w8a8 = NPUW8A8Int8MoEMethod()
+        mxfp8 = NPUMXFP8MoEMethod("w13")
+
+        self.assertFalse(
+            ascend._uses_fused_gmm1(
+                mxfp8, MoeRunnerConfig(activation="relu2", is_gated=False)
+            )
+        )
+        self.assertFalse(
+            ascend._uses_fused_gmm1(
+                mxfp8, MoeRunnerConfig(activation="silu", is_gated=False)
+            )
+        )
+
+        invalid_configs = [
+            (
+                "gated_unquant",
+                MoeRunnerConfig(
+                    activation="relu2",
+                    is_gated=True,
+                    layer=SimpleNamespace(w13_kernel=unquant, w2_kernel=unquant),
+                ),
+            ),
+            (
+                "w8a8_int8",
+                MoeRunnerConfig(
+                    activation="relu2",
+                    is_gated=False,
+                    layer=SimpleNamespace(w13_kernel=w8a8, w2_kernel=w8a8),
+                ),
+            ),
+            (
+                "mxfp8",
+                MoeRunnerConfig(
+                    activation="relu2",
+                    is_gated=False,
+                    layer=SimpleNamespace(w13_kernel=mxfp8, w2_kernel=mxfp8),
+                ),
+            ),
+        ]
+        for name, config in invalid_configs:
+            for transport in ("none", "deepep", "ascend_ops"):
+                backend = SimpleNamespace(
+                    is_deepep=lambda t=transport: t == "deepep",
+                    is_ascend_ops=lambda t=transport: t == "ascend_ops",
+                )
+                with (
+                    self.subTest(case=name, transport=transport),
+                    patch.object(ascend, "get_moe_a2a_backend", return_value=backend),
+                    self.assertRaises(NotImplementedError),
+                ):
+                    ascend.AscendRunnerCore(config)
 
     def test_preserves_expert_width(self):
         from sgl_kernel_npu.operators import activation
