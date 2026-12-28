@@ -11,6 +11,7 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
+from sglang.srt.arg_groups.auto_kv_sizing import recorded_auto_kv_sizing
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
@@ -46,6 +47,7 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import megakernel_state
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
@@ -360,8 +362,10 @@ if TYPE_CHECKING:
         BudgetPlan,
         SparseKVHBMSizing,
     )
+    from sglang.srt.managers.tp_worker import BaseTpWorker
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
+    from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.model_runner_components.layer_setup import (
         ModelLayerInfo,
     )
@@ -399,6 +403,8 @@ class KVCacheConfigResult(msgspec.Struct, frozen=True, kw_only=True):
     token_to_kv_pool: KVCache
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     memory_pool_config: MemoryPoolConfig
+    loc_space_scale: int = 1
+    modelslim_cache_layout: Optional[Any] = None
 
 
 class _InitializedPools(msgspec.Struct, frozen=True, kw_only=True):
@@ -481,6 +487,38 @@ def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) ->
         else 1
     )
     return dcp_size // execution_width
+
+
+def hybrid_swa_token_capacity(
+    *,
+    allocator: BaseTokenToKVPoolAllocator,
+    full_capacity: Optional[int],
+    swa_capacity: Optional[int],
+) -> int:
+    if get_memory().enable_unified_memory:
+        capacity = allocator.size_full
+        max_total_tokens = get_schedule().max_total_tokens
+        return (
+            min(capacity, max_total_tokens)
+            if max_total_tokens is not None
+            else capacity
+        )
+    return full_capacity or swa_capacity
+
+
+def logical_token_capacity(
+    *,
+    max_total_num_tokens: int,
+    is_hybrid_swa: bool,
+    loc_space_scale: int = 1,
+) -> int:
+    """Request tokens a pool of `max_total_num_tokens` per-rank rows holds."""
+    # SWA allocators never widen under DCP.
+    if is_hybrid_swa:
+        return max_total_num_tokens
+    # Target rows widen into attn_dcp_size ids; a draft that spans the
+    # widened space carries that widening in its own size (loc_space_scale).
+    return max_total_num_tokens * get_parallel().attn_dcp_size // loc_space_scale
 
 
 @dataclass(slots=True, kw_only=True)
@@ -601,32 +639,11 @@ class KVCacheConfigurator:
                 use_mla_backend=self.use_mla_backend,
             )
 
-    def hybrid_swa_token_capacity(
-        self,
-        *,
-        allocator: BaseTokenToKVPoolAllocator,
-        full_capacity: Optional[int],
-        swa_capacity: Optional[int],
-    ) -> int:
-        if get_memory().enable_unified_memory:
-            capacity = allocator.size_full
-            max_total_tokens = get_schedule().max_total_tokens
-            return (
-                min(capacity, max_total_tokens)
-                if max_total_tokens is not None
-                else capacity
-            )
-        return full_capacity or swa_capacity
-
     def logical_token_capacity(self, *, max_total_num_tokens: int) -> int:
-        """Request tokens a pool of `max_total_num_tokens` per-rank rows holds."""
-        # SWA allocators never widen under DCP.
-        if self.is_hybrid_swa:
-            return max_total_num_tokens
-        # Target rows widen into attn_dcp_size ids; a draft that spans the
-        # widened space carries that widening in its own size (loc_space_scale).
-        return (
-            max_total_num_tokens * get_parallel().attn_dcp_size // self.loc_space_scale
+        return logical_token_capacity(
+            max_total_num_tokens=max_total_num_tokens,
+            is_hybrid_swa=self.is_hybrid_swa,
+            loc_space_scale=self.loc_space_scale,
         )
 
     def _resolve_kv_shard(self) -> None:
@@ -781,6 +798,8 @@ class KVCacheConfigurator:
             token_to_kv_pool=pools.token_to_kv_pool,
             token_to_kv_pool_allocator=pools.token_to_kv_pool_allocator,
             memory_pool_config=config,
+            loc_space_scale=self.loc_space_scale,
+            modelslim_cache_layout=self.modelslim_cache_layout,
         )
 
     @property
@@ -4714,7 +4733,7 @@ class KVCacheConfigurator:
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
         elif self.post_capture_mamba_active:
-            # Sized with the KV pool after capture (kv_pool_runtime): reserve VA
+            # Sized with the KV pool after capture (post_capture_kv_resize): reserve VA
             # for as many slots as the whole budget could hold and back none now.
             per_slot = stage_per_req + extra_per_slot
             reserved_slots = max(
@@ -4945,3 +4964,165 @@ def _platform_kv_pool_required(*, base: type, message: str) -> type:
             raise ValueError(message)
 
     return PlatformKVPoolRequired
+
+
+def is_post_capture_kv_active(
+    *,
+    server_args: ServerArgs,
+    is_draft_worker: bool,
+    spec_algorithm: SpeculativeAlgorithm,
+    token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator],
+) -> bool:
+    if is_draft_worker:
+        # A dflash-family draft pool is indexed by the target's token ids, so it
+        # follows the target pool's post-capture backing. A draft KV ring is a
+        # fixed pool indexed by request slot instead.
+        return (
+            spec_algorithm.is_dflash_family()
+            and not get_spec().speculative_dflash_draft_kv_ring
+            and token_to_kv_pool_allocator.get_kvcache().post_capture_active
+        )
+    return recorded_auto_kv_sizing(server_args).active and current_platform.is_cuda()
+
+
+def build_kv_cache_configurator(
+    model_runner: ModelRunner,
+    *,
+    memory_pool_config: Optional[MemoryPoolConfig] = None,
+    draft_parallel_layout: DraftParallelLayout | None = None,
+) -> KVCacheConfigurator:
+    if current_platform.is_npu() and not model_runner.is_draft_worker:
+        from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+            configure_arch35_prefill_capacity,
+        )
+
+        configure_arch35_prefill_capacity(
+            model_runner.model,
+            model_type=model_runner.model_config.hf_text_config.model_type,
+            eager_prefill=(
+                model_runner.server_args.disable_prefill_cuda_graph
+                and model_runner.spec_algorithm.is_none()
+                and not model_runner.server_args.enable_two_batch_overlap
+                and not get_exec().moe.is_ep_offset_joiner
+            ),
+        )
+
+    own_state = megakernel_state(model_runner.model)
+    resolved_pool_config = (
+        memory_pool_config
+        if memory_pool_config is not None
+        else model_runner.memory_pool_config
+    )
+    # The replica count that shares this KV budget is the deployment's, not
+    # the one a draft scope reports; the pool is allocated outside any scope,
+    # so the PP width comes from the runner's own group.
+    return KVCacheConfigurator(
+        device=model_runner.device,
+        gpu_id=model_runner.gpu_id,
+        attn_dp_size=get_parallel().attn_dp_size,
+        pp_size=model_runner.pp_group.world_size,
+        pp_group=model_runner.pp_group,
+        model=model_runner.model,
+        model_config=model_runner.model_config,
+        server_args=model_runner.server_args,
+        kv_cache_dtype=model_runner.kv_cache_dtype,
+        kv_cache_dtype_str=model_runner.kv_cache_dtype_str,
+        model_dtype=model_runner.dtype,
+        page_size=model_runner.page_size,
+        sliding_window_size=model_runner.sliding_window_size,
+        spec_algorithm=model_runner.spec_algorithm,
+        is_draft_worker=model_runner.is_draft_worker,
+        post_capture_kv_active=is_post_capture_kv_active(
+            server_args=model_runner.server_args,
+            is_draft_worker=model_runner.is_draft_worker,
+            spec_algorithm=model_runner.spec_algorithm,
+            token_to_kv_pool_allocator=model_runner.token_to_kv_pool_allocator,
+        ),
+        spec_aux_config=model_runner.spec_aux_config,
+        draft_parallel_layout=draft_parallel_layout,
+        is_hybrid_swa=model_runner.is_hybrid_swa,
+        is_hybrid_swa_compress=model_runner.is_hybrid_swa_compress,
+        use_mla_backend=model_runner.use_mla_backend,
+        layer_info=model_runner.layer_info,
+        forward_stream=model_runner.forward_stream,
+        req_to_token_pool=model_runner.req_to_token_pool,
+        sampling_params_pool=model_runner.sampling_params_pool,
+        token_to_kv_pool_allocator=model_runner.token_to_kv_pool_allocator,
+        token_to_kv_pool=model_runner.token_to_kv_pool,
+        memory_pool_config=resolved_pool_config,
+        draft_model_idx=model_runner.draft_model_idx,
+        extra_mamba_cache_bytes_per_req=(
+            0 if own_state is None else own_state.state_bytes_per_slot
+        ),
+        extra_mamba_cache_bytes_per_request_row=(
+            0 if own_state is None else own_state.state_bytes_per_request_row
+        ),
+        allocate_intermediate_ssm=own_state is None or own_state.keeps_draft_ssm,
+    )
+
+
+def allocate_runner_memory_pool(
+    model_runner: ModelRunner,
+    memory_pool_config: Optional[MemoryPoolConfig] = None,
+    *,
+    draft_parallel_layout: DraftParallelLayout | None = None,
+    configurator: Optional[KVCacheConfigurator] = None,
+) -> KVCacheConfigResult:
+    if configurator is None:
+        configurator = build_kv_cache_configurator(
+            model_runner,
+            memory_pool_config=memory_pool_config,
+            draft_parallel_layout=draft_parallel_layout,
+        )
+    else:
+        assert memory_pool_config is None and draft_parallel_layout is None, (
+            "Pass memory_pool_config and draft_parallel_layout to build_kv_cache_configurator"
+        )
+    expert_slots = None
+    if get_exec().moe.enable_paged_experts and (
+        get_exec().moe.paged_experts_num_resident in (None, "auto")
+    ):
+        # --paged-experts-num-resident auto: the KV cache first, then the expert slots.
+        from sglang.srt.layers.moe.paged_experts.sizing import ExpertSlotSizing
+
+        expert_slots = ExpertSlotSizing.for_model(
+            model_runner.model, configurator, model_runner.pre_model_load_memory
+        )
+    result = configurator.configure(
+        pre_model_load_memory=model_runner.pre_model_load_memory
+    )
+    if expert_slots is not None:
+        expert_slots.size(result.max_total_num_tokens)
+    return result
+
+
+def allocate_target_memory_pool(
+    *, tp_worker: BaseTpWorker, draft_worker=None
+) -> Optional[KVCacheConfigurator]:
+    runner = tp_worker.model_runner
+    post_capture_configurator: Optional[KVCacheConfigurator] = None
+    pools_ready = (
+        runner.req_to_token_pool is not None
+        and runner.token_to_kv_pool_allocator is not None
+        and (
+            runner.memory_pool_config is not None or runner.token_to_kv_pool is not None
+        )
+    )
+    if not pools_ready:
+        preloaded_weights_bytes = tp_worker.preloaded_weights_bytes
+        if draft_worker is not None:
+            preloaded_weights_bytes += draft_worker.preloaded_weights_bytes
+        runner.account_preloaded_weights(preloaded_weights_bytes)
+        configurator = build_kv_cache_configurator(
+            runner,
+            draft_parallel_layout=(
+                draft_worker.draft_parallel_layout if draft_worker is not None else None
+            ),
+        )
+        runner.bind_memory_pool(
+            allocate_runner_memory_pool(runner, configurator=configurator)
+        )
+        if configurator.post_capture_kv_active:
+            post_capture_configurator = configurator
+    tp_worker.assert_memory_pool_capacity()
+    return post_capture_configurator
