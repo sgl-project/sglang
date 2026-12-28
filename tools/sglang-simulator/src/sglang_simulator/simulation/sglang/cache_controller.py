@@ -40,6 +40,33 @@ def _wrap_storage_hit_query(original_fn):
     return wrapped_storage_hit_query
 
 
+def _complete_sidecar_prefetch(controller, operation) -> None:
+    if not operation.pool_transfers:
+        return
+    from sglang.srt.mem_cache.hicache_storage import PoolName, count_pool_hits
+
+    kv_completed_pages = int(operation.completed_tokens) // controller.page_size
+    transfers_nonkv = [
+        t for t in operation.pool_transfers if t.indices_from_pool != PoolName.KV
+    ]
+    if transfers_nonkv and kv_completed_pages == len(operation.hash_value):
+        sidecar_hashes = operation.sidecar_hash_values or operation.hash_value
+        sidecar_hit_pages = (
+            operation.sidecar_hit_pages
+            if operation.sidecar_hash_values is not None
+            else kv_completed_pages
+        )
+        controller._sync_trailing_keys(
+            transfers_nonkv, sidecar_hashes, sidecar_hit_pages
+        )
+        controller._resolve_sidecar_nonkv_derived_pool_transfers(operation)
+        results = controller.storage_backend.batch_get_v2(transfers_nonkv)
+        operation.pool_storage_result.update_extra_pool_hit_pages(
+            count_pool_hits(results)
+        )
+    operation.pool_transfers_done = True
+
+
 class C_HiCacheController(BaseHook):
     HOOK_CLASS_NAME = "HiCacheController"
     HOOK_MODULE_NAME = "sglang.srt.managers.cache_controller"
@@ -220,6 +247,7 @@ class C_HiCacheController(BaseHook):
                         remain_dur = 0
                     else:
                         operation.completed_tokens = int(storage_hit_count)
+                        _complete_sidecar_prefetch(self, operation)
                         operation.mark_terminate()
                         remain_dur -= prefetch_dur
                         self.chunked_prefetch_operation = None
@@ -274,6 +302,7 @@ class C_HiCacheController(BaseHook):
                         operation.completed_tokens = int(
                             storage_hit_count // self.page_size * self.page_size
                         )
+                        _complete_sidecar_prefetch(self, operation)
                         operation.mark_terminate()
                         remain_dur -= prefetch_dur
 

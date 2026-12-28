@@ -105,23 +105,31 @@ class C_StorageBackendFactory(BaseHook):
             mem_pool_host: Any = None,
             **kwargs,
         ):
-            if backend_name not in factory_cls._registry and not (
+            resolved_backend = backend_name
+            if (
                 backend_name == "dynamic"
                 and storage_config is not None
                 and storage_config.extra_config is not None
             ):
+                for field in ("backend_name", "module_path", "class_name"):
+                    if field not in storage_config.extra_config:
+                        raise ValueError(
+                            f"Missing required field '{field}' in backend config for 'dynamic' backend"
+                        )
+                resolved_backend = storage_config.extra_config["backend_name"]
+            elif backend_name not in factory_cls._registry:
                 raise ValueError(
                     f"Unknown storage backend '{backend_name}'. "
                     f"Registered backends: {list(factory_cls._registry.keys())}."
                 )
             logger.info(
                 "Creating simulated shared L3 cache storage backend for '%s'.",
-                backend_name,
+                resolved_backend,
             )
             return MockHiCacheStorage(
                 storage_config=storage_config,
                 mem_pool_host=mem_pool_host,
-                backend_name=backend_name,
+                backend_name=resolved_backend,
             )
 
         target._do_create_backend = override_do_create_backend

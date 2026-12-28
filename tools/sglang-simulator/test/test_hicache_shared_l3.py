@@ -253,6 +253,24 @@ def test_backend_factory_supports_registered_backends_and_rejects_unknown(
 
         with pytest.raises(ValueError, match="Unknown storage backend"):
             StorageBackendFactory.create_backend("nonexistent_backend", cfg, None)
+
+        empty_dyn_cfg = _make_storage_config()
+        empty_dyn_cfg.extra_config = {}
+        with pytest.raises(ValueError, match="Missing required field 'backend_name'"):
+            StorageBackendFactory.create_backend("dynamic", empty_dyn_cfg, None)
+
+        valid_dyn_cfg = _make_storage_config()
+        valid_dyn_cfg.extra_config = {
+            "backend_name": "custom_ext",
+            "module_path": "external_pkg.store",
+            "class_name": "ExternalStore",
+        }
+        dyn_store = StorageBackendFactory.create_backend("dynamic", valid_dyn_cfg, None)
+        try:
+            assert dyn_store.backend_name == "custom_ext"
+            assert dyn_store.set("dyn_k0") and dyn_store.exists("dyn_k0")
+        finally:
+            dyn_store.close()
     finally:
         StorageBackendFactory._do_create_backend = original_do_create
 
@@ -317,6 +335,40 @@ def test_v2_all_pages_trailing_pages_and_block_groups(tmp_path: Path):
         assert res_capped.kv_hit_pages == 2
         assert res_capped.extra_pool_hit_pages[PoolName.DEEPSEEK_V4_C128] == 4
         assert res_capped.restorable_prefix_pages == [2]
+
+        # Verify scheduler-driven hybrid prefetch populates extra_pool_hit_pages
+        # and marks pool_transfers_done so UnifiedRadixCache retains sidecar hits.
+        from types import SimpleNamespace
+
+        from sglang_simulator.simulation.sglang.cache_controller import (
+            _complete_sidecar_prefetch,
+        )
+
+        from sglang.srt.mem_cache.hicache_storage import PoolTransferResult
+
+        swa_transfer = PoolTransfer(
+            name=PoolName.SWA,
+            keys=["k0", "k1"],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        op = SimpleNamespace(
+            completed_tokens=32,
+            hash_value=["k0", "k1"],
+            sidecar_hash_values=None,
+            sidecar_hit_pages=0,
+            pool_transfers=[swa_transfer],
+            pool_storage_result=PoolTransferResult.empty(),
+            pool_transfers_done=False,
+        )
+        ctrl = SimpleNamespace(
+            page_size=16,
+            storage_backend=store,
+            _sync_trailing_keys=lambda transfers, hashes, hit_pages: None,
+            _resolve_sidecar_nonkv_derived_pool_transfers=lambda _op: None,
+        )
+        _complete_sidecar_prefetch(ctrl, op)
+        assert op.pool_transfers_done is True
+        assert op.pool_storage_result.extra_pool_hit_pages == {PoolName.SWA: 2}
     finally:
         store.close()
 
