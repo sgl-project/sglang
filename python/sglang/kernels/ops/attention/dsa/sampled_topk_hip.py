@@ -8,7 +8,7 @@ scores at the threshold is kept can differ.
 
 Faster than topk_transform_ragged_v2 only when the rows are many and all long (see
 SAMPLED_TOPK_MIN_*); v2 is up to 2.6x faster on short rows, so callers gate on every
-request's length, not on the width of the score matrix.
+row's length, not on the width of the score matrix.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ def _module() -> Module:
 
 
 def can_use_sampled_topk(score: torch.Tensor, topk: int, min_keys: int) -> bool:
-    """``min_keys``: the fewest keys a request of the batch gives its rows."""
+    """``min_keys``: the keys of the batch's shortest row."""
     return (
         score.is_cuda
         and _is_gfx950()

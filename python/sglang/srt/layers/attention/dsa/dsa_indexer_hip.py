@@ -878,8 +878,8 @@ def ragged_mqa_logits(
 
 
 def sampled_topk_min_keys(metadata, forward_batch) -> int:
-    """The fewest keys any request of this prefill gives its rows on average, which
-    sampled_ragged_topk gates on; 0 when it cannot run."""
+    """The keys of this prefill's shortest row, which sampled_ragged_topk gates on;
+    0 when it cannot run."""
     from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
@@ -899,7 +899,7 @@ def sampled_topk_min_keys(metadata, forward_batch) -> int:
     ):
         return 0
     return min(
-        seq_len - extend_len // 2
+        seq_len - extend_len + 1
         for seq_len, extend_len in zip(
             forward_batch.seq_lens_cpu.tolist(), forward_batch.extend_seq_lens_cpu
         )

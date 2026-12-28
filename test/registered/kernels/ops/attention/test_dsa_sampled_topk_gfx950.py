@@ -72,9 +72,13 @@ def test_sampled_topk_exact_and_fallbacks():
     lengths = torch.full((64,), 70000, device="cuda", dtype=torch.int32)
     _assert_exact(real, _sampled_topk(real, lengths), lengths)
 
-    # Hidden spike between head and middle sample lines (exercises underflow fallback).
-    spike = torch.randn(8, 70000, device="cuda", dtype=torch.float32, generator=gen)
-    spike[:, 2000:4500] = 100.0
+    # High scores only on sampled middle lines, which stand for ~8 keys each: the
+    # threshold passes just 400 keys (exercises the underflow fallback).
+    spike = torch.rand(8, 70000, device="cuda", dtype=torch.float32, generator=gen)
+    stride = (70000 - 1024 - 4096 - 16) // 511
+    for line in range(100, 125):
+        col = 1024 + (line * stride & ~3)
+        spike[:, col : col + 16] = 100.0
     spike_lens = torch.full((8,), 70000, device="cuda", dtype=torch.int32)
     _assert_exact(spike, _sampled_topk(spike, spike_lens), spike_lens)
 
@@ -133,6 +137,10 @@ def test_sampled_topk_nan_signed_zero_and_graph_replay():
     scores[:, 11] = -float("nan")
     scores[:, 100:2500] = 0.0
     scores[:, 2500:5000] = -0.0
+    # Half the rows have 1,000 positive scores, so the cutoff falls within the +0.0 keys.
+    scores[32:, 5000:] = -1.0
+    scores[32:, :100] = 1.0
+    scores[32:, 6000:6900] = 1.0
     lengths = torch.full((64,), 70000, device="cuda", dtype=torch.int32)
     got = _sampled_topk(scores, lengths)
     ref = fast_topk_v2(scores, lengths, SAMPLED_TOPK_K)
@@ -169,6 +177,7 @@ ROWS = SAMPLED_TOPK_MIN_ROWS
         pytest.param([(LONG, ROWS), (LONG + 5, ROWS)], {}, 2, id="two-long-requests"),
         # v2 is up to 2.6x faster on short rows, however wide the score matrix is
         pytest.param([(LONG, ROWS), (300, ROWS)], {}, 0, id="a-short-request"),
+        pytest.param([(LONG - 2, ROWS)], {}, 0, id="short-first-row"),
         pytest.param([(LONG, ROWS - 1)], {}, 0, id="few-rows"),
         pytest.param([(LONG, ROWS)], {"SGLANG_DSA_FUSE_TOPK": False}, 0, id="opt-out"),
         pytest.param([(LONG, ROWS)], {"SGLANG_TOPK_V2_MODE": 2}, 0, id="same-set"),
