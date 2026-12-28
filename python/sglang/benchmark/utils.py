@@ -8,6 +8,7 @@ import requests
 from tqdm.asyncio import tqdm
 from transformers import (
     AutoProcessor,
+    AutoTokenizer,
     PreTrainedTokenizer,
     PreTrainedTokenizerFast,
 )
@@ -79,12 +80,9 @@ def get_tokenizer(
         pretrained_model_name_or_path
     ):
         pretrained_model_name_or_path = get_model(pretrained_model_name_or_path)
-
-    # Reuse SRT's loader so remote-code config incompatibilities (e.g.
-    # Nemotron-H read-only layers_block_type) get the same fallback.
-    from sglang.srt.hf_transformers.tokenizer import _auto_tokenizer_load
-
-    return _auto_tokenizer_load(pretrained_model_name_or_path, trust_remote_code=True)
+    return AutoTokenizer.from_pretrained(
+        pretrained_model_name_or_path, trust_remote_code=True
+    )
 
 
 def get_processor(
