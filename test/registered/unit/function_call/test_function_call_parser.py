@@ -5458,6 +5458,31 @@ class TestGemma4Detector(CustomTestCase):
         self.assertLess(time.process_time() - start, 2)
         self.assertEqual(json.loads(parameters), {"items": items})
 
+    def test_streamed_string_scales_with_chunk_count(self):
+        """Appending fixed-size chunks must not recopy the entire open string."""
+
+        def parse(size):
+            detector = Gemma4Detector()
+            detector.parse_streaming_increment(
+                '<|tool_call>call:get_weather{location:<|"|>', self.tools
+            )
+            chunk = "x" * 32
+            start = time.thread_time()
+            for _ in range(size // len(chunk)):
+                detector.parse_streaming_increment(chunk, self.tools)
+            result = detector.parse_streaming_increment(
+                '<|"|>}<tool_call|>', self.tools
+            )
+            elapsed = time.thread_time() - start
+            self.assertEqual(
+                json.loads(result.calls[0].parameters), {"location": "x" * size}
+            )
+            return elapsed
+
+        # Allow twice the linear cost for 8x as many chunks.
+        small = min(parse(128 * 1024) for _ in range(2))
+        self.assertLess(parse(1024 * 1024), 16 * small)
+
     def test_parse_gemma4_args_empty(self):
         self.assertEqual(_parse_gemma4_args(""), {})
         self.assertEqual(_parse_gemma4_args("   "), {})

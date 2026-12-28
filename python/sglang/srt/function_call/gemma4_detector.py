@@ -22,12 +22,14 @@ _VALUE_BOUNDARY = re.compile(r":|" + re.escape(STRING_DELIM))
 _BRACE_OR_DELIM = re.compile(r"[{}]|" + re.escape(STRING_DELIM))
 
 
-def _opens_string(text: str, pos: int) -> bool:
+def _opens_string(text: str, pos: int, *, previous_char: str = "") -> bool:
     """Whether the delimiter at `pos` opens a string, not closes a bare value."""
     previous = pos - 1
     while previous >= 0 and text[previous].isspace():
         previous -= 1
-    return previous < 0 or text[previous] in ":[,{"
+    if previous >= 0:
+        previous_char = text[previous]
+    return not previous_char or previous_char in ":[,{"
 
 
 def _skip_delimited_string(text: str, pos: int) -> int:
@@ -238,14 +240,37 @@ def _parse_gemma4_args(args_str: str) -> dict:
 class _ArgumentsScanner:
     """Finds where the arguments of one call end, given the text after its '{'.
 
-    Each search resumes where the last one stopped, so `text` may only grow.
+    Both search offsets are relative to the unbuffered suffix.
     """
 
     def __init__(self):
+        self._parts: list[str] = []
+        self._previous_char = ""
         self._block_end_pos = 0
         self._pos = 0
         self._depth = 1
         self._in_string = False
+
+    def save_prefix(self, text: str) -> int:
+        # Keep a full marker so a split end token after arguments cannot look
+        # like an empty call. Batch small chunks to bound the number of parts.
+        cut = len(text) - len(TOOL_CALL_END)
+        if cut < 1024:
+            return 0
+        part = text[:cut]
+        self._parts.append(part)
+        self._previous_char = part.rstrip()[-1:] or self._previous_char
+        self._block_end_pos -= cut
+        self._pos -= cut
+        return cut
+
+    def take_arguments(self, tail: str) -> str:
+        if not self._parts:
+            return tail
+        self._parts.append(tail)
+        args = "".join(self._parts)
+        self._parts.clear()
+        return args
 
     def find_block_end(self, text: str) -> int:
         end = text.find(TOOL_CALL_END, self._block_end_pos)
@@ -266,7 +291,9 @@ class _ArgumentsScanner:
                 break
             self._pos = match.end()
             if match.group() == STRING_DELIM:
-                self._in_string = _opens_string(text, match.start())
+                self._in_string = _opens_string(
+                    text, match.start(), previous_char=self._previous_char
+                )
             elif match.group() == "{":
                 self._depth += 1
             else:
@@ -284,9 +311,9 @@ def _extract_arguments(
     """Return the arguments and consumed length within the current tool block."""
     match_idx = scanner.find_closing_brace(text)
     if match_idx != -1:
-        return text[:match_idx], match_idx + 1
+        return scanner.take_arguments(text[:match_idx]), match_idx + 1
     if block_closed:
-        return text.rstrip().removesuffix("}"), len(text)
+        return scanner.take_arguments(text).rstrip().removesuffix("}"), len(text)
     return None
 
 
@@ -522,6 +549,9 @@ class Gemma4Detector(BaseFormatDetector):
                             block_closed=block_closed,
                         )
                         if parsed is None:
+                            self.parsed_pos += self._args_scanner.save_prefix(
+                                current_slice
+                            )
                             break
 
                         args_str, consumed = parsed
@@ -542,6 +572,7 @@ class Gemma4Detector(BaseFormatDetector):
             self.is_inside_tool_call = False
             self.current_func_name = None
             self.call_parsed_in_block = False
+            self._args_scanner = _ArgumentsScanner()
             self._buffer = ""
             self.parsed_pos = 0
 
@@ -565,6 +596,7 @@ class Gemma4Detector(BaseFormatDetector):
                 text = ""
         else:
             text = ""
+        self._args_scanner = _ArgumentsScanner()
         self._buffer = ""
         self.parsed_pos = 0
         self.is_inside_tool_call = False
