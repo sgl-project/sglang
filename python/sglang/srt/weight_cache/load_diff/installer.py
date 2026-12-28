@@ -13,13 +13,12 @@ from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest
 
 from .checks import _check_storages, _check_structure, _dry_run
 from .format import (
-    ModuleLevel,
+    ReaderGlobals,
     Registry,
     SnapshotError,
     TensorEntry,
     decode_manifest,
     decode_path,
-    is_module_level_object,
     make_view,
     path_str,
     resolve_path,
@@ -55,12 +54,7 @@ def install(
         return skeleton
     device = _check_storages(m, manifest.storages, storages)
     modules = _check_structure(skeleton, m.structure)
-    module_level = ModuleLevel()
-    module_ids = {id(mod) for mod in modules.values()}
-
-    def is_global(value: Any) -> bool:
-        return is_module_level_object(value, module_level, module_ids)
-
+    reader_globals = ReaderGlobals(modules)
     backing = [
         storages[str(sid)]
         if e.nbytes
@@ -69,16 +63,14 @@ def install(
         )
         for sid, e in enumerate(m.storages)
     ]
-    tensors, swapped = _build_tensors(
-        modules, m.tensors, backing, module_level, is_global
-    )
+    tensors, swapped = _build_tensors(modules, m.tensors, backing, reader_globals)
     _set_registries(modules, m.registered, tensors)
     for name in m.removed_modules:
         parent, _, leaf = name.rpartition(".")
         if parent in modules:
             _dict_pop(modules[parent]._modules, leaf)
     protected = _protected_ids(modules)
-    _apply_changes(modules, m, tensors, device, is_global, protected)
+    _apply_changes(modules, m, tensors, device, reader_globals.is_global, protected)
     logger.info(
         "load-diff: installed tensors=%d swapped=%d ops=%d local=%d",
         len(tensors),
@@ -93,8 +85,7 @@ def _build_tensors(
     modules: Dict[str, nn.Module],
     entries: Sequence[TensorEntry],
     storages: Sequence[torch.Tensor],
-    module_level: ModuleLevel,
-    is_global: Callable[[Any], bool],
+    reader_globals: ReaderGlobals,
 ) -> Tuple[List[torch.Tensor], int]:
     tensors: List[torch.Tensor] = []
     used: Set[int] = set()
@@ -109,9 +100,16 @@ def _build_tensors(
             built = None
         if not issubclass(type(built), torch.Tensor) or id(built) in used:
             built = None
-        if built is not None and (
-            (built in module_level and not (len(home) == 2 and home[1][0] == "p"))
-            or _global_holder(modules, home, is_global)
+        # Direct registrations are model-owned. For other homes a swap
+        # could mutate a global tensor or one held by a global container.
+        registered = len(home) == 2 and home[1][0] == "p"
+        if (
+            built is not None
+            and not registered
+            and (
+                built in reader_globals.index
+                or _global_holder(modules, home, reader_globals.is_global)
+            )
         ):
             built = None
         tensor = _new_tensor(view, e.cls, e.requires_grad, built)

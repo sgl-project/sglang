@@ -72,10 +72,10 @@ def _apply_changes(
         with _at(path):
             _place(modules, path, tensor, boundaries, is_global, protected)
 
-    _verify_install(modules=modules, placed=placed)
+    _check_tensor_bindings(modules=modules, placed=placed)
 
 
-def _verify_install(modules, placed):
+def _check_tensor_bindings(modules, placed):
     # A later set/fill can replace an earlier binding, including a scratch alias.
     for path, tensor in placed:
         with _at(path):

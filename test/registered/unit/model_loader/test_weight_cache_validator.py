@@ -381,6 +381,15 @@ class TestFinalState(CustomTestCase):
                     model=model, spec=target, storages={}, attestation=expected
                 )
 
+    def test_empty_hook_table_keeps_its_aliases(self):
+        owner, reader = nn.Module(), nn.Module()
+        owner.table = owner._forward_hooks
+        reader.table = reader._forward_hooks
+        self.check(owner, reader)
+        reader.table = OrderedDict()
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(owner, reader)
+
     def test_ordered_dict_cannot_hide_attributes(self):
         m = nn.Module()
         m.options = OrderedDict()

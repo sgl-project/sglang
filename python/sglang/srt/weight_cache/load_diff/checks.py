@@ -13,13 +13,11 @@ from sglang.srt.weight_cache.schema import StorageMeta
 
 from .format import (
     Manifest,
-    ModuleLevel,
+    ReaderGlobals,
     SnapshotError,
     Structure,
     _named_modules,
     decode_path,
-    is_data_leaf,
-    is_module_level_object,
     path_str,
     resolve_path,
     structure_digest,
@@ -75,30 +73,9 @@ def _dry_run(
             "cannot install",
             [f"{name or '<model>'}: no such module here" for name in missing[:20]],
         )
-    module_ids = {id(mod) for mod in modules.values()}
-    module_level: Optional[ModuleLevel] = None
-
-    def is_global(value: Any) -> bool:
-        nonlocal module_level
-        kind = type(value)
-        # Fast short-circuit matching is_module_level_object exemptions (atoms,
-        # tuples, frozensets, non-set data leaves, tensors, model modules) so
-        # check_install skips scanning sys.modules unless needed.
-        if (
-            issubclass(
-                kind, (type(None), bool, int, float, str, bytes, tuple, frozenset)
-            )
-            or (kind is not set and is_data_leaf(value))
-            or issubclass(kind, torch.Tensor)
-            or id(value) in module_ids
-        ):
-            return False
-        if module_level is None:
-            module_level = ModuleLevel()
-        return is_module_level_object(value, module_level, module_ids)
-
+    reader_globals = ReaderGlobals(modules)
     protected = _protected_ids(modules)
-    unreachable = _unreachable(modules, m, is_global, protected)
+    unreachable = _unreachable(modules, m, reader_globals.is_global, protected)
     if unreachable:
         raise SnapshotError("cannot install", unreachable[:20])
 

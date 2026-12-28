@@ -287,22 +287,26 @@ class ModuleLevel:
         return id(value) in self.ids
 
 
-def is_module_level_object(value: Any, module_level: ModuleLevel, module_ids) -> bool:
-    """Whether writing into ``value`` changes process-global state: it is bound
-    in a Python module's namespace (``module_level``) and is not immutable,
-    data, a tensor or a module of the model (``module_ids``), as walk_model
-    tells them. An opaque object there (a function, say) counts: walk_model
-    never enters one, so no load writes into it."""
-    kind = type(value)
-    if issubclass(kind, _ATOMS + (tuple, frozenset)) or value not in module_level:
-        return False
-    if kind is set:
-        return True
-    return not (
-        is_data_leaf(value)
-        or issubclass(kind, torch.Tensor)
-        or (issubclass(kind, nn.Module) and id(value) in module_ids)
-    )
+class ReaderGlobals:
+    def __init__(self, modules: Dict[str, nn.Module]):
+        self.module_ids = {id(module) for module in modules.values()}
+
+    # Preflight and replay each need a fresh view of reader globals. A
+    # registration-only install never needs to scan sys.modules.
+    @functools.cached_property
+    def index(self) -> ModuleLevel:
+        return ModuleLevel()
+
+    def is_global(self, value: Any) -> bool:
+        kind = type(value)
+        if (
+            issubclass(kind, _ATOMS + (tuple, frozenset, torch.Tensor))
+            or id(value) in self.module_ids
+            # A shared mutable set remains protected even when it holds only atoms.
+            or (kind is not set and is_data_leaf(value))
+        ):
+            return False
+        return value in self.index
 
 
 def is_data_leaf(value: Any) -> bool:

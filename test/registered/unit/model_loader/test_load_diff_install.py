@@ -310,6 +310,20 @@ class TestProcessLocal(CustomTestCase):
 
 
 class TestRoundTrip(CustomTestCase):
+    def test_reader_global_tensor_is_replaced_without_swapping_its_contents(self):
+        owner = nn.Module()
+        owner.table = torch.ones(4)
+        out = export_of(owner, load_diff.record_construction(owner))
+        shared = torch.zeros(4)
+        model = nn.Module()
+        model.table = shared
+        with mock.patch.object(
+            sys.modules[__name__], "READER_TABLE", shared, create=True
+        ):
+            install(model, out.manifest, out.storages)
+        torch.testing.assert_close(model.table, owner.table)
+        torch.testing.assert_close(shared, torch.zeros(4))
+
     def test_initialization_marker_missing_on_meta(self):
         owner = Toy()
         owner._is_hf_initialized = owner.embed._is_hf_initialized = True

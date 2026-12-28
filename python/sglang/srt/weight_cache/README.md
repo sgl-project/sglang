@@ -123,7 +123,7 @@ Start with the four entry points in [`load_diff/`](load_diff/__init__.py).
 3. **Process-local scratch tensors are never shipped.**
    Fields declared via `_process_local_fields` (e.g., mutable kernel workspaces) contribute no storage bytes. `_localize()` rejects any overlap between scratch byte ranges and exported storages (including zero-element views, sliced storages, and distinct storage wrappers over overlapping bytes). Each reader allocates its own zeroed tensor of the recorded dtype/shape/device and binds all of its alias places.
 4. **Write and reference guards.**
-   - `_writable()` and `validate_manifest()` forbid modifying PyTorch bookkeeping (`_parameters`, `_buffers`, `_modules`, hook tables, reserved `MODULE_FIELDS` names), boundaries, or process-global module-level objects (`is_module_level_object`).
+   - `_writable()` and `validate_manifest()` forbid modifying PyTorch bookkeeping (`_parameters`, `_buffers`, `_modules`, hook tables, reserved `MODULE_FIELDS` names), boundaries, or process-global objects. Preflight and replay each build a fresh `ModuleLevel` index on the first lookup that needs it. Direct parameter and buffer registrations skip that lookup. The owner still records globals before loading weights.
    - `_valid_ref_path()` and `_protected_ids()` prevent `["ref", path]` operations from aliasing a protected bookkeeping dict or global object under a new attribute.
    - `_address_keys()`, `_local_address_keys()`, and `_address_tensors()` reject raw pointer addresses stored as dict keys (including inside tuple keys) or 64-bit integer pointer tables.
 5. **Final-state validation.**
@@ -184,7 +184,9 @@ still participate in validation, including the order of ordinary mappings.
 It collects distinct tensors in graph order. A later tensor can contain an
 earlier view, so the layout pass resolves storage ranges after the walk.
 The walker batches MessagePack records without changing their byte order
-and caches class declarations only for that walk.
+and caches class declarations only for that walk. Empty hook dictionaries
+reuse the encoded records for an empty `OrderedDict` after reference tracking,
+so sharing a hook table remains observable.
 The dispatcher starts with common `_HANDLERS` and looks up a lazy handler
 factory in `_MODEL_HANDLERS` by `LoadSpec.model_class`. Register an exact
 class with `_fields` when all its state lives in `vars(obj)`. Otherwise give

@@ -32,6 +32,10 @@ from sglang.srt.weight_cache.schema import LoadSpec
 _HEADER = b"SGV\x05"
 _PARTS = ("Python state", "tensor layout", "storage bytes")
 _SIZE = 32
+_BATCH_BYTES = 64 << 10
+_EMPTY_ORDERED_DICT = msgspec.msgpack.encode(
+    ("object", OrderedDict.__module__, OrderedDict.__qualname__)
+) + msgspec.msgpack.encode(("mapping", 0))
 _StorageRange = tuple[torch.device, int, int]
 
 
@@ -171,7 +175,7 @@ class _Walk:
     def emit(self, *record):
         # Append complete records so batching leaves the attestation bytes unchanged.
         self.encoder.encode_into(record, self.pending, -1)
-        if len(self.pending) >= 64 << 10:
+        if len(self.pending) >= _BATCH_BYTES:
             self._flush()
 
     def _flush(self):
@@ -202,6 +206,17 @@ class _Walk:
             self.emit("ref", self.seen[key])
             return
         self.seen[key] = len(self.seen)
+        # Empty hook tables still have identity and may be aliased by other fields.
+        if (
+            cls is OrderedDict
+            and handler is _Walk._mapping
+            and not obj
+            and not vars(obj)
+        ):
+            self.pending.extend(_EMPTY_ORDERED_DICT)
+            if len(self.pending) >= _BATCH_BYTES:
+                self._flush()
+            return
         self.emit("object", cls.__module__, cls.__qualname__)
 
         if scratch:
