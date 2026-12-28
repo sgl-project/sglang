@@ -313,6 +313,12 @@ def _normalize_attention_output(
 ) -> torch.Tensor:
     # The reference rounds only after the FP32 product. A BF16 destination
     # preserves that rounding and the subsequent transposed projection layout.
+    if dtype == torch.bfloat16 and _is_cuda:
+        from sglang.kernels.ops.diffusion import try_sana_context_scale
+
+        out = try_sana_context_scale(context, normalizer)
+        if out is not None:
+            return out
     if (
         context.is_cuda
         and context.dtype == torch.float32
@@ -327,6 +333,16 @@ def _normalize_attention_output(
             context, normalizer, out=torch.empty_like(context, dtype=dtype)
         )
     return context * normalizer
+
+
+def _value_fp32(value: torch.Tensor) -> torch.Tensor:
+    if _is_cuda:
+        from sglang.kernels.ops.diffusion import try_unpack_sana_value
+
+        out = try_unpack_sana_value(value)
+        if out is not None:
+            return out
+    return value.float()
 
 
 class SanaVideoLinearAttention(nn.Module):
@@ -386,7 +402,7 @@ class SanaVideoLinearAttention(nn.Module):
             self, query_rotate, key_rotate, value, normalizer
         )
         if hidden_states is None:
-            scores = value.float() @ key_rotate.float().transpose(-1, -2)
+            scores = _value_fp32(value) @ key_rotate.float().transpose(-1, -2)
             hidden_states = _normalize_attention_output(
                 scores @ query_rotate.float(), normalizer, original_dtype
             )
@@ -522,9 +538,15 @@ class SanaVideoTransformerBlock(nn.Module):
             )
             if cfg_prefix is not None:
                 cfg_prefix.append(hidden_states)
-        hidden_states = hidden_states + self.attn2(
+        text_update = self.attn2(
             hidden_states, encoder_hidden_states, encoder_attention_mask
         )
+        if _is_cuda:
+            from sglang.kernels.ops.diffusion import add_transposed_residual
+
+            hidden_states = add_transposed_residual(hidden_states, text_update)
+        else:
+            hidden_states = hidden_states + text_update
 
         norm_hidden_states = sana_ln_modulate(
             self.norm2, hidden_states, scale_mlp, shift_mlp, allow_eager=True

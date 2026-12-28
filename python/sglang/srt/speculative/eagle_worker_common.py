@@ -23,7 +23,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import mamba_track_grid
+from sglang.srt.runtime_context import get_exec, get_schedule, mamba_track_grid
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -118,6 +118,45 @@ def check_draft_branch_tail_copy(token_to_kv_pool, topk: int, page_size: int) ->
             "a draft KV pool with DCP-collapsed rows; run with "
             "--speculative-eagle-topk 1."
         )
+
+
+def build_topk1_chain_buffers(
+    *,
+    topk: int,
+    num_steps: int,
+    num_draft_tokens: int,
+    device: torch.device | str,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    # For topk=1 the tree is a runtime-invariant chain; callers must
+    # rebuild after any change to num_steps / num_draft_tokens.
+    if topk != 1:
+        return None, None
+    # _override_worker_state can set both directly, bypassing the hook that
+    # pins this relation; the fast path is only valid when it holds.
+    assert num_draft_tokens == num_steps + 1, (
+        "topk=1 requires speculative_num_draft_tokens == speculative_num_steps + 1, "
+        f"got {num_draft_tokens} and {num_steps}"
+    )
+    decode_max_bs = (
+        get_exec().graph.cuda_graph_config.decode.max_bs
+        if get_exec().graph.cuda_graph_config is not None
+        else None
+    )
+    max_bs = max(
+        decode_max_bs or 0,
+        get_schedule().max_running_requests or 0,
+        1,
+    )
+    # A single-step chain has no parent entries (slow path drops the last
+    # step). repeat (not expand): the kernel reads these as contiguous.
+    parent_width = num_steps if num_steps > 1 else 0
+    parents_prealloc = torch.arange(
+        -1, parent_width - 1, dtype=torch.long, device=device
+    ).repeat(max_bs, 1)
+    score_indices_prealloc = torch.arange(
+        num_steps, dtype=torch.long, device=device
+    ).repeat(max_bs, 1)
+    return parents_prealloc, score_indices_prealloc
 
 
 def duplicate_prefix_tail_to_draft_branches(
