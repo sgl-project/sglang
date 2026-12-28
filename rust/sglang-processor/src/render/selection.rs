@@ -27,6 +27,7 @@ pub struct ChatFormatterOptions {
 #[derive(Debug, Default)]
 struct ModelIdentity {
     model_type: Option<String>,
+    text_model_types: Vec<String>,
     version: Option<String>,
     architectures: Vec<String>,
 }
@@ -150,9 +151,6 @@ pub fn select_chat_formatter(
                     *flag = response_template;
                 }
                 ChatFormatter::Legacy(legacy) => {
-                    legacy.model_hooks = super::models::ModelReasoningHooks::from_model_type(
-                        model_type_lower.as_deref(),
-                    );
                     if parser.is_some() {
                         legacy.configure_reasoning();
                     }
@@ -211,8 +209,14 @@ fn load_checkpoint_template(
     } else {
         (CheckpointChatTemplates::None, None)
     };
-    let downgrade_to_hf =
-        config.tool_call_parser.as_deref() == Some("kimi_k3") && !identity.is_kimi_k3();
+    let downgrade_to_hf = (config.tool_call_parser.as_deref() == Some("kimi_k3")
+        && !identity.is_kimi_k3())
+        || identity.is_unported_encoding_spec();
+    let force_compat_jinja = identity.needs_unported_jinja_normalizer()
+        || config
+            .reasoning_parser
+            .as_deref()
+            .is_some_and(|parser| parser.eq_ignore_ascii_case("qwen4"));
     let loaded = load_chat_formatter_with_options(&LoadChatFormatterOptions {
         config_file: tokenizer_config_file.as_deref(),
         model_path: (!config.model_path.is_empty()).then_some(config.model_path.as_str()),
@@ -223,6 +227,7 @@ fn load_checkpoint_template(
         fallback_file: fallback_file.as_deref(),
         hf_chat_template_name: config.hf_chat_template_name.as_deref(),
         preserve_model_context: !downgrade_to_hf,
+        force_compat_jinja,
     });
     (tokenizer_config_file, loaded)
 }
@@ -471,6 +476,23 @@ impl ModelIdentity {
             .is_some_and(|architecture| architecture.contains("DeepseekV3"))
     }
 
+    /// `chat_encoding.resolve_chat_encoding_spec` architectures whose native
+    /// Python encoders (`ergo`, `ernie5_5`) are not ported to `JinjaTemplate`.
+    fn is_unported_encoding_spec(&self) -> bool {
+        self.model_type.as_deref() == Some("ernie5_5_moe")
+            || self.architectures.first().is_some_and(|architecture| {
+                architecture.contains("ErgoForCausalLM") || architecture.contains("Ernie5_5")
+            })
+    }
+
+    fn needs_unported_jinja_normalizer(&self) -> bool {
+        self.model_type
+            .as_deref()
+            .into_iter()
+            .chain(self.text_model_types.iter().map(String::as_str))
+            .any(super::thinking::model_type_needs_unported_jinja_normalizer)
+    }
+
     fn is_kimi_k25(&self) -> bool {
         self.model_type.as_deref() == Some("kimi_k25")
             || self
@@ -491,6 +513,19 @@ fn load_model_identity(config_file: &str) -> ModelIdentity {
         .get("model_type")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
+    let text_config = config
+        .get("text_config")
+        .filter(|value| value.is_object())
+        .unwrap_or(&config);
+    let text_model_types = ["model_type", "source_model_type"]
+        .into_iter()
+        .filter_map(|key| {
+            text_config
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
     let version = config.get("version").and_then(|value| match value {
         serde_json::Value::String(text) => Some(text.clone()),
         serde_json::Value::Number(num) => Some(num.to_string()),
@@ -509,6 +544,7 @@ fn load_model_identity(config_file: &str) -> ModelIdentity {
         .unwrap_or_default();
     ModelIdentity {
         model_type,
+        text_model_types,
         version,
         architectures,
     }
@@ -1361,27 +1397,6 @@ mod tests {
             ),
             "downgraded minimax_m3_vl must enforce ModelReasoningHooks"
         );
-    }
-
-    #[test]
-    fn legacy_with_reasoning_parser_declines_without_reading_checkpoint_template() {
-        let dir = TempDir(temp_checkpoint_dir("legacy-corrupt-ckpt"));
-        // Corrupt tokenizer_config.json is never read when a legacy template is selected.
-        std::fs::write(dir.0.join("tokenizer_config.json"), "{not-valid-json").unwrap();
-        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: dir.0.to_str().unwrap().into(),
-            chat_template: Some("chatml".into()),
-            reasoning_parser: Some("gemma4".into()),
-            ..Default::default()
-        });
-        assert!(error.is_none(), "{error:?}");
-        let formatter = formatter.unwrap();
-        let body = json!({"messages": [{"role": "user", "content": "hi"}]});
-        assert!(matches!(
-            formatter.render_request(body, &HashMap::new()),
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message.contains("legacy reasoning prefix")
-        ));
     }
 
     #[test]

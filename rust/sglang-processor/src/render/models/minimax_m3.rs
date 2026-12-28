@@ -136,7 +136,7 @@ pub(in crate::render) fn validate_request(request: &Value) -> Result<(), String>
     validate(request, messages)
 }
 
-pub(super) fn validate_thinking(request: &Value) -> Result<(), String> {
+pub(super) fn validate_reasoning_inputs(request: &Value) -> Result<(), String> {
     let thinking = &request["thinking"];
     if !thinking.is_null() {
         let kind = &thinking["type"];
@@ -149,13 +149,6 @@ pub(super) fn validate_thinking(request: &Value) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
-}
-
-/// `_validate_minimax_m3_request`: the thinking type, the effort within the
-/// enum, a lone leading `root` message, and every tool call answered.
-fn validate(request: &Value, messages: &[Value]) -> Result<(), String> {
-    validate_thinking(request)?;
     // The request's own effort (`reasoning_effort`, or the kwargs one when that is
     // unset) must be in the enum; a server default outside it is dropped instead.
     let own_effort = normalized_request_effort(request)?;
@@ -177,6 +170,13 @@ fn validate(request: &Value, messages: &[Value]) -> Result<(), String> {
             REASONING_EFFORTS.join(", ")
         ));
     }
+    Ok(())
+}
+
+/// `_validate_minimax_m3_request`: the thinking type, the effort within the
+/// enum, a lone leading `root` message, and every tool call answered.
+fn validate(request: &Value, messages: &[Value]) -> Result<(), String> {
+    validate_reasoning_inputs(request)?;
     let roots: Vec<usize> = (0..messages.len())
         .filter(|&i| has_role(&messages[i], "root"))
         .collect();
