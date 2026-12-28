@@ -35,9 +35,10 @@ Refer to the [official SGLang installation guide](../../../docs/get-started/inst
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, deployment strategy, and capabilities.
 
-import { KimiK25Deployment } from '/src/snippets/autoregressive/kimi-k25-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/moonshotai/kimi-k25.jsx";
 
-<KimiK25Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -1119,9 +1120,9 @@ Pending update...
 
 We use SGLang's built-in benchmarking tool with the `random` dataset for standardized performance evaluation.
 
-:::info AMD GPU TP Constraint
-Kimi-K2.5 requires TP &lt;= 4 on AMD GPUs. The model has 64 attention heads, and the AITER MLA kernel requires `heads_per_gpu % 16 == 0`. With TP=4, each GPU gets 16 heads (valid). With TP=8, each GPU gets 8 heads (invalid).
-:::
+<Info>
+**AMD GPU TP Constraint:** Kimi-K2.5 requires TP `<= 4` on AMD GPUs. The model has 64 attention heads, and the AITER MLA kernel requires `heads_per_gpu % 16 == 0`. With TP=4, each GPU gets 16 heads (valid). With TP=8, each GPU gets 8 heads (invalid).
+</Info>
 
 #### 5.3.1 Latency Benchmark
 

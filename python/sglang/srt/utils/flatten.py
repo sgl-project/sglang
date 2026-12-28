@@ -15,6 +15,17 @@ from itertools import chain, compress
 from typing import List
 
 
+def is_prompt_column_name(name: str) -> bool:
+    """Names start with ``input_``; the built-in logprob column families are reserved."""
+    return (
+        name.startswith("input_")
+        and len(name) > len("input_")
+        and not name.startswith(
+            ("input_top_logprobs", "input_token_logprobs", "input_token_ids_logprobs")
+        )
+    )
+
+
 def flatten_hidden(hs):
     """Flatten one request's hidden states into a flat ``val`` buffer plus a
     per-row ``lens`` vector (one row per output position). Each top-level element
