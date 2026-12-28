@@ -41,7 +41,7 @@ class _FakeGroup:
         )
 
 
-def _row_argmax(logits, softcap, valid, start):
+def _row_argmax(logits, softcap, valid, start, split_rows=True):
     """softcap_row_argmax on finite logits, without its CUDA kernel."""
     value, index = logits[:, :valid].max(dim=-1)
     return torch.stack([value, (index + start).float()], dim=-1)

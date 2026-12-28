@@ -154,7 +154,9 @@ def distributed_argmax(
     row block per rank and the result is this rank's first ``local_rows`` rows.
     """
     pg = layout.process_group() if group is None else group
-    pairs = softcap_row_argmax(logits, None, layout.vocab.valid, layout.vocab.start)
+    pairs = softcap_row_argmax(
+        logits, None, layout.vocab.valid, layout.vocab.start, split_rows=True
+    )
     tokens = merge_row_argmax_shards(
         pg.all_gather(pairs, dim=0).view(pg.world_size, -1, 2)
     ).unsqueeze(1)

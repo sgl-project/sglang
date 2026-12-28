@@ -134,8 +134,9 @@ def test_argmax_explicit_workspace() -> None:
     assert torch.all(workspace == 0)
 
 
+@pytest.mark.parametrize("softcap", [None, 30.0])
 @pytest.mark.parametrize("vocab", [3, 32773])
-def test_row_argmax_over_four_vocab_shards(vocab) -> None:
+def test_row_argmax_over_four_vocab_shards(vocab, softcap) -> None:
     """Merged shard pairs equal torch.argmax on ties and +-inf, a shard with no
     valid column never wins, and a row with NaN still gives an in-vocab token."""
     torch.manual_seed(168)
@@ -157,9 +158,14 @@ def test_row_argmax_over_four_vocab_shards(vocab) -> None:
         # Columns past the valid ones hold NaN, which the kernel must skip.
         padded = torch.full((11, width + 3), float("nan"), device="cuda")
         padded[:, : end - start] = logits[:, start:end]
-        pairs.append(softcap_row_argmax(padded, None, end - start, start))
+        pairs.append(
+            softcap_row_argmax(padded, softcap, end - start, start, split_rows=True)
+        )
     actual = merge_row_argmax_shards(torch.stack(pairs))
-    torch.testing.assert_close(actual[:8], torch.argmax(logits[:8], -1))
+    expected = logits[:8].float()
+    if softcap is not None:
+        expected = softcap * torch.tanh(expected / softcap)
+    torch.testing.assert_close(actual[:8], torch.argmax(expected, -1))
     assert ((actual[8:] >= 0) & (actual[8:] < vocab)).all(), actual[8:]
 
 
