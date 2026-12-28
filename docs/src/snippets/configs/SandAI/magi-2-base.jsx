@@ -1,4 +1,4 @@
-// MAGI-2 (480B single-stage Magi2BasePipeline) deployment command builder.
+// MAGI-2 (482B single-stage Magi2BasePipeline) deployment command builder.
 // Source of truth for hardware x quality-gate launch flags and /v1/videos payloads.
 export const config = (() => {
   const AMD = new Set(["mi355x", "mi350x"]);
@@ -307,7 +307,7 @@ export const config = (() => {
         flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
 
         const warnings = [
-          "Validate this exact HTTP server and request combination on your hardware; offline 480B benchmarks are listed below.",
+          "Validate this exact HTTP server and request combination on your hardware; offline 482B benchmarks are listed below.",
         ];
         if (sol) {
           warnings.push("Check for MAGI-2 Sol attention active in the worker log. Short inputs and video references can fall back to FlashAttention.");

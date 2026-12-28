@@ -1,39 +1,58 @@
 ---
 title: MAGI-2
-description: "Run MAGI-2 (480B) on NVIDIA and AMD GPUs. Choose a configuration, generate a clip with audio, and measure memory and latency."
+description: "Run MAGI-2 (482B) on NVIDIA and AMD GPUs. Choose a configuration, generate a clip with audio, and measure memory and latency."
 tag: NEW
 modalities: [video, audio]
 use_cases: [video-generation]
 capabilities: [t2v, i2v, moe]
-highlights: ["480B", "Multi-reference", "720p"]
+highlights: ["482B", "Multi-reference", "720p"]
 ---
 
-<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>480B</span><span>Multi-reference</span><span>720p</span></div>
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>482B</span><span>Multi-reference</span><span>720p</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/SandAI/magi-2-base.jsx';
 
 ## 1. Quick start
 
-Start with a **2-second text-to-video request with audio**, BF16 and Cache-DiT off. Then [choose a profile](#three-starting-configurations) for a 10-second clip. Start with **Balanced** for general use or try **Fast** to reduce latency.
+Install SGLang directly from [PR #62561](https://github.com/sgl-project/sglang/pull/62561). On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
 
-Use Linux, FFmpeg, jq and the [diffusion dependencies](/docs/sglang-diffusion/installation) for your accelerator. Install from a checkout with MAGI-2 support, point `MODEL_PATH` at the [assembled checkpoint](#prepare-the-checkpoint), and launch from a clean shell without inherited `SGLANG_MAGI2_*` or `SGLANG_CACHE_DIT_*` overrides.
+<Tabs>
+<Tab title="NVIDIA CUDA">
+Use `uv` and a driver compatible with CUDA 13.4. The default BF16 configuration on four B300s streams part of the DiT from host memory. Budget about **1 TiB of host RAM**.
 
-The default command (BF16 on four B300s) streams part of the DiT from host memory. Budget about **1 TiB of host RAM** for it. The FP8 profile on four B300s keeps all 40 layers on the GPUs.
-
-On AMD, use a ROCm environment with matching PyTorch and AITER builds. Skip the CUDA installation commands below and set `MODEL_PATH` in your shell.
-
-```bash Install from the repository root (CUDA)
-uv pip install -e "python[diffusion]" --prerelease=allow
-uv pip install "transformers==5.19.0"  # Match the offline measurements below
+```bash Install directly from PR #62561
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git@refs/pull/62561/head#subdirectory=python'
 export MODEL_PATH=/data/MAGI-2
 ```
+</Tab>
+<Tab title="AMD ROCm">
+Start with a [ROCm environment](/docs/hardware-platforms/amd_gpu) with matching PyTorch and AITER builds. Fetch the same PR to build the HIP kernels for MI350X and MI355X.
+
+```bash Build from PR #62561
+git init sglang-magi2
+cd sglang-magi2
+git fetch --depth=1 https://github.com/sgl-project/sglang.git refs/pull/62561/head
+git checkout --detach FETCH_HEAD
+python -c 'import torch; assert torch.version.hip, "ROCm PyTorch required"'
+(cd python/sglang/kernels/aot && AMDGPU_TARGET=gfx950 python setup_rocm.py install)
+cp python/pyproject_other.toml python/pyproject.toml
+python -m pip list --format=freeze | grep -E '^(torch|triton)' > rocm-constraints.txt
+python -m pip install -c rocm-constraints.txt -e "python[all_hip]"
+export MODEL_PATH=/data/MAGI-2
+```
+</Tab>
+</Tabs>
+
+Start with a 2-second 720p clip in BF16 with Cache-DiT off. Then [choose a profile](#three-starting-configurations) for longer clips.
 
 <Deployment config={config} />
 
 ## 2. Model capabilities
 
-MAGI-2 runs a 480B mixture-of-experts diffusion transformer (`Magi2BasePipeline`: 40 blocks, hidden size 6144, 64Q/8KV GQA with attention sinks, 4-stream mHC, 16-head × 256-expert top-8 MoE on blocks 2–37) that synthesizes video and synchronized 44.1 kHz stereo audio in one 16-step Euler trajectory without classifier-free guidance (`guidance_scale=1`). You can condition on text alone, lock the opening latent with a first frame, or pass ordered reference images, videos, and audio tracks (`ref_1`, `ref_2`, ...).
+[MAGI-2](https://huggingface.co/sand-ai/MAGI-2) runs a 482B mixture-of-experts diffusion transformer (`Magi2BasePipeline`: 40 blocks, hidden size 6144, 64Q/8KV GQA with attention sinks, 4-stream mHC, 16-head × 256-expert top-8 MoE on blocks 2–37) that synthesizes video and synchronized 44.1 kHz stereo audio in one 16-step Euler trajectory without classifier-free guidance (`guidance_scale=1`). You can condition on text alone, lock the opening latent with a first frame, or pass ordered reference images, videos, and audio tracks (`ref_1`, `ref_2`, ...).
 
 Choose MAGI-2 for direct 720p/25 fps or 540p/12.5 fps generation with multimodal references. The [114B Preview and Refiner pipeline](/cookbook/diffusion/SandAI/MAGI-2-preview) uses separate checkpoints and a two-stage 1080p refiner; a MAGI-2 Base request runs a single stage and does not invoke the refiner automatically.
 
@@ -387,7 +406,7 @@ These measurements use MAGI-2 Base revision `3cd23d8b`. The airport departure bo
 
 On four B300s, D2 finished in 119.36 s with PCM cosine 0.8255. D3 retained more of the waveform. On eight H200s, D4 improved LPIPS from 0.2742 to 0.1902 compared with D2 on this prompt. Check speech and motion on your own inputs before reducing the number of dense steps.
 
-On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU and saved 11.92 s over Balanced. PCM cosine fell from 0.9832 to 0.4133 on this prompt. Listen to both clips to assess speech quality. Balanced exceeded BF16 peak memory because it [retained a BF16 copy of the experts](/docs/sglang-diffusion/magi2-optimization#amd-expert-memory) for non-video tokens.
+On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU and saved 11.92 s over Balanced. PCM cosine fell from 0.9832 to 0.4133 on this prompt. Listen to both clips to assess speech quality. Balanced exceeded BF16 peak memory because it retained a BF16 copy of the experts for non-video tokens.
 
 <Accordion title="Measurement method and warmup">
 - **Software** used Transformers 5.19.0 and PyTorch 2.15.0+cu134 on NVIDIA or 2.11.0+rocm10.0.0 on AMD. The eight-GPU MI355X runs enabled `SGLANG_ROCM_MHA_V4=1`.
@@ -451,4 +470,4 @@ The three-image examples use different inputs across machines. On the B300 examp
 
 A separate four-H200 **HTTP** check took 518.56 s with BF16 and 227.28 s with Sol D2 for a first-frame dialogue clip. This measures submission through completion polling and excludes the file download.
 
-See [MAGI-2 optimization](/docs/sglang-diffusion/magi2-optimization) for attention, expert kernels, communication and cache schedules.
+See [MAGI-2 optimization](https://github.com/sgl-project/sglang/blob/6a10b48e052d6288810cdd89620b26d1775bc483/docs/docs/sglang-diffusion/magi2-optimization.mdx) for attention, expert kernels, communication and cache schedules.
