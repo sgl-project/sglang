@@ -12,6 +12,9 @@ from sglang.kernels.ops.attention.deep_select import (
     topk_page_transform,
 )
 from sglang.kernels.ops.attention.dsa.litetopk_prefill import fp4_indexer_topk
+from sglang.kernels.ops.attention.dsa.litetopk_prefill.fp4_indexer import (
+    FP4_INDEXER_MAX_KEYS,
+)
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
 )
@@ -88,19 +91,37 @@ class FullTopKIndexer:
             return
         out = inputs.out_raw_indices[: data.num_rows]
         shard = inputs.row_shard
-        if self.use_prefill_lite_topk and _lite_topk_wins(
-            data.num_rows if shard is None else shard.rows_per_rank(data.num_rows),
-            max(data.lens_per_request),
+        max_len = max(data.lens_per_request)
+        if (
+            self.use_prefill_lite_topk
+            and data.k_slots.shape[0] <= FP4_INDEXER_MAX_KEYS
+            and _lite_topk_wins(
+                data.num_rows if shard is None else shard.rows_per_rank(data.num_rows),
+                max_len,
+            )
         ):
             if shard is None:
-                self._prefill_lite_topk(inputs, data, out)
+                self._prefill_lite_topk(inputs, data, out, max_len=max_len)
             else:
                 local = out.new_full(
                     (shard.rows_per_rank(data.num_rows), out.shape[1]), -1
                 )
                 local_data = data.narrow(shard.local_rows(data.num_rows))
+                local_max_len = max(
+                    (
+                        ln
+                        for ln, nr in zip(
+                            local_data.lens_per_request, local_data.rows_per_request
+                        )
+                        if nr > 0
+                    ),
+                    default=0,
+                )
                 self._prefill_lite_topk(
-                    inputs, local_data, local[: local_data.num_rows]
+                    inputs,
+                    local_data,
+                    local[: local_data.num_rows],
+                    max_len=local_max_len,
                 )
                 out.copy_(shard.gather(local, data.num_rows))
             data.write_page_indices(inputs)
@@ -121,6 +142,8 @@ class FullTopKIndexer:
         inputs: PrefillInputs,
         data: DeepGEMMPrefillData,
         out: torch.Tensor,
+        *,
+        max_len: int,
     ) -> None:
         """Request-local compressed positions into ``out`` from the fp4 indexer + bf16 top-k."""
         # The indexer's scale tensor map needs a multiple of 4 keys: pad with slot 0, past every row's range.
@@ -130,14 +153,6 @@ class FullTopKIndexer:
             slots = torch.cat([slots, slots[:1].expand(pad)])
         kv_fp4, kv_sf = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
             inputs.layer_id, slots
-        )
-        max_len = max(
-            (
-                ln
-                for ln, nr in zip(data.lens_per_request, data.rows_per_request)
-                if nr > 0
-            ),
-            default=0,
         )
         fp4_indexer_topk(
             data.q_fp4,

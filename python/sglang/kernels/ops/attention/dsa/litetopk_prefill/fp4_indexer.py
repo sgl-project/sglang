@@ -25,6 +25,8 @@ FP4_INDEXER_HEAD_DIM = 128
 # Slab width: the real-data candidate maximum is ~6K per row (DESIGN.md).
 FP4_INDEXER_CAP = 12288
 FP4_INDEXER_NUM_HEADS = (32, 64)
+# Matches CHECK_HOST(div_ceil(num_kv, 128) <= 65530) in fp4_indexer.cuh (a multiple of 4).
+FP4_INDEXER_MAX_KEYS = 65530 * 128
 
 
 class Fp4IndexerCandidates(NamedTuple):
