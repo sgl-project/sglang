@@ -1,30 +1,8 @@
-"""Guard the MLX stub's ``ModelRunner`` overrides against drift.
-
-The base ``ModelRunner.alloc_memory_pool`` runs ``_init_pools`` which
-asserts ``is_draft_worker`` (model_runner_kv_cache_mixin.py:409); the
-MLX stub manages its own KV cache via ``MlxAttentionKVPool`` and must
-short-circuit that GPU-allocation path.  If the override is lost, every
-MLX startup crashes inside ``Scheduler.init_target_memory_pool``.
-
-Similarly, the base ``init_attention_backends`` constructs the torch
-attention backend named by ``server_args.attention_backend``; MLX never
-uses one, and some backends read real KV buffers in ``__init__``, which
-crashes on ``_DummyKVCache``.
-
-The graph runners enter the runner's model scope during warmup; the stub,
-which builds no Torch model, must support it.
-
-The base ``preloaded_weights_bytes`` property reads the Torch model loader.
-The MLX stub never creates one because its native runner owns model loading
-and KV sizing, so it must report zero for the Torch accounting hook.
-
-The checks are MLX-gated because importing the stub pulls in ``mlx.core``.
-"""
+"""MLX ``ModelRunner`` stubs preserve native KV, attention, model scope, and weight accounting."""
 
 from __future__ import annotations
 
 import importlib.util
-import inspect
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -48,8 +26,8 @@ if _HAS_MLX:
         resolve_model_execution_configs,
     )
     from sglang.srt.hardware_backend.mlx.model_runner_stub import MlxModelRunnerStub
+    from sglang.srt.hardware_backend.mlx.tp_worker import MlxTpModelWorker
     from sglang.srt.layers.moe.utils import initialize_moe_config
-    from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.runner.base_runner import BaseRunner
@@ -74,10 +52,13 @@ class TestMlxRunnerPoolContract(CustomTestCase):
         )
         runner.token_to_kv_pool = SimpleNamespace(size=64)
         runner.token_to_kv_pool_allocator = SimpleNamespace()
-        worker = object.__new__(TpModelWorker)
+        worker = object.__new__(MlxTpModelWorker)
         worker._model_runner = runner
         worker.model_runner_list = [runner]
-        worker.model_config = SimpleNamespace(context_len=128)
+        worker.model_config = SimpleNamespace(
+            context_len=128,
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+        )
         worker.dllm_algorithm = None
         worker.random_seed = 0
         worker.device = "cpu"
@@ -128,48 +109,6 @@ class TestMlxRunnerPoolContract(CustomTestCase):
                     entries[ModelRole.TARGET].shared_experts,
                 )
                 self.assertEqual(get_model().shared_experts.num_fused_shared_experts, 0)
-
-    def test_stub_overrides_base_alloc_memory_pool(self):
-        self.assertIn(
-            "alloc_memory_pool",
-            vars(MlxModelRunnerStub),
-            msg=(
-                "MlxModelRunnerStub lost its alloc_memory_pool override. "
-                "Without it the base ModelRunner.alloc_memory_pool runs "
-                "_init_pools, which asserts is_draft_worker "
-                "(model_runner_kv_cache_mixin.py:409) and crashes every "
-                "MLX startup. Re-add the no-op override."
-            ),
-        )
-        self.assertIsNot(
-            MlxModelRunnerStub.alloc_memory_pool,
-            ModelRunner.alloc_memory_pool,
-            msg="alloc_memory_pool must be overridden on the MLX stub, "
-            "not inherited from ModelRunner.",
-        )
-
-    def test_stub_alloc_memory_pool_binds_with_no_args(self):
-        sig = inspect.signature(MlxModelRunnerStub.alloc_memory_pool)
-        try:
-            sig.bind(object())
-        except TypeError as exc:
-            self.fail(
-                "MlxModelRunnerStub.alloc_memory_pool must accept a no-arg "
-                f"call (scheduler default): {exc}"
-            )
-
-    def test_stub_alloc_memory_pool_binds_with_optional_config(self):
-        class _FakeConfig:
-            pass
-
-        sig = inspect.signature(MlxModelRunnerStub.alloc_memory_pool)
-        try:
-            sig.bind(object(), _FakeConfig())
-        except TypeError as exc:
-            self.fail(
-                "MlxModelRunnerStub.alloc_memory_pool must accept an "
-                f"optional MemoryPoolConfig argument: {exc}"
-            )
 
     def test_stub_overrides_base_init_attention_backends(self):
         self.assertIn(

@@ -35,7 +35,7 @@ from sglang.srt.layers.quantization.utils import (
     swap_w13_to_w31,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_hip, is_sail, is_xpu
+from sglang.srt.utils import is_sail, is_xpu
 from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
@@ -47,7 +47,6 @@ if TYPE_CHECKING:
 
 __all__ = ["CompressedTensorsW8A8Fp8MoE"]
 
-_is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_sail = is_sail()
 _use_aiter = use_aiter()

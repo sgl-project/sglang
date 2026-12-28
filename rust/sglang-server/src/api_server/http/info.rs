@@ -1,5 +1,5 @@
-//! Common control-plane endpoints — `/server_info`, `/get_model_info`
-//! (+ `/model_info` alias), `/flush_cache`, `/weights_checker`,
+//! Common control-plane endpoints — `/server_info`, `/model_info`,
+//! `/flush_cache`, `/weights_checker`,
 //! `/start_profile`, `/stop_profile`, `/abort_request`, backed by typed operations on
 //! [`crate::api_server::handlers::CoreHandle`]. Data-plane endpoints (incl. `/health*`,
 //! which round-trips a generate probe) live in the sibling `native_api` and
@@ -39,7 +39,6 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         // Control-plane: the core performs the typed operation and this
         // adapter renders its result as one non-streamed JSON response.
         .declared_route("/server_info", get(server_info))
-        .declared_route("/get_server_info", get(get_server_info))
         // Liveness and readiness flags, no scheduler round-trip: `/ping` is
         // the SageMaker probe (a paused server still answers 200), `/ready`
         // also needs the server unpaused.
@@ -58,9 +57,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .declared_route("/scale_elastic_ep", post(scale_elastic_ep))
         .declared_route("/is_scaling_elastic_ep", get(is_scaling_elastic_ep))
         .merge(dumper_routes())
-        // Static config, no scheduler round-trip. `/get_model_info` (+ `/model_info`
-        // alias).
-        .declared_route("/get_model_info", get(model_info))
+        // Static config, no scheduler round-trip.
         .declared_route("/model_info", get(model_info))
         .declared_route("/flush_cache", get(flush_cache).post(flush_cache))
         .declared_route("/weights_checker", get(check_weights).post(check_weights))
@@ -464,7 +461,10 @@ async fn forward_control_req(
     // so only a request sent straight to this route carries their message;
     // refuse it too, or the peer route would bypass that refusal.
     if state.server_args.api_keys.admin_api_key.is_none()
-        && routes.iter().copied().any(super::auth::is_admin_force)
+        && routes
+            .iter()
+            .copied()
+            .any(|route| super::auth::is_admin_force(route, &state.server_args.api_keys))
     {
         return super::auth::admin_key_missing();
     }
@@ -608,7 +608,7 @@ async fn await_server_info(state: &AppState) -> Result<ServerInfo, Response> {
     }
 }
 
-/// `GET /get_model_info` (+ `/model_info` alias) — serialize the shared static
+/// `GET /model_info` — serialize the shared static
 /// model metadata, Python's launch-time model fields last (no scheduler
 /// round-trip).
 async fn model_info(State(state): State<Arc<AppState>>) -> Response {
@@ -647,15 +647,6 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// The deprecated alias Python keeps, warning on each use.
-async fn get_server_info(state: State<Arc<AppState>>) -> Response {
-    tracing::warn!(
-        "Endpoint '/get_server_info' is deprecated and will be removed in a future version. \
-         Please use '/server_info' instead."
-    );
-    server_info(state).await
-}
-
 /// `GET /ping` — Python's `is_healthy()`: up, not shutting down, and no
 /// runtime thread dead of a panic; an intentional pause still answers 200.
 /// An empty body either way.
@@ -688,8 +679,9 @@ async fn get_hicache_l3_cache_layout(State(state): State<Arc<AppState>>) -> Resp
     }
 }
 
-/// `GET|POST /configure_logging` — Python's empty 200; an unknown level is
-/// refused (Python's `setLevel` raises, which its route does not catch).
+/// `GET|POST /configure_logging` — Python's empty 200; a setting that cannot
+/// be applied is a 400 (Python's `setLevel` raises on an unknown level, which
+/// its route does not catch).
 async fn configure_logging(
     State(state): State<Arc<AppState>>,
     body: Result<Json<api::ConfigureLoggingRequest>, JsonRejection>,
@@ -1164,7 +1156,7 @@ mod tests {
                 metadata: CoreMetadata::from(server_args.as_ref())
                     .with_server_info_state_keys(server_info_state_keys),
                 metrics: None,
-                request_log: None,
+                request_log: Some(crate::api_server::core::RequestLogControl::off()),
                 generate_validator: None,
                 abort_hook: None,
             },
@@ -1178,6 +1170,7 @@ mod tests {
                 server_args,
                 chat_formatter: None,
                 generate_hook: None,
+                generate_body_hook: None,
                 openai_chat: None,
             }),
             intake_rx,
@@ -1221,36 +1214,33 @@ mod tests {
         });
         let app = routes().with_state(state);
 
-        for path in ["/get_model_info", "/model_info"] {
-            let response = app
-                .clone()
-                .oneshot(
-                    HttpRequest::builder()
-                        .uri(path)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let body = response_json(response).await;
-            assert_eq!(body["model_path"], "/model");
-            assert_eq!(body["served_model_name"], "served");
-            assert_eq!(body["tokenizer_path"], "/tokenizer");
-            assert_eq!(body["is_generation"], true);
-            assert_eq!(body["weight_version"], "weights-v1");
-            assert_eq!(body["load_format"], "safetensors");
-            assert_eq!(body["reasoning_parser"], "reasoner");
-            assert_eq!(body["tool_call_parser"], "tools");
-            assert_eq!(body["disaggregation_mode"], "prefill");
-            assert!(body["preferred_sampling_params"].is_null());
-            // Python's launch-time model fields follow the typed ones.
-            let keys: Vec<_> = body.as_object().unwrap().keys().collect();
-            assert_eq!(
-                keys[keys.len() - 2..],
-                ["has_image_understanding", "architectures"]
-            );
-            assert_eq!(body["architectures"], serde_json::json!(["Arch"]));
-        }
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/model_info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response_json(response).await;
+        assert_eq!(body["model_path"], "/model");
+        assert_eq!(body["served_model_name"], "served");
+        assert_eq!(body["tokenizer_path"], "/tokenizer");
+        assert_eq!(body["is_generation"], true);
+        assert_eq!(body["weight_version"], "weights-v1");
+        assert_eq!(body["load_format"], "safetensors");
+        assert_eq!(body["reasoning_parser"], "reasoner");
+        assert_eq!(body["tool_call_parser"], "tools");
+        assert_eq!(body["disaggregation_mode"], "prefill");
+        assert!(body["preferred_sampling_params"].is_null());
+        // Python's launch-time model fields follow the typed ones.
+        let keys: Vec<_> = body.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys[keys.len() - 2..],
+            ["has_image_understanding", "architectures"]
+        );
+        assert_eq!(body["architectures"], serde_json::json!(["Arch"]));
     }
 
     #[tokio::test]
@@ -1287,10 +1277,18 @@ mod tests {
             "launch_command": "launch --tp-size 4",
             "instance_id": "stale-launch-instance-id",
         });
-        // Gathered in no particular order; published by rank.
+        // Gathered in no particular order; published by rank, with the TLS
+        // twin of a listener that has one.
         let listeners = ["http://10.0.0.1:30000", "http://[fd00::2]:30000"];
+        let rank1_tls = "https://[fd00::2]:31000";
         let rust_server_endpoints = match dp_rank {
-            Some(_) => vec![endpoint(1, listeners[1]), endpoint(0, listeners[0])],
+            Some(_) => vec![
+                RustServerEndpoint {
+                    tls_endpoint: Some(rank1_tls.to_owned()),
+                    ..endpoint(1, listeners[1])
+                },
+                endpoint(0, listeners[0]),
+            ],
             None => Vec::new(),
         };
         // An embedding package registers its own scheduler fields by name.
@@ -1508,7 +1506,7 @@ mod tests {
         let expected_dp_listeners = (dp_rank == Some(0)).then(|| {
             serde_json::json!([
                 {"dp_rank": 0, "url": listeners[0]},
-                {"dp_rank": 1, "url": listeners[1]},
+                {"dp_rank": 1, "url": listeners[1], "tls_url": rank1_tls},
             ])
         });
         assert_eq!(body.get("dp_listeners"), expected_dp_listeners.as_ref());
@@ -1519,6 +1517,7 @@ mod tests {
         RustServerEndpoint {
             dp_rank,
             endpoint: endpoint.to_owned(),
+            tls_endpoint: None,
             peer_token: Some(peer_token(dp_rank)),
         }
     }
@@ -2579,6 +2578,23 @@ mod tests {
         assert!(admission.try_accept());
         drop(request);
         let _ = response.await;
+
+        // An embedding package declared the profile routes optional: without
+        // an admin key, the relayed profile stop reaches the scheduler.
+        let mut args = rank0_args();
+        for route in ["/start_profile", "/stop_profile"] {
+            args.api_keys
+                .declared_levels
+                .insert(route.into(), crate::AuthLevel::AdminOptional);
+        }
+        let (state, intake_rx, _abort_rx) = test_state(args);
+        let response = tokio::spawn(post(state, &forced[3]));
+        let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap() else {
+            panic!("the profile stop must reach the scheduler");
+        };
+        assert!(admission.try_accept());
+        drop(request);
+        let _ = response.await;
     }
 
     #[test]
@@ -3166,8 +3182,8 @@ mod tests {
     }
 
     /// `/get_hicache_l3_cache_layout` answers the merged layout as the bare
-    /// object; `/configure_logging` is Python's empty 200 and refuses an
-    /// unknown level before any rank.
+    /// object; `/configure_logging` is Python's empty 200 and refuses a
+    /// setting it cannot apply before any rank.
     #[tokio::test]
     async fn l3_layout_and_configure_logging_routes_answer_python_shapes() {
         let (state, intake_rx, _abort_rx) = test_state(ServerArgs::default());
@@ -3210,9 +3226,14 @@ mod tests {
                 .unwrap()
             }
         };
-        let response = post(r#"{"log_level": "loud"}"#).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(intake_rx.try_recv().is_err());
+        for refused in [
+            r#"{"log_level": "loud"}"#,
+            r#"{"dump_requests_threshold": 0}"#,
+        ] {
+            let response = post(refused).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{refused}");
+            assert!(intake_rx.try_recv().is_err());
+        }
         let response = post(r#"{"dump_requests_threshold": 3}"#).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(to_bytes(response.into_body(), 16).await.unwrap().is_empty());
