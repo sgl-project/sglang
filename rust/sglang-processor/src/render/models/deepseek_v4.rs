@@ -16,9 +16,10 @@ use dynamo_renderer::{RenderedPrompt, RenderedSegment};
 use serde_json::{Map, Value, json};
 use tokenizers::pipeline::{EncodeOptions, Token, Tokenizer};
 
-use super::pydantic_dump::{continues_final_message, function_dump, pydantic_bool};
+use super::pydantic_dump::{continues_final_message, function_dump};
+use crate::chat_protocol::pydantic_bool;
 use crate::py::python_json_compact;
-use crate::render::reasoning::{EFFORT_TIERS, requested_effort, requested_thinking};
+use crate::reasoning::{normalized_request_effort, requested_thinking};
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
 const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
@@ -43,9 +44,21 @@ const BUDGET_TIER_LINE: &str = "Reasoning Effort: 75";
 /// The checkpoint tokenizer, encoding a rendered prompt as SGLang does: special
 /// segments with the added vocabulary, plain text without it (recipe's
 /// `PromptTokenizer`), and a task's continuation prefix with it (`encode_text`).
+#[derive(Clone)]
 pub struct DeepSeekTokenizer {
     full: Arc<Tokenizer>,
     plain: Tokenizer,
+    #[cfg(feature = "tokenizer")]
+    fast_plain: FastPlain,
+}
+
+// Keep the checkpoint format for fastokens. Canonicalizing for tokenizers
+// 1.x can rewrite ByteLevel into different pipeline components.
+#[cfg(feature = "tokenizer")]
+#[derive(Clone)]
+enum FastPlain {
+    Checkpoint(Arc<str>),
+    Enabled(Arc<fastokens::Tokenizer>),
 }
 
 impl DeepSeekTokenizer {
@@ -73,7 +86,51 @@ impl DeepSeekTokenizer {
         Ok(Self {
             full: Arc::new(full),
             plain,
+            #[cfg(feature = "tokenizer")]
+            fast_plain: FastPlain::Checkpoint(Arc::from(tokenizer_json)),
         })
+    }
+
+    /// Match Python `DeepSeekRecipe.from_hf_tokenizer`: verify the checkpoint
+    /// tokenizer defines DeepSeek-V4's required special tokens in its added
+    /// vocabulary so incompatible overrides do not silently encode them as UNK.
+    pub(crate) fn validate_recipe_tokens(&self) -> Result<(), String> {
+        let added: std::collections::HashSet<String> = self
+            .full
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .map(|(_, entry)| entry.content)
+            .collect();
+        for token in [
+            "<｜begin▁of▁sentence｜>",
+            "<｜User｜>",
+            ASSISTANT_TOKEN,
+            THINK_START_TOKEN,
+            THINK_END_TOKEN,
+        ] {
+            if !added.contains(token) {
+                return Err(format!(
+                    "special token \"{token}\" is not in the added vocabulary"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "tokenizer")]
+    pub(in crate::render) fn enable_fastokens(&mut self) -> Result<(), String> {
+        let FastPlain::Checkpoint(json) = &self.fast_plain else {
+            return Ok(());
+        };
+        let mut spec: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        // Match the plain recipe tokenizer even for non-special added tokens.
+        spec["added_tokens"] = json!([]);
+        if !crate::tokenizer::bpe_covers_input(&spec) {
+            return Err("fastokens needs an UNK token or full byte coverage for BPE".into());
+        }
+        let fast = fastokens::Tokenizer::from_json(spec).map_err(|e| e.to_string())?;
+        self.fast_plain = FastPlain::Enabled(Arc::new(fast));
+        Ok(())
     }
 
     /// The tokenizer with its added vocabulary, which output parsing decodes with.
@@ -92,6 +149,14 @@ impl DeepSeekTokenizer {
         let mut ids = Vec::new();
         let mut tokens = Vec::new();
         for segment in segments {
+            #[cfg(feature = "tokenizer")]
+            if !segment.allow_special
+                && let FastPlain::Enabled(fast) = &self.fast_plain
+                && let Ok(encoded) = fast.encode_with_special_tokens(segment.text, false)
+            {
+                ids.extend(encoded);
+                continue;
+            }
             let tokenizer = if segment.allow_special {
                 &*self.full
             } else {
@@ -120,6 +185,11 @@ pub(crate) fn render(
     request: Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(RenderedPrompt, Vec<String>), String> {
+    if let Some(message) =
+        super::template_context::request_chat_template_error(&request, Some(defaults))
+    {
+        return Err(message.into());
+    }
     let thinking = thinking(&request, defaults);
     let (effort, budget) = effort(v41, &request, defaults)?;
     let task = task(&request)?;
@@ -331,11 +401,11 @@ fn effort(
     request: &Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(Option<String>, Option<u32>), String> {
+    let request_effort = normalized_request_effort(request)?;
     let requested = Some(&request["chat_template_kwargs"]["reasoning_effort"])
         .filter(|effort| !effort.is_null())
         .map(numeric_effort)
-        // pydantic's `Literal[...] | float` coerces numeric request efforts to floats.
-        .or_else(|| requested_effort(request).map(request_effort_value))
+        .or(request_effort)
         .or_else(|| {
             defaults
                 .get("reasoning_effort")
@@ -351,19 +421,6 @@ fn effort(
             "DeepSeek-V4 reasoning_effort must be a named tier, got {effort}"
         )),
         Some(effort) => parse_effort_budget(&effort).map(|budget| (None, Some(budget))),
-    }
-}
-
-/// `protocol.py`: request efforts are a tier name or a float.
-fn request_effort_value(effort: &Value) -> Value {
-    match effort {
-        Value::String(text) => text
-            .parse::<f64>()
-            .ok()
-            .filter(|_| !EFFORT_TIERS.contains(&text.as_str()))
-            .map_or_else(|| effort.clone(), |value| json!(value)),
-        Value::Number(number) => number.as_f64().map_or_else(|| effort.clone(), |v| json!(v)),
-        _ => effort.clone(),
     }
 }
 
@@ -589,4 +646,59 @@ fn attach_task(
     }
     segments.push(RenderedSegment::new(token, true));
     Ok(())
+}
+
+#[cfg(all(test, feature = "tokenizer"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fastokens_preserves_byte_level_plain_text() {
+        let spec = json!({
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false,
+                              "trim_offsets": true, "use_regex": true},
+            "model": {
+                "type": "BPE", "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "Ġ": 1, "a": 2}, "merges": []
+            },
+            "added_tokens": [{
+                "id": 3, "content": " a", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": false
+            }]
+        });
+        let mut tokenizer = DeepSeekTokenizer::from_json(&spec.to_string()).unwrap();
+        let prompt = RenderedPrompt::segmented(vec![RenderedSegment::new(" a", false)]);
+        assert_eq!(tokenizer.encode(&prompt).unwrap(), [1, 2]);
+        tokenizer.enable_fastokens().unwrap();
+        tokenizer.enable_fastokens().unwrap();
+        assert_eq!(tokenizer.encode(&prompt).unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn fastokens_keeps_recipe_segment_boundaries() {
+        // "ab" is added vocabulary. The ordinary segment must still split it
+        // into two base tokens, even when the user types the control spelling.
+        let tokenizer_json = json!({
+            "model": {
+                "type": "BPE", "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "a": 1, "b": 2}, "merges": []
+            },
+            "added_tokens": [{
+                "id": 3, "content": "ab", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }]
+        });
+        let mut tokenizer = DeepSeekTokenizer::from_json(&tokenizer_json.to_string()).unwrap();
+        let prompt = RenderedPrompt::segmented(vec![
+            RenderedSegment::new("ab", true),
+            RenderedSegment::new("ab", false),
+            RenderedSegment::new("ab", true),
+        ]);
+        let reference = tokenizer.encode(&prompt).unwrap();
+        assert_eq!(reference, [3, 1, 2, 3]);
+
+        tokenizer.enable_fastokens().unwrap();
+        assert!(matches!(tokenizer.fast_plain, FastPlain::Enabled(_)));
+        assert_eq!(tokenizer.encode(&prompt).unwrap(), reference);
+    }
 }

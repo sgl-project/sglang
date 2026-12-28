@@ -8,7 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.memory.allocator import batch_scan_width
+from sglang.kernels.ops.memory.allocator import append_in_page, batch_scan_width
 from sglang.kernels.ops.memory.common import (
     get_last_loc_triton,
     get_last_loc_triton_safe,
@@ -18,6 +18,11 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_write_dsv4_decode,
     maybe_write_dsv4_extend,
+)
+from sglang.srt.hardware_backend.npu.ring_swa import extend_locs as ring_extend_locs
+from sglang.srt.hardware_backend.npu.ring_swa import (
+    ring_regions_of,
+    ring_write_slots,
 )
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
@@ -34,9 +39,14 @@ from sglang.srt.mem_cache.common import (
     evict_from_tree_cache,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.runtime_context import attention_backends, get_parallel, get_schedule
+from sglang.srt.runtime_context import (
+    attention_backends,
+    get_parallel,
+    get_schedule,
+)
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -447,6 +457,67 @@ def _prefix_last_locs(
     return last_locs
 
 
+def reuses_block_kv(req: Req) -> bool:
+    """Only an incomplete denoising block can reuse the in-place prefix row."""
+    return bool(req.dllm_incomplete_ids) and req.kv.holds_kv
+
+
+def _ring_window(batch: ScheduleBatch) -> Optional[int]:
+    """Sliding window when per-request prompt+ring regions are in play."""
+    regions = ring_regions_of(batch.token_to_kv_pool_allocator)
+    return None if regions is None else regions.window
+
+
+def _ring_regions(allocator):
+    """The pool-wide run allocator, created once by the KV configurator."""
+    regions = ring_regions_of(allocator)
+    if regions is None:
+        raise RuntimeError(
+            "ring SWA is enabled but no KV region allocator was installed; "
+            "check that --uocr-ring-swa reached the memory pool configurator"
+        )
+    return regions
+
+
+def _ring_bases(batch: ScheduleBatch, req_pool_indices) -> torch.Tensor:
+    """Region base per request: allocate for a fresh prompt, otherwise reuse."""
+    regions = _ring_regions(batch.token_to_kv_pool_allocator)
+    if batch.req_to_token_pool is None:
+        raise RuntimeError("ring SWA needs the request page table")
+    bases = []
+    fresh = []
+    try:
+        for row, req, prefix_len, seq_len in zip(
+            req_pool_indices.tolist(),
+            batch.reqs,
+            batch.prefix_lens,
+            batch.seq_lens_cpu.tolist(),
+        ):
+            prompt_len = len(req.origin_input_ids)
+            if prefix_len == 0:
+                if seq_len > prompt_len + regions.window:
+                    raise RuntimeError(
+                        "ring SWA does not support re-prefilling generated tokens"
+                    )
+                base = regions.alloc(prompt_len)
+                if base is None:
+                    raise RuntimeError(
+                        f"ring SWA out of KV regions: need "
+                        f"{regions.pages_for(prompt_len)} pages for a "
+                        f"{prompt_len}-token prompt"
+                    )
+                regions.base_by_row[row] = base
+                fresh.append(base)
+                bases.append(base)
+            else:
+                bases.append(int(batch.req_to_token_pool.req_to_token[row, 0]))
+    except Exception:
+        for base in fresh:
+            regions.free_run(base)
+        raise
+    return torch.tensor(bases, dtype=torch.int64, device=batch.device)
+
+
 def alloc_for_extend(
     batch: ScheduleBatch,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -458,7 +529,9 @@ def alloc_for_extend(
     if the pool can't satisfy the batch (fail-loud — see its docstring).
     """
     # free out-of-window swa tokens
-    batch.maybe_evict_swa()
+    ring_window = _ring_window(batch)
+    if ring_window is None:
+        batch.maybe_evict_swa()
 
     prefixes = [_prefix_kv_indices(batch, r) for r in batch.reqs]
     prefix_tensors = [t for t, _ in prefixes]
@@ -466,10 +539,7 @@ def alloc_for_extend(
 
     reuse_kv = None
     if batch.is_dllm():
-        reuse_kv = [
-            in_place and bool(r.dllm_incomplete_ids)
-            for r, in_place in zip(batch.reqs, prefix_in_place)
-        ]
+        reuse_kv = [reuses_block_kv(req) for req in batch.reqs]
 
     # Create tensors for allocation
     pin_memory = is_pin_memory_available(batch.device)
@@ -502,7 +572,16 @@ def alloc_for_extend(
 
     # Allocate KV cache (throws exception on failure)
     alloc_page_size = _alloc_page_size(batch)
-    if reuse_kv is not None and any(reuse_kv):
+    if ring_window is not None:
+        if reuse_kv is not None and any(reuse_kv):
+            raise RuntimeError("ring SWA does not support KV reuse")
+        out_cache_loc = ring_extend_locs(
+            bases=_ring_bases(batch, req_pool_indices_device),
+            prefix_lens=prefix_lens_device,
+            seq_lens=batch.seq_lens,
+            device=batch.device,
+        )
+    elif reuse_kv is not None and any(reuse_kv):
         out_cache_loc = _alloc_extend_loc_with_kv_reuse(
             batch,
             reuse_kv,
@@ -574,7 +653,7 @@ def alloc_for_extend(
         )
 
     # Write to req_to_token_pool
-    if is_cp_sharded_padded():
+    if is_cp_sharded_padded() and ring_window is None:
         # Rollback owns physical rows; the request table and caller need cache ids.
         physical_out_cache_loc = out_cache_loc
         strategy = get_cp_strategy()
@@ -779,15 +858,53 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
         out_cache_loc: allocated cache locations
     """
 
-    batch.maybe_evict_swa()
+    ring_window = _ring_window(batch)
+    if ring_window is None:
+        batch.maybe_evict_swa()
 
     seq_lens_gpu = batch.seq_lens
     bs = seq_lens_gpu.shape[0]
 
+    page_size = _alloc_page_size(batch)
     fused_write = False
-    if _alloc_page_size(batch) == 1:
+    if ring_window is not None:
+        # Position of the new token is the length before the increment.
+        if token_per_req != 1:
+            raise RuntimeError("ring SWA decode supports one token per request")
+        bases = batch.req_to_token_pool.req_to_token[batch.req_pool_indices, 0].to(
+            torch.int64
+        )
+        prompt_lens = torch.tensor(
+            [len(req.origin_input_ids) for req in batch.reqs],
+            dtype=torch.int64,
+            device=seq_lens_gpu.device,
+        )
+        # Store the physical ring slot, not the unbounded base + position, so
+        # row values (and frees) stay inside the request's own region.
+        out_cache_loc = ring_write_slots(
+            cache_loc=bases + seq_lens_gpu,
+            region_base=bases,
+            prompt_lens=prompt_lens,
+            window=ring_window,
+        )
+    elif page_size == 1:
         # Non-paged allocation
         out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)
+    elif (
+        _is_cuda
+        and token_per_req == 1
+        and not batch.model_config.is_encoder_decoder
+        and type(batch.req_to_token_pool) is RequestTable
+        and batch.tree_cache.token_to_kv_pool_allocator.stage_capacity is None
+        and not get_parallel().dcp_enabled
+        and not (batch.seq_lens_cpu % page_size == 0).any().item()
+    ):
+        # No new virtual page or window binding. Auxiliary slots and logical
+        # ownership still advance in the common tail below.
+        out_cache_loc = append_in_page(
+            batch.req_to_token_pool.req_to_token, batch.req_pool_indices, seq_lens_gpu
+        )
+        fused_write = True
     else:
         # Paged allocation
         fused_write = (

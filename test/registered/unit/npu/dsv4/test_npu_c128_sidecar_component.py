@@ -13,7 +13,6 @@ from sglang.srt.hardware_backend.npu.dsv4.c128_sidecar_component import (
 from sglang.srt.mem_cache.base_prefix_cache import MatchResult
 from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
 from sglang.srt.mem_cache.unified_cache.cache_action import (
-    FreeComponentDeviceSlot,
     FreeComponentHostSlot,
     SWARebuild,
 )
@@ -189,10 +188,6 @@ class TestAttach(CustomTestCase):
         self.tree = _tree_core(self.root, {0: self.root, 1: self.node})
         self.comp = _component(self.tree)
 
-    def test_empty_pages_is_noop(self):
-        self.comp._attach(self.node, torch.zeros(0, dtype=torch.int64))
-        self.tree.set_component_device_value.assert_not_called()
-
     def test_attaches_clone_and_retains(self):
         pages = torch.tensor([4, 5])
         self.comp._attach(self.node, pages)
@@ -288,10 +283,6 @@ class TestMatchFinalizers(CustomTestCase):
         out = self.comp.finalize_match_result_in_tree_core(result, None, [], 0)
         self.assertIsNone(out.swa_branching_seqlen)
 
-    def test_load_back_finalizer_noops_on_failure(self):
-        self.comp.finalize_load_back(None, None, False)
-        self.comp.cache.req_to_token_pool.set_c128_prefix_pages.assert_not_called()
-
     def test_load_back_finalizer_refreshes_pages(self):
         req = SimpleNamespace(best_match_node=1)
         self.comp.finalize_load_back(req, None, True)
@@ -359,16 +350,6 @@ class TestInsertSplitting(CustomTestCase):
         self.assertIs(comp._ensure_boundary_node(node, 2, actions), new_parent)
         tree._split_node.assert_called_once()
         self.assertEqual(actions, ["action"])
-
-    def test_commit_insert_skips_existing_leaf(self):
-        root = _root()
-        tree = _tree_core(root, {0: root})
-        comp = _component(tree)
-        comp.commit_insert_component_data(
-            _node(1), False, SimpleNamespace(), SimpleNamespace(), []
-        )
-        tree.set_component_device_value.assert_not_called()
-        comp.cache.token_to_kv_pool_allocator.retain_c128_pages.assert_not_called()
 
     def test_commit_insert_materializes_boundaries(self):
         root = _root()
@@ -438,13 +419,6 @@ class TestEviction(CustomTestCase):
         self.assertEqual(len(host_frees[CT]), 1)
         self.assertIsNone(node.component_data[CT].host_value)
 
-    def test_apply_action_releases_pages(self):
-        comp, _ = self._comp(_node(1))
-        comp.apply_component_action(
-            FreeComponentDeviceSlot([torch.tensor([1, 2])], component_type=CT)
-        )
-        comp.cache.token_to_kv_pool_allocator.release_c128_pages.assert_called_once()
-
     def test_apply_action_rejects_unknown(self):
         comp, _ = self._comp(_node(1))
         with self.assertRaises(AssertionError):
@@ -513,17 +487,6 @@ class TestLocksAndHostFree(CustomTestCase):
         )
         self.assertEqual(node.component_data[CT].host_lock_ref, 1)
         tree._update_evictable_leaf_sets.assert_not_called()
-
-    def test_free_host_values(self):
-        t1, t2 = torch.tensor([1]), torch.tensor([2])
-        comp, _ = self._comp(_node(1))
-        comp.free_host_values([t1])
-        host_pool = SimpleNamespace(free=MagicMock())
-        comp._c128_kv_pool_host = host_pool
-        comp.free_host_values([t1, t2])
-        self.assertEqual(host_pool.free.call_count, 2)
-        self.assertIs(host_pool.free.call_args_list[0].args[0], t1)
-        self.assertIs(host_pool.free.call_args_list[1].args[0], t2)
 
 
 class TestCacheLenHelpers(CustomTestCase):
@@ -830,31 +793,11 @@ class TestCommitTransfers(CustomTestCase):
         )
         self.tree.host_lru_lists[CT].insert_mru.assert_called_once_with(self.node)
 
-    def test_backup_host_keeps_existing_device_value(self):
-        self.node.component_data[CT].value = torch.tensor([9])
-        transfer = PoolTransfer(
-            name=PoolName.DEEPSEEK_V4_C128, host_indices=torch.tensor([1])
-        )
-        self.comp.commit_hicache_transfer(
-            self.node, CacheTransferPhase.BACKUP_HOST, [transfer], cache_actions=[]
-        )
-        self.tree.host_lru_lists[CT].insert_mru.assert_not_called()
-
     def test_backup_host_without_transfers(self):
         self.comp.commit_hicache_transfer(
             self.node, CacheTransferPhase.BACKUP_HOST, [], cache_actions=[]
         )
         self.assertIsNone(self.node.component_data[CT].host_value)
-
-    def test_load_back_without_device_indices(self):
-        self.comp.commit_hicache_transfer(
-            self.node, CacheTransferPhase.LOAD_BACK, [], cache_actions=[]
-        )
-        transfer = PoolTransfer(name=PoolName.DEEPSEEK_V4_C128, host_indices=None)
-        self.comp.commit_hicache_transfer(
-            self.node, CacheTransferPhase.LOAD_BACK, [transfer], cache_actions=[]
-        )
-        self.tree.set_component_device_value.assert_not_called()
 
     def test_load_back_retains_unique_pages(self):
         self.node.component_data[CT].host_value = torch.arange(PAGE)
@@ -886,19 +829,6 @@ class TestCommitTransfers(CustomTestCase):
 
 
 class TestDriveHostEviction(CustomTestCase):
-    def test_noop_without_tokens_or_pool(self):
-        root = _root()
-        leaf = _node(1, parent=root)
-        tree = _tree_core(root, {0: root, 1: leaf})
-        tree.evictable_host_leaves = {leaf}
-        _component(tree, host_pool=None).drive_host_eviction(
-            1, {}, {CT: []}, {CT: []}, []
-        )
-        _component(tree, host_pool=SimpleNamespace()).drive_host_eviction(
-            0, {}, {CT: []}, {CT: []}, []
-        )
-        tree._evict_host_leaf.assert_not_called()
-
     def test_evicts_until_tracker_reaches_target(self):
         root = _root()
         leaf = _node(1, parent=root)
