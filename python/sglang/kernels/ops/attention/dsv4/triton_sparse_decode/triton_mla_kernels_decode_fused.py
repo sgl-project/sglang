@@ -17,7 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils.device import is_gfx942_supported
+from sglang.srt.utils.device import is_gfx942_supported, is_gfx1250_supported
 
 # gfx942/MI300/MI325 stores e4m3fnuz (bias 8);
 # gfx950/MI350 and CUDA store OCP e4m3fn (bias 7).
@@ -32,6 +32,21 @@ def _bucket_total_tokens(total_tokens: int) -> int:
     while n < total_tokens:
         n <<= 1
     return n
+
+
+def _prune_spilling_configs(configs, named_args, **kwargs):
+    """Drop the 128-wide tiles over 4 warps on gfx1250.
+
+    Its waves have 32 lanes, half of gfx9's: these configs run out of VGPRs and
+    spill, and take up to seven minutes each to compile, the others seconds.
+    """
+    if not is_gfx1250_supported():
+        return configs
+    return [
+        c
+        for c in configs
+        if c.num_warps > 4 or max(c.kwargs["BLOCK_H"], c.kwargs["BLOCK_N"]) < 128
+    ]
 
 
 # ============================================================================
@@ -292,6 +307,7 @@ def _process_kv_block_aggressive(
         triton.Config({"BLOCK_H": 128, "BLOCK_N": 64}, num_warps=8, num_stages=1),
     ],
     key=["total_tokens_bucket", "h_q", "topk"],
+    prune_configs_by={"early_config_prune": _prune_spilling_configs},
 )
 @triton.jit
 def _fused_gather_attn_dsv4_kernel(
@@ -825,6 +841,7 @@ def _prune_dual_scope_configs(configs, named_args, **kwargs):
     precision issues in online softmax due to different MFMA reduction orders).
     For h_q > 64: prune BLOCK_H > h_q (same grid size, worse register usage).
     """
+    configs = _prune_spilling_configs(configs, named_args)
     h_q = named_args.get("h_q", 128)
     if h_q <= 64:
         pruned = [c for c in configs if c.kwargs.get("BLOCK_H", 16) <= 16]
@@ -1256,6 +1273,7 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
         triton.Config({"BLOCK_H": 16, "BLOCK_N": 32}, num_warps=8, num_stages=1),
     ],
     key=["total_tokens_bucket", "h_q", "topk_per_split"],
+    prune_configs_by={"early_config_prune": _prune_spilling_configs},
 )
 @triton.jit
 def _fused_gather_attn_dsv4_dual_scope_splitk_kernel(

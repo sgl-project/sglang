@@ -5,6 +5,7 @@ from sglang.srt.layers.attention.minicpm.fuse_kernel import (
     fused_attn_pooling_online_topk_decode,
 )
 from sglang.srt.layers.attention.minicpm.sparse_utils import compress_k_core_new
+from sglang.srt.utils import is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -48,6 +49,7 @@ def test_compress_k_writes_each_head_once():
     torch.testing.assert_close(key_cache[7:9], expected[1:])
 
 
+@pytest.mark.skipif(is_gfx1250_supported(), reason="TileLang has no gfx1250 gemm")
 def test_fused_decode_topk_skips_dense_rows():
     kernel = fused_attn_pooling_online_topk_decode(
         batch_size=2,
