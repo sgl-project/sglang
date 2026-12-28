@@ -1599,9 +1599,6 @@ def reserve_trtllm_moe_workspace(
         return
     from flashinfer.fused_moe import trtllm_fused_moe_workspace_size
 
-    from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
-
     prefill_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
     max_num_tokens = next_power_of_2(prefill_tokens * deployment_attn_dp_size())
     activation_type = get_activation_type(
@@ -1633,11 +1630,7 @@ def reserve_trtllm_moe_workspace(
     current = buffers.get(key)
     if current is not None and current.numel() >= num_bytes:
         return
-    saver = TorchMemorySaverAdapter.create(
-        enable=get_exec().features.enable_memory_saver
-    )
-    with saver.region(GPU_MEMORY_TYPE_KV_CACHE, enable_cpu_backup=False):
-        buffers[key] = torch.empty(num_bytes, dtype=torch.uint8, device=device)
+    buffers[key] = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     print_info_once(
         f"trtllm-gen MoE workspace reserved: {num_bytes / (1 << 30):.2f} GiB "
         f"({quant_mode}, {max_num_tokens} tokens)"
