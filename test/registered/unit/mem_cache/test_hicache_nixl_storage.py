@@ -677,7 +677,7 @@ class TestNixlUnified(CustomTestCase):
 
         self.assertEqual(self.hicache.batch_exists(["key1", "key2"]), 1)
 
-    def test_batch_exists_rejects_incomplete_files(self):
+    def test_batch_get_v1_keeps_prefix_before_short_file(self):
         """Keep complete v1 pages before a torn file without reading past it."""
         self.hicache.enable_storage_metrics = True
         keys = ["complete", "incomplete", "later"]
@@ -717,8 +717,8 @@ class TestNixlUnified(CustomTestCase):
                             self.assertTrue(torch.all(pages[: host.page_size] == 0))
                             self.assertTrue(torch.all(pages[host.page_size :] == 9))
 
-    def test_batch_exists_v2_rejects_incomplete_sidecars(self):
-        """Complete KV cannot make a truncated indexer or Mamba state a hit."""
+    def test_batch_get_v2_rejects_short_sidecars(self):
+        """A truncated indexer or Mamba file fails the whole read, with complete KV."""
         keys = ["sidecar-first", "sidecar-second", "sidecar-third"]
         self.hicache.register_mem_pool_host(MockMemPoolHost(False))
         self.assertEqual(self.hicache.batch_set_v1(keys, torch.arange(6)), [True] * 3)
