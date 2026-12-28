@@ -190,7 +190,9 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
         yield module
         return
 
-    data_ptrs_before = _registered_data_ptrs(module)
+    # On NPU, flushing between weight repacks can increase fragmentation
+    # and leave less memory for the KV cache.
+    data_ptrs_before = None if _is_npu else _registered_data_ptrs(module)
     with stage_module_for_post_load(
         module,
         target_device,
@@ -199,7 +201,7 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
         yield module
     # The staging context held every tensor the hook dropped until this point;
     # return their memory before the next module's tensors land in it and pin it.
-    if data_ptrs_before - _registered_data_ptrs(module):
+    if data_ptrs_before and data_ptrs_before - _registered_data_ptrs(module):
         current_platform.empty_cache()
 
 
