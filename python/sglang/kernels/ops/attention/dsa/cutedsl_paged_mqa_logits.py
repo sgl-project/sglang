@@ -11,12 +11,14 @@ and the context is long.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass.utils import HardwareInfo
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
 from sglang.kernels.ops.attention.dsa.cutedsl_fp8_paged_mqa_logits import (
     FP8MQALogitsKernel,
 )
@@ -178,7 +180,14 @@ class CuteDSLPagedMQALogitsRunner:
     (compute_block_kv, phys_block_kv, num_heads, head_dim, next_n, num_sms).
     """
 
-    kernel_cache: dict[tuple, object] = dict()
+    kernel_cache = get_jit_cache(
+        "dsa_fp8_paged_mqa_logits",
+        source_paths=(
+            __file__,
+            Path(__file__).with_name("cutedsl_fp8_paged_mqa_logits.py"),
+        ),
+        enable_tvm_ffi=True,
+    )
 
     @classmethod
     def _compile(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -23,7 +24,12 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import mamba_track_grid
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_parallel,
+    get_schedule,
+    mamba_track_grid,
+)
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -39,13 +45,56 @@ from sglang.srt.speculative.spec_utils import (
     move_accept_tokens_to_target_kvcache,
     record_stream_each,
     record_stream_for_v2_verify,
+    simulated_acc_len_generator,
 )
 from sglang.srt.utils import is_cpu
 from sglang.srt.utils.async_probe import maybe_detect_oob
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_cuda, is_npu
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
 _is_npu = is_npu()
+
+logger = logging.getLogger(__name__)
+
+
+def qsa_index_share_requested(hf_config) -> bool:
+    """--json-model-override-args writes top-level hf_config attributes, while
+    checkpoint configs carry the flag on the nested text_config; read both."""
+    text_config = getattr(hf_config, "text_config", hf_config)
+    return bool(
+        getattr(
+            text_config,
+            "index_share_for_mtp_iteration",
+            getattr(hf_config, "index_share_for_mtp_iteration", False),
+        )
+    )
+
+
+def init_eagle_post_verify_graphs(
+    target_worker: TpModelWorker,
+    *,
+    topk: int,
+    speculative_runtime_hooks: Any,
+) -> tuple[Optional[EaglePostVerifyGraphs], Optional[torch.Generator]]:
+    """Build post-verify CUDA graphs and their shared forced-length RNG."""
+    # A key is captured at its first rounds, which attention-DP ranks do not reach
+    # together, and a capture may end in a collective over the TP group.
+    if not _is_cuda or topk != 1 or get_parallel().attn_dp_enabled:
+        logger.warning(
+            "The EAGLE post-verify graphs are disabled: they need CUDA, a chain "
+            "draft (topk 1) and no DP attention"
+        )
+        return None, None
+    # One stream of forced acceptance lengths, from which the post-verify
+    # graphs and the eager verify both draw; the global CPU RNG otherwise.
+    simulated_acc_len_rng = simulated_acc_len_generator(target_worker.random_seed)
+    post_verify_graphs = EaglePostVerifyGraphs(
+        target_worker=target_worker,
+        simulated_acc_len_rng=simulated_acc_len_rng,
+        speculative_runtime_hooks=speculative_runtime_hooks,
+    )
+    return post_verify_graphs, simulated_acc_len_rng
 
 
 _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
@@ -118,6 +167,45 @@ def check_draft_branch_tail_copy(token_to_kv_pool, topk: int, page_size: int) ->
             "a draft KV pool with DCP-collapsed rows; run with "
             "--speculative-eagle-topk 1."
         )
+
+
+def build_topk1_chain_buffers(
+    *,
+    topk: int,
+    num_steps: int,
+    num_draft_tokens: int,
+    device: torch.device | str,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    # For topk=1 the tree is a runtime-invariant chain; callers must
+    # rebuild after any change to num_steps / num_draft_tokens.
+    if topk != 1:
+        return None, None
+    # _override_worker_state can set both directly, bypassing the hook that
+    # pins this relation; the fast path is only valid when it holds.
+    assert num_draft_tokens == num_steps + 1, (
+        "topk=1 requires speculative_num_draft_tokens == speculative_num_steps + 1, "
+        f"got {num_draft_tokens} and {num_steps}"
+    )
+    decode_max_bs = (
+        get_exec().graph.cuda_graph_config.decode.max_bs
+        if get_exec().graph.cuda_graph_config is not None
+        else None
+    )
+    max_bs = max(
+        decode_max_bs or 0,
+        get_schedule().max_running_requests or 0,
+        1,
+    )
+    # A single-step chain has no parent entries (slow path drops the last
+    # step). repeat (not expand): the kernel reads these as contiguous.
+    parent_width = num_steps if num_steps > 1 else 0
+    parents_prealloc = torch.arange(
+        -1, parent_width - 1, dtype=torch.long, device=device
+    ).repeat(max_bs, 1)
+    score_indices_prealloc = torch.arange(
+        num_steps, dtype=torch.long, device=device
+    ).repeat(max_bs, 1)
+    return parents_prealloc, score_indices_prealloc
 
 
 def duplicate_prefix_tail_to_draft_branches(
@@ -446,12 +534,14 @@ def build_eagle_verify_input(
     num_draft_tokens: int,
     tree_mask_mode: TreeMaskMode,
     device: str,
+    skip_cache_loc: bool = False,
 ) -> EagleVerifyInput:
     """Shared draft() tail: idle input, tree-mask build, EagleVerifyInput assembly.
 
     ``draft_probs`` is the caller's source of draft distributions (single-layer
     eagle: this round's draft_forward output; multi-layer eagle: the ones the
     draft input carried).
+    Set ``skip_cache_loc`` when the caller supplies the draft's planned verify slots.
     """
     if batch.forward_mode.is_idle():
         return EagleVerifyInput.create_idle_input(
@@ -485,7 +575,7 @@ def build_eagle_verify_input(
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
     if (
-        batch.seq_lens.is_cuda
+        (batch.seq_lens.is_cuda or batch.seq_lens.device.type == "mlu")
         and topk == 1
         and num_draft_tokens == num_steps + 1
         and draft_tokens.shape == (bs, num_steps)
@@ -497,7 +587,9 @@ def build_eagle_verify_input(
             batch.seq_lens,
             tree_mask_buf,
             req_pool_indices=batch.req_pool_indices,
-            req_to_token=batch.req_to_token_pool.req_to_token,
+            req_to_token=(
+                None if skip_cache_loc else batch.req_to_token_pool.req_to_token
+            ),
             with_mrope=target_worker.model_runner.model_config.model_is_mrope
             and all(x is None for x in batch.multimodal_inputs),
         )

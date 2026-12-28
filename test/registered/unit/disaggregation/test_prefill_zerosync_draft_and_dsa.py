@@ -51,7 +51,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
         self.assertEqual(pp_no_draft.next_token_ids.device.type, "cpu")
         self.assertIsNone(pp_no_draft.prefill_draft_host)
 
-        with envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.override("INTRA_NODE_NVLINK"):
+        with envs.SGLANG_CUSTOM_MEM_POOL.override("INTRA_NODE_NVLINK"):
             self.assertEqual(metadata_buffer_device(), "cuda")
             self.assertEqual(metadata_buffer_device(custom_mem_pool=object()), "cpu")
 
@@ -86,12 +86,13 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             w = Mock(
                 speculative_algorithm=SA.EAGLE,
                 _async_copy_disagg_draft_to_cpu=enabled,
+                draft_runner=object(),
+                draft_parallel_layout=None,
             )
-            w._draft_worker = w.draft_worker
             w.target_worker.forward_batch_generation.return_value = (
                 GenerationBatchResult(logits_output=Mock())
             )
-            w.draft_worker._draft_extend_for_prefill.return_value = d
+            w._draft_extend_for_prefill.return_value = d
             with patch(f"{ew}.draft_tp_context"), patch(f"{ew}.spec_stage_span"):
                 out = EAGLEWorkerV2._forward_prefill_batch(
                     w, NS(seq_lens=None, reqs=reqs, chunked_req=ch)

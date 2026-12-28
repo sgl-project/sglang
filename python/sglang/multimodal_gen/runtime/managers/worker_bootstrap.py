@@ -195,15 +195,29 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
 
 
 def _preload_mindiesd(server_args: ServerArgs) -> None:
+    from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+        MiniMaxH3DiTConfig,
+    )
+
     backends = set(server_args.component_attention_backends.values())
     backends.add((server_args.attention_backend or "").lower())
     for roles in server_args.component_attention_backend_roles.values():
         backends.update(roles.values())
     precision = (server_args.attention_backend_config or {}).get("precision")
-    if "ascend_sparse_attn" in backends or (
+    if backends & {"ascend_sparse_attn", "laser_attn"} or (
         "fa" in backends and precision not in (None, "bf16")
     ):
         import mindiesd  # noqa: F401
+    elif isinstance(
+        getattr(server_args.pipeline_config, "dit_config", None),
+        MiniMaxH3DiTConfig,
+    ):
+        # MiniMax-H3 DiT blocks use MindIE-SD fused modulation ops, which must
+        # register their custom OPP library before NPU initialization.
+        try:
+            import mindiesd  # noqa: F401
+        except ImportError:
+            pass
 
 
 def _enable_peer_access_early(device: int, peers: tuple[int, ...]) -> None:
@@ -280,7 +294,7 @@ def bootstrap_http_server_process(
         load_plugins()
         apply_plugin_hooks()
 
-        from sglang.multimodal_gen.runtime import launch_server
+        from sglang.multimodal_gen.runtime.entrypoints import launch_server
 
         materialized = server_args.materialize()
 

@@ -35,6 +35,8 @@ from typing import Optional, Tuple
 
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
+
 ERNIE5_5_MOE_ARCH = "Ernie5_5_MoeForCausalLM"
 ERNIE5_5_DSPARK_ARCH = "Ernie5_5_MoeForCausalLMDSpark"
 ERNIE5_5_NEXTN_ARCH = "Ernie5_5_MoeForCausalLMNextN"
@@ -229,3 +231,14 @@ class Ernie5_5_MoeConfig(PretrainedConfig):
             )
             if r == COMPRESS_RATIO_MLA
         )
+
+
+register_draft_model_config(
+    ERNIE5_5_MOE_ARCH,
+    lambda model_config: to_nextn_draft_config(model_config.hf_config),
+)
+register_draft_model_config(
+    ERNIE5_5_MOE_ARCH,
+    lambda model_config: to_dspark_draft_config(model_config.hf_config),
+    speculative_algorithm="DSPARK",
+)

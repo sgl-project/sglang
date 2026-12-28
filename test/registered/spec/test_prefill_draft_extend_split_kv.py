@@ -136,21 +136,23 @@ def _build_runner(model_dir: str):
         nccl_port=port_args.nccl_port,
         server_args=server_args,
     )
-    runner.alloc_memory_pool()
+    from sglang.srt.mem_cache.kv_cache_configurator import allocate_runner_memory_pool
+
+    runner.bind_memory_pool(allocate_runner_memory_pool(runner))
     runner.init_attention_backends()
     runner.init_cuda_graphs()
     return runner
 
 
 def _draft_worker(runner):
-    from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+    from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-    worker = EagleDraftWorker.__new__(EagleDraftWorker)
+    worker = EAGLEWorkerV2.__new__(EAGLEWorkerV2)
     worker.draft_runner = runner
     # The split condition reads the target's prefill graphs; this runner
     # captured none, so the target does not bound the split.
-    worker.target_worker = SimpleNamespace(model_runner=runner)
+    worker._target_worker = SimpleNamespace(model_runner=runner)
     worker.speculative_algorithm = SpeculativeAlgorithm.EAGLE
     worker.topk = 1
     worker.seed_dsa_topk_from_draft_extend = False
@@ -195,6 +197,7 @@ def _prefill_batch(runner, extend_lens):
         tree_cache=tree_cache,
         model_config=runner.model_config,
         spec_algorithm=SpeculativeAlgorithm.EAGLE,
+        device=runner.device,
     )
     batch.prepare_for_extend()
     if batch.input_ids is None:
