@@ -201,6 +201,17 @@ class TestMLUMLABackend(CustomTestCase):
             )
         return torch.cat(outputs), torch.cat(lses)
 
+    @staticmethod
+    def _check_cached_kv(fixture):
+        latent, rope = fixture.pool.get_mla_kv_buffer(
+            layer=fixture.layer,
+            loc=fixture.forward_batch.out_cache_loc,
+            dst_dtype=fixture.current.dtype,
+        )
+        torch.testing.assert_close(
+            torch.cat((latent, rope), dim=-1), fixture.current, rtol=0, atol=0
+        )
+
     def _check_latent_attention(self, fixture):
         forward = partial(
             fixture.backend.forward,
@@ -234,10 +245,7 @@ class TestMLUMLABackend(CustomTestCase):
         )
         torch.testing.assert_close(with_lse, actual, atol=3e-2, rtol=3e-2)
         torch.testing.assert_close(lse.cpu(), expected_lse, atol=1e-3, rtol=1e-3)
-        gathered = fixture.pool.get_key_buffer(0)[
-            fixture.forward_batch.out_cache_loc.long()
-        ]
-        torch.testing.assert_close(gathered, fixture.current, rtol=0, atol=0)
+        self._check_cached_kv(fixture)
 
     def test_speculative_context_headroom(self):
         self.context_len = 32
@@ -526,14 +534,7 @@ class TestMLUMLABackend(CustomTestCase):
                     atol=3e-2,
                     rtol=3e-2,
                 )
-                torch.testing.assert_close(
-                    fixture.pool.get_key_buffer(0)[
-                        fixture.forward_batch.out_cache_loc.long()
-                    ],
-                    fixture.current,
-                    rtol=0,
-                    atol=0,
-                )
+                self._check_cached_kv(fixture)
 
     def test_one_shot_and_chunked_mha(self):
         # Create dense Q/K/V and a shared forward entry for both prefill paths.

@@ -62,6 +62,25 @@ def handle_mlu_backends(server_args: Any):
         return
     if cfg.elastic_ep_backend is not None:
         raise NotImplementedError("MLU elastic EP is not supported yet.")
+    if cfg.enable_hierarchical_cache:
+        raise NotImplementedError(
+            "MLU does not support HiCache (--enable-hierarchical-cache) yet."
+        )
+    if cfg.disaggregation_mode == "decode":
+        if (
+            cfg.disaggregation_decode_enable_offload_kvcache
+            or cfg.disaggregation_decode_retraction_backup == "host_pool"
+        ):
+            raise NotImplementedError(
+                "MLU does not support decode KV offload or host-pool retraction yet."
+            )
+        if cfg.disaggregation_decode_retraction_backup is None:
+            # Otherwise the cache builder can select a HiCache host pool for MHA.
+            declare_resolution(
+                server_args,
+                "handle_mlu_backends",
+                disaggregation_decode_retraction_backup="cpu_tensor",
+            )
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
     if is_deepseek_dsa(model_config_of(server_args).hf_config):
@@ -94,11 +113,7 @@ def handle_mlu_backends(server_args: Any):
             )
         if cfg.page_size is None:
             declare_resolution(server_args, "handle_mlu_backends", page_size=64)
-        for option in (
-            "enable_mixed_chunk",
-            "enable_hierarchical_cache",
-            "enable_hisparse",
-        ):
+        for option in ("enable_mixed_chunk", "enable_hisparse"):
             if getattr(cfg, option, False):
                 raise NotImplementedError(f"MLU DSA does not support {option} yet.")
         if cfg.disaggregation_mode != "null":
@@ -254,19 +269,32 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
             "MLU prefill and decode share a KV cache memory pool. "
             "Use the same attention backend to ensure compatible layouts."
         )
-    if cfg.kv_cache_dtype == "int8" and prefill_backend != "mlu":
-        raise ValueError(
-            "--kv-cache-dtype int8 requires the mlu attention backend on MLUs."
-        )
+    if cfg.kv_cache_dtype == "int8":
+        if prefill_backend != "mlu":
+            raise ValueError(
+                "--kv-cache-dtype int8 requires the mlu attention backend on MLUs."
+            )
+        if cfg.disaggregation_mode != "null":
+            raise NotImplementedError(
+                "MLU INT8 KV cache does not support PD disaggregation yet."
+            )
     model = model_config_of(server_args)
     if is_deepseek_dsa(model.hf_config) and prefill_backend != "mlu":
         raise NotImplementedError("MLU DSA requires the mlu attention backend.")
     use_hnd = prefill_backend == "mlu"
     if (
+        use_hnd
+        and cfg.disaggregation_mode != "null"
+        and not use_mla_backend(server_args)
+    ):
+        raise NotImplementedError(
+            "MLU HND KV cache does not support PD disaggregation yet."
+        )
+    if (
         envs.SGLANG_USE_HND_KVCACHE.is_set()
         and envs.SGLANG_USE_HND_KVCACHE.get() != use_hnd
     ):
-        # MLA uses token-linear storage independently of the MHA layout.
+        # The HND setting only applies to MHA/GQA.
         if not use_mla_backend(server_args):
             raise ValueError(
                 f"MLU MHA attention backend {prefill_backend!r} "

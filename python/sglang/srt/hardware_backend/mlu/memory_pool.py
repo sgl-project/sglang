@@ -17,6 +17,7 @@ from sglang.srt.mem_cache.memory_pool import (
     unwrap_write_loc,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import ceil_div
 from sglang.srt.utils.async_probe import maybe_detect_oob
 from sglang.srt.utils.device import get_device_core_count
 from sglang.srt.utils.log_utils import print_warning_once
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
 
 
 class MLUMHATokenToKVPool(MHATokenToKVPool):
-    """MLU paged HND storage with shared allocation and slot movement."""
+    """MLU paged HND storage with per-head INT8 data and scales."""
 
     def __init__(self, *args, **kwargs):
         if kwargs.get("kv_cache_layout") not in (None, "hnd") or (
@@ -58,19 +59,34 @@ class MLUMHATokenToKVPool(MHATokenToKVPool):
             )
 
         super()._create_buffers()
-        if self.dtype == torch.int8 and self.layer_num:
-            with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
-                self.k_scale_buffer = [
-                    buf.new_zeros(buf.shape[:-1], dtype=torch.float32)
-                    for buf in self.k_buffer
-                ]
-                self.v_scale_buffer = [torch.zeros_like(s) for s in self.k_scale_buffer]
-                self.dq_k_buffer = torch.empty(
-                    (self.size, self.head_num, self.head_dim),
-                    dtype=torch.bfloat16,
-                    device=self.device,
+
+    def _create_buffers_normal(self) -> None:
+        if self.dtype != torch.int8 or not self.layer_num:
+            return super()._create_buffers_normal()
+
+        self.k_buffer, self.v_buffer = [], []
+        self.k_scale_buffer, self.v_scale_buffer = [], []
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            # Each head packs K and its scales, then V and its scales.
+            data_bytes, page_bytes = _int8_page_bytes(
+                page_size=self.page_size, width=self.head_dim
+            )
+            shape = (self.num_pages, self.head_num, 2, page_bytes)
+            for buffer in self._allocate_layer_buffers([shape] * self.layer_num):
+                kv = buffer[..., :data_bytes].unflatten(
+                    -1, (self.page_size, self.head_dim)
                 )
-                self.dq_v_buffer = torch.empty_like(self.dq_k_buffer)
+                scales = buffer[..., data_bytes:].view(torch.float32)
+                self.k_buffer.append(kv[:, :, 0])
+                self.v_buffer.append(kv[:, :, 1])
+                self.k_scale_buffer.append(scales[:, :, 0])
+                self.v_scale_buffer.append(scales[:, :, 1])
+            self.dq_k_buffer = torch.empty(
+                (self.size, self.head_num, self.head_dim),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            self.dq_v_buffer = torch.empty_like(self.dq_k_buffer)
 
     def _mha_scale_buffers(self) -> KVScaleBuffers | None:
         if self.k_scale_buffer is None:
@@ -82,24 +98,28 @@ class MLUMHATokenToKVPool(MHATokenToKVPool):
         )
 
     def get_kv_scale_buf_infos(self):
-        buffers = self.k_scale_buffer + self.v_scale_buffer
-        return (
-            [buf.data_ptr() for buf in buffers],
-            [buf.nbytes for buf in buffers],
-            [buf[0].nbytes for buf in buffers],
-        )
+        if self.dtype == torch.int8:
+            raise NotImplementedError(
+                "MLU packed INT8 KV scales cannot be exported as contiguous buffers."
+            )
+        return super().get_kv_scale_buf_infos()
 
     def get_kv_scale_buffer(self, layer_id: int):
         index = layer_id - self.start_layer
         return self.k_scale_buffer[index], self.v_scale_buffer[index]
 
-    def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
-        super().move_kv_cache(tgt_loc, src_loc)
-        if self.dtype == torch.int8 and self.layer_num:
-            pages_t, offs_t = tgt_loc // self.page_size, tgt_loc % self.page_size
-            pages_s, offs_s = src_loc // self.page_size, src_loc % self.page_size
-            for scale in self.k_scale_buffer + self.v_scale_buffer:
-                scale[pages_t, :, offs_t] = scale[pages_s, :, offs_s]
+    def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor) -> None:
+        if self.dtype != torch.int8 or not self.layer_num:
+            return super().move_kv_cache(tgt_loc, src_loc)
+        _move_int8_kv_cache(
+            tgt_loc=tgt_loc,
+            src_loc=src_loc,
+            size_limit=self.size + self.page_size,
+            k_buffer=self.k_buffer,
+            k_scales=self.k_scale_buffer,
+            v_buffer=self.v_buffer,
+            v_scales=self.v_scale_buffer,
+        )
 
     def set_kv_buffer(
         self,
@@ -158,7 +178,7 @@ class MLUMHATokenToKVPool(MHATokenToKVPool):
 
 
 class MLUMLATokenToKVPool(MLATokenToKVPool):
-    """Token-linear latent storage with a zero-copy paged view."""
+    """Dense MLA storage with token-linear BF16 rows or packed INT8 pages."""
 
     def __init__(self, *args, **kwargs):
         self.dq_kv_buffer = None
@@ -173,18 +193,32 @@ class MLUMLATokenToKVPool(MLATokenToKVPool):
             raise NotImplementedError(
                 "MLU MLA requires a dense latent kv cache in bf16 or int8."
             )
-        super()._create_buffers()
-        if self.dtype == torch.int8 and self.layer_num:
-            with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
-                self.kv_scale_buffer = [
-                    buf.new_zeros(buf.shape[0], dtype=torch.float32)
-                    for buf in self.kv_buffer
-                ]
-                self.dq_kv_buffer = torch.empty(
-                    (self.size, 1, self.kv_cache_dim),
-                    dtype=torch.bfloat16,
+        if self.dtype != torch.int8 or not self.layer_num:
+            return super()._create_buffers()
+
+        self.kv_buffer, self.kv_scale_buffer = [], []
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            data_bytes, page_bytes = _int8_page_bytes(
+                page_size=self.page_size, width=self.kv_cache_dim
+            )
+            for i in range(self.layer_num):
+                num_pages = ceil_div(self.layer_buffer_rows(i), self.page_size)
+                buffer = torch.zeros(
+                    (num_pages, 1, page_bytes),
+                    dtype=self.store_dtype,
                     device=self.device,
                 )
+                kv = buffer[..., :data_bytes].unflatten(
+                    -1, (self.page_size, self.kv_cache_dim)
+                )
+                scales = buffer[..., data_bytes:].view(torch.float32)
+                self.kv_buffer.append(kv)
+                self.kv_scale_buffer.append(scales)
+            self.dq_kv_buffer = torch.empty(
+                (self.size, 1, self.kv_cache_dim),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
 
     def get_dequant_workspace(self) -> tuple[torch.Tensor, None]:
         if self.dq_kv_buffer is None:
@@ -194,16 +228,35 @@ class MLUMLATokenToKVPool(MLATokenToKVPool):
         return self.dq_kv_buffer, None
 
     def get_kv_scale_buffer(self, layer_id: int) -> torch.Tensor:
-        return self.kv_scale_buffer[layer_id - self.start_layer].view(
-            -1, 1, self.page_size
-        )
+        return self.kv_scale_buffer[layer_id - self.start_layer]
 
-    def get_contiguous_buf_infos(self):
+    def _require_token_linear_cache(self, operation: str) -> None:
         if self.kv_scale_buffer is not None:
             raise NotImplementedError(
-                "MLU MLA PD transfer does not support separate KV scales."
+                f"MLU MLA {operation} does not support packed INT8 KV pages."
             )
+
+    def get_contiguous_buf_infos(self):
+        self._require_token_linear_cache("PD transfer")
         return super().get_contiguous_buf_infos()
+
+    def get_device_pool_infos(self):
+        self._require_token_linear_cache("get_device_pool_infos")
+        return super().get_device_pool_infos()
+
+    def get_cpu_copy(self, *args, **kwargs):
+        self._require_token_linear_cache("CPU backup")
+        return super().get_cpu_copy(*args, **kwargs)
+
+    def load_cpu_copy(self, *args, **kwargs):
+        self._require_token_linear_cache("CPU restore")
+        return super().load_cpu_copy(*args, **kwargs)
+
+    def gather_kv_latent(
+        self, layer_id: int, loc: torch.Tensor, dst_dtype: torch.dtype
+    ):
+        self._require_token_linear_cache("gather_kv_latent")
+        return super().gather_kv_latent(layer_id=layer_id, loc=loc, dst_dtype=dst_dtype)
 
     def get_kv_size_bytes(self) -> int:
         size = super().get_kv_size_bytes()
@@ -218,11 +271,15 @@ class MLUMLATokenToKVPool(MLATokenToKVPool):
         self.dq_kv_buffer = None
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor) -> None:
-        super().move_kv_cache(tgt_loc, src_loc)
-        if self.kv_scale_buffer is not None:
-            tgt_loc, src_loc = tgt_loc.view(-1), src_loc.view(-1)
-            for scale in self.kv_scale_buffer:
-                scale[tgt_loc] = scale[src_loc]
+        if self.kv_scale_buffer is None:
+            return super().move_kv_cache(tgt_loc, src_loc)
+        _move_int8_kv_cache(
+            tgt_loc=tgt_loc,
+            src_loc=src_loc,
+            size_limit=self.size + self.page_size,
+            k_buffer=self.kv_buffer,
+            k_scales=self.kv_scale_buffer,
+        )
 
     def set_mla_kv_buffer(
         self,
@@ -479,3 +536,67 @@ class MLUDSAIndexKeyCache(IndexKeyCache):
                     -1, self.pool.index_head_dim
                 )
                 cache[tgt_loc.long()] = cache[src_loc.long()]
+
+
+def _int8_page_bytes(page_size: int, width: int) -> tuple[int, int]:
+    """Return the FP32 scale offset and total bytes per head for K, V, or latent KV."""
+    data_bytes = page_size * width
+    if data_bytes % torch.float32.itemsize:
+        raise ValueError(
+            "MLU INT8 KV cache requires page_size * width to be divisible "
+            f"by {torch.float32.itemsize} for FP32 scales, got {data_bytes}."
+        )
+    return data_bytes, data_bytes + page_size * torch.float32.itemsize
+
+
+def _move_int8_kv_cache(
+    tgt_loc: torch.Tensor,
+    src_loc: torch.Tensor,
+    *,
+    size_limit: int,
+    k_buffer: list[torch.Tensor],
+    k_scales: list[torch.Tensor],
+    v_buffer: list[torch.Tensor] | None = None,
+    v_scales: list[torch.Tensor] | None = None,
+) -> None:
+    if tgt_loc.numel() == 0:
+        return
+
+    maybe_detect_oob(tgt_loc, 0, size_limit, "move_kv_cache tgt_loc")
+    maybe_detect_oob(src_loc, 0, size_limit, "move_kv_cache src_loc")
+    device = k_buffer[0].device
+    src = src_loc.reshape(-1).to(device=device, dtype=torch.int32).contiguous()
+    dst = tgt_loc.reshape(-1).to(device=device, dtype=torch.int32).contiguous()
+
+    for keys, values, width in (
+        (k_buffer, v_buffer, k_buffer[0].shape[-1]),
+        (k_scales, v_scales, 1),
+    ):
+        k = keys[0].new_empty((src.numel(), keys[0].shape[1], width))
+        v = torch.empty_like(k) if values is not None else None
+        for i, k_cache in enumerate(keys):
+            if k_cache.shape[0] == 0:
+                continue
+            v_cache = values[i] if values is not None else None
+            if k_cache.ndim == 3:  # One FP32 scale per token and head.
+                k_cache = k_cache.unsqueeze(-1)
+                if v_cache is not None:
+                    v_cache = v_cache.unsqueeze(-1)
+
+            # Gather first so overlapping destinations cannot overwrite unread rows.
+            torch_mlu_ops.reshape_paged_cache(
+                k=k,
+                v=v,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                slot_mapping=src,
+                direction=True,
+            )
+            torch_mlu_ops.reshape_paged_cache(
+                k=k,
+                v=v,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                slot_mapping=dst,
+                direction=False,
+            )
