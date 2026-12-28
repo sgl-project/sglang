@@ -2640,8 +2640,7 @@ class Envs:
     # the FlyDSL kernel; FP8 K / V dequantized to the MFMA type, so close to but not bitwise equal to exact BF16.
     SGLANG_ROCM_MUSE_VERIFY_TLX = EnvBool(False)
     # Full-layer extend (prefill) on kernels/ops/attention/muse_extend_tlx.py (TLX port of the Gluon kernel, FP8 Q / P)
-    # instead of the FlyDSL kernel; MI355X, per 16K chunk: 1.05-1.10x the FlyDSL time with a uTLX that has a wave-local
-    # warp_any (1.10-1.22x on older uTLX), same numerics to ~2e-5.
+    # instead of the FlyDSL kernel, which is faster on MI355X.
     SGLANG_ROCM_MUSE_EXTEND_TLX = EnvBool(False)
     # DFlash context projection (fc) under a sequence-parallel Muse Spark prefill: each rank projects its token rows
     # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise

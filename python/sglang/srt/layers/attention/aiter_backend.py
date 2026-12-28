@@ -2106,6 +2106,7 @@ class AiterAttnBackend(AttentionBackend):
         else:
             o = o.view(o_shape)
         q_descale = None
+        q_fold = None
         # sliding layers take the FP8 extend only on the Gluon kernel (its window variant)
         swa_gluon = (
             self.muse_extend_gluon or self.muse_extend_gfx1250
@@ -2134,8 +2135,11 @@ class AiterAttnBackend(AttentionBackend):
             # device (no host sync) against the FP8 KV cache, as B200's trtllm_mha
             # runs it when the KV cache is FP8.
             if quantize_q_fp8 is not None and fp8_dtype == torch.float8_e4m3fn:
+                # The FlyDSL kernel folds the score scale into its K Q^T MFMA.
+                if self.muse_extend_fly and not self.muse_extend_tlx and not swa_gluon:
+                    q_fold = (k_descale, layer.scaling)
                 q_u, q_descale = quantize_q_fp8(
-                    q_u.view(q_u.shape[0], -1), layer.tp_q_head_num
+                    q_u.view(q_u.shape[0], -1), layer.tp_q_head_num, fold=q_fold
                 )
             else:
                 q_descale = (q_u.abs().amax().float() / 448.0).clamp_min(1e-12).view(1)
@@ -2206,6 +2210,7 @@ class AiterAttnBackend(AttentionBackend):
                 v_descale,
                 layer.scaling,
                 window=uni_window[0] + 1 if swa_gluon else 0,
+                **({"fold": True} if q_fold else {}),
             )
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         # Startup excludes Muse, including generic fallbacks; per-call gates
