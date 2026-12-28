@@ -2205,8 +2205,6 @@ class Envs:
     SGLANG_UOCR_DOC_PREFETCH_MAX_MB = EnvInt(1024)
     # Pinned memory cap for prefetched crops in MiB. Zero stages all crops inline.
     SGLANG_UOCR_CROP_PREFETCH_MAX_MB = EnvInt(1024)
-    # SHM materialization cap in MiB. Zero keeps all requests on the scheduler thread.
-    SGLANG_UOCR_ASYNC_SHM_MAX_MB = EnvInt(4096)
 
     # ===================================================================
     # Multimodal CUDA IPC transport
@@ -3116,7 +3114,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         note="Set SGLANG_LOGPROB_CHUNK_SIZE=0 for a single pass."
     ),
     "SGLANG_ENABLE_UOCR_ASYNC_SHM_MATERIALIZATION": _DeprecatedEnv(
-        note="Set SGLANG_UOCR_ASYNC_SHM_MAX_MB=0 to materialize inline."
+        note="Async SHM materialization was removed; SHM features are always materialized inline."
     ),
     "SGLANG_ENABLE_UOCR_CROP_PREFETCH": _DeprecatedEnv(
         note="Set SGLANG_UOCR_CROP_PREFETCH_MAX_MB=0 to stage crops inline."
@@ -3148,6 +3146,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT": _DeprecatedEnv(
         note="A unified-memory page move waits for its transfers' own timeouts; "
         "it has no deadline of its own."
+    ),
+    "SGLANG_UOCR_ASYNC_SHM_MAX_MB": _DeprecatedEnv(
+        note="Async SHM materialization was removed; SHM features are always materialized inline."
     ),
 }
 

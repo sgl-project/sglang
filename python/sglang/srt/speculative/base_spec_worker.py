@@ -4,6 +4,7 @@ from abc import ABC
 from typing import TYPE_CHECKING, Any, Optional
 
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
+from sglang.srt.mem_cache.common import register_cpu_retraction_draft_pools
 from sglang.srt.mem_cache.hicache_draft_plan import (
     HiCacheDraftMode,
     HiCacheDraftPlan,
@@ -140,6 +141,23 @@ class BaseSpecWorker(ABC):
             # A draft's layer ids do not identify target transfer events. Wait
             # before dispatch so CUDA graph replay observes this dependency too.
             counter.events[batch.hicache_consumer_index].wait(counter.num_layers - 1)
+
+    def init_memory_pool(self) -> None:
+        pool, allocator, sampling_params_pool = self.target_worker.get_memory_pool()
+        self.alloc_memory_pool(
+            memory_pool_config=self.target_worker.model_runner.memory_pool_config,
+            req_to_token_pool=pool,
+            token_to_kv_pool_allocator=allocator,
+            sampling_params_pool=sampling_params_pool,
+        )
+        self.init_hicache_draft_plan()
+        register_cpu_retraction_draft_pools(
+            allocator=allocator,
+            draft_runners=self.draft_model_runners(),
+            exclude_pools=(
+                (self.draft_kv_ring.pool,) if self.draft_kv_ring is not None else ()
+            ),
+        )
 
     def alloc_memory_pool(
         self,
