@@ -26,7 +26,6 @@ class NpuDwdpManager:
         self._transport = None
         self._setup_complete = False
         self._imports_started = False
-        self._pending = [None, None]
 
     def _collect_weight_specs(self, model):
         from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
@@ -192,32 +191,23 @@ class NpuDwdpManager:
             stream.wait_event(self._consumed[slot])
             self._transport.prefetch(layer, stream.npu_stream, i)
             self._ready[slot][i].record(stream)
-        self._pending[slot] = layer
 
     def prefetch_first_layers(self) -> None:
         if not self._setup_complete:
             raise RuntimeError("NPU DWDP is not initialized")
-        self._pending = [None, None]
         for position in range(min(2, len(self._layer_indices))):
             self._prefetch_layer(position)
 
-    def _slot_for_current_layer(self, layer: int) -> int:
-        slot = self._positions[layer] % 2
-        if self._pending[slot] != layer:
-            raise RuntimeError(f"NPU DWDP layer {layer} has no current-batch prefetch")
-        return slot
-
     def wait_prefetch(self, layer_idx: int) -> None:
-        slot = self._slot_for_current_layer(layer_idx)
+        slot = self._positions[layer_idx] % 2
         current = torch.npu.current_stream(self.device)
         for event in self._ready[slot]:
             current.wait_event(event)
 
     def record_compute_and_prefetch_next(self, layer_idx: int) -> None:
-        slot = self._slot_for_current_layer(layer_idx)
-        self._consumed[slot].record(torch.npu.current_stream(self.device))
-        self._pending[slot] = None
-        following = self._positions[layer_idx] + 2
+        position = self._positions[layer_idx]
+        self._consumed[position % 2].record(torch.npu.current_stream(self.device))
+        following = position + 2
         if following < len(self._layer_indices):
             self._prefetch_layer(following)
 
