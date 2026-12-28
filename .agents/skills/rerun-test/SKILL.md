@@ -1,6 +1,6 @@
 ---
 name: rerun-test
-description: Run the CI tests a change touches with the `/rerun-test` PR comment instead of relying on the per-PR Base run. Use when a PR changes code whose tests run in the extra, nightly, or weekly tier, when asked to run the related tests on a PR, or before asking for a merge.
+description: Run related extra, nightly, or weekly CI tests on a PR with /rerun-test before merge.
 ---
 
 # rerun-test
@@ -35,4 +35,4 @@ Put every spec in one comment, for example `/rerun-test registered/hicache/test_
 - No PR-local `sglang-kernel` wheel is built. A change under `python/sglang/kernels/aot/` needs the normal PR CI.
 - Each CUDA, CPU, or AMD file runs directly (`python3 <file> -f`), not through `test/run_suite.py`, and `/run-cpu-ci` runs main's stage workflow. A change to the CI runner itself (`run_suite.py`, `ci_utils.py`, `fork_test_worker.py`, the stage workflows) is validated by the PR's own PR Test run.
 
-Command syntax and permissions: [contribution guide](https://docs.sglang.io/developer_guide/contribution_guide.html#how-to-trigger-ci-tests).
+Command syntax and permissions: [contribution guide](https://docs.sglang.io/docs/developer_guide/contribution_guide#how-to-trigger-ci-tests).
