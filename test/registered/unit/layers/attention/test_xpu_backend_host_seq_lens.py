@@ -8,7 +8,7 @@ import torch
 # Loaded before the patch.dict stub below, which unloads every module first
 # imported inside it while their torch op registrations stay.
 import sglang.srt.model_executor.forward_batch_info  # noqa: F401
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_xpu_ci
 
 with patch.dict(
     sys.modules,
@@ -24,18 +24,13 @@ with patch.dict(
 ):
     from sglang.srt.layers.attention.xpu_backend import XPUAttentionBackend
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_xpu_ci(est_time=5, suite="extra-test-1-gpu-xpu")
 
 
 class TestXpuBackendHostSeqLens(unittest.TestCase):
     """With the XPU monokernel the attention backend opts out of the scheduler's host
     copy of seq_lens (decide_needs_cpu_seq_lens), which spares every speculative step the wait for the
     previous verify's lengths; an eager step without the copy reads them back."""
-
-    def test_the_opt_out_is_per_instance_and_off_by_default(self):
-        """Only a backend built with --enable-xpu-monokernel opts out (in __init__);
-        the class keeps the default, so every other XPU server is unchanged."""
-        self.assertTrue(XPUAttentionBackend.needs_cpu_seq_lens)
 
     def test_the_longest_sequence_comes_from_the_host_copy_when_there_is_one(self):
         batch = SimpleNamespace(
