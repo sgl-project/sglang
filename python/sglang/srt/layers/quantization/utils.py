@@ -245,30 +245,136 @@ def update_tensor_inplace(old: torch.Tensor, new: torch.Tensor) -> None:
     old.copy_(new)
 
 
+def _tensor_storage_span_bytes(tensor: torch.Tensor) -> int:
+    """Bytes from the tensor's first element through its last strided element."""
+    if tensor.numel() == 0:
+        return 0
+    span = 1
+    for size, stride in zip(tensor.shape, tensor.stride()):
+        span += (size - 1) * abs(stride)
+    return span * tensor.element_size()
+
+
+def _tensor_has_internal_overlap(tensor: torch.Tensor) -> bool:
+    """True for broadcast / overlapping views that cannot back a writable set_."""
+    if tensor.numel() <= 1:
+        return False
+    if any(
+        size > 1 and stride == 0 for size, stride in zip(tensor.shape, tensor.stride())
+    ):
+        return True
+    dims = sorted(
+        (
+            (size, abs(stride))
+            for size, stride in zip(tensor.shape, tensor.stride())
+            if size > 1
+        ),
+        key=lambda item: item[1],
+    )
+    max_offset = 0
+    for size, stride in dims:
+        if stride <= max_offset:
+            return True
+        max_offset += (size - 1) * stride
+    return False
+
+
+def _can_reuse_parameter_storage(old: torch.Tensor, new: torch.Tensor) -> bool:
+    if not isinstance(old, torch.nn.Parameter):
+        return False
+    if old.device != new.device or old.is_meta or new.is_meta:
+        return False
+    # set_ + copy_ cannot write through expand()/as_strided overlap.
+    if _tensor_has_internal_overlap(new):
+        return False
+    if any(stride < 0 for stride in new.stride()):
+        return False
+    offset_bytes = old.storage_offset() * old.element_size()
+    elem_size = new.element_size()
+    if elem_size == 0 or offset_bytes % elem_size != 0:
+        return False
+    needed = offset_bytes + max(
+        new.numel() * elem_size, _tensor_storage_span_bytes(new)
+    )
+    return old.untyped_storage().nbytes() >= needed
+
+
+def _copy_into_parameter_storage(old: torch.nn.Parameter, new: torch.Tensor) -> None:
+    src = new.detach()
+    same_layout = (
+        old.dtype == src.dtype
+        and old.shape == src.shape
+        and old.stride() == src.stride()
+    )
+    # A transposed view of `old` aliases the same storage; clone before writing
+    # and keep the source strides (e.g. column-major old.t()).
+    if src.untyped_storage().data_ptr() == old.untyped_storage().data_ptr() and not (
+        same_layout and old.data_ptr() == src.data_ptr()
+    ):
+        src = src.clone(memory_format=torch.preserve_format)
+        same_layout = (
+            old.dtype == src.dtype
+            and old.shape == src.shape
+            and old.stride() == src.stride()
+        )
+
+    with torch.no_grad():
+        if same_layout:
+            if old.data_ptr() != src.data_ptr():
+                update_tensor_inplace(old, src)
+            return
+
+        storage = old.untyped_storage()
+        offset_bytes = old.storage_offset() * old.element_size()
+        new_offset = offset_bytes // src.element_size()
+        view = torch.empty(0, dtype=src.dtype, device=old.device)
+        view.set_(storage, new_offset, src.size(), src.stride())
+        view.copy_(src)
+        # Parameter.set_ keeps the original dtype; .data rebinds dtype/shape
+        # onto the same storage so data_ptr() stays stable.
+        old.data = view
+
+
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/utils/layer_utils.py
 # Newly generated tensors need to replace existing tensors that are
 # already registered as parameters by vLLM (and won't be freed)
 def replace_parameter(
     mod: torch.nn.Module, name: str, new: Union[torch.Tensor, torch.nn.Parameter]
 ) -> None:
+    """Replace `mod.name` while keeping Parameter storage when it still fits.
+
+    Callers often pass a plain Tensor, or a Parameter subclass, to replace an
+    existing `nn.Parameter`. Updating that Parameter in place keeps `data_ptr()`
+    stable for captured CUDA graphs. Relayouts that need the same or fewer bytes
+    reuse the existing storage; a larger tensor, a different device, or a
+    non-Parameter `old` falls back to registering a new plain `nn.Parameter`.
+    Parameter subclasses are re-registered as plain `nn.Parameter` for
+    `torch.compile` compatibility.
+    """
 
     old = getattr(mod, name)
-    if (
-        type(old) is type(new)
-        and old.dtype == new.dtype
-        and old.untyped_storage().nbytes() == new.untyped_storage().nbytes()
-    ):
-        # If we can just update in-place to avoid re-registering
-        #   can be faster if the underlying storage is the same
-        update_tensor_inplace(old, new)
-    else:
-        # Fallback re-register parameter, convert to Parameter if necessary
-        # this not only ensures we don't register a tensor as a parameter, but
-        # also ensures that all parameter subclasses get re-registered as
-        # parameters for `torch.compile` compatibility
-        if not isinstance(new, torch.nn.Parameter):
-            new = torch.nn.Parameter(new, requires_grad=False)
-        mod.register_parameter(name, torch.nn.Parameter(new, requires_grad=False))
+    new_tensor = new.data if isinstance(new, torch.nn.Parameter) else new
+    if _can_reuse_parameter_storage(old, new_tensor):
+        _copy_into_parameter_storage(old, new_tensor)
+        # Keep the Parameter object when it is already a plain nn.Parameter so
+        # aliases and captured graphs continue to see the same storage.
+        if type(old) is not torch.nn.Parameter:
+            mod.register_parameter(
+                name, torch.nn.Parameter(old.data, requires_grad=False)
+            )
+        return
+
+    # Fallback re-register parameter, convert to Parameter if necessary
+    # this not only ensures we don't register a tensor as a parameter, but
+    # also ensures that all parameter subclasses get re-registered as
+    # parameters for `torch.compile` compatibility
+    if _tensor_has_internal_overlap(new):
+        new = new.contiguous()
+    if not isinstance(new, torch.nn.Parameter):
+        new = torch.nn.Parameter(new, requires_grad=False)
+    if name not in mod._parameters and hasattr(mod, name):
+        delattr(mod, name)
+    mod.register_parameter(name, torch.nn.Parameter(new, requires_grad=False))
 
 
 def override_config(config: QuantizationConfig, prefix: str):
