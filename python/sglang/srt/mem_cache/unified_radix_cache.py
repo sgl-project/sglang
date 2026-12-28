@@ -3268,23 +3268,33 @@ class UnifiedRadixCache(BasePrefixCache):
             if device_value.numel() == 0 and not comp_xfers:
                 continue
             sidecar_xfers = self._build_backup_sidecar(device_value, comp_xfers)
-            host_indices = self._execute_kv_backup(
-                node_id,
-                device_value,
-                comp_xfers,
-                sidecar_xfers,
-            )
-            if host_indices is None:
-                return None
-            self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
-            lock_params = None
-            if not write_back:
-                lock_params = self.inc_lock_ref(node_id).to_dec_params()
-            publish_node_ids = self._backup_publish_node_ids(node_id, comp_xfers)
-            self._track_write_through_node(
-                node_id, lock_params, publish_node_ids=publish_node_ids
-            )
-            written = len(host_indices)
+            # Component-only write-back copies leave Full KV already on host.
+            # Pin that host copy across allocation: host reclaim can otherwise
+            # drop it before mark_write_back_queued, and the later demote fails.
+            host_lock_params = None
+            if write_back and device_value.numel() == 0 and comp_xfers:
+                host_lock_params = self.inc_host_lock_ref(node_id).to_dec_params()
+            try:
+                host_indices = self._execute_kv_backup(
+                    node_id,
+                    device_value,
+                    comp_xfers,
+                    sidecar_xfers,
+                )
+                if host_indices is None:
+                    return None
+                self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
+                lock_params = None
+                if not write_back:
+                    lock_params = self.inc_lock_ref(node_id).to_dec_params()
+                publish_node_ids = self._backup_publish_node_ids(node_id, comp_xfers)
+                self._track_write_through_node(
+                    node_id, lock_params, publish_node_ids=publish_node_ids
+                )
+                written = len(host_indices)
+            finally:
+                if host_lock_params is not None:
+                    self.dec_host_lock_ref(node_id, host_lock_params)
         return written
 
     def _build_node_backup_spec(
