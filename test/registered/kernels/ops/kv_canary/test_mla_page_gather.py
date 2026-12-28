@@ -110,7 +110,7 @@ class TestMlaPageGather(CustomTestCase):
         with self.assertRaisesRegex(
             RuntimeError, "token slot=4500 page-derived slot=66"
         ):
-            reporter.log_or_raise_violation(outer_step_counter=1)
+            reporter.log_or_raise_violation(write_index=2, outer_step_counter=1)
 
     def test_full_graph_refill_checks_live_rows_only(self):
         class PrefixReplay:

@@ -192,7 +192,7 @@ class VerifyOrWriteContext:
             so host can attribute a violation back to its source launch.
         violation_ring: Global append-only sink, shape [ring_capacity, VIOLATION_FIELDS], int64. Shared across
             all canary launches; fill-once.
-        violation_write_index: Global monotonic violation counter, shape [1], int32.
+        violation_write_index: Global int32 counter of shape [1] that saturates at INT32_MAX.
         slot_run_counter: Health counter, shape [1], int64. Verify increments by active entries processed;
             write increments by write entries processed.
         kernel_run_counter: Health counter, shape [1], int64. Incremented by 1 per call.
@@ -355,9 +355,8 @@ def launch_canary_verify_kernel(
               RealKvSource access invariant) and splitmix64-fold them into running_real_kv_hash.
         - Compare expected vs stored (chain hash, position, real_kv_hash) and accumulate fail_reason bits; if
           non-zero → record_violation().
-        - record_violation(): idx = atomicAdd(violation_write_index, 1); if idx < ring_capacity, atomic-write
-          the 8 int64 fields to violation_ring[idx] (kernel_kind, slot_idx, position, stored vs expected
-          fields, fail_reason).
+        - record_violation() atomically reserves a row with a counter that saturates at
+          INT32_MAX. Only indices below ring_capacity write to the ring.
         - Counters: each thread maintains a local count of active entries it processed, warp-reduces via
           ``__shfl_down_sync`` (offsets 16..1), then the warp leader (lane 0) does a single atomicAdd of the
           warp's summed count into slot_run_counter. kernel_run_counter += 1: single thread (tid == 0) does an

@@ -111,6 +111,7 @@ class TestPaddedForward(CustomTestCase):
                 values = (slots * (7 + i) % 251).byte()
                 band.real_kv_sources[0].tensor[slots] = values[:, None]
             manager.post_ops_maybe_inside_graph(batch, pre)
+        manager.drain()
         return manager._workspace.observations[:, : batch.batch_size, 0].tolist()
 
     def _prefill(self, live, width, *, dp_padded=False):

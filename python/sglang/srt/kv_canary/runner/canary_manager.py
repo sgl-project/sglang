@@ -30,11 +30,12 @@ from sglang.srt.kv_canary.endpoint import (
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.perturb.manager import PerturbManager
 from sglang.srt.kv_canary.req_to_expected_token_ids_manager import stage_history
+from sglang.srt.kv_canary.runner.future_tensor import DelayedHostInts
 from sglang.srt.kv_canary.runner.health_checker import KernelRunCounterHealthChecker
 from sglang.srt.kv_canary.runner.stats_logger import PeriodicCanaryStatsLogger
 from sglang.srt.kv_canary.runner.swa_divergence import SwaDivergenceReporter
 from sglang.srt.kv_canary.runner.sweep import SweepOrchestrator
-from sglang.srt.kv_canary.runner.violation_manager import ViolationManager
+from sglang.srt.kv_canary.runner.violation_reporter import ViolationReporter
 from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
 from sglang.srt.kv_canary.single_forward_manager.manager import (
     PreparedForward,
@@ -91,7 +92,6 @@ class CanaryManager:
         self._model_forward_bracket_depth: int = 0
 
         self._bands: tuple[CanaryBand, ...] = tuple(bands)
-        self._launch_capacities = launch_capacities
         # Sampling and the forward must use the same full band's physical rows.
         self._canary_info_band: int | None = None
         if config.enable_info and not is_eagle_draft_decode:
@@ -104,10 +104,17 @@ class CanaryManager:
             )
             assert self._bands[self._canary_info_band].labels.is_contiguous()
 
+        num_sfms = max(1, speculative_num_steps - 1) if is_eagle_draft_decode else 1
+        # Slot 0 is the ring write index, followed by one enable flag for
+        # each inner forward. All producers write these capture-stable views.
+        step_status = torch.zeros(1 + num_sfms, dtype=torch.int32, device=device)
+        self._delayed_status = DelayedHostInts(step_status)
+        self._status_indices: tuple[int, ...] = ()
         self._device_state = CanaryDeviceState.allocate(
             config=config,
             device=device,
             num_tags=len(CanaryLaunchTag),
+            violation_write_index=step_status[:1],
         )
         # Disable the chain-step position assert until warmup / cuda-graph capture finishes
         # (synthetic positions trip the +1 invariant). mark_init_finished() sets it to 1.
@@ -145,11 +152,8 @@ class CanaryManager:
         else:
             self._swa_divergence_report = None
 
-        self._violation_manager = ViolationManager(
-            config=config,
-            device_state=self._device_state,
-            d2h_stream=self._d2h_stream,
-            outer_step_counter_getter=self._get_outer_step_counter,
+        self._violation_reporter = ViolationReporter(
+            config=config, device_state=self._device_state
         )
         self._sweep_orchestrator = SweepOrchestrator(
             config=config,
@@ -173,6 +177,9 @@ class CanaryManager:
             active_tags=self._active_tags,
             outer_step_counter_getter=self._get_outer_step_counter,
             d2h_stream=self._d2h_stream,
+            first_eligible_step_getter=lambda: (
+                self._sweep_orchestrator.first_eligible_step
+            ),
         )
         self._stats_logger = PeriodicCanaryStatsLogger(
             config=config,
@@ -198,7 +205,6 @@ class CanaryManager:
             write_entry_capacity=launch_capacities.per_forward_write_entry_capacity,
             device=device,
         )
-        num_sfms = max(1, speculative_num_steps - 1)
         self._single_forward_managers: tuple[SingleForwardManager, ...] = tuple(
             SingleForwardManager(
                 backend_provider=backend_provider,
@@ -210,13 +216,13 @@ class CanaryManager:
                 table_shape=req_to_token_pool.req_to_token.shape,
                 swa_window_size=swa_window_size,
                 workspace=self._workspace,
-                d2h_stream=self._d2h_stream,
+                verify_enabled=step_status[index + 1 : index + 2],
                 token_oracle_manager=token_oracle_manager,
                 swa_divergence_report=self._swa_divergence_report,
                 is_eagle_draft_decode=is_eagle_draft_decode,
                 info_band_index=self._canary_info_band,
             )
-            for _ in range(num_sfms)
+            for index in range(num_sfms)
         )
 
     @property
@@ -265,11 +271,6 @@ class CanaryManager:
                 ]
             output[i, :, 1:-1].copy_(hashes.view(lanes, width))
         return output
-
-    def per_forward_workspace_bytes(self) -> int:
-        return self._launch_capacities.per_forward_workspace_bytes(
-            num_bands=len(self._bands)
-        )
 
     @contextlib.contextmanager
     def with_active_single_forward_manager(self, index: int) -> Iterator[None]:
@@ -437,9 +438,26 @@ class CanaryManager:
             else 0
         )
         self._outer_step_counter += 1
-        self._violation_manager.step()
+        self._observe_status(self._delayed_status.step())
+        self._status_indices = tuple(single_forward_indices)
         self._health_checker.step()
         self._stats_logger.step()
+
+    def _observe_status(self, previous: list[int] | None) -> None:
+        if previous is None:
+            return
+        for idx in self._status_indices:
+            self._single_forward_managers[idx].observe_previous_enable(
+                previous[idx + 1]
+            )
+        self._violation_reporter.log_or_raise_violation(
+            write_index=previous[0], outer_step_counter=self._outer_step_counter
+        )
+
+    def drain(self) -> None:
+        """The last step has no following launch to report its violations."""
+        self._observe_status(self._delayed_status.drain())
+        self._health_checker.drain()
 
     def _compute_canary_info(
         self,
