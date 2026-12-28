@@ -17,13 +17,19 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import decode_retraction_max_tokens
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.events import KvEventLoraNames
-from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
+from sglang.srt.mem_cache.hicache_auto_size import (
+    agree_auto_size_host_pool_retraction,
+    auto_size_hicache,
+    min_cpu_retraction_bytes,
+    recheck_auto_cpu_retraction_budget,
+)
 from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftMode
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import (
+    HICACHE_HOST_MEMORY_RESERVE_BYTES,
     fixed_host_token_capacity,
     prepare_page_unified_write_back_staging,
 )
@@ -240,6 +246,25 @@ def agree_on_stage_request_capacity(*, tp_worker: BaseTpWorker) -> None:
         allocator.agree_on_stage_shares(get_parallel().pp_group.cpu_group)
 
 
+def _is_auto_retraction_host_pool_eligible() -> bool:
+    disagg = get_disagg()
+    schedule = get_schedule()
+    priority_preemption = (
+        schedule.enable_priority_scheduling and not schedule.disable_priority_preemption
+    )
+    return (
+        disagg.disaggregation_mode == "decode"
+        # Large ROCm retraction restores can fault the GPU process. Keep
+        # host_pool opt-in on HIP until the retraction path is safe at scale.
+        and not is_hip()
+        and not get_parallel().dcp_enabled
+        and not disagg.disaggregation_decode_enable_radix_cache
+        # KV offload already owns a host pool; a second one double-books host memory.
+        and not disagg.disaggregation_decode_enable_offload_kvcache
+        and not priority_preemption
+    )
+
+
 def resolve_decode_retraction_backend(*, tp_worker: BaseTpWorker) -> str:
     """Resolve the retraction backend onto the disagg bag and return it.
 
@@ -259,7 +284,8 @@ def resolve_decode_retraction_backend(*, tp_worker: BaseTpWorker) -> str:
         return backend
 
     unified_hybrid_swa = memory.enable_unified_memory and tp_worker.is_hybrid_swa
-    kv_cache = tp_worker.get_memory_pool()[1].get_kvcache()
+    req_pool, allocator, _ = tp_worker.get_memory_pool()
+    kv_cache = allocator.get_kvcache()
     full_tokens_per_layer = (
         tp_worker.get_tokens_per_layer_info()[0] if tp_worker.is_hybrid_swa else None
     )
@@ -280,24 +306,70 @@ def resolve_decode_retraction_backend(*, tp_worker: BaseTpWorker) -> str:
         and not has_per_token_kv_scales(kv_cache)
     )
     schedule = get_schedule()
-    priority_preemption = (
-        schedule.enable_priority_scheduling and not schedule.disable_priority_preemption
-    )
-    backend = (
-        "host_pool"
-        if disagg.disaggregation_mode == "decode"
-        # Large ROCm retraction restores can fault the GPU process. Keep
-        # host_pool opt-in on HIP until the retraction path is safe at scale.
-        and not is_hip()
-        and not get_parallel().dcp_enabled
-        and not disagg.disaggregation_decode_enable_radix_cache
-        # KV offload already owns a host pool; a second one double-books host memory.
-        and not disagg.disaggregation_decode_enable_offload_kvcache
-        and not priority_preemption
-        and supports_host_pool
-        and not canary_enabled
-        else "cpu_tensor"
-    )
+    host_pool_eligible = _is_auto_retraction_host_pool_eligible()
+    if (
+        host_pool_eligible
+        and not memory.enable_hierarchical_cache
+        and memory.hicache_host_memory_fraction is not None
+    ):
+        requested_ratio = (
+            memory.hicache_ratio
+            if memory.hicache_ratio is not None
+            else (
+                _compute_retraction_hicache_ratio(tp_worker, "host_pool")
+                if supports_host_pool
+                else 0.0
+            )
+        )
+        page_size = (
+            schedule.page_size
+            if schedule.page_size is not None
+            else (kv_cache.page_size if supports_host_pool else 1)
+        )
+        min_cpu_bytes = min_cpu_retraction_bytes(req_pool, allocator, kv_cache)
+        (
+            all_support,
+            all_host_pool_fit,
+            all_cpu_fit,
+            budget_readable,
+        ) = agree_auto_size_host_pool_retraction(
+            kv_cache,
+            supports_host_pool=supports_host_pool,
+            requested_ratio=requested_ratio,
+            page_size=page_size,
+            min_cpu_retraction_bytes_required=min_cpu_bytes,
+        )
+        if all_support and all_host_pool_fit:
+            backend = "host_pool"
+        elif not all_support and all_cpu_fit:
+            backend = "cpu_tensor"
+        else:
+            target = "host_pool" if all_support else "cpu_tensor"
+            if not budget_readable:
+                logger.warning(
+                    "Cannot determine cgroup host memory headroom for an "
+                    "auto-sized decode retraction %s; falling back to "
+                    "--disaggregation-decode-retraction-backup none (retracted "
+                    "requests will abort; set --disaggregation-decode-retraction-backup "
+                    "or --hicache-size explicitly to override).",
+                    target,
+                )
+            else:
+                logger.warning(
+                    "Not enough host memory is left for an auto-sized decode "
+                    "retraction %s after the %.1f GiB reserve; falling "
+                    "back to --disaggregation-decode-retraction-backup none "
+                    "(retracted requests will abort; set "
+                    "--disaggregation-decode-retraction-backup or "
+                    "--hicache-size explicitly to override).",
+                    target,
+                    HICACHE_HOST_MEMORY_RESERVE_BYTES / 1024**3,
+                )
+            backend = "none"
+    else:
+        backend = (
+            "host_pool" if host_pool_eligible and supports_host_pool else "cpu_tensor"
+        )
     get_context().override(
         "tree_cache_builder.decode_retraction",
         disaggregation_decode_retraction_backup=backend,
@@ -612,11 +684,35 @@ def build_tree_cache(
         tp_rank=parallel.tp_rank,
         tp_group=parallel.tp_group,
     )
+    auto_selected_retraction = any(
+        source == "tree_cache_builder.decode_retraction"
+        and "disaggregation_decode_retraction_backup" in fields
+        for source, fields in get_context().overrides_log()
+    )
+    if (
+        auto_selected_retraction
+        and retraction_backup == "cpu_tensor"
+        and _is_auto_retraction_host_pool_eligible()
+        and not enable_hierarchical_cache
+        and get_memory().hicache_host_memory_fraction is not None
+    ):
+        retraction_backup = recheck_auto_cpu_retraction_budget(
+            req_to_token_pool,
+            token_to_kv_pool_allocator,
+            token_to_kv_pool,
+        )
+    allow_retraction_fallback = (
+        not enable_hierarchical_cache
+        and retraction_backup == "host_pool"
+        and auto_selected_retraction
+    )
     with auto_size_hicache(
         params,
         hicache_draft_plan,
         enabled=enable_hierarchical_cache or retraction_backup == "host_pool",
+        allow_retraction_fallback=allow_retraction_fallback,
     ):
+        retraction_backup = get_disagg().disaggregation_decode_retraction_backup
         tree_cache = create_tree_cache(tree_context)
 
         if (

@@ -124,6 +124,46 @@ def mha_bytes_per_token(buffer_info: MHABufferInfo, layer_num: int) -> int:
     )
 
 
+def mha_host_mapping_lengths(
+    buffer_info: MHABufferInfo,
+    *,
+    page_num: int,
+    page_size: int,
+    draft_layer_num: int = 0,
+) -> list[int]:
+    """Host mapping byte lengths matching ``get_mha_host_pool_cls(buffer_info)``."""
+    layer_num = len(buffer_info.buffers.k) + draft_layer_num
+    host_tokens = page_num * page_size
+    payload_bytes = host_tokens * mha_bytes_per_token(buffer_info, layer_num)
+    scale_layout = buffer_info.scales.layout if buffer_info.scales is not None else None
+    if scale_layout == KVScaleLayout.MXFP8_INTERLEAVED:
+        k_sf_page_bytes = buffer_info.scales.k[0][0].numel()
+        v_sf_page_bytes = buffer_info.scales.v[0][0].numel()
+        return [
+            payload_bytes,
+            page_num * layer_num * k_sf_page_bytes,
+            page_num * layer_num * v_sf_page_bytes,
+        ]
+    if scale_layout == KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL:
+        k_scale_bytes = (
+            host_tokens
+            * layer_num
+            * buffer_info.head_num
+            * (buffer_info.head_dim // 32)
+        )
+        return [payload_bytes, k_scale_bytes]
+    if buffer_info.head_dim != buffer_info.v_head_dim and buffer_info.v_head_dim > 0:
+        k_bytes = (
+            host_tokens
+            * buffer_info.head_dim
+            * buffer_info.head_num
+            * layer_num
+            * buffer_info.dtype.itemsize
+        )
+        return [k_bytes, payload_bytes - k_bytes]
+    return [payload_bytes]
+
+
 def write_back_staging_page_chunk(page_size: int, bytes_per_token: int) -> int:
     """Pages per write-back staging round: 64 pages, or more for small pages
     up to the token and byte caps, so page size 1 does not stage 64 tokens."""
