@@ -1191,19 +1191,20 @@ def test_platform_config_wires_and_validates_disk_and_memory_capacity(
         assert platform.disk_capacity == pytest.approx(2.5e9)
         assert platform.memory_capacity == pytest.approx(64.0e9)
 
-        cfg_path.write_text(
-            json.dumps(
-                {
-                    "platform": {
-                        "accelerator": {"name": "a100_sxm"},
-                        "disk_capacity_gb": -1,
+        for bad_val in (-1, 0, True, "2.5"):
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "platform": {
+                            "accelerator": {"name": "a100_sxm"},
+                            "disk_capacity_gb": bad_val,
+                        }
                     }
-                }
-            ),
-            encoding="utf-8",
-        )
-        ConfigManager.reset_config_cache()
-        with pytest.raises(ValueError, match="platform.disk_capacity_gb"):
-            ConfigManager.get_platform_config()
+                ),
+                encoding="utf-8",
+            )
+            ConfigManager.reset_config_cache()
+            with pytest.raises(ValueError, match="platform.disk_capacity_gb"):
+                ConfigManager.get_platform_config()
     finally:
         ConfigManager.reset_config_cache()

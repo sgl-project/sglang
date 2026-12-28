@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from pathlib import Path
 from typing import Optional
@@ -139,9 +140,14 @@ class ConfigManager:
             platform_config = config.get("platform", {})
             for field_name in ("disk_capacity_gb", "memory_capacity_gb"):
                 value = platform_config.get(field_name)
-                if value is not None and value <= 0:
+                if value is not None and (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or value <= 0
+                ):
                     raise ValueError(
-                        f"platform.{field_name} must be positive when set, got {value}"
+                        f"platform.{field_name} must be a finite positive number when set, got {value!r}"
                     )
             cls._platform_config = PlatformConfig(
                 device=hw,
