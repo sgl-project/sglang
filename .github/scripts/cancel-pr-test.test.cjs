@@ -114,8 +114,6 @@ test("lint cancel skips push events, non-failures, newer Lint runs, and 409 race
 async function runWatchdog({
   eventName = "pull_request_target",
   labels = [],
-  lintRuns = [{ id: 10, status: "completed", conclusion: "success", head_branch: "feat", head_repository: { id: 9 } }],
-  lintRunSequence = null,
   snapshots = null,
   jobs = [BASE_B_FAIL, H100_QUEUED, WATCHDOG],
   responses = null,
@@ -128,7 +126,6 @@ async function runWatchdog({
   const pageSizes = [];
   const etagsSent = [];
   let pollIndex = 0;
-  let lintReads = 0;
   let nowMs = 0;
   let labelReads = 0;
   const { core, infos, warnings, failures } = makeCore();
@@ -138,11 +135,6 @@ async function runWatchdog({
     rest: {
       pulls: { get: async () => { labelReads++; return { data: { labels: labels.map((name) => ({ name })) } }; } },
       actions: {
-        listWorkflowRuns: async (params) => {
-          assert.equal(params.workflow_id, "lint.yml");
-          const current = lintRunSequence ? lintRunSequence[Math.min(lintReads++, lintRunSequence.length - 1)] : lintRuns;
-          return { data: { workflow_runs: current } };
-        },
         cancelWorkflowRun: async (params) => {
           if (cancelError) throw cancelError;
           cancelled.push(params.run_id);
@@ -167,7 +159,7 @@ async function runWatchdog({
     eventName,
     repo: { owner: "sgl-project", repo: "sglang" },
     runId: 999,
-    payload: { pull_request: { number: 42, head: { sha: "deadbeef1234", ref: "feat", repo: { id: 9 } } } },
+    payload: { pull_request: { number: 42 } },
   };
   const result = await watchAndCancelOnTestFailure({
     github, context, core,
@@ -176,10 +168,11 @@ async function runWatchdog({
   return { result, cancelled, pageSizes, etagsSent, labelReads, infos, warnings, failures };
 }
 
-test("watchdog cancels on test-step failures across base-b and base-c", async () => {
+test("watchdog cancels on test and build step failures across stages", async () => {
   for (const jobs of [
     [BASE_B_FAIL, H100_QUEUED, WATCHDOG],
-    [failedJob("base-c-test-4-gpu-h100 / base-c-test-4-gpu-h100 (0)"), queuedJob("base-c-test-8-gpu-b300 / base-c-test-8-gpu-b300 (0)"), WATCHDOG],
+    [failedJob("base-c-test-4-gpu-h100 / base-c-test-4-gpu-h100 (0)", "Run test: extra pytest"), queuedJob("base-c-test-8-gpu-b300 / base-c-test-8-gpu-b300 (0)"), WATCHDOG],
+    [failedJob("rust-ext-build / build", "Build: Rust extension modules"), H100_QUEUED, WATCHDOG],
   ]) {
     const { result, cancelled, failures } = await runWatchdog({ jobs });
     assert.equal(result.cancelled, true);
@@ -230,7 +223,7 @@ test("watchdog polls with ETag 304 and paginates (>100 jobs) without stale ETags
   assert.deepEqual(r2.etagsSent, ["", ""]);
 });
 
-test("watchdog honors bypass labels for sibling tests but still cancels on lint (including in-progress lint)", async () => {
+test("watchdog honors bypass labels for sibling test failures", async () => {
   for (const label of ["bypass-fail-fast", "highest-priority"]) {
     const { result, cancelled } = await runWatchdog({
       labels: [label],
@@ -240,23 +233,6 @@ test("watchdog honors bypass labels for sibling tests but still cancels on lint 
     assert.equal(result.reason, "run-finished");
     assert.deepEqual(cancelled, []);
   }
-
-  const err304 = Object.assign(new Error("Not Modified"), { status: 304 });
-  const active = [H100_QUEUED, WATCHDOG];
-  const lintLate = await runWatchdog({
-    labels: ["bypass-fail-fast"],
-    lintRunSequence: [
-      [{ id: 10, status: "in_progress", conclusion: null, head_branch: "feat", head_repository: { id: 9 } }],
-      [{ id: 10, status: "completed", conclusion: "failure", head_branch: "feat", head_repository: { id: 9 } }],
-    ],
-    responses: [
-      { headers: { etag: '"e1"' }, data: { jobs: active, total_count: active.length } },
-      { throwError: err304 },
-    ],
-  });
-  assert.equal(lintLate.result.cancelled, true);
-  assert.equal(lintLate.result.reason, "lint failed");
-  assert.deepEqual(lintLate.cancelled, [999]);
 });
 
 test("watchdog stays alive across stage transitions, ignores stale finish on rerun, and exits when idle", async () => {
@@ -277,7 +253,7 @@ test("watchdog stays alive across stage transitions, ignores stale finish on rer
 
 test("watchdog isolates independent diffusion peers while cancelling on SRT or diffusion-test-cpu failures", async () => {
   const diffH100 = queuedJob("call-multimodal-gen-tests / diffusion-1-gpu-h100 (0)");
-  for (const step of ["Run diffusion suite", "Run pre-suite commands", { name: "Run diffusion suite", status: "in_progress", conclusion: null }]) {
+  for (const step of ["Run test: diffusion suite", "Run test: pre-suite commands", { name: "Run test: diffusion suite", status: "in_progress", conclusion: null }]) {
     const res = await runWatchdog({
       snapshots: [[
         failedJob("call-multimodal-gen-tests / diffusion-1-gpu-5090 (0)", step),
@@ -291,7 +267,7 @@ test("watchdog isolates independent diffusion peers while cancelling on SRT or d
 
   for (const root of [BASE_B_FAIL, failedJob("diffusion-test-cpu / diffusion-test-cpu (0)")]) {
     const res = await runWatchdog({
-      jobs: [failedJob("call-multimodal-gen-tests / diffusion-1-gpu-5090 (0)", "Run diffusion suite"), root, diffH100, WATCHDOG],
+      jobs: [failedJob("call-multimodal-gen-tests / diffusion-1-gpu-5090 (0)", "Run test: diffusion suite"), root, diffH100, WATCHDOG],
     });
     assert.equal(res.result.cancelled, true);
   }

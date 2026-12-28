@@ -636,7 +636,7 @@ jobs:
       job_timeout_minutes: '240'
     # No secret inheritance: read-only shared weights, released kernel wheels.
 
-  # Cancels queued GPU jobs on real test-step or lint failure (not setup/infra);
+  # Cancels active jobs on test or build step failure (not setup/infra);
   # omitted from pr-test-finish.needs so finish never waits on it.
   cancel-watchdog:
     needs: [check-changes, call-gate]

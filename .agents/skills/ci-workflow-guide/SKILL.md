@@ -90,14 +90,14 @@ From fine to coarse:
 |-------|-----------|--------|------------------------|
 | **1. Method -> file** | `-f` (failfast) on every test file `run_unittest_files()` runs | One test method fails -> the rest of the file stops | No |
 | **2. File -> suite** | `run_suite.py` without `--continue-on-error` | One file fails -> the rest of the suite stops | Yes |
-| **3. Job -> job** | `check-pr-test-health` action | One job fails -> jobs that have not started fail fast before prefetch/install | Yes |
+| **3. Job -> job** | `check-pr-test-health` action | Test/build step failure (or `Lint` failure) -> jobs that have not started fail fast before prefetch/install | Yes |
 | **4. Stage -> stage** | `wait-for-base-*` + `needs` | Ordering barrier: Base A fails -> Base B/C skip entirely (never get a runner) | Yes (wait jobs skipped) |
-| **5. Run -> cancel** | `cancel-watchdog` (`cancel-pr-test-watchdog.cjs`) + `cancel-pr-test-on-lint-fail.yml` | Real test-step failure (or `Lint` failure) -> cancels the PR run to evict queued GPU jobs; setup/infra failures do not cancel sibling shards | Yes |
+| **5. Run -> cancel** | `cancel-watchdog` (`cancel-pr-test-watchdog.cjs`) + `cancel-pr-test-on-lint-fail.yml` | Test/build step failure (or `Lint` failure via `workflow_run`) -> cancels the PR run to evict queued GPU jobs; setup/infra failures do not abort sibling shards | Yes |
 
 - **Layer 2**: `check-changes` sets `continue_on_error` (true for scheduled runs, `run_all_tests`, and `force_continue_on_error`), and `_pr-test-stage.yml` passes it as `--continue-on-error`.
-- **Layer 3**: skipped when `SKIP_PR_TEST_HEALTH_CHECK` is set (scheduled, `run_all_tests`, `test_parallel_dispatch`).
+- **Layer 3**: skipped when `SKIP_PR_TEST_HEALTH_CHECK` is set (scheduled, `run_all_tests`, `test_parallel_dispatch`). Shares `findRootCauseFailures()` with Layer 5: only steps named `Run test` / `Run test: <desc>` or `Build: <desc>` count as root-cause failures, so setup/infra timeouts and disconnected runners do not kill healthy sibling shards.
 - **Layer 4**: `wait-for-base-*` jobs run only on `pull_request_target` events without `test_parallel_dispatch`. They only enforce stage ordering (`actions: read`) and ignore non-blocking jobs via `isNonBlockingJob()` from `.github/scripts/check-pr-test-health.cjs`.
-- **Layer 5**: `cancel-watchdog` is a single trusted base-branch job (`actions: write`, omitted from `pr-test-finish.needs`) that polls the whole run with ETag 304 and cancels only on test-step root causes (`onlyTestFailures: true`) or `lint` failures. Setup/infra timeouts (such as `Install dependencies`) leave already-running sibling shards to finish instead of aborting them mid-run.
+- **Layer 5**: `cancel-watchdog` is a single trusted base-branch job (`actions: write`, omitted from `pr-test-finish.needs`) that polls the current run with ETag 304 and cancels on test/build root causes; cross-workflow `Lint` cancellation is owned by `.github/workflows/cancel-pr-test-on-lint-fail.yml`.
 
 The control labels `bypass-fail-fast`, `parallel-stages`, `max-concurrency`, and `highest-priority` (all three) relax these limits for one PR; `.github/scripts/ci-labels.cjs` resolves them, and the [contribution guide](https://docs.sglang.io/docs/developer_guide/contribution_guide#ci-control-labels) describes each.
 

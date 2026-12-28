@@ -719,7 +719,9 @@ class TestDiffusionSmokeAndRetryWiring(unittest.TestCase):
 
         # SRT smoke probe runs independently whether the unit suite passed or failed,
         # and stays skipped on install/pre-suite failure or cancellation.
-        smoke_step = next(s for s in steps if s.get("name") == "Check SRT smoke cases")
+        smoke_step = next(
+            s for s in steps if s.get("name") == "Run test: SRT smoke cases"
+        )
         self.assertNotIn("continue-on-error", smoke_step)
         self.assertIn("SGLANG_DIFFUSION_ARTIFACT_DIR", smoke_step["env"])
         for label, env, expected in (
@@ -772,7 +774,7 @@ class TestDiffusionSmokeAndRetryWiring(unittest.TestCase):
             with self.subTest(case=label):
                 self.assertEqual(bool(_eval_gha_expr(smoke_step["if"], env)), expected)
 
-        # Execute the real Check SRT smoke cases step with a stub pytest_runner.
+        # Execute the real Run test: SRT smoke cases step with a stub pytest_runner.
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             runner_dir = tmp_path / "python/sglang/multimodal_gen/test/runner"

@@ -125,22 +125,11 @@ const NON_BLOCKING_BASE_NAMES = new Set([
   'multimodal-gen-test-2-npu-a3',
 ]);
 
-const INDEPENDENT_TEST_STEP_NAMES = new Set([
-  'Run diffusion suite',
-  'Run pre-suite commands',
-  'Run test',
-]);
-
-const TEST_STEP_NAMES = new Set([
-  ...INDEPENDENT_TEST_STEP_NAMES,
-  'Run extra pytest',
-  'Run diffusion CPU tests',
-  'Run benchmark tests',
-  'Run sgl-kernel unit tests on B200',
-  'Run SGLang Simulator compatibility tests',
-  'Run PD CPU end-to-end tests',
-  'Check SRT smoke cases',
-]);
+// Test steps follow `Run test` or `Run test: <desc>`, and build steps follow `Build: <desc>`.
+// Filtering root causes to these steps keeps setup/infra timeouts, disconnected runners,
+// stage wait gates, and health-check cascades from aborting healthy sibling jobs.
+const TEST_STEP_RE = /^Run test(?:$|: )/;
+const BUILD_STEP_RE = /^Build: /;
 
 // j.name shape from listJobsForWorkflowRun: "<job-key>" + optional
 // " / <reusable-job>" + optional " (<matrix>)". Split off the base job key
@@ -163,84 +152,31 @@ function isMetaJob(jobName) {
   return baseName === 'pr-test-finish' || baseName === 'cancel-watchdog';
 }
 
-function isTestStepFailure(job, {
-  stepNames = TEST_STEP_NAMES,
-  includeInterrupted = false,
-} = {}) {
-  const steps = job.steps || [];
-  const failedStep = steps.find(s => s.conclusion === 'failure');
-  if (failedStep) {
-    return stepNames.has(failedStep.name);
-  }
-  if (!includeInterrupted) {
-    return false;
-  }
-  // A disconnected runner leaves its active test step in_progress on a failed job.
-  return steps.some(s =>
-    stepNames.has(s.name) && s.status === 'in_progress' && s.conclusion === null
-  );
-}
-
 function findRootCauseFailures(jobs, {
   core = { info: () => {} },
   independentTestJobPrefix = '',
   nvidiaGb300Pilot = false,
-  excludeWaitJobs = false,
-  onlyTestFailures = false,
 } = {}) {
-  const failedJobs = jobs.filter(j => j.status === 'completed' && j.conclusion === 'failure');
-
-  // Find jobs that failed from a real error, not from fail-fast cascade
   return jobs.filter(j => {
     if (j.status !== 'completed' || j.conclusion !== 'failure') return false;
-    // The optional pilot reports its own failures without stopping ordinary
-    // CI, including admission/install failures. Its own shards still fail fast.
     if (isNonBlockingJob(j.name, { nvidiaGb300Pilot })) {
       core.info(`[health-check] Filtered out non-blocking job: ${j.name}`);
       return false;
     }
-    const baseName = getBaseJobName(j.name);
-    if (excludeWaitJobs && (baseName === 'wait-for-base-a' || baseName === 'wait-for-base-b')) {
-      core.info(`[health-check] Filtered out wait job: ${j.name}`);
-      return false;
-    }
-    // a base-b wait can fail solely because health checks stopped its producers
-    if (baseName === 'wait-for-base-b') {
-      const failedProducers = failedJobs.filter(job => job.name.startsWith('base-b-test-'));
-      if (failedProducers.length > 0 && failedProducers.every(job => {
-        const failedStep = (job.steps || []).find(s => s.conclusion === 'failure');
-        return failedStep && (failedStep.name.includes('check-pr-test-health') || failedStep.name.includes('Check PR test health'));
-      })) {
-        core.info(`[health-check] Filtered out cascade wait summary: ${j.name}`);
-        return false;
-      }
-    }
-    // coverage is a summary job; its prior failure must not block producer retries
-    if (j.name.split(' / ').pop() === 'diffusion-coverage-check') {
-      core.info(`[health-check] Filtered out coverage summary: ${j.name}`);
-      return false;
-    }
-    // finish and cancel watchdog jobs only observe producer results; they are never root causes
     if (isMetaJob(j.name)) {
       core.info(`[health-check] Filtered out summary/control job: ${j.name}`);
       return false;
     }
     const failedStep = (j.steps || []).find(s => s.conclusion === 'failure');
-    // If the failing step is the health check, it's a cascade -- skip it
-    if (failedStep && (failedStep.name.includes('check-pr-test-health') || failedStep.name.includes('Check PR test health'))) {
-      core.info(`[health-check] Filtered out cascade failure: ${j.name} (failed step: ${failedStep.name})`);
+    const stepName = failedStep?.name || '';
+    const isTest = TEST_STEP_RE.test(stepName);
+    const isBuild = BUILD_STEP_RE.test(stepName);
+    if (!isTest && !isBuild) {
+      core.info(`[health-check] Filtered out non-test/build failure: ${j.name} (failed step: ${stepName || 'none'})`);
       return false;
     }
-    if (
-      independentTestJobPrefix &&
-      j.name.startsWith(independentTestJobPrefix) &&
-      isTestStepFailure(j, { stepNames: INDEPENDENT_TEST_STEP_NAMES, includeInterrupted: true })
-    ) {
+    if (independentTestJobPrefix && j.name.startsWith(independentTestJobPrefix) && isTest) {
       core.info(`[health-check] Collecting independent test failure: ${j.name}`);
-      return false;
-    }
-    if (onlyTestFailures && !isTestStepFailure(j)) {
-      core.info(`[health-check] Ignoring non-test failure: ${j.name} (failed step: ${failedStep?.name || 'none'})`);
       return false;
     }
     return true;
@@ -253,5 +189,4 @@ module.exports = {
   getBaseJobName,
   isMetaJob,
   isNonBlockingJob,
-  isTestStepFailure,
 };

@@ -116,9 +116,9 @@ for (const [name, run] of [
     }
   });
 
-  test(`${name}: NVIDIA shards retain fail-fast within the pilot`, async () => {
+  test(`${name}: NVIDIA shards retain fail-fast within the pilot on test failures only`, async () => {
     assert.deepEqual((await check({ run, jobs: pilotJobs, nvidiaGb300Pilot: 'true' })).failures,
-      [`Fail-fast: skipping — root cause job(s): ${pilotJobs.map(job => job.name).join(', ')}`]);
+      [`Fail-fast: skipping — root cause job(s): ${pilotName} / NVIDIA base-c-test-4-gpu-gb300 (0)`]);
     assert.deepEqual(await check({ run, jobs: pilotJobs, nvidiaGb300Pilot: 'true',
       skipPrTestHealthCheck: 'true',
     }), { failures: [], labelReads: 0, jobReads: 0 });
@@ -217,7 +217,7 @@ test('an H20 failure does not hide a simultaneous H200 failure', async () => {
 });
 
 const diffusionPrefix = 'call-multimodal-gen-tests /';
-const diffusionJob = (name, step = 'Run diffusion suite') => ({
+const diffusionJob = (name, step = 'Run test: diffusion suite') => ({
   name: `${diffusionPrefix} ${name}`, status: 'completed', conclusion: 'failure',
   steps: [{ name: step, conclusion: 'failure' }],
 });
@@ -236,15 +236,19 @@ test('other callers still stop on diffusion test failures', async () => {
 
 test('architecture-specific pre-suite failures do not stop independent suites', async () => {
   const result = await check({ independentTestJobPrefix: diffusionPrefix,
-    jobs: [diffusionJob('base-b-diffusion-test-1-gpu-b200 (0)', 'Run pre-suite commands')] });
+    jobs: [diffusionJob('base-b-diffusion-test-1-gpu-b200 (0)', 'Run test: pre-suite commands')] });
   assert.deepEqual(result.failures, []);
 });
 
-for (const step of ['Install dependencies', 'Run ./.github/actions/check-maintenance']) {
-  test(`independent lanes still stop on setup failure: ${step}`, async () => {
+for (const step of [
+  'Install dependencies',
+  'Run ./.github/actions/check-maintenance',
+  'Run ./.ci-prefetch/.github/actions/check-maintenance',
+]) {
+  test(`setup/infra failures do not cascade fail-fast: ${step}`, async () => {
     const result = await check({ independentTestJobPrefix: diffusionPrefix,
       jobs: [diffusionJob('base-b-diffusion-test-1-gpu-small (0)', step)] });
-    assert.match(result.failures[0], /base-b-diffusion-test-1-gpu-small/);
+    assert.deepEqual(result.failures, []);
   });
 }
 
@@ -257,7 +261,7 @@ test('independent peer failure does not hide a build failure', async () => {
   const result = await check({ independentTestJobPrefix: diffusionPrefix,
     jobs: [diffusionJob('base-b-diffusion-test-1-gpu-small (0)'), {
       name: 'sgl-kernel-build-wheels', status: 'completed', conclusion: 'failure',
-      steps: [{ name: 'Build wheels', conclusion: 'failure' }],
+      steps: [{ name: 'Build: sgl-kernel wheel', conclusion: 'failure' }],
     }] });
   assert.deepEqual(result.failures, ['Fail-fast: skipping — root cause job(s): sgl-kernel-build-wheels']);
 });
@@ -270,36 +274,19 @@ test('prior finish summaries do not block producer retries', async () => {
 const failed = (name, step) => ({ name, status: 'completed', conclusion: 'failure',
   steps: [{ name: step, conclusion: 'failure' }] });
 
-test('a Base-B wait caused only by health cascades does not become a root', async () => {
-  const result = await check({ jobs: [
+test('non-test/build failures (wait, health cascade, coverage) are ignored while real test roots fail fast', async () => {
+  assert.deepEqual((await check({ jobs: [
     failed('wait-for-base-b', 'Run ./.github/actions/wait-for-jobs'),
     failed('base-b-test-1-gpu-large / test (0)', 'Run ./.github/actions/check-pr-test-health'),
-  ] });
-  assert.deepEqual(result.failures, []);
-});
+    failed('call-multimodal-gen-tests / diffusion-coverage-check', 'Verify coverage'),
+  ] })).failures, []);
 
-test('a standalone Base-B wait failure remains a root', async () => {
-  const result = await check({ jobs: [failed('wait-for-base-b', 'Run ./.github/actions/wait-for-jobs')] });
-  assert.match(result.failures[0], /wait-for-base-b/);
-});
-
-test('a real producer failure is not hidden with its Base-B wait', async () => {
   const result = await check({ jobs: [
     failed('wait-for-base-b', 'Run ./.github/actions/wait-for-jobs'),
     failed('base-b-test-1-gpu-large / test (0)', 'Run test'),
     failed('base-b-test-2-gpu-large / test (0)', 'Run ./.github/actions/check-pr-test-health'),
   ] });
-  assert.match(result.failures[0], /wait-for-base-b/);
-  assert.match(result.failures[0], /base-b-test-1-gpu-large/);
-});
-
-test('the generic action still blocks real roots behind a coverage summary', async () => {
-  const result = await check({ jobs: [
-    failed('call-multimodal-gen-tests / diffusion-coverage-check', 'Verify coverage'),
-    diffusionJob('base-b-diffusion-test-1-gpu-small (0)'),
-  ] });
-  assert.match(result.failures[0], /base-b-diffusion-test-1-gpu-small/);
-  assert.doesNotMatch(result.failures[0], /coverage-check/);
+  assert.deepEqual(result.failures, ['Fail-fast: skipping — root cause job(s): base-b-test-1-gpu-large / test (0)']);
 });
 
 function quotaError(seconds = 100, remaining = '0') {
@@ -461,22 +448,6 @@ test('trusted .ci-prefetch action path never executes PR scripts from GITHUB_WOR
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-});
-
-test('.ci-prefetch health cascades are filtered while .ci-prefetch maintenance failures remain roots', async () => {
-  const cascade = await check({
-    jobs: [
-      failed('wait-for-base-b', 'Run ./.github/actions/wait-for-jobs'),
-      failed('base-b-test-1-gpu-large / base-b-test-1-gpu-large (0)', 'Run ./.ci-prefetch/.github/actions/check-pr-test-health'),
-    ],
-  });
-  assert.deepEqual(cascade.failures, []);
-
-  const maint = await check({
-    independentTestJobPrefix: diffusionPrefix,
-    jobs: [diffusionJob('diffusion-1-gpu-h100 (0)', 'Run ./.ci-prefetch/.github/actions/check-maintenance')],
-  });
-  assert.match(maint.failures[0], /diffusion-1-gpu-h100/);
 });
 
 test('cancel-watchdog meta job is never treated as a root cause', async () => {

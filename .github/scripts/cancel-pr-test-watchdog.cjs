@@ -12,27 +12,6 @@ function isControlJob(jobName) {
   return baseName === "wait-for-base-a" || baseName === "wait-for-base-b";
 }
 
-async function checkLatestLintStatus(github, owner, repo, prHead, core) {
-  const headSha = prHead?.sha || "";
-  if (!headSha) return { completed: true, failed: false, found: false };
-  try {
-    const { data } = await github.rest.actions.listWorkflowRuns({
-      owner, repo, workflow_id: "lint.yml", head_sha: headSha, event: "pull_request", per_page: 10,
-    });
-    const runs = data.workflow_runs || [];
-    const latest = runs.find(
-      (r) => (!prHead.ref || !r.head_branch || r.head_branch === prHead.ref) &&
-        (!prHead.repo?.id || !r.head_repository?.id || r.head_repository.id === prHead.repo.id)
-    ) || runs[0];
-    if (!latest) return { completed: false, failed: false, found: false };
-    const completed = latest.status === "completed";
-    return { completed, failed: completed && latest.conclusion === "failure", found: true };
-  } catch (error) {
-    core.warning(`[cancel-watchdog] Could not check lint.yml status (${error.status ?? error.message}).`);
-    return { completed: false, failed: false, found: false };
-  }
-}
-
 async function cancelRun(github, owner, repo, runId, cancellableJobs, reason, core) {
   core.info(
     `[cancel-watchdog] Cancelling run ${runId} (${cancellableJobs.length} active job(s): ` +
@@ -59,12 +38,9 @@ async function watchAndCancelOnTestFailure({ github, context, core, options = {}
 
   const { owner, repo } = context.repo;
   const runId = context.runId;
-  const prHead = context.payload.pull_request?.head || null;
   const maxIdlePolls = Number(options.maxIdlePolls ?? 3);
 
   let consecutiveIdlePolls = 0;
-  let lintCompleted = false;
-  let missingLintPolls = 0;
   let lastLoggedBypassKey = "";
 
   const outcome = await pollRunJobs({
@@ -101,28 +77,14 @@ async function watchAndCancelOnTestFailure({ github, context, core, options = {}
       }
       consecutiveIdlePolls = 0;
 
+      if (cached) return undefined;
+
       const cancellableJobs = jobs.filter((j) => j.status !== "completed" && !isControlJob(j.name));
       if (cancellableJobs.length === 0) return undefined;
-
-      if (!lintCompleted) {
-        const lintStatus = await checkLatestLintStatus(github, owner, repo, prHead, core);
-        if (lintStatus.failed) {
-          return cancelRun(github, owner, repo, runId, cancellableJobs, "lint failed", core);
-        }
-        if (lintStatus.completed || (!lintStatus.found && ++missingLintPolls >= 5)) {
-          lintCompleted = true;
-        } else if (lintStatus.found) {
-          missingLintPolls = 0;
-        }
-      }
-
-      if (cached) return undefined;
 
       const rootCauses = findRootCauseFailures(jobs, {
         core,
         independentTestJobPrefix: INDEPENDENT_TEST_JOB_PREFIX,
-        excludeWaitJobs: true,
-        onlyTestFailures: true,
       });
       if (rootCauses.length === 0) return undefined;
 
@@ -135,7 +97,7 @@ async function watchAndCancelOnTestFailure({ github, context, core, options = {}
         }
         return undefined;
       }
-      const reason = `root cause test failure(s): ${rootCauses.map((j) => j.name).join(", ")}`;
+      const reason = `root cause failure(s): ${rootCauses.map((j) => j.name).join(", ")}`;
       return cancelRun(github, owner, repo, runId, cancellableJobs, reason, core);
     },
   });
