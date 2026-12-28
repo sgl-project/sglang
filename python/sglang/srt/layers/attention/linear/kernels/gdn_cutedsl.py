@@ -20,6 +20,9 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
 from sglang.srt.layers.attention.linear.kernels.state_pool_io import state_pool_indices
+from sglang.srt.layers.attention.linear.selection import (
+    cutedsl_gdn_prefill_supported,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +40,10 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
     def __init__(self):
         # The extend kernel uses tcgen05/TMA-bulk-swizzle features that exist
         # only on SM10x. The decode kernel does work on SM90+.
-        self.supports_prefill = current_arch().is_sm(10)
+        cuda = current_arch().cuda
+        self.supports_prefill = cutedsl_gdn_prefill_supported(
+            cuda.capability if cuda is not None else None
+        )
 
         # Heavy CuteDSL imports are deferred to extend() so SM90 boxes can
         # still construct the kernel just for decode.
@@ -114,6 +120,7 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        needs_track_state: bool = False,
         **kwargs,
     ) -> tuple:
         head_k_dim = k.shape[-1]
@@ -139,6 +146,24 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         chunk_indices, chunk_offsets = self._prepare_meta_fn(
             cu_seqlens, total_seq_len, chunk_size=64
         )
+
+        if needs_track_state:
+            # reuse the per-chunk entering states already computed by h_cutedsl
+            # for mamba radix-cache extra_buffer tracking (zero extra kernel work)
+            output, _, h = self._extend_fn(
+                q=q_norm,
+                k=k_norm,
+                v=v_in,
+                g=g_in,
+                beta=beta_in,
+                initial_state=ssm_states,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                initial_state_indices=ssm_cache_indices,
+                return_intermediate_states=True,
+            )
+            return output, None, h
 
         output, _ = self._extend_fn(
             q=q_norm,

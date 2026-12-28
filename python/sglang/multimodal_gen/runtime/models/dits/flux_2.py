@@ -51,7 +51,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     divide,
     get_tp_world_size,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     join_seqs,
     shard_like,
@@ -74,7 +74,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
     ModelOptFp8Config,
@@ -87,11 +87,14 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.mrope import (
     FluxPosEmbed as Flux2PosEmbed,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
-from sglang.multimodal_gen.runtime.models.dits.common import get_qkv_projections
+from sglang.multimodal_gen.runtime.models.dits.common import (
+    dense_cudnn_capture_mode,
+    get_qkv_projections,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -674,7 +677,14 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             and capability is not None
             and capability.major >= 10
         )
-        self.use_fused_qkv = fp4_packed_qkv or fp8_merged_qkv
+        # BFL-named GGUF files (the community FLUX.2 releases) store each
+        # stream's q/k/v as one packed tensor, which only a fused layer can hold.
+        gguf_packed_qkv = (
+            quant_config is not None
+            and quant_config.get_name() == "gguf"
+            and f"{prefix}.to_qkv.weight" in quant_config.tensor_meta
+        )
+        self.use_fused_qkv = fp4_packed_qkv or fp8_merged_qkv or gguf_packed_qkv
         self.use_fused_added_qkv = self.use_fused_qkv
         self.use_fused_qkv_epilogue = fp8_merged_qkv
 
@@ -779,6 +789,9 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             )
 
         self.attn = USPAttention(
+            capture_dense_attention=dense_cudnn_capture_mode(
+                capability, quant_config, supported_sms=((10, 0), (10, 3))
+            ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
             head_size=self.head_dim,
@@ -1042,6 +1055,9 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             self._enable_nvfp4_token_cat = True
 
         self.attn = USPAttention(
+            capture_dense_attention=dense_cudnn_capture_mode(
+                capability, quant_config, supported_sms=((10, 0), (10, 3))
+            ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
             head_size=self.head_dim,
@@ -1639,9 +1655,20 @@ class Flux2Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         AttentionBackendEnum.AITER_QUANT,
     }
 
+    def _checkpoint_uses_bfl_layout(self) -> bool:
+        quant_config = getattr(self, "quant_config", None)
+        if isinstance(quant_config, ModelOptFp4Config):
+            return True
+        # Community GGUFs keep BFL names; the layout retains checkpoint aliases.
+        return (
+            quant_config is not None
+            and quant_config.get_name() == "gguf"
+            and "final_layer.adaLN_modulation.1.weight" in quant_config.tensor_meta
+        )
+
     def post_load_weights(self) -> None:
         super().post_load_weights()
-        if isinstance(getattr(self, "quant_config", None), ModelOptFp4Config):
+        if self._checkpoint_uses_bfl_layout():
             # BFL/ComfyUI checkpoints store AdaLN modulation params as
             # [scale, shift], while diffusers expects [shift, scale].
             for param_name in self.scale_shift_swap_params:
@@ -1680,6 +1707,21 @@ class Flux2Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 enabled,
                 total,
             )
+
+    def lora_wrapping_changes_base_path(self) -> bool:
+        # the fused FP8 paths read quantization attributes LoRA wrappers hide
+        return any(
+            block._fp8_img_attn_norm_quant
+            or block._fp8_txt_attn_norm_quant
+            or block._fp8_img_ff_norm_quant
+            or block._fp8_txt_ff_norm_quant
+            for block in self.transformer_blocks
+        ) or any(
+            block._fp8_norm_quant
+            or block.attn._enable_fp8_token_cat
+            or block.attn._enable_nvfp4_token_cat
+            for block in self.single_transformer_blocks
+        )
 
     def revalidate_fp8_fast_paths(self) -> None:
         """Recheck FP8 fast paths after LoRA (or other) submodule replacement.

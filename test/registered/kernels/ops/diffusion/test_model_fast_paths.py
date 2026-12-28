@@ -154,11 +154,9 @@ from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_qwenimage21 import
     AutoencoderKLQwenImage21,
     QwenImage21Resample,
 )
-from sglang.multimodal_gen.runtime.models.vaes.conv_fold import (
-    fold_upsample2x_conv2d_weight,
-)
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
+    use_vae_decode_quality,
     use_vae_fast_path,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wan_vae_cuda_opt import (
@@ -166,6 +164,9 @@ from sglang.multimodal_gen.runtime.models.vaes.wan_vae_cuda_opt import (
     GatedChannelsLastUpsample,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanRMS_norm
+from sglang.multimodal_gen.runtime.models.vaes.weight_fold import (
+    fold_upsample2x_conv2d_weight,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
 from sglang.multimodal_gen.runtime.platforms.interface import DeviceCapability
@@ -251,6 +252,16 @@ def test_packed_sdpa_uses_native_varlen_without_changing_values(
         assert torch.equal(actual, expected)
 
 
+@contextmanager
+def _cudnn_sdp(enabled):
+    previous = torch.backends.cuda.cudnn_sdp_enabled()
+    torch.backends.cuda.enable_cudnn_sdp(enabled)
+    try:
+        yield
+    finally:
+        torch.backends.cuda.enable_cudnn_sdp(previous)
+
+
 @pytest.mark.skipif(not is_cuda(), reason="CUDA packed SDPA fallback test")
 def test_packed_sdpa_preserves_training_dropout_and_missing_api_fallbacks():
     attention = sdpa_backend.SDPAImpl(4, 64, causal=True, softmax_scale=64**-0.5)
@@ -280,6 +291,53 @@ def test_packed_sdpa_preserves_training_dropout_and_missing_api_fallbacks():
     ):
         attention.forward_varlen(q, k, v, **kwargs)
     assert forward.call_count == 2
+
+
+@pytest.mark.skipif(not is_cuda(), reason="CUDA packed SDPA fallback test")
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        # Qwen2.5-VL windows of a 1024 px image: 64-token windows, short edges
+        ([64] * 9 + [16]) * 9 + [16] * 9 + [4],
+        [64, 0, 64, 32, 784, 32, 64, 32],
+        [784, 784, 784],
+    ],
+)
+@pytest.mark.parametrize("case", ["sdpa", "sdpa_with_cudnn"])
+def test_packed_sdpa_batches_short_equal_segments_only_without_cudnn(case, lengths):
+    # the dynamic cuDNN impl is covered on B300 in test_model_fast_paths_sm103.py
+    bounds = [0]
+    for length in lengths:
+        bounds.append(bounds[-1] + length)
+    q, k, v = torch.randn(3, bounds[-1], 16, 80, device="cuda", dtype=torch.bfloat16)
+    attention = sdpa_backend.SDPAImpl(16, 80, causal=False, softmax_scale=80**-0.5)
+    with torch.no_grad(), _cudnn_sdp(case == "sdpa_with_cudnn"):
+        expected = torch.cat(
+            [
+                attention.forward(q[a:b][None], k[a:b][None], v[a:b][None], None)[0]
+                for a, b in zip(bounds[:-1], bounds[1:])
+                if a != b
+            ]
+        )
+        with (
+            patch.object(sdpa_backend, "torch_varlen_attn", None),
+            patch.object(attention, "forward", wraps=attention.forward) as forward,
+        ):
+            actual = attention.forward_varlen(
+                q,
+                k,
+                v,
+                cu_seqlens=torch.tensor(bounds, device="cuda", dtype=torch.int32),
+                max_seqlen=max(lengths),
+                cu_seqlens_host=tuple(bounds),
+            )
+    if case == "sdpa":
+        # one call per distinct short length; segments past a key block run alone
+        short = {n for n in lengths if 0 < n <= 128}
+        assert forward.call_count == len(short) + sum(n > 128 for n in lengths)
+    else:
+        assert forward.call_count == sum(n > 0 for n in lengths)
+    assert torch.equal(actual, expected)
 
 
 # -------------------------------------------------------------------------
@@ -1285,6 +1343,189 @@ def _wan_decode_chunks(dec, chunks):
     return torch.cat(outs, dim=2)
 
 
+@pytest.mark.skipif(not is_cuda(), reason="Winograd Conv3D requires CUDA")
+@pytest.mark.parametrize(
+    "cin,depth,height,width,cout,history_len",
+    [
+        pytest.param(1024, 3, 24, 42, 1024, 0, id="wan-F2"),
+        pytest.param(1024, 4, 46, 82, 1024, 2, id="wan-F4"),
+        pytest.param(1024, 6, 90, 162, 512, 2, id="wan-F4-reuse"),
+        pytest.param(3, 3, 3, 4, 1, 1, id="F2-single-row"),
+        pytest.param(48, 4, 9, 13, 19, 1, id="F2-partial-tiles"),
+        pytest.param(24, 6, 8, 11, 7, 1, id="F2-reuse-odd-width"),
+        pytest.param(7, 5, 10, 14, 9, 2, id="F4-odd-channels"),
+        pytest.param(256, 6, 18, 34, 12, 2, id="F4-reuse-small-cout"),
+    ],
+)
+@torch.no_grad()
+def test_winograd_conv3d(cin, depth, height, width, cout, history_len):
+    """Check both inverse transforms and temporal-window offsets against cuDNN."""
+    from sglang.kernels.ops.diffusion import try_winograd_conv3d
+
+    rng = torch.Generator(device="cuda").manual_seed(42)
+    frames = torch.randn(
+        (1, cin, depth, height - 2, width - 2),
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=rng,
+    ).contiguous(memory_format=torch.channels_last_3d)
+    x = frames[:, :, 2:]
+    history = frames[:, :, 2 - history_len : 2] if history_len else None
+    frames[:, :, : 2 - history_len].zero_()
+    padded = F.pad(frames, (1, 1, 1, 1)).contiguous(
+        memory_format=torch.channels_last_3d
+    )
+    weight = (
+        torch.randn((cout, cin, 3, 3, 3), device=x.device, dtype=x.dtype, generator=rng)
+        .mul_(1 / (27 * cin) ** 0.5)
+        .contiguous(memory_format=torch.channels_last_3d)
+    )
+    expected = F.conv3d(padded, weight).float()
+    weights = {}
+    actual = try_winograd_conv3d(padded, weight, weights)
+    assert actual is not None and actual.dtype == x.dtype
+    assert actual.is_contiguous(memory_format=torch.channels_last_3d)
+    error = torch.linalg.vector_norm(actual.float() - expected)
+    assert error < 0.005 * torch.linalg.vector_norm(expected)
+
+    fused, next_history = try_winograd_conv3d(
+        x, weight, weights, fuse_cache=True, history=history
+    )
+    assert torch.equal(actual, fused)
+    assert torch.equal(next_history, frames[:, :, -2:])
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Winograd Conv3D requires CUDA")
+@torch.no_grad()
+def test_winograd_conv3d_unsupported_shapes():
+    from sglang.kernels.ops.diffusion import try_winograd_conv3d
+
+    weight = _wan_cl3d((8, 8, 3, 3, 3), torch.bfloat16)
+    for shape in [
+        (2, 8, 3, 6, 6),
+        (1, 8, 2, 6, 6),
+        (1, 4, 3, 6, 6),
+    ]:
+        assert try_winograd_conv3d(_wan_cl3d(shape, weight.dtype), weight, {}) is None
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Winograd Conv3D requires CUDA")
+@torch.inference_mode()
+def test_wan_winograd_conv3d_dispatch():
+    from sglang.kernels.ops import diffusion
+
+    config = wanvae.WanVAEConfig()
+    config.update_model_arch({"base_dim": 8, "is_residual": True})
+    vae = wanvae.AutoencoderKLWan(config)
+    convs = {
+        name: m
+        for name, m in vae.named_modules()
+        if isinstance(m, wanvae.WanCausalConv3d)
+    }
+    assert not any(m._use_winograd for m in convs.values())
+    vae.enable_conv3d_winograd()
+    for name, m in convs.items():
+        targeted = (
+            name.startswith("decoder.")
+            and ".resnets." in name
+            and name.endswith((".conv1", ".conv2"))
+        )
+        assert m._use_winograd == targeted, name
+    layer = vae.decoder.mid_block.resnets[0].conv1.to(
+        device="cuda", dtype=torch.bfloat16, memory_format=torch.channels_last_3d
+    )
+    with (
+        use_vae_decode_quality(vae, "high"),
+        patch.object(
+            diffusion, "try_winograd_conv3d", wraps=diffusion.try_winograd_conv3d
+        ) as run,
+    ):
+        for width, offloaded, expected_paths in [
+            (10, True, []),
+            (10, False, [False, True]),
+            (11, False, [False, True]),
+        ]:
+            layer.weight._sglang_layerwise_offloaded = offloaded
+            x = _wan_cl3d((1, layer.in_channels, 1, 8, width), torch.bfloat16)
+            layer(x, skip_bias=True)
+            wanvae._run_cached_causal_conv(layer, x, [None], 0, skip_bias=True)
+            paths = [c.kwargs.get("fuse_cache", False) for c in run.call_args_list]
+            assert paths == expected_paths
+            run.reset_mock()
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Winograd Conv3D requires CUDA")
+@torch.inference_mode()
+def test_wan_winograd_conv3d_weight_reload():
+    """Requests reuse a packed filter until the resident inference weight is refit."""
+    from sglang.kernels.ops.diffusion.conv import winograd_conv3d_triton as winograd
+    from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanCausalConv3d
+    from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+        _load_weights_into_module,
+    )
+
+    layer = WanCausalConv3d(16, 16, 3, padding=1).to(
+        device="cuda", dtype=torch.bfloat16, memory_format=torch.channels_last_3d
+    )
+    layer._use_winograd = True
+    # A refit can rebind an inference Parameter to normal storage. Warm that
+    # storage first so the subsequent in-place update cannot invalidate by address.
+    with torch.inference_mode(False), torch.no_grad():
+        layer.weight.data = layer.weight.clone()
+    x = torch.randn((1, 16, 1, 8, 12), device="cuda", dtype=torch.bfloat16)
+    with (
+        use_vae_decode_quality(layer, "high"),
+        patch.object(winograd, "_pack_weight", wraps=winograd._pack_weight) as pack,
+    ):
+        before = layer(x, skip_bias=True)
+        assert torch.equal(layer(x, skip_bias=True), before)
+        assert pack.call_count == 1
+        assert before.count_nonzero()
+        _load_weights_into_module(layer, [("weight", torch.zeros_like(layer.weight))])
+        assert not layer(x, skip_bias=True).count_nonzero()
+        assert pack.call_count == 2
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Winograd Conv3D requires CUDA")
+@torch.inference_mode()
+def test_wan_winograd_decode_frame_and_temporal_accuracy():
+    torch.manual_seed(42)
+    config = wanvae.WanVAEConfig()
+    config.update_model_arch({"base_dim": 8, "is_residual": True})
+    vae = wanvae.AutoencoderKLWan(config).eval().to("cuda", torch.bfloat16)
+    for m in vae.modules():
+        if isinstance(m, nn.Conv3d):
+            m.weight.data = m.weight.data.contiguous(
+                memory_format=torch.channels_last_3d
+            )
+    wan_vae_cuda_opt.maybe_optimize_wan_vae(vae)
+    z = _wan_cl3d((1, vae.z_dim, 5, 4, 6), torch.bfloat16)
+    z[:, :, 1] = z[:, :, 0]  # stationary segment, followed by motion
+    ref = {}
+    for quality in ("exact", "lossless", "high"):
+        with use_vae_decode_quality(vae, quality):
+            ref[quality] = vae.decode(z)
+
+    vae.enable_conv3d_winograd()
+    probe = vae.decoder.mid_block.resnets[0].conv1
+    for index, quality in enumerate(("exact", "lossless", "high", "lossless", "exact")):
+        with use_vae_decode_quality(vae, quality):
+            actual = vae.decode(z)
+        if quality != "high":
+            if index < 2:
+                assert not hasattr(probe.weight, "_winograd_weights")
+            assert torch.equal(actual, ref[quality])
+            continue
+        assert probe.weight._winograd_weights  # no silent fallback
+        # RGB is in [-1, 1]. Bound the worst frame and the change in the
+        # error between every adjacent pair, including causal chunk edges.
+        error = (actual.float() - ref[quality].float()) / 2
+        assert error.shape[2] == 17
+        for residual in (error, error.diff(dim=2)):
+            rmse = residual.square().mean(dim=(0, 1, 3, 4)).sqrt()
+            assert rmse.max() < 0.01, rmse  # 40 dB relative to full RGB range
+
+
 @torch.no_grad()
 def test_wan_vae_conv_epilogue_wiring_is_bit_exact() -> None:
     # The lossless decoder (fused cat+pad, conv bias epilogue, bias+residual
@@ -1642,11 +1883,11 @@ def test_flux2_vae_fast_path():
     x = torch.randn(2, 32, 33, 29, device="cuda", dtype=torch.bfloat16)
     ref = up(x)
     assert torch.equal(fused_up(x), ref)
-    assert fused_up._fused_weight is None
+    assert fused_up._sgl_folded is None
 
     gate.enabled = True
     fast = fused_up(x)
-    assert fused_up._fused_weight is not None
+    assert fused_up._sgl_folded is not None
     ref_range = ref.float().max() - ref.float().min()
     relative_mse = F.mse_loss(fast.float(), ref.float()) / ref_range.square()
     assert relative_mse < 3.2e-5
@@ -1694,6 +1935,40 @@ def test_autoencoder_kl_fastpath_install():
     with use_vae_fast_path(opt, True):
         torch.testing.assert_close(opt.decode(z).float(), ref.float(), atol=0.1, rtol=0)
     assert torch.equal(opt.decode(z), ref)
+
+
+@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize("kind", ["upsample", "attention"])
+def test_vae_folds_follow_checkpoint_and_offload(inference, kind):
+    with torch.inference_mode(inference), torch.no_grad():
+        vae = AutoencoderKL(_small_config()).to("cuda", torch.bfloat16).eval()
+        vae_opt.maybe_optimize_autoencoder_kl(vae)
+        x = torch.randn(1, 4, 8, 8, device="cuda", dtype=torch.bfloat16)
+        if kind == "upsample":
+            module = next(
+                m for m in vae.modules() if isinstance(m, vae_opt.FusedUpsample2xConv2d)
+            )
+            expected = torch.zeros(1, 4, 16, 16, device=x.device, dtype=x.dtype)
+        else:
+            module = vae.decoder.mid_block.attentions[0]
+            expected = x  # only the residual survives a zero projection
+        keys = set(module.state_dict())
+        with use_vae_fast_path(vae, True):
+            assert not torch.equal(module(x), expected)
+            assert set(module.state_dict()) == keys
+            module.load_state_dict(
+                {k: torch.zeros_like(v) for k, v in module.state_dict().items()}
+            )
+            assert torch.equal(module(x), expected)
+            cached = module._sgl_folded
+            module(x)
+            assert cached is not None and module._sgl_folded is cached
+            del cached
+            module.cpu()
+            assert module._sgl_folded.device.type == "cpu"
+            assert all(not b.is_cuda for b in module.buffers())
+            module.cuda()
+            assert torch.equal(module(x), expected)
 
 
 @torch.no_grad()
@@ -2177,6 +2452,18 @@ def test_qwen21_vae_fold_rejects_convs_it_cannot_express():
             fold_upsample2x_conv2d_weight(bad)
 
 
+@torch.inference_mode()
+def test_qwen21_vae_fold_with_versionless_weights():
+    gate = VaeFastPathGate()
+    gate.enabled = True
+    chain = nn.Sequential(nn.Upsample(scale_factor=2), nn.Conv2d(4, 4, 3, padding=1))
+    up = qwen21_vae_opt.FusedUpsample2xConv(chain, gate).cuda()
+    x = torch.randn(1, 4, 8, 8, device="cuda")
+    assert torch.count_nonzero(up(x)) > 0
+    up.load_state_dict({k: torch.zeros_like(v) for k, v in up.state_dict().items()})
+    assert torch.count_nonzero(up(x)) == 0
+
+
 def test_qwen21_vae_optimizer_passes_other_vaes_through():
     assert (
         qwen21_vae_opt.maybe_optimize_qwen_image21_vae(torch.nn.Linear(2, 2))
@@ -2464,14 +2751,20 @@ def test_moss_image_rmsnorm_verifies_each_regime_and_preserves_graph_capture(
 
 
 @pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
-@pytest.mark.parametrize("epilogue", ["modulate", "rope"])
+@pytest.mark.parametrize("epilogue", ["modulate", "cuda_modulate", "rope"])
 def test_moss_image_norm_epilogue_gate_and_graph_replay(monkeypatch, epilogue):
     import sglang.multimodal_gen.runtime.models.dits.moss_image as moss_image
     from sglang.kernels.ops.diffusion import BitExactFusionGate
 
     gate = BitExactFusionGate("test norm epilogue")
-    if epilogue == "modulate":
-        monkeypatch.setattr(moss_image, "_NORM_MOD_FUSION", gate)
+    if epilogue in ("modulate", "cuda_modulate"):
+        if epilogue == "modulate":
+            disabled = BitExactFusionGate("disabled")
+            disabled.disable()
+            monkeypatch.setattr(moss_image, "_CUDA_NORM_MOD_FUSION", disabled)
+            monkeypatch.setattr(moss_image, "_NORM_MOD_FUSION", gate)
+        else:
+            monkeypatch.setattr(moss_image, "_CUDA_NORM_MOD_FUSION", gate)
         norm = moss_image._RMSNorm(3072).cuda().bfloat16()
         x = torch.randn(1, 33, 3072, device="cuda", dtype=torch.bfloat16)
         scale = torch.randn(1, 3072, device="cuda", dtype=torch.bfloat16)
@@ -2706,6 +2999,34 @@ class _WanTextKVModel(nn.Module):
 
 @requires_inline_ptx
 @torch.no_grad()
+def test_wan_text_kv_respects_dynamic_lora_scale():
+    from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
+
+    with _wan_block_env():
+        model = _WanTextKVModel()
+        attn = model.blocks[0].attn2
+        context = torch.randn(1, 64, 1024, device="cuda", dtype=torch.bfloat16)
+        attn.to_k = wrap_with_lora_layer(attn.to_k, lora_rank=4, lora_alpha=4)
+        attn.to_k.set_lora_weights(
+            torch.randn(4, 1024, device="cuda", dtype=context.dtype) * 0.02,
+            torch.randn(1024, 4, device="cuda", dtype=context.dtype) * 0.02,
+            merge_weights=False,
+        )
+        req = Req(sampling_params=SamplingParams(prompt="test"))
+        with set_forward_context(0, None, req):
+            active = model._text_kvs(context, context)
+            assert active is not None and model._text_kvs(context, context) is active
+            assert model._text_kvs(context.clone(), context) is not active
+            req.runtime_lora_scale = 0.0
+            disabled = model._text_kvs(context, context)
+            assert not torch.equal(active[0][0], disabled[0][0])
+            torch.testing.assert_close(
+                disabled[0], attn.project_context_kv(context), atol=0, rtol=0
+            )
+
+
+@requires_inline_ptx
+@torch.no_grad()
 def test_wan_text_kv_lives_for_one_loop_of_one_request():
     """The text K/V projected once per loop live in the request for that loop only:
     the next expert, the end of the loop and the end of the request free them."""
@@ -2734,11 +3055,13 @@ def test_wan_text_kv_lives_for_one_loop_of_one_request():
 
         # another request projects its own; K/V left on another device are projected again
         assert text_kvs(expert, positive, new_req()) is not kvs
-        req.extra[DENOISING_LOOP_STATE][_TEXT_KV_STATE][(id(expert), id(positive))] = (
+        key = (id(expert), id(positive), req.runtime_lora_scale)
+        req.extra[DENOISING_LOOP_STATE][_TEXT_KV_STATE][key] = (
             positive,
             [(k.cpu(), v.cpu()) for k, v in kvs],
         )
         moved = text_kvs(expert, positive, req)
+        assert moved is not kvs
         assert moved[0][0].is_cuda and torch.equal(moved[0][0], kvs[0][0])
 
         # the second expert's first step frees the first expert's K/V

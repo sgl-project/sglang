@@ -13,8 +13,8 @@ from unittest.mock import MagicMock, call, patch
 import msgspec
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia import spec
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.kernels.plugin_kernels.megakernel import spec
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia import binding as runtime
 from sglang.srt.kernel_plugins.nvidia import eagle_binding as eb
@@ -44,7 +44,7 @@ from sglang.srt.speculative.eagle_megakernel import EagleMegakernel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 def _backend(cls, **fields):
@@ -208,7 +208,7 @@ def _init(
     draft_backend=None,
     hot_token_id=None,
 ):
-    """init_eagle_megakernel, with --enable-nvidia-megakernel unless enabled is False,
+    """init_eagle_megakernel, with --enable-megakernel unless enabled is False,
     for a draft worker whose model's megakernel offers these entries; by default its
     target runs GDN and trtllm_mha under a hybrid backend and its draft trtllm_mha."""
     if draft_backend is None:
@@ -716,7 +716,7 @@ class TestEagleEntries(CustomTestCase):
         )
         worker.__dict__.update(
             draft_owns_attention=False,
-            draft_worker=order.draft_worker,
+            draft_runner=order.draft_runner,
             init_attention_backend=order.init_attention_backend,
             parallel_layout=None,
         )
@@ -734,7 +734,7 @@ class TestEagleEntries(CustomTestCase):
         self.assertEqual(
             order.mock_calls,
             [
-                call.draft_worker.init_attention_backends(),
+                call.draft_runner.init_attention_backends(),
                 call.init_attention_backend(),
                 call.init_eagle_megakernel(draft_worker=worker),
             ],
