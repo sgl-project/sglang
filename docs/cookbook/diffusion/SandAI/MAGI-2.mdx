@@ -15,7 +15,9 @@ import { config } from '/src/snippets/configs/SandAI/magi-2-base.jsx';
 
 ## 1. Quick start
 
-Choose the installation instructions for your hardware. On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
+Install SGLang directly from [PR #62561](https://github.com/sgl-project/sglang/pull/62561). On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
+
+For Ascend 950, follow the Ascend installation tab below.
 
 <Tabs>
 <Tab title="NVIDIA CUDA">
@@ -55,7 +57,7 @@ python3 -m pip install "mindiesd==3.4.0" "torch==2.13.0" "torch_npu==2.13.0"
 
 Replace `2.13.0` with your installed versions if they differ (`python3 -m pip show torch torch_npu`).
 
-Check that both halves of each operator are present before starting the server. A Python wrapper without the matching native plugin is rejected at startup rather than silently falling back.
+Check that both halves of each operator are present before starting the server. This check verifies that the native sink and both local expert operators are available.
 
 ```bash Verify the MindIE-SD operators
 python3 - <<'PY'
@@ -76,7 +78,7 @@ for name, sym in (
 PY
 ```
 
-Every line must print `True`. If the two EQBSA lines disagree, the Python package and the native plugin come from different builds; reinstall both from the same wheel.
+Each operator check should print `True`. If the two EQBSA lines disagree, the Python package and the native plugin come from different builds; reinstall both from the same wheel.
 
 The [Ascend changes in #62576](https://github.com/sgl-project/sglang/pull/62576) include the MAGI-2 base implementation from #62561.
 
@@ -382,10 +384,10 @@ Use eight Ascend 950 devices with Ulysses degree 8 and `quality="high"`. Two set
 |---|---|---:|---:|---|---:|---:|
 | MXFP8, all 36 MoE blocks | resident, 40/40 | 102 | 100 | Fn=1, Bn=0, RDT=0.5, MC=unlimited | 53.7 s | 81.3 GB |
 | MXFP8, all 36 MoE blocks | 32 resident + 8 streamed | 102 | 16 | Fn=1, Bn=0, RDT=0.5, MC=unlimited | 70.4 s | 76.0 GB |
-| MXFP8, all 36 MoE blocks | 32 resident + 8 streamed | 250 | 16 | off | 95.4 s | 88.7 GB |
-| MXFP4 in 20 blocks, MXFP8 elsewhere | resident, 40/40 | 250 | 16 | off | 70.4 s | 79.5 GB |
-| MXFP4 in 20 blocks, MXFP8 elsewhere | resident, 40/40 | 250 | 100 | Fn=2, Bn=1, RDT=0.4, MC=4 | 275.5 s | 81.5 GB |
-| MXFP4 in 20 blocks, MXFP8 elsewhere | resident, 40/40 | 250 | 100 | off | 289.8 s | 88.5 GB |
+| MXFP8, all 36 MoE blocks | 32 resident + 8 streamed | 250 | 16 | Adaptive, Fn=1, Bn=0, RDT=0.5, MC=unlimited | 95.4 s | 88.7 GB |
+| MXFP4 in 20 blocks, MXFP8 elsewhere | resident, 40/40 | 250 | 16 | Fixed RDT, Fn=2, Bn=1, RDT=0.4, MC=4 | 70.4 s | 79.5 GB |
+| MXFP4 in 20 blocks, MXFP8 elsewhere | resident, 40/40 | 250 | 100 | Fixed RDT, Fn=2, Bn=1, RDT=0.4, MC=4 | 275.5 s | 81.5 GB |
+| MXFP4 in 20 blocks, MXFP8 elsewhere | resident, 40/40 | 250 | 100 | Adaptive RDT | 289.8 s | 88.5 GB |
 | MXFP4 in 24 blocks, MXFP8 elsewhere | resident, 40/40 | 250 | 100 | off | 156.4 s | 87.6 GB |
 | MXFP8, all 36 MoE blocks | resident, 40/40 | 102 | 100 | off | 126.0 s | 88.1 GB |
 | MXFP8, all 36 MoE blocks | resident, 40/40 | 102 | 16 | off | 30.9 s | 88.5 GB |
@@ -396,7 +398,7 @@ Use eight Ascend 950 devices with Ulysses degree 8 and `quality="high"`. Two set
 
 The two Cache-DiT configurations are not interchangeable. The 102-frame runs used one computed front block, no computed back block and no limit on consecutive cached steps. The 250-frame, 100-step run used two front blocks, one back block and at most four consecutive cached steps. Use the request shown with each command; they differ. Each cached step keeps a residual snapshot, so a lower `max_continuous_cached_steps` leaves more room; the tighter `:24` run finished its denoising with 1.1 GiB free.
 
-Cache-DiT did not reduce denoising time in any measured Ascend run. With a resident DiT at 102 frames and 16 steps it took 24.8 s against 24.2 s without it, because `Fn=2` and `Bn=1` still run three full blocks on every step. With a streamed DiT it is slower: at 250 frames a cached step took 6.2 to 6.5 s against 4.8 to 5.1 s for a full step. Under the `strided` residency policy block 0 is one of the streamed blocks and is also always computed, so every step uploads it from host with little compute left to hide the transfer. Leave `enable_cache_dit` off when the DiT is streamed. The figures in the table are kept as measured.
+Cache-DiT speed depends on placement and the request settings. With a resident DiT at 102 frames and 16 steps it took 24.8 s against 24.2 s without it, because `Fn=2` and `Bn=1` still run three full blocks on every step. With a streamed DiT it is slower: at 250 frames a cached step took 6.2 to 6.5 s against 4.8 to 5.1 s for a full step. Under the `strided` residency policy block 0 is one of the streamed blocks and is also always computed, so every step uploads it from host with little compute left to hide the transfer. Leave `enable_cache_dit` off when the DiT is streamed. The figures in the table are kept as measured.
 
 Peak memory is the reserved high-water mark of the slowest rank for the whole request, including text encoding and decoding. All-MXFP8 weights take 73.9 GiB per rank and leave 16.1 GiB for everything else. The 250-frame runs above needed 22.6 to 31.7 GiB beyond the DiT weights, so a resident all-MXFP8 DiT is 6.5 to 15.6 GiB short at 250 frames and runs out of memory whether or not Cache-DiT is on; it was not run for that reason. It covers 102 frames. Each MoE block moved to MXFP4 frees about 0.45 to 0.5 GiB per rank: 16 blocks took the DiT from 73.9 to 61.9 GiB, 20 blocks to 63.2 GiB and 24 blocks to 60.0 GiB, which is what makes 250 frames fit. A 250-frame, 100-step request with MXFP8 weights and streaming did not complete: the text encoder ran out of pinned host memory on one rank.
 
@@ -462,7 +464,7 @@ sglang serve \
   2>&1 | tee magi2_ascend_mxfp8_offload.log
 ```
 
-Send the request with `num_frames` 250, `num_inference_steps` 16 and `enable_cache_dit` false; that is the 95.4 s row. With `enable_cache_dit` true and the server defaults above (Fn=1, Bn=0, RDT=0.5, no limit on cached steps) the same server decoded 102 frames at 16 steps in 70.4 s. Streaming costs 1.76x in denoising time against a resident DiT at 102 frames and 100 steps without Cache-DiT: 209.3 s streamed against 119.2 s resident. Keep this configuration for the MXFP8 quality reference and use the next one for speed.
+The 95.4 s row used 250 frames, 16 steps and adaptive RDT with the server defaults above. With `enable_cache_dit` true and the server defaults above (Fn=1, Bn=0, RDT=0.5, no limit on cached steps) the same server decoded 102 frames at 16 steps in 70.4 s. Streaming costs 1.76x in denoising time against a resident DiT at 102 frames and 100 steps without Cache-DiT: 209.3 s streamed against 119.2 s resident. Keep this configuration for the MXFP8 quality reference and use the next one for speed.
 
 **MXFP4 without offloading, 250 frames, 100 steps.** Move the routed experts of 16 MoE blocks to MXFP4 and keep all 40 DiT blocks on the device. With a resident DiT, all-MXFP8 weights leave 16.1 GiB and 250 frames run out of memory; 16 MXFP4 blocks bring the DiT to 61.9 GiB and leave 28.1 GiB, which is enough. This is the only configuration measured on this branch that completes a ten-second clip at 100 steps with every DiT block resident: 395.2 s without Cache-DiT.
 
@@ -520,9 +522,9 @@ sglang serve \
   2>&1 | tee magi2_ascend_mxfp4_resident.log
 ```
 
-Cache-DiT is configured per request here. The request below was measured on a different build with `gate_up_down:20`: 275.5 s with Cache-DiT and 289.8 s without. On this branch only the run without Cache-DiT was measured, with 16 blocks. `gate_up_down:24` finished a separate session at 156.4 s with 1.1 GiB free at the end of denoising; its per-step time was about half of the other 100-step runs, which the block count does not explain, so do not read it as a speed comparison.
+Cache-DiT is configured per request here. On an earlier build with `gate_up_down:20`, the fixed and adaptive RDT runs took 275.5 s and 289.8 s, respectively. The 16-block, 250-frame runs used Cache-DiT off. `gate_up_down:24` finished a separate session at 156.4 s with 1.1 GiB free at the end of denoising; its per-step time was about half of the other 100-step runs, which the block count does not explain, so do not read it as a speed comparison.
 
-If decoding runs out of memory, the log shows `Memory_Allocation_Failure` from HCCL while the Turbo VAE builds its communicator. This PR creates that communicator at DiT load, while the device still has room. If it still fails, send the request with a smaller `max_continuous_cached_steps`; TaylorSeer keeps a full residual snapshot per cached step. `max_continuous_cached_steps` 2 was not measured.
+An earlier decode failure reported `Memory_Allocation_Failure` while HCCL initialized the Turbo VAE communicator. The Ascend runtime initializes that communicator at DiT load. If it still fails, send the request with a smaller `max_continuous_cached_steps`; TaylorSeer keeps a full residual snapshot per cached step. `max_continuous_cached_steps` 2 was not measured.
 
 **MXFP8 without offloading, 102 frames, 100 steps.** All weights MXFP8 with every DiT block resident. The DiT takes 73.9 GiB per rank and leaves 16.1 GiB for everything else. That covers 102 frames; 250 frames need at least 22.6 GiB and run out of memory on this server. Use the MXFP4 command above for 250 frames.
 
