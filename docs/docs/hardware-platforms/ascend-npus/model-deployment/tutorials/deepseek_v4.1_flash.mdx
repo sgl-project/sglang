@@ -72,7 +72,7 @@ The dependencies required for the NPU runtime environment are integrated into pl
 NAME=sglang-deepseek-v4.1-flash
 
 # pull image
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-dsv41-1
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091
 
 # create container
 docker run -itd --shm-size=16g --name "$NAME" \
@@ -83,7 +83,7 @@ docker run -itd --shm-size=16g --name "$NAME" \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
     --entrypoint=bash \
-    swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-dsv41-1
+    swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091
 
 # enter container
 docker exec -it "$NAME" bash
@@ -97,7 +97,7 @@ docker exec -it "$NAME" bash
 NAME=sglang-deepseek-v4.1-flash
 
 # pull image
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B061
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091
 
 # create container
 docker run -itd --shm-size=16g --name "$NAME" \
@@ -108,7 +108,7 @@ docker run -itd --shm-size=16g --name "$NAME" \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
     --entrypoint=bash \
-    swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B061
+    swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091
 
 # enter container
 docker exec -it "$NAME" bash
@@ -261,7 +261,7 @@ if [[ "$ENABLE_DSPARK" == "1" ]]; then
 fi
 
 # Launch the SGLang server
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path "$MODEL_PATH" \
   --served-model-name "$SERVED_MODEL_NAME" \
   --host 0.0.0.0 \
@@ -382,7 +382,7 @@ if [[ "$ENABLE_DSPARK" == "1" ]]; then
 fi
 
 # Launch the SGLang server
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path "$MODEL_PATH" \
   --served-model-name "$SERVED_MODEL_NAME" \
   --host 0.0.0.0 \
@@ -546,12 +546,12 @@ Before running the script for your hardware, fill in these values:
     <tbody>
       <tr>
         <td>A3</td>
-        <td style={{ overflowWrap: "anywhere" }}>swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B061</td>
+        <td style={{ overflowWrap: "anywhere" }}>swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091</td>
         <td><a href="https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8">DeepSeek-V4.1-Flash-1017-w4a8</a></td>
       </tr>
       <tr>
         <td>A5</td>
-        <td style={{ overflowWrap: "anywhere" }}>swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B061</td>
+        <td style={{ overflowWrap: "anywhere" }}>swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091</td>
         <td><a href="https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017">DeepSeek-V4.1-Flash-1017</a></td>
       </tr>
     </tbody>
@@ -643,7 +643,7 @@ for i in "${!P_IPS[@]}"; do
 
     export SGLANG_ENABLE_WAR_BARRIER=1
     export SGLANG_FORCE_COARSE_WAR_BARRIER=1
-    python3 -m sglang.launch_server \
+    sglang serve \
       --model-path ${MODEL_PATH} \
       --served-model-name "${SERVED_MODEL_NAME}" \
       --page-size 128 \
@@ -688,7 +688,7 @@ for i in "${!D_IPS[@]}"; do
   if [[ "$LOCAL_HOST1" == "${D_IPS[$i]}" || "$LOCAL_HOST2" == "${D_IPS[$i]}" ]]; then
     export HCCL_SOCKET_IFNAME="${D_IFS[$i]}"
     export DEEPEP_HCCL_BUFFSIZE=256
-    python3 -m sglang.launch_server \
+    sglang serve \
       --model-path ${MODEL_PATH} \
       --served-model-name "${SERVED_MODEL_NAME}" \
       --host 0.0.0.0 \
@@ -826,7 +826,7 @@ for i in "${!P_IPS[@]}"; do
     export DEEPEP_HCCL_BUFFSIZE=1500
     export SGLANG_ENABLE_WAR_BARRIER=1
     export SGLANG_FORCE_COARSE_WAR_BARRIER=1
-    python3 -m sglang.launch_server \
+    sglang serve \
       --model-path ${MODEL_PATH} \
       --served-model-name "${SERVED_MODEL_NAME}" \
       --page-size 128 \
@@ -872,7 +872,7 @@ for i in "${!D_IPS[@]}"; do
     export HCCL_SOCKET_IFNAME="${D_IFS[$i]}"
     export DEEPEP_HCCL_BUFFSIZE=1500
     export MC_TENT_CONF="$ROOT/memfabric_tent_d.json"
-    python3 -m sglang.launch_server \
+    sglang serve \
       --model-path ${MODEL_PATH} \
       --served-model-name "${SERVED_MODEL_NAME}" \
       --host 0.0.0.0 \
@@ -1064,7 +1064,7 @@ marked **Verified** on its cookbook page.
 A quick performance benchmark with random input/output lengths:
 
 ```shell
-python -m sglang.benchmark.server_traffic \
+python -m sglang.benchmark.serving \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \

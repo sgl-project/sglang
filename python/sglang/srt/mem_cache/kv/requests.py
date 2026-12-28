@@ -217,8 +217,8 @@ class RequestTable:
         """Bind a row to each request that holds none; None when too few are
         free. A borrowed parked row stays parked until `unpark`."""
         reusing = [r for r in reqs if r.kv.holds_kv]
-        assert all(r.kv.kv_allocated_len > 0 for r in reusing), (
-            "a reused row must carry allocated KV"
+        assert all(r.kv.can_reuse_row for r in reusing), (
+            "a reused row must carry allocated KV or initialized recurrent state"
         )
         rows = self.alloc_rows(len(reqs) - len(reusing))
         if rows is None:

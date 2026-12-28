@@ -328,7 +328,6 @@ class _TraceExporterProcess(multiprocessing.Process):
                         self._replay_batch(
                             msg,
                             contexts,
-                            threads_info,
                             TraceCustomIdGenerator,
                             TraceReqContext,
                             TraceSliceContext,
@@ -360,7 +359,6 @@ class _TraceExporterProcess(multiprocessing.Process):
         self,
         msg: Dict[str, Any],
         contexts: Dict[str, tuple],
-        threads_info: Dict[int, TraceThreadInfo],
         TraceCustomIdGenerator: type,
         TraceReqContext: type,
         TraceSliceContext: type,

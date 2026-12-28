@@ -26,6 +26,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
 )
 from sglang.srt.mem_cache.base_prefix_cache import MatchResult
 from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
@@ -83,6 +84,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         token_to_kv_pool_allocator = SimpleNamespace(
             available_size=lambda: 10000,
             state_slots=mamba_alloc,
+            state=StateStorage.empty("mamba"),
             storage=None,
             pools_share_memory=False,
         )
@@ -115,8 +117,6 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
                 has_state_slots=False, pricing_match=nullcontext
             ),
             budget_state=lambda: AddReqResult.CONTINUE,
-            should_defer=Mock(return_value=(trigger == "should_defer")),
-            batch_is_full_after_no_token=Mock(return_value=True),
             add_one_req=Mock(
                 return_value=PrefillOutcome(
                     admitted=False, scan_verdict=AddReqResult.NO_TOKEN
@@ -181,12 +181,22 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             poll_storage_prefetches=Mock(),
             bounded_lpm_active=False,
             mark_admission_skipped=Mock(),
+            needs_consensus_clock=False,
         )
         sched.req_to_token_pool = req_to_token_pool
         sched.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         sched.get_num_allocatable_reqs = lambda *a, **kw: 16
         self.adder = fake_adder
-        sched.get_prefill_adder_class = lambda: lambda *a, **kw: fake_adder
+        sched._create_prefill_adder = lambda **kw: fake_adder
+        sched.uocr_runtime = (
+            SimpleNamespace(
+                defer_new_document=Mock(return_value=True),
+                free_for_admission=Mock(return_value=False),
+                on_no_token=Mock(return_value=False),
+            )
+            if trigger == "defer_new_document"
+            else None
+        )
 
         buffer_pipeline = SimpleNamespace(
             prepare_staged_prefetch=Mock(
@@ -201,9 +211,10 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         tree_cache.check_prefetch_progress = Mock(return_value=True)
         tree_cache.pop_prefetch_loaded_span = Mock(return_value=(0, 0))
         tree_cache.free_kv_row = Mock()
+        tree_cache.session_windows_cover = lambda *args: True
         streaming_session = StreamingSession(tree_cache)
         if session is not None and active_session_slot is not None:
-            active_session_slot.parked = ParkedPrefix()
+            active_session_slot.parked = ParkedPrefix(128)
             streaming_session.slots[session.session_id] = active_session_slot
         tree_cache.session = streaming_session
         sched.tree_cache = tree_cache
@@ -245,8 +256,8 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         self.assertIsNone(req.kv.mamba_cow_src_index)
         self.assertFalse(req.kv.mamba_needs_clear)
 
-    def test_rollback_on_should_defer_with_defer_cow_slot_false(self):
-        self._run_admission_defer_case("should_defer")
+    def test_rollback_on_defer_new_document_with_defer_cow_slot_false(self):
+        self._run_admission_defer_case("defer_new_document")
 
     def test_rollback_on_device_hit_loss_refetch(self):
         self._run_admission_defer_case("device_hit_loss")
@@ -331,7 +342,10 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.NO_TOKEN)
 
         self.adder.add_one_req.side_effect = admit_last
-        self.adder.batch_is_full_after_no_token.return_value = False
+        sched.uocr_runtime = SimpleNamespace(
+            defer_new_document=Mock(return_value=False),
+            on_no_token=Mock(return_value=True),
+        )
         with sched.tree_cache.prefill_scan(
             self.adder.memory_budget, num_candidates=1
         ) as scan:
@@ -403,7 +417,12 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             capacity_of_str_len=1024, session_id="dllm-turn", streaming=True
         )
         slot = SessionSlot(
-            kv=ReqKvInfo(req_pool_idx=1, kv_allocated_len=128, kv_committed_len=128)
+            kv=ReqKvInfo(
+                req_pool_idx=1,
+                kv_allocated_len=128,
+                kv_committed_len=128,
+                mamba_pool_idx=torch.tensor(99),
+            )
         )
         sched, req, _, _ = self._build_fixture(
             trigger="no_token", session=session, active_session_slot=slot
@@ -456,7 +475,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         cache.lock = Mock()
         queue = SimpleNamespace(
             tree_cache=cache,
-            _uses_swa_tail_prealloc=lambda: False,
+            preallocator=Mock(prefix_limit=Mock(return_value=None)),
             _build_decode_prefix_match=Mock(),
         )
         DecodePreallocQueue._match_prefix_and_lock(queue, req)
@@ -577,7 +596,6 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
                 req_pool_idx=1,
                 kv_allocated_len=128,
                 kv_committed_len=128,
-                cache_protected_len=128,
                 mamba_pool_idx=borrowed_slot_idx,
             )
         )
@@ -588,17 +606,16 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         )
 
         original = req.kv
-        for clear in (False, True):
-            active_slot.kv.mamba_needs_clear = clear
+        for _ in range(2):
             plan = sched.get_new_batch_prefill(sched.running_batch)
             self.assertIsNone(plan.batch_to_run)
             self.assertIs(req.kv, original)
-            self.assertIs(active_slot.kv.mamba_needs_clear, clear)
+            self.assertFalse(active_slot.kv.mamba_needs_clear)
             self.assertIs(active_slot.kv.mamba_pool_idx, borrowed_slot_idx)
             self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
 
     def test_attention_only_skips_mamba_snapshot_and_rollback(self):
-        sched, req, _, _ = self._build_fixture(trigger="should_defer")
+        sched, req, _, _ = self._build_fixture(trigger="defer_new_document")
         sched.token_to_kv_pool_allocator.state_slots = None
 
         class _NoHoldsMambaRead:
