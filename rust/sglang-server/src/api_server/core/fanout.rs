@@ -169,6 +169,7 @@ fn collapse(total: usize, mut failures: Vec<(RankId, CoreError)>) -> CoreError {
             // A control fan-out has no generation output to carry.
             output: Box::default(),
         },
+        Some(CoreError::Rejected(abort)) => CoreError::Rejected(abort),
         Some(CoreError::Internal(_)) => CoreError::Internal(message),
         // Every failure is bare: keep the category they all share, else
         // the mix has no single category to keep.

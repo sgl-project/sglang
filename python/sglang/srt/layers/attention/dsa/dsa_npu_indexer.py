@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from functools import lru_cache
 from typing import List, NamedTuple, Optional
 
@@ -14,6 +15,12 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
 from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
 from sglang.srt.layers.dp_attention import attn_tp_all_gather_into_tensor
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_MXFP4,
+    QUANT_MODE_MXFP8,
+    QUANT_MODE_TOKEN_FP8,
+    QUANT_MODE_TOKEN_INT8,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
@@ -26,6 +33,15 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu, print_info_once
 
+# Tile-wave thresholds for 16x128 Cube+Vector (CV) hybrid Triton kernels:
+# - MAX_FUSED_K_ROWS = 8192 (512 16-row tiles): covers full 8K chunked-prefill batches.
+# - MAX_FUSED_Q_ROWS = 32768 (2048 16-row tiles): covers flattened `bs_q * n_heads`
+#   across decode, MTP verify, and TP8/TP16 early-sharded 8K prefill (e.g. 512 * 64 = 32K);
+#   larger unsharded prefill batches fall back to large-tile CANN operators.
+MAX_FUSED_Q_ROWS = 32768
+MAX_FUSED_K_ROWS = 8192
+
+_HAS_TRITON_FUSED_INDEXER_PREP = False
 if is_npu():
     from sgl_kernel_npu.operators.indexer import (
         lightning_indexer,
@@ -34,7 +50,23 @@ if is_npu():
     from sgl_kernel_npu.operators.quant import dynamic_quant
     from sgl_kernel_npu.operators.rope import rotary_mul
 
+    from sglang.srt.hardware_backend.npu.attention.dsa_index_k import (
+        score_sharded_index_k,
+    )
+    from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
+        _get_float4_e2m1fn_x2_dtype,
+    )
     from sglang.srt.hardware_backend.npu.utils import get_indexer_weight_stream
+
+    try:
+        from sgl_kernel_npu.operators.indexer import (
+            fused_indexer_k_norm_rope_hadamard_quant,
+            fused_indexer_q_rope_hadamard_quant,
+        )
+
+        _HAS_TRITON_FUSED_INDEXER_PREP = True
+    except ImportError:
+        pass
 
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
 
@@ -55,19 +87,101 @@ def create_npu_hadamard_128(head_dim: int, device) -> torch.Tensor:
     return (_create_hadamard_128_cpu().to(device=device) / (128**0.5)).contiguous()
 
 
+def prepare_interleaved_hadamard_128(hadamard: torch.Tensor) -> torch.Tensor:
+    """Permute [128, 128] Hadamard rows to `[even_rope(32), odd_rope(32), nope(64)]`."""
+    assert hadamard.shape == (128, 128), (
+        f"Expected (128, 128) Hadamard matrix, got {tuple(hadamard.shape)}"
+    )
+    h_bf16 = hadamard.to(torch.bfloat16)
+    return torch.cat(
+        (h_bf16[0:64:2], h_bf16[1:64:2], h_bf16[64:128]), dim=0
+    ).contiguous()
+
+
 def _quantize_npu_indexer_activation(
-    x, hadamard, dst_type, scale_type, *, kpool_query=False
+    x, hadamard, dst_type, scale_type, *, kpool_query=False, quant_mode=QUANT_MODE_MXFP8
 ):
+    # Hadamard-rotate x and quantize its 128-dim vectors for the quantized
+    # lightning indexer. Returns (quantized, scale):
+    #  - quant_mode 0: INT8 recipe (v1 npu_quant_lightning_indexer, quant is
+    #    implied by the INT8 key dtype); quantized has x's shape in
+    #    dst_type (int8) and scale is one value per token-head in
+    #    scale_type (FP16), shaped x.shape[:-1].
+    #  - quant_mode 1: quant_lightning_indexer (v2); quantized has x's shape
+    #    in dst_type (fp8) and scale is one FP32 per token-head, shaped
+    #    x.shape[:-1] + (1,).
+    #  - quant_mode 3: block-32 MXFP8; quantized has x's shape in fp8 and
+    #    scale holds one E8M0 byte per 32-element block, shaped
+    #    x.shape[:-1] + (d/64, 2) == x.shape[:-1] + (2, 2).
+    #  - quant_mode 5: block-32 MXFP4; quantized packs 2 e2m1 values per
+    #    byte in float4_e2m1fn_x2, shaped x.shape[:-1] + (d//2,), with the
+    #    same (2, 2) E8M0 scale tail as quant_mode 3.
     assert x.dtype == torch.bfloat16 and x.shape[-1] == 128
     if x.numel() == 0:
+        if quant_mode == QUANT_MODE_TOKEN_INT8:
+            return (
+                torch.empty_like(x, dtype=dst_type),
+                torch.empty(x.shape[:-1], dtype=scale_type, device=x.device),
+            )
+        if quant_mode == QUANT_MODE_TOKEN_FP8:
+            return (
+                torch.empty_like(x, dtype=dst_type),
+                torch.zeros(x.shape[:-1] + (1,), dtype=torch.float32, device=x.device),
+            )
+        if quant_mode == QUANT_MODE_MXFP4:
+            return (
+                torch.empty(
+                    x.shape[:-1] + (x.shape[-1] // 2,),
+                    dtype=torch.float4_e2m1fn_x2,
+                    device=x.device,
+                ),
+                torch.zeros(
+                    x.shape[:-1] + (2, 2), dtype=torch.uint8, device=x.device
+                ).view(torch.float8_e8m0fnu),
+            )
         return (
             torch.empty_like(x, dtype=dst_type),
-            torch.empty(x.shape[:-1], dtype=scale_type, device=x.device),
+            torch.zeros(x.shape[:-1] + (2, 2), dtype=torch.uint8, device=x.device).view(
+                torch.float8_e8m0fnu
+            ),
         )
+
     if not (kpool_query and dst_type == torch.int8):
         x = x @ hadamard
-    quantized, scale = dynamic_quant(x.reshape(-1, 128), dst_type=dst_type)
-    return quantized.reshape(x.shape), scale.to(scale_type).reshape(x.shape[:-1])
+    if quant_mode == QUANT_MODE_TOKEN_INT8:
+        # Per-token dynamic INT8 with an FP16 scale (v1 op contract).
+        quantized, scale = dynamic_quant(x.reshape(-1, 128), dst_type=dst_type)
+        return quantized.reshape(x.shape), scale.to(scale_type).reshape(x.shape[:-1])
+    if quant_mode == QUANT_MODE_TOKEN_FP8:
+        quantized, scale = torch.ops.npu.npu_dynamic_quant(
+            x.reshape(-1, 128), dst_type=dst_type
+        )
+        # One FP32 scale per 128-dim token-head vector.
+        scale = scale.to(torch.float32).reshape(x.shape[:-1] + (1,))
+        return quantized.reshape(x.shape), scale
+    if quant_mode == QUANT_MODE_MXFP4:
+        # The packed-FP4 dst dtype must come from torch_npu (see
+        # _get_float4_e2m1fn_x2_dtype); the torch dtype object is rejected
+        # by op-plugin on NPU.
+        dst_type = _get_float4_e2m1fn_x2_dtype()
+    quantized, scale = torch.ops.npu.npu_dynamic_mx_quant(
+        x.reshape(-1, 128), dst_type=dst_type, axis=-1
+    )
+
+    # npu_dynamic_mx_quant may return the block scales as [N, 4] or [N, 2, 2];
+    # normalize to the kernel's (d/64, 2) == (2, 2) layout.
+    scale = scale.reshape(x.shape[:-1] + (4,)).view(x.shape[:-1] + (2, 2))
+    if scale.dtype != torch.float8_e8m0fnu:
+        scale = scale.view(torch.float8_e8m0fnu)
+
+    if quant_mode == QUANT_MODE_MXFP4:
+        # Packed storage: 2 e2m1 values per byte.  The op returns the
+        # packed bytes tagged uint8 on this CANN build; view them as the
+        # logical dtype so callers (pool scatter, kernel, empty branch)
+        # can rely on float4_e2m1fn_x2.
+        quantized = quantized.view(torch.float4_e2m1fn_x2)
+        return quantized.reshape(x.shape[:-1] + (x.shape[-1] // 2,)), scale
+    return quantized.reshape(x.shape), scale
 
 
 def plan_indexer_query_shard(
@@ -277,6 +391,369 @@ def _build_decode_indexer_shard(
     )
 
 
+def _get_decode_indexer_shard(
+    attn_backend,
+    forward_batch: ForwardBatch,
+    bs: int,
+    device: torch.device,
+    *,
+    input_on_attn_tp_slices: bool,
+    actual_seq_lengths_q: Optional[torch.Tensor] = None,
+    actual_seq_lengths_kv: Optional[torch.Tensor] = None,
+) -> Optional[_IndexerQueryShard]:
+    if not (
+        getattr(attn_backend, "use_decode_indexer_request_shard", False)
+        and not input_on_attn_tp_slices
+    ):
+        return None
+    mode = forward_batch.forward_mode
+    if mode.is_decode():
+        request_width = 1
+    elif mode.is_target_verify() and forward_batch.ragged_verify_layout is None:
+        request_width = int(forward_batch.spec_info.draft_token_num)
+    else:
+        return None
+    fmeta = attn_backend.forward_metadata
+    if actual_seq_lengths_kv is None:
+        actual_seq_lengths_kv = (
+            fmeta.seq_lens if fmeta.seq_lens_cpu_int is None else fmeta.seq_lens_cpu_int
+        )
+    if actual_seq_lengths_q is None:
+        actual_seq_lengths_q = fmeta.actual_seq_lengths_q
+    if actual_seq_lengths_q is None:
+        actual_seq_lengths_q = torch.arange(
+            request_width,
+            request_width + bs,
+            request_width,
+            dtype=torch.int32,
+            device=device,
+        )
+    parallel = get_parallel()
+    return _build_decode_indexer_shard(
+        request_width,
+        actual_seq_lengths_q,
+        actual_seq_lengths_kv,
+        parallel.attn_tp_size,
+        parallel.attn_tp_rank,
+    )
+
+
+class _FusedPrepOutput(NamedTuple):
+    """Typed Q/W/K outputs, stream events, and active query shard."""
+
+    q: Optional[torch.Tensor]
+    q_quant: Optional[torch.Tensor]
+    q_scale: Optional[torch.Tensor]
+    k: torch.Tensor
+    k_scale: Optional[torch.Tensor]
+    weights: torch.Tensor
+    q_rope_event: Optional[object]
+    weights_event: Optional[object]
+    shard: Optional[_IndexerQueryShard]
+
+
+def _get_fused_prep_static_meta(
+    indexer,
+) -> tuple[bool, bool, Optional[torch.Tensor], float]:
+    """Cache invariant layer attributes once per Indexer instance."""
+    meta = getattr(indexer, "_npu_fused_prep_meta", None)
+    if meta is None:
+        geom_ok = (indexer.head_dim == 128) and (
+            indexer.rotary_emb is None or indexer.rope_head_dim == 64
+        )
+        is_lsa = bool(indexer.num_init_tokens or indexer.num_local_tokens)
+        norm_bias = getattr(indexer.k_norm, "bias", None)
+        is_rms = norm_bias is None
+        norm_eps = float(
+            getattr(
+                indexer.k_norm,
+                "variance_epsilon",
+                getattr(indexer.k_norm, "eps", 1e-6),
+            )
+        )
+        meta = (geom_ok and not is_lsa, is_rms, norm_bias, norm_eps)
+        indexer._npu_fused_prep_meta = meta
+    return meta
+
+
+def _resolve_pool_hadamard(
+    inner_pool, *, is_neox_style: bool, apply_rope: bool
+) -> tuple[Optional[torch.Tensor], bool]:
+    """Return `(hadamard_matrix, is_pre_permuted)` bound to `inner_pool` on the main stream."""
+    raw_h = inner_pool.indexer_hadamard_128
+    if raw_h is None or not apply_rope or is_neox_style:
+        return raw_h, False
+    cached = getattr(inner_pool, "_indexer_hadamard_128_interleaved", None)
+    if cached is not None:
+        return cached, True
+    prepared = prepare_interleaved_hadamard_128(raw_h)
+    if not (
+        raw_h.device.type == "npu"
+        and hasattr(torch, "npu")
+        and torch.npu.is_current_stream_capturing()
+    ):
+        inner_pool._indexer_hadamard_128_interleaved = prepared
+    return prepared, True
+
+
+def _fuse_q_prep(
+    indexer,
+    q_bf16: torch.Tensor,
+    q_positions: Optional[torch.Tensor],
+    *,
+    is_neox_style: bool,
+    do_quant: bool,
+    inner_pool,
+    hadamard: Optional[torch.Tensor] = None,
+    hadamard_is_prepared: bool = False,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Return `(q_bf16_or_none, q_quant_or_none, q_scale_or_none)` with strict dtype separation."""
+    cos_sin = (
+        indexer.rotary_emb.cos_sin_cache
+        if (indexer.rotary_emb is not None and q_positions is not None)
+        else None
+    )
+    out, scale = fused_indexer_q_rope_hadamard_quant(
+        q_bf16,
+        q_positions,
+        cos_sin,
+        hadamard if do_quant else None,
+        is_neox_style=is_neox_style,
+        do_quant=do_quant,
+        dst_dtype=inner_pool.index_k_store_dtype if do_quant else torch.bfloat16,
+        scale_dtype=inner_pool.index_k_scale_dtype if do_quant else torch.float32,
+        hadamard_is_prepared=hadamard_is_prepared,
+    )
+    if do_quant:
+        return None, out, scale
+    return out, None, None
+
+
+def _fuse_k_prep(
+    indexer,
+    k_proj: torch.Tensor,
+    positions: Optional[torch.Tensor],
+    *,
+    is_neox_style: bool,
+    do_quant: bool,
+    inner_pool,
+    hadamard: Optional[torch.Tensor] = None,
+    hadamard_is_prepared: bool = False,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    _, is_rms, norm_bias, norm_eps = _get_fused_prep_static_meta(indexer)
+    cos_sin = (
+        indexer.rotary_emb.cos_sin_cache
+        if (indexer.rotary_emb is not None and positions is not None)
+        else None
+    )
+    return fused_indexer_k_norm_rope_hadamard_quant(
+        k_proj,
+        indexer.k_norm.weight,
+        norm_bias,
+        norm_eps,
+        positions,
+        cos_sin,
+        hadamard if do_quant else None,
+        is_rms_norm=is_rms,
+        is_neox_style=is_neox_style,
+        do_quant=do_quant,
+        dst_dtype=inner_pool.index_k_store_dtype if do_quant else torch.bfloat16,
+        scale_dtype=inner_pool.index_k_scale_dtype,
+        hadamard_is_prepared=hadamard_is_prepared,
+    )
+
+
+def _project_indexer_weights(
+    indexer, x_2d: torch.Tensor
+) -> tuple[torch.Tensor, Optional[object]]:
+    if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
+        w_stream = get_indexer_weight_stream()
+        w_stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(w_stream):
+            weights = indexer.weights_proj(x_2d.to(indexer.weights_proj.weight.dtype))[
+                0
+            ]
+            return weights, w_stream.record_event()
+    return indexer.weights_proj(x_2d.to(indexer.weights_proj.weight.dtype))[0], None
+
+
+def _try_fused_prep_qwk(
+    indexer,
+    x: torch.Tensor,
+    q_lora: torch.Tensor,
+    positions: torch.Tensor,
+    dynamic_scale: Optional[torch.Tensor],
+    forward_batch: ForwardBatch,
+    shard: Optional[_IndexerQueryShard],
+    *,
+    attn_backend,
+    is_prefill: bool,
+    input_on_attn_tp_slices: bool,
+    use_fused_lim: bool,
+) -> Optional[_FusedPrepOutput]:
+    """Fast-path fused Q/W/K prep; returns None to fall back to native paths."""
+    if not (
+        _HAS_TRITON_FUSED_INDEXER_PREP and envs.SGLANG_NPU_FUSED_INDEXER_PREP.get()
+    ):
+        return None
+    static_ok, _, _, _ = _get_fused_prep_static_meta(indexer)
+    if not static_ok:
+        return None
+
+    raw_pool = get_token_to_kv_pool()
+    inner_pool = (
+        raw_pool.full_kv_pool if hasattr(raw_pool, "full_kv_pool") else raw_pool
+    )
+    use_quant = inner_pool.index_k_scale_buffer is not None
+    if use_quant and inner_pool.index_k_store_dtype != torch.int8:
+        return None
+
+    bs = positions.shape[0]
+    if bs > MAX_FUSED_K_ROWS:
+        return None
+
+    active_shard = shard
+    if active_shard is None and not is_prefill and not use_fused_lim:
+        active_shard = _get_decode_indexer_shard(
+            attn_backend,
+            forward_batch,
+            bs,
+            q_lora.device,
+            input_on_attn_tp_slices=input_on_attn_tp_slices,
+        )
+    bs_q = (
+        bs
+        if active_shard is None
+        else (
+            active_shard.num_real
+            if active_shard.request_rows is not None
+            else active_shard.rows
+        )
+    )
+    q_fuse_now = (bs_q * indexer.n_heads) <= MAX_FUSED_Q_ROWS
+    q_do_quant = use_quant and not use_fused_lim
+    has_rope = indexer.rotary_emb is not None
+    is_neox = indexer.rotary_emb.is_neox_style if has_rope else True
+    if (not has_rope and not use_quant) or (
+        has_rope and not q_fuse_now and not is_neox
+    ):
+        return None
+
+    # Prepare any pool-bound interleaved Hadamard matrix on the main stream
+    # before fanning out side streams to avoid first-call cross-stream hazards.
+    hadamard, hadamard_prepared = (
+        _resolve_pool_hadamard(inner_pool, is_neox_style=is_neox, apply_rope=has_rope)
+        if use_quant
+        else (None, False)
+    )
+
+    # Unified Q || W || K pipeline across NeoX, Interleave, Skip-RoPE, and empty ranks.
+    q: Optional[torch.Tensor] = None
+    q_quant: Optional[torch.Tensor] = None
+    q_scale: Optional[torch.Tensor] = None
+    q_rope_event = None
+    weights_event = None
+    x_2d = x.view(-1, indexer.hidden_size)
+
+    if bs_q == 0:
+        q = torch.empty(
+            (0, indexer.n_heads, indexer.head_dim),
+            dtype=torch.bfloat16,
+            device=x.device,
+        )
+        weights = torch.empty((0, indexer.n_heads), dtype=x.dtype, device=x.device)
+    else:
+        if has_rope and not q_fuse_now:
+            if not hasattr(forward_batch, "npu_indexer_sin_cos_cache"):
+                cos_sin = indexer.rotary_emb.cos_sin_cache[positions]
+                cos, sin = cos_sin.chunk(2, dim=-1)
+                cos = cos.repeat(1, 2).view(-1, 1, 1, indexer.rope_head_dim)
+                sin = sin.repeat(1, 2).view(-1, 1, 1, indexer.rope_head_dim)
+                forward_batch.npu_indexer_sin_cos_cache = (sin, cos)
+            else:
+                sin, cos = forward_batch.npu_indexer_sin_cos_cache
+
+        weights, weights_event = _project_indexer_weights(indexer, x_2d)
+
+        use_q_stream = has_rope and (indexer.alt_stream is not None)
+        if use_q_stream:
+            indexer.alt_stream.wait_stream(torch.npu.current_stream())
+            q_ctx = torch.npu.stream(indexer.alt_stream)
+        else:
+            q_ctx = nullcontext()
+
+        with q_ctx:
+            if active_shard is not None:
+                if dynamic_scale is not None:
+                    dynamic_scale = active_shard.take(dynamic_scale)
+                q_lora = active_shard.take(q_lora)
+            q_in = (q_lora, dynamic_scale) if dynamic_scale is not None else q_lora
+            q_raw = indexer.wq_b(q_in)[0].view(bs_q, indexer.n_heads, indexer.head_dim)
+            if q_fuse_now and (has_rope or q_do_quant):
+                q_pos = (
+                    (
+                        active_shard.take(positions)
+                        if active_shard is not None
+                        else positions
+                    )
+                    if has_rope
+                    else None
+                )
+                q, q_quant, q_scale = _fuse_q_prep(
+                    indexer,
+                    q_raw,
+                    q_pos,
+                    is_neox_style=is_neox,
+                    do_quant=q_do_quant,
+                    inner_pool=inner_pool,
+                    hadamard=hadamard,
+                    hadamard_is_prepared=hadamard_prepared,
+                )
+            elif has_rope:
+                sin_q, cos_q = (
+                    (active_shard.take(sin), active_shard.take(cos))
+                    if active_shard is not None
+                    else (sin, cos)
+                )
+                q_pe, q_nope = torch.split(
+                    q_raw,
+                    [indexer.rope_head_dim, indexer.head_dim - indexer.rope_head_dim],
+                    dim=-1,
+                )
+                q_pe = rotary_mul(
+                    q_pe.view(bs_q, indexer.n_heads, 1, indexer.rope_head_dim),
+                    cos_q,
+                    sin_q,
+                ).view(bs_q, indexer.n_heads, indexer.rope_head_dim)
+                q = torch.cat([q_pe, q_nope], dim=-1)
+            else:
+                q = q_raw
+            if use_q_stream:
+                q_rope_event = indexer.alt_stream.record_event()
+
+    k, k_scale = _fuse_k_prep(
+        indexer,
+        indexer.wk(x_2d)[0],
+        positions if has_rope else None,
+        is_neox_style=is_neox,
+        do_quant=use_quant,
+        inner_pool=inner_pool,
+        hadamard=hadamard,
+        hadamard_is_prepared=hadamard_prepared,
+    )
+    return _FusedPrepOutput(
+        q=q,
+        q_quant=q_quant,
+        q_scale=q_scale,
+        k=k,
+        k_scale=k_scale,
+        weights=weights,
+        q_rope_event=q_rope_event,
+        weights_event=weights_event,
+        shard=active_shard,
+    )
+
+
 class DSANPUIndexerMixin:
     def _forward_npu_lsa_indexer(
         self,
@@ -372,12 +849,42 @@ class DSANPUIndexerMixin:
             if is_prefill and not uses_prefill_cp
             else None
         )
-        q_sliced_early = (
-            shard is not None
-            and self.rotary_emb is not None
-            and self.rotary_emb.is_neox_style
+        q_quant: Optional[torch.Tensor] = None
+        q_scale: Optional[torch.Tensor] = None
+        k_fused = False
+        q_rope_event = None
+        weights_event = None
+        can_try_fuse = not (
+            (_use_ag_after_qlora and input_on_attn_tp_slices)
+            or (is_prefill and uses_prefill_cp)
         )
-        if q_sliced_early:
+        fused = (
+            _try_fused_prep_qwk(
+                self,
+                x,
+                q_lora,
+                positions,
+                dynamic_scale,
+                forward_batch,
+                shard,
+                attn_backend=attn_backend,
+                is_prefill=is_prefill,
+                input_on_attn_tp_slices=input_on_attn_tp_slices,
+                use_fused_lim=use_fused_lim,
+            )
+            if can_try_fuse
+            else None
+        )
+        q_sliced_early = (
+            fused.shard is not None
+            if fused is not None
+            else (
+                shard is not None
+                and self.rotary_emb is not None
+                and self.rotary_emb.is_neox_style
+            )
+        )
+        if q_sliced_early and fused is None:
             if dynamic_scale is not None:
                 dynamic_scale = shard.take(dynamic_scale)
             q_lora = shard.take(q_lora)
@@ -385,7 +892,16 @@ class DSANPUIndexerMixin:
         else:
             bs_q = bs
 
-        if self.rotary_emb is None:
+        if fused is not None:
+            q, q_quant, q_scale = fused.q, fused.q_quant, fused.q_scale
+            k, k_scale, weights = fused.k, fused.k_scale, fused.weights
+            q_rope_event, weights_event = fused.q_rope_event, fused.weights_event
+            shard = fused.shard
+            indexer_weight_stream = (
+                get_indexer_weight_stream() if weights_event is not None else None
+            )
+            k_fused = True
+        elif self.rotary_emb is None:
             # skip_rope (index_rope_dim == 0, e.g. Kimi K3.1): the indexer
             # q/k carry no rope part at all, so skip the rope split/apply
             # entirely; q is all-nope and k needs no rotation.
@@ -541,12 +1057,20 @@ class DSANPUIndexerMixin:
                 torch.npu.current_stream(),
             )
 
+        pool = get_token_to_kv_pool()
+        # The NPU hybrid full-attention pool uses compact layer IDs.
+        if hasattr(pool, "full_kv_pool"):
+            pool._wait_for_layer(layer_id)
+            layer_id = pool._transfer_full_attention_id(layer_id)
+            pool = pool.full_kv_pool
+        shard_index_k = getattr(pool, "shard_index_k", False)
         indexer_cache_loc = forward_batch.out_cache_loc
         parallel = get_parallel()
         if (
             parallel.dcp_enabled
             and parallel.attn_dcp_size > 1
             and not attn_backend.is_draft_worker
+            and not shard_index_k
         ):
             indexer_cache_loc = attn_backend.forward_metadata.dcp_origin_out_cache_loc
             assert indexer_cache_loc is not None, (
@@ -556,26 +1080,26 @@ class DSANPUIndexerMixin:
                 "NPU DSA+DCP origin_out_cache_loc metadata has an incompatible "
                 f"length: {indexer_cache_loc.shape[0]} != {positions.shape[0]}"
             )
-        pool = get_token_to_kv_pool()
-        # Hybrid pools (Kimi K2/K3) keep the index buffers on the inner
-        # full-attn pool, which is keyed by compact (dense) layer ids;
-        # translate the global layer id before unwrapping the wrapper.
-        if hasattr(pool, "full_kv_pool"):
-            pool._wait_for_layer(layer_id)
-            layer_id = pool._transfer_full_attention_id(layer_id)
-            pool = pool.full_kv_pool
         use_quant_indexer = pool.index_k_scale_buffer is not None
+        quant_mode = (
+            getattr(pool, "indexer_quant_mode", QUANT_MODE_MXFP8)
+            if use_quant_indexer
+            else None
+        )
         if use_quant_indexer and (self.num_init_tokens or self.num_local_tokens):
             raise NotImplementedError(
                 "NPU LSA does not support quantized indexer KV. "
                 "Use --kv-cache-dtype bfloat16; INT8 model weights remain supported."
             )
-        if use_quant_indexer:
+        if k_fused and use_quant_indexer:
+            pool.set_index_k_scale_buffer(layer_id, indexer_cache_loc, k_scale)
+        elif use_quant_indexer:
             k, k_scale = _quantize_npu_indexer_activation(
                 k,
                 pool.indexer_hadamard_128,
                 pool.index_k_store_dtype,
                 pool.index_k_scale_dtype,
+                quant_mode=quant_mode,
             )
             pool.set_index_k_scale_buffer(layer_id, indexer_cache_loc, k_scale)
         if getattr(pool, "layer_shard_enabled", False):
@@ -646,14 +1170,17 @@ class DSANPUIndexerMixin:
 
         if (
             self.rotary_emb is not None
-            and self.rotary_emb.is_neox_style
+            and q_rope_event is not None
             and self.alt_stream is not None
         ):
             forward_stream = torch.npu.current_stream()
             forward_stream.wait_event(q_rope_event)
             # LIM relies on the caller to keep auxiliary-stream inputs alive.
-            q.record_stream(forward_stream if use_fused_lim else self.alt_stream)
-        if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
+            q_rec_stream = forward_stream if use_fused_lim else self.alt_stream
+            for _t in (q, q_quant, q_scale):
+                if _t is not None:
+                    _t.record_stream(q_rec_stream)
+        if envs.SGLANG_NPU_USE_MULTI_STREAM.get() and weights_event is not None:
             forward_stream = torch.npu.current_stream()
             forward_stream.wait_event(weights_event)
             if use_fused_lim:
@@ -663,7 +1190,31 @@ class DSANPUIndexerMixin:
         # Take block tables from the (hybrid-unwrapped) full-attn backend:
         # Kimi K2/K3 wrap full-attn + linear backends and the metadata lives
         # on the full-attn side (see the unwrap at the top of forward_npu).
-        block_table = attn_backend.forward_metadata.block_tables
+        metadata = attn_backend.forward_metadata
+        block_table = metadata.block_tables
+        if shard_index_k:
+            if not is_prefill:
+                if forward_batch.forward_mode.is_target_verify():
+                    seq_lens = metadata.dcp_spec_seq_lens
+                    local_block_table = metadata.dcp_spec_block_tables
+                else:
+                    seq_lens = metadata.dcp_seq_lens
+                    local_block_table = metadata.dcp_block_tables
+                return score_sharded_index_k(
+                    q.view(-1, self.n_heads, self.head_dim),
+                    past_key_states,
+                    weights,
+                    self.index_topk,
+                    seq_lens,
+                    local_block_table,
+                    parallel.dcp_group,
+                )
+            pages, block_table = metadata.index_k_prefill_gather_plan
+            local_keys = past_key_states.index_select(0, pages)
+            # Insert rank after the token axis to restore token order in each request.
+            past_key_states = parallel.dcp_group.all_gather(local_keys, dim=2).reshape(
+                -1, *past_key_states.shape[1:]
+            )
         if self.num_init_tokens or self.num_local_tokens:
             return self._forward_npu_lsa_indexer(
                 q.view(-1, self.n_heads, self.head_dim),
@@ -676,33 +1227,24 @@ class DSANPUIndexerMixin:
                 else block_table,
             )
         # Each TP rank needs a LIM plan for every request in its resident KV pool.
-        if (
-            not use_fused_lim
-            and attn_backend.use_decode_indexer_request_shard
-            and not input_on_attn_tp_slices
-        ):
-            request_width = None
-            mode = forward_batch.forward_mode
-            if mode.is_decode():
-                request_width = 1
-            elif mode.is_target_verify() and forward_batch.ragged_verify_layout is None:
-                request_width = int(forward_batch.spec_info.draft_token_num)
-
-            if request_width is not None:
-                shard = _build_decode_indexer_shard(
-                    request_width,
-                    actual_seq_lengths_q,
-                    actual_seq_lengths_kv,
-                    parallel.attn_tp_size,
-                    parallel.attn_tp_rank,
+        if not use_fused_lim and shard is None and not is_prefill:
+            shard = _get_decode_indexer_shard(
+                attn_backend,
+                forward_batch,
+                bs,
+                k.device,
+                input_on_attn_tp_slices=input_on_attn_tp_slices,
+                actual_seq_lengths_q=actual_seq_lengths_q,
+                actual_seq_lengths_kv=actual_seq_lengths_kv,
+            )
+        if shard is not None and shard.request_rows is not None:
+            if shard.num_real == 0:
+                # Empty ranks skip scoring and still join the gather.
+                empty_topk = torch.empty(
+                    (0, self.index_topk), dtype=torch.int32, device=k.device
                 )
-                if shard.num_real == 0:
-                    # Empty ranks skip scoring and still join the gather.
-                    empty_topk = torch.empty(
-                        (0, self.index_topk), dtype=torch.int32, device=k.device
-                    )
-                    return shard.resolve(empty_topk, bs, forward_batch)
-                block_table = block_table[shard.request_rows]
+                return shard.resolve(empty_topk, bs, forward_batch)
+            block_table = block_table[shard.request_rows]
         if (
             is_prefill
             and self.dsa_enable_prefill_cp
@@ -728,12 +1270,21 @@ class DSANPUIndexerMixin:
                 actual_seq_lengths_q = actual_seq_lengths_q.to(q.device)
             elif is_prefill:
                 block_table = block_table[: actual_seq_lengths_q.size(0)]
-            query = q.view(-1, self.n_heads, self.head_dim)
+            query_scale = None
+            if q_quant is not None:
+                query = q_quant.view(-1, self.n_heads, self.head_dim)
+                query_scale = (
+                    q_scale.view(-1, self.n_heads) if q_scale is not None else None
+                )
+            else:
+                query = q.view(-1, self.n_heads, self.head_dim)
             # The full width for the gather, NOT query.shape[0] (already cut).
             num_query_tokens = bs
             if shard is not None:
                 if not q_sliced_early:
                     query = shard.take(query)
+                    if query_scale is not None:
+                        query_scale = shard.take(query_scale)
                 # A late take: under _use_ag_after_qlora weights is gathered
                 # to full width above, so an earlier slice would cut twice.
                 weights = shard.take(weights)
@@ -751,7 +1302,13 @@ class DSANPUIndexerMixin:
                         pool.indexer_hadamard_128,
                         pool.index_k_store_dtype,
                         pool.index_k_scale_dtype,
+                        quant_mode=quant_mode,
                     )
+                    if quant_mode == QUANT_MODE_TOKEN_FP8:
+                        # The fused-LIM kernel (like the v2 op, see below)
+                        # takes the query descale per-(token, head) without
+                        # the trailing k_n dim.
+                        query_scale = query_scale.squeeze(-1)
                     scales = {
                         "query_scale": query_scale,
                         "key_scale": pool.get_index_k_scale_buffer(layer_id),
@@ -771,40 +1328,123 @@ class DSANPUIndexerMixin:
                 return plan.source_ids
 
             if use_quant_indexer:
-                query, query_scale = _quantize_npu_indexer_activation(
-                    query,
-                    pool.indexer_hadamard_128,
-                    pool.index_k_store_dtype,
-                    pool.index_k_scale_dtype,
-                )
+                if query_scale is None:
+                    query, query_scale = _quantize_npu_indexer_activation(
+                        query,
+                        pool.indexer_hadamard_128,
+                        pool.index_k_store_dtype,
+                        pool.index_k_scale_dtype,
+                        quant_mode=quant_mode,
+                    )
 
                 if pool.index_k_store_dtype == torch.int8:
                     # INT8 keys require FP16 weights
                     op_weights = weights.to(torch.float16)
-                    # torch_npu.npu_quant_lightning_indexer is not working
-                    # for int8 cache in case of custom_ops imported
                 else:
                     op_weights = weights
 
-                # custom_ops can replace the torch_npu alias with a different schema.
-                topk_indices = torch.ops.npu.npu_quant_lightning_indexer(
-                    query=query,
-                    key=past_key_states,
-                    weights=op_weights,
-                    query_dequant_scale=query_scale,
-                    key_dequant_scale=pool.get_index_k_scale_buffer(layer_id),
-                    actual_seq_lengths_query=actual_seq_lengths_q.to(torch.int32),
-                    actual_seq_lengths_key=actual_seq_lengths_kv.to(
-                        device=k.device, dtype=torch.int32
-                    ),
-                    block_table=block_table,
-                    layout_query="TND",
-                    layout_key="PA_BSND",
-                    sparse_count=self.index_topk,
-                    sparse_mode=3,
-                    query_quant_mode=0,
-                    key_quant_mode=0,
-                ).squeeze(1)
+                if quant_mode == QUANT_MODE_TOKEN_INT8:
+                    # The INT8 recipe runs the v1 npu_quant_lightning_indexer
+                    # op, where quantization is implied by the INT8 key dtype
+                    # (its quant_mode args stay 0).
+                    # torch_npu.npu_quant_lightning_indexer is not working
+                    # for int8 cache in case of custom_ops imported;
+                    # custom_ops can replace the torch_npu alias with a
+                    # different schema.
+                    topk_indices = torch.ops.npu.npu_quant_lightning_indexer(
+                        query=query,
+                        key=past_key_states,
+                        weights=op_weights,
+                        query_dequant_scale=query_scale,
+                        key_dequant_scale=pool.get_index_k_scale_buffer(layer_id),
+                        actual_seq_lengths_query=actual_seq_lengths_q.to(torch.int32),
+                        actual_seq_lengths_key=actual_seq_lengths_kv.to(
+                            device=k.device, dtype=torch.int32
+                        ),
+                        block_table=block_table,
+                        layout_query="TND",
+                        layout_key="PA_BSND",
+                        sparse_count=self.index_topk,
+                        sparse_mode=3,
+                        query_quant_mode=0,
+                        key_quant_mode=0,
+                    ).squeeze(1)
+                else:
+                    if quant_mode == QUANT_MODE_TOKEN_FP8:
+                        # q_descale has the same shape as w for quant_mode 1.
+                        query_scale = query_scale.squeeze(-1)
+                    # quant_lightning_indexer (v2) contract:
+                    #  - layout_q TND: q (q_t, q_n, d) quantized, cu_seqlens_q
+                    #    (b+1,) int32 required (first value 0, last value q_t)
+                    #  - layout_k PA_BBND: k (block_num, block_size, k_n, d)
+                    #    quantized with block_table (b, max_blocks) and
+                    #    seqused_k (b,) both required
+                    #  - descales: quant_mode 3/5 (MX) are E8M0, q
+                    #    (q_t, q_n, d/64, 2), k (block_num, block_size, k_n,
+                    #    d/64, 2); quant_mode 1 (token-wise) is FP32, q
+                    #    (q_t, q_n), k (block_num, block_size, k_n)
+                    #  - w is float32 (q_t, q_n)
+                    # The metadata op (task list / load balancing) is
+                    # pre-planned once per batch by
+                    # AscendAttnBackend.init_forward_metadata (including
+                    # during cuda-graph capture); fall back to computing it
+                    # inline when the backend did not pre-plan it (other
+                    # backends, CP, spec draft model).
+                    _fm = get_attn_backend().forward_metadata
+                    cu_seqlens_q = getattr(_fm, "quant_indexer_cu_seqlens_q", None)
+                    seqused_k = getattr(_fm, "quant_indexer_seqused_k", None)
+                    metadata = getattr(_fm, "quant_indexer_metadata", None)
+                    if shard is not None:
+                        # The backend pre-plan above is full-width, but the
+                        # query is sharded per TP rank (prefill token shard or
+                        # decode/verify request shard). cu_seqlens_q /
+                        # seqused_k / metadata must be derived from the LOCAL
+                        # (shard) seqlens -- force the inline fallback below.
+                        cu_seqlens_q = seqused_k = metadata = None
+                    if metadata is None:
+                        cum_q = actual_seq_lengths_q.to(torch.int32)  # (b,) cumsum
+                        cu_seqlens_q = torch.cat([cum_q.new_zeros(1), cum_q])
+                        seqused_k = actual_seq_lengths_kv.to(
+                            device=k.device, dtype=torch.int32
+                        )
+                        metadata = torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
+                            self.n_heads,
+                            1,
+                            self.head_dim,
+                            self.index_topk,
+                            quant_mode,
+                            cu_seqlens_q=cu_seqlens_q,
+                            seqused_k=seqused_k,
+                            batch_size=int(cum_q.numel()),
+                            max_seqlen_q=-1,
+                            max_seqlen_k=-1,
+                            layout_q="TND",
+                            layout_k="PA_BBND",
+                            mask_mode=3,
+                            cmp_ratio=1,
+                        )
+                    block_table = block_table.to(torch.int32)
+                    topk_indices, _ = (
+                        torch.ops.cann_ops_transformer.quant_lightning_indexer(
+                            query,
+                            past_key_states,
+                            op_weights.to(torch.float32),
+                            query_scale,
+                            pool.get_index_k_scale_buffer(layer_id),
+                            self.index_topk,
+                            quant_mode,
+                            cu_seqlens_q=cu_seqlens_q,
+                            seqused_k=seqused_k,
+                            block_table=block_table,
+                            metadata=metadata,
+                            max_seqlen_q=-1,
+                            layout_q="TND",
+                            layout_k="PA_BBND",
+                            mask_mode=3,
+                            cmp_ratio=1,
+                        )
+                    )
+                    topk_indices = topk_indices.squeeze(1)
             else:
                 topk_indices = lightning_indexer(
                     query=query,
