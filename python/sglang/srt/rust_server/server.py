@@ -283,6 +283,10 @@ def node_listener_ports() -> List[int]:
     )
 
 
+def _python_output_token_lengths(offsets: list[int]) -> list[int]:
+    return list(map(operator.sub, offsets[1:], offsets[:-1]))
+
+
 class RustServer:
     """Owns the embedded multi-threaded Rust server (``sglang_server.Server``).
 
@@ -298,6 +302,8 @@ class RustServer:
         max_per_poll: int = 256,
     ):
         self.server = server
+        # Standalone frame producers can run without loading the Rust extension.
+        self._output_token_lengths = _python_output_token_lengths
         self.http_port = http_port
         self.mm_spec = mm_spec
         self._multimodal_enabled = mm_spec is not None
@@ -667,6 +673,9 @@ class RustServer:
             **cls._server_kwargs(scheduler),
         )
         instance = cls(server, http_port=listen_port)
+        # A model package may supply an extension built before this helper.
+        if "output_token_lengths" in vars(extension):
+            instance._output_token_lengths = extension.output_token_lengths
         instance._mm_cache_namespace = mm_cache_namespace
         instance.server_args = scheduler.server_args
         instance.launch_cores = launch_cores
@@ -1384,12 +1393,10 @@ class RustServer:
         # the plain rid strings (hashed to a routing key on the Rust side with a
         # per-process seed, off the GIL — not parsed; a rid is any string),
         # `finished_reasons` already `dict | None`, and the token ids already
-        # one flat `array("q")`, whose bytes go out as-is in one copy, with
-        # `tok_lens` taken from its row offsets in a C-level `map`.
+        # one flat `array("q")`, whose bytes go out as-is in one copy.
         rids = payload.rids
         finish_reasons = payload.finished_reasons
-        offsets = payload.output_ids_offsets
-        tok_lens = list(map(operator.sub, offsets[1:], offsets[:-1]))
+        tok_lens = self._output_token_lengths(payload.output_ids_offsets)
         flat_ids = payload.output_ids_flat.tobytes()
 
         # Column order here MUST match BatchHeader (header_cols) and

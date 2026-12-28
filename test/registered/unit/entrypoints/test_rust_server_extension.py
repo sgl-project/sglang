@@ -13,6 +13,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.test_utils import (
     CustomTestCase,
+    is_rust_server_built,
     maybe_stub_sgl_kernel,
     published_topology,
 )
@@ -1271,6 +1272,14 @@ class TestRustServerExtension(CustomTestCase):
                 server_module._pack_input_logprob_columns(rows, 1, buffers), []
             )
             self.assertEqual(buffers, [])
+
+    @unittest.skipUnless(is_rust_server_built(), "Rust server extension not built")
+    def test_native_output_token_lengths(self):
+        from sglang.srt.rust_extensions import _server
+
+        for lengths in ([], [0], [0, 2, 0, 1, 0], [1] * 512, [127, 128, 255, 256]):
+            _, offsets = flatten_output_ids(range(n) for n in lengths)
+            self.assertEqual(_server.output_token_lengths(offsets), lengths)
 
     def test_mixed_logprob_batch_frame(self):
         """In a batch where only some rows carry each logprob family, every row

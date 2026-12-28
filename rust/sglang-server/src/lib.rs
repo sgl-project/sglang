@@ -74,7 +74,7 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyList};
 
 use crate::message::config::RuntimeConfig;
 use crate::utils::startup::{
@@ -84,6 +84,23 @@ use crate::utils::{logging, runtime, shm::ShmSegment};
 
 /// Data past which `push_decode_result_batch` builds its frame without the GIL.
 const DETACHED_FRAME_BYTES: usize = 1 << 20;
+
+/// Convert the scheduler's flat output offsets to the per-row lengths in BatchHeader.
+#[pyfunction]
+fn output_token_lengths(offsets: &Bound<'_, PyList>) -> PyResult<Vec<i64>> {
+    let mut lengths = Vec::with_capacity(offsets.len().saturating_sub(1));
+    let mut previous = None;
+    for offset in offsets.iter() {
+        let end = offset.extract::<i64>()?;
+        if let Some(start) = previous {
+            lengths.push(end.checked_sub(start).ok_or_else(|| {
+                pyo3::exceptions::PyOverflowError::new_err("output token length overflow")
+            })?);
+        }
+        previous = Some(end);
+    }
+    Ok(lengths)
+}
 
 /// One drained request handed to Python by [`Server::recv_requests`]: the
 /// msgpack scalar header plus every non-scalar payload as a named buffer --
@@ -709,6 +726,7 @@ impl Server {
 /// model-package modules call this before exposing their wrapper server.
 pub fn register_boundary_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
     logging::init_tracing();
+    m.add_function(wrap_pyfunction!(output_token_lengths, m)?)?;
     m.add_class::<DisaggregationMode>()?;
     m.add_class::<DefaultSamplingParams>()?;
     m.add_class::<ModelConfig>()?;
