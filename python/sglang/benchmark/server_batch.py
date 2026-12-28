@@ -1016,12 +1016,18 @@ def should_skip_due_to_token_capacity(
         else batch_size * input_len
     )
     resident_tokens = input_tokens + batch_size * output_len
-    if input_len_list and num_dp_ranks > 1:
+    if num_dp_ranks > 1:
         # Requests land on DP rank i % num_dp_ranks (the DP controller's
         # round-robin, or the client's split over per-rank listeners), so a
-        # ragged batch fills its heaviest rank first; the
-        # requests past that rank's share of the pool would queue.
-        lens = _batch_input_lens(input_len_list, batch_size)
+        # ragged or unevenly split batch fills its heaviest rank first; the
+        # requests past that rank's share of the pool would queue. Uniform
+        # --input-len batches are split the same way, with
+        # ceil(batch_size / num_dp_ranks) requests on the heaviest rank.
+        lens = (
+            _batch_input_lens(input_len_list, batch_size)
+            if input_len_list
+            else [input_len] * batch_size
+        )
         heaviest = max(
             sum(n + output_len for n in lens[rank::num_dp_ranks])
             for rank in range(num_dp_ranks)
