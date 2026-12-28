@@ -52,6 +52,7 @@ class TokenizerManagerScoreMixin:
         temperature: float = 1.0,
         return_token_logprobs: bool = False,
         image_data: Optional[List[List[ImageData]]] = None,
+        lora_path: Optional[str] = None,
     ) -> ScoreResult:
         """
         Score probabilities of specified token IDs after each *full prompt*.
@@ -73,6 +74,7 @@ class TokenizerManagerScoreMixin:
                 temperature=temperature,
                 return_token_logprobs=return_token_logprobs,
                 image_data=image_data,
+                lora_path=lora_path,
             )
 
         # Tokenized prompts
@@ -87,6 +89,7 @@ class TokenizerManagerScoreMixin:
                 temperature=temperature,
                 return_token_logprobs=return_token_logprobs,
                 image_data=image_data,
+                lora_path=lora_path,
             )
 
         raise ValueError("Invalid prompts type for score_prompts.")
@@ -889,6 +892,7 @@ class TokenizerManagerScoreMixin:
         return_token_logprobs: bool = False,
         image_data: Optional[List[List[ImageData]]] = None,
         rid: Optional[str] = None,
+        lora_path: Optional[str] = None,
     ) -> ScoreResult:
         """
         Score the probability of specified token IDs appearing after the given (query + item) pair.
@@ -1196,6 +1200,7 @@ class TokenizerManagerScoreMixin:
                 multi_item_delimiter_indices=mis_delimiter_indices,
                 token_indices_to_pool=token_indices_to_pool,
                 rid=sub_rids,
+                lora_path=lora_path,
             )
         else:
             batch_request = EmbeddingReqInput(
@@ -1206,6 +1211,7 @@ class TokenizerManagerScoreMixin:
                 multi_item_delimiter_indices=mis_delimiter_indices,
                 token_indices_to_pool=token_indices_to_pool,
                 rid=sub_rids,
+                lora_path=lora_path,
             )
 
         results = await self.generate_request(batch_request, request).__anext__()

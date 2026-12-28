@@ -6,8 +6,6 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from fastapi.responses import ORJSONResponse
-
 from sglang.srt.configs.unlimited_ocr_v2 import UocrDocumentConfig
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
@@ -22,6 +20,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.retained_window import (
     RetainedWindow,
 )
 from sglang.srt.runtime_context import get_context
+from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -459,26 +458,23 @@ class TestSplitDocumentAssembly(CustomTestCase):
                 }
 
             manager.generate_request = generate_request
-            with serving_chat_doc_split.envs.SGLANG_ENABLE_UOCR_DOC_PREFETCH.override(
-                True
-            ):
-                stream = splitter._split_document_stream(
-                    _document_request(2, stream=True),
-                    None,
-                    [(0, 1, 0), (1, 2, 1)],
-                    doc_reuse_id="doc",
-                )
-                try:
-                    await anext(stream)
-                    await asyncio.wait_for(started.wait(), timeout=5)
-                    await stream.aclose()
-                    self.assertEqual(released, ["doc"])
-                    self.assertTrue(tasks[0].cancelled())
-                finally:
-                    await stream.aclose()
-                    for task in tasks:
-                        task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+            stream = splitter._split_document_stream(
+                _document_request(2, stream=True),
+                None,
+                [(0, 1, 0), (1, 2, 1)],
+                doc_reuse_id="doc",
+            )
+            try:
+                await anext(stream)
+                await asyncio.wait_for(started.wait(), timeout=5)
+                await stream.aclose()
+                self.assertEqual(released, ["doc"])
+                self.assertTrue(tasks[0].cancelled())
+            finally:
+                await stream.aclose()
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
         asyncio.run(check())
 
@@ -514,24 +510,21 @@ class TestSplitDocumentAssembly(CustomTestCase):
             splitter._handle_window = handle_window
             request = _document_request(2, stream=False)
             request.max_tokens = 3 if mode == "budget" else 6
-            with serving_chat_doc_split.envs.SGLANG_ENABLE_UOCR_DOC_PREFETCH.override(
-                True
-            ):
-                task = asyncio.create_task(
-                    splitter._handle_split_document(
-                        request, None, [(0, 1, 0), (1, 2, 1)], doc_reuse_id="doc"
-                    )
+            task = asyncio.create_task(
+                splitter._handle_split_document(
+                    request, None, [(0, 1, 0), (1, 2, 1)], doc_reuse_id="doc"
                 )
-                try:
-                    await asyncio.wait_for(started.wait(), timeout=5)
-                    if mode == "cancel":
-                        task.cancel()
-                    else:
-                        release.set()
-                    result = (await asyncio.gather(task, return_exceptions=True))[0]
-                finally:
+            )
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                if mode == "cancel":
                     task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+                else:
+                    release.set()
+                result = (await asyncio.gather(task, return_exceptions=True))[0]
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
             self.assertEqual(len(successor_tasks), 1)
             rid, successor = successor_tasks[0]
             await asyncio.wait_for(

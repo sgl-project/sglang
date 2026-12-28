@@ -66,6 +66,9 @@ impl Config {
             self.proxy.initial_backoff_ms <= self.proxy.max_backoff_ms,
             "--retry-initial-backoff-ms must not exceed --retry-max-backoff-ms"
         );
+        if self.proxy.mm_prefetch.enabled {
+            validate_mm_prefetch(&self.proxy.mm_prefetch)?;
+        }
         ensure!(
             self.server.shutdown_drain_secs <= MAX_SHUTDOWN_DRAIN_SECS,
             "shutdown_drain_secs must be at most {MAX_SHUTDOWN_DRAIN_SECS} (got {}); \
@@ -95,10 +98,6 @@ impl Config {
         }
         match &self.discovery {
             DiscoveryBackend::StaticUrls(s) => {
-                ensure!(
-                    !s.urls.is_empty(),
-                    "discovery.static_urls.urls must be a non-empty list"
-                );
                 // Normalize URLs before deduplication so trailing slashes cannot register a worker twice.
                 let mut seen = std::collections::HashSet::new();
                 for raw in &s.urls {
@@ -130,6 +129,27 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn validate_mm_prefetch(config: &MmPrefetchConfig) -> Result<()> {
+    for (flag, value) in [
+        ("--mm-prefetch-timeout-secs", config.timeout_secs),
+        ("--mm-prefetch-max-image-bytes", config.max_image_bytes),
+        ("--mm-prefetch-max-request-bytes", config.max_request_bytes),
+        ("--mm-prefetch-max-images", config.max_images as u64),
+        ("--mm-prefetch-concurrency", config.concurrency as u64),
+        (
+            "--mm-prefetch-global-concurrency",
+            config.global_concurrency as u64,
+        ),
+        (
+            "--mm-prefetch-total-timeout-secs",
+            config.total_timeout_secs,
+        ),
+    ] {
+        ensure!(value > 0, "{flag} must be greater than zero");
+    }
+    Ok(())
 }
 
 fn validate_bucket_config(bucket_config: &BucketConfig) -> Result<()> {
@@ -315,9 +335,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_static_urls_list() {
-        let err = cfg("qwen3", &[]).validate().unwrap_err().to_string();
-        assert!(err.contains("non-empty"), "got: {err}");
+    fn accepts_empty_static_urls_list() {
+        cfg("qwen3", &[]).validate().unwrap();
     }
 
     #[test]

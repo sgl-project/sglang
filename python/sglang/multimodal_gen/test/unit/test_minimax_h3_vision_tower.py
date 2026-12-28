@@ -2,6 +2,7 @@
 """MiniMax-H3 vision tower layout and native TP1 parity."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -25,7 +26,10 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_vdn import (
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     global_force_attn_backend_context_manager,
 )
-from sglang.multimodal_gen.runtime.models.encoders import minimax_h3_qwen3vl
+from sglang.multimodal_gen.runtime.models.encoders import (
+    minimax_h3_qwen3vl,
+    qwen_vl_vision,
+)
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_vision import (
     Qwen3VLVisionTransformer,
 )
@@ -58,7 +62,7 @@ def test_image_release_keeps_sharded_vision() -> None:
 @pytest.mark.parametrize("switch", [True, False])
 @pytest.mark.parametrize("tp_size", [1, 2])
 def test_encoder_builds_the_tower_its_config_selects(
-    monkeypatch, switch, tp_size
+    monkeypatch, switch, tp_size, published_server_args
 ) -> None:
     built = {}
 
@@ -66,7 +70,7 @@ def test_encoder_builds_the_tower_its_config_selects(
         def __init__(self, arch, **kwargs) -> None:
             super().__init__()
             built.update(kwargs)
-            self.language_model = nn.Module()
+            self.language_model = Mock(spec=["drop_final_norm"])
 
     monkeypatch.setattr(minimax_h3_qwen3vl, "Qwen3VLModel", RecordingModel)
     config = MiniMaxH3Qwen3VLConfig(vision_replicated=switch)
@@ -75,13 +79,14 @@ def test_encoder_builds_the_tower_its_config_selects(
     arch.image_token_id = 1
     arch.video_token_id = 2
 
-    with get_parallel().override(tp_size=tp_size, tp_rank=0, tp_group=None):
+    with _tensor_parallel_scope(tp_size, 0):
         encoder = minimax_h3_qwen3vl.MiniMaxH3Qwen3VLEncoder(config)
 
     assert ("model.visual.deepstack_merger_list" in encoder.layer_names) == (
         switch and tp_size > 1
     )
     assert built["vision_replicated"] is switch
+    encoder.model.language_model.drop_final_norm.assert_called_once_with()
 
 
 @pytest.fixture
@@ -97,6 +102,8 @@ def _tensor_parallel_scope(size: int, rank: int):
         tp_size=size,
         tp_rank=rank,
         tp_group=None,
+        # an earlier test in the process may have built a single-rank one
+        attn_tp_group=None,
         attn_tp_rank=rank,
         moe_tp_rank=rank,
         **derive_parallel_widths(
@@ -131,16 +138,33 @@ def test_replicated_video_tower_matches_native_tp1(published_server_args) -> Non
     grid = torch.tensor([[1, 2, 4], [2, 2, 2]])
     patches = torch.randn(16, 12, generator=generator)
 
-    with global_force_attn_backend_context_manager(AttentionBackendEnum.TORCH_SDPA):
+    with (
+        global_force_attn_backend_context_manager(AttentionBackendEnum.TORCH_SDPA),
+        patch.object(
+            qwen_vl_vision,
+            "_vision_qkv_backend",
+            wraps=qwen_vl_vision._vision_qkv_backend,
+        ) as select_backend,
+    ):
         with _tensor_parallel_scope(1, 0):
             native = Qwen3VLVisionTransformer(config)
+            assert select_backend.call_args.kwargs["allow_fa3"] is True
             for param in native.parameters():
                 param.uniform_(-0.25, 0.25, generator=generator)
             expected = native(patches, grid)
 
         for size, rank in [(1, 0), (2, 0), (2, 1)]:
-            with _tensor_parallel_scope(size, rank):
+            with (
+                _tensor_parallel_scope(size, rank),
+                patch.object(
+                    qwen_vl_vision,
+                    "_measures_vision_backends",
+                    side_effect=AssertionError("H3 video must keep native vision math"),
+                ),
+            ):
+                select_backend.reset_mock()
                 tower = Qwen3VLVisionTransformer(config, replicated=True)
+                assert select_backend.call_args.kwargs["allow_fa3"] is False
                 tower.load_state_dict(native.state_dict())
                 group = "attn_tp" if size == 1 else "replicated"
                 assert tower.blocks[0].attn.qkv_proj.parallel_group == group

@@ -219,6 +219,7 @@ class TritonFp8PairProvider(_TritonFp8Provider):
     contract = MoeBaseProviderContract(
         key="triton_fp8_contiguous", quant_info_cls=MoeLoraFp8QuantInfo
     )
+    routes_beside_base = True
 
     # The quant info admits only 128 x 128 blocks.
     _config_block_shape = [128, 128]

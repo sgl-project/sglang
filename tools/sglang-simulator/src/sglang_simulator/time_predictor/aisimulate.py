@@ -112,6 +112,7 @@ def get_perf_model(
     workload_distribution: str = "balanced",
 ) -> models.BaseModel:
     model_config = ModelConfig(
+        nextn=sched_config.num_proposed_drafts,
         pp_size=sched_config.pp_size,
         tp_size=sched_config.attn_tp_size,
         moe_tp_size=sched_config.moe_tp_size,
@@ -306,6 +307,7 @@ class AISimulateTimePredictor(InferTimePredictor):
                 backend=self.config.backend_name,
                 backend_version=self.config.backend_version,
                 worker_type="aggregated",
+                nextn=self.config.num_proposed_drafts,
                 estimation_mode="op_level",
                 database_mode=self._database_mode.name,
                 systems_paths=self._systems_paths,

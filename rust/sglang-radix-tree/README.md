@@ -78,4 +78,12 @@ cache suite. Production wheels do not enable it.
 
 Unit tests live in `src/tests/`, mirroring the source layout one file per module (wired via `#[cfg(test)] #[path = ...]`), so implementation files stay free of inline test blocks.
 
+## Extending the core from another crate
+
+Pass trusted `TreeComponent` drivers to `UnifiedTreeCore::with_components`. A custom driver wraps `FullComponent` or `SwaComponent` and forwards every hook it does not change, since several default hooks do nothing and some panic. Keep node state by `NodeId` and finish caller-held transfers before splitting a node.
+
+Examples: `tests/extension_api.rs` builds a core from another crate, and `tests/extension_bindings.rs` wraps a core in its own type and generates its Python class.
+
+Depend on the same `pyo3` and `tch` versions as this crate. Use `tree_core_binding!` in its own module, and load both Python modules from one shared library to share their parameter and result types.
+
 Supported component sets are `[Full]`, `[Full, SWA]`, `[Full, Mamba]`, and `[Full, SWA, Mamba]`.

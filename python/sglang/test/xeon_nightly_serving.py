@@ -7,7 +7,7 @@ helper additionally measures a small-concurrency serving workload that mirrors
 the weekly CPU serving benchmark:
 
     sglang serve ... --tp 3 --dp-size 2  (one rank per NUMA/SNC node on GNR)
-    python3 -m sglang.benchmark.serving --dataset-name random \
+    python3 -m sglang.benchmark.server_traffic --dataset-name random \
         --random-input-len 2048 --random-output-len 2048 --random-range-ratio 1.0 \
         --request-rate inf --max-concurrency 4 --num-prompts 4 --warmup-requests 4
 
@@ -149,7 +149,7 @@ def run_xeon_serving_benchmark(
     bench_command = [
         sys.executable,
         "-m",
-        "sglang.benchmark.serving",
+        "sglang.benchmark.server_traffic",
         "--backend",
         "sglang",
         "--base-url",

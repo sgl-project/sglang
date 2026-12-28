@@ -3,7 +3,11 @@ title: NVIDIA Nemotron 3.5 Parse
 description: Parse document images into text, layout blocks, tables, and bounding boxes with SGLang.
 tag: NEW
 modalities: [text]
+use_cases: [ocr]
+capabilities: [vlm, mllm, text-recognition, document-parsing]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=text-recognition">OCR</a><a href="/cookbook/browse/by-modality?tag=document-parsing">Document Parsing</a></div>
 
 ## Overview
 
@@ -30,6 +34,24 @@ sglang serve \
 The checkpoint's configuration and image processor require `--trust-remote-code`. SGLang loads the Parse chat template automatically. The server uses the checkpoint's 16,384-token context limit, including image tokens, the task prompt, and generated output.
 
 On A100, you can add `--mm-attention-backend sdpa`; it avoided two-column omissions on the tested reference pages. Some A100 and H100 outputs can differ in formatting or reading order, or omit a line. No reliable H100 workaround has been confirmed.
+
+### Use DFlash2 speculative decoding
+
+The Parse checkpoint includes a DFlash2 drafter under `dflash2/`. Download the drafter files and restart the server with the draft path. Use the same page requests as below.
+
+Use a draft block size of 9 for document parsing. On H100, this kept a line that the checkpoint's default block size sometimes omitted on a two-column page.
+
+```bash
+model=nvidia/Nemotron-3.5-Parse
+draft_snapshot=$(hf download "$model" --include 'dflash2/*.json' 'dflash2/*.safetensors')
+
+sglang serve \
+  --model-path "$model" \
+  --trust-remote-code \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-model-path "$draft_snapshot/dflash2" \
+  --speculative-dflash-block-size 9
+```
 
 ## Parse a page
 
@@ -128,6 +150,6 @@ print(document["blocks"])
 - Send one document image per request. PDF rendering and combining results across pages happen on the client.
 - The prompt above performs a single full-page parse. See the [model card](https://huggingface.co/nvidia/Nemotron-3.5-Parse#task-prompts) for other task prompts.
 - Vision CUDA graphs (`SGLANG_VIT_ENABLE_CUDA_GRAPH=1`) are not supported because they do not preserve page boundaries. Default decoder CUDA graphs remain supported.
-- MTP, DFlash2 speculative decoding, and pipeline parallelism are not supported by this integration.
+- MTP and pipeline parallelism are not supported by this integration.
 
 You can also send the task prompt and image through [SGLang's native API](/docs/basic_usage/send_request#using-native-generation-apis). See [multimodal models](/docs/supported-models/multimodal_language_models) for a `/generate` example.
