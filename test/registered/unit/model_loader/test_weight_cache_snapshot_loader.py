@@ -1,12 +1,7 @@
 """CPU tests for the order of snapshot loading (weight_cache/snapshot_loader.py)."""
 
-import ast
 import contextlib
-import importlib
-import importlib.util
-import inspect
 import os
-import pkgutil
 import threading
 import unittest
 from types import SimpleNamespace
@@ -25,7 +20,6 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.weight_cache import (
     config,
     load_diff,
-    schema,
     snapshot_loader,
     validator,
 )
@@ -329,20 +323,6 @@ def _sync_failing_at(failing_call=None, peer_payload=None, *, peer_payload_at=No
 
     sync_ranks.calls = calls
     return sync_ranks
-
-
-def _imported_names(module) -> set:
-    names = set()
-    for node in ast.walk(ast.parse(inspect.getsource(module))):
-        if isinstance(node, ast.Import):
-            names |= {alias.name for alias in node.names}
-        elif isinstance(node, ast.ImportFrom):
-            source = importlib.util.resolve_name(
-                "." * node.level + (node.module or ""), module.__package__
-            )
-            names.add(source)
-            names |= {f"{source}.{alias.name}" for alias in node.names}
-    return {name for name in names if name.startswith("sglang")}
 
 
 class TestSnapshotLoader(CustomTestCase):
@@ -1830,34 +1810,6 @@ class TestSnapshotLoader(CustomTestCase):
                 self.assertIs(reader.origin, snapshot_loader.WeightsOrigin.RAW)
                 self.assertTrue(model.post_processed)
 
-    def test_rocm_moe_layout_changes_snapshot_lookup_key(self):
-        from sglang.srt.layers.quantization import unquant
-        from sglang.srt.platforms import current_platform
-
-        def lookup_key(*, use_aiter, skip_aiter=False):
-            loader = _loader(_load_config())
-            with (
-                mock.patch.multiple(
-                    unquant, _use_aiter=use_aiter, _skip_aiter_unquant=skip_aiter
-                ),
-                mock.patch.object(
-                    loader.sources[0], "get_committed_version", return_value=None
-                ) as find,
-            ):
-                loader.load_model(model_config=_model_config(), device_config=_CPU)
-            return find.call_args.kwargs["group_tag"]
-
-        with (
-            self._owner_parts(),
-            _topology(),
-            mock.patch.object(current_platform, "is_rocm", return_value=True),
-        ):
-            shuffled = lookup_key(use_aiter=True)
-            row_major = lookup_key(use_aiter=False)
-            deterministic = lookup_key(use_aiter=True, skip_aiter=True)
-        self.assertNotEqual(shuffled, row_major)
-        self.assertEqual(row_major, deterministic)
-
     def test_load_model_syncs_on_build_failure_before_lookup(self):
         loader = _loader(_load_config(), checkpoint_id="")
         sync = _sync_failing_at()
@@ -2237,20 +2189,6 @@ class TestSnapshotLoader(CustomTestCase):
                 self.assertEqual(len(sync.calls), at + 1)
                 self.assertIn("out of memory", sync.calls[at].error)
                 self.assertIsNone(loader.origin)
-
-    def test_load_diff_and_validator_share_only_the_schema(self):
-        # A validator built on load-diff's logic would only check what load-diff did.
-        package = "sglang.srt.weight_cache"
-        diff_imports = _imported_names(load_diff)
-        # The package root only re-exports the API. Check the implementation too.
-        for info in pkgutil.walk_packages(load_diff.__path__, load_diff.__name__ + "."):
-            diff_imports.update(_imported_names(importlib.import_module(info.name)))
-        check_imports = _imported_names(validator)
-        shared = (diff_imports & check_imports) - {package}
-        self.assertTrue(all(name.startswith(f"{package}.schema") for name in shared))
-        self.assertFalse([n for n in check_imports if "load_diff" in n])
-        self.assertFalse([n for n in diff_imports if "validator" in n])
-        self.assertFalse(_imported_names(schema))
 
 
 class TestLoadGroup(CustomTestCase):

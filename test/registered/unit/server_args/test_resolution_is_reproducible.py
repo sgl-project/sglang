@@ -41,6 +41,7 @@ from sglang.srt.arg_groups.overrides import (
     resolution_result,
 )
 from sglang.srt.environ import EnvField, envs
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_cuda
 from sglang.test.ci.ci_register import (
@@ -228,6 +229,9 @@ class TestResolutionIsReproducible(_RestoresProcessState, CustomTestCase):
             json.dump(config or _MINI_CONFIG, handle)
         return config_dir
 
+    @unittest.mock.patch(
+        "sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform()
+    )
     def _resolved(self, model_path: str, **kwargs) -> ServerArgs:
         # device="cuda" keeps the golden path host-independent: an
         # accelerator-less runner resolves only the base platform, where

@@ -2751,14 +2751,20 @@ def test_moss_image_rmsnorm_verifies_each_regime_and_preserves_graph_capture(
 
 
 @pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
-@pytest.mark.parametrize("epilogue", ["modulate", "rope"])
+@pytest.mark.parametrize("epilogue", ["modulate", "cuda_modulate", "rope"])
 def test_moss_image_norm_epilogue_gate_and_graph_replay(monkeypatch, epilogue):
     import sglang.multimodal_gen.runtime.models.dits.moss_image as moss_image
     from sglang.kernels.ops.diffusion import BitExactFusionGate
 
     gate = BitExactFusionGate("test norm epilogue")
-    if epilogue == "modulate":
-        monkeypatch.setattr(moss_image, "_NORM_MOD_FUSION", gate)
+    if epilogue in ("modulate", "cuda_modulate"):
+        if epilogue == "modulate":
+            disabled = BitExactFusionGate("disabled")
+            disabled.disable()
+            monkeypatch.setattr(moss_image, "_CUDA_NORM_MOD_FUSION", disabled)
+            monkeypatch.setattr(moss_image, "_NORM_MOD_FUSION", gate)
+        else:
+            monkeypatch.setattr(moss_image, "_CUDA_NORM_MOD_FUSION", gate)
         norm = moss_image._RMSNorm(3072).cuda().bfloat16()
         x = torch.randn(1, 33, 3072, device="cuda", dtype=torch.bfloat16)
         scale = torch.randn(1, 3072, device="cuda", dtype=torch.bfloat16)

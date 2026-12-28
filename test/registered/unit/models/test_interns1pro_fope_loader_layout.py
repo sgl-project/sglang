@@ -30,7 +30,9 @@ def build_model(kv_heads, head_dim=16):
         InternS1ProForConditionalGeneration
     )
     torch.nn.Module.__init__(model)
-    model.config = SimpleNamespace(num_experts=0)
+    model.config = SimpleNamespace(
+        num_experts=0, encoder_only=False, language_only=False
+    )
     with torch.device("cuda"):
         attention = InternS1ProTextAttention(
             128,
