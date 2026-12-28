@@ -51,6 +51,7 @@ def _softcap_row_argmax_partial_kernel(
     row_stride,
     valid_width,
     softcapping_value,
+    HAS_SOFTCAP: tl.constexpr,
     NSPLIT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -60,10 +61,13 @@ def _softcap_row_argmax_partial_kernel(
     cols = split * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = cols < valid_width
     x = tl.load(logits_ptr + row * row_stride + cols, mask=mask, other=0.0)
-    x = x / softcapping_value
-    x = libdevice.tanh(x)
-    x = x * softcapping_value
-    x = tl.where(mask, x, -float("inf"))
+    x = x.to(tl.float32)
+    if HAS_SOFTCAP:
+        x = x / softcapping_value
+        x = libdevice.tanh(x)
+        x = x * softcapping_value
+    # A NaN loses to every number, so the index stays in the vocabulary.
+    x = tl.where(mask & (x == x), x, -float("inf"))
     top = tl.max(x, axis=0)
     idx = tl.min(tl.where(x == top, cols, 0x7FFFFFFF), axis=0)
     tl.store(part_val_ptr + row * NSPLIT + split, top)
@@ -76,12 +80,14 @@ def _softcap_row_argmax_final_kernel(
     part_idx_ptr,
     out_ptr,
     col_offset,
+    num_chunks,
     NSPLIT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     s = tl.arange(0, NSPLIT)
-    val = tl.load(part_val_ptr + row * NSPLIT + s)
-    idx = tl.load(part_idx_ptr + row * NSPLIT + s)
+    mask = s < num_chunks
+    val = tl.load(part_val_ptr + row * NSPLIT + s, mask=mask, other=-float("inf"))
+    idx = tl.load(part_idx_ptr + row * NSPLIT + s, mask=mask, other=0x7FFFFFFF)
     top = tl.max(val, axis=0)
     best = tl.min(tl.where(val == top, idx, 0x7FFFFFFF), axis=0)
     tl.store(out_ptr + row * 2, top)
@@ -137,14 +143,21 @@ def merge_row_argmax_shards(gathered):
     return out
 
 
-def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset):
+def softcap_row_argmax(
+    logits, final_logit_softcapping, valid_width, col_offset, *, split_rows=False
+):
     """Per row of a vocab shard: ``(max, first argmax + col_offset)`` of the
-    (optionally softcapped) logits over the first ``valid_width`` columns, as fp32 ``[rows, 2]``."""
+    (optionally softcapped) logits over the first ``valid_width`` columns, as fp32 ``[rows, 2]``.
+    ``split_rows`` spreads each row over CTAs, for callers with few rows."""
     assert logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
     assert logits.stride(1) == 1
     assert col_offset + logits.shape[1] < 2**24
     num_rows = logits.shape[0]
-    if not (is_hip() and final_logit_softcapping and logits.dtype == torch.float32):
+    # ROCm, softcapped fp32 logits: a verify has only bs x block rows.
+    split_rows = split_rows or (
+        is_hip() and final_logit_softcapping and logits.dtype == torch.float32
+    )
+    if not split_rows:
         out = torch.empty(num_rows, 2, dtype=torch.float32, device=logits.device)
         _softcap_row_argmax_kernel[(num_rows,)](
             logits,
@@ -158,25 +171,27 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
             num_warps=8,
         )
         return out
-    # ROCm, softcapped fp32 logits: a verify has only bs x block rows; spreading each over
-    # chunks fills the GPU.
+    # Few rows: spreading each over chunks fills the GPU.
     block = 4096
-    nsplit = triton.next_power_of_2(max(1, triton.cdiv(valid_width, block)))
+    # Launch only the chunks that hold columns; the final kernel masks the rest.
+    num_chunks = max(1, triton.cdiv(valid_width, block))
+    nsplit = triton.next_power_of_2(num_chunks)
     part_val = torch.empty(num_rows, nsplit, dtype=torch.float32, device=logits.device)
     part_idx = torch.empty(num_rows, nsplit, dtype=torch.int32, device=logits.device)
-    _softcap_row_argmax_partial_kernel[(num_rows, nsplit)](
+    _softcap_row_argmax_partial_kernel[(num_rows, num_chunks)](
         logits,
         part_val,
         part_idx,
         logits.stride(0),
         valid_width,
-        final_logit_softcapping,
+        final_logit_softcapping or 1.0,
+        HAS_SOFTCAP=bool(final_logit_softcapping),
         NSPLIT=nsplit,
         BLOCK_SIZE=block,
         num_warps=8,
     )
     out = torch.empty(num_rows, 2, dtype=torch.float32, device=logits.device)
     _softcap_row_argmax_final_kernel[(num_rows,)](
-        part_val, part_idx, out, col_offset, NSPLIT=nsplit, num_warps=1
+        part_val, part_idx, out, col_offset, num_chunks, NSPLIT=nsplit, num_warps=1
     )
     return out

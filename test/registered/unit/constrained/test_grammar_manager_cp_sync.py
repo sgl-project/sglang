@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from sglang.srt.constrained.base_grammar_backend import (
     BaseGrammarObject,
@@ -18,6 +17,7 @@ from sglang.srt.constrained.base_grammar_backend import (
 )
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import fork_ranks
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
@@ -394,7 +394,7 @@ class TestGrammarCpSync(unittest.TestCase):
 
     def test_real_gloo_admission_timeout_and_dpa_isolation(self):
         with tempfile.TemporaryDirectory(prefix="grammar-cp-sync-") as folder:
-            mp.spawn(_worker, args=(str(Path(folder) / "rdzv"),), nprocs=8, join=True)
+            fork_ranks(_worker, args=(str(Path(folder) / "rdzv"),), nprocs=8)
 
 
 if __name__ == "__main__":

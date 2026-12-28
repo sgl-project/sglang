@@ -183,7 +183,7 @@ def _scheduled_mrope_positions(mm_inputs, prefix_lens, extend_lens, decode=False
         prefix_lens=prefix_lens,
         extend_lens=extend_lens,
         dllm_config=None,
-        reqs=[SimpleNamespace(session=None)] * len(mm_inputs),
+        reqs=[SimpleNamespace(session=None, eviction_request=None)] * len(mm_inputs),
     )
     forward_batch._compute_mrope_positions(SimpleNamespace(device="cpu"), batch)
     return forward_batch.mrope_positions
