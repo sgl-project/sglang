@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
-from typing import Any, Callable, Dict, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 import torch
 from torch import nn
@@ -22,7 +22,7 @@ from .format import (
     resolve_path,
     vars_of,
 )
-from .guards import _iter_refs, _valid_ref_path, _writable
+from .guards import _check_ntuples, _iter_refs, _valid_ref_path, _writable
 
 _MISSING = object()
 
@@ -41,14 +41,18 @@ def _apply_changes(
     operations made. A process-local tensor is the reader's own, zeroed."""
     boundaries = {decode_path(path) for path in m.boundaries}
     ctx = DecodeContext(modules, tensors, device)
-    local = [
-        torch.zeros(
-            e.shape,
-            dtype=parse_dtype(e.dtype),
-            device=device if e.where == "model" else "cpu",
-        )
-        for e in m.local
-    ]
+    local: List[torch.Tensor] = []
+    for e in m.local:
+        if e.same_as is not None:
+            local.append(local[e.same_as].detach())
+        else:
+            local.append(
+                torch.zeros(
+                    e.shape,
+                    dtype=parse_dtype(e.dtype),
+                    device=device if e.where == "model" else "cpu",
+                )
+            )
     placed = [(decode_path(p.path), tensors[p.tid]) for p in m.places] + [
         (decode_path(path), local[i])
         for i, e in enumerate(m.local)
@@ -147,6 +151,9 @@ def _apply(
         return
     for ref_path in _iter_refs(op[2]):
         _valid_ref_path(ctx.modules, ref_path, boundaries, is_global, protected)
+    ntuple_problems = _check_ntuples(op[2], path)
+    if ntuple_problems:
+        raise SnapshotError("cannot install", ntuple_problems)
     value = decode_value(op[2], path, ctx)
     if op[0] == "set":
         _assign(ctx.modules, path, value)

@@ -1,15 +1,11 @@
-"""Deferred decode-side KV release on the NIXL backend.
-
-NIXL posts transfers asynchronously and the worker polls their handles. The
-bootstrap thread records the ACK target while a transfer is outstanding; only
-the worker can send that ACK after every handle reaches DONE.
-"""
+"""NIXL abort ACKs must wait for synchronous writes to finish safely."""
 
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import msgspec
 import numpy as np
 from test_deferred_decode_kv_release import (
     ABORT_GENERATION,
@@ -24,7 +20,7 @@ from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.nixl import conn as nixl_conn
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.nixl_utils import attach_nixl_transport
+from sglang.test.nixl_utils import attach_nixl_transport, nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -80,25 +76,16 @@ class TestNixlAbortNotification(
     def _make_abort_manager(self, status: KVPoll | None):
         return _manager(status=status)
 
-    def _provoke_worker_failure(self, manager) -> None:
-        manager.enable_staging = False
-        manager._staging_ctx = None
-        manager._staging_outstanding = defaultdict(int)
-        manager.transfer_infos = {ROOM: {}}
-        manager.exceptions = {}
-        # A handle that never settles may still be writing, so the chunk stays
-        # counted and the room is poisoned instead of notified.
-        manager.conclude_failure = MagicMock()
-        manager._await_handles = MagicMock(return_value=(False, True))
-        manager.check_status = MagicMock(side_effect=RuntimeError("worker error"))
-        queue = SimpleNamespace(
-            get=MagicMock(side_effect=(_chunk(), KeyboardInterrupt()))
-        )
+    def _run_chunk(self, manager, chunk):
+        queue = SimpleNamespace(get=MagicMock(side_effect=[chunk, KeyboardInterrupt()]))
+        with self.assertRaises(KeyboardInterrupt):
+            manager.transfer_worker(queue)
 
+    def _provoke_worker_failure(self, manager) -> None:
+        self._prepare_worker(manager)
+        self.agent.check_xfer_state.return_value = "ERR"
         with patch("sglang.srt.disaggregation.nixl.conn.logger.exception"):
-            with self.assertRaises(KeyboardInterrupt):
-                manager.transfer_worker(queue)
-        manager.check_status = lambda room: manager.request_status[room]
+            self._run_chunk(manager, _chunk())
 
     def test_worker_skip_between_failure_and_target_registration_still_acks(self):
         manager = _manager()
@@ -140,13 +127,8 @@ class TestNixlAbortNotification(
             self._dispatch_abort(manager)
 
         manager.conclude_failure = MagicMock(side_effect=notify_decode)
-        queue = SimpleNamespace(
-            get=MagicMock(side_effect=(_chunk(), KeyboardInterrupt()))
-        )
-
         with patch("sglang.srt.disaggregation.nixl.conn.logger.exception"):
-            with self.assertRaises(KeyboardInterrupt):
-                manager.transfer_worker(queue)
+            self._run_chunk(manager, _chunk())
 
         manager.conclude_failure.assert_called_once()
         self.assertEqual(manager._staging_outstanding[ROOM], 0)
@@ -157,8 +139,8 @@ class TestNixlAbortNotification(
         )
         self.assertEqual(manager._deferred_ack_targets, {})
 
-    def _prepare_worker(self, manager, num_peers: int) -> None:
-        """Wire transfer_worker to MLA decode peers over the prepped path."""
+    def _prepare_worker(self, manager, num_peers=1, *, dcp=False) -> None:
+        """Use real NIXL submissions with a fake agent for equal-TP or DCP peers."""
         manager.enable_staging = False
         manager._staging_ctx = None
         manager._staging_outstanding = defaultdict(int)
@@ -169,36 +151,58 @@ class TestNixlAbortNotification(
         manager.transfer_source_rank = 0
         manager.src_mem_kind = "VRAM"
         manager._num_slots_src = 4
+        manager._dcp_pack_buffers = []
+        manager._dcp_pack_max_tokens = 4
         manager.kv_args = SimpleNamespace(
-            kv_data_ptrs=[0x1000],
-            kv_data_lens=[64],
-            kv_item_lens=[16],
+            kv_data_ptrs=[0x1000, 0x1100] if dcp else [0x1000],
+            num_draft_entries=int(dcp),
+            page_size=4,
+            kv_data_lens=[64, 64] if dcp else [64],
+            kv_item_lens=[16, 16] if dcp else [16],
             aux_data_ptrs=[0x3000],
             aux_item_lens=[64],
         )
         agent_names = [f"decode-{i}" for i in range(num_peers)]
         self.agent = MagicMock()
+        self.agent.transfer.return_value = "PROC"
         self.agent.make_prepped_xfer.side_effect = lambda *args: object()
         attach_nixl_transport(
             manager,
             self.agent,
-            kv=[0x1000],
+            kv=manager.kv_args.kv_data_ptrs,
+            aux=manager.kv_args.aux_data_ptrs,
             peers=agent_names,
-            peer_kv=[0x2000],
+            peer_kv=[0x2000, 0x2100] if dcp else [0x2000],
+            peer_layout=nixl_peer_layout(dcp_size=2, dcp_rank=0) if dcp else None,
             peer_aux=[0x4000],
             peer_dst_homogeneous_mem_kind="VRAM",
         )
-        manager._init_equal_tp_prep_handle(None, manager._local_keys.kv, num_slots=4)
-        manager.transfer_infos = {ROOM: {}}
-        for agent_name in agent_names:
-            peer = manager._peers[agent_name]
-            manager._init_equal_tp_prep_handle(peer.remote, peer.keys.kv, num_slots=4)
-            manager.transfer_infos[ROOM][peer] = SimpleNamespace(
-                room=ROOM,
-                is_dummy=False,
-                agent_name=agent_name,
-                dst_kv_indices=np.array([1], dtype=np.int32),
+        if dcp:
+            for name, peer in manager._peers.items():
+                manager._peers[name] = msgspec.structs.replace(
+                    peer, dcp_token_item_lens=[4, 4], dcp_dst_region_indices=[0, 1]
+                )
+        else:
+            manager._init_equal_tp_prep_handle(
+                None, manager._local_keys.kv, num_slots=4
             )
+            for peer in manager._peers.values():
+                manager._init_equal_tp_prep_handle(
+                    peer.remote, peer.keys.kv, num_slots=4
+                )
+        manager.transfer_infos = {
+            ROOM: {
+                peer: SimpleNamespace(
+                    room=ROOM,
+                    is_dummy=False,
+                    agent_name=peer.agent_name,
+                    decode_prefix_len=0,
+                    dst_kv_indices=np.array([1], dtype=np.int32),
+                    dst_aux_index=0,
+                )
+                for peer in manager._peers.values()
+            }
+        }
         manager.conclude_failure = MagicMock(
             side_effect=lambda **kw: manager.update_status(
                 kw["bootstrap_room"], KVPoll.Failed
@@ -224,18 +228,90 @@ class TestNixlAbortNotification(
 
         self.agent.transfer.side_effect = post
         self.agent.check_xfer_state.return_value = "DONE"
-        queue = SimpleNamespace(
-            get=MagicMock(side_effect=(_chunk(), KeyboardInterrupt()))
-        )
-
-        with self.assertRaises(KeyboardInterrupt):
-            manager.transfer_worker(queue)
+        self._run_chunk(manager, _chunk())
         self._dispatch_abort(manager)
 
         self.assertEqual(self.agent.transfer.call_count, 2)
         manager.conclude_failure.assert_called_once()
         self.assertEqual(manager._staging_outstanding[ROOM], 0)
         self.assertEqual(manager._sent, [])
+
+    def test_kv_completes_before_aux_and_aux_before_success(self):
+        manager = _manager()
+        self._prepare_worker(manager)
+        manager.req_to_decode_prefix_len = {}
+        events = []
+        self.agent.make_prepped_xfer.side_effect = lambda *a: "kv"
+        self.agent.initialize_xfer.return_value = "aux"
+        self.agent.transfer.side_effect = lambda h: events.append(("post", h)) or "PROC"
+        states = iter(["PROC", "DONE", "DONE"])
+
+        def poll(h):
+            state = next(states)
+            events.append((state, h))
+            return state
+
+        self.agent.check_xfer_state.side_effect = poll
+        manager.conclude_transfer = lambda **kw: events.append(("status", kw["status"]))
+        chunk = _chunk()
+        chunk.is_last_chunk = True
+        chunk.prefill_aux_index = 0
+        self._run_chunk(manager, chunk)
+        self.assertEqual(
+            events,
+            [
+                ("post", "kv"),
+                ("PROC", "kv"),
+                ("DONE", "kv"),
+                ("post", "aux"),
+                ("DONE", "aux"),
+                ("status", KVPoll.Success),
+            ],
+        )
+
+    def test_dcp_draft_creation_failure_after_target_completes(self):
+        """A draft creation error may release KV only after the target is done."""
+        manager = _manager(status=KVPoll.Transferring)
+        self._prepare_worker(manager, dcp=True)
+        events = []
+
+        def create(*args):
+            if events:
+                events.append("draft")
+                self._dispatch_abort(manager)
+                raise RuntimeError("draft create failed")
+            events.append("target")
+            return "target"
+
+        self.agent.initialize_xfer.side_effect = create
+        self.agent.check_xfer_state.side_effect = lambda h: (
+            events.append("done") or "DONE"
+        )
+        chunk = _chunk()
+        chunk.num_kv_tokens = 4
+        self._run_chunk(manager, chunk)
+        self.assertEqual(events, ["target", "done", "draft"])
+        self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
+        self.assertEqual(
+            manager._sent, [(ROOM, AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION))]
+        )
+
+    def test_unconfirmed_write_stops_before_aux_and_blocks_ack(self):
+        for outcome in ("ERR", RuntimeError("disconnect")):
+            with self.subTest(outcome=outcome):
+                manager = _manager()
+                self._prepare_worker(manager)
+                self.agent.check_xfer_state.side_effect = [outcome]
+                chunk = _chunk()
+                chunk.is_last_chunk = True
+                chunk.prefill_aux_index = 0
+                self._run_chunk(manager, chunk)
+                self._dispatch_abort(manager)
+                self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
+                self.assertIn(ROOM, manager._deferred_ack_poisoned_rooms)
+                self.assertEqual(manager._sent, [])
+                self.agent.initialize_xfer.assert_not_called()
+                manager.conclude_failure.assert_not_called()
 
 
 if __name__ == "__main__":
