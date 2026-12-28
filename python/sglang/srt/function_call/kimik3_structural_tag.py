@@ -24,11 +24,16 @@ from sglang.srt.function_call.kimik3_format import (
     ARGUMENT_CLOSE,
     CALL_CLOSE,
     CALL_OPEN,
+    MESSAGE_CLOSE,
+    RESPONSE_CLOSE,
+    RESPONSE_OPEN,
     THINK_CLOSE,
     THINK_OPEN,
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
+from sglang.srt.function_call.utils import localize_root_refs as _localize_root_refs
+from sglang.srt.function_call.utils import resolve_local_ref as _resolve_local_ref
 
 _JSON_TYPES = (
     "string",
@@ -106,22 +111,6 @@ def _matches_json_type(value: Any, json_type: str) -> bool:
     return value_type == json_type or (
         json_type == "number" and value_type == "integer"
     )
-
-
-def _resolve_local_ref(
-    ref: str, root_schema: Dict[str, Any]
-) -> Optional[Union[bool, Dict[str, Any]]]:
-    if not ref.startswith("#/"):
-        return None
-    value: Any = root_schema
-    for part in ref[2:].split("/"):
-        key = part.replace("~1", "/").replace("~0", "~")
-        if not isinstance(value, dict) or key not in value:
-            return None
-        value = value[key]
-    if isinstance(value, (bool, dict)):
-        return value
-    return None
 
 
 def _schema_types(
@@ -315,7 +304,11 @@ def _argument_value_variants(
     return [
         (
             json_type,
-            _value_format(restricted, json_type, loose_string=loose_strings),
+            _value_format(
+                _localize_root_refs(restricted, root_schema),
+                json_type,
+                loose_string=loose_strings,
+            ),
         )
         for json_type in _schema_types(schema, root_schema)
         if (restricted := _restrict_schema_type(schema, json_type, root_schema))
@@ -455,7 +448,9 @@ def _tool_call_tag(tool: Tool, arguments_format: Optional[Format] = None) -> Tag
         begin=f'{CALL_OPEN} tool="{name}" index="',
         content=SequenceFormat(
             elements=[
-                RegexFormat(pattern=r"[1-9][0-9]*"),
+                # Bound index digits so a reluctant model cannot stall inside
+                # the call header before `<|sep|>`.
+                RegexFormat(pattern=r"[1-9][0-9]{0,3}"),
                 ConstStringFormat(value='"<|sep|>'),
                 arguments_format,
             ]
@@ -476,16 +471,53 @@ def _tool_calls_tag(call_tags: List[TagFormat], parallel_tool_calls: bool) -> Ta
     return TagFormat(begin=TOOLS_OPEN, content=content, end=TOOLS_CLOSE)
 
 
-def _auto_suffix(
-    tools_tag: TagFormat, parallel_tool_calls: bool
-) -> TriggeredTagsFormat:
+# Response text admits no control token: an exclude list of known markers would
+# miss the near-misses the model emits (<|close|>Message, a stray TOOLS_CLOSE).
+_RESPONSE_TEXT = AnyTextFormat(excludes=["<|open|>", _CLOSE_TOKEN])
+
+
+def _response(content: Format) -> OrFormat:
+    # Without thinking the prompt already opens the response channel, so the
+    # output starts inside it; after reasoning the model opens it itself.
+    return OrFormat(
+        elements=[
+            TagFormat(begin=RESPONSE_OPEN, content=content, end=RESPONSE_CLOSE),
+            TagFormat(begin="", content=content, end=RESPONSE_CLOSE),
+        ]
+    )
+
+
+_RESPONSE = _response(_RESPONSE_TEXT)
+# A model that wanted a tool otherwise closes an empty response block when no
+# tool may be called, and the client gets no content.
+_NONEMPTY_RESPONSE = _response(
+    SequenceFormat(
+        elements=[RegexFormat(pattern=r"[^ \t\r\n<]|<[^|<]"), _RESPONSE_TEXT]
+    )
+)
+
+# Without thinking the prompt already opens the response channel, so a named
+# tool call may close that empty channel before opening the tools section.
+_OPTIONAL_RESPONSE_CLOSE = OptionalFormat(
+    content=ConstStringFormat(value=RESPONSE_CLOSE)
+)
+
+# K3 emits MESSAGE_CLOSE before EOS, and EOS is masked until the grammar
+# completes, so a grammar ending at the tools close must still admit it.
+_OPTIONAL_MESSAGE_CLOSE = OptionalFormat(content=ConstStringFormat(value=MESSAGE_CLOSE))
+
+
+def _auto_suffix(tools_tag: TagFormat, parallel_tool_calls: bool) -> Format:
     # A retriggered second tools section would evade the single-call limit.
-    return TriggeredTagsFormat(
+    triggered = TriggeredTagsFormat(
         triggers=[TOOLS_OPEN],
         tags=[tools_tag],
         excludes=[THINK_OPEN, THINK_CLOSE, CALL_OPEN],
         stop_after_first=not parallel_tool_calls,
     )
+    if parallel_tool_calls:
+        return triggered
+    return SequenceFormat(elements=[triggered, _OPTIONAL_MESSAGE_CLOSE])
 
 
 def _with_reasoning(suffix: Format, thinking_mode: bool) -> Format:
@@ -584,6 +616,52 @@ def get_kimik3_auto_tool_call_structural_tag(
     return StructuralTag(format=_with_reasoning(suffix, thinking_mode))
 
 
+def get_kimik3_answer_structural_tag(
+    tools: List[Tool],
+    answer_format: Format,
+    *,
+    thinking_mode: bool = False,
+    parallel_tool_calls: bool = True,
+    strict_arguments: bool = False,
+    any_whitespace: bool = True,
+    max_whitespace_cnt: Optional[int] = None,
+) -> StructuralTag:
+    """Kimi-K3 structural tag admitting either a JSON response channel or (when
+    ``tools`` is non-empty) a tool-calls section."""
+    if max_whitespace_cnt is not None:
+        ws_pattern = rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"
+    elif not any_whitespace:
+        ws_pattern = r"[ \t\r\n]{0,2}"
+    else:
+        ws_pattern = r"[ \t\r\n]*"
+    ws = RegexFormat(pattern=ws_pattern)
+    answer_branch = SequenceFormat(
+        elements=[
+            _response(SequenceFormat(elements=[ws, answer_format])),
+            _OPTIONAL_MESSAGE_CLOSE,
+        ]
+    )
+    if not tools:
+        return StructuralTag(format=_with_reasoning(answer_branch, thinking_mode))
+
+    call_tags = [
+        _tool_call_tag(
+            tool, None if strict_arguments else _auto_tool_arguments_format(tool)
+        )
+        for tool in tools
+    ]
+    tools_tag = _tool_calls_tag(call_tags, parallel_tool_calls)
+    tools_branch = SequenceFormat(
+        elements=[
+            OptionalFormat(content=_response(ws)),
+            tools_tag,
+            _OPTIONAL_MESSAGE_CLOSE,
+        ]
+    )
+    suffix = OrFormat(elements=[answer_branch, tools_branch])
+    return StructuralTag(format=_with_reasoning(suffix, thinking_mode))
+
+
 def _select_tools(
     tools: List[Tool],
     tool_choice: Union[ToolChoice, Literal["auto", "required"]],
@@ -599,23 +677,36 @@ def _select_tools(
 
 def get_kimik3_structural_tag(
     tools: List[Tool],
-    tool_choice: Union[ToolChoice, Literal["auto", "required"]] = "auto",
+    tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = "auto",
     thinking_mode: bool = False,
     parallel_tool_calls: bool = True,
 ) -> StructuralTag:
+    if tool_choice == "none":
+        # The K3 prompt still lists the tools, so forbid the tools section
+        # instead of letting raw call markup reach the content.
+        suffix = SequenceFormat(elements=[_NONEMPTY_RESPONSE, _OPTIONAL_MESSAGE_CLOSE])
+        return StructuralTag(format=_with_reasoning(suffix, thinking_mode))
+
     selected_tools, at_least_one = _select_tools(tools, tool_choice)
     if not selected_tools:
         raise ValueError("Kimi K3 structural tags require at least one tool")
 
+    is_named = isinstance(tool_choice, ToolChoice)
     call_tags = [_tool_call_tag(tool) for tool in selected_tools]
     tools_tag = _tool_calls_tag(call_tags, parallel_tool_calls)
-    if at_least_one:
+    if is_named:
         suffix: Format = SequenceFormat(
+            elements=[_OPTIONAL_RESPONSE_CLOSE, tools_tag, _OPTIONAL_MESSAGE_CLOSE]
+        )
+    elif at_least_one:
+        suffix = SequenceFormat(
             elements=[
-                AnyTextFormat(
-                    excludes=[TOOLS_OPEN, THINK_OPEN, THINK_CLOSE, CALL_OPEN]
-                ),
+                # Only a response may precede the tools section, so a model that
+                # decides no tool is needed cannot close the message or end the
+                # turn without making the call.
+                OptionalFormat(content=_RESPONSE),
                 tools_tag,
+                _OPTIONAL_MESSAGE_CLOSE,
             ]
         )
     else:

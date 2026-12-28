@@ -9,6 +9,7 @@ from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.diffusion import apply_rotary_embedding
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_device_stream_capturing
 from sglang.srt.utils.custom_op import register_custom_op_from_extern
 
 logger = init_logger(__name__)
@@ -57,8 +58,10 @@ def rope_positions(
     one tensor per shape. Compile and graph capture build their own: a capture
     records the arange without running it, so it must not fill the cache.
     """
-    if torch.compiler.is_compiling() or (
-        device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    if (
+        torch.compiler.is_compiling()
+        or (device.type == "cuda" and torch.cuda.is_current_stream_capturing())
+        or is_device_stream_capturing(device)
     ):
         return _build_rope_positions(offset, seq_len, batch_size, device)
     return _shared_rope_positions(offset, seq_len, batch_size, device)
@@ -74,8 +77,9 @@ def _apply_rotary_emb(
     """
     Args:
         x: [num_tokens, num_heads, head_size] or [num_tokens, head_size]
-        cos: [num_tokens, head_size // 2]
-        sin: [num_tokens, head_size // 2]
+        cos: [num_tokens, head_size // 2], or [num_tokens, head_size] for
+            Neox style, whose two halves may differ
+        sin: same shape as cos
         is_neox_style: Whether to use the Neox-style or GPT-J-style rotary
             positional embeddings.
     """
@@ -85,8 +89,15 @@ def _apply_rotary_emb(
         cos = cos.unsqueeze(-2)
         sin = sin.unsqueeze(-2)
         x1, x2 = torch.chunk(x, 2, dim=-1)
-        o1 = (x1.float() * cos - x2.float() * sin).type_as(x)
-        o2 = (x2.float() * cos + x1.float() * sin).type_as(x)
+        if cos.shape[-1] == x.shape[-1]:
+            # Full-width table, halves may differ: x * cos + rotate_half(x) * sin.
+            cos1, cos2 = torch.chunk(cos, 2, dim=-1)
+            sin1, sin2 = torch.chunk(sin, 2, dim=-1)
+        else:
+            cos1 = cos2 = cos
+            sin1 = sin2 = sin
+        o1 = (x1.float() * cos1 - x2.float() * sin1).type_as(x)
+        o2 = (x2.float() * cos2 + x1.float() * sin2).type_as(x)
         return torch.cat((o1, o2), dim=-1)
     else:
         return apply_rotary_embedding(x, cos, sin, interleaved)
@@ -166,6 +177,8 @@ def apply_flashinfer_rope_qk_inplace(
         and k.is_cuda
         and cos_sin_cache.is_cuda
         and q_heads == k_heads
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and k.dtype == q.dtype
     )
 
     if not use_flashinfer:

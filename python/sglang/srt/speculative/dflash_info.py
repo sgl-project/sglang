@@ -9,11 +9,8 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind, WindowRead
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
-from sglang.srt.model_executor.forward_batch_info import (
-    CaptureHiddenMode,
-    ForwardBatch,
-    ForwardMode,
-)
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.utils import is_npu
 
@@ -60,7 +57,14 @@ class DFlashVerifyInput(SpecInput):
     iteration_ids: Optional[IterationIds] = None
     iteration_cols: Optional[Cols] = None
 
+    # The draft sees up to this many prefix tokens plus the full bidirectional
+    # block. Target verification still uses the full prefix.
+    draft_context_window_size: Optional[int] = None
+
     def __post_init__(self):
+        window = self.draft_context_window_size
+        if window is not None and (type(window) is not int or window <= 0):
+            raise ValueError("DSpark swa_window_size must be a positive integer")
         super().__init__(spec_input_type=SpecInputType.DFLASH_VERIFY)
         if self.num_tokens_per_req == -1:
             self.num_tokens_per_req = int(self.draft_token_num)
@@ -101,10 +105,20 @@ class DFlashVerifyInput(SpecInput):
         )
         if not batch.forward_mode.is_idle():
             # Rebuild mamba track indices (lazy: gather the positions planned
-            # by mamba_lazy_spec_prepare) and clear the stale extend-time mask
+            # by plan_verify_tracking) and clear the stale extend-time mask
             # before init_new snapshots them into the verify ForwardBatch.
             # Same hook eagle/ngram/dspark run before TARGET_VERIFY.
             prepare_mamba_track_for_verify(batch)
+            # Host upper bound of this batch's final KV lengths: bounds the
+            # backend's replay page-table copies in mirrorless mode without a
+            # D2H sync (mirrors eagle_utils.eagle_prepare_for_verify). Test
+            # batches may be bare namespaces without reqs; consumers fall back
+            # to full-width when the hint is absent.
+            reqs = getattr(batch, "reqs", None)
+            if reqs:
+                batch.max_seq_len_host = (
+                    max((req.seqlen for req in reqs), default=0) + self.draft_token_num
+                )
         verify_forward_batch = ForwardBatch.init_new(
             batch,
             target_worker.model_runner,
@@ -155,6 +169,19 @@ class DFlashVerifyInput(SpecInput):
         bs = req_pool_indices.numel()
 
         layout = self.ragged_verify_layout
+        kv_start_idx = None if window is None else window.start
+        context = self.draft_context_window_size
+        if context is not None:
+            if layout is not None or self.custom_mask is not None or window is not None:
+                raise ValueError(
+                    "DSpark draft SWA requires a uniform bidirectional block "
+                    "without a custom mask or external KV start offsets"
+                )
+            # Keep absolute positions and the target model's KV slots.
+            # Only the read span changes, including in CUDA graph replays.
+            kv_start_idx = (paged_kernel_lens - context).clamp_min(0)
+            paged_kernel_lens = paged_kernel_lens.clamp(max=context)
+            paged_kernel_lens_sum = min(paged_kernel_lens_sum, bs * context)
         if layout is not None and layout.bs != bs:
             # Graph replay pads the batch to the captured slots; match it.
             layout = layout.padded_to_bucket(padded_bs=bs)
@@ -196,7 +223,7 @@ class DFlashVerifyInput(SpecInput):
             seq_lens=paged_kernel_lens,
             indptr=cum_kv_seq_len,
             out=kv_indices,
-            kv_start_idx=None if window is None else window.start,
+            kv_start_idx=kv_start_idx,
             kind=kind,
         )
         mask = self.custom_mask

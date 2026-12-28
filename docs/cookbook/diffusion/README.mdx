@@ -14,7 +14,7 @@ memory, or quality.
 
 ## What every model page includes
 
-1. A compact capability tag row using the shared `DiffusionModelTags` component.
+1. A compact tag row generated from the page's frontmatter.
 2. A short introduction that states the model's capability range, strongest use case, and
    an important limitation or deployment tradeoff.
 3. Verified base launch recipes for the hardware actually tested.
@@ -22,8 +22,9 @@ memory, or quality.
 5. Optional attention, quantization, caching, compile, and offload recipes with explicit
    quality contracts and validation scope.
 
-Tags describe the model, not every runtime flag. Prefer `video + audio`, `multi-reference`,
-or `4–15 seconds` over generic labels such as `native`, `fast`, or `high quality`.
+Declare outputs in `modalities: [video, audio]` and supported request modes in
+`capabilities: [t2v, i2v]`. Add `use_cases: [video-generation]` where applicable.
+Reserve `highlights: ["720p", "4–15 seconds"]` for non-clickable details.
 
 ## Keep the command picker small
 
@@ -43,7 +44,7 @@ Document orthogonal controls as feature overlays instead:
 For memory placement, prefer the unified
 [`--component-residency`](/docs/sglang-diffusion/api/cli#component-residency)
 selector. Each component resolves to exactly one of `resident`,
-`component-offload`, or `layerwise-offload`. Existing options such as
+`component-offload`, `snapshot-offload`, or `layerwise-offload`. Existing options such as
 `--dit-cpu-offload`, `--text-encoder-cpu-offload`,
 `--image-encoder-cpu-offload`, and `--vae-cpu-offload` remain supported by all
 recipes that already use them.
@@ -54,19 +55,22 @@ Use the repo-local `cookbook-add-model` skill and its
 `templates/diffusion-page.mdx.tmpl` template. The full category contract lives in
 `.claude/skills/cookbook-add-model/references/diffusion-authoring.md`.
 
-Before opening a PR, run:
+Run `node docs/scripts/gen_cookbook_model_index.mjs` from the repository root to generate
+the tag row and directory index from the same frontmatter. It exits 1 when it updates
+files. Review and commit the generated changes. Before opening a PR, run:
 
 ```bash Command
+node docs/scripts/gen_cookbook_model_index.mjs --check
 node docs/scripts/check_cookbook_configs.mjs
 cd docs
 mint validate
 mint broken-links --check-anchors --check-redirects
 ```
 
-The static cookbook check requires every diffusion model page to use the shared tag widget,
-the standard introduction heading, 4–6 tags, and a substantive two-paragraph lead. Mintlify
-validation then catches MDX, navigation, and internal-link problems.
+The static checks validate the generated tags, command configuration, and introduction.
+Mintlify validation then catches MDX, navigation, and internal-link problems.
 
-For runtime concepts and platform support, see the
-[SGLang Diffusion documentation](/docs/sglang-diffusion/index) and
-[supported model catalog](/docs/sglang-diffusion/compatibility_matrix).
+The [Diffusion overview](/cookbook/diffusion/intro) uses the generated index.
+Keep checkpoint IDs and deployment limitations in the recipe, not in a separate
+model list. For runtime concepts and platform support, see the
+[SGLang Diffusion documentation](/docs/sglang-diffusion/index).

@@ -275,6 +275,8 @@ class MoriPackedKVSender:
                 dst_row_bytes,
                 layout.page_size,
                 1024,
+                ELEMS_PER_16B=16,
+                ALIGNED_16=False,
             )
         # MoRI's CPU submission must not observe unfinished GPU writes.
         stream.synchronize()

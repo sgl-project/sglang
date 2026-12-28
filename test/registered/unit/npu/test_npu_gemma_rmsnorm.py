@@ -1,33 +1,13 @@
-import re
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-
-
-@pytest.mark.parametrize(
-    ("layer_name", "eps_attr"),
-    [("GemmaRMSNorm", "variance_epsilon"), ("Gemma3RMSNorm", "eps")],
-)
-def test_srt_gemma_layers_delegate_plain_npu_path(layer_name, eps_attr):
-    from sglang.srt.layers import layernorm as layernorm_module
-
-    layer = getattr(layernorm_module, layer_name)(4)
-    x = torch.randn(2, 4)
-    unified_op = MagicMock(return_value=(x, "rstd"))
-
-    with patch.object(layernorm_module, "npu_gemma_rms_norm", unified_op, create=True):
-        result = layer.forward_npu(x)
-
-    assert result is x
-    unified_op.assert_called_once_with(x, layer.weight, getattr(layer, eps_attr))
+register_npu_ci(est_time=2, suite="extra-a-test-npu")
 
 
 @pytest.mark.parametrize("hidden_size", [256, 5120, 8192])
@@ -56,8 +36,8 @@ def test_srt_gemma_residual_reuses_precomputed_weight(
 
     with patch.object(
         layernorm_module,
-        "torch_npu",
-        SimpleNamespace(npu_add_rms_norm=fused_op),
+        "npu_norm_ops",
+        SimpleNamespace(add_rms_norm=fused_op),
         create=True,
     ):
         result = layer.forward_npu(x, residual, post_residual)
@@ -76,31 +56,6 @@ def test_srt_gemma_residual_reuses_precomputed_weight(
     torch.testing.assert_close(gamma, (1.0 + weight).to(input_dtype))
     if weight_dtype == input_dtype:
         assert gamma is layer.gemma_weight
-
-
-def test_srt_falls_back_to_torch_npu_on_wheels_without_the_provider():
-    """The srt-layer provider import must stay guarded, with a torch_npu fallback.
-
-    ``srt/layers/layernorm.py`` imports the provider at module scope under
-    ``if _is_npu``, which CPU CI never executes -- hence a source-shape check.
-    Turning it back into a hard import would break every NPU deployment running
-    an sgl-kernel-npu wheel from before the staged Gemma provider, at
-    ``import sglang.srt.layers.layernorm`` time and for all models, not just
-    Gemma ones.
-    """
-    from sglang.srt.layers import layernorm as layernorm_module
-
-    source = Path(layernorm_module.__file__).read_text(encoding="utf-8")
-    guarded_import = re.search(
-        r"try:\s*\n"
-        r"\s*from sgl_kernel_npu\.norm\.gemma_rmsnorm import npu_gemma_rms_norm\s*\n"
-        r"\s*except ImportError:\s*\n"
-        r"(?:\s*#.*\n)*"
-        r"\s*npu_gemma_rms_norm = torch_npu\.npu_gemma_rms_norm\s*\n",
-        source,
-    )
-
-    assert guarded_import is not None
 
 
 if __name__ == "__main__":

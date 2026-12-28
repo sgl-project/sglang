@@ -4,7 +4,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, get_jit_cuda_arch, load_jit
+from sglang.kernels.arch import current_arch
+from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.kda_kernels import _cuda_source
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -14,8 +15,7 @@ if TYPE_CHECKING:
 
 @cache_once
 def _jit_ltx2_qknorm_split_rope_module(round_intermediates: bool = False) -> Module:
-    arch = get_jit_cuda_arch()
-    sm90 = (arch.major, arch.minor) == (9, 0)
+    sm90 = current_arch().is_sm(9, 0)
     namespace = "ltx2_qknorm_split_rope_kda" if sm90 else "ltx2_qknorm_split_rope"
     return load_jit(
         "diffusion_ltx2_qknorm_split_rope",
@@ -51,8 +51,8 @@ def _fake_impl(
     head_dim: int,
     round_intermediates: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return torch.empty_like(q, dtype=torch.bfloat16), torch.empty_like(
-        k, dtype=torch.bfloat16
+    return torch.empty(q.shape, device=q.device, dtype=torch.bfloat16), torch.empty(
+        k.shape, device=k.device, dtype=torch.bfloat16
     )
 
 
@@ -75,8 +75,8 @@ def _ltx2_qknorm_split_rope_custom_op(
     head_dim: int,
     round_intermediates: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    q_out = torch.empty_like(q, dtype=torch.bfloat16)
-    k_out = torch.empty_like(k, dtype=torch.bfloat16)
+    q_out = torch.empty(q.shape, device=q.device, dtype=torch.bfloat16)
+    k_out = torch.empty(k.shape, device=k.device, dtype=torch.bfloat16)
     module = _jit_ltx2_qknorm_split_rope_module(round_intermediates)
     module.ltx2_qknorm_split_rope_pair(
         q_out,
@@ -104,6 +104,7 @@ def _supported_side(
     *,
     num_heads: int,
     head_dim: int,
+    allow_strided: bool = False,
 ) -> bool:
     return (
         x.is_cuda
@@ -118,7 +119,7 @@ def _supported_side(
         and x.ndim == 3
         and cos.ndim == 4
         and sin.ndim == 4
-        and x.is_contiguous()
+        and (x.stride(-1) == 1 if allow_strided else x.is_contiguous())
         and cos.shape == sin.shape
         and cos.shape[0] == x.shape[0]
         and cos.shape[1] == num_heads
@@ -135,7 +136,7 @@ def _supported_side(
 
 
 def _is_sm100_or_newer(x: torch.Tensor) -> bool:
-    if not x.is_cuda:
+    if not x.is_cuda or current_arch().cuda is None:
         return False
     try:
         return torch.cuda.get_device_capability(x.device)[0] >= 10
@@ -144,12 +145,7 @@ def _is_sm100_or_newer(x: torch.Tensor) -> bool:
 
 
 def _is_sm90(x: torch.Tensor) -> bool:
-    if not x.is_cuda or torch.version.hip is not None:
-        return False
-    try:
-        return torch.cuda.get_device_capability(x.device) == (9, 0)
-    except RuntimeError:
-        return False
+    return x.is_cuda and current_arch().is_sm(9, 0)
 
 
 def can_use_ltx2_qknorm_split_rope_cuda(
@@ -166,8 +162,9 @@ def can_use_ltx2_qknorm_split_rope_cuda(
     head_dim: int,
     allow_sm90: bool = False,
 ) -> bool:
+    sm100_plus = _is_sm100_or_newer(q)
     return (
-        (_is_sm100_or_newer(q) or (allow_sm90 and _is_sm90(q)))
+        (sm100_plus or (allow_sm90 and _is_sm90(q)))
         and _supported_side(
             q,
             q_cos,
@@ -175,6 +172,7 @@ def can_use_ltx2_qknorm_split_rope_cuda(
             q_weight,
             num_heads=num_heads,
             head_dim=head_dim,
+            allow_strided=True,
         )
         and _supported_side(
             k,
@@ -183,6 +181,7 @@ def can_use_ltx2_qknorm_split_rope_cuda(
             k_weight,
             num_heads=num_heads,
             head_dim=head_dim,
+            allow_strided=True,
         )
     )
 

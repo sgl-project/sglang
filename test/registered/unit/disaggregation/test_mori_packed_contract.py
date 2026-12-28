@@ -1,13 +1,9 @@
 """CPU tests of actual packing geometry, eligibility and optional peer frame."""
 
-import ast
-import dataclasses
-import importlib.util
-import json
 import struct
 import sys
 import unittest
-from pathlib import Path
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,17 +11,15 @@ import numpy as np
 
 from sglang.srt.disaggregation.packed_layout import describe_packable_storage
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mori_stub import mori_stub
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
-
-ROOT = Path(__file__).resolve().parents[4]
-PACKED_PATH = ROOT / "python/sglang/srt/disaggregation/mori/packed.py"
-CONN_PATH = ROOT / "python/sglang/srt/disaggregation/mori/conn.py"
-SPEC = importlib.util.spec_from_file_location("_mori_packed_contract", PACKED_PATH)
-packed = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = packed
-SPEC.loader.exec_module(packed)
+with mori_stub() or nullcontext():
+    from sglang.srt.disaggregation.mori import packed
+    from sglang.srt.disaggregation.mori.conn import MoriKVManager
+    from sglang.srt.disaggregation.mori.transport import MoriTransport
+    from sglang.srt.disaggregation.mori.wire import legacy
 
 
 def contract(heads, *, head_dim=64, page_size=1, dtype="torch.bfloat16"):
@@ -45,78 +39,13 @@ def contract(heads, *, head_dim=64, page_size=1, dtype="torch.bfloat16"):
     }
 
 
-def load_conn_objects():
-    tree = ast.parse(CONN_PATH.read_text())
-    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
-    method_names = (
-        "_try_send_packed",
-        "send_kvcache",
-        "_send_swa_dsa_state",
-        "_get_proven_gqa_transfer_layout",
-        "_try_send_direct_swa_slice",
-        "_build_tp_slice_transfer_plan",
-        "_submit_batch_transfer_plan",
-    )
-    methods = [
-        n
-        for n in classes["MoriKVManager"].body
-        if isinstance(n, ast.FunctionDef) and n.name in method_names
-    ]
-    future = ast.ImportFrom(
-        module="__future__", names=[ast.alias(name="annotations")], level=0
-    )
-    ns = {
-        "dataclasses": dataclasses,
-        "struct": struct,
-        "EngineDesc": SimpleNamespace(unpack=lambda b: SimpleNamespace(key="peer")),
-        "_unpack_mem_desc_list": lambda b: [],
-        "_unpack_mem_desc_lists": lambda b: [],
-        "unpack_int_lists": lambda b, fmt: [],
-        "msgspec": SimpleNamespace(msgpack=SimpleNamespace(decode=json.loads)),
-        "envs": SimpleNamespace(
-            SGLANG_MORI_KV_PACK_BUFFER_SIZE_MB=SimpleNamespace(get=lambda: 1),
-        ),
-        "GroupedIndexPlan": SimpleNamespace(from_groups=lambda *args: None),
-        "group_concurrent_contiguous": lambda *args: ([], []),
-        "KVPoll": SimpleNamespace(Failed=0, Success=4),
-        "np": np,
-    }
-    module = ast.Module(
-        body=[
-            future,
-            classes["KVArgsRegisterInfo"],
-            classes["TPSliceConfig"],
-            classes["BatchTransferPlan"],
-            *methods,
-        ],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), str(CONN_PATH), "exec"), ns)
-    return tuple(
-        ns[name]
-        for name in (
-            "KVArgsRegisterInfo",
-            "_try_send_packed",
-            "send_kvcache",
-            "_send_swa_dsa_state",
-            "_get_proven_gqa_transfer_layout",
-            "_try_send_direct_swa_slice",
-            "_build_tp_slice_transfer_plan",
-            "_submit_batch_transfer_plan",
-        )
-    )
-
-
-(
-    PeerInfo,
-    try_send,
-    send_full,
-    send_swa,
-    proven_layout,
-    direct_swa_slice,
-    build_slice_plan,
-    submit_plan,
-) = load_conn_objects()
+try_send = MoriKVManager._try_send_packed
+send_full = MoriKVManager.send_kvcache
+send_swa = MoriKVManager._send_swa_dsa_state
+proven_layout = MoriKVManager._get_proven_gqa_transfer_layout
+direct_swa_slice = MoriKVManager._try_send_direct_swa_slice
+build_slice_plan = MoriKVManager._build_tp_slice_transfer_plan
+submit_plan = MoriKVManager._submit_batch_transfer_plan
 
 
 class FakeTensor:
@@ -248,12 +177,15 @@ class TestMoriPackedContract(unittest.TestCase):
             b"",
             b"",
         ]
-        self.assertIsNone(PeerInfo.from_zmq(payload).pack_layout)
-        layout = contract(2)
-        self.assertEqual(
-            PeerInfo.from_zmq(payload + [json.dumps(layout).encode()]).pack_layout,
-            layout,
-        )
+        engine = SimpleNamespace(unpack=lambda b: SimpleNamespace(key="peer"))
+        with patch.object(legacy, "EngineDesc", engine):
+            self.assertIsNone(legacy.parse_register(payload).pack_layout)
+            info = legacy.parse_register(payload + [struct.pack("<Q", 32)])
+            self.assertIsNone(info.pack_layout)
+            info.pack_layout = contract(2)
+            decoded = legacy.parse_register(legacy.encode_register(info)[1:])
+            self.assertEqual(decoded.pack_layout, info.pack_layout)
+            self.assertEqual(decoded.dst_aux_item_lens, [32])
 
     def test_current_storage_api_proves_actual_owner_and_swa_regions(self):
         def component(ptr, layer):
@@ -321,8 +253,14 @@ class TestMoriPackedContract(unittest.TestCase):
 
     def manager(self):
         calls = []
-        sender = SimpleNamespace(send=lambda **kw: calls.append(kw) or ["status"])
+        remote = SimpleNamespace(
+            descs={k: k for k in ("k", "v", "dk", "dv", "swa-dk", "swa-dv")}
+        )
         manager = SimpleNamespace(
+            _peers={"peer": SimpleNamespace(remote=remote, keys=SimpleNamespace(kv=[]))},
+            transport=SimpleNamespace(
+                write_packed=lambda **kw: calls.append(kw) or ["status"]
+            ),
             _packing_enabled=True,
             enable_deferred_decode_kv_release=True,
             is_mla_backend=False,
@@ -338,9 +276,10 @@ class TestMoriPackedContract(unittest.TestCase):
                 state_types=[],
                 total_kv_head_num=16,
             ),
-            _packed_local=SimpleNamespace(sender=sender),
+            _packed_local=SimpleNamespace(sender=object()),
         )
         peer = SimpleNamespace(
+            engine_key="peer",
             pack_layout=contract(2),
             requires_dcp_relayout=False,
             dst_dcp_size=1,
@@ -444,7 +383,7 @@ class TestMoriPackedContract(unittest.TestCase):
         peer.dst_kv_mem_descs = ["dk", "dv"]
         peer.dst_kv_layer_ids = [0, 0]
         peer.dst_kv_item_len = 256
-        manager._get_mha_mem_desc_slices = lambda *args: (
+        manager._get_mha_kv_key_slices = lambda *args: (
             ["sk"],
             ["sv"],
             ["dk"],
@@ -452,12 +391,13 @@ class TestMoriPackedContract(unittest.TestCase):
             1,
         )
         manager._try_send_packed = lambda *args: ["packed"]
-        self.assertEqual(send_full(manager, peer, [1], [2]), ["packed"])
+        pages = (np.array([1]), np.array([2]))
+        self.assertEqual(send_full(manager, peer, *pages), ["packed"])
         manager._packing_enabled = False
         manager._build_tp_slice_config = lambda *args: None
         manager._build_tp_slice_transfer_plan = lambda *args: "slice"
-        manager._submit_batch_transfer_plan = lambda *args: ["direct"]
-        self.assertEqual(send_full(manager, peer, [1], [2]), ["direct", "direct"])
+        manager._submit_batch_transfer_plan = lambda **kw: ["direct"]
+        self.assertEqual(send_full(manager, peer, *pages), ["direct", "direct"])
 
     def test_swa_transfer_calls_packer_but_legacy_peer_still_rejects(self):
         manager, peer, calls = self.manager()
@@ -501,6 +441,9 @@ class TestMoriPackedContract(unittest.TestCase):
         class Engine:
             uid = 0
 
+            def get_engine_desc(self):
+                return None
+
             def allocate_transfer_uid(self):
                 self.uid += 1
                 return self.uid
@@ -518,7 +461,8 @@ class TestMoriPackedContract(unittest.TestCase):
                         destination[dst][b : b + n] = source[src][a : a + n]
                 return [f"status-{uids[0]}"]
 
-        manager.engine = Engine()
+        manager.transport = MoriTransport(engine=Engine())
+        manager.transport._registrations.update(sk="sk", sv="sv")
         manager._record_submitted_statuses = recorded.extend
         manager._submit_batch_transfer_plan = lambda *args: submit_plan(manager, *args)
         args = (
@@ -540,7 +484,7 @@ class TestMoriPackedContract(unittest.TestCase):
             self.swa_direct_manager()
         )
         result = send_swa(manager, *args)
-        self.assertEqual(result, ["status-1", "status-2"])
+        self.assertEqual([h.transfer_status for h in result], ["status-1", "status-2"])
         self.assertEqual(recorded, result)
         self.assertEqual(len(submitted), 2)
         self.assertEqual(submitted[0][1], [[7424, 7936, 1280, 1792]])

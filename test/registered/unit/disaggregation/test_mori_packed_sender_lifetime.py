@@ -12,6 +12,8 @@ from pathlib import Path
 from types import MethodType
 from unittest.mock import patch
 
+import numpy as np
+
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -55,6 +57,9 @@ class FakeEngine:
         self.submissions, self.deregistered = [], []
         self.uid = 0
         self.registered = object()
+
+    def get_engine_desc(self):
+        return None
 
     def register_memory(self, *args):
         return self.registered
@@ -265,7 +270,7 @@ class TestMoriPackedSenderLifetime(unittest.TestCase):
         self.assertEqual(engine.deregistered, [engine.registered])
 
     def test_manager_full_and_swa_entrypoints_reach_actual_sender(self):
-        # Reuse the AST-loaded real manager methods and geometry fixture, but
+        # Reuse the real manager methods and geometry fixture, but
         # replace its leaf send stub with the actual registered sender class.
         path = Path(__file__).with_name("test_mori_packed_contract.py")
         spec = importlib.util.spec_from_file_location(
@@ -277,6 +282,7 @@ class TestMoriPackedSenderLifetime(unittest.TestCase):
         fixture = contract.TestMoriPackedContract()
         manager, peer, _ = fixture.manager()
         sender, engine = self.build(capacity=32768)
+        manager.transport = contract.MoriTransport(engine=engine)
         manager._packed_local.sender = sender
         manager._try_send_packed = MethodType(contract.try_send, manager)
         manager.kv_args.kv_item_lens = [512, 512]
@@ -285,7 +291,7 @@ class TestMoriPackedSenderLifetime(unittest.TestCase):
         peer.dst_kv_mem_descs = ["dk", "dv"]
         peer.dst_kv_layer_ids = [0, 0]
         peer.dst_kv_item_len = 256
-        manager._get_mha_mem_desc_slices = lambda *args: (
+        manager._get_mha_kv_key_slices = lambda *args: (
             ["sk"],
             ["sv"],
             ["dk"],
@@ -293,7 +299,7 @@ class TestMoriPackedSenderLifetime(unittest.TestCase):
             1,
         )
         with patch.dict(sys.modules, {"sglang.srt.disaggregation.mori.packed": packed}):
-            full = contract.send_full(manager, peer, [7, 1], [2, 9])
+            full = contract.send_full(manager, peer, np.array([7, 1]), np.array([2, 9]))
             self.assertEqual(len(full), 2)
             self.assertEqual(self.gathers, [((1000, 2000), (7, 1))])
             self.assertEqual(engine.submissions[0][2], ["dk"])
@@ -321,7 +327,7 @@ class TestMoriPackedSenderLifetime(unittest.TestCase):
         self.assertEqual(self.gathers[-1], ((3000, 4000), (1, 3)))
         self.assertEqual(engine.submissions[2][2], ["swa-dk"])
         self.assertEqual(engine.submissions[2][3], [[16384, 24576]])
-        self.assertEqual(self.recorded, full + swa)
+        self.assertEqual(self.recorded, [h.transfer_status for h in full + swa])
         self.assertTrue(sender.close())
 
 

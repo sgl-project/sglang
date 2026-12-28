@@ -7,9 +7,12 @@ creating a dependency back to ``overrides.py``.
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import msgspec
+import torch
+
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils.common import is_mps, is_no_spec_infer_or_topk_one
+from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
+from sglang.srt.utils.device import is_mps
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +21,7 @@ logger = logging.getLogger(__name__)
 MODEL_OVERRIDES: Dict[str, Dict[str, Any]] = {
     # These models require bfloat16 regardless of the requested dtype.
     "MistralLarge3ForCausalLM": {"dtype": "bfloat16"},
+    "MistralLarge4ForCausalLM": {"dtype": "bfloat16"},
     "PixtralForConditionalGeneration": {"dtype": "bfloat16"},
 }
 
@@ -56,6 +60,22 @@ def register_model_override_predicate(predicate: Callable[[str], bool]):
         return fn
 
     return decorator
+
+
+# --moe-a2a-backend values DSpark with DP attention is validated on, per
+# architecture that differs from the default.
+DSPARK_DP_A2A_BACKENDS_DEFAULT: Tuple[str, ...] = ("none", "megamoe", "mori")
+_DSPARK_DP_A2A_BACKENDS: Dict[str, Tuple[str, ...]] = {}
+
+
+def register_dspark_dp_a2a_backends(
+    architecture: str, backends: Tuple[str, ...]
+) -> None:
+    _DSPARK_DP_A2A_BACKENDS[architecture] = backends
+
+
+def dspark_dp_a2a_backends(architecture: str) -> Tuple[str, ...]:
+    return _DSPARK_DP_A2A_BACKENDS.get(architecture, DSPARK_DP_A2A_BACKENDS_DEFAULT)
 
 
 def _invoke_provider(
@@ -230,25 +250,15 @@ def ep_joiner_of(cfg: Any) -> bool:
     return cfg.ep_join_mode in ("scale", "recover")
 
 
-def context_parallel_attn_dp_size(cfg: Any, layout: str) -> int:
-    """The attention-DP width a DeepSeek context-parallel layout runs.
-
-    These layouts run data-parallel groups as attention DP, so `--dp-size N`
-    alone still means N attention-DP groups there. That reading is deprecated.
-    """
-    assert not (cfg.attn_dp_size > 1 and cfg.dp_size > 1), (
-        f"--dp-size {cfg.dp_size} with --attn-dp-size {cfg.attn_dp_size}: "
-        "data-parallel replicas combined with attention data parallelism "
-        "are not supported."
-    )
+def reject_dp_size_under_context_parallel(cfg: Any, layout: str) -> None:
+    """Reject `--dp-size > 1` under a DeepSeek context-parallel layout;
+    attention DP there is `--attn-dp-size`."""
     if cfg.dp_size > 1:
-        # TODO: reject `--dp-size > 1` here after 2026-12-31.
-        logger.warning(
-            f"--dp-size {cfg.dp_size} under {layout} runs {cfg.dp_size} attention "
-            "data-parallel groups. This is deprecated and will be rejected after "
-            f"2026-12-31; use --attn-dp-size {cfg.dp_size} instead."
+        raise ValueError(
+            f"--dp-size {cfg.dp_size} as attention data parallelism under "
+            f"{layout} was removed in SGLang 1.0; use --attn-dp-size "
+            f"{cfg.dp_size}."
         )
-    return cfg.attn_dp_size * cfg.dp_size
 
 
 def ep_scale_joiner_of(cfg: Any) -> bool:
@@ -256,16 +266,68 @@ def ep_scale_joiner_of(cfg: Any) -> bool:
     return cfg.ep_join_mode == "scale"
 
 
+def ep_offset_joiner_of(cfg: Any) -> bool:
+    """Joiner taking a specific global rank: scale, or recover into a retired slot."""
+    return cfg.ep_join_mode == "scale" or (
+        cfg.ep_join_mode == "recover" and cfg.ep_join_rank_offset > 0
+    )
+
+
 def startup_weight_load_overlap_of(cfg: Any) -> bool:
     """Whether weight loading overlaps startup."""
     return cfg.startup_weight_load_mode == "overlap"
 
 
+def launches_before_result_of(cfg: Any) -> bool:
+    """`launches_before_result`: the overlap loop only (the scheduler picks the
+    PP loop first). MLX's overlap loop also launches before the result, but no
+    reader handles it, so the fact stays False there."""
+    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+
+    return cfg.pp_size == 1 and not cfg.disable_overlap_schedule and not use_mlx()
+
+
+def runs_ahead_of_forwards_of(cfg: Any) -> bool:
+    """`runs_ahead_of_forwards`: the torch overlap and PP loops. MLX's overlap
+    loop is not covered, as for `launches_before_result`."""
+    return cfg.pp_size > 1 or launches_before_result_of(cfg)
+
+
+def decode_state_free_radix_of(cfg: Any) -> bool:
+    """Whether a PD decode radix tree keeps FULL KV only; hybrid-SSM models only."""
+    from sglang.srt.environ import envs
+
+    # Partial configs (e.g. golden tests) carry no PD fields.
+    if not (
+        getattr(cfg, "disaggregation_mode", None) == "decode"
+        and bool(cfg.disaggregation_decode_enable_radix_cache)
+        and cfg.disable_radix_cache is False
+    ):
+        return False
+    forced = envs.SGLANG_DECODE_STATE_FREE_RADIX.get()
+    return cfg.decode_state_free_radix_default if forced is None else forced
+
+
 def mamba_extra_buffer_of(cfg: Any) -> bool:
     """Return whether the resolved Mamba cache strategy requires an extra buffer."""
+    if decode_state_free_radix_of(cfg):
+        return False
     return cfg.disable_radix_cache is False and cfg.mamba_radix_cache_strategy in (
         "extra_buffer",
         "extra_buffer_lazy",
+    )
+
+
+def mamba_decode_tracking_of(cfg: Any) -> bool:
+    if cfg.disable_mamba_decode_tracking:
+        if cfg.speculative_algorithm is not None:
+            raise ValueError(
+                "Disabling Mamba decode tracking does not support speculative decoding"
+            )
+        return False
+    return mamba_extra_buffer_of(cfg) and not (
+        cfg.hybrid_cache_checkpoints_level == 2
+        and cfg.hybrid_cache_checkpoint_policy == "prefill"
     )
 
 
@@ -278,15 +340,439 @@ def _forces_eagle_topk_one(speculative_algorithm: str) -> bool:
     return str(speculative_algorithm).upper() == SpeculativeAlgorithm.DFLASH.name
 
 
+# Head dims (qk == vo) that trtllm-gen ships paged-KV kernels for on SM100/SM103,
+# in both phases. Context also has 80; decode does not. flashinfer-ai/flashinfer#9900.
+_TRTLLM_GEN_MHA_HEAD_DIMS = (64, 128, 256, 512)
+
+
+def _attn_head_dim_pairs(model_config) -> tuple:
+    return (
+        (model_config.head_dim, model_config.v_head_dim),
+        (model_config.swa_head_dim, model_config.swa_v_head_dim),
+    )
+
+
+def trtllm_gen_mha_serves_head_dims(model_config) -> bool:
+    """Whether trtllm-gen has SM100 paged MHA kernels for the model's head dims.
+
+    A missing kernel only surfaces at CUDA-graph capture or the first request
+    ("Missing TRTLLM-GEN kernel"), and FlashInfer exposes no query for it.
+    """
+    return all(
+        qk == vo and qk in _TRTLLM_GEN_MHA_HEAD_DIMS
+        for qk, vo in _attn_head_dim_pairs(model_config)
+    )
+
+
+def fa4_sm100_serves_head_dims(model_config) -> bool:
+    """Mirrors the SM100 rule in flash_attn/cute/interface.py:_validate_head_dims
+    for 16-bit K/V: 8..128 in steps of 8, or the (192, 128) and (256, 256) kernels.
+    """
+    return all(
+        (8 <= qk <= 128 and 8 <= vo <= 128 and qk % 8 == 0 and vo % 8 == 0)
+        or (qk, vo) in ((192, 128), (256, 256))
+        for qk, vo in _attn_head_dim_pairs(model_config)
+    )
+
+
+def _sm100_mha_backend(model_config) -> str:
+    # trtllm_mha requires equal K/V row widths; fa4 carries v_head_dim through.
+    if model_config.has_asymmetric_kv:
+        return "fa4"
+    if trtllm_gen_mha_serves_head_dims(model_config):
+        return "trtllm_mha"
+    backend = "fa4" if fa4_sm100_serves_head_dims(model_config) else "triton"
+    missing = sorted(
+        {
+            (qk, vo)
+            for qk, vo in _attn_head_dim_pairs(model_config)
+            if not (qk == vo and qk in _TRTLLM_GEN_MHA_HEAD_DIMS)
+        }
+    )
+    logger.info(
+        "trtllm-gen has no SM100 MHA kernels for (head_dim, v_head_dim) %s; using %s.",
+        ", ".join(map(str, missing)),
+        backend,
+    )
+    return backend
+
+
+def flashinfer_fa2_serves_head_dims(model_config) -> bool:
+    """Whether FlashInfer's FA2 prefill handles every (qk, vo) head-dim pair.
+
+    FA2 needs both dims to be multiples of 64, and a vo dim above 256 to be a
+    multiple of 256. Other dims read out of bounds or return wrong results, and
+    FlashInfer 0.7.5 rejects them in plan() (flashinfer-ai/flashinfer#4312).
+    """
+    return all(
+        qk % 64 == 0 and vo % 64 == 0 and (vo <= 256 or vo % 256 == 0)
+        for qk, vo in _attn_head_dim_pairs(model_config)
+    )
+
+
+class _IntelXpuMhaLimits(msgspec.Struct, frozen=True):
+    paged_head_sizes: frozenset
+    # page_size 1 gathers the KV cache into the no-page kernels.
+    nopage_head_sizes: frozenset
+    dtypes: frozenset
+    soft_cap_head_sizes: frozenset
+    alibi_head_sizes: frozenset
+    paged_bidirectional_blocks: bool
+
+
+# Keyed by get_xpu_arch. Read off src/FMHA{Prefill,Decode}Xe{20,35}.cmake and the
+# checks in flash_attentionXe{20,35}.cpp, which agree in v0.6.0, v0.7.0 and v0.8.0.
+_INTEL_XPU_MHA_LIMITS = {
+    "xe2": _IntelXpuMhaLimits(
+        paged_head_sizes=frozenset({64, 80, 96, 128, 192, 256, 512}),
+        nopage_head_sizes=frozenset({64, 72, 80, 96, 128, 192, 256, 512}),
+        # "mha_fwd only supports Half and BFloat16".
+        dtypes=frozenset({torch.float16, torch.bfloat16}),
+        # "logit soft-cap is only compiled for head_dim 128 and 256".
+        soft_cap_head_sizes=frozenset({128, 256}),
+        # alibi_slopes is "Supported for paged KV attention with head dimension 128".
+        alibi_head_sizes=frozenset({128}),
+        paged_bidirectional_blocks=True,
+    ),
+    # flash_attentionXe35 rejects fp16 q, softcap, ALiBi and bidirectional blocks.
+    "xe3p": _IntelXpuMhaLimits(
+        paged_head_sizes=frozenset({64, 128, 256}),
+        nopage_head_sizes=frozenset({64, 72, 96, 128}),
+        dtypes=frozenset({torch.bfloat16}),
+        soft_cap_head_sizes=frozenset(),
+        alibi_head_sizes=frozenset(),
+        paged_bidirectional_blocks=False,
+    ),
+}
+# Xe2's decode dispatch is built for q_group_size up to 16; Xe3P is held to it too.
+_INTEL_XPU_MAX_Q_GROUP_SIZE = 16
+# Both flash_attention sources reject sinks at any other head size.
+_INTEL_XPU_SINK_HEAD_SIZE = 64
+# _intel_xpu_page_constraint rewrites any other MHA page size, None included, to 128.
+_INTEL_XPU_MHA_PAGE_SIZES = (1, 64, 128)
+_INTEL_XPU_FALLBACK_PAGE_SIZE = 128
+
+# grok.py caps attention logits at 30.0 when attn_logit_softcapping is absent;
+# gemma2.py and flashattention_backend's has_softcap read an absent key as no
+# cap, so the architecture decides what absence means.
+_SOFT_CAP_WITHOUT_CONFIG_ARCHS = frozenset(
+    {"Grok1ForCausalLM", "Grok1ModelForCausalLM"}
+)
+
+# gemma3_mm.py and gemma4_mm.py both hand the XPU backend per-token image-block
+# ids from prepare_attn_masks, but _gemma4_overrides declares triton for every
+# Gemma 4 arch before this pass runs, so only Gemma 3 reaches the check.
+_BIDIRECTIONAL_IMAGE_BLOCK_ARCHS = frozenset({"Gemma3ForConditionalGeneration"})
+
+
+def _standalone_hf_quant_config(model_config) -> dict:
+    """The checkpoint's hf_quant_config.json, which ModelConfig reads but drops.
+
+    ModelConfig._parse_quant_hf_config already downloaded this file to the HF
+    cache (or read it in place), then kept only the quant method, so
+    hf_quant_config stays empty for checkpoints that declare quantization
+    nowhere else. get_quant_config reads the same file at load time, where its
+    kv_cache_quant_algo does reach configure_kv_cache_dtype. Only the local or
+    cached copy is read, so this pass never downloads.
+    """
+    import json
+    import os
+
+    path = model_config.model_path
+    # Local-vs-repo split as _parse_quant_hf_config makes it: a local path that is
+    # a file, such as a .gguf checkpoint, must not reach try_to_load_from_cache,
+    # whose repo-id check raises HFValidationError. The join below then names a
+    # path under a file, which open reports as the OSError this already handles.
+    if os.path.exists(path):
+        candidate = os.path.join(path, "hf_quant_config.json")
+    else:
+        from huggingface_hub import try_to_load_from_cache
+
+        candidate = try_to_load_from_cache(
+            path, "hf_quant_config.json", revision=model_config.revision
+        )
+        # A miss is None, a known-absent file a sentinel object.
+        if not isinstance(candidate, str):
+            return {}
+    try:
+        with open(candidate) as f:
+            loaded = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _in_config_quant_metadata(model_config) -> dict:
+    """The quant config the weight loader resolves out of the HF config.
+
+    ModelConfig.hf_quant_config carries only hf_config.quantization_config, but
+    get_quant_config goes through resolve_checkpoint_quant_spec, which also reads
+    text_config.quantization_config and compressed-tensors' compression_config.
+    A kv_cache_scheme declared in either of those still reaches
+    configure_kv_cache_dtype, so this pass has to read the same three sources.
+    """
+    from sglang.srt.model_loader.checkpoint_quantization import (
+        resolve_checkpoint_quant_spec,
+    )
+
+    spec = resolve_checkpoint_quant_spec(model_config.hf_config)
+    return {} if spec is None else spec.config
+
+
+def _checkpoint_requests_fp8_kv_cache(model_config) -> bool:
+    """Whether the checkpoint makes --kv-cache-dtype auto resolve to an fp8 pool.
+
+    configure_kv_cache_dtype reads kv_cache_quant_algo off the quant config;
+    compressed-tensors derives that "FP8" from a kv_cache_scheme instead, so any
+    scheme counts here rather than restating the five clauses of
+    CompressedTensorsKVCacheMethod.is_supported_scheme.
+    """
+    from sglang.srt.configs.model_config import unwrap_modelopt_quantization_config
+
+    for raw in (
+        _in_config_quant_metadata(model_config),
+        _standalone_hf_quant_config(model_config),
+    ):
+        quant_config = unwrap_modelopt_quantization_config(raw or {})
+        algo = quant_config.get("kv_cache_quant_algo")
+        if isinstance(algo, str) and algo.upper() == "FP8":
+            return True
+        if isinstance(quant_config.get("kv_cache_scheme"), dict):
+            return True
+    return False
+
+
+def _intel_xpu_kv_cache_is_unquantized(cfg: Any, model_config) -> bool:
+    """Whether the KV pool lands in the compute dtype, which intel_xpu requires.
+
+    forward_extend hardcodes k_descale/v_descale to None and passes q uncast, so
+    the kernel's quantized-KV branch is unreachable from prefill and raises on an
+    fp8 pool. Mirrors configure_kv_cache_dtype: "auto" keeps the model dtype, and
+    an explicit bf16 pool needs a bf16 model to stay a no-op cast. A checkpoint
+    that calibrated fp8 KV scales is refused either way, since its quant method
+    still populates layer.k_scale.
+    """
+    import torch
+
+    if _checkpoint_requests_fp8_kv_cache(model_config):
+        return False
+    if cfg.kv_cache_dtype == "auto":
+        return True
+    return (
+        cfg.kv_cache_dtype in ("bf16", "bfloat16")
+        and model_config.dtype == torch.bfloat16
+    )
+
+
+def _intel_xpu_graphs_fully_disabled(cfg: Any) -> bool:
+    """Whether no phase captures graphs, which page_size 1 on intel_xpu requires.
+
+    Mirrors cuda_graph_fully_disabled, which reads the published exec context and
+    so is unavailable at resolution time. handle_cuda_graph_config and
+    handle_xpu_backends both settle the phase backends before this pass.
+    """
+    from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+
+    graph_config = cfg.cuda_graph_config
+    # Before handle_cuda_graph_config the phases are unknown; assume capture.
+    if not isinstance(graph_config, CudaGraphConfig):
+        return False
+    return (
+        graph_config.decode.backend == Backend.DISABLED
+        and graph_config.prefill.backend == Backend.DISABLED
+    )
+
+
+def _needs_xai_temperature_scaling(model_config) -> bool:
+    """Whether attention needs Grok's xai temperature scaling.
+
+    The triton kernels take xai_temperature_len and rescale the query; the XPU
+    kernels have no such parameter, so the scaling would be dropped silently and
+    the logits come out wrong rather than failing.
+    """
+    # Only Grok checkpoints declare this key; read as grok.py reads it.
+    length = getattr(model_config.hf_config, "attn_temperature_len", -1)
+    return isinstance(length, (int, float)) and length > 0
+
+
+def _needs_logit_soft_cap(model_config) -> bool:
+    """Whether attention will hand the kernel a nonzero logit soft-cap.
+
+    Mirrors flashattention_backend's has_softcap, plus the two archs that cap
+    without being told to. A zero or absent cap leaves the kernel's soft-cap
+    path unused, so those configs are not restricted.
+    """
+    cap = getattr(model_config.hf_text_config, "attn_logit_softcapping", None)
+    if cap is None:
+        architecture = (model_config.hf_config.architectures or [None])[0]
+        return architecture in _SOFT_CAP_WITHOUT_CONFIG_ARCHS
+    return isinstance(cap, (int, float)) and cap > 0.0
+
+
+def _needs_bidirectional_image_blocks(model_config) -> bool:
+    """Whether image prefill will hand the backend a bidirectional-block mask.
+
+    prepare_attn_masks only sets bidirectional_block_ids on an EXTEND batch
+    carrying images, and only for the archs that implement it, so a text-only
+    checkpoint or a Gemma 3 served without --enable-multimodal never does.
+    Whether the mask covers the sliding layers alone is decided per forward and
+    does not change that the kernel receives it.
+    """
+    architecture = (model_config.hf_config.architectures or [None])[0]
+    return (
+        model_config.is_multimodal and architecture in _BIDIRECTIONAL_IMAGE_BLOCK_ARCHS
+    )
+
+
+def _intel_xpu_page_major_kv_layout(cfg: Any) -> bool:
+    """Whether the KV pool will be page-major, which no XPU kernel reads.
+
+    handle_page_major_kv_layout gates on enable_page_major_kv_layout and derives
+    it from enable_unified_memory, but that hook runs long after this pass, so
+    the implication is applied here too. Its MHA allow-list is triton, fa3, fa4,
+    flashinfer and trtllm_mha; intel_xpu would trip the assert at startup.
+    """
+    return bool(cfg.enable_page_major_kv_layout or cfg.enable_unified_memory)
+
+
+def _intel_xpu_max_gqa_group(cfg: Any, model_config) -> Optional[int]:
+    """The widest GQA group any attention layer gives the decode dispatch.
+
+    Attention shards over the TP group left after attention DP and CP. Full
+    layers take their Q-head count from get_max_num_attention_heads, which
+    covers num_attention_heads_per_layer; a hybrid-SWA checkpoint can give its
+    sliding layers their own K/V and Q head counts, and those layers reach the
+    same dispatch. None means the head metadata was unreadable.
+    """
+    attn_tp_size = derive_attn_tp_size(
+        tp_size=cfg.tp_size,
+        attn_cp_size=cfg.attn_cp_size,
+        attn_dp_size=cfg.attn_dp_size,
+    )
+    full_q_heads = model_config.get_max_num_attention_heads()
+    # Optional on hf_text_config; same fallback gemma4_causal.py reads it with.
+    # get_swa_num_kv_heads already falls back to the full-attention KV count, so
+    # a model without sliding layers just repeats the full pair.
+    swa_q_heads = (
+        getattr(model_config.hf_text_config, "swa_num_attention_heads", None)
+        or full_q_heads
+    )
+    groups = []
+    for q_heads, kv_heads in (
+        (full_q_heads, model_config.get_num_kv_heads(attn_tp_size)),
+        (swa_q_heads, model_config.get_swa_num_kv_heads(attn_tp_size)),
+    ):
+        if not isinstance(q_heads, int) or not isinstance(kv_heads, int):
+            return None
+        if q_heads < 1 or kv_heads < 1:
+            return None
+        groups.append(max(1, q_heads // attn_tp_size) // kv_heads)
+    return max(groups)
+
+
+def _intel_xpu_chunk_fits_page(cfg: Any) -> bool:
+    # check_server_args asserts this divisibility on the per-rank chunk that
+    # handle_data_parallelism derives after this pass.
+    chunk = cfg.chunked_prefill_size
+    if chunk is None or chunk <= 0 or cfg.disaggregation_mode == "decode":
+        return True
+    page_size = cfg.page_size or _INTEL_XPU_FALLBACK_PAGE_SIZE
+    return (chunk // cfg.attn_dp_size) % page_size == 0
+
+
+def intel_xpu_mha_limits() -> Optional[_IntelXpuMhaLimits]:
+    """The MHA kernel limits of this XPU's architecture; None for an unlisted one."""
+    return _INTEL_XPU_MHA_LIMITS.get(get_platform().xpu_arch)
+
+
+def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
+    """Whether the intel_xpu MHA kernels serve this model and KV-cache config.
+
+    Each clause is a kernel limit that an unguarded default would hit at startup
+    or the first forward, or would silently compute the wrong thing (asymmetric
+    K/V, xai temperature scaling), so the default stays on triton instead. An
+    explicit --attention-backend intel_xpu is not routed through here and still
+    reaches the kernel.
+    """
+    limits = intel_xpu_mha_limits()
+    if limits is None:
+        return False
+    if model_config.dtype not in limits.dtypes:
+        return False
+    if not _intel_xpu_kv_cache_is_unquantized(cfg, model_config):
+        return False
+    # SplitDecodeKernelRunner::initialize sizes V/O from params.d instead of
+    # params.dv, writing out of bounds when the two differ.
+    if model_config.has_asymmetric_kv:
+        return False
+    head_dims = {qk for qk, _vo in _attn_head_dim_pairs(model_config)}
+    if not head_dims.issubset(limits.paged_head_sizes):
+        return False
+    if cfg.page_size == 1 and not head_dims.issubset(limits.nopage_head_sizes):
+        return False
+    # Any other head size raises inside torch.ops.sgl_kernel.fwd on the first forward.
+    if _needs_logit_soft_cap(model_config) and not head_dims.issubset(
+        limits.soft_cap_head_sizes
+    ):
+        return False
+    if model_config.has_attention_sinks and head_dims != {_INTEL_XPU_SINK_HEAD_SIZE}:
+        return False
+    # page_size 1 routes through mha_fwd_nopage, which takes no sink pointer.
+    if model_config.has_attention_sinks and cfg.page_size == 1:
+        return False
+    # ModelConfig sets use_alibi for Baichuan only, hence the getattr.
+    # page_size 1 raises "alibi_slopes requires page_size > 1" in sgl_kernel.
+    if getattr(model_config, "use_alibi", False) and (
+        not head_dims.issubset(limits.alibi_head_sizes) or cfg.page_size == 1
+    ):
+        return False
+    # The same no-page path carries no block mask either: "bidirectional_block_ids
+    # (bidirectional-block mask) requires page_size > 1". Xe2's paged sizes keep it.
+    if _needs_bidirectional_image_blocks(model_config) and (
+        cfg.page_size == 1 or not limits.paged_bidirectional_blocks
+    ):
+        return False
+    if _needs_xai_temperature_scaling(model_config):
+        return False
+    if _intel_xpu_page_major_kv_layout(cfg):
+        return False
+    # An explicit page size the kernels lack would be rewritten to 128.
+    if cfg.page_size is not None and cfg.page_size not in _INTEL_XPU_MHA_PAGE_SIZES:
+        return False
+    if not _intel_xpu_chunk_fits_page(cfg):
+        return False
+    gqa_group = _intel_xpu_max_gqa_group(cfg, model_config)
+    if gqa_group is None or gqa_group > _INTEL_XPU_MAX_Q_GROUP_SIZE:
+        return False
+    # sgl_kernel serves MHA page_size 1 by compacting the page table and reading
+    # seqlens.max().item(), neither of which a graph records; page_size None
+    # resolves to 128 later and pages normally.
+    if cfg.page_size == 1 and not _intel_xpu_graphs_fully_disabled(cfg):
+        return False
+    # The hybrid-Mamba strategy resolves before this pass; its no_buffer arm
+    # makes _intel_xpu_page_constraint force page_size 1, which the XPU graph
+    # path rejects. extra_buffer pages normally and stays eligible.
+    if (
+        cfg.page_size is None
+        and cfg.uses_mamba_radix_cache
+        and cfg.mamba_radix_cache_strategy == "no_buffer"
+    ):
+        return False
+    return True
+
+
 def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_config):
     """
     Auto select the fastest attention backend.
 
     1. Models with MHA Architecture (e.g: Llama, QWen)
         1.1 We will turn on FA3 on hopper unless user use spec decode with topk > 1 or page_size > 1.
-        1.2 Use trtllm_mha for SM100/SM103 (Blackwell B200/GB200/B300) excluding spec with topk > 1.
+        1.2 Use trtllm_mha for SM100/SM103 (Blackwell B200/GB200/B300) excluding spec with topk > 1,
+           when trtllm-gen ships kernels for the model's head dims. Otherwise use fa4 if it
+           supports them (and for asymmetric K/V), else triton.
            Note: trtllm_mha does not support SM120, which will fall back to flashinfer.
-        1.3 In other cases, we will use flashinfer if available, otherwise use triton.
+        1.3 In other cases, we will use flashinfer if available and its FA2 prefill
+            handles the model's head dims, otherwise use triton.
     2. Models with MLA Architecture and using FA3
         2.1 We will use FA3 backend on hopper.
         2.2 We will use Flashinfer backend on blackwell.
@@ -295,6 +781,9 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
     cfg = resolving_view(server_args)
     # OOT platforms provide their own default attention backend.
     if current_platform.is_out_of_tree():
+        return current_platform.get_default_attention_backend()
+
+    if get_platform().is_mlu:
         return current_platform.get_default_attention_backend()
 
     # Whisper requires flashinfer for cross-attention CUDA graph support.
@@ -322,19 +811,33 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
                 or _forces_eagle_topk_one(cfg.speculative_algorithm)
             )
         ):
-            # trtllm_mha requires equal K/V row widths; fa4 carries
-            # v_head_dim through.
-            if model_config.has_asymmetric_kv:
-                return "fa4"
-            return "trtllm_mha"
+            return _sm100_mha_backend(model_config)
         elif get_platform().is_hip:
             return "aiter"
+        elif (
+            get_platform().is_xpu
+            and cfg.speculative_algorithm is None
+            and intel_xpu_serves_model(cfg, model_config)
+        ):
+            # Spec decode keeps triton: intel_xpu moves page_size to 128, which
+            # eagle topk > 1 rejects, and topk is only resolved after this pass.
+            return "intel_xpu"
         elif is_mps():
             return "torch_native"
         else:
             # FlashInfer does not support attention sinks.
             if get_platform().has_flashinfer and not model_config.has_attention_sinks:
-                return "flashinfer"
+                if flashinfer_fa2_serves_head_dims(model_config):
+                    return "flashinfer"
+                logger.info(
+                    "FlashInfer FA2 prefill does not support head_dim=%s "
+                    "(v_head_dim=%s, swa_head_dim=%s, swa_v_head_dim=%s); "
+                    "using triton.",
+                    model_config.head_dim,
+                    model_config.v_head_dim,
+                    model_config.swa_head_dim,
+                    model_config.swa_v_head_dim,
+                )
             return "triton"
     else:
         # MLA architecture
@@ -355,18 +858,6 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
             return "triton"
 
 
-def _dspark_verify_on_decode_backend(backend: Optional[str], q_len: int) -> bool:
-    """Whether the MLA decode backend can serve a q_len-wide target verify."""
-    if backend == "trtllm_mla":
-        return True
-    if backend == "cutedsl_mla":
-        # cute-dsl monolithic MLA decode folds the verify tokens into the head
-        # dim (fold_sq), so it serves any DSPARK verify width. Needs flashinfer
-        # >= 0.6.15 (older builds reject q_len >= 5).
-        return True
-    return False
-
-
 def _is_mxfp4_pack_quantized(hf_config: Any) -> bool:
     qc = getattr(
         getattr(hf_config, "text_config", hf_config), "quantization_config", None
@@ -379,3 +870,31 @@ def _is_mxfp4_pack_quantized(hf_config: Any) -> bool:
         for g in groups.values()
         if isinstance(g, dict)
     )
+
+
+# TODO(hebiao064): Accelerate FA3 Spec Decode with topk > 1.
+# TODO(hebiao064): Improve the acc rate for FA3 Spec Decode with topk == 1 and page_size > 1.
+def is_no_spec_infer_or_topk_one(cfg):
+    """``cfg`` is a resolving config view, not the published record: the
+    resolution pipeline is the only caller, and it asks mid-resolution."""
+    return cfg.speculative_eagle_topk is None or (
+        cfg.speculative_eagle_topk == 1
+        and (cfg.page_size == 1 or cfg.page_size is None)
+    )
+
+
+def require_static_dspark_ragged_verify(cfg: Any, context: str) -> None:
+    if (cfg.speculative_algorithm or "").upper() != "DSPARK":
+        return
+    # lazy: ragged_verify imports torch at top level.
+    from sglang.srt.speculative.ragged_verify import (
+        RaggedVerifyMode,
+        read_ragged_verify_mode,
+    )
+
+    ragged_mode = read_ragged_verify_mode()
+    if ragged_mode is not RaggedVerifyMode.STATIC:
+        raise ValueError(
+            f"{context} requires SGLANG_RAGGED_VERIFY_MODE=static: "
+            f"verify assumes a uniform window per request (got {ragged_mode.value!r})."
+        )

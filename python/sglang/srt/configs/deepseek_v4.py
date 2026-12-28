@@ -9,9 +9,14 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 
 logger = logging.getLogger(__name__)
 
+COMPRESS_RATIO_NEXTN_LAYER = 0
 
-def try_detect_fp4_experts(model_path: str) -> Optional[bool]:
-    """True = mxfp4-packed (U8/I8/F4), False = converted FP8 (F8_E4M3),
+
+def try_detect_fp4_experts(
+    model_path: str, weights_path: Optional[str] = None
+) -> Optional[bool]:
+    """True = mxfp4-packed (U8/I8/F4), False = converted FP8 (F8_E4M3) or
+    unquantized (BF16/F16/F32),
     None when the header isn't readable (HF slug not cached yet, etc.).
     Caller falls back to user default. Pure read; never mutates env.
     """
@@ -28,7 +33,7 @@ def try_detect_fp4_experts(model_path: str) -> Optional[bool]:
             return None
 
     try:
-        dtype = probe_routed_expert_weight_dtype(local_path)
+        dtype = probe_routed_expert_weight_dtype(local_path, weights_path)
     except Exception as e:
         logger.warning("Failed to probe routed-expert dtype for %s: %s", model_path, e)
         return None
@@ -37,6 +42,11 @@ def try_detect_fp4_experts(model_path: str) -> Optional[bool]:
     if dtype in ("U8", "I8", "F4"):
         return True
     if dtype == "F8_E4M3":
+        return False
+    # Unquantized checkpoints (e.g. training-exported BF16/F16/F32) carry no
+    # MXFP4 experts; route them to the unquantized path instead of falling
+    # back to the FP4-experts env default.
+    if dtype in ("BF16", "F16", "F32"):
         return False
     logger.warning(
         "Unexpected routed-expert safetensors dtype=%s for DeepSeek V4", dtype

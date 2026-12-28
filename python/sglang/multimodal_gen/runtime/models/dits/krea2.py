@@ -31,7 +31,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -316,6 +316,7 @@ class Attention(nn.Module):
         # Native GQA flash via the platform backend; parameterless.
         self.attn = USPAttention(
             num_heads=self.local_heads,
+            global_num_heads=self.heads,
             head_size=self.headdim,
             num_kv_heads=self.local_kvheads,
             dropout_rate=0,

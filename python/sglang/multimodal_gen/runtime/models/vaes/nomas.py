@@ -20,19 +20,32 @@ from msgspec import Struct
 from torch import nn
 from torch.nn import functional as F
 
+from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_rmsnorm_mean_square,
+    rmsnorm_cast_before_weight_bitexact,
+    rmsnorm_mean_square_bitexact,
+)
 from sglang.multimodal_gen.configs.models.vaes.nomas import NomasVAEConfig
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_decode_parallel_group_coordinator,
     get_decode_parallel_world_size,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.layers import nomas_ops
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
+logger = init_logger(__name__)
+_QK_MROPE_FUSION = BitExactFusionGate("Nomas VAE Q/K norm + MRoPE", per_signature=True)
+_TOKEN_NORM_FUSION = BitExactFusionGate("Nomas VAE token RMSNorm", per_signature=True)
+_MEAN_SQUARE_FUSION = BitExactFusionGate("Nomas VAE mean-square", per_signature=True)
 TUBELET = (4, 16, 16)
 TUBE_DIM = TUBELET[0] * TUBELET[1] * TUBELET[2] * 3
 LATENT_CHANNELS = 32
 # A DCAE latent cell is (4, 32, 32) pixels: 1 tubelet in time, 2 x 2 in space.
 LATENT_TOKEN_GRID = 2
-# Target FP32 bytes per fused Q/K chunk; only the squares are materialised.
+# Bound the FP32 square buffer used by the mean-square fallback per Q/K chunk.
 _QK_FUSED_CHUNK_BYTES = 256 * 2**20
 
 
@@ -129,21 +142,7 @@ def apply_mrope(
     return x * cos + rotated * sin
 
 
-def _fused_ok(x: torch.Tensor) -> bool:
-    return (
-        x.is_cuda and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-    )
-
-
-def _compile_exact(fn):
-    # emulate_precision_casts keeps every intermediate rounding, so the fused
-    # elementwise kernels are bit-identical to the eager sequences they replace.
-    # Mean-square reductions stay in ATen to keep their summation order.
-    return torch.compile(
-        fn, dynamic=True, fullgraph=True, options={"emulate_precision_casts": True}
-    )
-
-
+# The fallback retains ATen's mean-square summation order.
 def _square(x):
     return x.float().pow(2)
 
@@ -164,39 +163,22 @@ def _qk_norm_mrope(x, ms_t, ms_hw, eps, w_t, w_hw, cos, sin, sections, dtype):
     return apply_mrope(normalized, cos, sin, sections).to(dtype)
 
 
-@lru_cache(maxsize=1)
-def _compiled_square():
-    return _compile_exact(_square)
-
-
-@lru_cache(maxsize=1)
-def _compiled_rms_scale():
-    return _compile_exact(_rms_scale)
-
-
-@lru_cache(maxsize=1)
-def _compiled_qk_norm_mrope():
-    return _compile_exact(_qk_norm_mrope)
-
-
 def _silu_mul(gate, up):
     return F.silu(gate) * up
 
 
-@lru_cache(maxsize=1)
-def _compiled_silu_mul():
-    return _compile_exact(_silu_mul)
-
-
 def _mean_square(x):
-    return _compiled_square()(x).mean(-1, keepdim=True)
+    def reference():
+        return nomas_ops.compiled_exact(_square)(x).mean(-1, keepdim=True)
 
-
-@lru_cache(maxsize=1)
-def _block_mask_builder():
-    from torch.nn.attention.flex_attention import create_block_mask
-
-    return torch.compile(create_block_mask, dynamic=True, fullgraph=True)
+    if can_use_rmsnorm_mean_square(x):
+        return _MEAN_SQUARE_FUSION.run(
+            lambda: rmsnorm_mean_square_bitexact(x),
+            reference,
+            sig=(x.shape, x.stride(), x.device),
+            logger=logger,
+        )
+    return reference()
 
 
 def local_attention_layout(grid: tuple[int, int, int], tile: int, device):
@@ -237,7 +219,7 @@ def _cached_local_layout(grid, tile, device):
     on_cuda = torch.device(device).type == "cuda"
     if not on_cuda and count * count > 16_777_216:
         raise ValueError("PixelUMM CPU reference mask is too large; use CUDA")
-    builder = _block_mask_builder() if on_cuda else create_block_mask
+    builder = nomas_ops.compiled_block_mask() if on_cuda else create_block_mask
     block_mask = builder(mask_mod, None, None, count, count, device=device)
     return perm, torch.argsort(perm), block_mask
 
@@ -253,15 +235,9 @@ def _flex_attention(
 
     if q.device.type != "cuda" or torch.compiler.is_compiling():
         return flex_attention(q, k, v, block_mask=block_mask, enable_gqa=True)
-    return _compiled_flex()(q, k, v, block_mask=block_mask, enable_gqa=True)
-
-
-@lru_cache(maxsize=1)
-def _compiled_flex():
-    from torch.nn.attention.flex_attention import flex_attention
-
-    # Never allow an eager quadratic-memory fallback after graph specialization.
-    return torch.compile(flex_attention, dynamic=True, fullgraph=True)
+    return nomas_ops.compiled_flex_attention()(
+        q, k, v, block_mask=block_mask, enable_gqa=True
+    )
 
 
 class RMSNorm(nn.Module):
@@ -274,13 +250,31 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dtype = x.dtype
-        if _fused_ok(x):
-            return _compiled_rms_scale()(
+        if not nomas_ops.can_fuse(x):
+            x = x.float()
+            x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+            return self.weight * x.to(dtype)
+
+        def reference():
+            return nomas_ops.compiled_exact(_rms_scale)(
                 x, _mean_square(x), self.eps, self.weight, dtype
             )
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return self.weight * x.to(dtype)
+
+        if (
+            x.shape[-1] == 4096
+            and current_arch().is_sm(12, 0)
+            and self.weight.dtype == dtype
+            and self.weight.is_contiguous()
+            and self.eps in (1e-6, 1e-5)
+            and can_use_rmsnorm_mean_square(x)
+        ):
+            return _TOKEN_NORM_FUSION.run(
+                lambda: rmsnorm_cast_before_weight_bitexact(x, self.weight, self.eps),
+                reference,
+                sig=(x.shape, x.device, self.eps),
+                logger=logger,
+            )
+        return reference()
 
 
 class GenAttention(nn.Module):
@@ -310,23 +304,36 @@ class GenAttention(nn.Module):
         return torch.cat((norm_t(t_part), norm_hw(hw_part)), dim=-1)
 
     def _prepare_qk(self, x, cos, sin, norm_t, norm_hw, dtype):
-        if _fused_ok(x):
+        if nomas_ops.can_fuse(x):
             return self._prepare_qk_fused(x, cos, sin, norm_t, norm_hw, dtype)
         # CPU / autograd reference: FP32 QK norm, MRoPE, then the cast.
         normalized = self._split_norm(x.float(), norm_t, norm_hw)
         return apply_mrope(normalized, cos, sin, self.arch.rope_sections).to(dtype)
 
     def _prepare_qk_fused(self, x, cos, sin, norm_t, norm_hw, dtype):
-        """Same values as the eager path: ATen mean squares, one fused kernel for the rest."""
+        """Keep ATen's reduction order and the compiled reference's FP32 rounding."""
         half = x.shape[-1] // 2
         result = torch.empty_like(x, dtype=dtype)
-        # Only the FP32 squares are materialised now, so far larger chunks fit.
+        use_fused = (
+            x.dtype
+            == dtype
+            == norm_t.weight.dtype
+            == norm_hw.weight.dtype
+            == torch.bfloat16
+            and self.arch.rope_sections == (64, 32, 32)
+            and x.stride(-1) == 1
+            and current_arch().is_sm_at_least(10)
+        )
+        if use_fused:
+            from sglang.kernels.ops.diffusion import fused_nomas_qk_norm_mrope
+
+        # First-use verification and unsupported layouts materialize FP32 squares.
         chunk = max(
             1, _QK_FUSED_CHUNK_BYTES // (x.shape[0] * x.shape[2] * x.shape[3] * 4)
         )
         for first in range(0, x.shape[1], chunk):
             part = x[:, first : first + chunk]
-            result[:, first : first + chunk] = _compiled_qk_norm_mrope()(
+            args = (
                 part,
                 _mean_square(part[..., :half]),
                 _mean_square(part[..., half:]),
@@ -335,9 +342,21 @@ class GenAttention(nn.Module):
                 norm_hw.weight,
                 cos[:, first : first + chunk],
                 sin[:, first : first + chunk],
-                self.arch.rope_sections,
-                dtype,
             )
+            reference = lambda: nomas_ops.compiled_exact(_qk_norm_mrope)(
+                *args, self.arch.rope_sections, dtype
+            )
+            if use_fused:
+                output = _QK_MROPE_FUSION.run(
+                    lambda: fused_nomas_qk_norm_mrope(*args),
+                    reference,
+                    sig=(part.device, part.shape, part.stride(), norm_t.eps),
+                    logger=logger,
+                    reraise=(ValueError,),
+                )
+            else:
+                output = reference()
+            result[:, first : first + chunk] = output
         return result
 
     def forward(
@@ -377,8 +396,14 @@ class GenMLP(nn.Module):
         self.down_proj = nn.Linear(arch.intermediate_size, arch.hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.gate_proj(x), self.up_proj(x)
-        fused = _compiled_silu_mul() if _fused_ok(x) else _silu_mul
+        project_pair = getattr(self.gate_proj, "project_pair", None)
+        if project_pair is None:
+            gate, up = self.gate_proj(x), self.up_proj(x)
+        else:
+            gate, up = project_pair(x, self.up_proj)
+        fused = (
+            nomas_ops.compiled_exact(_silu_mul) if nomas_ops.can_fuse(x) else _silu_mul
+        )
         return self.down_proj(fused(gate, up))
 
 
@@ -492,9 +517,16 @@ def window_starts(length, window, stride):
     return starts
 
 
-def merge_windows(parts, starts):
-    result = parts[0]
-    for part, start in zip(parts[1:], starts[1:]):
+def merge_windows(parts, starts, on_frames=None):
+    parts = iter(parts)
+    result = next(parts)
+    emitted = 0
+    for start in starts[1:]:
+        if on_frames is not None:
+            # Later windows cannot change frames before their first position.
+            on_frames(result[:, :, emitted:start])
+            emitted = start
+        part = next(parts)
         overlap = result.shape[2] - start
         if overlap == 0:
             result = torch.cat((result, part), dim=2)
@@ -512,6 +544,8 @@ def merge_windows(parts, starts):
             ),
             dim=2,
         )
+    if on_frames is not None:
+        on_frames(result[:, :, emitted:])
     return result
 
 
@@ -649,6 +683,45 @@ class NomasStreamingDecoder:
 
 
 class NomasPixelUMMDecoder(nn.Module):
+    supports_decode_on_frames = True
+
+    @staticmethod
+    def prepare_checkpoint_load(weight_files, dtype):
+        """Return a meta-model configurator when loading serialized FP8 weights."""
+        from sglang.multimodal_gen.runtime.loader.checkpoints.nomas import (
+            resolve_nomas_vae_checkpoint_configurator,
+        )
+
+        return resolve_nomas_vae_checkpoint_configurator(weight_files, dtype)
+
+    def fp8_quantized_layer_names(self) -> tuple[str, ...]:
+        """Decoder projections serialized as FP8 by the official checkpoint."""
+        projections = (
+            "attn.q_proj",
+            "attn.o_proj",
+            "mlp.gate_proj",
+            "mlp.up_proj",
+            "mlp.down_proj",
+        )
+        return tuple(
+            f"decoder.layers.{i}.{projection}"
+            for i in range(len(self.decoder.layers))
+            for projection in projections
+        )
+
+    @staticmethod
+    def checkpoint_key_filter(name: str) -> bool:
+        """Official VAE checkpoints also contain a DCAE encoder unused by decode."""
+        return not name.startswith("encoder.")
+
+    @staticmethod
+    def checkpoint_key_mapper(name: str) -> str:
+        from sglang.multimodal_gen.runtime.loader.checkpoints.nomas import (
+            map_nomas_vae_checkpoint_key,
+        )
+
+        return map_nomas_vae_checkpoint_key(name)
+
     def __init__(self, config: NomasVAEConfig):
         super().__init__()
         self.config = config
@@ -689,7 +762,7 @@ class NomasPixelUMMDecoder(nn.Module):
         )
 
     @staticmethod
-    def _decode_windows(decode_window, starts):
+    def _decode_windows(decode_window, starts, *, lazy=False):
         """Decode independent windows, spread over the decode-parallel group.
 
         Every window depends only on its own latents and frame-indexed noise, so
@@ -700,7 +773,8 @@ class NomasPixelUMMDecoder(nn.Module):
         if model_parallel_is_initialized() and get_decode_parallel_world_size() > 1:
             group = get_decode_parallel_group_coordinator()
         if group is None or len(starts) < group.world_size:
-            return [decode_window(start) for start in starts]
+            windows = map(decode_window, starts)
+            return windows if lazy else list(windows)
         world, rank = group.world_size, group.rank_in_group
         mine = [decode_window(start) for start in starts[rank::world]]
         per_rank = -(-len(starts) // world)
@@ -711,7 +785,7 @@ class NomasPixelUMMDecoder(nn.Module):
         ]
 
     @torch.inference_mode()
-    def decode(self, latent, return_dict=True, generator=None):
+    def decode(self, latent, return_dict=True, generator=None, on_frames=None):
         if latent.ndim != 5 or latent.shape[1] != 32:
             raise ValueError("PixelUMM expects [B,32,T,H,W] latents")
         arch = self.config.arch_config
@@ -736,8 +810,11 @@ class NomasPixelUMMDecoder(nn.Module):
                 )
                 return self.decoder(latent[:, :, start:end], noise)
 
-            parts = self._decode_windows(decode_window, starts)
-            video = merge_windows(parts, [s * 4 for s in starts])
+            emit = on_frames if not t_next else None
+            parts = self._decode_windows(
+                decode_window, starts, lazy=emit is not None and len(steps) == 1
+            )
+            video = merge_windows(parts, [s * 4 for s in starts], emit)
             if t_next:
                 state = video.float() + (t_next / t_cur) * (state - video.float())
         return NomasDecodeOutput(video) if return_dict else (video,)
