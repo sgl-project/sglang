@@ -1,6 +1,6 @@
 """Pipeline-parallel proxy transport over copy engines, without SM or CPU waits.
 
-Each PP rank owns one staging buffer and two flag words in symmetric memory, mapped
+Each PP rank owns one staging buffer and its flag words in symmetric memory, mapped
 by every rank of the PP group, and sends its proxies to the next rank. The
 small sampled outputs stay on NCCL.
 
@@ -12,10 +12,12 @@ small sampled outputs stay on NCCL.
                          copy the sender's staging buffer into fresh tensors
                          write the sender's empty = n
 
-Copies run on copy engines (cuMemcpyDtoDAsync), a flag write is a one-word memset and
-a wait is a stream memory operation, so a receive posted early holds no SM while the
-forward runs, unlike an NCCL receive kernel. A graph replay that reuses the sent tensors
-waits for their staging copy, so at most until the receiver pulled the message before.
+Copies run on copy engines (cuMemcpyDtoDAsync) and a wait is a stream memory operation,
+so a receive posted early holds no SM while the forward runs, unlike an NCCL receive
+kernel. A neighbour's flag is written as NCCL's copy-engine collectives do it: a fenced
+write to a word of this rank's own memory, then a copy of that word.
+A graph replay that reuses the sent tensors waits for their staging copy, so at most
+until the receiver pulled the message before.
 The metadata of every message (keys, shapes, dtypes, offsets) travels on the PP group's
 CPU channel, in send order.
 """
@@ -45,6 +47,10 @@ _ALIGN_BYTES = 256
 # Flag words of a rank's int32 flag buffer.
 _FULL = 0  # written by the previous rank: last message it staged for us
 _EMPTY = 1  # written by the next rank: last message it pulled from us
+# The number this rank's send / receive stream copies to a neighbour's flag.
+_SENT = 2
+_PULLED = 3
+_NUM_WORDS = 4
 
 
 class CopyEngineEntry(msgspec.Struct, frozen=True, array_like=True):
@@ -62,7 +68,7 @@ class CopyEngineDescriptor(msgspec.Struct, frozen=True, array_like=True):
 
 
 class _Driver:
-    """The three driver calls the transport issues; replaced by a recorder in tests."""
+    """The driver calls the transport issues; replaced by a recorder in tests."""
 
     def create_stream(self, device: torch.device) -> torch.cuda.Stream:
         """A stream of our own: a pooled torch stream may be one another component
@@ -81,14 +87,14 @@ class _Driver:
         )
 
     def write(self, stream: torch.cuda.Stream, address: int, value: int) -> None:
-        # cuStreamWriteValue32 rejects memory mapped from another node. The memset runs
-        # after the stream's earlier copies, so the flag still follows the data.
+        # Unlike a memset, this fences the stream's earlier writes for every GPU
+        # first. It rejects memory mapped from another node.
         check_drv(
-            _drv.cuMemsetD32Async(
+            _drv.cuStreamWriteValue32(
+                _drv.CUstream(stream.cuda_stream),
                 _drv.CUdeviceptr(address),
                 value & 0xFFFFFFFF,
-                1,
-                _drv.CUstream(stream.cuda_stream),
+                _drv.CUstreamWriteValue_flags.CU_STREAM_WRITE_VALUE_DEFAULT,
             ),
             "PP copy-engine flag write",
         )
@@ -226,11 +232,19 @@ class PPCopyEngineTransport:
         flag_bytes = flags.element_size()
         self._own_full = flags.data_ptr() + _FULL * flag_bytes
         self._own_empty = flags.data_ptr() + _EMPTY * flag_bytes
+        self._own_sent = flags.data_ptr() + _SENT * flag_bytes
+        self._own_pulled = flags.data_ptr() + _PULLED * flag_bytes
         self._next_full = peer_flag_ptrs[next_rank] + _FULL * flag_bytes
         self._prev_empty = peer_flag_ptrs[prev_rank] + _EMPTY * flag_bytes
         self._prev_staging = peer_staging_ptrs[prev_rank]
         self._send_seq = 0
         self._recv_seq = 0
+
+    def _publish(self, stream, *, own_word: int, peer_flag: int, seq: int) -> None:
+        """Set a neighbour's flag to `seq` behind the stream's earlier copies. Each
+        stream has its own word: another one's write could overtake the copy."""
+        self._driver.write(stream, own_word, seq)
+        self._driver.copy(stream, peer_flag, own_word, self._flags.element_size())
 
     def send(
         self,
@@ -265,7 +279,9 @@ class PPCopyEngineTransport:
                     tensor.data_ptr(),
                     tensor.numel() * tensor.element_size(),
                 )
-            self._driver.write(stream, self._next_full, seq)
+            self._publish(
+                stream, own_word=self._own_sent, peer_flag=self._next_full, seq=seq
+            )
             done = self._device_module.Event()
             done.record(stream)
         self._send_seq = seq
@@ -295,7 +311,12 @@ class PPCopyEngineTransport:
                         tensor.numel() * tensor.element_size(),
                     )
                 out[entry.key] = tensor
-            self._driver.write(stream, self._prev_empty, descriptor.seq)
+            self._publish(
+                stream,
+                own_word=self._own_pulled,
+                peer_flag=self._prev_empty,
+                seq=descriptor.seq,
+            )
             done = self._device_module.Event()
             done.record(stream)
         self._recv_seq = descriptor.seq
@@ -329,7 +350,7 @@ def _allocate_staging(
 
     try:
         staging = symm_mem.empty((staging_bytes,), dtype=torch.uint8, device=device)
-        flags = symm_mem.empty((2,), dtype=torch.int32, device=device)
+        flags = symm_mem.empty((_NUM_WORDS,), dtype=torch.int32, device=device)
         flags.zero_()
     except Exception as e:
         return None, f"PP rank {rank} could not allocate the staging: {e!r}"
