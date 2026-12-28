@@ -1017,9 +1017,7 @@ class _GRPagedDecode:
                         old_weight = cute.math.exp2((row_max[r] - safe_max))
                         tile_sum = cutlass.Float32(0.0)
                         for c in cutlass.range_constexpr(num_score_columns):
-                            weight = cute.math.exp2(
-                                (scores_mn[r, c] - safe_max)
-                            )
+                            weight = cute.math.exp2((scores_mn[r, c] - safe_max))
                             scores_mn[r, c] = weight
                             tile_sum += weight
                         # Reduce only this tile; previous row_sum is already replicated.
@@ -1221,10 +1219,8 @@ class _GRPagedDecode:
         num_rows = cute.size(row_max)
         num_score_columns = cute.size(scores_mn, mode=[1])
         row_rescale = cute.make_rmem_tensor((num_rows,), cutlass.Float32)
-        full_tile = (
-            context_begin + self.tile_n <= context_len
-            and beam_begin + self.tile_m <= q.shape[1]
-        )
+        # Padded Q rows are zero-filled and never stored. Only K/V tails need masking.
+        full_tile = context_begin + self.tile_n <= context_len
         for r in cutlass.range_constexpr(num_rows):
             local_beam = score_coordinates_mn[r, 0][0]
             beam = beam_begin + local_beam
