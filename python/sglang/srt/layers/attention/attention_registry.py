@@ -304,11 +304,9 @@ def create_qsa_backend(runner):
 
 @register_attention_backend("sparse_mqa")
 def create_sparse_mqa_backend(runner):
-    from sglang.srt.layers.attention.sparse_mqa_backend import (
-        create_sparse_mqa_backend,
-    )
+    from sglang.srt.layers.attention.sparse_mqa_backend import SparseMqaAttnBackend
 
-    return create_sparse_mqa_backend(runner)
+    return SparseMqaAttnBackend(runner)
 
 
 @register_attention_backend("dsv4")

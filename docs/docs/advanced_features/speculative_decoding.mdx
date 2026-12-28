@@ -269,7 +269,7 @@ You can enable EAGLE-2 Decoding by setting `--speculative-algorithm EAGLE` and c
 **Launch the server:**
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model meta-llama/Llama-2-7b-chat-hf \
     --speculative-algorithm EAGLE \
     --speculative-draft-model-path lmsys/sglang-EAGLE-llama2-chat-7B \
@@ -309,7 +309,7 @@ You can optionally enable `torch.compile` to apply kernel-level optimizations (o
 To enable it, add `--enable-torch-compile` and optionally set `--torch-compile-max-bs`:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model meta-llama/Llama-2-7b-chat-hf \
     --speculative-algorithm EAGLE \
     --speculative-draft-model-path lmsys/sglang-EAGLE-llama2-chat-7B \
@@ -352,7 +352,7 @@ In our implementation, set `--speculative-token-map` to enable the optimization.
 Thanks for the contribution from [Weilin Zhao](https://github.com/Achazwl) and [Zhousx](https://github.com/Zhou-sx).
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model meta-llama/Meta-Llama-3-8B-Instruct \
     --speculative-algorithm EAGLE \
     --speculative-draft-model-path lmsys/sglang-EAGLE-LLaMA3-Instruct-8B \
@@ -392,7 +392,7 @@ print(response.choices[0].message.content)
 A published table was counted over someone else's corpus. To make one from what your model actually generates on your traffic, run a profiling server with recording on, serve representative traffic (or a benchmark), and stop it:
 
 ```bash Command
-python3 -m sglang.launch_server ... --speculative-token-map-record \
+sglang serve ... --speculative-token-map-record \
     --speculative-token-map-record-path /data/token_map.pt --speculative-token-map-size 32768
 # ... serve representative traffic, then stop it (Ctrl-C, or SIGTERM) ...
 ```
@@ -408,7 +408,7 @@ To combine several servers, change the size, or count traffic logged without rec
 You can enable EAGLE-3 decoding by setting `--speculative-algorithm EAGLE3` and choosing an appropriate model.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model meta-llama/Meta-Llama-3.1-8B-Instruct \
     --speculative-algorithm EAGLE3 \
     --speculative-draft-model-path jamesliu1/sglang-EAGLE3-Llama-3.1-Instruct-8B \
@@ -474,7 +474,7 @@ model and workload to measure the effect on latency and throughput.
 We support [MTP (Multi-Token Prediction)](https://arxiv.org/pdf/2404.19737) in SGLang by using speculative decoding. We use `XiaomiMiMo/MiMo-7B-RL` as an example here (for DeepSeek MTP usage, refer to [DeepSeek-V3.2 cookbook §4.2.3](/cookbook/autoregressive/DeepSeek/DeepSeek-V3_2#4-2-3-multi-token-prediction-eagle-speculative-decoding)).
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model XiaomiMiMo/MiMo-7B-RL \
     --host 0.0.0.0 \
     --trust-remote-code \
@@ -633,7 +633,7 @@ Relevant parameters:
 </table>
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model meta-llama/Llama-3.1-8B-Instruct \
     --speculative-algorithm DFLASH \
     --speculative-draft-model-path z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat
@@ -711,7 +711,7 @@ Qwen3-8B checkpoint with its matching target on NVIDIA CUDA and tensor parallel
 size 1:
 
 ```bash
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-8B \
     --tp 1 \
     --speculative-algorithm DFLASH \
@@ -738,7 +738,7 @@ Domino GRU and LiLiCorr heads are not supported with CUDA DP attention.
 For example, on four NVIDIA GPUs, use TP4 with attention DP2 / TP2:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-4B \
     --speculative-algorithm DFLASH \
     --speculative-draft-model-path z-lab/Qwen3-4B-DFlash-b16 \
@@ -779,7 +779,7 @@ For example, on 8x H200 with TP8 / attention DP8 / EP8, replace `TARGET_MODEL` a
 ```bash Command
 SGLANG_RAGGED_VERIFY_MODE=static \
 SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0 \
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path TARGET_MODEL \
     --speculative-algorithm DSPARK \
     --speculative-draft-model-path MATCHING_DSPARK_DRAFT \
@@ -813,7 +813,7 @@ LiLiCorr is **not a separate `--speculative-algorithm`**: it is a property of th
 For NVIDIA CUDA on Linux, you can pair the published Nemotron Bolt NVFP4 GGUF drafter with its 24GB target. This example uses one GPU and a 4K context. Set `HF_TOKEN` if the repositories require authentication.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB \
     --trust-remote-code \
     --tp-size 1 \
@@ -876,7 +876,7 @@ rejected. The trained block size must be used in full; unlike vLLM's
 anchor row. The published block-16 checkpoint therefore uses **16**, not 15.
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-8B \
   --speculative-algorithm DSPINE \
   --speculative-draft-model-path tencent/Qwen3-8B-DSpine-b16 \
@@ -1018,7 +1018,7 @@ Relevant parameters:
 > **Note:** Standalone speculative decoding currently **does not support** DP attention (`--attn-dp-size` > 1).
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model Qwen/Qwen2.5-7B-Instruct \
     --speculative-algorithm STANDALONE \
     --speculative-draft-model-path Qwen/Qwen2.5-1.5B-Instruct \
@@ -1059,7 +1059,7 @@ Notes:
 - `--speculative-eagle-topk` above 1 works with the overlap scheduler. The server still rejects it in some configurations, for example MTP, the `trtllm_mha` attention backend, DSA drafts that attend to their own chain, and `page_size > 1` on an attention backend other than `flashinfer`, `fa3`, or `triton` (`flashinfer` only for NGRAM).
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model Qwen/Qwen2.5-7B-Instruct \
     --speculative-algorithm STANDALONE \
     --speculative-draft-model-path Qwen/Qwen2.5-1.5B-Instruct \
@@ -1168,7 +1168,7 @@ Ascend NPU verifies irregular trees with paged full-mask attention, follows chil
 For MLA accuracy comparisons, set `ASCEND_USE_FIA=true` for both ordinary decoding and NGRAM so they use the same attention family. The legacy paged MLA decoder can produce different BF16 rounding. Weight quantization and KV quantization are separate: W8A8 target weights can use a BF16 KV cache. MLA validation uses DeepSeek-V2-Lite-W8A8 on Linux with Ascend910_9362 and CANN 9.1.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path /path/to/Qwen3-0.6B \
     --device npu \
     --attention-backend ascend \
@@ -1192,7 +1192,7 @@ Omit the corpus path and use SAM budget `0` to draft only from the online trie. 
 ```
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model Qwen/Qwen2.5-7B-Instruct \
     --speculative-algorithm NGRAM \
     --speculative-num-draft-tokens 16 \
@@ -1548,7 +1548,7 @@ These three parameters directly control how much memory the draft tree consumes:
 If you're hitting OOM and just want something that works, start with this minimal configuration and scale up:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model <your-model> \
     --speculative-algorithm EAGLE \
     --speculative-draft-model-path <your-draft-model> \
