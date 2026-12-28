@@ -354,3 +354,12 @@ register_op(
 register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
 register_op("moe.mxfp4_decode_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
 register_op("moe.mxfp4_prefill_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
+
+# GLM-5 NextN draft BF16 MoE at M = 1, TP8 shard, in one launch; built with NVRTC
+# through sgl-nvidia-mega's builder, checked bitwise on SM103.
+register_op(
+    "moe.nextn_draft_moe",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_TO_SM103,
+    target="sglang.kernels.ops.moe.nextn_draft_moe:get_nextn_draft_moe",
+)
