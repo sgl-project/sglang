@@ -332,10 +332,10 @@ class TargetVerifyExecutor:
             draft_input=draft_input,
             gamma=self.gamma,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
+            prefix_lens=prefix_lens,
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
-            prefix_lens=prefix_lens,
             split_group=self._split_accept_group,
             target_shard_align=(
                 self.shard_verify.row_align if target_on_shard else None
@@ -1563,10 +1563,10 @@ def accept_draft_tokens(
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
+    prefix_lens: Optional[torch.Tensor] = None,
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
-    prefix_lens: Optional[torch.Tensor] = None,
     split_group=None,
     target_shard_align: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
