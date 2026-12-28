@@ -37,11 +37,16 @@ def _reset_sim_prefetch_state(controller) -> None:
     controller.sim_last_prefetch_wall_ts = None
 
 
+def _record_req_storage_stat(operator, field_name: str, value: int) -> None:
+    rid = getattr(operator, "request_id", None)
+    if rid and rid != "__storage_hit_query__":
+        setattr(request_stats_manager.get_req_stats(rid), field_name, value)
+
+
 def _wrap_storage_hit_query(original_fn):
     def wrapped_storage_hit_query(self, operator):
         result = original_fn(self, operator)
-        req_stats = request_stats_manager.get_req_stats(operator.request_id)
-        req_stats.recv_storage_hit_len = result[1]
+        _record_req_storage_stat(operator, "recv_storage_hit_len", result[1])
         return result
 
     return wrapped_storage_hit_query
@@ -365,9 +370,7 @@ class C_HiCacheController(BaseHook):
             result = original_terminate_prefetch(self, operator)
             # This value may be a float if prefetch progress is interrupted mid-transfer.
             result = (int(result[0]), result[1])
-            # operation.completed_tokens, operation.hash_value = result
-            req_stats = request_stats_manager.get_req_stats(operator.request_id)
-            req_stats.final_storage_hit_len = result[0]
+            _record_req_storage_stat(operator, "final_storage_hit_len", result[0])
             return result
 
         wrapped_storage_hit_query = _wrap_storage_hit_query(original_storage_hit_query)

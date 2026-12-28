@@ -301,13 +301,19 @@ class MockHiCacheStorage(HiCacheStorage):
     def _expand_legacy_seed_keys(self, raw_keys: Sequence[str]) -> list[str]:
         if not self._configs:
             return list(raw_keys)
-        supports_sidecars = all(cfg.unified_suffixes is None for cfg in self._configs)
         expanded = list(raw_keys)
         for item in raw_keys:
             head, dot, tail = item.rpartition(".")
             if dot and tail in _SIDECAR_POOL_TAGS:
-                if supports_sidecars:
-                    expanded.extend(self._resolve_keys(head, tail))
+                pool = PoolName(tail)
+                if all(
+                    cfg.unified_suffixes is None
+                    and (
+                        cfg.unified_pool_plans is None or pool in cfg.unified_pool_plans
+                    )
+                    for cfg in self._configs
+                ):
+                    expanded.extend(self._resolve_keys(head, pool))
             else:
                 expanded.extend(self._resolve_keys(item))
         return list(dict.fromkeys(expanded))
