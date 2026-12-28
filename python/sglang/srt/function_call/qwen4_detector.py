@@ -99,25 +99,32 @@ def _resolve_local_ref(ref: Any, root_schema: Optional[dict]) -> Any:
 
 def _declared_parameters(schema: Optional[dict]) -> tuple[dict[str, Any], Any]:
     """The properties a function's schema declares and its ``additionalProperties``,
-    read through the root's chain of local references. The outermost
-    ``additionalProperties`` wins; None when no schema of the chain sets it."""
+    read through ``allOf`` and local references as ``_required_keys`` does. A
+    false ``additionalProperties`` wins, then the outermost one; None when no
+    schema sets it."""
     properties: dict[str, Any] = {}
     additional = None
-    root = schema
     seen = set()
-    while isinstance(schema, dict):
-        for name, value in get_schema_properties(schema).items():
+    pending: list[Any] = [schema]
+    while pending:
+        node = pending.pop(0)
+        if not isinstance(node, dict):
+            continue
+        branches = node.get("allOf")
+        own = {key: value for key, value in node.items() if key != "allOf"}
+        for name, value in get_schema_properties(own).items():
             if name in properties:
                 properties[name] = {"allOf": [properties[name], value]}
             else:
                 properties[name] = value
-        if additional is None:
-            additional = schema.get("additionalProperties")
-        ref = schema.get("$ref")
-        if not isinstance(ref, str) or ref in seen:
-            break
-        seen.add(ref)
-        schema = _resolve_local_ref(ref, root)
+        if additional is None or node.get("additionalProperties") is False:
+            additional = node.get("additionalProperties")
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref not in seen:
+            seen.add(ref)
+            pending.append(_resolve_local_ref(ref, schema))
+        if isinstance(branches, list):
+            pending.extend(branches)
     return properties, additional
 
 

@@ -1235,12 +1235,20 @@ def test_strict_grammar_enforces_the_schema(case):
     assert (len(calls), dropped) == ((1, None) if accepted else (0, MALFORMED))
 
 
-def test_tool_parameters_use_properties_from_root_reference():
+@pytest.mark.parametrize(
+    "properties,root",
+    [
+        ({}, {"$ref": "#/$defs/Args"}),
+        ({}, {"allOf": [{"$ref": "#/$defs/Args"}]}),
+        ({"note": {}}, {"allOf": [{"$ref": "#/$defs/Args"}]}),
+    ],
+)
+def test_tool_parameters_use_properties_from_root_reference(properties, root):
     """A referenced object supplies the grammar and keeps numeric-looking strings."""
     tools = _strict_tool(
-        {},
+        properties,
         **{
-            "$ref": "#/$defs/Args",
+            **root,
             "$defs": {
                 "Args": {
                     "type": "object",
