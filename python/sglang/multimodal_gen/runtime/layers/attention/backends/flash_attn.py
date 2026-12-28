@@ -561,6 +561,49 @@ class FlashAttentionImpl(AttentionImpl):
 
     supports_asymmetric_varlen: bool = True
 
+    def forward_padded_single_sequence(
+        self, query, key, value, *, cu_seqlens, max_seqlen
+    ) -> torch.Tensor:
+        """Attend to a live prefix with [0, used, total] offsets on device.
+
+        Only the live output rows are consumed. Keeping Q dense lets FA4 use
+        the two-CTA kernel on SM103. The live K/V length still changes on
+        every graph replay, without specializing the capture on prompt length.
+        """
+        if (
+            fa_ver == 4
+            and self.packed_trailing_padding
+            and not self.causal
+            and self.sinks is None
+            and tuple(self.window_size) == (-1, -1)
+            and query.is_cuda
+            and query.dtype == torch.bfloat16
+            and query.shape == key.shape == value.shape
+            and query.shape[1:] == (56, 128)
+            and query.shape[0] == max_seqlen
+            and 8192 <= max_seqlen <= 32768
+            and cu_seqlens.shape == (3,)
+            and torch.cuda.get_device_capability(query.device) == (10, 3)
+        ):
+            output = flash_attn_varlen_func(
+                query.unsqueeze(0),
+                key.unsqueeze(0),
+                value.unsqueeze(0),
+                cu_seqlens_q=None,
+                cu_seqlens_k=None,
+                seqused_k=cu_seqlens[1:2],
+                max_seqlen_q=max_seqlen,
+                max_seqlen_k=max_seqlen,
+                softmax_scale=self.softmax_scale,
+                ver=fa_ver,
+            )
+            if isinstance(output, tuple):
+                output = output[0]
+            return output.squeeze(0)
+        return self.forward_varlen(
+            query, key, value, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+        )
+
     def forward_varlen(
         self,
         query: torch.Tensor,

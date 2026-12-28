@@ -110,6 +110,9 @@ class TestFlashInferStableSource(unittest.TestCase):
     def test_repair_missing_tvm_ffi_include_in_place(self):
         self.check_repair_in_place("tvm-ffi-include")
 
+    def test_repair_missing_tvm_ffi_header_in_place(self):
+        self.check_repair_in_place("tvm-ffi-include/tvm/ffi.h")
+
     def test_waits_for_host_lock(self):
         lock = self.cache / "sglang-ci/flashinfer-stable-src.lock"
         lock.parent.mkdir(parents=True)

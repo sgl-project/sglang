@@ -54,6 +54,7 @@ pre-sync copy below.
 | `pyproject.toml` | Dependency pins are SGLang's (`nvidia-cutlass-dsl[cu13]==4.8.0`, `quack-kernels==0.6.5`, `apache-tvm-ffi>=0.1.11,<0.2`) | Upstream only gives lower bounds (4.6.2 / 0.5.3); SGLang tests one pinned set |
 | `flash_fwd_mla_sm100.py`, `interface.py` | `forward_gqa` entry and optional `mValue` argument: P @ V reads a value tensor separate from the score latent; the interface passes `mValue` to the 2CTA MLA kernel at compile and at call | `flash_attn_gqa_512` (hd512 GQA with K != V); upstream has hd512 only with K = V. A kernel loaded from the persistent cache needs every argument |
 | `block_info.py`, `flash_fwd_sm100.py`, `interface.py` | Batch-invariant mode: `BlockInfo.batch_invariant` (in the compile key) for the generic SM100 forward; the selector is asked for the standard kernel (no SwapAB), for no 2CTA in the generic forward, and for the 2CTA MLA kernel; an open split count becomes one split | Deterministic inference, see below |
+| `flash_fwd_sm100.py` | Pass `ex2_emu_freq=0` to `softmax.apply_exp2_convert` when `mask_fn is not None` | Keep hardware `exp2` on masked boundary K-blocks (matches pre-sync SGLang behavior and preserves SM100 diffusion consistency without latency regression) |
 | `flash_fwd_combine.py`, `interface.py` | `use_pdl` argument around the two `griddepcontrol_wait` calls, compiled from `is_arch_support_pdl()` | Devices without programmatic dependent launch |
 | `block_sparse_utils.py` | Mask-only block lists (no full-block list) in the SM90 sparse forward | Upstream needs a full-block list |
 | `flash_fwd_sm90.py`, `flash_fwd.py`, `pack_gqa.py`, `config.py`, `interface.py` | SM90 split-KV: per-split block range, FP32 partials (`PackGQA.store_O_splitkv` for packed GQA) merged by the combine kernel; explicit splits with block sparsity, `seqlen_k_per_split` or caller-built scheduler metadata are rejected | Upstream SM90 has one split |
@@ -193,5 +194,5 @@ sed -E 's/^(\s*)(from|import) sglang\.kernels\.ops\.attention\.flash_attn\.cute\
 | `flash_fwd_combine.py` | 9 / 2 |
 | `named_barrier.py` | 9 / 0 |
 | `block_info.py` | 6 / 0 |
-| `flash_fwd_sm100.py` | 3 / 0 |
+| `flash_fwd_sm100.py` | 4 / 1 |
 | `pyproject.toml` | 3 / 3 |

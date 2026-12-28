@@ -506,7 +506,9 @@ VAE decoder has separate requirements; see "Advanced: FP8 video VAE decoder for 
 ### Advanced: FP8 video VAE decoder for high quality
 
 `--component-quantizations.video_vae fp8` enables a decoder-only `quality="high"`
-profile on CUDA SM100+. Only high requests convert the 144 linears of the 36
+profile on CUDA SM100+. Use the default full decoder (`vae_decoder="full"`).
+Requests with `vae_decoder="light"` use the configured light decoder and bypass FP8 conversion.
+Only high requests with the full decoder convert the 144 linears of the 36
 ViT decoder blocks to FP8 for the duration of decode. The encoder, patch embedding, norms,
 attention core and decoder output projection `proj_out` keep their precision.
 The scope is fixed: `--component-quantization-ignored-layers.video_vae` is not
