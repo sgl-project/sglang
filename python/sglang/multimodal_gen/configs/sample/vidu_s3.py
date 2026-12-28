@@ -27,7 +27,13 @@ class ViduS3SamplingParams(SamplingParams):
     def request_media_fields(cls) -> dict[str, MediaFieldSpec]:
         return {
             **super().request_media_fields(),
-            "reference_timeline": MediaFieldSpec(keys=frozenset({"images"})),
+            "image_path": MediaFieldSpec(localize=True),
+            "video_path": MediaFieldSpec(localize=True),
+            "audio_path": MediaFieldSpec(localize=True),
+            "reference_images": MediaFieldSpec(localize=True),
+            "reference_timeline": MediaFieldSpec(
+                keys=frozenset({"images"}), localize=True
+            ),
         }
 
     @classmethod
@@ -51,6 +57,7 @@ class ViduS3SamplingParams(SamplingParams):
         return kwargs
 
     def prepare_video_request_for_queue(self, req):
+        super().prepare_video_request_for_queue(req)
         from pathlib import Path
 
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.vidu_s3_media import (

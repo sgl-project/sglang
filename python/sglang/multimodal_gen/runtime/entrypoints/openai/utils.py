@@ -9,10 +9,11 @@ from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Generator, Literal, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from pydantic import BaseModel
+from starlette.datastructures import FormData
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from sglang.multimodal_gen import envs
@@ -26,6 +27,7 @@ from sglang.multimodal_gen.runtime.entrypoints.local_media import (
     admit_media,
     admit_structured_media,
     is_registered_upload_ref,
+    is_upload_uri,
     map_structured_media,
 )
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
@@ -296,11 +298,27 @@ def request_model_kwargs(
     return kwargs
 
 
-def _collect_unknown_keys(keys: Collection[str], allowed: set[str]) -> set[str]:
-    unknown = {key for key in keys if key not in allowed}
+def _raise_if_unknown_fields(unknown: set[str], allowed: set[str]) -> None:
     if "guardrails" in unknown and "use_guardrails" in allowed:
         unknown.discard("guardrails")
-    return unknown
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise _bad_request(f"Unsupported request field(s): {names}")
+
+
+def _parse_strict_extra_container(
+    container_name: str, raw_value: Any
+) -> dict[str, Any]:
+    if isinstance(raw_value, str):
+        try:
+            parsed = json.loads(raw_value)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise _bad_request(f"{container_name} is not valid JSON") from exc
+    else:
+        parsed = raw_value
+    if not isinstance(parsed, dict):
+        raise _bad_request(f"{container_name} must be a JSON object")
+    return flatten_extra_params(dict(parsed))
 
 
 def reject_unknown_request_fields(
@@ -311,35 +329,22 @@ def reject_unknown_request_fields(
     """Reject undeclared top-level and extra-container request fields with HTTP 400."""
     allowed = set(allowed_fields)
     extra = dict(getattr(request, "model_extra", None) or {})
-    unknown: set[str] = set()
-
-    direct = {
-        key: value
-        for key, value in extra.items()
-        if key not in _REQUEST_EXTRA_CONTAINERS
-    }
-    direct = flatten_extra_params(direct)
-    unknown.update(_collect_unknown_keys(direct.keys(), allowed))
+    direct = flatten_extra_params(
+        {
+            key: value
+            for key, value in extra.items()
+            if key not in _REQUEST_EXTRA_CONTAINERS
+        }
+    )
+    unknown = {key for key in direct if key not in allowed}
 
     for container_name in _REQUEST_EXTRA_CONTAINERS:
         if container_name not in extra or extra[container_name] is None:
             continue
-        raw_container = extra[container_name]
-        if isinstance(raw_container, str):
-            try:
-                parsed = json.loads(raw_container)
-            except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                raise _bad_request(f"{container_name} is not valid JSON") from exc
-        else:
-            parsed = raw_container
-        if not isinstance(parsed, dict):
-            raise _bad_request(f"{container_name} must be a JSON object")
-        nested = flatten_extra_params(dict(parsed))
-        unknown.update(_collect_unknown_keys(nested.keys(), allowed))
+        nested = _parse_strict_extra_container(container_name, extra[container_name])
+        unknown.update(key for key in nested if key not in allowed)
 
-    if unknown:
-        names = ", ".join(sorted(unknown))
-        raise _bad_request(f"Unsupported request field(s): {names}")
+    _raise_if_unknown_fields(unknown, allowed)
 
 
 def reject_unknown_form_fields(
@@ -348,16 +353,18 @@ def reject_unknown_form_fields(
     allowed_fields: Collection[str],
     bracket_fields: Collection[str] = (),
     extra_containers: Mapping[str, Any] | None = None,
+    allow_arbitrary_uploads: bool = False,
 ) -> None:
-    """Reject undeclared non-file multipart form fields and JSON extra keys with HTTP 400."""
+    """Reject undeclared multipart form fields and JSON extra keys with HTTP 400."""
     allowed = set(allowed_fields)
     bracket_allowed = set(bracket_fields)
+    supported_containers = set(extra_containers or ())
     unknown: set[str] = set()
 
     for key, value in raw_form.multi_items():
-        if isinstance(value, StarletteUploadFile):
+        if allow_arbitrary_uploads and isinstance(value, StarletteUploadFile):
             continue
-        if key in _REQUEST_EXTRA_CONTAINERS or key in allowed:
+        if key in supported_containers or key in allowed:
             continue
         if key.endswith("[]") and key[:-2] in bracket_allowed:
             continue
@@ -366,23 +373,10 @@ def reject_unknown_form_fields(
     for container_name, raw_value in (extra_containers or {}).items():
         if not raw_value:
             continue
-        if isinstance(raw_value, str):
-            try:
-                parsed = json.loads(raw_value)
-            except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                raise _bad_request(f"{container_name} is not valid JSON") from exc
-        else:
-            parsed = raw_value
-        if not isinstance(parsed, dict):
-            raise _bad_request(f"{container_name} must be a JSON object")
-        nested = flatten_extra_params(dict(parsed))
-        unknown.update(_collect_unknown_keys(nested.keys(), allowed))
+        nested = _parse_strict_extra_container(container_name, raw_value)
+        unknown.update(key for key in nested if key not in allowed)
 
-    if "guardrails" in unknown and "use_guardrails" in allowed:
-        unknown.discard("guardrails")
-    if unknown:
-        names = ", ".join(sorted(unknown))
-        raise _bad_request(f"Unsupported request field(s): {names}")
+    _raise_if_unknown_fields(unknown, allowed)
 
 
 def parse_form_extra_value(value: Any) -> Any:
@@ -395,6 +389,14 @@ def parse_form_extra_value(value: Any) -> Any:
         return value
 
 
+def scalar_form_values(form: Any, field_name: str) -> list[Any]:
+    """Return non-file values for ``field_name`` from a multipart form or dict."""
+    raw_values = (
+        form.getlist(field_name) if isinstance(form, FormData) else [form[field_name]]
+    )
+    return [item for item in raw_values if not isinstance(item, StarletteUploadFile)]
+
+
 def form_model_kwargs(
     form: Any,
     sampling_params_cls: type[SamplingParams],
@@ -404,10 +406,14 @@ def form_model_kwargs(
     declared constructor fields sent as form fields."""
     kwargs = {}
     for field_name in get_sampling_request_extra_fields(sampling_params_cls, api):
-        if field_name in form:
-            value = parse_form_extra_value(form[field_name])
-            if value is not None:
-                kwargs[field_name] = value
+        if field_name not in form:
+            continue
+        scalar_values = scalar_form_values(form, field_name)
+        if not scalar_values:
+            continue
+        value = parse_form_extra_value(scalar_values[-1])
+        if value is not None:
+            kwargs[field_name] = value
     return kwargs
 
 
@@ -581,6 +587,9 @@ _TRANSPORT_MEDIA_FIELDS = (
 )
 
 
+_MAX_FILE_URI_LEN = 4096
+
+
 def _validate_remote_media_value(
     field_name: str, value: str, *, structured: bool = False
 ) -> None:
@@ -589,49 +598,60 @@ def _validate_remote_media_value(
     http(s) URLs must pass the shared media URL policy (public hosts only);
     ``data:`` URLs are self-contained and allowed; registered per-request
     ``upload://`` references are allowed; local paths and base64 payloads have
-    no scheme and are allowed. Any other scheme-like prefix (``file:``,
-    ``concat:``, ``ftp:``, ...) is rejected: loaders such as PyAV/FFmpeg would
-    interpret it as a fetch protocol. So is a value whose text before the first
-    ``/`` holds ``:`` other than a one-letter drive, and one that starts with
-    ``subfile,``: FFmpeg reads both ``subfile,,start,0,end,9,,:http:h/x`` and
-    ``subfile,//:http:h/x`` as protocol strings with no URL scheme. No DNS
-    lookup here (this runs on the event loop); a hostname's addresses are
-    checked when the loader connects.
+    no scheme and are allowed. Structured media fields additionally accept
+    inline/archive schemes and local ``file:`` URIs that ``RequestMedia.admit``
+    snapshots under the local-media policy. Any other scheme-like prefix
+    (``concat:``, ``ftp:``, direct ``file:``, ...) or FFmpeg ``subfile,``
+    protocol string is rejected. Inline schemes are matched on a bounded prefix
+    so multi-megabyte payloads never enter ``urllib.parse``'s LRU cache.
     """
-    head = value.split("/", 1)[0]
-    colon = head.find(":")
-    names_protocol = value.lower().startswith("subfile,") or (
-        colon >= 0 and not (colon == 1 and head[0].isalpha())
-    )
-    allowed_inline = (
-        ("data", "base64", "tar+offset", "tar+b64header") if structured else ("data",)
-    )
-    try:
-        scheme = urlparse(value).scheme.lower()
-        if scheme in ("http", "https"):
-            check_remote_media_url(value)
-        elif scheme == "upload" and is_registered_upload_ref(value):
-            return
-        elif scheme not in allowed_inline and ("://" in value or names_protocol):
-            raise _bad_request(
-                f"{field_name} must be a local path, a base64 payload, or an http(s) media URL"
-            )
+    prefix_lower = value[:16].lower()
+    if prefix_lower.startswith("data:"):
         return
-    except ValueError:
-        pass
-    # Parser and policy diagnostics can include request data or operator configuration.
-    raise _bad_request(f"{field_name} points to a disallowed media URL")
+    if structured and prefix_lower.startswith(
+        ("base64:", "tar+offset:", "tar+b64header:")
+    ):
+        return
+    if structured and prefix_lower.startswith("file:"):
+        if len(value) > _MAX_FILE_URI_LEN:
+            raise _bad_request(f"{field_name} must be a local file URI")
+        uri = urlsplit(value)
+        if uri.netloc not in ("", "localhost") or not uri.path.startswith("/"):
+            raise _bad_request(f"{field_name} must be a local file URI")
+        return
+    if is_upload_uri(value):
+        if is_registered_upload_ref(value):
+            return
+        raise _bad_request(
+            f"{field_name} must be a local path, a base64 payload, or an http(s) media URL"
+        )
+    if prefix_lower.startswith(("http://", "https://")):
+        try:
+            check_remote_media_url(value)
+            return
+        except ValueError:
+            pass
+        # Parser and policy diagnostics can include request data or operator configuration.
+        raise _bad_request(f"{field_name} points to a disallowed media URL")
+
+    slash = value.find("/")
+    colon = value.find(":", 0, slash if slash >= 0 else len(value))
+    names_protocol = prefix_lower.startswith("subfile,") or (
+        colon >= 0 and not (colon == 1 and value[0].isalpha())
+    )
+    if names_protocol or "://" in value:
+        raise _bad_request(
+            f"{field_name} must be a local path, a base64 payload, or an http(s) media URL"
+        )
 
 
-def _validate_direct_media_field(
-    field_name: str, value: Any, *, structured: bool = False
-) -> None:
+def _validate_direct_media_field(field_name: str, value: Any) -> None:
     if value is None:
         return
     values = value if isinstance(value, (list, tuple)) else [value]
     for item in values:
         if isinstance(item, str) and item:
-            _validate_remote_media_value(field_name, item, structured=structured)
+            _validate_remote_media_value(field_name, item)
 
 
 def _validate_structured_media_value(
