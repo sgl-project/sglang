@@ -94,15 +94,6 @@ class TestVerifyMaskGate(CustomTestCase):
                 self.assertIsNone(_create(**overrides))
 
 
-def _mask(numel, **kwargs):
-    return VerifyMask(
-        buffer=torch.zeros(numel, dtype=torch.bool),
-        mode=TreeMaskMode.QLEN_ONLY,
-        max_bs=_MAX_BS,
-        **kwargs,
-    )
-
-
 class TestTrtllmMhaVerifyMask(CustomTestCase):
     """TRT-LLM MHA's target verify reads no tree mask. With
     SGLANG_OPT_TRTLLM_MHA_CHAIN_VERIFY, a topk-1 target declares an unread mask, which
