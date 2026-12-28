@@ -10,6 +10,10 @@ from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.graph_variants import (
+    DSV41_UNKNOWN_MAX_SEQ_LEN,
+    Dsv41CandidateGraphVariants,
+)
 from sglang.srt.layers.cp.utils import get_cp_strategy
 from sglang.srt.layers.dp_attention import (
     dp_gather_slot,
@@ -39,7 +43,10 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.encoder_swa_replay import folded_replay_rows
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner import PrefillCudaGraphRunner
+from sglang.srt.model_executor.runner import (
+    DecodeCudaGraphRunner,
+    PrefillCudaGraphRunner,
+)
 from sglang.srt.observability.metrics_collector import (
     DPBalanceStats,
     DPCooperationInfo,
@@ -52,12 +59,14 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.utils import is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
 _ENABLE_METRICS_DP_ATTENTION = envs.SGLANG_ENABLE_METRICS_DP_ATTENTION.get()
+_is_hip = is_hip()
 
 # The MLP-sync gather carries each attention-DP group's listener drain state
 # (see DPDrainColumn).
@@ -186,6 +195,8 @@ class MLPSyncBatchInfo:
     profiler_decode_hold: bool = False
     # A scheduler extension's word for this rank (see DPExtensionWord).
     extension_word: int = 0
+    # Longest-request bound for DSV4.1 candidate graph variant (0: none).
+    graph_max_seq_len: int = 0
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -203,6 +214,7 @@ class MLPSyncBatchInfo:
     global_attention_pairs: list[int] = None
     tbo_split_seq_index: torch.Tensor = None
     global_forward_mode: int = None
+    global_graph_max_seq_len: int = 0
     dp_cooperation_info: Optional[DPCooperationInfo] = None
 
     def _get_local_tensor(self, device, dtype=torch.int64) -> torch.Tensor:
@@ -227,6 +239,7 @@ class MLPSyncBatchInfo:
                 int(self.full_gc_vote),
                 int(self.profiler_decode_hold),
                 self.extension_word,
+                self.graph_max_seq_len,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -254,6 +267,7 @@ class MLPSyncBatchInfo:
                 0,  # full_gc_vote
                 1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # extension_word
+                0,  # graph_max_seq_len
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -273,6 +287,7 @@ class MLPSyncBatchInfo:
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
         self.any_full_gc_vote = self.full_gc_vote
+        self.global_graph_max_seq_len = self.graph_max_seq_len
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
                 self.tp0_info_cpu[:, 5].tolist()
@@ -367,6 +382,7 @@ class MLPSyncBatchInfo:
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
         self.any_profiler_decode_hold = bool(global_info_cpu[..., 15].max())
         self.global_extension_words = global_info_cpu[..., 16]
+        self.global_graph_max_seq_len = int(tp0_info_cpu[:, 17].max())
         self.global_rank_num_tokens = global_info_cpu[..., 0]
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
@@ -400,6 +416,7 @@ def _update_gather_batch(
     require_mlp_tp_gather: bool,
     draft_require_mlp_tp_gather: Optional[bool] = None,
     skip_global_metadata=False,
+    uniform_graph_variant: bool = False,
 ):
     if not require_mlp_tp_gather:
         batch.global_num_tokens = [mlp_sync_info.num_tokens]
@@ -443,6 +460,9 @@ def _update_gather_batch(
     batch.can_run_dp_prefill_cuda_graph = mlp_sync_info.can_run_prefill_cuda_graph
     batch.dp_prefill_cuda_graph_max_prefix_len = (
         mlp_sync_info.prefill_cuda_graph_max_prefix_len
+    )
+    batch.dp_graph_max_seq_len = (
+        mlp_sync_info.global_graph_max_seq_len if uniform_graph_variant else None
     )
 
 
@@ -594,6 +614,52 @@ def _local_prefill_cuda_graph_vote(
         has_bidir_blocks=mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         and _has_bidir_prefill_reqs(local_batch),
     )
+
+
+def _dsv41_candidate_variants(
+    model_runner: ModelRunner,
+) -> Optional[Dsv41CandidateGraphVariants]:
+    """The target's DSV4.1 candidate graph variants on ROCm, else None."""
+    if not _is_hip:
+        return None
+    runner = model_runner.decode_cuda_graph_runner
+    # None, or the EagerRunner, when decode graphs are off.
+    if not isinstance(runner, DecodeCudaGraphRunner):
+        return None
+    variants = runner.attention_graph_variants
+    return variants if isinstance(variants, Dsv41CandidateGraphVariants) else None
+
+
+def _local_graph_max_seq_len(
+    local_batch: Optional[ScheduleBatch],
+    variants: Dsv41CandidateGraphVariants,
+) -> int:
+    """An upper bound of the longest request this rank's decode or DSpark verify
+    graph serves (0 when idle, DSV41_UNKNOWN_MAX_SEQ_LEN when unknown); the
+    max over ranks is never below what any rank would select on its own."""
+    if (
+        local_batch is None
+        or local_batch.forward_mode.is_prebuilt()
+        or local_batch.forward_mode.is_idle()
+        or not local_batch.forward_mode.is_decode()
+    ):
+        return 0
+    lengths = local_batch.seq_lens_cpu
+    local_max = (
+        int(lengths.max()) if lengths is not None and lengths.numel() > 0 else None
+    )
+    if variants.verify_extra_tokens:
+        from sglang.srt.speculative.dspark_components.dspark_verify import (
+            candidate_request_length_bound,
+        )
+
+        bound = candidate_request_length_bound(
+            local_batch.reqs, variants.verify_extra_tokens
+        )
+        if bound is None:
+            return DSV41_UNKNOWN_MAX_SEQ_LEN
+        return max(bound, local_max or 0)
+    return DSV41_UNKNOWN_MAX_SEQ_LEN if local_max is None else local_max
 
 
 def _local_attention_pairs(local_batch: Optional[ScheduleBatch]) -> int:
@@ -874,6 +940,9 @@ def prepare_mlp_sync_batch_raw(
             local_forward_mode=local_forward_mode,
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
+    candidate_variants = (
+        _dsv41_candidate_variants(model_runner) if num_dp_ranks > 1 else None
+    )
 
     mlp_sync_info = MLPSyncBatchInfo(
         num_dp_ranks=num_dp_ranks,
@@ -900,6 +969,11 @@ def prepare_mlp_sync_batch_raw(
             profiler_decode_hold is not None and profiler_decode_hold.local
         ),
         extension_word=extension_word.local if extension_word is not None else 0,
+        graph_max_seq_len=(
+            _local_graph_max_seq_len(local_batch, candidate_variants)
+            if candidate_variants is not None
+            else 0
+        ),
     )
 
     if num_dp_ranks == 1:
@@ -992,6 +1066,7 @@ def prepare_mlp_sync_batch_raw(
             require_mlp_tp_gather,
             draft_require_mlp_tp_gather,
             skip_global_metadata=not metadata_ready,
+            uniform_graph_variant=candidate_variants is not None and metadata_ready,
         )
 
     # Set on `local_batch`, not `batch_to_gather`: for PREBUILT batches the

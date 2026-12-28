@@ -23,6 +23,10 @@ from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.scheduler_components import dp_attn  # noqa: E402
 from sglang.srt.model_executor.cuda_graph_config import Backend  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
+from sglang.srt.model_executor.runner import (  # noqa: E402
+    DecodeCudaGraphRunner,
+    EagerRunner,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=76, suite="base-a-test-cpu")
@@ -157,6 +161,7 @@ class TestDPBalanceStats(CustomTestCase):
             patch.object(dp_attn, "_ENABLE_METRICS_DP_ATTENTION", True),
             patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
             patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+            patch.object(dp_attn, "dp_gather_slot", return_value=1),
             patch.object(dp_attn, "dp_gather_slot", return_value=0),
             patch.object(
                 dp_attn,
@@ -194,6 +199,7 @@ class TestDPBalanceStats(CustomTestCase):
                     prefill_cuda_graph_runner=None,
                     spec_algorithm=SpeculativeAlgorithm.NONE,
                     model_config=object(),
+                    decode_cuda_graph_runner=None,
                 ),
                 get_idle_batch=get_idle_batch
                 or Mock(side_effect=AssertionError("local batch must not be replaced")),
@@ -542,6 +548,7 @@ class TestDPStepCounter(CustomTestCase):
                 prefill_cuda_graph_runner=None,
                 spec_algorithm=SpeculativeAlgorithm.NONE,
                 model_config=object(),
+                decode_cuda_graph_runner=None,
             ),
             req_to_token_pool=None,
             token_to_kv_pool_allocator=None,
@@ -823,6 +830,202 @@ class TestDPAlignedProfilerDecodeWindow(CustomTestCase):
         self.assertEqual(self._run(ForwardMode.IDLE), (expected, expected))
         with envs.SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS.override(1):
             self.assertEqual(self._run(ForwardMode.IDLE), ([], []))
+
+
+class TestDsv41GraphMaxSeqLenColumn(CustomTestCase):
+    """On ROCm the DSV4.1 candidate graph bound rides the MLP-sync gather, so
+    every attention-DP rank selects the same graph variant."""
+
+    def _variants(self, verify_extra_tokens=0):
+        from sglang.srt.layers.attention.graph_variants import (
+            DSV41_CANDIDATE_FILTERED,
+            Dsv41CandidateGraphVariants,
+        )
+
+        return Dsv41CandidateGraphVariants(
+            graph_limits=(("candidate_unfiltered", 16384),),
+            capture_labels=("candidate_unfiltered", DSV41_CANDIDATE_FILTERED),
+            verify_extra_tokens=verify_extra_tokens,
+        )
+
+    def _gather(
+        self,
+        batch,
+        *,
+        peer_value: int,
+        variants=None,
+        is_hip=True,
+        num_dp_ranks=2,
+    ):
+        tbo_preparer = Mock()
+        tbo_preparer.prepare_all_gather.return_value = (True, ForwardMode.DECODE.value)
+        tbo_preparer.compute_output.return_value = (None, ForwardMode.DECODE)
+        self.sent = None
+
+        def fake_exchange(output, local, group, **_):
+            self.sent = int(local[17])
+            peer = local.clone()
+            peer[17] = peer_value
+            output.copy_(torch.stack([local, peer]).flatten())
+
+        adapter = dp_attn.SchedulerDPAttnAdapter(
+            model_runner=SimpleNamespace(
+                prefill_cuda_graph_runner=None,
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+                model_config=object(),
+                decode_cuda_graph_runner=Mock(
+                    spec=DecodeCudaGraphRunner, attention_graph_variants=variants
+                ),
+            ),
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=None,
+            tree_cache=None,
+            offload_tags=set(),
+            model_config=None,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            get_require_mlp_sync=lambda: True,
+        )
+        with (
+            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
+            patch.object(dp_attn, "_is_hip", is_hip),
+            patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
+            patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+            patch.object(dp_attn, "dp_gather_slot", return_value=1),
+            patch.object(
+                dp_attn,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    num_dp_ranks=num_dp_ranks,
+                    attn_dp_size=num_dp_ranks,
+                    attn_tp_size=1,
+                    attn_cp_size=1,
+                    pp_size=1,
+                    dwdp_size=1,
+                    tp_group=SimpleNamespace(
+                        device_group=object(),
+                        device="cpu",
+                        cpu_group=object(),
+                        active_ranks_cpu=torch.ones(2, dtype=torch.int64),
+                    ),
+                ),
+            ),
+            patch.object(dp_attn, "check_cuda_graph_backend", return_value=False),
+            patch.object(dp_attn, "cuda_graph_fully_disabled", return_value=False),
+            patch.object(dp_attn, "require_mlp_tp_gather", return_value=True),
+            patch.object(
+                dp_attn,
+                "get_schedule",
+                return_value=SimpleNamespace(
+                    disable_overlap_schedule=True,
+                    runs_ahead_of_forwards=False,
+                ),
+            ),
+            patch.object(dp_attn, "exchange_sync_rows", side_effect=fake_exchange),
+        ):
+            return adapter.prepare_mlp_sync_batch(batch)
+
+    @staticmethod
+    def _decode_batch(seq_lens, reqs=()):
+        return SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=lambda: len(seq_lens),
+            spec_info=None,
+            reqs=list(reqs),
+            seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
+            dp_balance_stats=None,
+        )
+
+    def test_decode_bound_is_the_max_over_ranks(self):
+        batch = self._decode_batch([30, 70])
+        out = self._gather(batch, peer_value=500, variants=self._variants())
+        self.assertEqual(self.sent, 70)
+        self.assertEqual(out.dp_graph_max_seq_len, 500)
+        out = self._gather(
+            self._decode_batch([900]), peer_value=0, variants=self._variants()
+        )
+        self.assertEqual(out.dp_graph_max_seq_len, 900)
+
+    def test_verify_bound_covers_request_budgets(self):
+        req = SimpleNamespace(
+            rid="r",
+            seqlen=12,
+            origin_input_ids=[0] * 10,
+            sampling_params=SimpleNamespace(max_new_tokens=32),
+        )
+        batch = self._decode_batch([12], reqs=[req])
+        out = self._gather(batch, peer_value=0, variants=self._variants(6))
+        self.assertEqual(self.sent, 48)
+        self.assertEqual(out.dp_graph_max_seq_len, 48)
+        req.to_finish = object()
+        self._gather(batch, peer_value=0, variants=self._variants(6))
+        self.assertEqual(self.sent, dp_attn.DSV41_UNKNOWN_MAX_SEQ_LEN)
+
+    def test_unbounded_decode_rank_forces_the_fallback(self):
+        batch = self._decode_batch([5])
+        batch.seq_lens_cpu = None
+        out = self._gather(batch, peer_value=0, variants=self._variants())
+        self.assertEqual(out.dp_graph_max_seq_len, dp_attn.DSV41_UNKNOWN_MAX_SEQ_LEN)
+
+    def test_idle_rank_sends_zero_and_takes_the_peer_bound(self):
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.IDLE,
+            batch_size=lambda: 0,
+            spec_info=None,
+            reqs=[],
+            seq_lens_cpu=torch.empty(0, dtype=torch.int64),
+            dp_balance_stats=None,
+        )
+        out = self._gather(batch, peer_value=321, variants=self._variants())
+        self.assertEqual(self.sent, 0)
+        self.assertEqual(out.dp_graph_max_seq_len, 321)
+
+    def test_variants_come_only_from_a_decode_graph_runner(self):
+        variants = self._variants()
+        graph_runner = Mock(
+            spec=DecodeCudaGraphRunner, attention_graph_variants=variants
+        )
+        with patch.object(dp_attn, "_is_hip", True):
+            self.assertIs(
+                dp_attn._dsv41_candidate_variants(
+                    SimpleNamespace(decode_cuda_graph_runner=graph_runner)
+                ),
+                variants,
+            )
+            for runner in (None, Mock(spec=EagerRunner)):
+                self.assertIsNone(
+                    dp_attn._dsv41_candidate_variants(
+                        SimpleNamespace(decode_cuda_graph_runner=runner)
+                    ),
+                    runner,
+                )
+
+    def test_other_configs_keep_local_selection(self):
+        for kwargs in (
+            dict(variants=None),
+            dict(variants=self._variants(), is_hip=False),
+            dict(variants=object()),
+        ):
+            out = self._gather(self._decode_batch([70]), peer_value=0, **kwargs)
+            self.assertEqual(self.sent, 0, kwargs)
+            self.assertIsNone(out.dp_graph_max_seq_len, kwargs)
+        info = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=1,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=0,
+            num_tokens_for_logprob=0,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=False,
+            local_forward_mode=ForwardMode.IDLE.value,
+        )
+        self.assertEqual(info._get_fallback_tensor(device="cpu")[17].item(), 0)
+        info.graph_max_seq_len = 77
+        info.finalize_local()
+        self.assertEqual(info.global_graph_max_seq_len, 77)
+        self.assertEqual(info.tp0_info_cpu[:, 17].tolist(), [77])
 
 
 _EXCHANGE_WORLDS = (2, 3, 4, 5, 6, 8)

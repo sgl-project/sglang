@@ -5,6 +5,11 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.layers.attention.graph_variants import (
+    DSV41_CANDIDATE_FILTERED,
+    DSV41_UNKNOWN_MAX_SEQ_LEN,
+    Dsv41CandidateGraphVariants,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -32,6 +37,62 @@ class TestVerifyCandidateGraph(CustomTestCase):
             )
         batch.seq_lens_cpu = None
         self.assertFalse(low_ratio_decode_rows_fit_candidate_span(backend, batch))
+
+
+def _variants(verify_extra_tokens: int) -> Dsv41CandidateGraphVariants:
+    graph_limits = (("candidate_all", 2048), ("candidate_unfiltered", 16384))
+    if verify_extra_tokens:
+        graph_limits = graph_limits[1:]
+    return Dsv41CandidateGraphVariants(
+        graph_limits=graph_limits,
+        capture_labels=tuple(v for v, _ in graph_limits) + (DSV41_CANDIDATE_FILTERED,),
+        verify_extra_tokens=verify_extra_tokens,
+    )
+
+
+def _batch(seq_lens, dp_graph_max_seq_len=None, spec_bound=None):
+    return SimpleNamespace(
+        seq_lens_cpu=None if seq_lens is None else torch.tensor(seq_lens),
+        spec_info=SimpleNamespace(candidate_max_seq_len_upper_bound=spec_bound),
+        dp_graph_max_seq_len=dp_graph_max_seq_len,
+    )
+
+
+class TestAttentionDpUniformVariant(CustomTestCase):
+    def test_idle_and_busy_ranks_select_the_same_variant(self):
+        """Under attention DP an idle rank (no lengths) and a busy one select from the
+        gathered bound, so both replay the same graph in decode and in verify."""
+        for extra, bound in ((0, 100), (6, 100), (0, 3000), (6, 20000)):
+            variants = _variants(extra)
+            idle = variants.select(_batch([], dp_graph_max_seq_len=bound))
+            busy = variants.select(_batch([10, 20], dp_graph_max_seq_len=bound))
+            verify_idle = variants.select(
+                _batch(None, dp_graph_max_seq_len=bound, spec_bound=None)
+            )
+            self.assertEqual(idle, busy, (extra, bound))
+            self.assertEqual(idle, verify_idle, (extra, bound))
+            self.assertEqual(idle, variants.select_for_max_seq_len(bound))
+
+    def test_unknown_bound_takes_the_fallback(self):
+        for extra in (0, 6):
+            self.assertEqual(
+                _variants(extra).select(
+                    _batch([10], dp_graph_max_seq_len=DSV41_UNKNOWN_MAX_SEQ_LEN)
+                ),
+                DSV41_CANDIDATE_FILTERED,
+            )
+
+    def test_without_the_bound_selection_is_local(self):
+        decode = _variants(0)
+        self.assertEqual(decode.select(_batch([10])), "candidate_all")
+        self.assertEqual(decode.select(_batch([3000])), "candidate_unfiltered")
+        self.assertEqual(decode.select(_batch([])), DSV41_CANDIDATE_FILTERED)
+        verify = _variants(6)
+        self.assertEqual(
+            verify.select(_batch(None, spec_bound=100)), "candidate_unfiltered"
+        )
+        self.assertEqual(verify.select(_batch(None)), DSV41_CANDIDATE_FILTERED)
+        self.assertEqual(verify.select(_batch([16379])), DSV41_CANDIDATE_FILTERED)
 
 
 if __name__ == "__main__":
