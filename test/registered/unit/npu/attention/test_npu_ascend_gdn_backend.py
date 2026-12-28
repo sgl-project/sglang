@@ -446,6 +446,38 @@ class TestForwardExtend(CustomTestCase):
 
 
 class TestChunkGdn(CustomTestCase):
+    def test_chunk_buffer_and_dispatch_follow_state_dtype(self):
+        backend = _make_backend()
+        backend.actual_seq_lengths = torch.tensor([65, 1], dtype=torch.int32)
+        offsets = torch.tensor([0, 65, 66], dtype=torch.int32)
+        k = torch.zeros(66, 1, 8, dtype=torch.bfloat16)
+        v = torch.zeros(66, 2, 4, dtype=torch.bfloat16)
+        beta = torch.ones(66, 2, dtype=torch.bfloat16)
+        for arch22 in (True, False):
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(arch22=arch22, dtype=dtype):
+                    state = torch.zeros(2, 2, 4, 8, dtype=dtype)
+                    with (
+                        patch.object(gdn_mod, "is_npu_arch22", return_value=arch22),
+                        patch.object(gdn_mod, "l2norm_fwd", side_effect=lambda x: x),
+                        patch.object(
+                            gdn_mod, "prepare_chunk_indices", return_value=range(3)
+                        ),
+                        patch.object(
+                            gdn_mod, "chunk_gated_delta_rule", return_value=(v, state)
+                        ) as op,
+                    ):
+                        _, _, h = backend.chunk_gdn(
+                            k, k, v, beta.float(), beta, state, offsets
+                        )
+                    self.assertEqual(h.shape, (3, 2, 4, 8))
+                    self.assertEqual(h.dtype, dtype)
+                    self.assertIs(op.call_args.kwargs["chunk_state"], h)
+                    expected = (
+                        "torch_native" if arch22 and dtype == torch.float32 else "auto"
+                    )
+                    self.assertEqual(op.call_args.kwargs["impl"], expected)
+
     def test_chunk_gdn_returns_state_and_h(self):
         backend = _make_backend()
         backend.actual_seq_lengths = torch.tensor([3, 3], dtype=torch.int32)

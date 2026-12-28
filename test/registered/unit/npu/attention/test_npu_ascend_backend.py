@@ -32,6 +32,7 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
 from sglang.srt.layers.cp import base as cp_base
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
+from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor import forward_context as fc
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -136,6 +137,98 @@ class TestReshapeKvForFiaNz(CustomTestCase):
         self.assertTrue(
             torch.equal(result.flatten().view(torch.uint8), tensor.view(torch.uint8))
         )
+
+
+class TestPackedPrefillCausality(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        backend = SimpleNamespace(
+            is_dllm_model=False,
+            use_mla=False,
+            use_quant_flash_attn=False,
+            _is_swa_layer=lambda layer: False,
+            _can_use_tnd=AscendAttnBackend._can_use_tnd,
+            page_size=1,
+            fia_mask=torch.ones((3, 3), dtype=torch.bool).triu(1),
+            token_to_kv_pool=MagicMock(),
+        )
+        lengths = [2, 1]
+        backend.forward_metadata = ForwardMetadata(
+            block_tables=torch.tensor([[0, 1], [2, 0]]),
+            seq_lens_list_cumsum=[2, 3],
+            seq_lens_cpu_int=torch.tensor(lengths),
+            seq_lens=torch.tensor(lengths),
+            extend_seq_lens_cpu_int=torch.tensor(lengths),
+        )
+        self.backend = backend
+        self.batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=None,
+            global_num_token_non_padded_cpu=3,
+            seq_lens=torch.tensor(lengths),
+            extend_seq_lens_cpu=lengths,
+        )
+
+    def _forward(self, head_dim, attn_type):
+        q = torch.zeros(3, 1, head_dim)
+        self.backend.token_to_kv_pool.get_key_buffer.return_value = q
+        self.backend.token_to_kv_pool.get_value_buffer.return_value = q
+        layer = SimpleNamespace(
+            attn_type=attn_type,
+            layer_id=0,
+            qk_head_dim=head_dim,
+            v_head_dim=head_dim,
+            tp_q_head_num=1,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            scaling=head_dim**-0.5,
+        )
+        return AscendAttnBackend.forward_extend(
+            self.backend, q, q, q, layer, self.batch, save_kv_cache=False
+        )
+
+    def test_fia_masks(self):
+        self.backend.use_fia = True
+        module = "sglang.srt.hardware_backend.npu.attention.ascend_backend"
+        for head_dim in (256, 64):  # TND and BSND, respectively
+            for attn_type in (AttentionType.ENCODER_ONLY, AttentionType.DECODER):
+                with self.subTest(head_dim=head_dim, attn_type=attn_type):
+                    fn = "fused_infer_attention_score" + (
+                        "_v2" if head_dim == 64 else ""
+                    )
+                    with patch(
+                        f"{module}.{fn}", side_effect=lambda **kw: (kw["query"], None)
+                    ) as fia:
+                        self._forward(head_dim, attn_type)
+                    self.assertEqual(fia.call_count, 2 if head_dim == 64 else 1)
+                    for call in fia.call_args_list:
+                        args = call.kwargs
+                        if attn_type == AttentionType.ENCODER_ONLY:
+                            self.assertEqual(args["sparse_mode"], 0)
+                            self.assertIsNone(args["atten_mask"])
+                        else:
+                            self.assertEqual(args["sparse_mode"], 3)
+                            torch.testing.assert_close(
+                                args["atten_mask"].squeeze(), self.backend.fia_mask
+                            )
+
+    def test_fa_causal_flag(self):
+        self.backend.use_fia = False
+        self.backend.use_fa = True
+        extension = SimpleNamespace(
+            flash_attn_with_kvcache=MagicMock(side_effect=lambda q, *args, **kwargs: q)
+        )
+        with (
+            patch.dict(sys.modules, {"flash_attn_npu_3": extension}),
+            patch.object(torch.Tensor, "npu", lambda t: t, create=True),
+        ):
+            for attn_type in (AttentionType.ENCODER_ONLY, AttentionType.DECODER):
+                with self.subTest(attn_type=attn_type):
+                    self._forward(256, attn_type)
+                    self.assertEqual(
+                        extension.flash_attn_with_kvcache.call_args.kwargs["causal"],
+                        attn_type == AttentionType.DECODER,
+                    )
 
 
 class TestGenerateMaskFlag(CustomTestCase):
