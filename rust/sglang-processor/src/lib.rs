@@ -66,7 +66,8 @@ pub use render::{
     ChatFormatter, ChatFormatterOptions, ChatPrepareOptions, DeepSeekTokenizer, EncodedPrompt,
     MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, OneOrMany, TemplateArgs, TemplateError,
     ThinkingTemplates, continues_final_message, extract_images, extract_videos, has_image_parts,
-    jinja_tools, load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
+    load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
+    template_tools,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::{ReasoningOptions, continuation_in_reasoning, prompt_starts_in_reasoning};

@@ -570,6 +570,9 @@ pub fn lower_chat_value(
             if last["content"].is_null() && parser.is_some() && request.separate_reasoning {
                 return Err(Unsupported("invalid_request"));
             }
+            if last["content"].is_array() && parser.is_some() {
+                return Err(Unsupported("continue_final_message"));
+            }
             Some(last["content"].as_str().unwrap_or_default().to_owned())
         }
         _ => None,
@@ -878,9 +881,10 @@ fn validate(
         return invalid;
     }
     if !request.messages.iter().all(|message| {
-        crate::chat_protocol::valid_message(message, |part, _| {
-            crate::chat_protocol::text_part(part)
-        })
+        crate::chat_protocol::valid_message(
+            message,
+            crate::chat_protocol::text_or_assistant_thinking_part,
+        )
     }) {
         return invalid;
     }
@@ -1608,7 +1612,6 @@ mod tests {
             json!([{"role": "USER", "content": "hi"}]),
             json!([{"role": "bot", "content": "hi"}]),
             json!([{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]),
-            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}]}]),
             json!([{"role": "user", "content": [{"type": "tool_reference"}]}]),
             json!([{"role": "user", "content": [{"type": "text"}]}]),
             json!([{"role": "user", "content": 1}]),
@@ -1619,6 +1622,28 @@ mod tests {
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": null}]}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"type": null, "function": {}}]}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": {"arguments": 1}}]}]),
+        ] {
+            assert_eq!(
+                unsupported(messages.clone()),
+                Some("invalid_request"),
+                "{messages}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_thinking_parts_are_validated_by_role_and_payload() {
+        assert_eq!(
+            unsupported(json!([{"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t"},
+                {"type": "reasoning", "text": "r", "thinking": null},
+                {"type": "text", "text": "a"},
+            ]}])),
+            None
+        );
+        for messages in [
+            json!([{"role": "user", "content": [{"type": "thinking", "thinking": "t"}]}]),
+            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "text": "both"}]}]),
         ] {
             assert_eq!(
                 unsupported(messages.clone()),
