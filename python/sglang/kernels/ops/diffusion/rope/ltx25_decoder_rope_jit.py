@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+from sglang.srt.utils import is_gfx1250_supported
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -26,6 +27,9 @@ def _jit_ltx25_decoder_rope_module(dtype: torch.dtype) -> Module:
                 f"ltx25_decoder_rope::LTX25DecoderRopeKernel<{args}>::run",
             ),
         ],
+        # HIP's __fmul_rn / __fadd_rn are plain operators that contract into FMAs; on
+        # gfx1250 the result then differs from the eager expression, which rounds each.
+        extra_cuda_cflags=["-ffp-contract=off"] if is_gfx1250_supported() else None,
     )
 
 
