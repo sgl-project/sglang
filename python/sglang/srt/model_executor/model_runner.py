@@ -154,6 +154,7 @@ from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv_cache_configurator import (
     KVCacheConfigResult,
+    MemoryPoolConfig,
     hybrid_swa_token_capacity,
     logical_token_capacity,
 )
@@ -243,7 +244,6 @@ from sglang.srt.model_executor.model_runner_components.weight_exporter import (
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
-from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.model_executor.runner import (
     BaseRunner,
     DecodeCudaGraphRunner,
