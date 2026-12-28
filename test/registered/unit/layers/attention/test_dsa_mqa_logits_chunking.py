@@ -63,9 +63,8 @@ def test_deterministic_inference_budget_ignores_free_memory():
     assert budget == _budget(deterministic=False, free_bytes=64 * 2**30)[0]
 
 
-def test_torch_packed_mqa_scores_respect_request_boundaries(monkeypatch):
+def test_torch_packed_mqa_scores_respect_request_boundaries():
     """Packed prefill must honor the Torch fallback and mask adjacent keys in each chunk."""
-    from sglang.kernels.ops.attention.dsv4 import topk
     from sglang.srt.environ import envs
     from sglang.srt.layers.attention import sparse_mqa_backend as mqa
     from sglang.srt.layers.attention.dsa.utils import resolve_fp8_mqa_logits_fn
@@ -75,38 +74,33 @@ def test_torch_packed_mqa_scores_respect_request_boundaries(monkeypatch):
     keys[[0, 2048, 2049, 2050], 0] = torch.tensor([1.0, 2.0, -4.0, float("nan")])
     scales = torch.ones(2051, 1)
     scales[2048:2050, 0] = torch.tensor([2.0, 4.0])
-    packed = keys.to(torch.float8_e4m3fn).view(torch.uint8), scales.view(torch.uint8)
-    backend = types.SimpleNamespace(
-        index_topk=2048,
-        ordered=False,
-        req_to_token=torch.arange(2 * 2049).view(2, 2049),
-        token_to_kv_pool=types.SimpleNamespace(
-            get_index_k_scale_buffer=lambda *_: packed
-        ),
-    )
-    batch = types.SimpleNamespace(
-        req_pool_indices=torch.arange(2), seq_lens=lens, seq_lens_cpu=lens
-    )
+    keys_u8 = keys.to(torch.float8_e4m3fn).view(torch.uint8)
+    scales_u8 = scales.view(torch.uint8)
     rows = mqa.SparseMqaRows(torch.arange(2), torch.tensor([2049, 1]))
     q = torch.zeros(2, 2, 128)
     q[:, 0, 0], q[:, 1, 0] = 1, -1
+    index_q = q.to(torch.float8_e4m3fn)
+    index_weights = torch.tensor([[2.0, 3.0], [2.0, 3.0]])
     chunks = []
-    monkeypatch.setattr(mqa, "_score_chunk_size", lambda _: 1)
-    monkeypatch.setattr(
-        topk, "topk_transform_packed_v2", lambda scores, *_, **kw: chunks.append(scores)
-    )
     resolve_fp8_mqa_logits_fn.cache_clear()
     try:
         with envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True):
-            mqa.SparseMqaAttnBackend._topk_slots(
-                backend,
-                types.SimpleNamespace(layer_id=0),
-                batch,
-                rows,
-                max_len=2049,
-                index_q=q.to(torch.float8_e4m3fn),
-                index_weights=torch.tensor([[2.0, 3.0], [2.0, 3.0]]),
+            fp8_mqa_logits, width, kv, starts, ends = mqa._prepare_packed_mqa_scorer(
+                keys_u8, scales_u8, lens, rows
             )
+            assert width == 2052
+            for start in range(rows.requests.numel()):
+                part = slice(start, start + 1)
+                chunks.append(
+                    fp8_mqa_logits(
+                        index_q[part],
+                        kv,
+                        index_weights[part],
+                        starts[part],
+                        ends[part],
+                        clean_logits=False,
+                    )
+                )
     finally:
         resolve_fp8_mqa_logits_fn.cache_clear()
     expected = torch.zeros(2, 2052)

@@ -86,6 +86,28 @@ def _causal_slots(req_to_token, req, rows, topk):
     return slots
 
 
+def _prepare_packed_mqa_scorer(
+    keys: torch.Tensor,
+    scales: torch.Tensor,
+    lens: torch.Tensor,
+    rows: SparseMqaRows,
+):
+    """Resolve the packed FP8 logits callable and prepare aligned KV views and ranges."""
+    from sglang.srt.layers.attention.dsa.utils import resolve_fp8_mqa_logits_fn
+
+    fp8_mqa_logits = resolve_fp8_mqa_logits_fn()
+    total = keys.shape[0]
+    # DeepGEMM needs a 16-byte-aligned row of FP32 scores.
+    width = (total + 3) // 4 * 4
+    if width != total:
+        keys = torch.nn.functional.pad(keys, (0, 0, 0, width - total))
+        scales = torch.nn.functional.pad(scales, (0, 0, 0, width - total))
+    kv = keys.view(torch.float8_e4m3fn), scales.view(torch.float32).flatten()
+    starts = (lens.cumsum(0, dtype=torch.int32) - lens)[rows.requests]
+    ends = starts + rows.context_lens
+    return fp8_mqa_logits, width, kv, starts, ends
+
+
 def _paged_topk_exceeds_limit(score_width: int) -> bool:
     # Mode 2 packs positions into 20 bits. Decode headroom can push a 1M
     # request table over the paged kernel's width limit even for shorter rows.
@@ -563,21 +585,13 @@ class SparseMqaAttnBackend(AttentionBackend):
         total = int(forward_batch.seq_lens_cpu.sum()) if max_len is not None else 0
         packed = 0 < total <= 1 << 20 and self.index_topk == 2048
         if packed:
-            from sglang.srt.layers.attention.dsa.utils import resolve_fp8_mqa_logits_fn
-
-            fp8_mqa_logits = resolve_fp8_mqa_logits_fn()
             lens = forward_batch.seq_lens.to(torch.int32)
             keys, scales = self.token_to_kv_pool.get_index_k_scale_buffer(
                 layer.layer_id, lens, page_table, total, max_len
             )
-            # DeepGEMM needs a 16-byte-aligned row of FP32 scores.
-            width = (total + 3) // 4 * 4
-            if width != total:
-                keys = torch.nn.functional.pad(keys, (0, 0, 0, width - total))
-                scales = torch.nn.functional.pad(scales, (0, 0, 0, width - total))
-            kv = keys.view(torch.float8_e4m3fn), scales.view(torch.float32).flatten()
-            starts = (lens.cumsum(0, dtype=torch.int32) - lens)[rows.requests]
-            ends = starts + rows.context_lens
+            fp8_mqa_logits, width, kv, starts, ends = _prepare_packed_mqa_scorer(
+                keys, scales, lens, rows
+            )
         else:
             width = page_table.shape[1] * INDEX_PAGE
             index_keys = self.token_to_kv_pool.get_index_k_with_scale_buffer(
