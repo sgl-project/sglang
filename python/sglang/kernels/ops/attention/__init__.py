@@ -266,6 +266,11 @@ register_op(
 
 # Public entry points inventoried by logical operator group (RFC #29630).
 register_op(
+    "attention.gr_paged_decode_attention",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM90_ONLY,
+)
+register_op(
     "attention.cute_sparse_mla_h16_fwd",
     KernelBackend.CUTE_DSL,
     spec.CUDA_SM90_ONLY,
