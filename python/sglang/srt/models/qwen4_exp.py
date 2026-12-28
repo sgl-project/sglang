@@ -3251,9 +3251,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 f"pooler.head.{name}" for name, _ in self.pooler.head.named_parameters()
             )
 
-        # After every shard is loaded: a BF16/FP16 table must not keep a leftover
-        # FP8 weight_scale from a mixed checkpoint.
-        _reset_stale_ple_weight_scales(ple_modules)
+        # Partial updates batch load_weights, so a later call may still switch
+        # the table to FP8; reset leftover BF16/FP16 scales only after a complete load.
+        if not is_partial_weight_update():
+            _reset_stale_ple_weight_scales(ple_modules)
 
         return loaded_params
 

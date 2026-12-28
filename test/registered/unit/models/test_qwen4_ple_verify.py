@@ -1,5 +1,7 @@
 """Qwen4 PLE verify padding must not overwrite live request state, and a
-BF16/FP16 PLE table must not keep a leftover FP8 weight_scale after load."""
+BF16/FP16 PLE table must not keep a leftover FP8 weight_scale after a complete
+load. Partial multi-call updates must keep an FP8 scale that arrives before
+the shards."""
 
 import logging
 import unittest
@@ -15,6 +17,9 @@ from sglang.srt.environ import envs
 from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _partial_weight_update_scope,
+)
 from sglang.srt.models import qwen3_vl, qwen4_exp
 from sglang.srt.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
@@ -435,6 +440,28 @@ class TestQwen4ExpStalePleWeightScale(CustomTestCase):
                         model, torch.bfloat16, 1.0, scale_first=scale_first
                     )
                 self.assertTrue(torch.all(embedding.weight_scale == 1.0))
+
+    def test_partial_update_keeps_fp8_scale_when_shards_arrive_later(self):
+        # Online updates batch load_weights; a scale that arrives before the
+        # FP8 shards must still be present after the table switches to FP8.
+        model = self._build_model(torch.bfloat16)
+        embedding = self._embedding(model)
+        scale_item = (
+            f"{_PLE_PREFIX}.weight_scale",
+            torch.tensor([_STALE_FP8_PLE_SCALE], dtype=torch.float32),
+        )
+        fp8_weight = torch.zeros(embedding.weight.shape, dtype=torch.bfloat16).to(
+            torch.float8_e4m3fn
+        )
+        weight_item = (f"{_PLE_PREFIX}.shard_0.weight", fp8_weight)
+        expected = torch.tensor([_STALE_FP8_PLE_SCALE], dtype=torch.bfloat16)
+        with _partial_weight_update_scope():
+            model.load_weights([scale_item])
+            self.assertEqual(embedding.weight.dtype, torch.bfloat16)
+            torch.testing.assert_close(embedding.weight_scale, expected)
+            model.load_weights([weight_item])
+        self.assertEqual(embedding.weight.dtype, torch.float8_e4m3fn)
+        torch.testing.assert_close(embedding.weight_scale, expected)
 
 
 if __name__ == "__main__":
