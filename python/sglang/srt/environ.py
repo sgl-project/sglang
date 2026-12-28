@@ -2781,6 +2781,9 @@ class Envs:
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MIN_HITS = EnvInt(2)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MAX_SEQLEN = EnvInt(6144)
 
+    # Shared reservation and chunking budget for Ling CSA scoring.
+    SGLANG_LING_CSA_WORKSPACE_MB = EnvInt(128)
+
     # ===================================================================
     # ERNIE 5.5
     # ===================================================================
