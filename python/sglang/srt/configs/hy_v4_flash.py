@@ -7,7 +7,6 @@ detection, MLA geometry, quantization) see them.
 """
 
 from copy import deepcopy
-from pathlib import Path
 from typing import Any, Optional
 
 import msgspec
@@ -413,7 +412,6 @@ def parse_dfly_config(
     text_config: HYV4FlashTextConfig,
     block_size: Optional[int] = None,
     *,
-    model_path: Optional[str | Path] = None,
     tp_size: Optional[int] = None,
 ) -> HYV4FlashDFlyConfig:
     spec = parse_dfly_spec(
@@ -422,7 +420,6 @@ def parse_dfly_config(
         layout=DFlyLayout(
             allow_window=False, allow_repeated_producers=False, allow_layer0_sparse=True
         ),
-        model_path=model_path,
     )
     config = HYV4FlashDFlyConfig(
         spec=spec,

@@ -634,7 +634,6 @@ def _handle_flash_dfly(server_args: ServerArgs) -> None:
         parse_dfly_config(
             text_config,
             int(cfg.speculative_num_draft_tokens),
-            model_path=cfg.model_path,
             tp_size=cfg.tp_size,
         )
     if cfg.enable_mixed_chunk:
@@ -1560,7 +1559,6 @@ def _handle_hy4_dfly(server_args: ServerArgs) -> None:
     spec = resolve_hyv4_dfly_spec(
         text_config,
         speculative_num_draft_tokens=num_draft_tokens,
-        model_path=cfg.model_path,
     )
     quantization_config = getattr(hf_config, "quantization_config", None)
     check_hyv4_dfly_quant_config(quantization_config)

@@ -41,7 +41,6 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import hunyuan_v4_vl
 from sglang.srt.models.hunyuan_v4_dfly import (
     DFlyDraftModel,
-    HYV4DFlyConfidenceHead,
     HYV4DFlyFusion,
     HYV4DFlyLogitCorrection,
 )
@@ -524,7 +523,12 @@ def test_dfly_fused_sparse_offsets_beyond_int32(
             assert writes[plane, query] == expected_writes.tolist()
 
 
-def test_dfly_flash_checkpoint_width_and_confidence(tmp_path, dfly_cuda_platform):
+def test_dfly_flash_checkpoint_width(tmp_path, dfly_cuda_platform):
+    """A cached snapshot can link its auxiliary confidence weights into blobs."""
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    tmp_path = tmp_path / "snapshots" / "revision"
+    tmp_path.mkdir(parents=True)
     config = {
         "architectures": ["HYV4FlashForConditionalGeneration"],
         "model_type": "hy_v4_flash",
@@ -548,21 +552,23 @@ def test_dfly_flash_checkpoint_width_and_confidence(tmp_path, dfly_cuda_platform
         "dfly_enable_confidence_head": True,
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
-    save_file(
-        {"model.dfly_layers.confidence_head.proj.weight": torch.zeros(1, 64 + 16)},
-        tmp_path / "model.safetensors",
+    key = "model.dfly_layers.confidence_head.proj.weight"
+    save_file({key: torch.zeros(1, 80)}, blobs / "shard")
+    (tmp_path / "shard.safetensors").symlink_to("../../blobs/shard")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "shard.safetensors"}})
     )
     args = _dfly_server_args(str(tmp_path), tp_size=4)
     handle_speculative_decoding(args)
     assert resolution_result(args, "speculative_num_draft_tokens") == 8
     text = HYV4FlashConfig.from_pretrained(tmp_path).text_config
-    spec = parse_dfly_config(text, model_path=tmp_path, tp_size=4).spec
+    spec = parse_dfly_config(text, tp_size=4).spec
     assert (spec.verify_width, spec.query_width, spec.logit_correction_num_slots) == (
         8,
         7,
         7,
     )
-    assert spec.confidence_head_with_lc and spec.mtp_fusion == "fuse012"
+    assert spec.mtp_fusion == "fuse012"
 
     with pytest.raises(ValueError, match="dsa-topk-backend"):
         handle_speculative_decoding(
@@ -586,7 +592,7 @@ def cpu_draft_ops():
         set_fused_op_backend(previous)
 
 
-def test_dfly_v2_fusion_logit_correction_and_confidence_parity(cpu_draft_ops):
+def test_dfly_v2_fusion_logit_correction_parity(cpu_draft_ops):
     torch.manual_seed(7)
     grp = SimpleNamespace(
         is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
@@ -657,27 +663,21 @@ def test_dfly_v2_fusion_logit_correction_and_confidence_parity(cpu_draft_ops):
             lc.down_proj.weight.copy_(down_w)
             lc.out_proj.weight.copy_(out_w)
             lc.slot_scale.copy_(torch.linspace(0.5, 1.7, N))
-            draft.confidence_head = HYV4DFlyConfidenceHead(H + R)
-            draft.confidence_head.proj.weight.normal_()
-            draft.confidence_head.proj.bias.normal_()
         draft.logit_correction = lc
-        draft.confidence_head_with_lc = True
         draft.hidden_correction = None
 
         lm_head = ParallelLMHead(V, H)
         lm_head.weight.data.copy_(head_w)
         hidden, bonus = torch.randn(BS, N, H), torch.tensor([3, 11, 29])
-        conf_actual = torch.zeros(BS, N)
         actual_drafts = draft._propose_drafts(
             hidden,
             bonus,
             spec=spec,
             lm_head=lm_head,
             vocab_size=V,
-            confidence_out=conf_actual,
         )
 
-        prev_ref, drafts_ref, conf_ref = bonus.clone(), [], torch.zeros(BS, N)
+        prev_ref, drafts_ref = bonus.clone(), []
         base_ref = hidden @ head_w.T
         for s in range(N):
             sh = hidden[:, s]
@@ -692,13 +692,9 @@ def test_dfly_v2_fusion_logit_correction_and_confidence_parity(cpu_draft_ops):
                 F.linear(F.silu(F.linear(comb, gate_w)) * F.linear(comb, up_w), down_w)
                 * lc.slot_scale[s]
             )
-            conf_ref[:, s] = torch.sigmoid(
-                draft.confidence_head.proj(torch.cat((sh, low), -1)).squeeze(-1)
-            )
             prev_ref = (base_ref[:, s] + F.linear(low, out_w)).argmax(dim=-1)
             drafts_ref.append(prev_ref)
         assert torch.equal(actual_drafts, torch.stack(drafts_ref, dim=1))
-        torch.testing.assert_close(conf_actual, conf_ref, rtol=1e-5, atol=1e-5)
 
 
 def _dfly_target_meta(eager: bool):
@@ -769,9 +765,9 @@ def test_dfly_v2_vl_slot_layout():
         assert narrowed.dsa_extend_seq_lens_list == [1] * 14
 
 
-def test_dfly_inactive_drafts_are_never_accepted():
+def test_dfly_inactive_drafts_have_no_host_links():
     cand = torch.tensor([[7, 21, 22, 23], [9, -1, -1, -1]], dtype=torch.int64)
-    tree = HostVerifyTree.from_block(cand)
+    tree = HostVerifyTree.from_block(cand, mask_invalid=True)
     next_tok, _, _ = tree.resolve()
     assert next_tok.tolist() == [[1, 2, 3, -1], [-1, -1, -1, -1]]
     assert tree.uncommitted_output_ids([[100], [200]]) == [
@@ -781,12 +777,6 @@ def test_dfly_inactive_drafts_are_never_accepted():
         [100, 21, 22, 23],
         *([[200]] * 4),
     ]
-    accept_len, next_bonus = compute_dflash_correct_drafts_and_bonus(
-        candidates=cand, target_predict=torch.tensor([[21, 22, 99, 5], [0, 0, 0, 6]])
-    )
-    accepted_toks, commit_lens = block_accept_tokens(cand, accept_len, next_bonus)
-    assert (commit_lens.tolist(), next_bonus.tolist()) == ([3, 1], [99, 0])
-    assert (accepted_toks >= 0).all()
 
 
 def test_dfly_indexpool_mrope_survives_inactive_verify_and_retraction():

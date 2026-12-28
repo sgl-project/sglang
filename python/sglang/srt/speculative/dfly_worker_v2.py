@@ -323,7 +323,7 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
             logits, info = verify.adjust(
                 logits_output,
                 host_tree=(
-                    HostVerifyTree.from_block(candidates)
+                    HostVerifyTree.from_block(candidates, mask_invalid=True)
                     if verify.needs_host_tree
                     else None
                 ),
@@ -347,7 +347,7 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
             target_predict=target_predict,
         )
         accept_tokens, accept_lens = block_accept_tokens(
-            candidates, num_correct_drafts, bonus_tokens
+            candidates.clamp_min(0), num_correct_drafts, bonus_tokens
         )
         if verify is not None and SIMULATE_ACC_LEN > 0:
             apply_dflash_simulated_acceptance(
@@ -421,6 +421,7 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
                     sampling_info=sampling_info,
                     max_top_k=draft_input.max_top_k,
                     uniform_top_k_value=draft_input.uniform_top_k_value,
+                    mask_invalid=True,
                 )
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, num_correct_drafts)
@@ -619,10 +620,7 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
         )
         verify_forward_batch = self._prepare_verify(batch, draft_input)
         self.dfly.stage_live(live)
-        try:
-            target_out = self._run_target(verify_forward_batch)
-        finally:
-            self.dfly.unstage_live()
+        target_out = self._run_target(verify_forward_batch)
         return target_out, candidates, verify
 
     def _prepare_verify(
@@ -701,7 +699,6 @@ class VLDFlyExecution:
         verify_width = self._spec.verify_width
         self._verify_width = verify_width
         draft_rows = max_requests * query_width
-        verify_rows = max_requests * verify_width
         draft_topk = self._spec.draft_index_topk
         self._live = torch.zeros(max_requests, dtype=torch.bool, device=device)
         self._candidates = torch.full(
@@ -729,9 +726,7 @@ class VLDFlyExecution:
         )
         self._plan_ids = torch.empty(draft_rows, dtype=torch.int64, device=device)
         self._plan_positions = torch.empty_like(self._plan_ids)
-        self._plan_verify_positions = torch.empty(
-            verify_rows, dtype=torch.int64, device=device
-        )
+        self._plan_verify_positions = torch.empty_like(self._plan_ids)
         self._plan_slots = torch.empty_like(self._plan_ids)
         self._plan_anchors = torch.empty(max_requests, dtype=torch.int64, device=device)
         self._plan_active = torch.empty(max_requests, dtype=torch.bool, device=device)
@@ -879,18 +874,6 @@ class VLDFlyExecution:
             discard_slot=DFLY_DISCARD_SLOT,
             physical=self._physical_ids,
         )
-        if verify_width != width:
-            verify_positions = self._plan_verify_positions[: bs * verify_width].view(
-                bs, verify_width
-            )
-            verify_positions.copy_(
-                dfly_verify_positions(
-                    anchors=block.anchors,
-                    query_width=verify_width,
-                    max_context_len=self._max_context_len,
-                )
-            )
-            block = msgspec.structs.replace(block, verify_positions=verify_positions)
         return VLDFlyDraftInputs(
             block=block,
             target_hidden=hidden,

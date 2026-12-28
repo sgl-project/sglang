@@ -197,8 +197,6 @@ def dfly_sparse_attention_metadata(
                 updates["cu_seqlens_q"] = metadata.cu_seqlens_q[: num_rows + 1]
             if getattr(metadata, "dsa_extend_seq_lens_list", None) is not None:
                 updates["dsa_extend_seq_lens_list"] = [1] * num_rows
-    if isinstance(metadata, msgspec.Struct):
-        return msgspec.structs.replace(metadata, **updates)
     return dataclasses.replace(metadata, **updates)
 
 
@@ -413,12 +411,11 @@ def _build_draft_topk_kernel(
     WIDTH: tl.constexpr,
     TARGET_TOPK: tl.constexpr,
     BLOCK_WIDTH: tl.constexpr,
-    HAS_LIVE: tl.constexpr,
 ):
     req_row = tl.program_id(0)
     layer = tl.program_id(1)
     req = tl.load(req_pool_indices + req_row).to(tl.int64)
-    is_live = tl.load(live_ptr + req_row).to(tl.int1) if HAS_LIVE else True
+    is_live = tl.load(live_ptr + req_row).to(tl.int1)
     cols = tl.arange(0, TARGET_TOPK)
     history = tl.load(
         state_topk + layer * state_layer_stride + req * state_req_stride + cols,
@@ -454,18 +451,17 @@ def build_draft_topk(
     verify_slots: torch.Tensor,
     out_rows: torch.Tensor,
     out_counts: torch.Tensor,
-    live: Optional[torch.Tensor] = None,
+    live: torch.Tensor,
 ) -> None:
     bs, width = verify_slots.shape
     layers, _, target_topk = state_topk.shape
     out_topk = out_rows.shape[2]
     out_counts[: bs * width].zero_()
-    has_live = live is not None
     _build_draft_topk_kernel[(bs, layers)](
         state_topk,
         req_pool_indices,
         verify_slots,
-        live if has_live else req_pool_indices,
+        live,
         out_rows,
         out_counts,
         state_topk.stride(0),
@@ -477,7 +473,6 @@ def build_draft_topk(
         WIDTH=width,
         TARGET_TOPK=target_topk,
         BLOCK_WIDTH=triton.next_power_of_2(width),
-        HAS_LIVE=has_live,
     )
 
 
@@ -627,7 +622,7 @@ def vl_dfly_buffer_bytes(
         + extra_cu_q
     )
     planning_buffers = (
-        (6 * draft_rows + verify_rows) * int64
+        7 * draft_rows * int64
         + max_requests * (int64 + 1 + hidden_size * hidden_itemsize)
         + max_requests * spec.context_local_window * int64
     )

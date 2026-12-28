@@ -201,7 +201,7 @@ class HYV4FlashDFly(DFlyDraftModel):
         draft_rows: torch.Tensor,
         draft_counts: torch.Tensor,
         candidates_out: torch.Tensor,
-        live_buf: Optional[torch.Tensor] = None,
+        live_buf: torch.Tensor,
     ) -> None:
         self.state = state
         self.draft_rows = draft_rows
@@ -212,15 +212,9 @@ class HYV4FlashDFly(DFlyDraftModel):
             layer.indexer.rows = draft_rows[i]
 
     def stage_live(self, live: torch.Tensor) -> None:
-        if self.live_buf is None:
-            return
         bs = live.shape[0]
         self.live_buf[:bs].copy_(live)
         self.live_buf[bs:].zero_()
-
-    def unstage_live(self) -> None:
-        if self.live_buf is not None:
-            self.live_buf.zero_()
 
     def draft_into_verify(
         self,
@@ -229,11 +223,6 @@ class HYV4FlashDFly(DFlyDraftModel):
         forward_batch: ForwardBatch,
     ) -> None:
         backend = get_attn_backend()
-        if getattr(backend, "use_fused_topk", True) is False:
-            raise ValueError(
-                "HYV4FlashDFly requires fused DSA top-k (use_fused_topk=True) "
-                "because build_draft_topk emits physical KV slots."
-            )
         num_verify_rows = input_ids.shape[0]
         verify_width = self.dfly_config.verify_block_size
         query_width = self.dfly_config.query_width
@@ -244,7 +233,7 @@ class HYV4FlashDFly(DFlyDraftModel):
             bs, verify_width
         )
         draft_slots = verify_slots[:, :query_width].contiguous()
-        live = self.live_buf[:bs] if self.live_buf is not None else None
+        live = self.live_buf[:bs]
         build_draft_topk(
             state_topk=self.state.topk,
             req_pool_indices=req_pool_indices,
@@ -297,8 +286,7 @@ class HYV4FlashDFly(DFlyDraftModel):
                 )
         finally:
             backend.forward_metadata = metadata
-        if live is not None:
-            drafts = torch.where(live[:, None], drafts, -1)
+        drafts = torch.where(live[:, None], drafts, -1)
         candidates, flat_verify_ids = split_dfly_drafts_for_verify(
             bonus_tokens=bonus_tokens, draft_tokens=drafts
         )
@@ -312,7 +300,6 @@ class HYV4FlashDFly(DFlyDraftModel):
         positions: torch.Tensor,
         target_hidden: torch.Tensor,
         forward_batch: ForwardBatch,
-        confidence_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         bs, width = block_ids.shape
         hidden, zero_allocator = self._embed_block(block_ids, target_hidden, width)
@@ -328,7 +315,6 @@ class HYV4FlashDFly(DFlyDraftModel):
             spec=self.dfly_config.spec,
             lm_head=self.lm_head,
             vocab_size=self.config.vocab_size,
-            confidence_out=confidence_out,
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
@@ -383,10 +369,6 @@ class HYV4FlashDFly(DFlyDraftModel):
         for name, value in weights:
             if self._skip_draft_weight(name, spec):
                 continue
-            if name == "confidence_head.proj.weight" and self._resize_confidence_head(
-                value, spec, self.config.hidden_size
-            ):
-                params = dict(self.named_parameters())
             if name.startswith("final_norm."):
                 name = name.replace("final_norm.", "norm.", 1)
             elif name.split(".", 1)[0].isdigit():

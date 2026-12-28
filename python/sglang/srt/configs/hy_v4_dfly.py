@@ -10,18 +10,13 @@ top-k.
 from __future__ import annotations
 
 import copy
-import json
-import logging
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
 import msgspec
 
 from sglang.srt.configs.hy_v4 import HYV4Config
 from sglang.srt.model_executor.cuda_graph_config import Backend
-
-logger = logging.getLogger(__name__)
 
 DFLY_CHECKPOINT_PREFIX = "model.dfly_layers."
 DFLY_ARCHITECTURE = "HYV4ForCausalLMDFly"
@@ -110,38 +105,6 @@ def flatten_dfly_config_groups(groups: Mapping[str, Any]) -> dict[str, Any]:
     return flat
 
 
-def _dfly_tensor_shape(
-    model_path: Optional[str | Path], suffix: str
-) -> Optional[tuple[int, ...]]:
-    """Read one DFly tensor's shape from its safetensors JSON header."""
-    if not model_path:
-        return None
-    root = Path(model_path)
-    if not root.is_dir():
-        return None
-    target_name = f"{DFLY_CHECKPOINT_PREFIX}{suffix}"
-    index = root / "model.safetensors.index.json"
-    if index.is_file():
-        wmap = json.loads(index.read_text()).get("weight_map", {})
-        rel = wmap.get(target_name)
-        if rel is None:
-            return None
-        shard = (root / rel).resolve()
-        if not shard.is_relative_to(root.resolve()):
-            raise ValueError("Checkpoint index references a path outside its root")
-    else:
-        shard = root / "model.safetensors"
-    if not shard.is_file():
-        return None
-    with shard.open("rb") as f:
-        hdr_len = int.from_bytes(f.read(8), "little")
-        raw = f.read(hdr_len) if 0 < hdr_len <= 64 << 20 else b""
-    hdr = json.loads(raw) if hdr_len and len(raw) == hdr_len else {}
-    info = hdr.get(target_name)
-    shape = info.get("shape") if isinstance(info, dict) else None
-    return tuple(int(d) for d in shape) if shape is not None else None
-
-
 class DFlyLayout(NamedTuple):
     allow_window: bool
     allow_repeated_producers: bool
@@ -174,9 +137,6 @@ class HYV4DFlySpec(msgspec.Struct, frozen=True, kw_only=True):
     sample_from_anchor: bool = False
     has_own_lm_head: bool = False
     enable_lm_head_fp32: Optional[bool] = None
-    enable_confidence_head: bool = False
-    confidence_head_with_lc: bool = False
-    confidence_head_with_lc_explicit: bool = False
     attn_post_proj_norm: Optional[bool] = None
 
     @property
@@ -201,7 +161,6 @@ def resolve_hyv4_dfly_spec(
     text_config: Any,
     *,
     speculative_num_draft_tokens: Optional[int] = None,
-    model_path: Optional[str | Path] = None,
 ) -> HYV4DFlySpec:
     """Validate the bundled draft against the reference contract.
 
@@ -217,7 +176,6 @@ def resolve_hyv4_dfly_spec(
         text_config,
         speculative_num_draft_tokens,
         layout=_WINDOWED,
-        model_path=model_path,
     )
 
 
@@ -226,7 +184,6 @@ def parse_dfly_spec(
     verify_block_size: Optional[int],
     *,
     layout: DFlyLayout,
-    model_path: Optional[str | Path] = None,
 ) -> HYV4DFlySpec:
     """Normalize the two checkpoint dialects while retaining their validation order."""
     packed = not layout.allow_window
@@ -237,9 +194,7 @@ def parse_dfly_spec(
         raise ValueError(
             f"HYV4 DFly requires a positive dfly_num_hidden_layers, got {num_layers!r}"
         )
-    v2_fields = _parse_and_validate_v2_fields(
-        text_config, packed=packed, model_path=model_path
-    )
+    v2_fields = _parse_and_validate_v2_fields(text_config, packed=packed)
     mask_token_id = _dfly_key(text_config, "mask_token_id")
     if not _is_int(mask_token_id) or not 0 <= mask_token_id < text_config.vocab_size:
         if packed:
@@ -345,9 +300,7 @@ def _resolve_num_speculative_tokens(
     )
 
 
-def _parse_and_validate_v2_fields(
-    config, *, packed: bool, model_path: Optional[str | Path]
-) -> dict[str, Any]:
+def _parse_and_validate_v2_fields(config, *, packed: bool) -> dict[str, Any]:
     flash_errors = {
         "enable_ihc": "DFly requires dense FFNs without iHC",
         "mlp_type": "DFly requires dense FFNs without iHC",
@@ -419,7 +372,6 @@ def _parse_and_validate_v2_fields(
 
     sample_from_anchor = flag("sample_from_anchor", False)
     has_own_lm_head = flag("has_own_lm_head", False)
-    enable_confidence_head = flag("enable_confidence_head", False)
     enable_lm_head_fp32 = flag("enable_lm_head_fp32")
 
     attn_post_proj_norm = _dfly_key(config, "attn_post_proj_norm")
@@ -441,23 +393,6 @@ def _parse_and_validate_v2_fields(
             f"DFly dfly_rms_norm_eps must be positive, got {rms_norm_eps!r}"
         )
 
-    conf_with_lc_raw = flag("confidence_head_with_lc")
-    if conf_with_lc_raw is None and enable_confidence_head and enable_lc:
-        if model_path is None:
-            model_path = getattr(config, "_name_or_path", None)
-        shape = _dfly_tensor_shape(model_path, "confidence_head.proj.weight")
-        conf_with_lc = bool(shape and shape[-1] == config.hidden_size + lc_rank)
-        if conf_with_lc:
-            logger.info(
-                "HYV4 DFly: inferred confidence_head_with_lc=True from %s.", shape
-            )
-    else:
-        conf_with_lc = bool(conf_with_lc_raw)
-    if enable_confidence_head and conf_with_lc and not enable_lc:
-        raise ValueError(
-            "DFly confidence_head_with_lc=True requires enable_logit_correction=True"
-        )
-
     return dict(
         rms_norm_eps=float(rms_norm_eps),
         mtp_fusion=mtp_fusion,
@@ -470,9 +405,6 @@ def _parse_and_validate_v2_fields(
         sample_from_anchor=sample_from_anchor,
         has_own_lm_head=has_own_lm_head,
         enable_lm_head_fp32=enable_lm_head_fp32,
-        enable_confidence_head=enable_confidence_head,
-        confidence_head_with_lc=conf_with_lc,
-        confidence_head_with_lc_explicit=conf_with_lc_raw is not None,
         attn_post_proj_norm=attn_post_proj_norm,
     )
 

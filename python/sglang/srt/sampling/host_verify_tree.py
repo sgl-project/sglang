@@ -50,19 +50,21 @@ class HostVerifyTree:
         return cls((retrieve_next_token, retrieve_next_sibling, draft_tokens), None)
 
     @classmethod
-    def from_block(cls, draft_tokens: torch.Tensor) -> HostVerifyTree:
+    def from_block(
+        cls, draft_tokens: torch.Tensor, *, mask_invalid: bool = False
+    ) -> HostVerifyTree:
         """Degenerate tree for a block verify: node i's only child is i + 1.
 
         ``draft_tokens`` is (bs, width) with column 0 the already-committed
         token, so mask rows line up with the target's logits rows one-for-one.
-        Only the tokens need a copy; the links are fixed by the shape.
+        Dense blocks have fixed host links. Inactive drafts use negative IDs.
         """
         bs, width = draft_tokens.shape
-        children = torch.arange(1, width, dtype=torch.int64, device=draft_tokens.device)
-        next_token = torch.full(
-            (bs, width), -1, dtype=torch.int64, device=draft_tokens.device
-        )
-        next_token[:, :-1] = torch.where(draft_tokens[:, 1:] < 0, -1, children)
+        device = draft_tokens.device if mask_invalid else "cpu"
+        next_token = torch.full((bs, width), -1, dtype=torch.int64, device=device)
+        next_token[:, :-1] = torch.arange(1, width, dtype=torch.int64, device=device)
+        if mask_invalid:
+            next_token[:, :-1].masked_fill_(draft_tokens[:, 1:] < 0, -1)
         next_sibling = torch.full((bs, width), -1, dtype=torch.int64)
         return cls.from_device(next_token, next_sibling, draft_tokens)
 
