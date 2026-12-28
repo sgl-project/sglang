@@ -162,6 +162,7 @@ if _is_cuda:
             hidden_size
         )
 
+    _UNSET = object()
     _fast_gemma_fused_add_rmsnorm_by_device: dict[
         Optional[int], Optional[Tuple[Callable, Callable]]
     ] = {}
@@ -208,55 +209,51 @@ if _is_cuda:
         return _use_cuda_norm, launch
 
     def _gemma_fused_add_rmsnorm(x, residual, weight, eps):
-        if (
-            x.dtype in _JIT_RMSNORM_DTYPES
-            and x.is_cuda
-            and residual.device == x.device
-            and weight.device == x.device
-            and x.dim() == 2
-            and residual.dim() == 2
-            and residual.dtype == x.dtype
-            and weight.dtype == x.dtype
-            and x.numel() > 0
-            and x.is_contiguous()
-            and residual.is_contiguous()
-            and weight.is_contiguous()
-            and not torch.compiler.is_compiling()
-        ):
+        if x.is_cuda:
             index = x.device.index
-            if index not in _fast_gemma_fused_add_rmsnorm_by_device:
-                _fast_gemma_fused_add_rmsnorm_by_device[index] = (
-                    _resolve_fast_gemma_fused_add_rmsnorm(x.device)
-                )
-            resolved = _fast_gemma_fused_add_rmsnorm_by_device[index]
-            if resolved is not None:
-                use_cuda_norm_fn, launch = resolved
-                if not use_cuda_norm_fn(x.device):
-                    return launch(x, residual, weight, eps)
+            resolved = _fast_gemma_fused_add_rmsnorm_by_device.get(index, _UNSET)
+            if resolved is _UNSET:
+                resolved = _resolve_fast_gemma_fused_add_rmsnorm(x.device)
+                _fast_gemma_fused_add_rmsnorm_by_device[index] = resolved
+            if (
+                resolved is not None
+                and not resolved[0](x.device)
+                and x.dtype in _JIT_RMSNORM_DTYPES
+                and residual.device == x.device
+                and weight.device == x.device
+                and x.dim() == 2
+                and residual.dim() == 2
+                and residual.dtype == x.dtype
+                and weight.dtype == x.dtype
+                and x.numel() > 0
+                and x.is_contiguous()
+                and residual.is_contiguous()
+                and weight.is_contiguous()
+                and not torch.compiler.is_compiling()
+            ):
+                return resolved[1](x, residual, weight, eps)
         return gemma_fused_add_rmsnorm(x, residual, weight, eps)
 
     def _gemma_rmsnorm(x, weight, eps):
-        if (
-            x.dtype in _JIT_RMSNORM_DTYPES
-            and x.is_cuda
-            and weight.device == x.device
-            and x.dim() == 2
-            and weight.dtype == x.dtype
-            and x.numel() > 0
-            and x.is_contiguous()
-            and weight.is_contiguous()
-            and not torch.compiler.is_compiling()
-        ):
+        if x.is_cuda:
             index = x.device.index
-            if index not in _fast_gemma_rmsnorm_by_device:
-                _fast_gemma_rmsnorm_by_device[index] = _resolve_fast_gemma_rmsnorm(
-                    x.device
-                )
-            resolved = _fast_gemma_rmsnorm_by_device[index]
-            if resolved is not None:
-                use_cuda_norm_fn, launch = resolved
-                if not use_cuda_norm_fn(x.device):
-                    return launch(x, weight, eps)
+            resolved = _fast_gemma_rmsnorm_by_device.get(index, _UNSET)
+            if resolved is _UNSET:
+                resolved = _resolve_fast_gemma_rmsnorm(x.device)
+                _fast_gemma_rmsnorm_by_device[index] = resolved
+            if (
+                resolved is not None
+                and not resolved[0](x.device)
+                and x.dtype in _JIT_RMSNORM_DTYPES
+                and weight.device == x.device
+                and x.dim() == 2
+                and weight.dtype == x.dtype
+                and x.numel() > 0
+                and x.is_contiguous()
+                and weight.is_contiguous()
+                and not torch.compiler.is_compiling()
+            ):
+                return resolved[1](x, weight, eps)
         return gemma_rmsnorm(x, weight, eps)
 
 else:
