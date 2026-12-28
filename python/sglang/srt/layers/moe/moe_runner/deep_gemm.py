@@ -274,6 +274,16 @@ def _masked_standard_layout_choice(
         )
     if mode != "auto":
         return mode == "masked"
+    if (
+        quant_info.is_fp4_experts
+        and runner_config.num_local_experts is not None
+        and runner_config.num_local_experts >= 128
+        and num_rows <= 256
+    ):
+        # High-expert-count W4A8 (e.g. 512E top-10) wastes most of the
+        # [E_local, m_max=256, *] masked slab at small M; compact wins 1.5-4.3x
+        # for M <= 256 while masked wins for large prefill (M > 256).
+        return False
     if _masked_standard_layout_memory_budget_bytes is None or (
         require_all_rank_budget and not _masked_standard_layout_budget_is_all_rank
     ):
@@ -589,13 +599,15 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             and _is_fused_activation_quant_shape(all_tokens, N // 2)
         )
         if not self.config.is_gated:
-            from sglang.kernels.ops.quantization import fp8_kernel as _fk
+            from sglang.kernels.ops.moe.ep_moe_kernels import relu2_contig_post_quant
 
-            relu2(gateup_output, gateup_output, fast_math=False)
             u = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
-            kw = dict(column_major_scales=u, scale_tma_aligned=u, scale_ue8m0=u)
-            down_input_fp8, down_input_scale = _fk.sglang_per_token_group_quant_fp8(
-                gateup_output, scale_block_size, **kw
+            down_input_fp8, down_input_scale = relu2_contig_post_quant(
+                gateup_output,
+                m_indices=m_indices,
+                group_size=scale_block_size,
+                scale_tma_aligned=u,
+                scale_ue8m0=u,
             )
             del gateup_output
         elif fused_bf16_quant:
@@ -737,40 +749,62 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             )
             del gateup_output
         else:
-            from sglang.kernels.ops.quantization.fp8_kernel import (
-                sglang_per_token_group_quant_fp8,
-            )
-
-            if not _is_musa:
-                down_input = torch.empty(
-                    (all_tokens, N // 2),
-                    device=gateup_output.device,
-                    dtype=torch.bfloat16,
+            if (
+                _is_cuda
+                and not _is_hip
+                and not _is_musa
+                and all_tokens > 0
+                and gateup_output.dtype in (torch.bfloat16, torch.float16)
+                and self.swiglu_limit is None
+                and scale_block_size == 128
+                and (
+                    deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or N // 2 > scale_block_size
                 )
-                if self.swiglu_limit is not None:
-                    # Fuse the SwiGLU limit with the activation. The quantizing
-                    # sibling only supports a group size of 128.
-                    silu_and_mul_clamp(
-                        gateup_output.view(-1, N), down_input, self.swiglu_limit
-                    )
-                else:
-                    _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+            ):
+                down_input_fp8, down_input_scale = per_token_group_quant(
+                    gateup_output.view(-1, N),
+                    group_size=scale_block_size,
+                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    fuse_silu_and_mul=True,
+                    column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    silu_and_mul_mode="dense",
+                )
+                del gateup_output
             else:
-                if self.swiglu_limit is not None:
-                    gateup_output = _apply_swiglu_limit(
-                        gateup_output, swiglu_limit=self.swiglu_limit
-                    )
-                down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
-            del gateup_output
+                from sglang.kernels.ops.quantization.fp8_kernel import (
+                    sglang_per_token_group_quant_fp8,
+                )
 
-            down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
-                down_input,
-                scale_block_size,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-            )
-            del down_input
+                if not _is_musa:
+                    down_input = torch.empty(
+                        (all_tokens, N // 2),
+                        device=gateup_output.device,
+                        dtype=torch.bfloat16,
+                    )
+                    if self.swiglu_limit is not None:
+                        # Fuse the SwiGLU limit with the activation. The quantizing
+                        # sibling only supports a group size of 128.
+                        silu_and_mul_clamp(
+                            gateup_output.view(-1, N), down_input, self.swiglu_limit
+                        )
+                    else:
+                        _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+                else:
+                    if self.swiglu_limit is not None:
+                        gateup_output = _apply_swiglu_limit(
+                            gateup_output, swiglu_limit=self.swiglu_limit
+                        )
+                    down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
+                del gateup_output
+
+                down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
+                    down_input,
+                    scale_block_size,
+                    column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                )
+                del down_input
         if trace_deepep_v2_contig:
             torch.cuda.synchronize()
             logger.warning("DeepEP v2 expanded contig activation returned")
