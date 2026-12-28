@@ -8,7 +8,7 @@ import dataclasses
 import multiprocessing
 import os
 import time
-from typing import Callable, Optional
+from typing import Optional
 
 import msgspec
 import msgspec.structs
@@ -40,16 +40,14 @@ def server_is_up(base_url: str, timeout: float = DEFAULT_TIMEOUT) -> bool:
         return False
 
 
-def _launch_server_target(launch_server_func: Callable, server_args: ServerArgs):
+def _launch_server_target(server_args: ServerArgs):
     try:
-        launch_server_func(server_args)
-    except Exception as e:
-        raise e
+        launch_server(server_args)
     finally:
         kill_process_tree(os.getpid(), include_parent=False)
 
 
-def launch_or_reuse_server(launch_server_func: Callable, server_args: ServerArgs):
+def launch_or_reuse_server(server_args: ServerArgs):
     # Resolving probes the device: the default attention backend reads the CUDA
     # capability, and XPU reads mem_get_info. This process owns a live context after.
     server_args.resolve_once()
@@ -69,10 +67,7 @@ def launch_or_reuse_server(launch_server_func: Callable, server_args: ServerArgs
     # initialized above, and CUDA/XPU cannot be re-initialized in a forked child.
     proc = multiprocessing.get_context("spawn").Process(
         target=_launch_server_target,
-        args=(
-            launch_server_func,
-            server_args,
-        ),
+        args=(server_args,),
     )
     proc.start()
 
@@ -112,7 +107,6 @@ class BenchEndpoint:
 def acquire_endpoint(
     server_args: ServerArgs,
     base_url: Optional[str] = None,
-    launch_server_func: Callable = launch_server,
 ) -> BenchEndpoint:
     """Resolve the benchmark target -- the single launch-vs-connect decision.
 
@@ -132,5 +126,5 @@ def acquire_endpoint(
             )
         return BenchEndpoint(base_url=base_url)
 
-    proc, url = launch_or_reuse_server(launch_server_func, server_args)
+    proc, url = launch_or_reuse_server(server_args)
     return BenchEndpoint(base_url=url, _proc=proc)

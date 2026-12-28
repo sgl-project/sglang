@@ -15,7 +15,6 @@ from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.fake.conn import FakeKVManager
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator, TransferBackend
 from sglang.srt.managers.req import Req, ReqKvInfo
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
@@ -36,9 +35,13 @@ from sglang.srt.mem_cache.common import (
     release_kv_cache,
     restore_kv_cache,
 )
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator, binds_window_tails
+from sglang.srt.mem_cache.hicache_draft_plan import (
+    HiCacheDraftMode,
+    HiCacheDraftPlan,
+)
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.memory.host_backing import _SharedPageEnvelopeHostBacking
-from sglang.srt.mem_cache.kv_cache_builder import maybe_register_hicache_draft
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
@@ -48,15 +51,15 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.tree_cache_builder import (
+    configure_retraction_backup_fence,
+    maybe_register_hicache_draft,
+)
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
-from sglang.srt.speculative.base_spec_worker import (
-    HiCacheDraftMode,
-    HiCacheDraftPlan,
-)
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
@@ -436,15 +439,13 @@ class TestDecodeRetractionBackup(CustomTestCase):
             ),
         )
         # Without overlap the host waits for the copies.
-        scheduler = SimpleNamespace(
-            enable_hierarchical_cache=False,
-            tree_cache=env.cache,
-            tp_worker=SimpleNamespace(
-                model_runner=SimpleNamespace(forward_stream=forward_stream)
-            ),
-        )
         with get_disagg().override(disaggregation_decode_retraction_backup="host_pool"):
-            Scheduler.maybe_init_retraction_backup_fence(scheduler)
+            configure_retraction_backup_fence(
+                tree_cache=env.cache,
+                allocator=env.allocator,
+                forward_stream=forward_stream,
+                enable_hierarchical_cache=False,
+            )
         buffers = (
             *env.target_pool.k_buffer,
             *env.target_pool.v_buffer,
@@ -963,7 +964,6 @@ class TestDecodeRetractionBackup(CustomTestCase):
             retracted_queue=IndexedReqList(ListKind.PD_RETRACTED),
             _prefill_dp_rank_queries={},
             _num_published_destinations=0,
-            num_reserved_decode_tokens=0,
             scheduler=SimpleNamespace(
                 server_args=env.server_args,
                 ps=SimpleNamespace(dp_rank=0, gpu_id=0),
@@ -983,9 +983,19 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 ),
                 tp_worker=SimpleNamespace(
                     is_hybrid_swa=hybrid_swa,
-                    model_runner=SimpleNamespace(kv_cache_dtype_str="bfloat16"),
+                    model_runner=SimpleNamespace(
+                        kv_cache_dtype_str="bfloat16", watermark=None
+                    ),
                 ),
             ),
+        )
+        queue.preallocator = DecodePreallocator(
+            env.req_to_token_pool,
+            env.allocator,
+            0,
+            tree_cache=queue.tree_cache,
+            full_counters=hybrid_swa,
+            bind_window_tails=binds_window_tails(env.target_pool, env.allocator),
         )
         with (
             patch.object(FakeKVManager, "supports_host_destination", True),
@@ -1436,10 +1446,8 @@ class TestDecodeRetractionBackup(CustomTestCase):
             queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
             move([req], queue.retracted_queue)
             with (
-                patch.object(queue, "_uses_swa_reservation", return_value=False),
-                patch.object(queue, "_allocatable_token_budgets", return_value=1 << 20),
-                patch.object(queue, "_prealloc_required", return_value=(0, {})),
-                patch.object(queue, "_admit_preallocation", return_value=True),
+                patch.object(queue, "_admission_budget"),
+                patch.object(queue.preallocator, "admit_resume", return_value=True),
                 patch.object(queue, "_pre_alloc", side_effect=pre_alloc),
                 torch.cuda.stream(queue.scheduler.schedule_stream),
             ):

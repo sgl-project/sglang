@@ -72,9 +72,10 @@ if __name__ == "__main__":
     install_simulator_runtime_hooks()
     validate_launch_runtime()
 
+    from sglang_simulator.simulation.sglang.engine import SGLangSimulationEngine
     from sglang_simulator.simulation.sglang.parallel import simulation_server_args
 
-    from sglang.srt.entrypoints.http_server import launch_server
+    from sglang.srt.entrypoints import http_server
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.utils import kill_process_tree
 
@@ -106,7 +107,9 @@ if __name__ == "__main__":
     server_args = simulation_server_args(ServerArgs.from_cli_args(raw_args))
 
     try:
-        launch_server(
+        # Use the same spawn-safe DP controller and TP workers as the Python engine.
+        http_server.Engine = SGLangSimulationEngine
+        http_server.launch_server(
             server_args,
             run_scheduler_process_func=run_simulator_scheduler_process,
             run_detokenizer_process_func=run_simulator_detokenizer_process,

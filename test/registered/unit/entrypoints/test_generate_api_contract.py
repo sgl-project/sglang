@@ -5,6 +5,7 @@ where the route applies it. Also how `serve_generate_request` writes a stream.""
 import asyncio
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -52,6 +53,35 @@ class TestGenerateContract(CustomTestCase):
         error = generate_contract_error({"text": "hi", "sampling_params": bad})
         self.assertIsNotNone(error)
         self.assertIn("unknown field", error)
+
+
+class TestAbortRoute(CustomTestCase):
+    def test_exact_cleanup_is_internal_only(self):
+        app = FastAPI()
+        app.add_api_route("/abort_request", http_server.abort_request, methods=["POST"])
+        schema = app.openapi()
+        body = schema["paths"]["/abort_request"]["post"]["requestBody"]
+        ref = body["content"]["application/json"]["schema"]["$ref"]
+        fields = schema["components"]["schemas"][ref.split("/")[-1]]["properties"]
+        self.assertEqual(set(fields), {"rid", "abort_all"})
+
+        manager = Mock()
+        state = SimpleNamespace(tokenizer_manager=manager)
+        with (
+            patch.object(http_server, "_global_state", state),
+            TestClient(app) as client,
+        ):
+            response = client.post(
+                "/abort_request", json={"rid": "job", "exact_match": True}
+            )
+            self.assertEqual(response.status_code, 422)
+            manager.abort_request.assert_not_called()
+            response = client.post("/abort_request", json={"rid": "job"})
+            self.assertEqual(response.status_code, 200)
+            manager.abort_request.assert_called_once_with(rid="job", abort_all=False)
+            response = client.post("/abort_request", json={"abort_all": True})
+            self.assertEqual(response.status_code, 200)
+            manager.abort_request.assert_called_with(rid="", abort_all=True)
 
 
 class TestGenerateRouteGate(CustomTestCase):

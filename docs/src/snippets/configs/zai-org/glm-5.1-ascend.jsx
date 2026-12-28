@@ -6,8 +6,8 @@
 // config only carries the A3 cells, so it can fold into a config-driven
 // GLM-5.1 page as-is. Recipes are transcribed from the Ascend GLM-5.1 best
 // practice (/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1):
-//   PD Mixed          -> "W4A8 16P IN3K5 OUT1K5 50ms" (2 A3 nodes, 32 dies).
-//   Prefill / Decode  -> "W4A8 1P1D 32P IN65K OUT1K5 PREFIX90 25ms" (4 A3 nodes, 2 per role).
+//   PD Mixed          -> "W4A8 16Cards IN3K5 OUT1K5 50ms" (2 A3 nodes, 32 dies).
+//   Prefill / Decode  -> "W4A8 1P1D 32Cards IN65K OUT1K5 PREFIX90 25ms" (4 A3 nodes, 2 per role).
 // Transcribed from the 2026-10-15 revision of that page (CANN 9.1.0 update, #44432);
 // mapping and deviation list updated for the current revision (#54615), where the
 // prefill flag is now --moe-dense-tp-size and the scripts no longer set

@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 
 import msgspec
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
 from transformers import PreTrainedTokenizerBase
 
 from sglang.srt.entrypoints.openai.protocol import (
@@ -24,13 +23,17 @@ from sglang.srt.entrypoints.openai.protocol import (
     UsageInfo,
     is_blank_decision_text,
 )
-from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+from sglang.srt.entrypoints.openai.serving_base import (
+    OpenAIServingBase,
+    request_chat_template_error,
+)
 from sglang.srt.entrypoints.openai.serving_chat import _CHAT_TEMPLATE_CLIENT_ERRORS
 from sglang.srt.entrypoints.systemone.nemotron_decision import create_decision_encoder
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils.json_response import ORJSONResponse
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
@@ -265,6 +268,12 @@ class OpenAIServingDecisions(OpenAIServingBase):
         return None
 
     def _chat_template_kwargs(self, request_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        # Every /v1/decisions and /v1/systemone render takes its kwargs from here.
+        template_error = request_chat_template_error(
+            request_kwargs, self.default_chat_template_kwargs
+        )
+        if template_error is not None:
+            raise ValueError(template_error)
         if self.question_encoder is not None:
             return {**self.default_chat_template_kwargs, **request_kwargs}
         kwargs = {}

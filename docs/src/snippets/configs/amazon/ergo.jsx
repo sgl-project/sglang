@@ -19,7 +19,7 @@ export const config = {
       id: "vr",
       label: "Vera Rubin",
       vram: "288GB",
-      vendor: "blackwell",
+      vendor: "rubin",
     },
     {
       id: "dgx-station",
@@ -118,15 +118,11 @@ export const config = {
           id: "off",
           label: "Off",
           subtitle: "Standalone",
-          env: (s) =>
-            s.hw === "dgx-station" ? ["SGLANG_ERGO_GPU_EXPERT_LAYERS=38"] : [],
         },
         {
           id: "dspark",
           label: "DSpark",
           subtitle: "Amazon-FMR/Ergo-dspark",
-          env: (s) =>
-            s.hw === "dgx-station" ? ["SGLANG_ERGO_GPU_EXPERT_LAYERS=40"] : [],
           stripPrefixes: (s) =>
             s.hw === "dgx-station" ? ["--mem-fraction-static"] : [],
           flags: (s) =>
@@ -325,7 +321,7 @@ sgl-eval run gsm8k \\
             disable: [
               { when: { quant: ["mxfp8", "bf16"] }, reason: "FlashInfer trtllm-gen MXFP4 requires the MXFP4 checkpoint (Amazon-FMR/Ergo)." },
               { when: { hw: ["gb300", "b300", "gb200", "b200"], strategy: ["high-throughput"] }, reason: "Requires TP == EP with no attention DP." },
-              { when: { hw: ["dgx-station"] }, reason: "Not compatible with host-backed experts (SGLANG_ERGO_GPU_EXPERT_LAYERS)." },
+              { when: { hw: ["dgx-station"] }, reason: "Not compatible with host-backed experts." },
               { when: { hw: ["vr"] }, reason: "Vera Rubin uses --moe-runner-backend auto (Prims-TS MXFP4) instead of flashinfer_mxfp4." },
             ],
             flags: ["--moe-runner-backend flashinfer_mxfp4", "--moe-a2a-backend none"],
@@ -377,19 +373,6 @@ sgl-eval run gsm8k \\
           { id: "40", label: "40", flags: ["--prefill-decode-interval 40", "--prefill-decode-interval-min-bs 8"] },
           { id: "48", label: "48", flags: ["--prefill-decode-interval 48", "--prefill-decode-interval-min-bs 8"] },
           { id: "64", label: "64", flags: ["--prefill-decode-interval 64", "--prefill-decode-interval-min-bs 8"] },
-        ],
-      },
-      {
-        id: "megamoeImpl",
-        title: "MegaMoE Implementation",
-        showWhen: (base) =>
-          base.hw !== "dgx-station" &&
-          (base.strategy === "balanced" || (base.hw === "vr" && base.strategy === "high-throughput")),
-        stripEnv: ["SGLANG_ERGO_MEGAMOE_IMPL"],
-        options: [
-          { id: "auto", label: "Inherited" },
-          { id: "jit", label: "JIT (stock sgl-deep-gemm)", env: [] },
-          { id: "deepgemm", label: "DeepGEMM (lmsysorg/sglang:ergo)", env: ["SGLANG_ERGO_MEGAMOE_IMPL=deepgemm"] },
         ],
       },
       {
@@ -446,19 +429,6 @@ sgl-eval run gsm8k \\
           { id: "0.846", label: "0.846 (38 layers)", flags: ["--mem-fraction-static 0.846"] },
           { id: "0.862", label: "0.862 (40 layers)", flags: ["--mem-fraction-static 0.862"] },
           { id: "0.878", label: "0.878 (41 layers)", flags: ["--mem-fraction-static 0.878"] },
-        ],
-      },
-      {
-        id: "gpuExpertLayers",
-        title: "GPU-Resident MoE Layers",
-        showWhen: (base) => base.hw === "dgx-station",
-        stripEnv: ["SGLANG_ERGO_GPU_EXPERT_LAYERS"],
-        options: [
-          { id: "auto", label: "Inherited" },
-          { id: "36", label: "36 GPU / 27 host", env: ["SGLANG_ERGO_GPU_EXPERT_LAYERS=36"] },
-          { id: "38", label: "38 GPU / 25 host", env: ["SGLANG_ERGO_GPU_EXPERT_LAYERS=38"] },
-          { id: "40", label: "40 GPU / 23 host", env: ["SGLANG_ERGO_GPU_EXPERT_LAYERS=40"] },
-          { id: "42", label: "42 GPU / 21 host", env: ["SGLANG_ERGO_GPU_EXPERT_LAYERS=42"] },
         ],
       },
       {
@@ -539,7 +509,7 @@ sgl-eval run gsm8k \\
       `--tp-size ${tp}`,
       `--ep-size ${tp}`,
       ...extraFlags,
-      "--enable-shared-experts-attn-tp",
+      `--shared-experts-tp-size ${tp}`,
       "--enable-fp32-lm-head",
       `--mem-fraction-static ${memFrac}`,
       `--swa-full-tokens-ratio ${swaRatio}`,
@@ -554,7 +524,7 @@ sgl-eval run gsm8k \\
       "--attn-dp-size 4",
       "--enable-dp-lm-head",
       ...extraFlags,
-      "--enable-shared-experts-attn-tp",
+      "--shared-experts-tp-size 4",
       "--enable-fp32-lm-head",
       `--mem-fraction-static ${memFrac}`,
       "--swa-full-tokens-ratio 0.05",
@@ -567,41 +537,11 @@ sgl-eval run gsm8k \\
     const cap = (n) => `SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK=${n}`;
     const megaWarn = "MegaMoE requires the full-stack image (lmsysorg/sglang:ergo) until the Python backend lands.";
 
-    const nvCoreEnv = [
-      "SGLANG_ERGO_FUSE_QK_NORM=1",
-      "SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV=1",
-      "SGLANG_ERGO_FUSE_ROUTE_PAD_MASK=1",
-      "SGLANG_DSPARK_OVERLAP_COMMIT_PROJ=1",
-    ];
-
-    const vrCommonEnv = [
-      ...nvCoreEnv,
-      "SGLANG_OPT_SPEC_VERIFY_FAST_PROBS=1",
-      "SGLANG_OPT_ERGO_ROUTER_GEMV=1",
-      "SGLANG_OPT_ERGO_VR_GEMM_TABLE=1",
-      "SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS=1",
-    ];
-
-    const vrLowLatencyEnv = mnnvl([
-      ...vrCommonEnv,
-      "SGLANG_ERGO_PREFILL_SEQ_PARALLEL=1",
-      "SGLANG_PRIMS_TS_PARTITIONED=1",
-      "SGLANG_TRTLLM_MHA_PRIMS_TS_SWA=1",
-      "SGLANG_OPT_ERGO_PERSISTENT_EXPERTS=1",
-      "SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS=2",
-      "SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS=19",
-    ]);
+    const vrLowLatencyEnv = mnnvl();
 
     const vrMegaMoeEnv = mnnvl([
       "NCCL_MIN_NCHANNELS=64",
-      ...vrCommonEnv,
-      "SGLANG_ERGO_MEGAMOE_IMPL=deepgemm",
       "SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE=1",
-      "SGLANG_ERGO_MEGA_MOE_TOKENS_PER_RANK=3840",
-      "SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=3840",
-      "SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL=1",
-      "SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM=1",
-      "SGLANG_ERGO_PREFILL_REPLICATED_SHARED_EXPERT=1",
     ]);
 
     return [
@@ -616,7 +556,7 @@ sgl-eval run gsm8k \\
         match: { hw: "gb300", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 2,
         verificationStatus: "in-progress",
-        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        env: mnnvl([cap(2048)]),
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"]),
       },
       {
@@ -624,7 +564,7 @@ sgl-eval run gsm8k \\
         nnodes: 2,
         verificationStatus: "in-progress",
         warn: megaWarn,
-        env: mnnvl(nvCoreEnv),
+        env: mnnvl(),
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
       {
@@ -638,7 +578,7 @@ sgl-eval run gsm8k \\
         match: { hw: "gb300", quant: "mxfp8", strategy: "low-latency" },
         nnodes: 2,
         verificationStatus: "in-progress",
-        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        env: mnnvl([cap(2048)]),
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"]),
       },
       {
@@ -646,7 +586,7 @@ sgl-eval run gsm8k \\
         nnodes: 2,
         verificationStatus: "in-progress",
         warn: megaWarn,
-        env: mnnvl(nvCoreEnv),
+        env: mnnvl(),
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
       {
@@ -703,7 +643,7 @@ sgl-eval run gsm8k \\
         match: { hw: "b300", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: [cap(2048), ...nvCoreEnv],
+        env: [cap(2048)],
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
@@ -711,7 +651,7 @@ sgl-eval run gsm8k \\
         nnodes: 1,
         verificationStatus: "unverified",
         warn: megaWarn,
-        env: nvCoreEnv,
+        env: [],
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
       {
@@ -725,7 +665,7 @@ sgl-eval run gsm8k \\
         match: { hw: "b300", quant: "mxfp8", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: [cap(2048), ...nvCoreEnv],
+        env: [cap(2048)],
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
@@ -733,7 +673,7 @@ sgl-eval run gsm8k \\
         nnodes: 1,
         verificationStatus: "unverified",
         warn: megaWarn,
-        env: nvCoreEnv,
+        env: [],
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
       {
@@ -755,7 +695,7 @@ sgl-eval run gsm8k \\
         match: { hw: "gb200", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 2,
         verificationStatus: "unverified",
-        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        env: mnnvl([cap(2048)]),
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"]),
       },
       {
@@ -763,7 +703,7 @@ sgl-eval run gsm8k \\
         nnodes: 2,
         verificationStatus: "unverified",
         warn: megaWarn,
-        env: mnnvl(nvCoreEnv),
+        env: mnnvl(),
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
       {
@@ -778,7 +718,7 @@ sgl-eval run gsm8k \\
         nnodes: 2,
         verificationStatus: "unverified",
         warn: "MXFP8 weights take ~137 GiB per GPU at TP8 on 192 GB HBM; enable FP8 KV cache or HiCache L2 for long-context concurrency.",
-        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        env: mnnvl([cap(2048)]),
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"], "0.80"),
       },
       {
@@ -786,7 +726,7 @@ sgl-eval run gsm8k \\
         nnodes: 2,
         verificationStatus: "unverified",
         warn: "MXFP8 weights take ~137 GiB per GPU at TP8 on 192 GB HBM; enable FP8 KV cache or HiCache L2 for long-context concurrency.",
-        env: mnnvl(nvCoreEnv),
+        env: mnnvl(),
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"], "0.80"),
       },
       {
@@ -809,7 +749,7 @@ sgl-eval run gsm8k \\
         match: { hw: "b200", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: [cap(2048), ...nvCoreEnv],
+        env: [cap(2048)],
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
@@ -817,7 +757,7 @@ sgl-eval run gsm8k \\
         nnodes: 1,
         verificationStatus: "unverified",
         warn: megaWarn,
-        env: nvCoreEnv,
+        env: [],
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
       {
@@ -832,7 +772,7 @@ sgl-eval run gsm8k \\
         nnodes: 1,
         verificationStatus: "unverified",
         warn: "MXFP8 weights take ~137 GiB per GPU at TP8 on 192 GB HBM; enable FP8 KV cache or HiCache L2 for long-context concurrency.",
-        env: [cap(2048), ...nvCoreEnv],
+        env: [cap(2048)],
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"], "0.80"),
       },
       {
@@ -840,7 +780,7 @@ sgl-eval run gsm8k \\
         nnodes: 1,
         verificationStatus: "unverified",
         warn: "MXFP8 weights take ~137 GiB per GPU at TP8 on 192 GB HBM; enable FP8 KV cache or HiCache L2 for long-context concurrency.",
-        env: nvCoreEnv,
+        env: [],
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"], "0.80"),
       },
       {
@@ -863,14 +803,14 @@ sgl-eval run gsm8k \\
         match: { hw: "dgx-station", quant: "mxfp4", strategy: "balanced" },
         nnodes: 2,
         verificationStatus: "unverified",
-        warn: "Uses host-backed MoE experts (SGLANG_ERGO_GPU_EXPERT_LAYERS) over 400G RDMA with context capped at 32,768 tokens and prefill CUDA graphs disabled. Keep at least 1/16 of GPU HBM free for host-mapped driver allocations.",
+        warn: "Uses host-backed MoE experts over 400G RDMA with context capped at 32,768 tokens and prefill CUDA graphs disabled. Keep at least 1/16 of GPU HBM free for host-mapped driver allocations.",
         env: [],
         flags: [
           "--model-path {{MODEL_NAME}}",
           "--tp-size 2",
           "--ep-size 2",
           "--moe-a2a-backend none",
-          "--enable-shared-experts-attn-tp",
+          "--shared-experts-tp-size 2",
           "--disable-prefill-cuda-graph",
           "--enable-fp32-lm-head",
           "--context-length 32768",

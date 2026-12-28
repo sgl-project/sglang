@@ -31,7 +31,7 @@ from typing import Any, Dict, Iterable, Optional
 EXTENSION_MODULE = "sglang.srt.rust_extensions._bench"
 
 #: Backends the Rust client implements. The Python client's remaining
-#: backends (``trt``, ``gserver``, ``truss``, and the embedding ones) have no
+#: backends (``trt``, ``truss``, and the embedding ones) have no
 #: Rust counterpart.
 SUPPORTED_BACKENDS = frozenset(
     {

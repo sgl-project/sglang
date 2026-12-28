@@ -31,7 +31,7 @@ import traceback
 import zlib
 from functools import lru_cache
 from multiprocessing import shared_memory
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import msgspec
 import psutil
@@ -42,6 +42,8 @@ import zmq.asyncio
 from sglang.srt.environ import envs
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.io_struct import (
+    AbortBroadcastReq,
+    AbortConsumedReq,
     AbortReq,
     BaseBatchReq,
     BaseReq,
@@ -53,16 +55,17 @@ from sglang.srt.managers.io_struct import (
     FreezeGCReq,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
+    ShmWaiterTrackReq,
     TokenizerWorkerRegistrationReq,
     async_sock_recv,
     async_sock_send,
+    decode_customized_info,
+    encode_customized_info,
     flatten_output_ids,
     row_output_ids,
     sock_recv,
     sock_send,
     tokenized_requests,
-    unwrap_from_pickle,
-    wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,
@@ -76,7 +79,12 @@ from sglang.srt.managers.mm_utils import discard_shm_features
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
-from sglang.srt.runtime_context import get_observability, get_parallel, get_serving
+from sglang.srt.runtime_context import (
+    get_observability,
+    get_parallel,
+    get_serving,
+    publish,
+)
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
     configure_logger,
@@ -141,29 +149,19 @@ def _extract_field_by_index(
     if field is None:
         return None
 
-    should_wrap_result = field_name == "customized_info"
-    if should_wrap_result:
-        field = unwrap_from_pickle(field)
-        if field is None:
-            return None
-
     if isinstance(field, dict):
-        new_field = {}
-        for k, v in field.items():
-            if len(v) > index:
-                new_field[k] = [v[index]] if should_wrap_result else v[index]
-            else:
-                new_field[k] = [None] if should_wrap_result else None
-        if should_wrap_result:
-            return wrap_as_pickle(new_field) if new_field else None
-        return new_field
+        custom = field_name == "customized_info"
+        row = {}
+        for key, values in field.items():
+            value = values[index] if index < len(values) else None
+            row[key] = [value] if custom else value
+        if custom:
+            return encode_customized_info(row) if row else None
+        return row
 
-    if check_length:
-        if len(field) <= index:
-            return None
-
-    new_field = [field[index]]
-    return wrap_as_pickle(new_field) if should_wrap_result else new_field
+    if check_length and len(field) <= index:
+        return None
+    return [field[index]]
 
 
 def _extract_output_ids_by_indices(
@@ -195,12 +193,6 @@ def _extract_field_by_indices(
     if field is None:
         return None
 
-    should_wrap_result = field_name == "customized_info"
-    if should_wrap_result:
-        field = unwrap_from_pickle(field)
-        if field is None:
-            return None
-
     max_index = max(indices)
     if isinstance(field, dict):
         new_field = {}
@@ -211,8 +203,8 @@ def _extract_field_by_indices(
                 )
             selected = [values[index] for index in indices]
             new_field[key] = selected
-        if should_wrap_result:
-            return wrap_as_pickle(new_field) if new_field else None
+        if field_name == "customized_info":
+            return encode_customized_info(new_field) if new_field else None
         return new_field
 
     # Same as _extract_field_by_index: a field too short for every index (e.g.
@@ -222,8 +214,7 @@ def _extract_field_by_indices(
     if len(field) <= max_index:
         raise _CannotSplitBatch(f"{field_name} cannot provide index {max_index}")
 
-    selected = [field[index] for index in indices]
-    return wrap_as_pickle(selected) if should_wrap_result else selected
+    return [field[index] for index in indices]
 
 
 # Per-request fields that may be shorter than rids; the rest must match rids or
@@ -240,6 +231,7 @@ _UNCHECKED_LENGTH_FIELDS = frozenset(
         "input_top_logprobs_idx_flat",
         "input_top_logprobs_flat_null_prefix",
         "input_top_logprobs_weights",
+        "input_logprob_columns",
         "output_top_logprobs_val",
         "output_top_logprobs_idx",
         "input_token_ids_logprobs_val",
@@ -325,7 +317,7 @@ def _handle_output_by_indices(output: Any, indices: List[int]) -> Any:
     )
 
 
-def _split_batch_by_key(
+def _group_batch_by_key(
     output: Any, keys: List[Any]
 ) -> Optional[List[Tuple[Any, Any]]]:
     indices_by_key: Dict[Any, List[int]] = {}
@@ -349,22 +341,43 @@ def _split_batch_by_key(
     return [(key, sub_output) for key, sub_output, _ in grouped]
 
 
+def _split_batch_by_key(
+    output: Any, keys: List[Any], *, batch: bool = True, detokenizer: bool = False
+) -> Iterator[Tuple[Any, Any]]:
+    """Group rows by destination, or split them one by one if needed."""
+    # A column can share references across rows. Decode it once, then encode
+    # each destination independently, including when grouping falls back.
+    if (
+        isinstance(output, (BatchTokenIDOutput, BatchStrOutput))
+        and output.customized_info
+    ):
+        decoded = decode_customized_info(output.customized_info)
+        if decoded is not output.customized_info:
+            output = msgspec.structs.replace(output, customized_info=decoded)
+
+    if batch:
+        grouped = _group_batch_by_key(output, keys)
+        if grouped is not None:
+            yield from grouped
+            return
+
+    for index, key in enumerate(keys):
+        one = _handle_output_by_index(output, index)
+        if detokenizer:
+            if one is output:
+                raise TypeError(f"Cannot split {type(output)}")
+            ipcs = output.http_worker_ipcs
+            one.http_worker_ipcs = None if ipcs is None else [ipcs[index]]
+        yield key, one
+
+
 def _send_output_to_tokenizer_workers(
     output: Any, ipcs: List[Optional[str]], socket_mapping: SocketMapping
 ) -> None:
-    grouped = (
-        _split_batch_by_key(output, ipcs)
-        if envs.SGLANG_BATCH_TOKENIZER_OUTPUTS.get()
-        else None
-    )
-    if grouped is None:
-        for index, ipc_name in enumerate(ipcs):
-            single_output = _handle_output_by_index(output, index)
-            socket_mapping.send_output(ipc_name, single_output, is_tokenizer=True)
-        return
-
-    for ipc_name, grouped_output in grouped:
-        socket_mapping.send_output(ipc_name, grouped_output, is_tokenizer=True)
+    for ipc_name, part in _split_batch_by_key(
+        output, ipcs, batch=envs.SGLANG_BATCH_TOKENIZER_OUTPUTS.get()
+    ):
+        socket_mapping.send_output(ipc_name, part, is_tokenizer=True)
 
 
 class MultiHttpWorkerDetokenizerMixin:
@@ -409,6 +422,9 @@ class MultiTokenizerRouter:
     Backward: detokenizer manager → router → tokenizer managers.
     Also broadcasts pause/continue to all tokenizer managers for consistent is_pause state.
     """
+
+    # Live SHM budget waiters mapped to their owning tokenizer worker IPC.
+    _shm_waiter_workers: Optional[Dict[str, str]] = None
 
     def __init__(
         self,
@@ -477,6 +493,7 @@ class MultiTokenizerRouter:
 
         # Worker IPC names for pause/continue broadcasting
         self.all_worker_ipcs: set[str] = set()
+        self._shm_waiter_workers = {}
         self.pending_aborts = PendingAbortTable()
         # Shared socket mapping (both coroutines run on self._loop, so safe)
         self.socket_mapping = SocketMapping()
@@ -529,7 +546,10 @@ class MultiTokenizerRouter:
             ):
                 # Broadcast to ALL workers so every worker's is_pause is set
                 is_pause = isinstance(recv_obj, PauseGenerationReqInput)
-                broadcast = PauseContinueBroadcastReq(is_pause=is_pause)
+                broadcast = PauseContinueBroadcastReq(
+                    is_pause=is_pause,
+                    control_id=recv_obj.control_id,
+                )
                 for ipc_name in self.all_worker_ipcs:
                     self.socket_mapping.send_output(ipc_name, broadcast)
                 # Forward to scheduler rank 0 (it broadcasts to all TP/PP/DP
@@ -541,9 +561,63 @@ class MultiTokenizerRouter:
                     await async_sock_send(self.send_to_scheduler, recv_obj)
                 continue
 
-            if isinstance(recv_obj, AbortReq) and recv_obj.from_non_owner:
-                # The scheduler drops an abort for a rid it has not received yet.
-                self.pending_aborts.record(recv_obj.rid)
+            if isinstance(recv_obj, ShmWaiterTrackReq):
+                rid = recv_obj.rid
+                ipc_name = recv_obj.http_worker_ipc
+                if rid and ipc_name:
+                    if self._shm_waiter_workers is None:
+                        self._shm_waiter_workers = {}
+                    if recv_obj.active:
+                        # A broadcast can lose the race to dispatch or to a
+                        # timeout. Keep the owner until we know which won.
+                        self._shm_waiter_workers[rid] = ipc_name
+                        if rid in self.pending_aborts:
+                            self.socket_mapping.send_output(
+                                ipc_name, AbortBroadcastReq(rid=rid, abort_all=False)
+                            )
+                    elif self._shm_waiter_workers.get(rid) == ipc_name:
+                        # No generate will follow this unregister. An abort
+                        # for this waiter must not survive into the next RID.
+                        del self._shm_waiter_workers[rid]
+                        self.pending_aborts.discard(rid)
+                continue
+
+            if isinstance(recv_obj, AbortConsumedReq):
+                for rid in recv_obj.rids:
+                    self.pending_aborts.discard(rid)
+                    if self._shm_waiter_workers is not None:
+                        self._shm_waiter_workers.pop(rid, None)
+                continue
+
+            if isinstance(recv_obj, AbortReq):
+                waiters = self._shm_waiter_workers
+                if recv_obj.abort_all:
+                    target_ipcs = set(self.all_worker_ipcs)
+                    if waiters:
+                        # Keep ownership for late unregisters and dispatches.
+                        target_ipcs.update(waiters.values())
+                    if target_ipcs:
+                        broadcast = AbortBroadcastReq(abort_all=True)
+                        for ipc_name in target_ipcs:
+                            self.socket_mapping.send_output(ipc_name, broadcast)
+                elif recv_obj.from_non_owner:
+                    # The scheduler drops an abort for a rid it has not received yet.
+                    self.pending_aborts.record(recv_obj.rid)
+                    if waiters and recv_obj.rid:
+                        target_ipcs = {
+                            ipc_name
+                            for w_rid, ipc_name in waiters.items()
+                            if recv_obj.matches(w_rid)
+                        }
+                        if target_ipcs:
+                            broadcast = AbortBroadcastReq(
+                                rid=recv_obj.rid, abort_all=False
+                            )
+                            for ipc_name in target_ipcs:
+                                self.socket_mapping.send_output(ipc_name, broadcast)
+            if self._shm_waiter_workers:
+                for req in tokenized_requests(recv_obj):
+                    self._shm_waiter_workers.pop(req.rid, None)
             replay_rids = self._take_pending_aborts(recv_obj)
             forwarded = False
 
@@ -592,8 +666,9 @@ class MultiTokenizerRouter:
         else:
             raise ValueError(f"Unknown recv_obj type: {type(recv_obj)}")
 
-        for i, ipc_name in enumerate(ipc_names):
-            new_recv_obj = _handle_output_by_index(recv_obj, i)
+        for ipc_name, new_recv_obj in _split_batch_by_key(
+            recv_obj, ipc_names, batch=False
+        ):
             self.socket_mapping.send_output(ipc_name, new_recv_obj)
 
 
@@ -624,18 +699,7 @@ class MultiDetokenizerRouter:
     def _send_batch(self, recv_obj: BaseBatchReq) -> None:
         targets = [self._pick(rid) for rid in recv_obj.rids]
 
-        grouped = _split_batch_by_key(recv_obj, targets)
-        if grouped is None:
-            ipcs = recv_obj.http_worker_ipcs
-            for index, target in enumerate(targets):
-                one = _handle_output_by_index(recv_obj, index)
-                if one is recv_obj:
-                    raise TypeError(f"Cannot split {type(recv_obj)}")
-                one.http_worker_ipcs = None if ipcs is None else [ipcs[index]]
-                self._send(target, one)
-            return
-
-        for target, output in grouped:
+        for target, output in _split_batch_by_key(recv_obj, targets, detokenizer=True):
             self._send(target, output)
 
     def event_loop(self):
@@ -682,6 +746,7 @@ def run_multi_detokenizer_router_process(
     kill_itself_when_parent_died()
     setproctitle.setproctitle("sglang::detokenizer_router")
     configure_logger(server_args)
+    publish(server_args, role="detokenizer")
     parent_process = psutil.Process().parent()
 
     router = None

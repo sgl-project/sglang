@@ -2345,6 +2345,7 @@ mod tests {
         assert!(info.allow_auto_truncate);
         assert!(info.skip_tokenizer_init);
         assert_eq!(info.num_reserved_tokens, 4);
+        assert_eq!(info.proto_version, sglang_api_types::VERSION);
         assert_eq!(info.supported_generate_fields, ["mm_routing_labels"]);
         let sources = info.deployment_info.unwrap().kv_event_sources;
         assert_eq!(sources[0].format, "dynamo");
