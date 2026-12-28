@@ -2761,6 +2761,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         quant_config: NVFP4 Quant Config
     """
 
+    _bi_state = None
+
     def __init__(self, quant_config: ModelOptFp4Config):
         self.quant_config = quant_config
         moe_runner_backend = get_moe_runner_backend()
@@ -3099,6 +3101,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer._w13_scales_folded = False
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self._bi_state is not None:
+            self._bi_state.restore_before_loading(layer, self.moe_runner_config)
+            return
         # The fold's E4M3 rounding has no inverse, so its blocks stay folded.
         if getattr(layer, "_w13_scales_folded", False):
             logger.warning_once(
@@ -3625,10 +3630,6 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             or self.enable_flashinfer_cutlass_moe
             or self._is_cutedsl_v2_standard
         )
-
-    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
-        if self._bi_state is not None:
-            self._bi_state.restore_before_loading(layer, self.moe_runner_config)
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
