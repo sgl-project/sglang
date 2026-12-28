@@ -15,28 +15,17 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
+from sglang.srt.speculative.eagle_worker_common import (
+    build_topk1_chain_buffers,
+    build_trivial_verify_input,
+)
 from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
-from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-
-register_amd_ci(est_time=20, stage="extra-a", runner_config="1-gpu-small-amd")
-
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-
-def _fake_server_args(**fields):
-    """server_args stand-in: carries fields and the override() entry point."""
-    ns = SimpleNamespace(**fields)
-
-    def _override(source, **updates):
-        for key, value in updates.items():
-            setattr(ns, key, value)
-
-    ns.override = _override
-    return ns
 
 
 def _make_chain_lists(num_steps: int, bs: int):
@@ -61,22 +50,9 @@ def _make_chain_lists(num_steps: int, bs: int):
     return score_list, token_list, parents_list
 
 
-def _make_worker(num_steps: int, num_draft_tokens: int):
-    worker = object.__new__(EAGLEWorkerV2)
-    worker.topk = 1
-    worker.device = DEVICE
-    worker.speculative_num_steps = num_steps
-    worker.speculative_num_draft_tokens = num_draft_tokens
-    worker.server_args = _fake_server_args(
-        cuda_graph_config=SimpleNamespace(decode=SimpleNamespace(max_bs=8)),
-        max_running_requests=8,
-    )
-    return worker
-
-
 class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
     def setUp(self):
-        # _rebuild_topk1_chain_buffers sizes its preallocation from the
+        # build_topk1_chain_buffers sizes its preallocation from the
         # published config: get_exec().graph.cuda_graph_config stays None on
         # the dummy-boundary publish (no resolution), so
         # get_schedule().max_running_requests alone sizes the buffers.
@@ -89,16 +65,20 @@ class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
         for num_steps in (1, 2, 3, 4):
             with self.subTest(num_steps=num_steps):
                 num_draft_tokens = num_steps + 1
-                worker = _make_worker(num_steps, num_draft_tokens)
-                worker._rebuild_topk1_chain_buffers()
+                parents_prealloc, score_indices_prealloc = build_topk1_chain_buffers(
+                    topk=1,
+                    num_steps=num_steps,
+                    num_draft_tokens=num_draft_tokens,
+                    device=DEVICE,
+                )
 
                 score_list, token_list, parents_list = _make_chain_lists(num_steps, bs)
                 ref_parent, ref_index, ref_tokens = organize_draft_results(
                     score_list, token_list, parents_list, num_draft_tokens
                 )
 
-                fast_parent = worker._topk1_parents_prealloc[:bs]
-                fast_index = worker._topk1_score_indices_prealloc[:bs]
+                fast_parent = parents_prealloc[:bs]
+                fast_index = score_indices_prealloc[:bs]
                 fast_tokens = torch.cat(token_list, dim=1)
 
                 self.assertEqual(fast_parent.shape, ref_parent.shape)
@@ -124,12 +104,6 @@ class TestEagleWorkerV2ZeroStepVerifyInput(CustomTestCase):
     def test_zero_step_verify_candidates_are_int64(self):
         """The steps=0 verify input must carry int64 candidates, the only dtype the
         greedy and sampling verify kernels accept."""
-        worker = object.__new__(EAGLEWorkerV2)
-        worker.device = DEVICE
-        worker.topk = 1
-        worker._target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(attn_backend=SimpleNamespace(verify_mask=None))
-        )
         bonus_tokens = torch.tensor([11, 22, 33], dtype=torch.int32, device=DEVICE)
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
@@ -139,7 +113,12 @@ class TestEagleWorkerV2ZeroStepVerifyInput(CustomTestCase):
             seq_lens_cpu=None,
         )
 
-        verify_input = worker._build_trivial_verify_input(batch)
+        verify_input = build_trivial_verify_input(
+            batch,
+            attn_backend=SimpleNamespace(verify_mask=None),
+            topk=1,
+            device=DEVICE,
+        )
 
         self.assertEqual(verify_input.draft_token.dtype, torch.int64)
         self.assertEqual(verify_input.draft_token.tolist(), [11, 22, 33])
@@ -177,12 +156,6 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
         )
         worker.speculative_num_steps = 2
         worker.speculative_num_draft_tokens = 3
-        worker.server_args = _fake_server_args(
-            speculative_num_steps=2,
-            speculative_num_draft_tokens=3,
-            cuda_graph_bs_decode=None,
-            disable_cuda_graph=False,
-        )
         return worker
 
     def test_override_worker_state_restores_runner_attn_backend(self):
