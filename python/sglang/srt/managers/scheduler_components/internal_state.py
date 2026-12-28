@@ -84,7 +84,7 @@ class SchedulerInternalStateController:
 
     def _add_memory_usage(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler
-        draft_worker = scheduler.draft_worker
+        spec_worker = scheduler.spec_worker
         state["memory_usage"] = build_memory_usage(
             weight_gb=scheduler.tp_worker.model_runner.weight_load_mem_usage,
             kv_cache_gb=scheduler.token_to_kv_pool_allocator.get_kvcache().mem_usage,
@@ -94,7 +94,7 @@ class SchedulerInternalStateController:
             token_capacity_window=scheduler.window_token_capacities(),
             target_graph_memory_usage=scheduler.tp_worker.graph_memory_usage,
             draft_graph_memory_usage=(
-                None if draft_worker is None else draft_worker.graph_memory_usage
+                None if spec_worker is None else spec_worker.graph_memory_usage
             ),
         )
 
@@ -142,8 +142,8 @@ class SchedulerInternalStateController:
         accept_length = self._average_accept_length()
         if accept_length is not None:
             state["avg_spec_accept_length"] = accept_length
-        if scheduler.draft_worker is not None:
-            state.update(scheduler.draft_worker.extra_internal_state())
+        if scheduler.spec_worker is not None:
+            state.update(scheduler.spec_worker.extra_internal_state())
 
     def _add_lora(self, state: Dict[str, Any]) -> None:
         if not get_lora().enable_lora:
@@ -317,7 +317,7 @@ class SchedulerInternalStateController:
 
     def _apply_dspark_budget_frac(self, key: str, value: Any) -> None:
         # A worker command, not a server arg: keep it out of the override.
-        self.scheduler.draft_worker.set_dspark_forced_budget_frac(
+        self.scheduler.spec_worker.set_dspark_forced_budget_frac(
             None if value is None else float(value)
         )
 
@@ -326,11 +326,11 @@ class SchedulerInternalStateController:
 
     def _apply_dspark_clear_records(self, key: str, value: Any) -> None:
         if value:
-            self.scheduler.draft_worker.clear_info_records()
+            self.scheduler.spec_worker.clear_info_records()
 
     def _require_dspark_worker(self, key: str, command: str) -> None:
         if not self.scheduler.spec_algorithm.is_dflash_family() or not hasattr(
-            self.scheduler.draft_worker, command
+            self.scheduler.spec_worker, command
         ):
             raise UpdateRejected(f"{key} requires a DSpark or DFLASH draft worker.")
 

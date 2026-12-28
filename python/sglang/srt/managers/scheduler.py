@@ -920,15 +920,13 @@ class Scheduler(
         self.startup_time = build_scheduler_startup_time(
             target_load_weight=self.tp_worker.weight_load_time,
             draft_load_weight=(
-                0.0 if self.draft_worker is None else self.draft_worker.weight_load_time
+                0.0 if self.spec_worker is None else self.spec_worker.weight_load_time
             ),
             kv_cache_allocation=self.kv_cache_allocation_time,
             scheduler_e2e=time.perf_counter() - self.scheduler_startup_begin,
             target_cuda_graph=self.tp_worker.graph_time_usage,
             draft_cuda_graph=(
-                None
-                if self.draft_worker is None
-                else self.draft_worker.graph_time_usage
+                None if self.spec_worker is None else self.spec_worker.graph_time_usage
             ),
         )
         if self.rust_server is not None:
@@ -1278,9 +1276,14 @@ class Scheduler(
 
             self.tp_worker = TpModelWorker(**worker_kwargs)
 
-    def maybe_init_draft_worker(self):
+    @property
+    def active_worker(self):
+        """The worker that executes forward_batch_generation on this rank."""
+        return self.spec_worker if self.spec_worker is not None else self.tp_worker
+
+    def maybe_init_spec_worker(self):
         if self.spec_algorithm.is_none():
-            self.draft_worker = None
+            self.spec_worker = None
             self.external_corpus_manager = None
             return
 
@@ -1291,23 +1294,23 @@ class Scheduler(
         ):
             # PP+spec: the draft model (MTP layer) needs final hidden states and
             # the lm_head, both of which live on the last PP stage only.
-            self.draft_worker = None
+            self.spec_worker = None
             self.external_corpus_manager = None
             return
 
-        # Launch a draft worker for speculative decoding. It builds its draft
-        # from this process's own config: what differs for the draft — the
-        # target's context length, the draft load format, its attention backend
-        # — is resolved per runner, not on a config copy.
-        draft_worker_kwargs = dict(
+        # Launch a speculative worker. It builds its draft from this process's
+        # own config: what differs for the draft -- the target's context length,
+        # the draft load format, its attention backend -- is resolved per runner,
+        # not on a config copy.
+        spec_worker_kwargs = dict(
             server_args=self.server_args,
             gpu_id=get_device().gpu_id,
             nccl_port=self.nccl_port,
             target_worker=self.tp_worker,
         )
 
-        DraftWorkerClass = self.spec_algorithm.create_worker(self.server_args)
-        self.draft_worker = DraftWorkerClass(**draft_worker_kwargs)
+        SpecWorkerClass = self.spec_algorithm.create_worker(self.server_args)
+        self.spec_worker = SpecWorkerClass(**spec_worker_kwargs)
 
         if self.spec_algorithm.is_ngram():
             from sglang.srt.speculative.external_corpus_manager import (
@@ -1315,7 +1318,7 @@ class Scheduler(
             )
 
             self.external_corpus_manager = ExternalCorpusManager(
-                self.draft_worker,
+                self.spec_worker,
                 self.ipc_channels.send_to_tokenizer.send_output,
             )
         else:
@@ -1326,13 +1329,13 @@ class Scheduler(
         tic = time.perf_counter()
         allocate_target_memory_pool(
             tp_worker=self.tp_worker,
-            draft_worker=self.draft_worker,
+            draft_worker=self.spec_worker,
         )
         # Lands the retraction backend on the disagg bag before the draft
         # worker's HiCache plan and CPU-retraction registration read it.
         resolve_decode_retraction_backend(tp_worker=self.tp_worker)
-        if self.draft_worker is not None:
-            self.draft_worker.init_memory_pool()
+        if self.spec_worker is not None:
+            self.spec_worker.init_memory_pool()
         self.kv_cache_allocation_time = time.perf_counter() - tic
         (
             self.req_to_token_pool,
@@ -1359,7 +1362,7 @@ class Scheduler(
             server_args=self.server_args,
             model_config=self.model_config,
             tp_worker=self.tp_worker,
-            draft_worker=self.draft_worker,
+            draft_worker=self.spec_worker,
             kv_event_lora_names=self.kv_event_lora_names,
         )
         self.is_hybrid_swa = result.is_hybrid_swa
@@ -1379,8 +1382,8 @@ class Scheduler(
             prepare_hicache_staging(
                 tp_worker=self.tp_worker,
                 draft_plan=(
-                    self.draft_worker.hicache_draft_plan
-                    if self.draft_worker is not None
+                    self.spec_worker.hicache_draft_plan
+                    if self.spec_worker is not None
                     else None
                 ),
             )
@@ -1389,30 +1392,37 @@ class Scheduler(
         # Warm up on the forward stream so the allocations stay reusable.
         with device_module.stream(self.forward_stream):
             prewarm_graph_pool_borrow()
-            if self.draft_worker is None:
+            if self.spec_worker is None:
                 model_runner.prewarm_sampling()
             else:
-                self.draft_worker.prewarm_sampling()
+                self.spec_worker.prewarm_sampling()
             if model_runner.token_to_kv_pool.post_capture_active:
                 measure_post_capture_transient(self)
         self.kv_cache_allocation_time += finalize_post_capture_kv(
             tp_worker=self.tp_worker,
-            draft_worker=self.draft_worker,
+            draft_worker=self.spec_worker,
         )
         agree_on_stage_request_capacity(tp_worker=self.tp_worker)
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
         self.tp_worker.init_attention_backends()
-        if self.draft_worker is not None:
-            self.draft_worker.init_attention_backends()
+        if self.spec_worker is not None:
+            self.spec_worker.init_attention_backends()
 
     # Not DynamicGradMode: tensors created under inference mode here could not
     # be written in place by the no_grad disagg event loops.
     @torch.no_grad()
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
-        self.tp_worker.init_cuda_graphs()
+        # Raw NPUGraphs sharing a pool must capture in replay order.
+        pool_scope = None
+        if _is_npu and self.spec_worker is not None and self.spec_algorithm.is_dspark():
+            pool_scope = self.spec_worker.target_graph_pool_scope()
+        if pool_scope is not None:
+            self.spec_worker.init_cuda_graphs()
+        with pool_scope or nullcontext():
+            self.tp_worker.init_cuda_graphs()
         if model_execution_config(ModelRole.DRAFT) is not None:
             # The target's graphs took memory: every rank, including stages
             # without a draft, refreshes the shared DeepGEMM budget here.
@@ -1423,8 +1433,8 @@ class Scheduler(
             refresh_deep_gemm_layout_memory_budget(
                 self.tp_worker.model_runner, only_if_initialized=True
             )
-        if self.draft_worker is not None:
-            self.draft_worker.init_cuda_graphs()
+        if self.spec_worker is not None and pool_scope is None:
+            self.spec_worker.init_cuda_graphs()
 
     def release_all_cuda_graphs(self) -> None:
         """Free the graphs init_all_cuda_graphs() captured. Graceful shutdown calls
@@ -1434,8 +1444,8 @@ class Scheduler(
         )
 
         runners = self.tp_worker.cuda_graph_runners()
-        if self.draft_worker is not None:
-            runners += self.draft_worker.cuda_graph_runners()
+        if self.spec_worker is not None:
+            runners += self.spec_worker.cuda_graph_runners()
         released = release_graph_runners(runners=runners)
         if released and get_parallel().tp_rank == 0:
             logger.info(f"Released the captured graphs of {released} graph runners")
@@ -1462,7 +1472,7 @@ class Scheduler(
         self.init_tp_model_worker()
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.start_startup_weight_load()
-        self.maybe_init_draft_worker()
+        self.maybe_init_spec_worker()
 
         # Prepare KV cache pools for all workers
         # Before KV sizing, whose free-memory reading must exclude the staging.
@@ -1494,14 +1504,6 @@ class Scheduler(
         ):
             # Offset joiners already re-joined eagerly in ModelRunner.__init__.
             model_runner.post_capture_elastic_ep_recover()
-
-        # Dispatch the model worker
-        if self.spec_algorithm.is_none() or self.draft_worker is None:
-            # PP+spec: non-last stages have no draft worker; they run the
-            # verify-shaped target forward through the plain tp_worker.
-            self.model_worker = self.tp_worker
-        else:
-            self.model_worker = self.draft_worker
 
         # Get token and memory info from the model worker
         (
@@ -1566,11 +1568,7 @@ class Scheduler(
     def _combined_graph_memory_usage(self) -> dict[str, float]:
         return combine_graph_memory_usage(
             self.tp_worker.graph_memory_usage,
-            (
-                None
-                if self.draft_worker is None
-                else self.draft_worker.graph_memory_usage
-            ),
+            (None if self.spec_worker is None else self.spec_worker.graph_memory_usage),
         )
 
     def emit_graph_memory_usage(self) -> None:
@@ -1967,13 +1965,13 @@ class Scheduler(
         draft_token_to_kv_pool = None
         corrector_context = None
         corrector_on_wire = False
-        if self.draft_worker is not None:
+        if self.spec_worker is not None:
             if get_spec().speculative_dflash_draft_kv_ring:
-                draft_kv_ring = self.draft_worker.draft_kv_ring
+                draft_kv_ring = self.spec_worker.draft_kv_ring
             else:
-                draft_token_to_kv_pool = self.draft_worker.primary_draft_kv_pool
-            corrector_context = getattr(self.draft_worker, "corrector_context", None)
-            corrector_on_wire = getattr(self.draft_worker, "has_corrector", False)
+                draft_token_to_kv_pool = self.spec_worker.primary_draft_kv_pool
+            corrector_context = getattr(self.spec_worker, "corrector_context", None)
+            corrector_on_wire = getattr(self.spec_worker, "has_corrector", False)
 
         if self.spec_algorithm.carries_draft_hidden_states():
             # Derive the rank-uniform PD wire schema from config because only the
@@ -2136,9 +2134,9 @@ class Scheduler(
         # Workers without the spec_v2_attn_backends override fall back to
         # target-only so the helper still produces a safe decision (no
         # accidental opt-out for unaudited shapes).
-        if self.draft_worker is not None:
+        if self.spec_worker is not None:
             attn_backends = getattr(
-                self.draft_worker,
+                self.spec_worker,
                 "spec_v2_attn_backends",
                 (self.tp_worker.model_runner.attn_backend,),
             )
@@ -2157,10 +2155,10 @@ class Scheduler(
         if (
             needs_confidence_relay
             and get_schedule().launches_before_result
-            and self.draft_worker is not None
+            and self.spec_worker is not None
         ):
             self._confidence_budget_prepare = (
-                self.draft_worker.get_confidence_budget_prepare()
+                self.spec_worker.get_confidence_budget_prepare()
             )
 
         # If enable async D2H copy when overlap is enabled
@@ -2556,7 +2554,7 @@ class Scheduler(
         # Clearing matters: a phase that skips the publish then falls back to coarse.
         if not self._war_barrier_enabled:
             return
-        runner = self.model_worker.last_shared_read_runner
+        runner = self.active_worker.last_shared_read_runner
         ev = runner.shared_read_done_event
         runner.shared_read_done_event = None
         if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
@@ -3271,7 +3269,7 @@ class Scheduler(
     def init_weight_updater(self) -> None:
         self.weight_updater = SchedulerWeightUpdaterManager(
             tp_worker=self.tp_worker,
-            draft_worker=self.draft_worker,
+            spec_worker=self.spec_worker,
             memory_saver_adapter=self.memory_saver_adapter,
             flush_cache=self.flush_cache,
             is_fully_idle=self.is_fully_idle,
@@ -3658,7 +3656,7 @@ class Scheduler(
             get_max_running_requests=self.get_max_running_requests,
             pool_stats_observer=self.pool_stats_observer,
             tp_worker=self.tp_worker,
-            draft_worker=self.draft_worker,
+            spec_worker=self.spec_worker,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             spec_algorithm=self.spec_algorithm,
             get_running_batch=lambda: self.running_batch,
@@ -3816,8 +3814,8 @@ class Scheduler(
             decode_offload_manager=self.decode_offload_manager,
             metrics_collector=self.metrics_collector,
             metrics_reporter=self.metrics_reporter,
-            draft_worker=self.draft_worker,
-            model_worker=self.model_worker,
+            tp_worker=self.tp_worker,
+            spec_worker=self.spec_worker,
             logprob_result_processor=SchedulerLogprobResultProcessor(
                 model_config=self.model_config
             ),
@@ -4433,8 +4431,8 @@ class Scheduler(
             else:
                 error_msg = validate_dflash_request(
                     req,
-                    bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
-                    and self.draft_worker.has_bound_runtime,
+                    bound_runtime=isinstance(self.spec_worker, BaseSpecWorker)
+                    and self.spec_worker.has_bound_runtime,
                 )
                 if error_msg is not None:
                     req.set_finish_with_abort(error_msg)
@@ -7025,7 +7023,7 @@ class Scheduler(
                             )
 
                         # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
+                        batch_result = self.active_worker.forward_batch_generation(
                             batch, **fwd_kwargs
                         )
                         if batch.spec_algorithm.is_none() and not batch.is_dllm():
@@ -7121,7 +7119,7 @@ class Scheduler(
                             verify_forward_batch.out_cache_loc
                         )
                     else:
-                        batch_result = self.model_worker.forward_batch_generation(
+                        batch_result = self.active_worker.forward_batch_generation(
                             batch, pp_proxy_tensors=pp_proxy_tensors
                         )
                     batch.input_ids = None
@@ -7134,7 +7132,7 @@ class Scheduler(
                     # future_map relay / on_publish).
                     self.resolve_forward_inputs(batch, self.future_map)
                     with self._forward_isolation(batch, overlap=False):
-                        batch_result = self.model_worker.forward_batch_generation(
+                        batch_result = self.active_worker.forward_batch_generation(
                             batch, pp_proxy_tensors=pp_proxy_tensors
                         )
                     # The isolation restore reverted the worker's in-forward SB edits;
@@ -7179,7 +7177,7 @@ class Scheduler(
                         req.lora_id for req in self._get_all_pp_reqs()
                     }
                 self.resolve_forward_inputs(batch, self.future_map)
-                batch_result = self.model_worker.forward_batch_generation(
+                batch_result = self.active_worker.forward_batch_generation(
                     batch, **kwargs
                 )
                 if batch_result.has_sampled_token_ids:
@@ -8029,8 +8027,8 @@ class Scheduler(
             self.grammar_manager.clear()
             self.metrics_reporter.reset_metrics()
 
-            if self.draft_worker:
-                self.draft_worker.clear_cache_pool()
+            if self.spec_worker is not None:
+                self.spec_worker.clear_cache_pool()
 
             # Encoder outputs depend on the weights; drop them before empty_cache().
             clear_mm_embedding_cache()
