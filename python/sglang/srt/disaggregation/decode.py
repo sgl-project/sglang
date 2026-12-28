@@ -3592,6 +3592,8 @@ class SchedulerDisaggregationDecodeMixin:
                         running_batch.hisparse_coordinator = self.hisparse_coordinator
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
+                    if self.sort_running_longest_kv_first:
+                        running_batch.sort_longest_kv_first()
 
         ret = None
         if not running_batch.is_empty():
@@ -3658,9 +3660,9 @@ class SchedulerDisaggregationDecodeMixin:
         if nonblocking:
             batch.req_pool_indices.record_stream(self.forward_stream)
             batch.seq_lens.record_stream(self.forward_stream)
-        if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
+        if self.spec_algorithm.is_ngram() and self.spec_worker is not None:
             # No extend ran here, so the decode corpus has none of the prompt yet.
-            self.draft_worker.insert_prompt_tails(batch)
+            self.spec_worker.insert_prompt_tails(batch)
         return batch
 
     def _nonblocking_admit_in_scope(self: Scheduler, batch: ScheduleBatch) -> bool:
@@ -3814,6 +3816,15 @@ class SchedulerDisaggregationDecodeMixin:
             if num_not_used_batch <= 0:
                 return None
 
+        admit_cap = self.disagg_decode_admit_cap
+        if admit_cap is not None:
+            admit_cap.front_resumed(self.waiting_queue)
+            num_not_used_batch = admit_cap.allowance(
+                waiting_queue=self.waiting_queue,
+                running_reqs=running_batch.reqs,
+                free_slots=num_not_used_batch,
+            )
+
         # pop req from waiting queue
         can_run_list: List[Req] = []
 
@@ -3842,6 +3853,8 @@ class SchedulerDisaggregationDecodeMixin:
                 if req.kv.kv_committed_len is not None:
                     req.extend_end = req.kv.kv_committed_len
 
+        if admit_cap is not None:
+            admit_cap.on_admitted(can_run_list)
         if len(can_run_list) == 0:
             return None
         # They run from here on; one the checksum or the prebuilt result ends

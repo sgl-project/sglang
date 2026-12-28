@@ -263,7 +263,7 @@ def accept_sampling_sharded(
     draft_logits   [bs, gamma, padded]
     temperatures   [bs]
     key, offset    the draft's Philox key and its block counter
-    target_col_offset  column of vocab_start in target_logits: vocab_start (None, the whole vocab) or 0 (the shard)
+    target_col_offset  overrides the default column (0 for target_sharded, otherwise vocab_start)
     target_row_align   > 1: every target row offset is a multiple of it (_target_row)
     """
     bs, slots = candidates.shape
@@ -271,9 +271,11 @@ def accept_sampling_sharded(
     assert slots - 1 <= gamma and target_logits.stride(1) == 1
     assert candidates.is_contiguous() and draft_logits.is_contiguous()
     assert vocab_start % 4 == 0, vocab_start
-    target_off = target_col_offset
-    if target_off is None:
-        target_off = 0 if target_sharded else vocab_start
+    target_off = (
+        (0 if target_sharded else vocab_start)
+        if target_col_offset is None
+        else target_col_offset
+    )
     assert 0 <= target_off <= target_logits.shape[1] - width, target_off
     assert target_row_align >= 1, target_row_align
     assert target_row_align == 1 or (

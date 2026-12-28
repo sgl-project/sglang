@@ -136,6 +136,7 @@ class DsparkDraftSampler:
         self._tp_sync = tp_sync
         self.sampling_params_table = sampling_params_table
         self._force_greedy = ForceGreedy(device)
+        step_logits_rows = self.vp_size * self.max_bs
         adopted = None
         if buffers is None:
             self.params = _make_draft_params(self.max_bs, device)
@@ -155,7 +156,7 @@ class DsparkDraftSampler:
                 adopted = buffers.step_logits
                 assert adopted is not None, "Sampling drafts require step logits"
                 assert adopted.shape == (
-                    self.vp_size * self.max_bs,
+                    step_logits_rows,
                     self.gamma,
                     _step_logits_width(self.model, self.sharded_accept),
                 ), "Invalid draft step logits shape"
@@ -179,11 +180,10 @@ class DsparkDraftSampler:
                 if adopted is not None
                 else _alloc_step_logits(
                     self.model,
-                    self.max_bs,
+                    step_logits_rows,
                     self.gamma,
                     self.sharded_accept,
                     self.out.device,
-                    vp_size=self.vp_size,
                 )
             ),
             specialize=acceptance_estimator is None
@@ -373,11 +373,11 @@ def _make_draft_params(max_bs: int, device) -> DraftParams:
 
 
 def _alloc_step_logits(
-    model, max_bs: int, gamma: int, sharded_accept: bool, device, vp_size: int = 1
+    model, rows: int, gamma: int, sharded_accept: bool, device
 ) -> torch.Tensor:
     # Temperature-0 rows may be left unwritten, while mixed accept reads them.
     return torch.zeros(
-        (vp_size * max_bs, gamma, _step_logits_width(model, sharded_accept)),
+        (rows, gamma, _step_logits_width(model, sharded_accept)),
         dtype=model.markov_head.step_logits_dtype(torch.bfloat16),
         device=device,
     )
@@ -396,9 +396,7 @@ def make_draft_sampler_buffers(
     step_logits = (
         None
         if greedy_draft
-        else _alloc_step_logits(
-            model, max_bs, gamma, sharded_accept, device, vp_size=vp_size
-        )
+        else _alloc_step_logits(model, vp_size * max_bs, gamma, sharded_accept, device)
     )
     return DraftSamplerBuffers(
         params=_make_draft_params(max_bs, device),
