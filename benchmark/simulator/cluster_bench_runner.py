@@ -249,7 +249,7 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
 
     def get_request_stats(self) -> list[dict]:
         return [
-            {**asdict(stat), "instance": self.routes[stat.rid]}
+            {**asdict(stat), "instance": stat.decode_instance}
             for stat in self.request_stats
         ]
 

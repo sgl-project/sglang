@@ -205,6 +205,27 @@ def test_cluster_bench_runner_two_replica_routing_and_load_feedback_e2e(
         assert stats["c2"]["instance"] == 0
         assert stats["c2"]["final_device_hit_len"] == len(PREFIX_A)
 
+        # Re-routing a different workload must not corrupt recorded request_stats.
+        runner.router = ClusterRouter(policy="round_robin")
+        runner.route_requests(
+            SimpleDataset(
+                reqs=[
+                    GenericRequest(
+                        token_ids=[1, 2],
+                        input_length=2,
+                        output_length=1,
+                        extra_args={"rid": "other"},
+                        custom_params={"created_time": 0.0},
+                    )
+                ]
+            )
+        )
+        assert {row["rid"]: row["instance"] for row in runner.get_request_stats()} == {
+            "c0": 0,
+            "c1": 1,
+            "c2": 0,
+        }
+
         # 2. Multi-round power_of_two load-feedback routing flushes caches
         # between Round 0 and Round 1 and spreads overlapping arrivals across replicas.
         runner.flush_cache()
