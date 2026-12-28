@@ -267,6 +267,18 @@ jobs:
         run: |
           docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache ".[checkpoint-engine]"
 
+      - name: Stage the Rust TreeCore inspection extension
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          # setup.py builds only the production TreeCore extension, and the non-editable
+          # install leaves no rust/ workspace to build the test-only inspection variant
+          # from under SGLANG_RUST_BUILD_MODE=never. Build it from the checkout and stage
+          # it beside the installed extension. Runs after every sglang reinstall above.
+          docker exec -w /sglang-checkout -e SGLANG_CACHE_DIR=/tmp/sglang-rust-cache "${CONTAINER_NAME}" \
+            /opt/venv/bin/python3 scripts/ci/xpu/stage_rust_inspection_ext.py
+          docker exec "${CONTAINER_NAME}" rm -rf /tmp/sglang-rust-cache
+
       - name: Run tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         # Old stage-a (30) + stage-b (120) = 150; +20% headroom for --enable-retry.
