@@ -1345,20 +1345,23 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         nn.init.zeros_(self.conv1d.weight)
         self._offload_embedding = bool(config.ple_offload_embedding)
+        if get_parallel().pp_size == 1:
+            self._prefetch_stream = self._make_prefetch_stream()
         self._graph_prefetch_buffers = {}
         self._eager_prefetch_buffer = None
         self._prefetch_state = None
 
+    def _make_prefetch_stream(self) -> Optional[torch.Stream]:
+        return torch.get_device_module().Stream() if self._offload_embedding else None
+
     @cached_property
     def _prefetch_stream(self) -> Optional[torch.Stream]:
-        # Read first by a forward, once the PP transport is settled. A gather on its own
-        # stream waits there for the previous forward, which the PP copy engine avoids.
-        if (
-            not self._offload_embedding
-            or get_parallel().pp_transport_backend == "copy_engine"
-        ):
+        # With a pipeline, read first by a forward, once the PP transport is settled. A
+        # gather on its own stream waits there for the previous forward, which the PP copy
+        # engine avoids.
+        if get_parallel().pp_transport_backend == "copy_engine":
             return None
-        return torch.get_device_module().Stream()
+        return self._make_prefetch_stream()
 
     def _apply_ple_norm(self, norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
         y = norm(x.flatten(-2, -1))
