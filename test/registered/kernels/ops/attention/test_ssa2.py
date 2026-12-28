@@ -58,6 +58,16 @@ class TestSSA2(CustomTestCase):
             with self.subTest(shape=shape):
                 self._check(self._video(*shape), keep)
 
+    def test_six_head_projection(self):
+        """Q and K must use the same unmodified Ritz axes on cold and cached launches."""
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+            self.skipTest("Requires the multi-CTA Blackwell fit")
+        qkv = self._video(32, 32, 56, 6)
+        plan = self._check(qkv, 224)
+        cached = ssa2_prepare(qkv, 224)
+        for actual, ref in zip(cached[:6], plan[:6]):
+            torch.testing.assert_close(actual, ref, atol=0, rtol=0)
+
     def test_partial_window_above_4096_blocks(self):
         # Equal keys keep original token order even in the last 64-token
         # window. The selector must allow a 4097th key block.

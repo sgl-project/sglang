@@ -42,18 +42,23 @@ def _pack(
 def _sm120_ops():
     # A centered output alone cannot be merged with the two other partitions.
     # Use the CuTe path when the installed CAKE kernel lacks FP32 LSE.
-    from flashinfer.cake_sage_block_sparse_attention_backend import (
-        bsa_attn_sm120_blk64_sage_fwd_cake,
-    )
     from flashinfer.cute_dsl.sparse.bsa_attn_sm120 import bsa_attn_sm120_blk64_sage_fwd
     from flashinfer.cute_dsl.sparse.bsa_utils.sage_quant_sm120 import (
         quantize_sage_kv_sm120,
         quantize_sage_q_sm120,
     )
 
-    cake_lse = (
-        "return_lse" in inspect.signature(bsa_attn_sm120_blk64_sage_fwd_cake).parameters
-    )
+    try:
+        from flashinfer.cake_sage_block_sparse_attention_backend import (
+            bsa_attn_sm120_blk64_sage_fwd_cake,
+        )
+    except ImportError:
+        cake_lse = False
+    else:
+        cake_lse = (
+            "return_lse"
+            in inspect.signature(bsa_attn_sm120_blk64_sage_fwd_cake).parameters
+        )
     return (
         quantize_sage_q_sm120,
         quantize_sage_kv_sm120,

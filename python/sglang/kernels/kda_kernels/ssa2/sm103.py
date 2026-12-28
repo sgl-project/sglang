@@ -124,7 +124,6 @@ def _scores_cov(
     BM: tl.constexpr,
     BN: tl.constexpr,
     USE_GDC: tl.constexpr,
-    KEYED: tl.constexpr,
     FULL_M: tl.constexpr,
     FULL_N: tl.constexpr,
     STORE_FULL_N: tl.constexpr,
@@ -191,10 +190,6 @@ def _scores_cov(
                     (tl.exp2(s0 - m2) + tl.exp2(s1 - m2)) + tl.exp2(s2 - m2)
                 ) + tl.exp2(s3 - m2)
                 out = (m2 + tl.log2(fs)) * _LN2
-                if KEYED:
-                    bits = out.to(tl.int32, bitcast=True)
-                    key = bits ^ ((bits >> 31) | (-2147483648))
-                    out = key.to(tl.float32, bitcast=True)
                 rm = pm * (BM // 4) + half * 32 + tl.arange(0, 32)
                 rn = pn * 32 + tl.arange(0, 32)
                 if FULL_M and STORE_FULL_N:
@@ -249,10 +244,6 @@ def _scores_cov(
                     (tl.exp2(s0 - m2) + tl.exp2(s1 - m2)) + tl.exp2(s2 - m2)
                 ) + tl.exp2(s3 - m2)
                 out = (m2 + tl.log2(fs)) * _LN2
-                if KEYED:
-                    bits = out.to(tl.int32, bitcast=True)
-                    key = bits ^ ((bits >> 31) | (-2147483648))
-                    out = key.to(tl.float32, bitcast=True)
                 rm = pm * (BM // 4) + half * 32 + tl.arange(0, 32)
                 rn = pn * 32 + tl.arange(0, 32)
                 if FULL_M and STORE_FULL_N:
@@ -316,10 +307,6 @@ def _scores_cov(
                 (tl.exp2(s_0 - m2) + tl.exp2(s_1 - m2)) + tl.exp2(s_2 - m2)
             ) + tl.exp2(s_3 - m2)
             out = (m2 + tl.log2(fs)) * _LN2
-            if KEYED:
-                bits = out.to(tl.int32, bitcast=True)
-                key = bits ^ ((bits >> 31) | (-2147483648))
-                out = key.to(tl.float32, bitcast=True)
             rm = pm * (BM // 4) + tl.arange(0, BM // 4)
             rn = pn * (BN // 4) + tl.arange(0, BN // 4)
             if FULL_M and STORE_FULL_N:
@@ -417,7 +404,6 @@ def _select(
     TCMASK: tl.constexpr,
     SCATTER: tl.constexpr,
     USE_GDC: tl.constexpr,
-    KEYED: tl.constexpr,
     WIDE: tl.constexpr,
 ):
     blk = tl.program_id(0)
@@ -443,23 +429,13 @@ def _select(
             okm,
         )
         tl.debug_barrier()
-    if KEYED:
-        ukey = tl.load(S + S_OFF + (h * CB + blk) * SSP + idx, valid, 0.0).to(
-            tl.uint32, bitcast=True
-        )
-    else:
-        s = tl.load(S + S_OFF + (h * CB + blk) * SSP + idx, valid, -float("inf"))
+    s = tl.load(S + S_OFF + (h * CB + blk) * SSP + idx, valid, -float("inf"))
     if not SCATTER:
         prot = tl.histogram(tl.where(okm, col, 0), BLOCK, mask=okm) > 0
-    if KEYED:
-        if not SCATTER:
-            ukey = tl.where(prot, tl.full((), 0xFF800000, tl.uint32), ukey)
-    else:
-        if not SCATTER:
-            s = tl.where(prot, float("inf"), s)
-        bits = s.to(tl.int32, bitcast=True)
-        key = bits ^ ((bits >> 31) | (-2147483648))
-        ukey = key.to(tl.uint32, bitcast=True)
+        s = tl.where(prot, float("inf"), s)
+    bits = s.to(tl.int32, bitcast=True)
+    key = bits ^ ((bits >> 31) | (-2147483648))
+    ukey = key.to(tl.uint32, bitcast=True)
     ukey = tl.where(valid, ukey, 0)
     prefix = tl.zeros((), tl.uint32)
     if BLOCK == 256:
@@ -1979,11 +1955,11 @@ def _gwait(FB, pl, phase, P: tl.constexpr):
     tl.debug_barrier()
     if P > 1:
         one = tl.arange(0, 1)
-        tl.atomic_add(FB + one, 1, sem="release", scope="gpu")
+        # Acquire on both paths, including the CTA that completes a phase.
+        f = tl.atomic_add(FB + one, 1, sem="acq_rel", scope="gpu") + 1
         spins = 0
-        f = tl.load(FB + one, volatile=True)
         while (tl.max(f) < P * phase) and (spins < 2000000):
-            f = tl.load(FB + one, volatile=True)
+            f = tl.atomic_add(FB + one, 0, sem="acquire", scope="gpu")
             spins += 1
         if tl.max(f) < P * phase:
             # A timeout cannot authorize reads of incomplete staging.
@@ -2024,7 +2000,6 @@ def _ritz_fit(
     hh = pid // P
     p = pid - hh * P
     ri = p * RB + tl.arange(0, RB)
-    i = tl.arange(0, 128)
     kc = tl.arange(0, 64)
     e = tl.arange(0, 8)
     j = tl.arange(0, 8)
@@ -3087,10 +3062,7 @@ class Runner:
             score_pad = ((score_elems + 63) // 64) * 64
             cov_elems = h * 128 * 256
             temp_elems = center_elems + 2 * score_pad + cov_elems
-            fit_in_sq = False
-            workspace_elems = (
-                temp_elems if fit_in_sq else max(2 * fit_elems, temp_elems)
-            )
+            workspace_elems = max(2 * fit_elems, temp_elems)
             workspace_elems = (workspace_elems + 1) // 2 * 2
             eig_byte_off = 2 * workspace_elems
             workspace_elems += 2 * (64 + 16 * h + _EIG_RESERVE)
@@ -3201,7 +3173,6 @@ class Runner:
                 select_warps,
                 workspace_elems,
                 inv_ns,
-                fit_in_sq,
                 eig_byte_off,
             )
         (
@@ -3251,7 +3222,6 @@ class Runner:
             select_warps,
             workspace_elems,
             inv_ns,
-            fit_in_sq,
             eig_byte_off,
         ) = plan
 
@@ -3261,10 +3231,7 @@ class Runner:
         workspace = qkv.new_empty(workspace_elems)
         workspace_ptr = workspace.data_ptr()
         temp32 = workspace.view(torch.float32)
-        fuse_axes = n * h2 <= 80000
-        scratch = (
-            temp32 if fuse_axes else (sq.view(torch.float32) if fit_in_sq else temp32)
-        )
+        scratch = temp32
         scratch_i = scratch.view(torch.int32)
         projection_ctas_per_sm = 1 if cb == 144 else (2 if h <= 16 else 1)
         pcta = max(1, (projection_ctas_per_sm * sm_count) // h2)
@@ -3537,7 +3504,6 @@ class Runner:
             )
         )
         score_rmax = 76 if cb == 1920 and h == 3 else (64 if cb >= 208 else None)
-        keyed_scores = False
         score_full_m = (c % BM) == 0
         score_full_n = (c % BN) == 0
         score_store_full_n = score_full_n or (tcmask and sp > cb)
@@ -3560,7 +3526,6 @@ class Runner:
                 "sym7",
                 sp,
                 score_rmax,
-                keyed_scores,
                 score_full_m,
                 score_full_n,
                 score_store_full_n,
@@ -3587,7 +3552,6 @@ class Runner:
                 BM,
                 BN,
                 reorder_gdc,
-                keyed_scores,
                 score_full_m,
                 score_full_n,
                 score_store_full_n,
@@ -3602,47 +3566,18 @@ class Runner:
             launch_pdl=reorder_gdc,
         )
         use_gdc = cb >= 128
-        scatter_select = BLK >= 512 and not keyed_scores
+        scatter_select = BLK >= 512
         selector1280 = (
-            cb == 1260
-            and h == 2
-            and not compact
-            and tcmask
-            and scatter_select
-            and not keyed_scores
+            cb == 1260 and h == 2 and not compact and tcmask and scatter_select
         )
         selector1792 = (
-            cb == 1792
-            and h == 3
-            and not compact
-            and tcmask
-            and scatter_select
-            and not keyed_scores
+            cb == 1792 and h == 3 and not compact and tcmask and scatter_select
         )
         selector1920 = (
-            cb == 1920
-            and h == 3
-            and not compact
-            and tcmask
-            and scatter_select
-            and not keyed_scores
+            cb == 1920 and h == 3 and not compact and tcmask and scatter_select
         )
-        selector896 = (
-            cb == 896
-            and h == 6
-            and not compact
-            and tcmask
-            and scatter_select
-            and not keyed_scores
-        )
-        selector3k = (
-            cb == 2880
-            and h == 1
-            and not compact
-            and tcmask
-            and scatter_select
-            and not keyed_scores
-        )
+        selector896 = cb == 896 and h == 6 and not compact and tcmask and scatter_select
+        selector3k = cb == 2880 and h == 1 and not compact and tcmask and scatter_select
         if cb == 546 and h == 6:
             self._lk(
                 _select576,
@@ -3796,7 +3731,7 @@ class Runner:
         else:
             self._lk(
                 _select,
-                (launch_key, 8, compact, tcmask, scatter_select, keyed_scores),
+                (launch_key, 8, compact, tcmask, scatter_select),
                 (cb, h),
                 (
                     temp32,
@@ -3817,7 +3752,6 @@ class Runner:
                     tcmask,
                     scatter_select,
                     use_gdc,
-                    keyed_scores,
                     wide,
                 ),
                 select_warps,

@@ -234,9 +234,6 @@ def _select(
     Ids,
     OQ,
     Inv,
-    Cov,
-    CVO: tl.constexpr,
-    Norm: tl.constexpr,
     Keep: tl.constexpr,
     C: tl.constexpr,
     CB: tl.constexpr,
@@ -245,7 +242,6 @@ def _select(
     BLOCK: tl.constexpr,
     INLINE_PROTECT: tl.constexpr,
     BYTE_RADIX: tl.constexpr,
-    SCALE_COV: tl.constexpr,
 ):
     S = S.to(tl.pointer_type(tl.int32)) + SO
     MissIds = MissIds.to(tl.pointer_type(tl.int32)) + MIO
@@ -321,18 +317,6 @@ def _select(
         unseli = tl.where(unsel, 1, 0)
         upos = tl.cumsum(unseli, 0) - unseli
     tl.store(MissIds + (h * CB + blk) * NMiss + upos, (h * CB + idx) * 128, unsel)
-    if SCALE_COV:
-        # Scale the BF16 covariance output once per head.  The Q1 correction
-        # otherwise repeats this conversion for every Q64 CTA.
-        e = blk * BLOCK + idx
-        ok = e < 32768
-        cv = tl.load(Cov + CVO + h * 32768 + e, ok, 0.0).to(tl.float32)
-        tl.store(Cov + CVO + h * 32768 + e, (cv * Norm).to(tl.bfloat16), ok)
-        if CB * BLOCK < 32768:
-            e2 = e + CB * BLOCK
-            ok2 = e2 < 32768
-            cv2 = tl.load(Cov + CVO + h * 32768 + e2, ok2, 0.0).to(tl.float32)
-            tl.store(Cov + CVO + h * 32768 + e2, (cv2 * Norm).to(tl.bfloat16), ok2)
 
 
 @triton.jit
@@ -428,22 +412,14 @@ def _protect_scores(
     SO: tl.constexpr,
     OQ,
     Inv,
-    Cov,
-    CVO: tl.constexpr,
-    Cov32,
     C: tl.constexpr,
     CB: tl.constexpr,
     PF: tl.constexpr,
-    Norm: tl.constexpr,
     B: tl.constexpr,
-    SB: tl.constexpr,
-    SCALE_COV: tl.constexpr,
-    FP32_COV: tl.constexpr,
     VEC: tl.constexpr,
 ):
     S = S.to(tl.pointer_type(tl.int32)) + SO
     Inv = Inv.to(tl.pointer_type(tl.int32))
-    Cov = Cov + CVO
     pid = tl.program_id(0)
     blk = pid * B + tl.arange(0, B)
     h = tl.program_id(1)
@@ -470,18 +446,6 @@ def _protect_scores(
                 ok = valid & (tgt >= 0) & (tgt < C * 16)
                 col = tl.load(Inv + h * C * 16 + tgt, ok, 0).to(tl.int32)
                 tl.store(S + (h * CB + blk) * CB + col, -1, mask=ok)
-    if SCALE_COV:
-        # The covariance bmm has BF16 output. Scale that rounded result here,
-        # preserving the second BF16 rounding while sharing this launch.
-        e = pid * SB + tl.arange(0, SB)
-        ok = e < 32768
-        if FP32_COV:
-            # Preserve the reference's BF16 GEMM-output rounding before the
-            # second BF16 rounding after normalization.
-            cv = tl.load(Cov32 + h * 32768 + e, ok, 0.0).to(tl.bfloat16).to(tl.float32)
-        else:
-            cv = tl.load(Cov + h * 32768 + e, ok, 0.0).to(tl.float32)
-        tl.store(Cov + h * 32768 + e, (cv * Norm).to(tl.bfloat16), ok)
 
 
 @triton.jit
@@ -904,7 +868,6 @@ def _radix_sel(
     BYTE_RADIX: tl.constexpr,
 ):
     """Exact fixed-budget top-Keep selection, smaller index wins on ties."""
-    idx = tl.arange(0, BLOCK)
     prefix = tl.zeros((), tl.uint32)
     remaining = Keep
     done = False
@@ -972,9 +935,6 @@ def _selectp(
     Ids,
     OQ,
     Inv,
-    Cov,
-    CVO: tl.constexpr,
-    Norm: tl.constexpr,
     Keep: tl.constexpr,
     C: tl.constexpr,
     CB: tl.constexpr,
@@ -985,7 +945,6 @@ def _selectp(
     BLOCK: tl.constexpr,
     INLINE_PROTECT: tl.constexpr,
     BYTE_RADIX: tl.constexpr,
-    SCALE_COV: tl.constexpr,
 ):
     """Select two adjacent Q64 blocks and emit their shared missed-center list.
 
@@ -1045,17 +1004,6 @@ def _selectp(
     tl.store(MissIds + (h * NPAIR + pair) * UCAP + nu + pidx, 0, pidx < nup - nu)
     tl.store(UCNT + h * NPAIR + pair, nup)
     tl.store(UCNT + NPAIR * H + h * NPAIR + pair, (na // 64) * 64)
-    if SCALE_COV:
-        for half in tl.static_range(2):
-            e = (pair * 2 + half) * BLOCK + idx
-            ok = e < 32768
-            cv = tl.load(Cov + CVO + h * 32768 + e, ok, 0.0).to(tl.float32)
-            tl.store(Cov + CVO + h * 32768 + e, (cv * Norm).to(tl.bfloat16), ok)
-            if 2 * NPAIR * BLOCK < 32768:
-                e2 = e + 2 * NPAIR * BLOCK
-                ok2 = e2 < 32768
-                cv2 = tl.load(Cov + CVO + h * 32768 + e2, ok2, 0.0).to(tl.float32)
-                tl.store(Cov + CVO + h * 32768 + e2, (cv2 * Norm).to(tl.bfloat16), ok2)
 
 
 @triton.jit
@@ -1065,27 +1013,19 @@ def _selectpf(
     Ids,
     OQ,
     Inv,
-    Cov,
-    CVO: tl.constexpr,
-    Norm: tl.constexpr,
     Keep: tl.constexpr,
     C: tl.constexpr,
     CB: tl.constexpr,
     PF: tl.constexpr,
-    NPAIR: tl.constexpr,
-    UCAP: tl.constexpr,
     BLOCK: tl.constexpr,
     INLINE_PROTECT: tl.constexpr,
     BYTE_RADIX: tl.constexpr,
-    SCALE_COV: tl.constexpr,
 ):
     """Select one Q64 block and leave its selected-prefix ranks in place."""
     S = S.to(tl.pointer_type(tl.int32)) + SO
     Inv = Inv.to(tl.pointer_type(tl.int32))
     blk = tl.program_id(0)
     h = tl.program_id(1)
-    pair = blk // 2
-    half = blk & 1
     idx = tl.arange(0, BLOCK)
     valid = idx < CB
     row = (h * CB + blk) * CB
@@ -1098,16 +1038,6 @@ def _selectpf(
     pos = tl.cumsum(si, 0) - si
     tl.store(Ids + (h * CB + blk) * Keep + pos, idx, sel)
     tl.store(S + row + idx, (pos << 1) | si, valid)
-    if SCALE_COV:
-        e = blk * BLOCK + idx
-        ok = e < 32768
-        cv = tl.load(Cov + CVO + h * 32768 + e, ok, 0.0).to(tl.float32)
-        tl.store(Cov + CVO + h * 32768 + e, (cv * Norm).to(tl.bfloat16), ok)
-        if CB * BLOCK < 32768:
-            e2 = e + CB * BLOCK
-            ok2 = e2 < 32768
-            cv2 = tl.load(Cov + CVO + h * 32768 + e2, ok2, 0.0).to(tl.float32)
-            tl.store(Cov + CVO + h * 32768 + e2, (cv2 * Norm).to(tl.bfloat16), ok2)
 
 
 @triton.jit
@@ -1317,7 +1247,6 @@ def _q1p(
     VM64O: tl.constexpr,
     MIO: tl.constexpr,
     UCO: tl.constexpr,
-    FLGO: tl.constexpr,
     KKO: tl.constexpr,
     Out,
     Lse,
@@ -1338,7 +1267,6 @@ def _q1p(
     VM = TMP + VM64O
     MissIds = ITMP + MIO
     UCNT = ITMP + UCO
-    Flag = ITMP + FLGO
     KK = TMP + KKO
     g = tl.program_id(0)
     h = tl.program_id(1)
@@ -1685,10 +1613,11 @@ def _gbar(Lock, HH, Goal: tl.constexpr, HEAD_LOCAL: tl.constexpr):
         ptr = Lock + 64 + HH * 32 + one
     else:
         ptr = Lock + 8 + one
-    c = tl.atomic_add(ptr, 1, sem="release", scope="gpu")
+    # The last arrival must acquire the other producers' writes too.
+    c = tl.atomic_add(ptr, 1, sem="acq_rel", scope="gpu")
     v = tl.max(c) + 1
     while v < Goal:
-        v = tl.max(tl.load(ptr, volatile=True))
+        v = tl.max(tl.atomic_add(ptr, 0, sem="acquire", scope="gpu"))
     tl.debug_barrier()
 
 
@@ -2648,7 +2577,10 @@ class Runner:
             nstat = (n + stride - 1) // stride
             fused_proj = h2 * n <= 400000
             direct_codes = n >= 28672
-            varoff, meanoff = 0, h2 * 8
+            # Both Q and K CTAs read U at ZO to determine axis signs. Their
+            # last arrivals publish stats independently. Reuse the retired
+            # eigenvalue buffer at TO, disjoint from U, V and the rotation.
+            varoff, meanoff = TO, TO + h2 * 8
             cc_major, _ = torch.cuda.get_device_capability(qkv.device)
             g0 = (
                 n,
@@ -2699,8 +2631,6 @@ class Runner:
             ucap = ((cb + 63) // 64) * 64 if paired else 0
             miss_id_bf16 = 2 * h * max(cb * nmiss, npair * ucap)
             cov_elems = h * 128 * 256
-            fused_cov = cb >= 768
-            mid_cov = (cb >= 512) and not fused_cov
             covoff = (center_elems + miss_id_bf16 + scratch_pad) & ~scratch_pad
             vm64off = h * cb * 128
             missoff = center_elems
@@ -2708,20 +2638,15 @@ class Runner:
             score_in_missed = score_start + 2 * score_pad <= missed.numel()
             # Keep compact residual gathering out of every wide multi-head
             # reorder and overlap its covariance product with global scoring.
-            separate_res = cb >= 128 and h != 1
-            fuse_kv = h == 1 and cb >= 768
             overlap_cov = cb >= 128
+            separate_res = overlap_cov and h != 1
+            fuse_kv = h == 1 and cb >= 768
             norm = 1.0 / (count * 16)
             flagoff = (covoff + cov_elems) // 2
             temp_base = covoff + cov_elems + (6 * h * cb if paired else 2 * h * cb)
             fp_temp = ((temp_base + 1) // 2) * 2
-            temp_elems = (
-                fp_temp + 4 * h * cb * 128
-                if overlap_cov and separate_res
-                else temp_base
-            )
+            temp_elems = fp_temp + 4 * h * cb * 128 if separate_res else temp_base
             ucnt_o = flagoff
-            flg2_o = flagoff + 2 * h * npair
             g1 = (
                 scratch_pad,
                 qpoff,
@@ -2735,8 +2660,6 @@ class Runner:
                 score_pad,
                 nmiss,
                 cov_elems,
-                fused_cov,
-                mid_cov,
                 covoff,
                 vm64off,
                 missoff,
@@ -2753,7 +2676,6 @@ class Runner:
                 npair,
                 ucap,
                 ucnt_o,
-                flg2_o,
             )
 
             BM = 256
@@ -2763,14 +2685,10 @@ class Runner:
             external_protect = cb >= 512
             pb = 8
             pg = triton.cdiv(cb, pb)
-            scale_cov = fused_cov or mid_cov
-            sb = triton.next_power_of_2(triton.cdiv(32768, pg)) if scale_cov else 1
             split_select = (external_protect and 4 * cb <= 3 * BLK) and not paired
             p = BLK // 2
             tail_block = triton.next_power_of_2(cb - p)
-            inline_cov = 128 <= cb < 512
-            prescaled_cov = cb >= 512 or inline_cov
-            corr_norm = 1.0 if prescaled_cov else norm
+            corr_norm = 1.0 if overlap_cov else norm
             BQ, BK = 64, (128 if nmiss <= 128 and cc_major != 12 else _Q1_BK)
             q_stages = (
                 _Q1_NS
@@ -2793,13 +2711,9 @@ class Runner:
                 external_protect,
                 pb,
                 pg,
-                scale_cov,
-                sb,
                 split_select,
                 p,
                 tail_block,
-                inline_cov,
-                prescaled_cov,
                 corr_norm,
                 BQ,
                 BK,
@@ -2852,8 +2766,6 @@ class Runner:
             score_pad,
             nmiss,
             cov_elems,
-            fused_cov,
-            mid_cov,
             covoff,
             vm64off,
             missoff,
@@ -2870,7 +2782,6 @@ class Runner:
             npair,
             ucap,
             ucnt_o,
-            flg2_o,
         ) = g1
         (
             BM,
@@ -2880,13 +2791,9 @@ class Runner:
             external_protect,
             pb,
             pg,
-            scale_cov,
-            sb,
             split_select,
             p,
             tail_block,
-            inline_cov,
-            prescaled_cov,
             corr_norm,
             BQ,
             BK,
@@ -3493,8 +3400,6 @@ class Runner:
         if not solved:
             torch.linalg.eigh(reg, out=(eigvals, rot))
         persist_proj = fused_proj and not direct_codes and n >= 8000 and h == 4
-        sort_varoff = TO if persist_proj else varoff
-        sort_meanoff = TO + h2 * 8 if persist_proj else meanoff
         if persist_proj:
             pp = 18
             nch = triton.cdiv(n, 256)
@@ -3516,8 +3421,8 @@ class Runner:
                         axoff,
                         sq,
                         work,
-                        sort_meanoff,
-                        sort_varoff,
+                        meanoff,
+                        varoff,
                         iq,
                         n,
                         h,
@@ -3545,8 +3450,8 @@ class Runner:
                     axoff,
                     sq,
                     work,
-                    sort_meanoff,
-                    sort_varoff,
+                    meanoff,
+                    varoff,
                     iq,
                     n,
                     h,
@@ -3681,14 +3586,12 @@ class Runner:
                     8,
                     _codesort,
                     (triton.cdiv(n, 512), h2),
-                    (sq, 0, work, sort_meanoff, sort_varoff, iq, ik, n, h, 512, h != 1),
+                    (sq, 0, work, meanoff, varoff, iq, ik, n, h, 512, h != 1),
                     4,
                     enable_fp_fusion=False,
                 )
             else:
-                plan[8](
-                    sq, 0, work, sort_meanoff, sort_varoff, iq, ik, n, h, 512, h != 1
-                )
+                plan[8](sq, 0, work, meanoff, varoff, iq, ik, n, h, 512, h != 1)
 
         res = missed.as_strided(
             (h, rows, 256), (rows * 256, 256, 1), misbuf_off + res_start
@@ -3714,8 +3617,8 @@ class Runner:
         else:
             sbase = torch.empty(score_pad, device=qkv.device, dtype=torch.int32)
             soff = 0
-        fpbase = temp if overlap_cov and separate_res else sbase
-        fpo = fp_temp_off if overlap_cov and separate_res else soff
+        fpbase = temp if separate_res else sbase
+        fpo = fp_temp_off if separate_res else soff
         if plan[9] is None:
             self._lx(
                 plan,
@@ -3783,19 +3686,6 @@ class Runner:
                 separate_res,
                 fuse_kv,
             )
-        if separate_res and not overlap_cov:
-            if plan[14] is None:
-                self._lx(
-                    plan,
-                    14,
-                    _sample_res,
-                    (count, h),
-                    (qkv, inv, fpbase, fpo, res, h, c, cb, pf, count),
-                    4,
-                )
-            else:
-                plan[14](qkv, inv, fpbase, fpo, res, h, c, cb, pf, count)
-
         cov_stream = None
         if overlap_cov:
             current = torch.cuda.current_stream(qkv.device)
@@ -3827,8 +3717,6 @@ class Runner:
                     )
                 else:
                     plan[15](temp, covoff, norm, h, cov_scale_b)
-        elif fused_cov:
-            torch.bmm(dkt, resb if split_cov else res, out=cov)
 
         if plan[10] is None:
             self._lx(
@@ -3842,10 +3730,6 @@ class Runner:
             )
         else:
             plan[10](missed, qpoff, kmoff, sbase, soff, c, cb, BM, BN)
-        if mid_cov and not overlap_cov:
-            torch.bmm(dkt, res, out=cov)
-        if inline_cov and not overlap_cov:
-            torch.bmm(dkt, res, out=cov)
         itemp = temp
         if external_protect:
             if plan[11] is None:
@@ -3859,17 +3743,10 @@ class Runner:
                         soff,
                         iq,
                         inv,
-                        temp,
-                        covoff,
-                        temp,
                         c,
                         cb,
                         pf,
-                        norm,
                         pb,
-                        sb,
-                        scale_cov and not overlap_cov,
-                        False,
                         pb == 8,
                     ),
                     1,
@@ -3880,17 +3757,10 @@ class Runner:
                     soff,
                     iq,
                     inv,
-                    temp,
-                    covoff,
-                    temp,
                     c,
                     cb,
                     pf,
-                    norm,
                     pb,
-                    sb,
-                    scale_cov and not overlap_cov,
-                    False,
                     pb == 8,
                 )
         if paired:
@@ -3907,19 +3777,13 @@ class Runner:
                             ids,
                             iq,
                             inv,
-                            temp,
-                            covoff,
-                            norm,
                             keep,
                             c,
                             cb,
                             pf,
-                            npair,
-                            ucap,
                             BLK,
                             not external_protect,
                             BLK >= 256,
-                            inline_cov and not overlap_cov,
                         ),
                         self._SELW(BLK),
                     )
@@ -3930,19 +3794,13 @@ class Runner:
                         ids,
                         iq,
                         inv,
-                        temp,
-                        covoff,
-                        norm,
                         keep,
                         c,
                         cb,
                         pf,
-                        npair,
-                        ucap,
                         BLK,
                         not external_protect,
                         BLK >= 256,
-                        inline_cov and not overlap_cov,
                     )
                 if plan[46] is None:
                     self._lx(
@@ -3998,9 +3856,6 @@ class Runner:
                             ids,
                             iq,
                             inv,
-                            temp,
-                            covoff,
-                            norm,
                             keep,
                             c,
                             cb,
@@ -4011,7 +3866,6 @@ class Runner:
                             BLK,
                             not external_protect,
                             BLK >= 256,
-                            inline_cov and not overlap_cov,
                         ),
                         min(8, max(2, BLK // 256)),
                     )
@@ -4026,9 +3880,6 @@ class Runner:
                         ids,
                         iq,
                         inv,
-                        temp,
-                        covoff,
-                        norm,
                         keep,
                         c,
                         cb,
@@ -4039,7 +3890,6 @@ class Runner:
                         BLK,
                         not external_protect,
                         BLK >= 256,
-                        inline_cov and not overlap_cov,
                     )
         elif split_select:
             if plan[12] is None:
@@ -4090,9 +3940,6 @@ class Runner:
                         ids,
                         iq,
                         inv,
-                        temp,
-                        covoff,
-                        norm,
                         keep,
                         c,
                         cb,
@@ -4101,7 +3948,6 @@ class Runner:
                         BLK,
                         not external_protect,
                         BLK >= 256,
-                        inline_cov and not overlap_cov,
                     ),
                     self._SELW(BLK),
                 )
@@ -4114,9 +3960,6 @@ class Runner:
                     ids,
                     iq,
                     inv,
-                    temp,
-                    covoff,
-                    norm,
                     keep,
                     c,
                     cb,
@@ -4125,11 +3968,10 @@ class Runner:
                     BLK,
                     not external_protect,
                     BLK >= 256,
-                    inline_cov and not overlap_cov,
                 )
         if cov_stream is not None:
             current.wait_stream(cov_stream)
-        if not fused_cov and not mid_cov and not inline_cov:
+        else:
             torch.bmm(dkt, res, out=cov)
         if paired:
             if plan[42] is None:
@@ -4146,7 +3988,6 @@ class Runner:
                         vm64off,
                         missoff // 2,
                         ucnt_o,
-                        flg2_o,
                         covoff,
                         missed,
                         lse,
@@ -4157,7 +3998,7 @@ class Runner:
                         True,
                         128,
                         _Q1_BK,
-                        prescaled_cov,
+                        overlap_cov,
                         split_cov,
                         corr_norm,
                     ),
@@ -4173,7 +4014,6 @@ class Runner:
                     vm64off,
                     missoff // 2,
                     ucnt_o,
-                    flg2_o,
                     covoff,
                     missed,
                     lse,
@@ -4184,7 +4024,7 @@ class Runner:
                     True,
                     128,
                     _Q1_BK,
-                    prescaled_cov,
+                    overlap_cov,
                     split_cov,
                     corr_norm,
                 )
@@ -4211,7 +4051,7 @@ class Runner:
                         True,
                         BQ,
                         BK,
-                        prescaled_cov,
+                        overlap_cov,
                         split_cov,
                         q1_lead,
                         q1_tail_skip,
@@ -4243,7 +4083,7 @@ class Runner:
                         BQ,
                         BK,
                         True,
-                        prescaled_cov,
+                        overlap_cov,
                         split_cov,
                         online_q1,
                         q1_lead,
@@ -4271,7 +4111,7 @@ class Runner:
                     True,
                     BQ,
                     BK,
-                    prescaled_cov,
+                    overlap_cov,
                     split_cov,
                     q1_lead,
                     q1_tail_skip,
@@ -4295,7 +4135,7 @@ class Runner:
                     BQ,
                     BK,
                     True,
-                    prescaled_cov,
+                    overlap_cov,
                     split_cov,
                     online_q1,
                     q1_lead,
@@ -4326,7 +4166,7 @@ class Runner:
                         True,
                         BQ,
                         BK,
-                        prescaled_cov,
+                        overlap_cov,
                         split_cov,
                         byte_flag,
                         corr_norm,
@@ -4352,7 +4192,7 @@ class Runner:
                     True,
                     BQ,
                     BK,
-                    prescaled_cov,
+                    overlap_cov,
                     split_cov,
                     byte_flag,
                     corr_norm,

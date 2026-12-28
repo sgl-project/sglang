@@ -16,8 +16,6 @@ _RD = tl.constexpr(0.08838834764831845)
 # input-derived state.
 _BMM = torch.bmm
 _VNORM_RAW = torch.ops.aten.linalg_vector_norm.out
-_CHOLESKY_EX = torch.linalg.cholesky_ex
-_EIGH = torch._linalg_eigh
 _EIGH_RAW = torch.ops.aten._linalg_eigh.eigenvalues
 _RAWSTREAM = torch._C._cuda_getCurrentRawStream
 _CURSTREAM = torch.cuda.current_stream
@@ -32,13 +30,6 @@ _SKIPCHOL = False
 _FKB = tl.constexpr(16)
 _FITW = 8
 _SQRTRN = getattr(tl, "sqrt_rn", None) or getattr(tl.math, "sqrt_rn", None) or tl.sqrt
-
-
-# ---------------------------------------------------------------- cuSOLVER
-# The 8x8 symmetric eigenproblem and the batch-one Cholesky are the two steps
-# the contract keeps on the vendor solver. Calling the same cuSOLVER entry
-# points directly avoids the host-side workspace query and info readback in
-# torch.linalg while preserving the solver arithmetic and BF16 axes.
 
 
 # Token gather, score, select and per-query tail
@@ -843,33 +834,6 @@ def _mm2(M, U, Z, H, FIRST: tl.constexpr, CH: tl.constexpr, ZR: tl.constexpr):
 
 
 @triton.jit
-def _trs1(REG, Z, UT, TREC: tl.constexpr):
-    """Batch-one 8x128 forward substitution against a column-major factor."""
-    k = tl.arange(0, 128)
-    e = tl.arange(0, 16)
-    j2 = tl.arange(0, 16)
-    m8 = e < 8
-    a = tl.load(
-        REG + e[:, None] + j2[None, :] * 8, (e[:, None] < 8) & (j2[None, :] < 8), 0.0
-    )
-    b = tl.load(Z + k[:, None] * 8 + e[None, :], m8[None, :], 0.0)
-    for kk in tl.static_range(8):
-        col = tl.sum(tl.where(j2[None, :] == kk, a, 0.0), axis=1)
-        diag = tl.sum(tl.where(e == kk, col, 0.0))
-        row = tl.sum(tl.where(e[None, :] == kk, b, 0.0), axis=1)
-        if TREC:
-            x = row * tl.fdiv(1.0, diag, ieee_rounding=True)
-        else:
-            x = tl.fdiv(row, diag, ieee_rounding=True)
-        b = tl.where(
-            e[None, :] == kk,
-            x[:, None],
-            tl.where(e[None, :] > kk, b - col[None, :] * x[:, None], b),
-        )
-    tl.store(UT + k[:, None] * 8 + e[None, :], b, m8[None, :])
-
-
-@triton.jit
 def _fitnorm(ZB, e, msk):
     """Exact four-accumulator FP32 column norm used by vector_norm."""
     lane = tl.arange(0, 4)
@@ -1034,138 +998,6 @@ def _fitk(
 
 
 @triton.jit
-def _mvs(MB, XB, k, e, m8):
-    """Batch-one (128x128 symmetric) @ (128x8).
-
-    The batch-one library GEMM splits K into four 32-wide partials and sums
-    them in ascending order, where the batched GEMM keeps a single sequential
-    chain.  Reproducing the grouping keeps the fitted axes bit-identical."""
-    acc = tl.zeros((128, 8), tl.float32)
-    for s in tl.static_range(4):
-        part = tl.zeros((128, 8), tl.float32)
-        for kb in tl.static_range(2):
-            kk = s * 32 + kb * 16 + tl.arange(0, 16)
-            cols = tl.load(MB + kk[None, :] * 128 + k[:, None])
-            xt = tl.load(XB + kk[:, None] * 8 + e[None, :], m8[None, :], 0.0)
-            part = tl.dot(cols, xt, part, input_precision="ieee")
-        acc = part if s == 0 else acc + part
-    return acc
-
-
-@triton.jit
-def _gms(XB, YB, e, j2, m8):
-    """Batch-one (8x128)@(128x8): thirty-two 4-wide partials, summed in order.
-
-    The groups run as a counted loop; fully unrolling 128 rank-1 updates of an
-    8x8 tile makes the staged fit too large to compile."""
-    part = tl.zeros((8, 8), tl.float32)
-    for kk in tl.static_range(4):
-        part += tl.load(XB + kk * 8 + e)[:, None] * tl.load(YB + kk * 8 + j2)[None, :]
-    g = part
-    for s in range(1, 32):
-        part = tl.zeros((8, 8), tl.float32)
-        for kk in tl.static_range(4):
-            kidx = s * 4 + kk
-            part += (
-                tl.load(XB + kidx * 8 + e)[:, None]
-                * tl.load(YB + kidx * 8 + j2)[None, :]
-            )
-        g = g + part
-    return g
-
-
-@triton.jit
-def _fitsp(
-    M,
-    W,
-    Basis,
-    REG,
-    STAGE: tl.constexpr,
-    ZO: tl.constexpr,
-    UO: tl.constexpr,
-    VO: tl.constexpr,
-    TO: tl.constexpr,
-):
-    """One batch-one Ritz stage, split only where the library factors.
-
-    Each product/Gram group runs inside a single CTA; the two Cholesky
-    factorizations stay on the library, the one step whose batch-one rounding
-    the in-kernel factorization does not reproduce.  That turns ten
-    cuBLAS/cuSOLVER dispatches plus five glue launches into three Triton
-    launches around the two unchanged factorizations."""
-    k = tl.arange(0, 128)
-    e = tl.arange(0, 8)
-    j2 = tl.arange(0, 8)
-    m8 = e < 8
-    mq = M
-    mk = M + 16384
-    Z = W + ZO
-    UT = W + UO
-    VV = W + VO
-    TT = W + TO
-    if STAGE == 0:
-        t0 = _mvs(mq, Basis, k, e, m8)
-        tl.store(TT + k[:, None] * 8 + e[None, :], t0)
-        tl.debug_barrier()
-        z0 = _mvs(mk, TT, k, e, m8)
-        tl.store(Z + k[:, None] * 8 + e[None, :], z0)
-        tl.debug_barrier()
-    else:
-        # Forward substitution against the column-major library factor.
-        a = tl.load(REG + e[:, None] + j2[None, :] * 8)
-        b = tl.load(Z + k[:, None] * 8 + e[None, :])
-        for kk in tl.static_range(8):
-            col = tl.sum(tl.where(j2[None, :] == kk, a, 0.0), axis=1)
-            diag = tl.sum(tl.where(e == kk, col, 0.0))
-            row = tl.sum(tl.where(e[None, :] == kk, b, 0.0), axis=1)
-            x = tl.fdiv(row, diag, ieee_rounding=True)
-            b = tl.where(
-                e[None, :] == kk,
-                x[:, None],
-                tl.where(e[None, :] > kk, b - col[None, :] * x[:, None], b),
-            )
-        tl.store(UT + k[:, None] * 8 + e[None, :], b)
-        tl.debug_barrier()
-        if STAGE == 1:
-            t1 = _mvs(mq, UT, k, e, m8)
-            tl.store(TT + k[:, None] * 8 + e[None, :], t1)
-            tl.debug_barrier()
-            zn = _mvs(mk, TT, k, e, m8)
-            tl.store(Z + k[:, None] * 8 + e[None, :], zn)
-            tl.debug_barrier()
-        else:
-            vn = _mvs(mq, UT, k, e, m8)
-            tl.store(VV + k[:, None] * 8 + e[None, :], vn)
-            tl.debug_barrier()
-            tv = _mvs(mk, VV, k, e, m8)
-            tl.store(TT + k[:, None] * 8 + e[None, :], tv)
-            tl.debug_barrier()
-            g2 = _gms(VV, TT, e, j2, m8)
-            s2 = (g2 + tl.trans(g2)) * 0.5
-            tl.store(REG + e[:, None] + j2[None, :] * 8, s2)
-    if STAGE <= 1:
-        zc = tl.load(Z + k[:, None] * 8 + e[None, :])
-        ln = _fitnorm(Z, e, m8)
-        tl.debug_barrier()
-        bb = tl.load(Basis + k[:, None] * 8 + e[None, :])
-        qd = tl.fdiv(zc, tl.maximum(ln, 1e-12)[None, :], ieee_rounding=True)
-        tl.store(Z + k[:, None] * 8 + e[None, :], tl.where(ln[None, :] > 1e-12, qd, bb))
-        tl.debug_barrier()
-        tu = _mvs(mq, Z, k, e, m8)
-        tl.store(TT + k[:, None] * 8 + e[None, :], tu)
-        tl.debug_barrier()
-        g = _gms(Z, TT, e, j2, m8)
-        sm = (g + tl.trans(g)) * 0.5
-        diag = tl.sum(tl.where(e[:, None] == j2[None, :], g, 0.0), axis=1)
-        xx = tl.sum(tl.reshape(diag, (4, 2)), axis=1)
-        xx = tl.sum(tl.reshape(xx, (2, 2)), axis=1)
-        xx = tl.sum(tl.reshape(xx, (1, 2)), axis=1)
-        ridge = tl.maximum(tl.sum(xx) * 0.125 * 1e-4, 1e-8)
-        sm += tl.where(e[:, None] == j2[None, :], ridge, 0.0)
-        tl.store(REG + e[:, None] + j2[None, :] * 8, sm)
-
-
-@triton.jit
 def _mvf(MB, XB, k, e, m8):
     """(128x128 symmetric moment) @ (128x8) as ascending-k rank-1 updates.
 
@@ -1205,7 +1037,6 @@ def _fit1(
     H,
     CREC: tl.constexpr,
     TREC: tl.constexpr,
-    SPLIT: tl.constexpr,
     ZO: tl.constexpr,
     UO: tl.constexpr,
     VO: tl.constexpr,
@@ -1230,10 +1061,10 @@ def _fit1(
     vb = W + VO + hh * 1024
     tb = W + TO + hh * 1024
 
-    t0 = _mvs(mq, Basis, k, e, m8) if SPLIT else _mvf(mq, Basis, k, e, m8)
+    t0 = _mvf(mq, Basis, k, e, m8)
     tl.store(tb + k[:, None] * 8 + e[None, :], t0, m8[None, :])
     tl.debug_barrier()
-    z0 = _mvs(mk, tb, k, e, m8) if SPLIT else _mvf(mk, tb, k, e, m8)
+    z0 = _mvf(mk, tb, k, e, m8)
     tl.store(zb + k[:, None] * 8 + e[None, :], z0, m8[None, :])
     tl.debug_barrier()
 
@@ -1250,10 +1081,10 @@ def _fit1(
             m8[None, :],
         )
         tl.debug_barrier()
-        tu = _mvs(mq, zb, k, e, m8) if SPLIT else _mvf(mq, zb, k, e, m8)
+        tu = _mvf(mq, zb, k, e, m8)
         tl.store(tb + k[:, None] * 8 + e[None, :], tu, m8[None, :])
         tl.debug_barrier()
-        g = _gms(zb, tb, e, j2, m8) if SPLIT else _gmf(zb, tb, e, j2, m8)
+        g = _gmf(zb, tb, e, j2, m8)
         s = (g + tl.trans(g)) * 0.5
         diag = tl.sum(
             tl.where((e[:, None] == j2[None, :]) & (e[:, None] < 8), g, 0.0), axis=1
@@ -1307,121 +1138,26 @@ def _fit1(
         tl.store(ub + k[:, None] * 8 + e[None, :], bt, m8[None, :])
         tl.debug_barrier()
         if step == 0:
-            tn = _mvs(mq, ub, k, e, m8) if SPLIT else _mvf(mq, ub, k, e, m8)
+            tn = _mvf(mq, ub, k, e, m8)
             tl.store(tb + k[:, None] * 8 + e[None, :], tn, m8[None, :])
             tl.debug_barrier()
-            zn = _mvs(mk, tb, k, e, m8) if SPLIT else _mvf(mk, tb, k, e, m8)
+            zn = _mvf(mk, tb, k, e, m8)
             tl.store(zb + k[:, None] * 8 + e[None, :], zn, m8[None, :])
             tl.debug_barrier()
         else:
-            vn = _mvs(mq, ub, k, e, m8) if SPLIT else _mvf(mq, ub, k, e, m8)
+            vn = _mvf(mq, ub, k, e, m8)
             tl.store(vb + k[:, None] * 8 + e[None, :], vn, m8[None, :])
             tl.debug_barrier()
-            tv = _mvs(mk, vb, k, e, m8) if SPLIT else _mvf(mk, vb, k, e, m8)
+            tv = _mvf(mk, vb, k, e, m8)
             tl.store(tb + k[:, None] * 8 + e[None, :], tv, m8[None, :])
             tl.debug_barrier()
-            g2 = _gms(vb, tb, e, j2, m8) if SPLIT else _gmf(vb, tb, e, j2, m8)
+            g2 = _gmf(vb, tb, e, j2, m8)
             s2 = (g2 + tl.trans(g2)) * 0.5
             tl.store(
                 REG + hh * 64 + e[:, None] + j2[None, :] * 8,
                 s2,
                 (e[:, None] < 8) & (j2[None, :] < 8),
             )
-
-
-@triton.jit
-def _s_bgr(M, Z, LEN, Basis, REG, T):
-    """Single-head normalize + mq@u + symmetric ridge Gram.
-
-    The explicit reduction grouping matches the full-suite-validated batch-one
-    path while collapsing three tiny glue launches into one.
-    """
-    i = tl.arange(0, 128)
-    e = tl.arange(0, 8)
-    j = tl.arange(0, 8)
-    z = tl.load(Z + i[:, None] * 8 + e[None, :])
-    ln = _fitnorm(Z, e, e < 8)
-    b = tl.load(Basis + i[:, None] * 8 + e[None, :])
-    q = tl.fdiv(z, tl.maximum(ln, 1e-12)[None, :], ieee_rounding=True)
-    u = tl.where(ln[None, :] > 1e-12, q, b)
-    tl.store(Z + i[:, None] * 8 + e[None, :], u)
-    tl.debug_barrier()
-    acc = tl.zeros((128, 8), tl.float32)
-    for s in tl.static_range(4):
-        part = tl.zeros((128, 8), tl.float32)
-        for kk in tl.static_range(32):
-            k = s * 32 + kk
-            part += tl.load(M + i * 128 + k)[:, None] * tl.load(Z + k * 8 + e)[None, :]
-        acc = part if s == 0 else acc + part
-    tl.store(T + i[:, None] * 8 + e[None, :], acc)
-    tl.debug_barrier()
-    g = tl.zeros((8, 8), tl.float32)
-    for s in tl.static_range(32):
-        part = tl.zeros((8, 8), tl.float32)
-        for kk in tl.static_range(4):
-            k = s * 4 + kk
-            part += tl.load(Z + k * 8 + e)[:, None] * tl.load(T + k * 8 + j)[None, :]
-        g = part if s == 0 else g + part
-    sm = (g + tl.trans(g)) * 0.5
-    diag = tl.sum(tl.where(e[:, None] == j[None, :], g, 0.0), axis=1)
-    xx = tl.sum(tl.reshape(diag, (4, 2)), axis=1)
-    xx = tl.sum(tl.reshape(xx, (2, 2)), axis=1)
-    xx = tl.sum(tl.reshape(xx, (1, 2)), axis=1)
-    ridge = tl.maximum(tl.sum(xx) * 0.125 * 1e-4, 1e-8)
-    sm += tl.where(e[:, None] == j[None, :], ridge, 0.0)
-    # Current solver scratch is column-major and Cholesky factors it in-place.
-    tl.store(REG + e[:, None] + j[None, :] * 8, sm)
-
-
-@triton.jit
-def _sym1(G, S, RIDGE: tl.constexpr):
-    e = tl.arange(0, 8)
-    j = tl.arange(0, 8)
-    g = tl.load(G + e[:, None] * 8 + j[None, :])
-    s = (g + tl.trans(g)) * 0.5
-    if RIDGE:
-        diag = tl.sum(tl.where(e[:, None] == j[None, :], g, 0.0), axis=1)
-        xx = tl.sum(tl.reshape(diag, (4, 2)), axis=1)
-        xx = tl.sum(tl.reshape(xx, (2, 2)), axis=1)
-        xx = tl.sum(tl.reshape(xx, (1, 2)), axis=1)
-        ridge = tl.maximum(tl.sum(xx) * 0.125 * 1e-4, 1e-8)
-        s += tl.where(e[:, None] == j[None, :], ridge, 0.0)
-    tl.store(S + e[:, None] + j[None, :] * 8, s)
-
-
-@triton.jit
-def _sign1(U, V, Axes, AOFF):
-    d = tl.arange(0, 128)
-    e = tl.arange(0, 8)
-    col = 7 - e
-    u = tl.load(U + d[:, None] * 8 + col[None, :])
-    v = tl.load(V + d[:, None] * 8 + col[None, :])
-    idx = tl.argmax(tl.abs(u), 0)
-    piv = tl.sum(tl.where(d[:, None] == idx[None, :], u, 0.0), 0)
-    sgn = tl.where(piv < 0, -1.0, 1.0)
-    out = AOFF + d[:, None] * 8 + e[None, :]
-    tl.store(Axes + out, (u * sgn[None, :]).to(tl.bfloat16))
-    tl.store(Axes + 1024 + out, (v * sgn[None, :]).to(tl.bfloat16))
-
-
-@triton.jit
-def _rtail(U, V, Rot, Axes, AOFF, H, SR: tl.constexpr, SC: tl.constexpr):
-    hh = tl.program_id(0)
-    d = tl.arange(0, 128)
-    j = tl.arange(0, 8)
-    e = tl.arange(0, 8)
-    u = tl.load(U + hh * 1024 + d[:, None] * 8 + e[None, :])
-    v = tl.load(V + hh * 1024 + d[:, None] * 8 + e[None, :])
-    r = tl.load(Rot + hh * 64 + e[:, None] * SR + (7 - j)[None, :] * SC)
-    uu = tl.dot(u, r, input_precision="ieee")
-    vv = tl.dot(v, r, input_precision="ieee")
-    a = tl.abs(uu)
-    idx = tl.argmax(a, 0)
-    piv = tl.sum(tl.where(d[:, None] == idx[None, :], uu, 0.0), 0)
-    sgn = tl.where(piv < 0, -1.0, 1.0)
-    out = AOFF + hh * 1024 + d[:, None] * 8 + j[None, :]
-    tl.store(Axes + out, (uu * sgn[None, :]).to(tl.bfloat16))
-    tl.store(Axes + H * 1024 + out, (vv * sgn[None, :]).to(tl.bfloat16))
 
 
 @triton.jit
@@ -1674,18 +1410,10 @@ class Runner:
             for _nm, _tail in (
                 ("cusolverDnXsyevBatched_bufferSize", [pcsz, pcsz, c64]),
                 ("cusolverDnXsyevBatched", [cp, csz, cp, csz, cp, c64]),
-                ("cusolverDnXsyevd_bufferSize", [pcsz, pcsz]),
-                ("cusolverDnXsyevd", [cp, csz, cp, csz, cp]),
             ):
                 _fn = getattr(lib, _nm)
                 _fn.restype = ci
                 _fn.argtypes = head + _tail
-            _fn = lib.cusolverDnXpotrf_bufferSize
-            _fn.restype = ci
-            _fn.argtypes = [cp, cp, ci, c64, ci, cp, c64, ci, pcsz, pcsz]
-            _fn = lib.cusolverDnXpotrf
-            _fn.restype = ci
-            _fn.argtypes = [cp, cp, ci, c64, ci, cp, c64, ci, cp, csz, cp, csz, cp]
             lib.cusolverDnSetStream.restype = ci
             lib.cusolverDnSetStream.argtypes = [cp, cp]
             hd = cp()
@@ -1700,7 +1428,7 @@ class Runner:
         return self._CS
 
     def _cs_bytes(self, h, ptr):
-        """Device workspace bytes for one batch-h 8x8 eigensolve plus one potrf."""
+        """Device workspace bytes for the batched 8x8 eigensolve."""
         got = self._CS_SIZE.get(h)
         if got is not None:
             return got
@@ -1710,14 +1438,7 @@ class Runner:
         st = lib.cusolverDnXsyevBatched_bufferSize(
             hd, pr, 1, 0, 8, 0, a, 8, 0, a, 0, ctypes_byref(dw), ctypes_byref(hw), h
         )
-        pw, ph = csz(), csz()
-        st2 = lib.cusolverDnXpotrf_bufferSize(
-            hd, pr, 0, 8, 0, a, 8, 0, ctypes_byref(pw), ctypes_byref(ph)
-        )
-        if st != 0 or st2 != 0 or hw.value or ph.value:
-            got = False
-        else:
-            got = (int(dw.value), int(pw.value))
+        got = int(dw.value) if st == 0 and not hw.value else None
         self._CS_SIZE[h] = got
         return got
 
@@ -1745,12 +1466,6 @@ class Runner:
             0,
             cp(iptr),
             h,
-        )
-
-    def _cs_potrf(self, aptr, iptr, wsptr, wsbytes):
-        lib, hd, pr, cp, csz = self._CS
-        return lib.cusolverDnXpotrf(
-            hd, pr, 0, 8, 0, cp(aptr), 8, 0, cp(wsptr), wsbytes, None, 0, cp(iptr)
         )
 
     def _lau(self, P, key, fn, grid, args, consts=(), **kw):
@@ -1938,13 +1653,10 @@ class Runner:
             qc = (qc[0], qc[1], 2, qc[3], qc[4])
         pbm = 128
         fitnorm = h <= 7
-        # One-CTA two-step fit: needs the in-kernel column norm (h <= 7) and the
-        # batched-GEMM reduction order (h > 1); h == 1 keeps the split-K path.
+        # Single-head inputs already have rotated axes from _one_head_axes.
         fitone = h <= 7
-        # One-head long shapes keep the library rotation: the batch-one axis
-        # rotation is the one remaining product the in-kernel dot does not match.
-        fuse = h > 1 or n <= 131072
-        pgroup = 2 if fuse and h >= 6 else 1
+        fuse = h > 1
+        pgroup = 2 if h >= 6 else 1
         # One-head shapes keep the covariance on the caller's stream: its large-row
         # path is a cuBLAS BMM, and a fresh auxiliary stream hands cuBLAS a fresh,
         # uninitialized split-K workspace that its reduce kernel reads.
@@ -2026,81 +1738,6 @@ class Runner:
             (h, 2, 2),
             {},
         )
-
-    def _ritz1(self, P, mq, mk, basis, w, info, axes, aoff, tail, hot, fuse_tail=False):
-        """Batch-one fit with column-major solver destinations."""
-        u = basis.expand(1, -1, -1)
-        s3 = (1024, 8, 1)
-        tmp = w.as_strided((1, 128, 8), s3, w.storage_offset() + (0))
-        z = w.as_strided((1, 128, 8), s3, w.storage_offset() + (1024))
-        uoff = 3072 if tail else 1024
-        ut = w.as_strided((1, 8, 128), (1024, 1, 8), w.storage_offset() + (uoff))
-        utt = w.as_strided((1, 128, 8), s3, w.storage_offset() + (uoff))
-        ln = w.as_strided((1, 1, 8), (8, 8, 1), w.storage_offset() + (4096))
-        gram = w.as_strided((1, 8, 8), (64, 8, 1), w.storage_offset() + (4104))
-        reg = w.as_strided((1, 8, 8), (64, 1, 8), w.storage_offset() + (4168))
-        evals = w.as_strided((1, 8), (8, 1), w.storage_offset() + (6280))
-        # Match _linalg_eigh's native column-major eigenvector destination so
-        # downstream cuBLAS/TRITON consumers keep the same strides and arithmetic.
-        rot_out = w.as_strided((1, 8, 8), (64, 1, 8), w.storage_offset() + (6288))
-        vt = w.as_strided((1, 8, 128), (1024, 1, 8), w.storage_offset() + (0))
-        for _ in range(2):
-            _BMM(mq, u, out=tmp)
-            _BMM(mk, tmp, out=z)
-            if hot:
-                self._raw(P, 25, (mq, z, ln, basis, reg, tmp))
-            else:
-                self._lau(
-                    P, 25, _s_bgr, (1,), (mq, z, ln, basis, reg, tmp), (), num_warps=4
-                )
-            u = z
-            _CHOLESKY_EX(reg, out=(reg, info))
-            if hot:
-                self._raw(P, 27, (reg, z, ut))
-            else:
-                self._lau(P, 27, _trs1, (1,), (reg, z, ut), (_TREC,), num_warps=4)
-            u = utt
-        _BMM(mq, u, out=tmp)
-        v = tmp
-        zlast = w.as_strided(
-            (1, 128, 8), s3, w.storage_offset() + (1024 if tail else 3072)
-        )
-        _BMM(mk, v, out=zlast)
-        _BMM(vt, zlast, out=gram)
-        if hot:
-            self._raw(P, 22, (gram, reg))
-        else:
-            self._lau(P, 22, _sym1, (1,), (gram, reg), (False,), num_warps=1)
-        _EIGH(reg, out=(evals, rot_out))
-        rot = rot_out
-        if fuse_tail:
-            pass
-        elif tail:
-            if hot:
-                self._raw(
-                    P, 23, (ut, v, rot, axes, aoff, 1, rot.stride(1), rot.stride(2))
-                )
-            else:
-                self._lau(
-                    P,
-                    23,
-                    _rtail,
-                    (1,),
-                    (ut, v, rot, axes, aoff, 1, rot.stride(1), rot.stride(2)),
-                    (),
-                    num_warps=4,
-                )
-        else:
-            vu = w.as_strided((1, 256, 8), (2048, 8, 1), w.storage_offset() + (0))
-            vr = w.as_strided((1, 128, 8), s3, w.storage_offset() + (4232))
-            ur = w.as_strided((1, 128, 8), s3, w.storage_offset() + (5256))
-            uvrot = w.as_strided((1, 256, 8), (2048, 8, 1), w.storage_offset() + (4232))
-            _BMM(vu, rot, out=uvrot)
-            if hot:
-                self._raw(P, 23, (ur, vr, axes, aoff))
-            else:
-                self._lau(P, 23, _sign1, (1,), (ur, vr, axes, aoff), (), num_warps=4)
-        return ut, v, rot
 
     def _covariance(self, P, hot, missed, res_off, tb, cov_b, rows, cnorm, h, g_cov):
         # The 5040-row H=2 route selects the same unsafe library algorithm as the
@@ -2295,16 +1932,11 @@ class Runner:
             P = self._mkplan(qkv.shape, keep)
             self._PLANS[key] = P
             _h0 = qkv.shape[3]
-            _cs = self._cs_init()
-            _ws = _h0 * 6400 + ((_h0 + 63) // 64) * 64
-            if _cs:
+            if _h0 > 1 and self._cs_init():
+                _ws = _h0 * 6400 + ((_h0 + 63) // 64) * 64
                 _sz = self._cs_bytes(_h0, sq.data_ptr())
-                if _sz:
-                    # One scratch block serves both solver calls, so it has to
-                    # cover whichever of the two queried workspaces is larger.
-                    _wb = _sz[0] if _sz[0] > _sz[1] else _sz[1]
-                    if _ws + (_wb + 3) // 4 <= _h0 * sq.shape[1] * 64:
-                        P[-1]["cs"] = (_ws, _sz[0], _h0 * 6400, _sz[1])
+                if _sz is not None and _ws + (_sz + 3) // 4 <= _h0 * sq.shape[1] * 64:
+                    P[-1]["cs"] = (_ws, _sz, _h0 * 6400)
         (
             h,
             n,
@@ -2394,7 +2026,6 @@ class Runner:
 
         tb = qkv.new_empty(tsize)
         if h == 1:
-            fuse = False
             sq.view(-1).narrow(0, abase, 2048).copy_(
                 self._one_head_axes(qkv, basis, n, step).reshape(-1)
             )
@@ -2434,170 +2065,81 @@ class Runner:
                 _csi = _svp + 4 * cs[2]
                 _csb = cs[1]
                 self._cs_stream(L[-1])
-            if h == 1 and not fitone:
-                mi = missed.view(torch.int32)
-                info = mi.as_strided((h,), (1,), mi.storage_offset() + (0))
-                fuse1 = n <= 131072
-                u1, v1, r1 = self._ritz1(
-                    L,
-                    skf.as_strided(
-                        (1, 128, 128), (16384, 128, 1), skf.storage_offset() + (0)
-                    ),
-                    skf.as_strided(
-                        (1, 128, 128), (16384, 128, 1), skf.storage_offset() + (16384)
-                    ),
-                    basis,
-                    svf,
-                    info,
-                    sq,
-                    abase,
-                    n <= 131072,
-                    hot,
-                    fuse1,
+            reg = svf.as_strided(
+                (h, 8, 8), (64, 1, 8), svf.storage_offset() + (h * 3080)
+            )
+            if cs is None:
+                evals = svf.as_strided(
+                    (h, 8), (8, 1), svf.storage_offset() + (h * 3144)
                 )
-                apt, aoff = sq, abase
-                if fuse1:
-                    fu, fv, frot = u1, v1, r1
-                    sr, scl = r1.stride(1), r1.stride(2)
-                    fuse = fuse1
+                rot_out = svf.as_strided(
+                    (h, 8, 8), (64, 1, 8), svf.storage_offset() + (h * 3152)
+                )
+            if fitone:
+                if hot:
+                    self._raw(L, 30, (sk, sv, basis, reg, h))
                 else:
-                    fu, fv, frot, sr, scl = sq, sq, sq, 1, 1
+                    self._lau(
+                        L,
+                        30,
+                        _fit1,
+                        g_h,
+                        (skf, svf, basis, reg, h),
+                        (_CREC, _TREC, 0, h * 1024, h * 2048, h * 3216),
+                        num_warps=_FITW,
+                    )
             else:
-                reg = svf.as_strided(
-                    (h, 8, 8), (64, 1, 8), svf.storage_offset() + (h * 3080)
+                z = svf.as_strided(
+                    (h, 128, 8), (1024, 8, 1), svf.storage_offset() + (0)
                 )
-                if cs is None:
-                    evals = svf.as_strided(
-                        (h, 8), (8, 1), svf.storage_offset() + (h * 3144)
+                ut = svf.as_strided(
+                    (h, 8, 128), (1024, 1, 8), svf.storage_offset() + (h * 1024)
+                )
+                vv = svf.as_strided(
+                    (h, 128, 8), (1024, 8, 1), svf.storage_offset() + (h * 2048)
+                )
+                if hot:
+                    self._raw(L, 1, (skf, basis, z, h))
+                else:
+                    self._lau(
+                        L,
+                        1,
+                        _mm2,
+                        g_mm,
+                        (skf, basis, z, h),
+                        (True, 32, 32),
+                        num_warps=4,
                     )
-                    rot_out = svf.as_strided(
-                        (h, 8, 8), (64, 1, 8), svf.storage_offset() + (h * 3152)
-                    )
-                if fitone and h == 1:
-                    if cs is None:
-                        info = missed.view(torch.int32).as_strided(
-                            (1,), (1,), missed.view(torch.int32).storage_offset() + (0)
-                        )
-                    _regp = reg.data_ptr()
+            if not fitone:
+                ln = svf.as_strided(
+                    (h, 1, 8), (8, 8, 1), svf.storage_offset() + (h * 3072)
+                )
+                for _fin in (False, True):
+                    _k = 4 if _fin else 2
+                    if not fitnorm:
+                        _VNORM_RAW(z, 2, [1], True, dtype=None, out=ln)
                     if hot:
-                        self._raw(L, 31, (sk, sv, basis, reg))
-                        if cs is not None:
-                            self._cs_potrf(_regp, _csi, _csw, cs[3])
-                        else:
-                            _CHOLESKY_EX(reg, out=(reg, info))
-                        self._raw(L, 32, (sk, sv, basis, reg))
-                        if cs is not None:
-                            self._cs_potrf(_regp, _csi, _csw, cs[3])
-                        else:
-                            _CHOLESKY_EX(reg, out=(reg, info))
-                        self._raw(L, 33, (sk, sv, basis, reg))
-                    else:
-                        for _st in (0, 1, 2):
-                            self._lau(
-                                L,
-                                31 + _st,
-                                _fitsp,
-                                (1,),
-                                (skf, svf, basis, reg),
-                                (_st, 0, 1024, 2048, 3216),
-                                num_warps=8,
-                            )
-                            if _st < 2:
-                                if cs is not None:
-                                    self._cs_potrf(_regp, _csi, _csw, cs[3])
-                                else:
-                                    _CHOLESKY_EX(reg, out=(reg, info))
-                elif fitone:
-                    if hot:
-                        self._raw(L, 30, (sk, sv, basis, reg, h))
+                        self._raw(L, _k, (skf, z, ln, basis, ut, vv, reg, h))
                     else:
                         self._lau(
                             L,
-                            30,
-                            _fit1,
+                            _k,
+                            _fitk,
                             g_h,
-                            (skf, svf, basis, reg, h),
-                            (_CREC, _TREC, False, 0, h * 1024, h * 2048, h * 3216),
-                            num_warps=_FITW,
+                            (skf, z, ln, basis, ut, vv, reg, h),
+                            (_fin, 32, _CREC, _TREC, _SKIPCHOL, fitnorm),
+                            num_warps=8,
                         )
-                else:
-                    z = svf.as_strided(
-                        (h, 128, 8), (1024, 8, 1), svf.storage_offset() + (0)
-                    )
-                    ut = svf.as_strided(
-                        (h, 8, 128), (1024, 1, 8), svf.storage_offset() + (h * 1024)
-                    )
-                    vv = svf.as_strided(
-                        (h, 128, 8), (1024, 8, 1), svf.storage_offset() + (h * 2048)
-                    )
-                    if hot:
-                        self._raw(L, 1, (skf, basis, z, h))
-                    else:
-                        self._lau(
-                            L,
-                            1,
-                            _mm2,
-                            g_mm,
-                            (skf, basis, z, h),
-                            (True, 32, 32),
-                            num_warps=4,
-                        )
-                if not fitone:
-                    ln = svf.as_strided(
-                        (h, 1, 8), (8, 8, 1), svf.storage_offset() + (h * 3072)
-                    )
-                    for _fin in (False, True):
-                        _k = 4 if _fin else 2
-                        if not fitnorm:
-                            _VNORM_RAW(z, 2, [1], True, dtype=None, out=ln)
-                        if hot:
-                            self._raw(L, _k, (skf, z, ln, basis, ut, vv, reg, h))
-                        else:
-                            self._lau(
-                                L,
-                                _k,
-                                _fitk,
-                                g_h,
-                                (skf, z, ln, basis, ut, vv, reg, h),
-                                (_fin, 32, _CREC, _TREC, _SKIPCHOL, fitnorm),
-                                num_warps=8,
-                            )
-                if cs is not None:
-                    self._cs_eigh(
-                        h, _svp + 4 * h * 3080, _svp + 4 * h * 3144, _csi, _csw, _csb
-                    )
-                    rot = reg
-                else:
-                    _EIGH_RAW(reg, "L", True, eigenvalues=evals, eigenvectors=rot_out)
-                    rot = rot_out
-                apt, aoff = sq, abase
-                if fuse:
-                    fu, frot = svf, rot
-                elif h == 1:
-                    # u and v are adjacent, so one batch-one GEMM rotates both.
-                    _BMM(
-                        svf.as_strided(
-                            (1, 256, 8), (2048, 8, 1), svf.storage_offset() + (1024)
-                        ),
-                        rot,
-                        out=svf.as_strided(
-                            (1, 256, 8), (2048, 8, 1), svf.storage_offset() + (4240)
-                        ),
-                    )
-                    ur = svf.as_strided(
-                        (1, 128, 8), (1024, 8, 1), svf.storage_offset() + (4240)
-                    )
-                    vr = svf.as_strided(
-                        (1, 128, 8), (1024, 8, 1), svf.storage_offset() + (5264)
-                    )
-                    if hot:
-                        self._raw(L, 34, (ur, vr, sq, abase))
-                    else:
-                        self._lau(
-                            L, 34, _sign1, (1,), (ur, vr, sq, abase), (), num_warps=4
-                        )
-                    fu, frot = sq, sq
-
+            if cs is not None:
+                self._cs_eigh(
+                    h, _svp + 4 * h * 3080, _svp + 4 * h * 3144, _csi, _csw, _csb
+                )
+                rot = reg
+            else:
+                _EIGH_RAW(reg, "L", True, eigenvalues=evals, eigenvectors=rot_out)
+                rot = rot_out
+            apt, aoff = sq, abase
+            fu, frot = svf, rot
         stoff = 0
         if hot:
             self._raw(L, 6, (qkv, apt, aoff, fu, frot, sq, hn * 8, n, h, stride, msub))
