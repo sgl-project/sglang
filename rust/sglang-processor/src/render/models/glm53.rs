@@ -10,8 +10,8 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
 use super::template_context::{
-    decline_reserved_kwargs, decline_unrepresentable_numbers, has_unrepresentable_raw_numbers,
-    join_text_parts, prepare_model_jinja_args, render_model_jinja, template_tools,
+    decline_reserved_kwargs, decline_unrepresentable_numbers, join_text_parts,
+    prepare_model_jinja_args, render_model_jinja, template_tools,
 };
 use crate::render::RenderError;
 use crate::render::media::MediaRef;
@@ -49,7 +49,6 @@ pub(crate) fn render(
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
-    let has_unrepresentable_number = has_unrepresentable_raw_numbers(&messages, tools.as_deref());
     let mut messages = messages
         .into_iter()
         .map(|message| template_message(message, media.as_deref_mut()))
@@ -66,7 +65,7 @@ pub(crate) fn render(
         return Err("no messages to render".into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    decline_unrepresentable_numbers(has_unrepresentable_number, &messages)?;
+    decline_unrepresentable_numbers(&messages, tools.as_deref())?;
     if media.is_some()
         && (messages.iter().any(spells_image_placeholder)
             || tools.iter().flatten().any(spells_image_placeholder)
@@ -315,5 +314,28 @@ mod tests {
             ),
             Err(TemplateError::NeedsRenderFallback { .. })
         ));
+    }
+
+    #[test]
+    fn stripped_extra_fields_with_unrepresentable_numbers_do_not_decline() {
+        let formatter = ChatFormatter::from_tokenizer_config(&json!({"chat_template": concat!(
+            "{#- [gMASK]<sop> Reasoning Effort: <tool_call><arg_key><arg_value> -#}",
+            "{%- for m in messages -%}{{ m.role }}:{{ m.content }};{% endfor -%}"
+        )}))
+        .unwrap();
+        assert!(matches!(formatter, ChatFormatter::Glm53 { .. }));
+        let (prompt, prefix) = formatter
+            .render_request(
+                json!({
+                    "model": "test",
+                    "messages": [
+                        {"role": "user", "content": "Hi", "extra_neg_zero": -0.0, "extra_huge": 1e20}
+                    ]
+                }),
+                &std::collections::HashMap::new(),
+            )
+            .unwrap();
+        assert_eq!(prompt.as_str(), "user:Hi;");
+        assert!(prefix.is_empty());
     }
 }

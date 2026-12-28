@@ -61,7 +61,7 @@ class TestMultiLayerEagleCaptureMode(CustomTestCase):
                     ),
                 ),
             ):
-                eagle.MultiLayerEagleDraftWorker._capture_cuda_graphs(worker)
+                eagle.MultiLayerEagleWorkerV2._capture_cuda_graphs(worker)
                 self.assertIs(worker.cuda_graph_runner_for_draft_extend, expected)
 
     def test_boundary_kv_repair_needs_matching_hybrid_chain(self):
@@ -90,7 +90,7 @@ class TestMultiLayerEagleCaptureMode(CustomTestCase):
                 worker.topk, worker.speculative_num_steps = topk, steps
                 pool.holds_state_slots = hybrid
                 target.model_config.hidden_size = width
-                eagle.MultiLayerEagleDraftWorker._init_boundary_kv_fix_state(worker)
+                eagle.MultiLayerEagleWorkerV2._init_boundary_kv_fix_state(worker)
                 self.assertEqual(worker.draft_extend_num_front_tokens, front)
                 if front:
                     self.assertEqual(

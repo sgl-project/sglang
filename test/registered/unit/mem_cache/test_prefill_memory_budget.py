@@ -13,6 +13,7 @@ import torch
 from sglang.srt.dllm.admission import DllmAdmission, block_quota
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.ring_swa import RingRegionAllocator
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.prefill_admission import (
@@ -42,6 +43,9 @@ from sglang.srt.mem_cache.prefill_budget import (
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.unlimited_ocr_support.ring_swa_budget import (
+    UocrRingSWAPrefillBudget,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -1179,6 +1183,84 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
                 self.assertEqual(total_on > total_off, charges_total)
                 self.assertEqual(swa_on > swa_off, charges_window)
                 self.assertEqual(cur_on, cur_off)
+
+
+class _RingPrefillAllocator(PureSWATokenToKVPoolAllocator):
+    def __init__(self, regions):
+        self.page_size = regions.page_size
+        self._size_full = 0
+        self._size_swa = regions.total_pages * regions.page_size
+        self._uocr_ring_regions = regions
+        self.state = None
+        # Ring allocations bypass the paged allocator, so its free list stays
+        # full. Admission must read the ring regions instead of this stale view.
+        self.swa_attn_allocator = SimpleNamespace(
+            available_size=lambda: regions.total_pages * regions.page_size,
+            clear=lambda: None,
+        )
+
+
+class TestUocrRingPrefillBudget(unittest.TestCase):
+    @staticmethod
+    def _allocator(regions):
+        return _RingPrefillAllocator(regions)
+
+    def test_budget_sees_ring_regions_and_pending_region_cost(self):
+        regions = RingRegionAllocator(page_size=4, window=2, total_pages=8)
+        allocator = self._allocator(regions)
+        budget = create_prefill_budget(allocator, _cache())
+        self.assertIsInstance(budget, UocrRingSWAPrefillBudget)
+        self.assertEqual(allocator.swa_available_size(), 7 * 4)
+        self.assertEqual(budget.remaining_window_tokens, 7 * 4)
+
+        admitted, _ = budget.check_prefill(
+            extend_input_len=18,
+            total_tokens=18,
+            max_new_tokens=0,
+            input_tokens=18,
+            chunk_limit=64,
+        )
+        self.assertTrue(admitted)
+        budget.reserve(budget.price(PrefillWrite(18, 0, chunk_limit=64)))
+        # 18-token prompt + 2-token window = 5 pages, charged once in full.
+        self.assertEqual(budget.swa_offset, 5 * 4)
+
+        admitted, _ = budget.check_prefill(
+            extend_input_len=18,
+            total_tokens=18,
+            max_new_tokens=0,
+            input_tokens=18,
+            chunk_limit=64,
+        )
+        self.assertFalse(admitted)
+
+        # A continuation already owns its region.
+        budget.reserve(
+            budget.price(
+                PrefillWrite(8, 0, chunk_limit=64, is_chunked_continuation=True)
+            )
+        )
+        self.assertEqual(budget.swa_offset, 5 * 4)
+
+    def test_budget_rejects_fragmented_ring_region(self):
+        regions = RingRegionAllocator(page_size=4, window=2, total_pages=8)
+        # Three one-page live regions; free the middle one. Five pages are free
+        # in total, but the largest contiguous run is four pages.
+        self.assertIsNotNone(regions.alloc(2))
+        middle = regions.alloc(2)
+        self.assertIsNotNone(regions.alloc(2))
+        regions.free_run(middle)
+        allocator = self._allocator(regions)
+        self.assertEqual(allocator.swa_available_size(), 5 * 4)
+        budget = create_prefill_budget(allocator, _cache())
+        admitted, _ = budget.check_prefill(
+            extend_input_len=18,
+            total_tokens=18,
+            max_new_tokens=0,
+            input_tokens=18,
+            chunk_limit=64,
+        )
+        self.assertFalse(admitted)
 
 
 class TestFixedPoolStateSlotBudget(CustomTestCase):

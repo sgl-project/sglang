@@ -11,8 +11,7 @@ use super::pydantic_dump::{
 };
 use super::template_context::{
     DEFAULT_FALSE_KWARGS, RESERVED_KWARGS, decline_unrepresentable_numbers,
-    has_unrepresentable_raw_numbers, prepare_model_jinja_args_with_normalizer, render_model_jinja,
-    template_tools,
+    prepare_model_jinja_args_with_normalizer, render_model_jinja, template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::py::{py_truthy, python_json_compact};
@@ -75,7 +74,6 @@ pub(crate) fn render(
         },
     )?;
     let tools = template_tools(&request)?;
-    let has_unrepresentable_number = has_unrepresentable_raw_numbers(&messages, tools.as_deref());
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -110,7 +108,7 @@ pub(crate) fn render(
     }) {
         return Err(RenderError::Declined("content parts with no text".into()));
     }
-    decline_unrepresentable_numbers(has_unrepresentable_number, &messages)?;
+    decline_unrepresentable_numbers(&messages, tools.as_deref())?;
     if media.is_some()
         && (messages.iter().any(spells_image_placeholder)
             || tools.iter().flatten().any(spells_image_placeholder)
@@ -453,8 +451,8 @@ mod tests {
     }
 
     /// A custom template that prints arguments with `tojson` renders Python
-    /// float formatting natively and still declines `-0` (which serde_json
-    /// cannot distinguish from `-0.0`).
+    /// float formatting natively and declines `-0` and `>64-bit` integers/floats
+    /// that `serde_json` cannot preserve like Python.
     #[test]
     fn custom_template_keeps_float_arguments() {
         let formatter = checkpoint("{{ messages[1].tool_calls[0].function.arguments | tojson }}");
@@ -463,14 +461,23 @@ mod tests {
             r#"{"x": 1.5}"#
         );
         assert_eq!(
-            render(&formatter, tool_history("1e20")).unwrap(),
-            r#"{"x": 1e+20}"#
+            render(&formatter, tool_history("1e-06")).unwrap(),
+            r#"{"x": 1e-06}"#
         );
-        assert!(matches!(
-            render(&formatter, tool_history("-0")),
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message == "-0 or >64-bit integer"
-        ));
+        assert_eq!(
+            render(&formatter, tool_history("1e16")).unwrap(),
+            r#"{"x": 1e+16}"#
+        );
+        for raw in ["-0", "123456789012345678901234567890", "1e20"] {
+            assert!(
+                matches!(
+                    render(&formatter, tool_history(raw)),
+                    Err(TemplateError::NeedsRenderFallback { ref message })
+                        if message == "-0 or >64-bit integer"
+                ),
+                "expected decline for {raw}"
+            );
+        }
     }
 
     /// A falsy `continue_final_message` or `return_assistant_tokens_mask` kwarg is
