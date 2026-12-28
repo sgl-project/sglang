@@ -134,7 +134,7 @@ class CanonicalStrategy:
             "<|return|>",
         ]
 
-    def parse(self, text: str) -> Tuple[List[Event], str]:
+    def parse(self, text: str, *, flush: bool = False) -> Tuple[List[Event], str]:
         events = []
         tokens = list(iter_tokens(text))
 
@@ -171,7 +171,9 @@ class CanonicalStrategy:
                 block_result = self._parse_block(text, tokens, pos)
                 if block_result is None:
                     # Incomplete block - check if we can emit partial reasoning content
-                    partial_result = self._parse_partial_analysis(text, tokens, pos)
+                    partial_result = self._parse_partial_analysis(
+                        text, tokens, pos, flush=flush
+                    )
                     if partial_result:
                         event, remaining_text = partial_result
                         events.append(event)
@@ -199,7 +201,7 @@ class CanonicalStrategy:
         return events, ""
 
     def _parse_partial_analysis(
-        self, text: str, tokens: List[Token], start_pos: int
+        self, text: str, tokens: List[Token], start_pos: int, *, flush: bool
     ) -> Optional[Tuple[Event, str]]:
         """Try to parse partial analysis content for incremental streaming."""
         pos = start_pos
@@ -237,9 +239,12 @@ class CanonicalStrategy:
 
         # Extract partial content after <|message|>
         content_start = tokens[message_pos].end
-        content, hold = prefix_hold(text[content_start:], ["<|end|>", "<|call|>"])
-        if hold and not content:
-            return None
+        content = text[content_start:]
+        hold = ""
+        if not flush:
+            content, hold = prefix_hold(content, ["<|end|>", "<|call|>"])
+            if hold and not content:
+                return None
 
         # Return partial reasoning content and preserve the channel structure for next parse
         remaining_text = text[tokens[start_pos].start : content_start] + hold
@@ -525,7 +530,10 @@ class HarmonyParser:
                 # Not yet determined, hold
                 return []
 
-        events, remaining = self.strategy.parse(self._buffer)
+        if isinstance(self.strategy, CanonicalStrategy):
+            events, remaining = self.strategy.parse(self._buffer, flush=chunk == "")
+        else:
+            events, remaining = self.strategy.parse(self._buffer)
 
         # Check if we should start filtering commentary (after <|call|> token or tool_call event)
         buffer_has_call_token = self._buffer.rstrip().endswith("<|call|>")

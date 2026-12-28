@@ -306,6 +306,27 @@ class TestHarmonyParser(CustomTestCase):
                     [("reasoning", "thought"), ("normal", "answer")],
                 )
 
+    def test_flush_literal_analysis_suffix(self):
+        events = self.parser.parse("<|channel|>analysis<|message|>x <")
+        events += self.parser.parse("")
+        self.assertEqual("".join(e.content for e in events), "x <")
+
+    def test_split_marker_in_separate_chunk(self):
+        header = "<|channel|>analysis<|message|>"
+        for marker, event_type in [("<|end|>", "reasoning"), ("<|call|>", "tool_call")]:
+            with self.subTest(marker=marker):
+                parser = HarmonyParser()
+                parser.parse(header + "thought")
+                self.assertEqual(parser.parse(marker[:3]), [])
+                events = parser.parse(marker[3:])
+                self.assertEqual([e.event_type for e in events], [event_type])
+                self.assertEqual(events[0].content, "")
+
+        self.parser.parse(header + "x ")
+        self.assertEqual(self.parser.parse("<"), [])
+        events = self.parser.parse(" y<|end|>")
+        self.assertEqual(events[0].content, "< y")
+
     def test_strategy_selection_text(self):
         """Test automatic strategy selection for text format."""
         events = self.parser.parse("analysis test content")
