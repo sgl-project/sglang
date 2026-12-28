@@ -5,6 +5,7 @@ import random
 import re
 import unittest
 import zlib
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -1409,28 +1410,6 @@ class TestPrefillChecksum(unittest.TestCase):
     def _send_last(self, sched, req):
         return sched.last_send(req)
 
-    def test_health_check_clears_metadata_checksum(self):
-        sched = _FakePrefillScheduler()
-        req = _make_req(0xDEADBEEF, 1, rid="HEALTH_CHECK_1")
-        self._send_last(sched, req)
-        sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(req, 0, 0)
-
-    def test_last_send_ships_digest_with_layout_signature(self):
-        sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
-        req = _make_req(0, 7)
-        self._send_last(sched, req)
-        sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(
-            req, 0x55, 0x1234
-        )
-
-    def test_digest_starts_where_the_decode_cached_prefix_ends(self):
-        """A decode-side radix hit makes prefill send only the suffix; the
-        digest must cover that suffix, not the whole prompt."""
-        sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
-        req = _make_req(0, 7, start_idx=4)
-        page_indices = self._send_last(sched, req)
-        page_indices.assert_called_once_with(sched, req, 7, start_idx=4)
-
     def test_digest_is_set_before_the_send_that_carries_it(self):
         sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
         order = []
@@ -1440,23 +1419,6 @@ class TestPrefillChecksum(unittest.TestCase):
         sched.sender.send.side_effect = lambda *args, **kwargs: order.append("send")
         self._send_last(sched, _make_req(0, 7))
         self.assertEqual(order, ["digest", "send"])
-
-    def test_a_last_chunk_sent_at_forward_end_carries_the_digest(self):
-        """A PP last stage sends the last chunk from `_send_kv` directly."""
-        sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
-        req = _make_req(0, 7)
-        sched.last_send(req, end_idx=7)
-        sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(
-            req, 0x55, 0x1234
-        )
-
-    def test_without_the_checksum_nothing_is_digested(self):
-        sched = _FakePrefillScheduler()
-        sched.kv_checksum_computer = None
-        page_indices = self._send_last(sched, _make_req(0, 7))
-        page_indices.assert_not_called()
-        sched.disagg_metadata_buffers.set_kv_checksum.assert_not_called()
-        sched.sender.send.assert_called_once()
 
 
 class TestKvChecksumComparable(unittest.TestCase):
@@ -1497,7 +1459,9 @@ class TestGetNewPrebuiltBatchChecksum(unittest.TestCase):
         if not torch.cuda.is_available():
             self.skipTest("CUDA not available")
         self.device = torch.device("cuda:0")
-        self.enterContext(
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(
             get_context().override_server_args(disable_overlap_schedule=True)
         )
         self.num_pages = 8

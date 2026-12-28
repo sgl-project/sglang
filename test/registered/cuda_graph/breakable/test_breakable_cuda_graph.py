@@ -53,11 +53,13 @@ class TestBreakableCUDAGraphBasic(CustomTestCase):
     def test_qsa_indexer_uses_live_lengths(self):
         from sglang.srt.models import qwen4_exp
 
-        context = SimpleNamespace(forward_batch=SimpleNamespace(rows=8))
+        context = SimpleNamespace(
+            forward_batch=SimpleNamespace(global_num_token_non_padded_cpu=8)
+        )
         layer = SimpleNamespace()
         layer._compute_qsa_topk_indices_eager = (
             lambda hidden_states, forward_batch, **kw: hidden_states[
-                : forward_batch.rows
+                : forward_batch.global_num_token_non_padded_cpu
             ]
         )
         x = torch.zeros((8, 2), dtype=torch.int32, device=self.device)
@@ -69,8 +71,10 @@ class TestBreakableCUDAGraphBasic(CustomTestCase):
         ):
             with self.BreakableCUDAGraphCapture(graph, stream=torch.cuda.Stream()):
                 qwen4_exp._breakable_qsa_indexer(hidden_states=x + 1, **inputs)
-            for n in (3, 8):
-                context.forward_batch = SimpleNamespace(rows=n)
+            for n in (3, 0, 8):
+                context.forward_batch = SimpleNamespace(
+                    global_num_token_non_padded_cpu=n
+                )
                 x.fill_(2)
                 graph.replay()
                 self.assertEqual(result.tolist(), [[3, 3]] * n + [[0, 0]] * (8 - n))

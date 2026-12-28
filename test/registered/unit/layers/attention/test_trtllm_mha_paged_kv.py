@@ -159,6 +159,15 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
                 return_value=None,
             )
         )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    attn_tp_size=1, attn_dcp_size=1, attn_dcp_rank=0
+                ),
+            )
+        )
         if native_fp4:
             stack.enter_context(
                 patch.object(
@@ -192,13 +201,6 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
                             )
                         )
                     ),
-                )
-            )
-            stack.enter_context(
-                patch.object(
-                    trtllm_mha_backend,
-                    "get_parallel",
-                    return_value=SimpleNamespace(attn_tp_size=1),
                 )
             )
         initialize = stack.enter_context(
@@ -262,6 +264,8 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
 
     def test_graph_variants_keep_decode_prefix_sums_and_verify_row_map_alive(self):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.dcp_size = 1
+        backend.dcp_rank = 0
         backend.device = "cpu"
         backend.max_num_pages = 4
         backend.speculative_num_draft_tokens = 3
@@ -356,6 +360,7 @@ class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
 
     def _backend(self, *, min_bs=12, max_split_ctas=1 << 20):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.dcp_size = 1
         backend._full_attn_kv_splits = self.SPLITS
         backend._full_attn_kv_split_min_bs = min_bs
         backend._device_sm_count = self.SMS
@@ -553,6 +558,7 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
 
     def test_folded_path_skips_expanded_metadata_buffers(self):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.dcp_size = 1
         backend.device = "cpu"
         backend.max_num_pages = 4
         backend.speculative_num_draft_tokens = 7
@@ -595,6 +601,7 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
         bs = int(seq_lens.shape[0])
         num_q_heads = kv_heads * group
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
+        backend.dcp_size = 1
         backend.uses_trtllm_gen_native_fp4 = False
         backend.prefill_uses_native_fp4 = False
         backend.decode_uses_native_fp4 = False
@@ -785,6 +792,89 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
                 torch.testing.assert_close(
                     folded_out, expanded_out, atol=1e-6, rtol=1e-6
                 )
+
+
+class TestPrefillSwaCacheLocBuffer(CustomTestCase):
+    """Breakable prefill CUDA graphs read the static SWA cache-loc buffer up to
+    the captured bucket width; replay must zero the tail after live tokens."""
+
+    def _make_backend(self, capacity: int = 16) -> TRTLLMHAAttnBackend:
+        runner = _fake_runner(req_to_token_row_width=64)
+        runner.runner_ids = SimpleNamespace(
+            is_translating=False,
+            is_fused_draft=False,
+            read_table=lambda iteration_ids, rows, kind=None: SimpleNamespace(
+                is_translated=True, ids=torch.zeros((rows, 1), dtype=torch.int32)
+            ),
+            space=lambda kind: None,
+            write_ids=lambda fb, kind: fb._swa_ids,
+        )
+        backend, _ = _construct_backend(runner)
+        backend.use_sliding_window_kv_pool = True
+        backend.prefill_cuda_graph_swa_out_cache_loc = torch.zeros(
+            capacity, dtype=torch.int64
+        )
+        return backend
+
+    @staticmethod
+    def _make_batch(mode: ForwardMode, swa_ids: torch.Tensor) -> SimpleNamespace:
+        n = swa_ids.shape[0]
+        return SimpleNamespace(
+            forward_mode=mode,
+            batch_size=1,
+            seq_lens=torch.tensor([n], dtype=torch.int32),
+            req_pool_indices=torch.tensor([0], dtype=torch.int32),
+            extend_seq_lens=torch.tensor([n], dtype=torch.int32),
+            extend_seq_lens_cpu=[n],
+            extend_prefix_lens_cpu=None,
+            spec_info=None,
+            iteration_ids=None,
+            out_cache_loc=torch.arange(1, n + 1, dtype=torch.int64),
+            _swa_ids=swa_ids,
+        )
+
+    def test_smaller_extend_zeroes_padding_tail(self):
+        backend = self._make_backend(capacity=16)
+        buf = backend.prefill_cuda_graph_swa_out_cache_loc
+
+        large_ids = torch.arange(101, 111, dtype=torch.int64)
+        backend.init_forward_metadata(self._make_batch(ForwardMode.EXTEND, large_ids))
+        self.assertEqual(
+            backend.forward_metadata.swa_out_cache_loc.data_ptr(), buf.data_ptr()
+        )
+        torch.testing.assert_close(buf[:10], large_ids)
+        torch.testing.assert_close(buf[10:], torch.zeros(6, dtype=torch.int64))
+
+        # A smaller extend replay must zero buf[4:] so captured padded rows hit
+        # slot 0 instead of stale SWA slots from the previous batch.
+        small_ids = torch.arange(201, 205, dtype=torch.int64)
+        backend.init_forward_metadata(self._make_batch(ForwardMode.EXTEND, small_ids))
+        self.assertEqual(
+            backend.forward_metadata.swa_out_cache_loc.data_ptr(), buf.data_ptr()
+        )
+        torch.testing.assert_close(buf[:4], small_ids)
+        torch.testing.assert_close(buf[4:], torch.zeros(12, dtype=torch.int64))
+
+        # Eager decode leaves the prefill SWA buffer untouched.
+        decode_ids = torch.tensor([301, 302], dtype=torch.int64)
+        backend.init_forward_metadata(self._make_batch(ForwardMode.DECODE, decode_ids))
+        self.assertEqual(
+            backend.forward_metadata.swa_out_cache_loc.data_ptr(),
+            decode_ids.data_ptr(),
+        )
+        torch.testing.assert_close(buf[:4], small_ids)
+        torch.testing.assert_close(buf[4:], torch.zeros(12, dtype=torch.int64))
+
+        # Eager extend larger than the prefill graph ceiling skips the buffer.
+        oversize_ids = torch.arange(401, 421, dtype=torch.int64)
+        backend.init_forward_metadata(
+            self._make_batch(ForwardMode.EXTEND, oversize_ids)
+        )
+        self.assertEqual(
+            backend.forward_metadata.swa_out_cache_loc.data_ptr(),
+            oversize_ids.data_ptr(),
+        )
+        torch.testing.assert_close(buf[:4], small_ids)
 
 
 if __name__ == "__main__":

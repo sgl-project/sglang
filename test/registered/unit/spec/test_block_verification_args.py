@@ -4,6 +4,7 @@ from unittest import mock
 
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -11,6 +12,9 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 register_cpu_ci(est_time=7, stage="nightly", runner_config="cpu-intel-ut")
 
 
+@mock.patch(
+    "sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform()
+)
 class TestBlockVerificationArgs(unittest.TestCase):
     def _args(self, **overrides):
         args = ServerArgs(
