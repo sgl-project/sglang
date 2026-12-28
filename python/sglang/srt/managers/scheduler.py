@@ -449,9 +449,6 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
-from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
-    resolve_uocr_decode_graph_io,
-)
 from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
@@ -3520,9 +3517,6 @@ class Scheduler(
             device=torch.device(runner.device),
             forward_stream=runner.forward_stream,
             tp_size=get_parallel().tp_size,
-            decode_graph_io=lambda: resolve_uocr_decode_graph_io(
-                runner.decode_cuda_graph_runner
-            ),
             abort_windows=self._abort_uocr_doc_windows,
         )
         self.resolve_forward_inputs = self.uocr_runtime.resolve_forward_inputs
@@ -6842,17 +6836,9 @@ class Scheduler(
         # Snapshot all fields: spec V2 rebinds seq_lens / spec_info mid-forward.
         attr_snapshot = schedule_batch_field_values(batch)
         self.batch_record_ct = (self.batch_record_ct + 1) % 2
-        retired = self.batch_record_buf[self.batch_record_ct]
         # List (not tuple) so that workers can register additional refs via
         # GenerationBatchResult.extra_keep_alive_refs after forward returns.
         self.batch_record_buf[self.batch_record_ct] = [batch, attr_snapshot]
-        if (
-            retired is not None
-            and self.uocr_runtime is not None
-            and self.uocr_runtime.overlap_release is not None
-        ):
-            # Dropping the last refs can free large multimodal tensors; do it off-thread.
-            self.uocr_runtime.overlap_release.defer(retired)
 
     @contextmanager
     def _forward_isolation(self, batch: ScheduleBatch, *, overlap: bool):
@@ -7004,11 +6990,8 @@ class Scheduler(
                     # post-forward must not un-consume staging.
                     if batch.is_dllm():
                         resolve_dllm_inputs(batch)
-                        input_ids_from_graph = False
                     else:
-                        input_ids_from_graph = self.resolve_forward_inputs(
-                            batch, self.future_map
-                        )
+                        self.resolve_forward_inputs(batch, self.future_map)
 
                     with self._forward_isolation(batch, overlap=True):
                         future_indices = batch.req_pool_indices
@@ -7022,19 +7005,11 @@ class Scheduler(
                                 self.future_map.publish, future_indices
                             )
 
-                        if input_ids_from_graph:
-                            fwd_kwargs["input_ids_from_graph"] = True
-
                         # FIXME: pp is not compatible with overlap
                         batch_result = self.model_worker.forward_batch_generation(
                             batch, **fwd_kwargs
                         )
-                        # Deferred decode graph I/O owns this step's relay.
-                        if (
-                            batch.spec_algorithm.is_none()
-                            and not input_ids_from_graph
-                            and not batch.is_dllm()
-                        ):
+                        if batch.spec_algorithm.is_none() and not batch.is_dllm():
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
                         # Park any refs the worker wants kept alive 2 iters
                         # (cross-stream tensor lifetime; pinned in the same
@@ -7351,9 +7326,6 @@ class Scheduler(
             # The worker sliced the tail off before sampling, so sampled tokens
             # cover only the reqs-aligned rows; the coordinator relays the rest.
             future_indices = future_indices[: batch.beam_tail.num_base_rows]
-        if self.uocr_runtime is not None:
-            # The decode graph reads its relay; a step it did not publish seeds it.
-            self.uocr_runtime.relay_result(batch, batch_result, future_indices)
         self.future_map.relay(
             future_indices,
             payload,
