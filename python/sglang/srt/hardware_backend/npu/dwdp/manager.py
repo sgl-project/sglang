@@ -120,8 +120,14 @@ class NpuDwdpManager:
             self._imports_started = True
             self._setup_stage(transport.import_peers, metadata, identities, tensors)
             self._allgather_small_params(layers)
-            self._copy_stream = torch.npu.Stream(device=self.device)
-            self._ready = [torch.npu.Event() for _ in range(2)]
+            self._copy_streams = [
+                torch.npu.Stream(device=self.device) for _ in range(self.dwdp_size - 1)
+            ]
+            # Each slot has one reader and one independent writer per remote rank.
+            self._ready = [
+                [torch.npu.Event() for _ in self._copy_streams] for _ in range(2)
+            ]
+            logger.info("DWDP peer streams: %d", len(self._copy_streams))
             self._consumed = [torch.npu.Event() for _ in range(2)]
             for event in self._consumed:
                 event.record(torch.npu.current_stream(self.device))
@@ -189,10 +195,10 @@ class NpuDwdpManager:
     def _prefetch_layer(self, position: int) -> None:
         layer = self._layer_indices[position]
         slot = position % 2
-        with torch.npu.stream(self._copy_stream):
-            self._copy_stream.wait_event(self._consumed[slot])
-            self._transport.prefetch(layer, self._copy_stream.npu_stream)
-            self._ready[slot].record(self._copy_stream)
+        for i, stream in enumerate(self._copy_streams):
+            stream.wait_event(self._consumed[slot])
+            self._transport.prefetch(layer, stream.npu_stream, i)
+            self._ready[slot][i].record(stream)
         self._pending[slot] = layer
 
     def prefetch_first_layers(self) -> None:
@@ -210,7 +216,9 @@ class NpuDwdpManager:
 
     def wait_prefetch(self, layer_idx: int) -> None:
         slot = self._slot_for_current_layer(layer_idx)
-        torch.npu.current_stream(self.device).wait_event(self._ready[slot])
+        current = torch.npu.current_stream(self.device)
+        for event in self._ready[slot]:
+            current.wait_event(event)
 
     def record_compute_and_prefetch_next(self, layer_idx: int) -> None:
         slot = self._slot_for_current_layer(layer_idx)

@@ -158,21 +158,21 @@ class NpuWeightTransport:
                 _call(self.rt.device_enable_peer_access, peer_device, 0)
 
         # Virtual addresses are stable across forwards, including slot reuse.
-        self._copies = {layer: [] for layer in tensors}
+        self._copies = {layer: [[] for _ in peers] for layer in tensors}
         for (layer, name), (_, _, _, signature) in self.exports.items():
             nbytes = signature[0]
             dst = tensors[layer][name].data_ptr()
-            for peer in peers:
+            for i, peer in enumerate(peers):
                 share, size, offset, peer_signature = metadata[peer][layer, name]
                 if peer_signature != signature or not 0 <= offset <= size - nbytes:
                     raise ValueError(f"NPU DWDP: invalid {name} shard from rank {peer}")
                 handle = self._imports.own(self._fabric.import_handle(share))
                 src = self._imports.map_shard(handle, size) + offset
-                self._copies[layer].append((dst + peer * nbytes, src, nbytes))
+                self._copies[layer][i].append((dst + peer * nbytes, src, nbytes))
 
-    def prefetch(self, layer, stream):
+    def prefetch(self, layer, stream, peer_idx):
         copy = self.rt.memcpy_async
-        for dst, src, size in self._copies[layer]:
+        for dst, src, size in self._copies[layer][peer_idx]:
             _call(copy, dst, size, src, size, _DEVICE_TO_DEVICE, stream)
 
     def close_imports(self):
