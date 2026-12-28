@@ -624,6 +624,13 @@ for _op in (
         module="dsa.paged_mqa_logits_one_pass",
     )
 del _op
+# DSMEM st.async and cp.async.bulk into a 4-CTA cluster; built and checked on SM100 / SM103.
+register_op(
+    "attention.indexer_q_proj",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_OR_SM103,
+    module="dsa.indexer_q_proj",
+)
 register_op(
     "attention.indexer_fp4_front_prenorm",
     KernelBackend.TRITON,
