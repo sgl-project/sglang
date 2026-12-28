@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Snapshot transport contract and VMM weight storage."""
+"""Pluggable tensor transport backends for weight_cache."""
 
 from __future__ import annotations
 
@@ -16,12 +16,14 @@ from typing import Any, Dict, List, MutableMapping, Optional, Sequence, Tuple
 
 import torch
 
-from sglang.srt.utils import is_hip
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils import MultiprocessingSerializer, is_hip, is_npu
 from sglang.srt.utils.device import tensor_from_pointer
 
+from .protocol import UnsupportedQuantForIPCError, send_msg
 from .schema import SnapshotManifest, StorageMeta
 from .vmm_driver import CudaVmmDriver, HipVmmDriver
-from .vmm_layout import pack_slot, plan_vmm_pack, view_from_entry
+from .vmm_layout import pack_slot, plan_vmm_pack, validate_vmm_layout, view_from_entry
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +217,116 @@ class WeightTransport(ABC):
         return None
 
 
+class WeightCacheTransportBackend(ABC):
+    name: str
+
+    @abstractmethod
+    def prepare_export(
+        self, state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]]
+    ) -> Dict[str, Dict[str, Any]]:
+        """Prepare daemon-side entries; the backend may consume the mapping."""
+
+    @abstractmethod
+    def send_fetch_state_response(
+        self,
+        conn: socket.socket,
+        *,
+        config: Dict[str, Any],
+        entries: Dict[str, Dict[str, Any]],
+        pid: int,
+        preloaded_weights_bytes: int = 0,
+    ) -> None:
+        """Send a successful fetch_state response."""
+
+    @abstractmethod
+    def recv_fetch_state_response(
+        self, sock: socket.socket, result: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Client-side receive hook after recv_msg."""
+
+    @abstractmethod
+    def import_tensor(self, entry: Dict[str, Any]) -> torch.Tensor:
+        """Import a single tensor from one entry."""
+
+    def close(self) -> None:
+        """Release what the backend mapped or exported. Idempotent."""
+
+
+def _check_npu_zero_copy(
+    state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]],
+) -> None:
+    # torch_npu must be imported before the first ForkingPickler dump of an
+    # NPU tensor so its reducer is registered; otherwise the tensor falls
+    # back to a CPU copy instead of zero-copy IPC. Probe once and warn (rather
+    # than error) if zero-copy is unavailable, so weight caching still works
+    # by copying the weights through the CPU.
+    import torch.multiprocessing.reductions as _reductions
+    import torch_npu  # noqa: F401
+
+    first = next(iter(state_tensors.values()), None)
+    if first is not None:
+        rebuild_fn, _ = _reductions.reduce_tensor(first[0].data)
+        if getattr(rebuild_fn, "__name__", None) != "rebuild_npu_tensor":
+            logger.warning(
+                "NPU weight-cache zero-copy IPC is unavailable: tensor "
+                "reduced to %r instead of torch_npu's rebuild_npu_tensor; "
+                "falling back to a CPU copy. Zero-copy requires Ascend HDK "
+                ">= 25.3.RC1 and CANN >= 8.3.RC1, and is unsupported on "
+                "Ascend 950DT.",
+                rebuild_fn,
+            )
+
+
+class TorchIpcTransportBackend(WeightCacheTransportBackend):
+    name = TORCH_IPC_BACKEND
+
+    def prepare_export(
+        self, state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]]
+    ) -> Dict[str, Dict[str, Any]]:
+        if is_npu():
+            _check_npu_zero_copy(state_tensors)
+        entries: Dict[str, Dict[str, Any]] = {}
+        for name, (tensor, is_param) in state_tensors.items():
+            entries[name] = {
+                "handle": MultiprocessingSerializer.serialize(
+                    tensor.data, output_str=True
+                ),
+                "shape": list(tensor.shape),
+                "dtype": str(tensor.dtype).replace("torch.", ""),
+                "is_param": is_param,
+            }
+        return entries
+
+    def send_fetch_state_response(
+        self,
+        conn: socket.socket,
+        *,
+        config: Dict[str, Any],
+        entries: Dict[str, Dict[str, Any]],
+        pid: int,
+        preloaded_weights_bytes: int = 0,
+    ) -> None:
+        send_msg(
+            conn,
+            {
+                "status": "ok",
+                "config": config,
+                "entries": entries,
+                "pid": pid,
+                "transport_backend": self.name,
+                "preloaded_weights_bytes": preloaded_weights_bytes,
+            },
+        )
+
+    def recv_fetch_state_response(
+        self, sock: socket.socket, result: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        return result
+
+    def import_tensor(self, entry: Dict[str, Any]) -> torch.Tensor:
+        return MultiprocessingSerializer.deserialize(entry["handle"])
+
+
 class VmmWeightStorage:
     """Share weights as device VMM allocations passed as POSIX file descriptors.
 
@@ -228,7 +340,7 @@ class VmmWeightStorage:
     the tensors on top. The driver frees an allocation only after all
     of its mappings and handles are released, so the engine's mappings keep
     its weights valid even if the daemon exits. ``close`` unmaps them and
-    frees the address range. The snapshot loader only closes it before any tensors
+    frees the address range. The IPC loader only closes it before any tensors
     may reference its mappings. After that the mappings stay until process exit.
     """
 
@@ -239,8 +351,13 @@ class VmmWeightStorage:
         prop: Any = None,
         granularity: int = 0,
         max_alloc_bytes: int = VMM_FD_MAX_ALLOC_BYTES,
+        read_only_cuda_imports: bool = True,
     ):
-        self._driver = HipVmmDriver() if is_hip() else CudaVmmDriver(read_only=True)
+        self._driver = (
+            HipVmmDriver()
+            if is_hip()
+            else CudaVmmDriver(read_only=read_only_cuda_imports)
+        )
         # Daemon-side allocation parameters, filled in by for_export().
         self._device = device
         self._prop = prop
@@ -397,7 +514,7 @@ class VmmWeightStorage:
 
     @contextmanager
     def export_fds(self) -> Iterator[list[int]]:
-        """Export all descriptors before sending any and close them after the transfer."""
+        """Keep fresh descriptors open for one response, including its header."""
         fds = []
         try:
             for handle in self._handles:
@@ -494,10 +611,143 @@ class VmmWeightStorage:
             reservation.close()
 
 
+class VmmFdTransportBackend(WeightCacheTransportBackend):
+    """Serve the named-tensor fetch_state RPC over one set of VMM allocations."""
+
+    name = VMM_FD_BACKEND
+
+    def __init__(self, *, storage: Optional[VmmWeightStorage] = None, **storage_kwargs):
+        if storage is None:
+            # Legacy CUDA clients can mutate weights. HIP imports stay read-only.
+            storage = VmmWeightStorage(read_only_cuda_imports=False, **storage_kwargs)
+        elif storage_kwargs:
+            raise TypeError("Pass either a VMM storage or its allocation options")
+        self.storage = storage
+
+    @classmethod
+    def for_export(cls, device_id: int) -> VmmFdTransportBackend:
+        return cls(storage=VmmWeightStorage.for_export(device_id))
+
+    @property
+    def num_allocations(self) -> int:
+        return self.storage.num_allocations
+
+    @property
+    def exported_bytes(self) -> int:
+        return self.storage.exported_bytes
+
+    def prepare_export(
+        self, state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]]
+    ) -> Dict[str, Dict[str, Any]]:
+        return self.storage.prepare_export(state_tensors)
+
+    def send_fetch_state_response(
+        self,
+        conn: socket.socket,
+        *,
+        config: Dict[str, Any],
+        entries: Dict[str, Dict[str, Any]],
+        pid: int,
+        preloaded_weights_bytes: int = 0,
+    ) -> None:
+        response = {
+            "status": "ok",
+            "config": config,
+            "entries": entries,
+            "pid": pid,
+            "transport_backend": self.name,
+            "preloaded_weights_bytes": preloaded_weights_bytes,
+            "allocation_sizes": self.storage.allocation_sizes,
+        }
+        # Export every FD before reporting success to the client.
+        with self.storage.export_fds() as fds:
+            send_msg(conn, response)
+            send_fds(conn, fds)
+
+    def recv_fetch_state_response(
+        self, sock: socket.socket, result: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        sizes = result.get("allocation_sizes")
+        # Reject a bad layout before reading any fd. Closing the socket makes
+        # the kernel drop the fds still queued on it.
+        validate_vmm_layout(result["entries"], sizes)
+        self.storage.receive_fds(sock, sizes)
+        return result
+
+    def import_tensor(self, entry: Dict[str, Any]) -> torch.Tensor:
+        return self.storage.import_tensor(entry)
+
+    def close(self) -> None:
+        self.storage.close()
+
+
 def resolve_daemon_transport(requested: Optional[str]) -> str:
-    """Resolve the transport preference before checking snapshot eligibility."""
+    """The backend a daemon serves for ``--weight-cache-transport``."""
     if requested in (None, "", AUTO_BACKEND):
-        return VMM_FD_BACKEND
+        # auto stays on torch_ipc until vmm_fd has GPU parity results.
+        return TORCH_IPC_BACKEND
     if requested in (TORCH_IPC_BACKEND, VMM_FD_BACKEND):
         return requested
     raise ValueError(f"Unknown weight cache transport {requested!r}")
+
+
+def create_daemon_transport_backend(
+    name: str, device_id: int
+) -> WeightCacheTransportBackend:
+    if name == VMM_FD_BACKEND:
+        if is_npu():
+            raise RuntimeError(
+                "[weight_cache] The vmm_fd transport needs CUDA VMM and is not "
+                "available on NPU. Use --weight-cache-transport torch_ipc."
+            )
+        backend = VmmFdTransportBackend.for_export(device_id)
+    elif name == TORCH_IPC_BACKEND:
+        backend = TorchIpcTransportBackend()
+    else:
+        raise ValueError(f"Unknown weight cache transport {name!r}")
+    logger.info("[weight_cache] Using transport backend: %s", backend.name)
+    return backend
+
+
+def check_served_transport(requested: Optional[str], served: str) -> None:
+    """Refuse a daemon whose transport differs from the one the engine named."""
+    if requested in (None, "", AUTO_BACKEND) or requested == served:
+        return
+    raise RuntimeError(
+        f"[weight_cache] This engine requires the {requested!r} transport, but "
+        f"the daemon serves {served!r}. Start the daemon with "
+        f"--weight-cache-transport {requested}, or start the engine with "
+        f"--weight-cache-transport auto."
+    )
+
+
+def check_hip_vmm_support(transport: str, quant_method: str) -> None:
+    if transport != VMM_FD_BACKEND or not is_hip():
+        return
+
+    if get_exec().moe.enable_eplb:
+        raise ValueError(
+            "--enable-eplb moves expert weights in place, but HIP vmm_fd "
+            "maps shared weights read-only. Disable EPLB or the weight cache."
+        )
+
+    if quant_method == "fp8":
+        from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+
+        # The disk loader converts the weights to e4m3fnuz and adjusts the scales.
+        # The IPC loader expects the original e4m3fn dtype.
+        if is_fp8_fnuz():
+            raise UnsupportedQuantForIPCError(
+                "HIP vmm_fd does not support block-wise FP8 weights on gfx94 "
+                "(including MI300X): the loaded e4m3fnuz weights do not match "
+                "the engine's e4m3fn model layout. "
+                "Use --weight-cache-mode off for this configuration."
+            )
+
+
+def get_client_transport_backend(name: Optional[str]) -> WeightCacheTransportBackend:
+    if name in (None, "", TORCH_IPC_BACKEND):
+        return TorchIpcTransportBackend()
+    if name == VMM_FD_BACKEND:
+        return VmmFdTransportBackend()
+    raise RuntimeError(f"Unknown weight cache transport backend {name!r}")

@@ -156,7 +156,6 @@ def sync_before_load(*, model_config: ModelConfig, load_config: LoadConfig) -> N
             load_format_identity(load_config.fallback_load_format),
             load_config.remote_instance_weight_loader_backend,
             load_config.weight_cache_mode,
-            load_config.weight_cache_transport,
             get_model().is_startup_weight_load_overlap,
             draft,
             load_config.draft_model_idx,

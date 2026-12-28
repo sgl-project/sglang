@@ -6,9 +6,31 @@ A **snapshot** captures the already post-processed state of one rank after raw c
 
 ## Snapshot sources, publishers and transports
 
-[`SnapshotLoader`](snapshot_loader.py) tries snapshot sources in order and
-coordinates the choice across ranks. For example, given a peer source and
-a persistent backend that implements both source and publisher interfaces:
+[`SnapshotLoader`](snapshot_loader.py) coordinates source selection, installation,
+validation and optional publication across ranks. Each source discovers a
+committed snapshot and supplies the transport for that read. The publisher
+chooses its own export transport. Adding a source or transport should not
+require a new model loader.
+
+```text
+SnapshotLoader
+├── SnapshotSource
+│   ├── LocalDaemonSource
+│   ├── PeerSource           (future)
+│   ├── StorageSource        (future)
+│   └── ModelExpressSource   (future)
+├── SnapshotPublisher
+├── WeightTransport
+│   ├── VmmTransport
+│   ├── MooncakeTransport    (future)
+│   └── NixlTransport        (future)
+└── Checkpoint loader fallback
+```
+
+The engine reads from [its local daemon](sources/local_daemon.py). The daemon
+can publish after a raw checkpoint load with no read sources. For example,
+a future owner with a peer and a persistent store could also write back a
+validated peer hit to the store.
 
 ```python
 loader = SnapshotLoader(load_config, sources=[peer, store], publisher=store)
@@ -244,12 +266,11 @@ per-rank payload. All participants receive the same rank-ordered report on a
 disagreement. If a process never reaches the barrier, Gloo reports the missing
 ranks to the group leader.
 
-For local VMM loads every rank must find the same publication or every
-rank must miss. A client can start without a local daemon. In daemon mode
-a missing process is an error, but an owner that explicitly skipped
-publication holds no weights and permits checkpoint loading. Readers check
-the publication ID again on the fetch connection. Upgrade clients and daemons
-together for version 3 of the socket protocol.
+In IPC client mode, every rank must find the same daemon publication or every
+rank must miss. Only a unanimous miss permits a disk load. Daemon mode requires
+a hit. Multi-rank clients require daemons that advertise a publication ID and
+check that ID again on the fetch connection. Restart older daemons before
+attaching a multi-rank client.
 
 The load spec also pins the worker's multimodal layout (`skip_vision_tower`):
 a pure PD decode server (`--disaggregation-mode decode` without
@@ -301,9 +322,10 @@ wrong results, so when in doubt, put the input in the spec.
    covers it. Normalize local paths with `os.path.realpath`, as
    `path_checkpoint_id` does.
 
-3. **Publish only verified layouts.** If required state cannot be exported,
-   installed and validated, keep that configuration on its checkpoint
-   loader. The daemon must skip it before allocating weights.
+3. **The IPC daemon shares device tensors only.** If the model keeps load-time
+   state outside its parameters and buffers (host or pinned memory, a file on
+   disk), the daemon must refuse that configuration at startup with an error
+   that names the flag to change. See `_builds_host_ple_table` in `daemon.py`.
 
 4. **Compute the spec before the model is built.** Construction and
    `process_weights_after_loading` rewrite the HF and quantization configs.
@@ -319,35 +341,51 @@ wrong results, so when in doubt, put the input in the spec.
 - Engram tokenizer (rule 2): an Engram layer builds its token map from the
   tokenizer, which neither the checkpoint ID nor the HF config names. The
   tokenizer is now written into the HF config as `engram_tokenizer`.
-- Host-memory PLE tables (rule 3) stay on the checkpoint path.
+- Host-memory PLE table (rule 3): with `--ple-offload-embedding` (the default
+  for BF16 Qwen4-Exp on CUDA), the PLE table lives in host memory. The daemon
+  refuses; launch it with `--no-ple-offload-embedding`.
 
 ### Tests
 
-`test/registered/unit/model_loader/test_weight_cache_protocol.py` covers
-configuration differences, collective discovery, failed preflight, and
-reconnection to a replaced daemon. Add a case when introducing a new input
-that changes the loaded weights.
+CPU unit tests live in
+`test/registered/unit/model_loader/test_weight_cache_protocol.py`.
+`TestTheEngineAndTheDaemonComputeOneSpec` starts a daemon and an engine from
+the same server args and fetches over a real socket; it fails when the two
+specs differ. Add a case there when you add a config step under rule 1, and a
+case that changes the new input under rule 2 and expects a different spec.
 
 ## Local daemon loading
 
-The local provider lives in [sources/local_daemon.py](sources/local_daemon.py).
-It pairs `LocalDaemonSource` with `LocalDaemonPublisher`. Add future providers
-under `sources/`, keeping each source and its publisher together. The
-transport handles the bytes independently of how the provider discovers a
-version.
+For `IPC_CACHE`, the engine creates
+`SnapshotLoader(load_config, sources=(LocalDaemonSource(load_config),))`.
+The loader owns source order, rank agreement, checkpoint fallback and
+validation. A future peer, ModelExpress or storage adapter can join the same
+list. Only the selected source supplies a reader transport. A publisher can
+remain available for write-back even when a different source wins.
 
-With `--weight-cache-transport auto` or `vmm_fd`, eligible unquantized CUDA
-BF16 Qwen3 loads use `SnapshotLoader` with the local daemon as a source.
-VMM is the only implemented snapshot transport. Other model layouts,
-unsupported checkpoint formats, and the legacy `torch_ipc` setting use
-the normal loader for the requested checkpoint format. The daemon leaves
-these weights unloaded. Named-tensor IPC is no longer served.
+Each rank has its own local daemon. The source's optional `probe()` checks
+the socket and protocol when the loader reaches this source. The first
+version vote also compares presence, format, backend and publication across
+ranks. In client mode, unanimous absence allows the next source, or the
+original checkpoint loader if the list is exhausted. An absent daemon alone
+requires no checkpoint fingerprint. Required-daemon absence, partial hits,
+configuration mismatches and failures after selection stop the load.
 
-The rank-local `probe()` checks the socket and advertised version when
-the loader reaches this source. A unanimous miss advances to the next
-source or, if none remains, to the checkpoint. A local miss alone needs
-no checkpoint scan. Conflicting publications, invalid metadata and failed
-transfers abort the load.
+[`create_daemon_publisher()`](sources/local_daemon.py) selects a
+`LocalDaemonPublisher` for eligible VMM snapshots. For other configurations,
+`NamedTensorPublisher` owns the existing named-tensor transport and
+`NamedTensorReader` binds those tensors to the model. These publications
+lack a load-diff and attestation and cannot be written back as snapshots.
+
+### Local VMM snapshots
+
+With `--weight-cache-transport vmm_fd`, the daemon uses the snapshot path for
+unquantized CUDA BF16 `Qwen3ForCausalLM` with tensor parallelism and an eligible
+checkpoint format. The daemon default (`auto`) still selects `torch_ipc`.
+Torch IPC, HIP VMM and other supported layouts retain named-tensor IPC.
+Protocol v2 distinguishes the two formats independently of the transport.
+An older client cannot consume a snapshot publication. Use a matching
+client and daemon to exercise the snapshot path.
 
 The daemon records construction, loads once, exports the load diff and the
 independent attestation, then drops the model before packing shared GPU
@@ -374,5 +412,5 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B --tp-size 2 \
 ```
 
 Check that every rank logs `Loaded model via IPC using VMM snapshot` with the
-same version. The registered TP1 and TP2 tests compare greedy token IDs
-against a disk load and repeat the comparison after daemon exit.
+same version. The registered dense Qwen3 VMM tests compare greedy completions
+with torch IPC and repeat them after daemon exit. TP2 also checks a disk load.

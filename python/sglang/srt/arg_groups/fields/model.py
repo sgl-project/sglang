@@ -534,9 +534,14 @@ class Model(msgspec.Struct):
     weight_cache_transport: A[
         str,
         Arg(
-            help="Use 'auto' or 'vmm_fd' to share eligible snapshots via CUDA VMM. "
-            "Unsupported configurations and the legacy 'torch_ipc' setting "
-            "use the configured checkpoint loader.",
+            help="How the weight cache daemon shares weights with engines: "
+            "'torch_ipc' (CUDA IPC handles; the engine dies with the daemon) or "
+            "'vmm_fd' (CUDA or HIP VMM allocations passed as file descriptors; the "
+            "engine maps them at addresses it reserves and keeps them if the "
+            "daemon exits). The daemon's setting picks the transport, and "
+            "'auto' means torch_ipc there for now. On an engine, 'auto' accepts "
+            "whatever the daemon serves, while 'torch_ipc' or 'vmm_fd' refuses "
+            "a daemon serving the other.",
             choices=["auto", "torch_ipc", "vmm_fd"],
         ),
     ] = "auto"

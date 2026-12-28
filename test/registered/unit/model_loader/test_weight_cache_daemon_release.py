@@ -1,4 +1,19 @@
-"""A daemon must release loading communicators on every rank before serving."""
+"""
+CPU-only unit tests for the weight cache daemon destroying its NCCL
+communicators before it serves (destroy_nccl_communicators,
+WeightCacheDaemon.release_nccl_communicators and run_weight_cache_daemon in
+weight_cache/daemon.py).
+
+A daemon builds the model under the engine's process groups, and a group of
+more than one rank creates a PyNccl communicator for the collectives of a
+forward pass, which a daemon never runs. These tests check the Python side
+with fake PyNccl objects (no CUDA, no NCCL): which communicators are destroyed
+and in which order, that each one is off its group, unavailable, disabled and
+without its handle by the time NCCL is called, that the group's other members
+stay, that an error is raised, the log line, and where the entry point calls it
+(between two owner votes, with no release for a one-rank daemon and no
+publication after a failed export or release).
+"""
 
 import gc
 import unittest
@@ -8,7 +23,6 @@ from unittest import mock
 
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicator
-from sglang.srt.distributed.utils import StatelessProcessGroup
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.weight_cache import daemon
 from sglang.srt.weight_cache.coordinator import RankMessage
@@ -39,8 +53,7 @@ class _Group:
 def _pynccl(calls, name, available=True, fail=False):
     """A PyNccl whose ncclCommDestroy records the handle it got and the state
     of the communicator and its group at that moment."""
-    group = StatelessProcessGroup(rank=0, world_size=1, store=None)
-    comm = PyNcclCommunicator(group, device="cpu")
+    comm = object.__new__(PyNcclCommunicator)
     comm.available = available
     comm.disabled = False
     comm.comm = f"{name}-handle"
@@ -153,20 +166,49 @@ class TestDestroyNcclCommunicators(CustomTestCase):
 
 
 class TestDaemonEntryPoint(CustomTestCase):
-    def _run(self, *, world_size=2, peer=None, failure=None):
+    def _run(self, *, world_size=2, rank=0, peer=None, failure=None):
         self.calls = []
+        self.votes = []
 
-        def release():
-            self.calls.append("release")
-            if failure:
-                raise RuntimeError("release failed")
-            return []
+        def step(name):
+            self.calls.append(name)
+            if failure == name:
+                raise RuntimeError(f"{name} failed")
+
+        class FakeDaemon(daemon.WeightCacheDaemon):
+            def __init__(self, **kwargs):
+                self.server_args = kwargs["server_args"]
+                self.pp_rank, self.tp_rank = 0, rank
+                self.gpu_id = kwargs["gpu_id"]
+                self.publisher = SimpleNamespace(
+                    backend_name="torch_ipc", publish=lambda **kwargs: step("export")
+                )
+
+            def _load_weights(self):
+                step("load")
+                spec = SimpleNamespace(
+                    digest=lambda include_rank: str(rank) if include_rank else "common",
+                )
+                return spec, 0, None
+
+            def release_nccl_communicators(self):
+                step("release")
+
+            def serve(self):
+                step("serve")
+
+        def gather(message):
+            self.votes.append(message)
+            messages = [message, message]
+            if peer is not None:
+                messages[1 - rank] = peer[len(self.votes) - 1]
+            return messages
 
         group = SimpleNamespace(
             world_size=world_size,
             ranks=list(range(world_size)),
             cpu_group=object(),
-            all_gather_object=lambda message: [message, peer or message],
+            all_gather_object=gather,
         )
 
         def barrier(**kwargs):
@@ -175,23 +217,14 @@ class TestDaemonEntryPoint(CustomTestCase):
 
         with (
             get_context().override_server_args(
-                tp_size=world_size,
-                weight_cache_timeout=7,
-                weight_cache_transport="torch_ipc",
+                tp_size=world_size, weight_cache_timeout=7
             ) as server_args,
             get_parallel().override(world_group=group),
             mock.patch.object(
-                daemon.current_platform, "get_device_uuid", return_value="gpu0"
-            ),
-            mock.patch.object(
-                daemon.WeightCacheDaemon, "_initialize_runtime", return_value=None
-            ),
-            mock.patch.object(daemon, "destroy_nccl_communicators", release),
-            mock.patch.object(
-                daemon.WeightCacheDaemon,
-                "serve",
-                lambda cache: self.calls.append(("serve", cache.publication_id)),
-            ),
+                daemon,
+                "WeightCacheDaemon",
+                return_value=FakeDaemon(server_args=server_args, gpu_id=2),
+            ) as factory,
             mock.patch.object(daemon.dist, "is_initialized", return_value=True),
             mock.patch.object(daemon.dist, "get_world_size", return_value=world_size),
             mock.patch.object(daemon.dist, "get_backend", return_value="gloo"),
@@ -200,29 +233,50 @@ class TestDaemonEntryPoint(CustomTestCase):
             mock.patch.object(daemon.logging, "basicConfig"),
             mock.patch("sglang.srt.utils.kill_itself_when_parent_died"),
         ):
-            daemon.run_weight_cache_daemon(server_args, gpu_id=0, tp_rank=0, pp_rank=0)
+            daemon.run_weight_cache_daemon(
+                server_args, gpu_id=2, tp_rank=rank, pp_rank=0
+            )
+        return factory.return_value.publication_id
 
-    def test_empty_daemon_releases_between_agreement_and_readiness(self):
-        self._run()
+    def test_release_between_votes_and_one_publication_id_across_shards(self):
+        publication = self._run()
+        self.assertTrue(publication)
         self.assertEqual(
             self.calls,
-            [("barrier", 7), "release", ("barrier", 7), ("serve", None)],
+            ["load", "export", ("barrier", 7), "release", ("barrier", 7), "serve"],
         )
+        self.assertEqual(self._run(rank=1, peer=self.votes), publication)
+        self.assertNotEqual(self._run(), publication)
 
     def test_a_one_rank_daemon_goes_straight_to_serving(self):
-        self._run(world_size=1)
-        self.assertEqual(self.calls, [("serve", None)])
+        self.assertTrue(self._run(world_size=1))
+        self.assertEqual(self.calls, ["load", "export", "serve"])
+
+    def test_raw_load_failure_never_enters_a_vote(self):
+        with self.assertRaisesRegex(RuntimeError, "load failed"):
+            self._run(failure="load")
+        self.assertEqual(self.calls, ["load"])
 
     def test_failed_release_exits_without_waiting_for_peers(self):
         with self.assertRaisesRegex(RuntimeError, "release failed"):
-            self._run(failure=True)
-        self.assertEqual(self.calls, [("barrier", 7), "release"])
+            self._run(failure="release")
+        self.assertEqual(self.calls[-1], "release")
 
-    def test_peer_failure_or_different_eligibility_stops_before_release(self):
-        for peer in (RankMessage(error="probe failed"), RankMessage(agree=b"snapshot")):
-            with self.subTest(peer=peer), self.assertRaises(SystemExit):
-                self._run(peer=peer)
-            self.assertEqual(self.calls, [("barrier", 7)])
+    def test_export_failure_on_either_owner_stops_both_before_serving(self):
+        with self.assertRaises(SystemExit):
+            self._run(failure="export")
+        self.assertIn("export failed", self.votes[-1].error)
+        self.assertNotIn("serve", self.calls)
+        with self.assertRaises(SystemExit):
+            self._run(rank=1, peer=self.votes)
+        self.assertNotIn("release", self.calls)
+        self.assertNotIn("serve", self.calls)
+
+    def test_mismatched_publication_stops_before_release(self):
+        with self.assertRaises(SystemExit):
+            self._run(peer=[RankMessage(agree=b"different")])
+        self.assertNotIn("release", self.calls)
+        self.assertNotIn("serve", self.calls)
 
 
 if __name__ == "__main__":

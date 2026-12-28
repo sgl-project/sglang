@@ -1,79 +1,354 @@
-"""Run the registered weight cache tests against a local checkpoint.
+"""E2E test for WeightCacheDaemon with real model loading.
 
-python test/manual/test_weight_cache_e2e.py --model-path /models/Qwen3-0.6B --tp-size 2
-python test/manual/test_weight_cache_e2e.py --model-path /models/Qwen3-30B-A3B --expect-raw
+Launches TP daemons that load a real model, export IPC handles,
+and verifies the client can fetch and import them.
+
+Usage:
+    # With a small model (single GPU):
+    python test/manual/test_weight_cache_e2e.py --model-path /path/to/model --tp-size 1
+
+    # With a large model (multi-GPU):
+    python test/manual/test_weight_cache_e2e.py --model-path /path/to/model --tp-size 4
+
+Requires GPUs and the model to be available on disk.
 """
 
 import argparse
+import multiprocessing as mp
+import os
+import socket
 import sys
-import unittest
-from pathlib import Path
+import time
+
+from sglang.srt.weight_cache.protocol import (
+    PROTOCOL_VERSION,
+    handshake_with_daemon,
+    recv_msg,
+    send_msg,
+)
+
+
+def find_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _global_rank(tp_size, pp_rank, tp_rank):
+    return tp_size * pp_rank + tp_rank
+
+
+def _temp_path(tp_size, pp_rank, tp_rank, suffix):
+    return f"/tmp/sglang_weight_cache_rank{_global_rank(tp_size, pp_rank, tp_rank)}{suffix}"
+
+
+def run_single_daemon(
+    model_path,
+    gpu_id,
+    tp_size,
+    tp_rank,
+    pp_size,
+    pp_rank,
+    dist_init_method,
+    socket_path,
+    ready_path,
+    done_path,
+    load_format,
+    dtype,
+    quantization,
+    trust_remote_code,
+):
+    """Run a single daemon process for one (pp_rank, tp_rank)."""
+    import traceback
+
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.weight_cache.daemon import WeightCacheDaemon
+
+    server_args = ServerArgs(
+        model_path=model_path,
+        tp_size=tp_size,
+        pp_size=pp_size,
+        dp_size=1,
+        load_format=load_format,
+        dtype=dtype,
+        quantization=quantization,
+        trust_remote_code=trust_remote_code,
+    )
+    daemon = WeightCacheDaemon(
+        server_args=server_args,
+        gpu_id=gpu_id,
+        tp_rank=tp_rank,
+        pp_rank=pp_rank,
+        dist_init_method=dist_init_method,
+    )
+    daemon.socket_path = socket_path
+    daemon.ready_path = ready_path
+
+    try:
+        daemon.load()
+    except Exception as e:
+        tb = traceback.format_exc()
+        print(
+            f"[Daemon gpu={gpu_id} pp_rank={pp_rank} tp_rank={tp_rank}] "
+            f"LOAD ERROR: {e}\n{tb}",
+            flush=True,
+        )
+        with open(ready_path, "w") as f:
+            f.write(f"ERROR: {e}\n")
+        return
+
+    if os.path.exists(socket_path):
+        os.unlink(socket_path)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(socket_path)
+    s.listen(5)
+    s.settimeout(1)
+    with open(ready_path, "w") as f:
+        f.write(f"pid={os.getpid()}\n")
+
+    try:
+        while not os.path.exists(done_path):
+            try:
+                conn, _ = s.accept()
+                with conn:
+                    daemon._handle_connection(conn)
+            except socket.timeout:
+                continue
+    finally:
+        s.close()
+        if os.path.exists(socket_path):
+            os.unlink(socket_path)
+        daemon.shutdown()
+
+    print(
+        f"[Daemon gpu={gpu_id} pp_rank={pp_rank} tp_rank={tp_rank}] Exiting",
+        flush=True,
+    )
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    parser.add_argument("--model-path", required=True)
-    parser.add_argument("--tp-size", type=int, default=1)
-    parser.add_argument("--pp-size", type=int, default=1)
-    parser.add_argument("--load-format", default="auto")
-    parser.add_argument("--dtype", default="auto")
-    parser.add_argument("--quantization")
+    parser = argparse.ArgumentParser(description="E2E test for WeightCacheDaemon")
+    parser.add_argument("--model-path", required=True, help="Path to model weights")
+    parser.add_argument("--tp-size", type=int, default=1, help="Tensor parallel size")
+    parser.add_argument("--pp-size", type=int, default=1, help="Pipeline parallel size")
+    parser.add_argument("--load-format", default="auto", help="Weight load format")
+    parser.add_argument("--dtype", default="auto", help="Model dtype")
+    parser.add_argument("--quantization", default=None, help="Quantization method")
     parser.add_argument("--trust-remote-code", action="store_true")
-    parser.add_argument("--timeout", type=int, default=1800)
-    parser.add_argument(
-        "--weight-cache-transport",
-        choices=["auto", "vmm_fd", "torch_ipc"],
-        default="auto",
-    )
-    parser.add_argument(
-        "--expect-raw",
-        action="store_true",
-        help="Check an empty daemon and raw checkpoint load for unsupported models or formats.",
-    )
+    parser.add_argument("--timeout", type=int, default=1800, help="Timeout in seconds")
     args = parser.parse_args()
-    if min(args.tp_size, args.pp_size, args.timeout) < 1:
-        parser.error("TP size, PP size and timeout must be positive")
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from registered.model_loading import test_weight_cache_daemon as suite
+    tp_size = args.tp_size
+    pp_size = args.pp_size
+    total_ranks = tp_size * pp_size
+    print(f"=== E2E Test: WeightCacheDaemon TP={tp_size} PP={pp_size} ===")
+    print(f"Model: {args.model_path}")
 
-    raw = (
-        args.expect_raw
-        or args.weight_cache_transport == "torch_ipc"
-        or args.pp_size > 1
-        or args.quantization is not None
-        or args.dtype not in ("auto", "bfloat16", "bf16")
+    dist_port = find_free_port()
+    dist_init_method = f"tcp://127.0.0.1:{dist_port}"
+    print(f"dist_init_method = {dist_init_method}")
+
+    # Clean up old files
+    for pp_rank in range(pp_size):
+        for tp_rank in range(tp_size):
+            for suffix in [".sock", ".ready", ".done"]:
+                p = _temp_path(tp_size, pp_rank, tp_rank, suffix)
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    mp.set_start_method("spawn", force=True)
+
+    # Launch all daemon processes
+    procs = []
+    for pp_rank in range(pp_size):
+        for tp_rank in range(tp_size):
+            gpu_id = pp_rank * tp_size + tp_rank
+            sock_path = _temp_path(tp_size, pp_rank, tp_rank, ".sock")
+            rdy_path = _temp_path(tp_size, pp_rank, tp_rank, ".ready")
+            done_path = _temp_path(tp_size, pp_rank, tp_rank, ".done")
+
+            p = mp.Process(
+                target=run_single_daemon,
+                args=(
+                    args.model_path,
+                    gpu_id,
+                    tp_size,
+                    tp_rank,
+                    pp_size,
+                    pp_rank,
+                    dist_init_method,
+                    sock_path,
+                    rdy_path,
+                    done_path,
+                    args.load_format,
+                    args.dtype,
+                    args.quantization,
+                    args.trust_remote_code,
+                ),
+                name=f"daemon_gpu{gpu_id}",
+            )
+            p.start()
+            procs.append(p)
+            print(
+                f"Launched daemon gpu={gpu_id} pp_rank={pp_rank} "
+                f"tp_rank={tp_rank} pid={p.pid}"
+            )
+
+    # Wait for all daemons to be ready
+    print("Waiting for all daemons to load model...")
+    start = time.time()
+    error_found = False
+    for pp_rank in range(pp_size):
+        for tp_rank in range(tp_size):
+            ready_path = _temp_path(tp_size, pp_rank, tp_rank, ".ready")
+            while not os.path.exists(ready_path):
+                elapsed = time.time() - start
+                if elapsed > args.timeout:
+                    print(
+                        f"ERROR: Daemon pp_rank={pp_rank} tp_rank={tp_rank} "
+                        f"timeout after {args.timeout}s"
+                    )
+                    error_found = True
+                    break
+                for p in procs:
+                    if not p.is_alive() and not os.path.exists(ready_path):
+                        print(
+                            f"ERROR: Daemon pid={p.pid} exited with code {p.exitcode}"
+                        )
+                        error_found = True
+                        break
+                if error_found:
+                    break
+                time.sleep(2)
+
+            if error_found:
+                break
+
+            with open(ready_path) as f:
+                content = f.read()
+                if content.startswith("ERROR:"):
+                    print(
+                        f"ERROR: Daemon pp_rank={pp_rank} tp_rank={tp_rank} "
+                        f"failed: {content.strip()}"
+                    )
+                    error_found = True
+                    break
+
+            print(
+                f"Daemon pp_rank={pp_rank} tp_rank={tp_rank} ready "
+                f"({time.time() - start:.0f}s)"
+            )
+        if error_found:
+            break
+
+    if error_found:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        sys.exit(1)
+
+    print(
+        f"\nAll {total_ranks} daemons ready! Total load time: {time.time() - start:.1f}s"
     )
-    if raw:
-        cls = suite.TestWeightCacheDaemonRawFallback
-    elif args.tp_size == 2:
-        cls = suite.TestWeightCacheDaemonTP2VmmFd
-    else:
-        cls = suite.TestWeightCacheDaemonTP1SmokeVmmFd
-    suite.DEFAULT_MODEL = args.model_path
-    cls.tp_size = args.tp_size
-    cls.pp_size = args.pp_size
-    cls.timeout = args.timeout
-    cls.server_args = [
-        "--weight-cache-transport",
-        args.weight_cache_transport,
-        "--load-format",
-        args.load_format,
-        "--dtype",
-        args.dtype,
-    ]
-    if args.quantization:
-        cls.server_args.extend(["--quantization", args.quantization])
-    if args.trust_remote_code:
-        cls.server_args.append("--trust-remote-code")
-    cls.daemon_args = cls.server_args.copy()
 
-    tests = unittest.defaultTestLoader.loadTestsFromTestCase(cls)
-    result = unittest.TextTestRunner(verbosity=2).run(tests)
-    return 0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1
+    # Query config from daemon (pp_rank=0, tp_rank=0)
+    from sglang.srt.utils import MultiprocessingSerializer
+
+    socket_path_0 = _temp_path(tp_size, 0, 0, ".sock")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(10)
+    s.connect(socket_path_0)
+    send_msg(s, {"type": "query_config"})
+    result = recv_msg(s)
+    s.close()
+    daemon_config = result.get("config", {})
+    print(
+        f"\nDaemon (0,0) config: model={daemon_config.get('checkpoint_id')}, "
+        f"arch={daemon_config.get('model_arch')}, "
+        f"tp_size={daemon_config.get('tp_size')}, "
+        f"dtype={daemon_config.get('dtype')}"
+    )
+
+    def fetch_state(config):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(300)
+            conn.connect(socket_path_0)
+            handshake_with_daemon(conn)
+            send_msg(
+                conn,
+                {
+                    "type": "fetch_state",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "config": config,
+                },
+            )
+            return recv_msg(conn)
+
+    tic = time.perf_counter()
+    result = fetch_state(daemon_config)
+    fetch_time = time.perf_counter() - tic
+
+    print(
+        f"\nFetch from daemon (0,0): status={result['status']}, time={fetch_time:.2f}s"
+    )
+
+    if result["status"] == "ok":
+        entries = result["entries"]
+        print(f"Received {len(entries)} IPC handles from daemon (0,0)")
+
+        # Consume every exported handle so the producer can release its IPC references.
+        for index, (name, entry) in enumerate(entries.items()):
+            imported = MultiprocessingSerializer.deserialize(entry["handle"])
+            if index < 5:
+                print(
+                    f"  {name}: shape={tuple(imported.shape)}, "
+                    f"dtype={imported.dtype}, device={imported.device}"
+                )
+            del imported
+
+        print("\nIPC import OK!")
+    else:
+        print(f"ERROR: fetch_state returned {result}")
+        for pp_rank in range(pp_size):
+            for tp_rank in range(tp_size):
+                done = _temp_path(tp_size, pp_rank, tp_rank, ".done")
+                with open(done, "w") as f:
+                    f.write("done\n")
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        sys.exit(1)
+
+    # Test config mismatch
+    mismatch_config = dict(daemon_config)
+    mismatch_config["tp_size"] = daemon_config.get("tp_size", 1) + 1
+    result = fetch_state(mismatch_config)
+    if result["status"] == "mismatch":
+        print("Config mismatch detection: OK")
+    else:
+        print(f"WARNING: Expected mismatch, got {result['status']}")
+
+    # Signal all daemons done
+    for pp_rank in range(pp_size):
+        for tp_rank in range(tp_size):
+            done = _temp_path(tp_size, pp_rank, tp_rank, ".done")
+            with open(done, "w") as f:
+                f.write("done\n")
+    for p in procs:
+        p.join(timeout=15)
+        if p.is_alive():
+            p.terminate()
+
+    # Clean up
+    for pp_rank in range(pp_size):
+        for tp_rank in range(tp_size):
+            for suffix in [".sock", ".ready", ".done"]:
+                path = _temp_path(tp_size, pp_rank, tp_rank, suffix)
+                if os.path.exists(path):
+                    os.unlink(path)
+
+    print("\n=== E2E Test Passed! ===")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

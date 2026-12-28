@@ -413,29 +413,6 @@ def snapshot_support(spec: LoadSpec) -> Optional[str]:
     return None
 
 
-def can_try_local_snapshot(
-    load_config: LoadConfig, model_config: Optional[ModelConfig]
-) -> bool:
-    """Skip local discovery for requests that need the normal checkpoint loader."""
-    from .transport import VMM_FD_BACKEND, resolve_daemon_transport
-
-    if resolve_daemon_transport(load_config.weight_cache_transport) != VMM_FD_BACKEND:
-        return False
-    if load_config.fallback_load_format not in _SNAPSHOT_CHECKPOINT_FORMATS:
-        return False
-    if model_config is None:
-        return True
-    return (
-        current_platform.is_cuda()
-        and str(model_config.dtype) == "torch.bfloat16"
-        and not model_config.is_draft_model
-        and not resolve_cache_quantization(model_config)[0]
-        and not getattr(model_config, "modelopt_quant", None)
-        and not getattr(load_config.modelopt_config, "quant", None)
-        and _QWEN3.rsplit(".", 1)[-1] in (model_config.hf_config.architectures or ())
-    )
-
-
 def vmm_snapshot_support(spec: LoadSpec) -> Optional[str]:
     """Restrict local VMM publications and readers to the verified layout."""
     if not (
@@ -451,6 +428,14 @@ def vmm_snapshot_support(spec: LoadSpec) -> Optional[str]:
     ):
         return "Local VMM snapshots require dense CUDA BF16 Qwen3 with TP only"
     return snapshot_support(spec)
+
+
+def supports_vmm_snapshot(spec: LoadSpec, load_format: str) -> bool:
+    """Keep unaudited raw loaders and model layouts on named-tensor IPC."""
+    return (
+        LoadFormat(load_format) in _SNAPSHOT_CHECKPOINT_FORMATS
+        and vmm_snapshot_support(spec) is None
+    )
 
 
 def require_checkpoint_loader(
