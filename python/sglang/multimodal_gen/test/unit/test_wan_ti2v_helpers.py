@@ -1,16 +1,130 @@
 import unittest
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import maybe_unpad_latents
 from sglang.multimodal_gen.configs.pipeline_configs.wan import Wan2_2_TI2V_5B_Config
+from sglang.multimodal_gen.configs.sample.teacache import TeaCacheParams
+from sglang.multimodal_gen.configs.sample.wan import Wan2_2_TI2V_5B_SamplingParam
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.wan_ti2v import (
     expand_wan_ti2v_timestep,
     prepare_wan_ti2v_latents,
     prepare_wan_ti2v_sp_inputs,
+    prepare_wan_ti2v_teacache,
 )
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+
+class TestWanTI2VTeaCache(unittest.TestCase):
+    def setUp(self):
+        self.server = SimpleNamespace(
+            pipeline_config=Wan2_2_TI2V_5B_Config(),
+            tp_size=1,
+            sp_degree=1,
+            cfg_parallel_degree=1,
+            enable_breakable_cuda_graph=False,
+            enable_torch_compile=False,
+        )
+
+    def prepare(self, quant=None, *, cache_dit=False, sigmas=None, **overrides):
+        options: dict[str, Any] = dict(
+            num_frames=81, num_inference_steps=40, enable_teacache=True
+        )
+        params = Wan2_2_TI2V_5B_SamplingParam(**(options | overrides))
+        batch = Req(sampling_params=params, sigmas=sigmas)
+        model = SimpleNamespace(proj_out=SimpleNamespace(quant_config=quant))
+        prepare_wan_ti2v_teacache(
+            batch=batch,
+            transformer=model,
+            server_args=cast(ServerArgs, self.server),
+            cache_dit=cache_dit,
+        )
+        return batch
+
+    def test_online_weights_share_calibration_but_not_mutable_state(self):
+        from sglang.multimodal_gen.runtime.layers.quantization.mxfp4_npu import (
+            NPUMXFP4Config,
+        )
+        from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
+
+        reference = self.prepare().teacache_params
+        self.assertGreater(reference.teacache_thresh, 0)
+        self.assertEqual(reference.get_skip_step_range(40), (5, 39))
+        for degree in (1, 2):
+            self.server.cfg_parallel_degree = degree
+            for quant in (None, MXFP8Config(), NPUMXFP4Config()):
+                with self.subTest(degree=degree, quant=quant):
+                    batch = self.prepare(quant)
+                    self.assertTrue(batch.enable_teacache)
+                    self.assertEqual(batch.teacache_params, reference)
+                    batch.teacache_params.coefficients.clear()
+                    self.assertTrue(reference.get_coefficients())
+                    self.assertEqual(self.prepare(quant).teacache_params, reference)
+
+    def test_unverified_sources_and_schedules_do_not_inherit_the_fit(self):
+        from sglang.multimodal_gen.runtime.layers.quantization.modelslim import (
+            ModelSlimConfig,
+        )
+        from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
+
+        for options in (
+            {"quant": ModelSlimConfig()},
+            {"quant": MXFP8Config(is_checkpoint_fp8_serialized=True)},
+            {"quant": object()},
+            {"image_path": "frame.png"},
+            {"height": 720},
+            {"num_frames": 121},
+            {"num_inference_steps": 50},
+            {"guidance_scale": 4.0},
+            {"flow_shift": 3.0},
+            {"cfg_gate_step": 0.5},
+            {"sigmas": [1.0, 0.5]},
+            {"enable_teacache": False},
+        ):
+            with self.subTest(options=options):
+                batch = self.prepare(**options)
+                self.assertFalse(batch.enable_teacache)
+                self.assertIsNone(batch.teacache_params)
+
+    def test_server_overrides_disable_automatic_reuse(self):
+        for name, value in (
+            ("tp_size", 2),
+            ("sp_degree", 2),
+            ("cfg_parallel_degree", 4),
+            ("enable_breakable_cuda_graph", True),
+            ("enable_torch_compile", True),
+        ):
+            with self.subTest(name=name), patch.object(self.server, name, value):
+                self.assertFalse(self.prepare().enable_teacache)
+        self.server.pipeline_config.flow_shift = 3.0
+        self.assertFalse(self.prepare().enable_teacache)
+
+    def test_custom_fit_takes_precedence_but_cache_dit_excludes_teacache(self):
+        custom = TeaCacheParams(coefficients=[1.0, 0.0], teacache_thresh=0.2)
+        for steps in (40, 50):
+            batch = self.prepare(num_inference_steps=steps, teacache_params=custom)
+            self.assertIs(batch.teacache_params, custom)
+            self.assertTrue(batch.enable_teacache)
+        with self.assertRaisesRegex(ValueError, "Cache-DiT"):
+            self.prepare(cache_dit=True, teacache_params=custom)
+
+    def test_invalid_explicit_fit_never_falls_back_to_automatic_reuse(self):
+        for coefficients, threshold in (
+            ([], 0.5),
+            ([1.0], 0.0),
+            ([float("nan")], 0.5),
+            ([1.0], float("inf")),
+        ):
+            with self.subTest(coefficients=coefficients, threshold=threshold):
+                params = TeaCacheParams(
+                    coefficients=coefficients, teacache_thresh=threshold
+                )
+                with self.assertRaisesRegex(ValueError, "teacache_params"):
+                    self.prepare(teacache_params=params)
 
 
 class TestWanTI2VHelpers(unittest.TestCase):

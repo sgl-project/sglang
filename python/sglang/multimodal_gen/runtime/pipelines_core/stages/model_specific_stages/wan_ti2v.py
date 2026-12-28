@@ -6,9 +6,11 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     Wan2_2_TI2V_5B_Config,
 )
+from sglang.multimodal_gen.configs.sample.teacache import TeaCacheParams
 from sglang.multimodal_gen.configs.sample.wan import Wan2_2_TI2V_5B_SamplingParam
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import (
@@ -39,7 +41,20 @@ def prepare_wan_ti2v_teacache(
         raise ValueError(
             "Enable only one of TeaCache and Cache-DiT for Wan2.2 TI2V-5B."
         )
-    if params.teacache_params is not None:
+    explicit = params.teacache_params
+    if explicit is not None:
+        if not isinstance(explicit, TeaCacheParams):
+            raise ValueError("teacache_params must be a TeaCacheParams instance.")
+        coefficients = explicit.get_coefficients()
+        if (
+            not coefficients
+            or not all(map(math.isfinite, coefficients))
+            or not math.isfinite(explicit.teacache_thresh)
+            or explicit.teacache_thresh <= 0
+        ):
+            raise ValueError(
+                "teacache_params requires finite coefficients and a positive finite threshold."
+            )
         return
     from sglang.multimodal_gen.runtime.layers.quantization.mxfp4_npu import (
         NPUMXFP4Config,
@@ -56,9 +71,15 @@ def prepare_wan_ti2v_teacache(
     elif isinstance(quant, NPUMXFP4Config):
         precision = "mxfp4_npu"
 
+    gate = params.cfg_gate_step
+    if gate is None:
+        gate = envs.SGLANG_DIFFUSION_CFG_GATE_STEP
     if (
         config.dit_precision == "bf16"
         and config.flow_shift == 5.0
+        and batch.sigmas is None
+        and gate == 1.0
+        and server_args.cfg_parallel_degree in (1, 2)
         and server_args.sp_degree == server_args.tp_size == 1
         and not server_args.enable_breakable_cuda_graph
         and not server_args.enable_torch_compile

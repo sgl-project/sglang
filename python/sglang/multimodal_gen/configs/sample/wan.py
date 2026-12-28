@@ -238,40 +238,15 @@ class Wan2_2_Base_SamplingParams(SamplingParams):
     )
 
 
-# Ascend 950DT, six text prompts per precision. Fit relative time-embedding
-# changes to block-output changes and target 25% reuse within steps [5, 39).
-_TI2V_TEACACHE = {
-    "bf16": (
-        0.07302393,
-        (
-            -3145.2635002706647,
-            1525.0403395050703,
-            -255.8723657728175,
-            18.320554056288056,
-            -0.4068784087856827,
-        ),
-    ),
-    "mxfp8": (
-        0.10334089,
-        (
-            -2411.8119913857804,
-            1135.3636726219931,
-            -182.54765988639105,
-            12.661628269280012,
-            -0.2235960979762273,
-        ),
-    ),
-    "mxfp4_npu": (
-        0.25070293,
-        (
-            2226.7209494700014,
-            -1422.8175032079819,
-            317.94324191313365,
-            -26.903051625379778,
-            1.006147641145811,
-        ),
-    ),
-}
+# Fit on six BF16 text prompts on Ascend 950DT. The online MXFP paths
+# produced identical skip decisions with this fit on the same schedule.
+_TI2V_BF16_COEFFICIENTS = (
+    -3145.2635002706647,
+    1525.0403395050703,
+    -255.8723657728175,
+    18.320554056288056,
+    -0.4068784087856827,
+)
 
 
 @dataclass
@@ -302,14 +277,14 @@ class Wan2_2_TI2V_5B_SamplingParam(Wan2_2_Base_SamplingParams):
             or (self.height, self.width, self.num_frames) != (704, 1280, 81)
             or self.num_inference_steps != 40
             or self.guidance_scale != 5.0
+            or self.flow_shift not in (None, 5.0)
             or self.step_precision is not None
-            or precision not in _TI2V_TEACACHE
+            or precision not in ("bf16", "mxfp8", "mxfp4_npu")
         ):
             return None
-        threshold, coefficients = _TI2V_TEACACHE[precision]
         return TeaCacheParams(
-            coefficients=list(coefficients),
-            teacache_thresh=threshold,
+            coefficients=list(_TI2V_BF16_COEFFICIENTS),
+            teacache_thresh=0.07302393,
             use_ret_steps=False,
             start_skipping=5,
             end_skipping=-1,

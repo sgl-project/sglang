@@ -170,8 +170,9 @@ For text-only generation, add `--enable-teacache` to a 1280×704, 81-frame,
 BF16 DiT precision, TP=SP=1 and serial or two-way CFG. Disable Cache-DiT.
 The default 121-frame, 50-step schedule has no built-in calibration.
 
-SGLang selects separate experimental coefficients for BF16, runtime
-`mxfp8` and runtime `mxfp4_npu` weights. They were fitted on six prompts
-on Ascend 950DT. Only steps 5 through 38 (zero-based) may reuse features.
+BF16 and runtime `mxfp8` and `mxfp4_npu` weights share a BF16 calibration
+fitted on six prompts on Ascend 950DT. Keep the standard noise schedule
+and both CFG branches active throughout. Only steps 5 through 38
+(zero-based) may reuse features.
 Validate quality on your own prompts. Offline checkpoints and image inputs
 need their own calibration. Explicit Python `teacache_params` take precedence.
