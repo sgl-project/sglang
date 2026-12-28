@@ -310,7 +310,7 @@ from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
-    from sglang.srt.mem_cache.kv_pool_setup import PostCaptureKVResize
+    from sglang.srt.mem_cache.post_capture_kv_resize import PostCaptureKVResize
 
 _is_npu = is_npu()
 
