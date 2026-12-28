@@ -29,6 +29,7 @@ from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_forward,
     get_parallel,
     get_platform,
     get_schedule,
@@ -55,8 +56,9 @@ from sglang.srt.speculative.draft_parallel import (
     resolve_draft_parallel_layout,
 )
 from sglang.srt.speculative.draft_worker_common import (
+    alloc_draft_runner_memory_pool,
     build_block_pos_offsets,
-    build_draft_tp_worker,
+    build_draft_model_runner,
     make_draft_block_spec_info,
     make_draft_sampler_capture_hook,
 )
@@ -70,6 +72,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
+    DraftBlockResult,
     make_next_draft_input,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
@@ -100,6 +103,10 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     draft_folds_static_commit,
     target_model_type,
 )
+from sglang.srt.speculative.dspark_components.dspark_vp_shard import (
+    DsparkVpShard,
+    resolve_verify_shards,
+)
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -119,10 +126,11 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import (
     is_cuda,
     is_cuda_alike,
+    is_gfx942_supported,
     is_hip,
     is_npu,
 )
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, empty_device_cache
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -190,6 +198,39 @@ def _validate_dp_deepep_draft(draft_spec: DraftParallelSpec) -> None:
         )
 
 
+def _can_allocate(device: str, num_bytes: int) -> bool:
+    try:
+        probe = torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+    except torch.OutOfMemoryError:
+        return False
+    del probe
+    # The graph pool cannot take blocks the default pool keeps cached.
+    empty_device_cache()
+    return True
+
+
+def _target_graph_pool_scope(
+    *,
+    device: str,
+    capture_decode_cuda_graph: bool,
+    verify_mode: str,
+    draft_model_runner: ModelRunner,
+    target_model_runner: ModelRunner,
+):
+    if (
+        device == "npu"
+        and capture_decode_cuda_graph
+        and envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.get()
+        and verify_mode == "static"
+        # Mid-fold writes into the already captured target's input buffer.
+        and not envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get()
+    ):
+        return get_forward().scoped(
+            npu_dspark_graph_pair=(draft_model_runner, target_model_runner)
+        )
+    return None
+
+
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
@@ -222,7 +263,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         gpu_id: int,
         nccl_port: int,
         target_worker: TpModelWorker,
-        draft_worker_cls: type[TpModelWorker] = TpModelWorker,
     ):
         super().__init__()
 
@@ -232,7 +272,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.model_runner = target_worker.model_runner
         self.page_size = get_schedule().page_size
         self.device = target_worker.device
-        self._draft_worker = None
         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
         self.enable_dp_spec_prefill_coordination = (
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
@@ -322,7 +361,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._target_tp_rank = get_parallel().tp_rank
         load_group = get_pp_stage_load_group()
         with draft_pp_context(), self._draft_context(), quarot_scope:
-            bundle = build_draft_tp_worker(
+            self.draft_model_runner = build_draft_model_runner(
                 server_args=server_args,
                 gpu_id=gpu_id,
                 nccl_port=nccl_port,
@@ -331,13 +370,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 attention_backend_override=(
                     DSV4_DRAFT_ATTENTION_BACKEND if self._draft_is_moe else None
                 ),
-                draft_worker_cls=draft_worker_cls,
-                random_seed=target_worker.random_seed,
                 load_group=load_group,
             )
-        self._draft_worker = bundle.draft_worker
-        self.draft_model_runner = bundle.draft_model_runner
-        self.draft_model = bundle.draft_model
+        self.draft_model = self.draft_model_runner.model
         self._draft_sampler = None
         self._draft_sampler_buffers = None
 
@@ -389,7 +424,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "Initialized DSpark draft runner. attention_backend=%s, model=%s, "
                 "gamma=%s, verify_num_draft_tokens=%s, query_token_num=%s, "
                 "sample_from_anchor=%s, mask_token_id=%s, markov_head=%s",
-                bundle.resolved_attention_backend,
+                self.draft_model_runner.draft_attention_backend,
                 self.draft_model.__class__.__name__,
                 self.gamma,
                 self.verify_num_draft_tokens,
@@ -408,8 +443,19 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         self.num_folded_verify_ids_steps = 0
         self.num_relayed_in_graph_steps = 0
+        draft_window = getattr(self.draft_model, "draft_context_window_size", None)
+        if (
+            draft_window is not None
+            and self.draft_model_runner.draft_attention_backend != "flashinfer"
+        ):
+            raise ValueError(
+                "DSpark draft SWA requires FlashInfer MLA. "
+                "Set --speculative-draft-attention-backend flashinfer."
+            )
         self._draft_block_spec_info = make_draft_block_spec_info(
-            draft_token_num=int(self.query_token_num), device=self.device
+            draft_token_num=int(self.query_token_num),
+            device=self.device,
+            draft_context_window_size=draft_window,
         )
 
         if getattr(self.draft_model, "uses_own_vocab_modules", False):
@@ -485,13 +531,27 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._sim_seed_buf = None
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
+        self._vp_shard = DsparkVpShard.for_head(self.draft_model.lm_head)
+        self._vp_spans_dp = self._vp_shard is not None and self._vp_shard.spans_replicas
+        if self._vp_spans_dp:
+            self._vp_shard.check_draft_config(
+                is_moe=self._draft_is_moe,
+                graphs_allowed=self._decode_graph_allowed,
+                estimator=self._acceptance_estimator,
+                markov_head=markov_head,
+                prefill_coordination=self.enable_dp_spec_prefill_coordination,
+            )
         self._sharded_accept = (
-            is_hip()
+            (is_hip() or self._vp_shard is not None)
             and not self._greedy_draft
             and self._acceptance_estimator is None
             and markov_head is not None
             and markov_head.vocab_shard is not None
         )
+        if self._sharded_accept and self._vp_shard is not None:
+            self._sharded_accept = self._vp_shard.enable_verify(
+                self.model_runner.model, compact=self._verify_planner.is_compact_mode
+            )
         if self._sharded_accept and self._target_tp_rank == 0:
             logger.info("DSpark sampling accept runs on the vocab shards.")
         if self._acceptance_estimator is not None and self._greedy_draft:
@@ -566,6 +626,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if (
             (self._verify_planner.is_compact_mode or static_epilogue_supported)
             and self._decode_graph_allowed
+            and self._vp_shard is None
             and (is_cuda() or _is_npu or (is_cuda_alike() and target_is_dsv41))
         ):
             max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
@@ -779,7 +840,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     ):
         if not self._hosts_draft:
             return
-        self._draft_worker.alloc_memory_pool(
+        alloc_draft_runner_memory_pool(
+            self.draft_model_runner,
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -838,7 +900,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     "Use SGLANG_RAGGED_VERIFY_MODE=static or disable decode graphs."
                 )
         with draft_pp_context(), self._draft_context():
-            self._draft_worker.init_attention_backends()
+            self.draft_model_runner.init_attention_backends()
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
@@ -858,9 +920,53 @@ class DSparkWorkerV2(BaseSpecWorker):
             "update_mamba_state_after_mtp_verify",
         )
 
+    def _fits_below_memory_gate(self, available_mem: float) -> bool:
+        # gfx942: amdgpu_amdkfd_get_available_memory counts buffers rounded up to 2 MB,
+        # so it reads low after thousands of graphs; a real 1 GB allocation decides.
+        tried = is_gfx942_supported()
+        if tried and self._tp_sync.group_all(
+            SpecTpSyncSite.DSPARK_MEM,
+            flag=_can_allocate(device=self.device, num_bytes=1 << 30),
+            group=self._draft_graph_group,
+        ):
+            logger.info(
+                "Capture DSpark draft cuda graph: %.2f GB GPU memory is reported "
+                "available after target backend initialization, and 1 GB could "
+                "be allocated.",
+                available_mem,
+            )
+            return True
+        logger.warning(
+            "Disable DSpark draft cuda graph because only %.2f GB GPU "
+            "memory is available after target backend initialization%s.",
+            available_mem,
+            ", and 1 GB could not be allocated on every rank" if tried else "",
+        )
+        return False
+
+    def target_graph_pool_scope(self):
+        if get_parallel().pp_size != 1:
+            return None
+        return _target_graph_pool_scope(
+            device=self.device,
+            capture_decode_cuda_graph=self._decode_graph_allowed,
+            verify_mode=self._verify_planner.mode_value,
+            draft_model_runner=self.draft_model_runner,
+            target_model_runner=self.model_runner,
+        )
+
     def init_cuda_graphs(self):
         if not self._hosts_draft:
             return
+        # Pool allocation determines the per-rank running limit after worker construction.
+        if self._vp_spans_dp:
+            graph_limit = max(get_exec().graph.cuda_graph_config.decode.bs)
+            running_limit = self.model_runner.max_running_requests
+            if graph_limit < running_limit:
+                raise ValueError(
+                    f"Cross-replica LM-head VP needs a draft graph covering {running_limit} "
+                    f"requests per rank, but the largest graph covers {graph_limit}."
+                )
         capture_decode_cuda_graph = self._decode_graph_allowed
         available_mem = self._tp_sync.available_memory_gb(
             SpecTpSyncSite.DSPARK_MEM,
@@ -868,14 +974,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.gpu_id,
             group=self._draft_graph_group,
         )
-        if is_cuda_alike() and capture_decode_cuda_graph:
-            if available_mem < 1.0:
-                capture_decode_cuda_graph = False
-                logger.warning(
-                    "Disable DSpark draft cuda graph because only %.2f GB GPU "
-                    "memory is available after target backend initialization.",
-                    available_mem,
-                )
+        if is_cuda_alike() and capture_decode_cuda_graph and available_mem < 1.0:
+            capture_decode_cuda_graph = self._fits_below_memory_gate(available_mem)
         with draft_pp_context(), self._draft_context():
             if capture_decode_cuda_graph:
                 # Keep the draft model graph enabled when folded proposal is
@@ -891,7 +991,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                             make_draft_sampler_capture_hook(self._draft_sampler)
                         )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
-            self._draft_worker.init_cuda_graphs(
+            if self._vp_spans_dp and (
+                self._draft_sampler is None or self._draft_sampler.vp_size <= 1
+            ):
+                raise RuntimeError(
+                    "DP-spanning LM-head VP with DSpark requires folded CUDA-graph "
+                    "DsparkDraftSampler (ensure decode CUDA graph capture succeeds)."
+                )
+            self.draft_model_runner.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
 
@@ -1188,6 +1295,94 @@ class DSparkWorkerV2(BaseSpecWorker):
             new_seq_lens=next_draft_input.new_seq_lens,
         )
 
+    def _vp_verify_needs_full_logits(
+        self,
+        *,
+        batch: ScheduleBatch,
+        sampling_info: SamplingBatchInfo,
+        run_compact: bool,
+    ) -> bool:
+        facts = sampling_info.facts
+        return (
+            not self._sharded_accept
+            or batch.sampling_info.facts.edits_logits
+            or facts.edits_logits
+            or facts.seeded
+            or batch.sampling_info.facts.seeded
+            or facts.all_greedy
+            or facts.any_greedy
+            or facts.truncates
+            or self._verify_executor._block_verification
+            or batch.return_logprob
+            or sampling_info.sampling_mask_batch_indices is not None
+            or run_compact
+        )
+
+    def _resolve_vp_verify_logits(
+        self,
+        *,
+        batch: ScheduleBatch,
+        bs: int,
+        sampling_info: SamplingBatchInfo,
+        run_compact: bool,
+        proposal,
+        draft_block: DraftBlockResult,
+        logits_output,
+    ) -> tuple[bool, DraftBlockResult]:
+        if self._vp_shard is None:
+            return False, draft_block
+        vp_group = self._vp_shard.group
+        shard = logits_output.vocab_slice
+        needs_full = self._vp_verify_needs_full_logits(
+            batch=batch, sampling_info=sampling_info, run_compact=run_compact
+        )
+        if not self._vp_spans_dp:
+            if shard is not None and needs_full:
+                logits_output.materialize_logits()
+            return False, draft_block
+
+        has_draft_vp = (
+            draft_block.vp_stacked_bsg > 0 and draft_block.corrected_logits is not None
+        )
+
+        bsg = (
+            logits_output.next_token_logits.shape[0]
+            // (vp_group.world_size * self.verify_num_draft_tokens)
+            if shard is not None
+            else 0
+        )
+        local_can_vp_sharded = (
+            shard is not None
+            and proposal.folded
+            and draft_block.vp_stacked_bsg == bsg
+            and not needs_full
+        )
+        use_vp_sharded, draft_full = resolve_verify_shards(
+            vp_group,
+            logits_output,
+            draft_block.corrected_logits if has_draft_vp else None,
+            bs=bs,
+            slots=self.verify_num_draft_tokens,
+            draft_vocab_size=(
+                self.draft_model.lm_head.org_vocab_size if has_draft_vp else 0
+            ),
+            can_accept=local_can_vp_sharded,
+            need_full_draft=has_draft_vp and not sampling_info.facts.all_greedy,
+            spans_replicas=self._vp_shard.spans_replicas,
+        )
+        if draft_full is not None:
+            draft_block = DraftBlockResult(
+                draft_tokens=draft_block.draft_tokens,
+                corrected_logits=draft_full,
+                greedy_mask=draft_block.greedy_mask,
+                temperatures=draft_block.temperatures,
+                greedy_draft=draft_block.greedy_draft,
+                vocab_shard=None,
+                noise=None,
+                vp_stacked_bsg=0,
+            )
+        return use_vp_sharded, draft_block
+
     def _forward_decode(
         self,
         batch: ScheduleBatch,
@@ -1229,7 +1424,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                         batch, "target", rank, local_only=target_local_only
                     )
                 self._verify_executor.run_idle_participation(
-                    batch=batch, idle_layout=self._idle_verify_ragged_layout(batch)
+                    batch=batch,
+                    idle_layout=self._idle_verify_ragged_layout(batch),
+                    draft_sampler=self._draft_sampler,
+                    markov_head=self.draft_model.markov_head,
+                    noise=self._proposer.noise,
+                    draft_bsg=self._proposer.last_vp_draft_bsg,
+                    greedy_draft=self._greedy_draft,
+                    sharded_accept=self._sharded_accept,
+                    vp_shard=self._vp_shard,
                 )
             return self._decode_idle_result(on_publish=on_publish)
 
@@ -1411,6 +1614,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        use_vp_sharded, draft_block = self._resolve_vp_verify_logits(
+            batch=batch,
+            bs=bs,
+            sampling_info=sampling_info,
+            run_compact=run_compact,
+            proposal=proposal,
+            draft_block=draft_block,
+            logits_output=logits_output,
+        )
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(
@@ -1437,6 +1649,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            target_sharded=logits_output.vocab_slice is not None,
+            vp_stacked_target=use_vp_sharded,
             target_on_shard=target_on_shard,
         )
         accept = verify.commit(accept, logits_output=logits_output)
@@ -1614,6 +1828,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         reason = None
         if not self._sharded_accept:
             reason = "the sampling accept does not run on the vocab shards"
+        elif self._vp_shard is not None:
+            reason = "LM-head vocabulary parallelism manages verify logits"
         elif self._verify_epilogue is not None:
             reason = "the verify epilogue reads the logits inside the verify graph"
         elif self._verify_planner.is_compact_mode:

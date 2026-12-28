@@ -575,7 +575,7 @@ class TestDeclaredParts(CustomTestCase):
                 KVCacheConfigurator, "_unified_pre_alloc_rows", return_value=0
             ),
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.get_req_to_token_row_width",
+                "sglang.srt.mem_cache.kv_cache_configurator.configurator.get_req_to_token_row_width",
                 side_effect=lambda context_len: context_len,
             ),
             patch.object(

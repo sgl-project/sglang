@@ -85,8 +85,8 @@ class _DemandAdder(PrefillAdder):
     preempts_by_demand = True
     memory_budget = SimpleNamespace(has_state_slots=False)
 
-    def __init__(self, *args, **__):
-        self.running_batch = args[3] if len(args) > 3 else None
+    def __init__(self, *, running_batch=None, **__):
+        self.running_batch = running_batch
         self.can_run_list = self.counted_reqs = []
         self.chunked_req_waits = False
         self.preempt_list = []
@@ -138,7 +138,7 @@ def _prepare_preempting_pass(s, adder_class, waiting):
     s.tp_worker = SimpleNamespace(
         model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
     )
-    s.get_prefill_adder_class = lambda: adder_class
+    s._create_prefill_adder = lambda **kwargs: adder_class(**kwargs)
     s.request_retirer = None
     s.page_size = 1
     s.tree_cache = RadixCache.create_simulated()

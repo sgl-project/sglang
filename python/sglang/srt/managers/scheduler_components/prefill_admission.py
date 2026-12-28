@@ -224,8 +224,7 @@ class _Refused(msgspec.Struct, frozen=True):
 def preemptible(running_req: Req) -> bool:
     """Whether preempting the running ``running_req`` frees its row and lets
     it resume, which a victim of a request that outranks it needs."""
-    # A finished request stays in the running batch one more step with its KV
-    # already freed; releasing it again would free it twice.
+    # A finished request's KV is already freed; releasing it again would double free.
     return (
         not running_req.finished()
         and running_req.beam_group is None
@@ -319,11 +318,9 @@ class PrefillAdder:
         self._leaving_decode_tokens: Optional[float] = None
         # Admission leaves the decode projection out, which only adds limits.
         self._skip_decode_projection = False
-        # The request preemption released memory for; admitted even if its host
-        # hit does not load back.
+        # The request preemption released memory for; admitted without a load-back.
         self._preempted_for: Optional[Req] = None
-        # The request whose plans admission approved before `add_one_req`: with
-        # the host hit loaded, and recomputed (None without one).
+        # The request whose plans were approved before `add_one_req` (loaded, recomputed).
         self._planned_for: Optional[Req] = None
         self._approved_plan = None
         self._approved_recompute_plan = None
@@ -1222,19 +1219,6 @@ class PrefillAdder:
         if self.tree_cache.buffer_pipeline is not None:
             self.tree_cache.buffer_pipeline.defer_staged_admission(req, pool)
 
-    @staticmethod
-    def release_request_slot(tree_cache, waiting_queue) -> bool:
-        """reclaim a cache-owned request row when admission has no free row"""
-        return False
-
-    def should_defer(self, req: Req) -> bool:
-        """whether admission must wait before staging cache transfers for this candidate"""
-        return False
-
-    def batch_is_full_after_no_token(self, req: Req) -> bool:
-        """whether running work must finish before another admission attempt"""
-        return bool(self.can_run_list) or not self.running_batch.is_empty()
-
     @capacity_decision
     def add_one_req(
         self,
@@ -1300,9 +1284,7 @@ class PrefillAdder:
 
             if req.needs_host_load_back():
                 load_max_new = min(plan.max_new, admission.max_new_tokens)
-                # Preemption checked that this request fits with its FULL-only
-                # host hit recomputed (`_recomputes_without_load`), so a load
-                # that cannot run recomputes instead of wasting the release.
+                # Preemption checked the recompute fit (`_recomputes_without_load`).
                 recomputes_on_failure = req is self._preempted_for
                 promised_host_hit = req.host_hit_length
                 loaded = None
@@ -1462,7 +1444,6 @@ class PrefillAdder:
             return _Refused(AddReqResult.NO_TOKEN, staged_pool="mamba")
 
         # The temporary pin excludes this prefix from the evictable budget.
-        # Selection itself neither allocates slots nor materializes host hits.
         pin = self._lock_node(req.last_node)
         if held_locks is not None:
             held_locks.enter_context(pin)
@@ -1940,11 +1921,8 @@ class PrefillAdder:
                 req, candidates, counts, plan_args, incremental=False
             )
         elif self._exact_length(req) and self.memory_budget.projects_decodes:
-            # Releasing more can admit less: a decode that stays is credited
-            # with the KV it frees on finishing. The capacity checks without
-            # the decode projection only gain from a release, and the
-            # projection only adds to them: releasing every candidate bounds
-            # the search from above.
+            # Releasing more can admit less (a staying decode is credited its
+            # KV on finishing); releasing every candidate bounds the search.
             found = (
                 self._first_admitting_release(
                     req, candidates, counts, plan_args, incremental=True
