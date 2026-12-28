@@ -182,7 +182,7 @@ impl std::fmt::Debug for DeepSeekTokenizer {
 
 /// Render an SGLang chat request body for DeepSeek-V4 (`v41` false) or V4.1,
 /// with its image sources in placeholder order.
-pub(crate) fn render(
+pub(in crate::render) fn render(
     v41: bool,
     input: ChatInput,
     request: &Value,
@@ -210,10 +210,10 @@ pub(crate) fn render(
         && let Some(content) = last["content"].as_str().map(str::to_owned)
     {
         if !continue_final {
-            validate_message_tools(last, input)?;
+            validate_message_tools(last)?;
             *messages.last_mut().unwrap() = json!({"role": "user", "content": content});
         } else if task.is_some() {
-            validate_message_tools(last, input)?;
+            validate_message_tools(last)?;
             // A task renders its own tail, so the prefix follows it.
             messages.pop();
             task_prefix = Some(content);
@@ -223,10 +223,6 @@ pub(crate) fn render(
         }
     }
 
-    let has_message_tools = messages.iter().any(|m| {
-        matches!(m["role"].as_str(), Some("system" | "developer"))
-            && m["tools"].as_array().is_some_and(|tools| !tools.is_empty())
-    });
     let mut body = Map::new();
     body.insert("messages".into(), messages.into());
     if let Some(response_format) = request.get("response_format").filter(|f| !f.is_null()) {
@@ -235,9 +231,7 @@ pub(crate) fn render(
     if let Some(tools) = handler_tools(request, input)? {
         body.insert("tools".into(), tools.into());
     }
-    if (body.contains_key("tools") || has_message_tools)
-        && let Some(choice) = request.get("tool_choice").filter(|c| !c.is_null())
-    {
+    if let Some(choice) = request.get("tool_choice").filter(|c| !c.is_null()) {
         body.insert("tool_choice".into(), choice.clone());
     }
     pre_normalize(&mut body, thinking, continue_final, input)?;
@@ -495,12 +489,9 @@ fn handler_tools(request: &Value, input: ChatInput) -> Result<Option<Vec<Value>>
     Ok((!filtered.is_empty()).then_some(filtered))
 }
 
-fn validate_message_tools(message: &Value, input: ChatInput) -> Result<(), String> {
+fn validate_message_tools(message: &Value) -> Result<(), String> {
     match message.get("tools") {
-        Some(Value::Array(tools)) => {
-            dump_and_filter_tools(tools, None, false, input)?;
-            Ok(())
-        }
+        Some(Value::Array(tools)) => tools.iter().try_for_each(validate_tool_declaration),
         Some(Value::Null) | None => Ok(()),
         Some(other) => Err(format!("message tools must be an array, got {other}")),
     }
