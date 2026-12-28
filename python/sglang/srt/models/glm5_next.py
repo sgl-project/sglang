@@ -290,6 +290,17 @@ def _warn_kda_fp8_experimental() -> None:
     )
 
 
+def kda_fused_onorm_offered(
+    *, is_decode: bool, num_tokens: int, max_tokens: int
+) -> bool:
+    """Whether a decode step offers the output-norm gate to the fused KDA decode
+    kernel. The fused kernel engages only below a token count, so batch-invariant
+    mode keeps every step on the unfused Triton chain."""
+    return (
+        is_decode and num_tokens < max_tokens and not is_batch_invariant_mode_enabled()
+    )
+
+
 class _KdaFp8Config(Fp8Config):
     def get_quant_method(self, layer: nn.Module, prefix: str) -> Fp8LinearMethod:
         return _KdaFp8LinearMethod(self)
@@ -1050,9 +1061,10 @@ class Glm5NextLinearAttention(nn.Module):
         # Offer the output-norm gate to the fused decode kernel (the same
         # attempt-and-verify handoff as Kimi-K3); an unconsumed stash means the
         # backend ran the unfused chain and o_norm is applied here.
-        fused_onorm = (
-            forward_batch.forward_mode.is_decode()
-            and mixed_qkv.shape[0] < self._kda_fused_decode_max_tokens
+        fused_onorm = kda_fused_onorm_offered(
+            is_decode=forward_batch.forward_mode.is_decode(),
+            num_tokens=mixed_qkv.shape[0],
+            max_tokens=self._kda_fused_decode_max_tokens,
         )
         if fused_onorm:
             self.attn._k3_onorm_gate = g_proj_states

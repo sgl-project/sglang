@@ -407,5 +407,106 @@ class TestDeterministicKdaVerifyDefault(unittest.TestCase):
             )
 
 
+class TestDeterministicKdaPrefillDefault(unittest.TestCase):
+    """An automatic prefill default never leaves Triton in deterministic mode; an
+    explicit choice passes selection and the startup check refuses it."""
+
+    def _select(self, *, deterministic, explicit, is_cuda, platform_backend):
+        from sglang.srt.layers.attention.linear.selection import (
+            LinearAttnFamily,
+            LinearAttnLaunch,
+            LinearAttnModelFacts,
+            LinearAttnPlatformFacts,
+            select_linear_attn_backends,
+        )
+
+        return select_linear_attn_backends(
+            launch=LinearAttnLaunch(
+                backend="triton",
+                decode_backend=None,
+                prefill_backend=explicit,
+                verify_backend=None,
+                deterministic_inference=deterministic,
+                chunked_prefill_size=8192,
+                dynamic_chunking=False,
+                two_batch_overlap=False,
+                full_prefill_cuda_graph=False,
+            ),
+            model=LinearAttnModelFacts(
+                family=LinearAttnFamily.KDA, kda_gate_lower_bound=-5.0
+            ),
+            platform=LinearAttnPlatformFacts(
+                is_cuda=is_cuda,
+                is_npu=False,
+                device_capability=(10, 0) if is_cuda else None,
+                cuda_version="13.0",
+                flashinfer_gdn_prefill_available=lambda: True,
+                kda_prefill_backend=platform_backend,
+            ),
+        ).prefill.value
+
+    def test_unset_backend_stays_on_triton(self):
+        # A platform with FlashKDA (SAIL PLA) and a CUDA device with FlashInfer.
+        for is_cuda, platform_backend, normal in (
+            (False, "flashkda", "flashkda"),
+            (True, None, "flashinfer"),
+        ):
+            with self.subTest(is_cuda=is_cuda, platform_backend=platform_backend):
+                kwargs = dict(
+                    explicit=None, is_cuda=is_cuda, platform_backend=platform_backend
+                )
+                self.assertEqual(self._select(deterministic=False, **kwargs), normal)
+                self.assertEqual(self._select(deterministic=True, **kwargs), "triton")
+
+    def test_explicit_backend_is_kept_and_refused_at_startup(self):
+        from sglang.srt.layers.attention.linear.kda_backend import (
+            check_deterministic_kda,
+        )
+
+        chosen = self._select(
+            deterministic=True,
+            explicit="flashkda",
+            is_cuda=False,
+            platform_backend="flashkda",
+        )
+        self.assertEqual(chosen, "flashkda")
+        with self.assertRaisesRegex(ValueError, "prefill only on the triton"):
+            check_deterministic_kda(
+                state_dtype=torch.float32,
+                backends=_backends(prefill=chosen, decode="triton", verify="triton"),
+                int8_checkpoint=False,
+            )
+
+
+class TestGlm5NextFusedOnormHandoff(unittest.TestCase):
+    def test_batch_invariant_mode_never_offers_the_fused_norm_gate(self):
+        """The fused decode kernel engages only below a token count, so in
+        batch-invariant mode no step offers it the output-norm gate."""
+        from sglang.srt.models import glm5_next
+
+        for invariant in (False, True):
+            with (
+                self.subTest(invariant=invariant),
+                patch.object(
+                    glm5_next,
+                    "is_batch_invariant_mode_enabled",
+                    return_value=invariant,
+                ),
+            ):
+                offered = [
+                    glm5_next.kda_fused_onorm_offered(
+                        is_decode=True, num_tokens=n, max_tokens=64
+                    )
+                    for n in (1, 63, 64, 512)
+                ]
+                expected = [False] * 4 if invariant else [True, True, False, False]
+                self.assertEqual(offered, expected)
+                self.assertFalse(
+                    glm5_next.kda_fused_onorm_offered(
+                        is_decode=False, num_tokens=1, max_tokens=64
+                    )
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
