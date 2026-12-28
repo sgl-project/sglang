@@ -4,7 +4,6 @@ import os
 import tempfile
 import time
 import unittest
-from collections import deque
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -105,7 +104,10 @@ class TestHostSendsOutsideProfiler(CustomTestCase):
         )
         hicache = object.__new__(UnifiedRadixCache)
         hicache.__dict__.update(
-            pp_size=2, pp_rank=0, pp_group=object(), work_rounds=deque([[]])
+            pp_size=2,
+            pp_rank=0,
+            pp_group=object(),
+            pp_sync_send_window=PPSyncSendWindow(rounds=1),
         )
         with (
             patch.object(dist, "isend", side_effect=_isend_opening_a_record_function),
@@ -128,7 +130,11 @@ class TestHostSendsOutsideProfiler(CustomTestCase):
             dist.isend(torch.zeros(1), 1)
         self.assertEqual([e.name for e in profiler.events()].count("isend"), 1)
         self.assertEqual(
-            (len(works), len(flexkv._async_works), len(hicache.work_rounds[-1])),
+            (
+                len(works),
+                len(flexkv._async_works),
+                len(hicache.pp_sync_send_window._outstanding[-1]),
+            ),
             (5, 6, 3),
         )
 

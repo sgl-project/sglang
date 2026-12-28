@@ -131,26 +131,28 @@ class QuickRsAg:
                 f"rs_two_tiles_min must be in [0, 2^32), got {rs_two_tiles_min}"
             )
         self.rs_two_tiles_min = rs_two_tiles_min
+        # Reject layout mismatches collectively before any rank allocates or exports
+        # HIP memory. A local IPC error would otherwise strand peers in the gather.
+        layouts = [None] * self.world_size
+        dist.all_gather_object(layouts, (max_bytes, rs_two_tiles_min), group=group)
+        # max_bytes sets the buffer layout every rank writes into on its peers (flag area, phase offsets): a
+        # difference would write outside a peer's buffer. A rank sending two tiles per flag and one waiting on
+        # every tile's flag would hang.
+        for i, name in enumerate(("max_bytes", "rs_two_tiles_min")):
+            if any(p[i] != layouts[0][i] for p in layouts):
+                raise ValueError(
+                    f"{name} differs across ranks: " + str([p[i] for p in layouts])
+                )
+
         self._ptr = _module().init(
             self.world_size, self.rank, max_bytes, rs_two_tiles_min
         )
         # Host tensors whatever the default device (the server sets it to the GPU).
         handle = torch.empty(_module().handle_bytes(), dtype=torch.uint8, device="cpu")
         _module().get_handle(self._ptr, handle)
-        peers = [None] * self.world_size
-        dist.all_gather_object(
-            peers, (handle, rs_two_tiles_min, max_bytes), group=group
-        )
-        # max_bytes sets the buffer layout every rank writes into on its peers (flag area, phase offsets): a
-        # difference would write outside a peer's buffer. A rank sending two tiles per flag and one waiting on
-        # every tile's flag would hang.
-        for i, name in ((2, "max_bytes"), (1, "rs_two_tiles_min")):
-            if any(p[i] != peers[0][i] for p in peers):
-                self.close()
-                raise ValueError(
-                    f"{name} differs across ranks: " + str([p[i] for p in peers])
-                )
-        _module().open_handles(self._ptr, torch.stack([p[0].cpu() for p in peers]))
+        handles = [None] * self.world_size
+        dist.all_gather_object(handles, handle, group=group)
+        _module().open_handles(self._ptr, torch.stack([h.cpu() for h in handles]))
 
     def reduce_scatter(
         self,
