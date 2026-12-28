@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from torch.utils.weak import WeakTensorKeyDictionary
 
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     SpShard,
     build_shard_plan,
 )
@@ -151,7 +151,7 @@ def swiglu7_interleaved(x: torch.Tensor) -> torch.Tensor:
 def shard_packed_rows(
     *tensors: torch.Tensor,
 ) -> tuple[list[torch.Tensor], object]:
-    from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+    from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
         build_shard_plan,
         shard_like,
     )
@@ -230,7 +230,9 @@ def sharded_cu_seqlens(*, plan, device: torch.device) -> tuple[torch.Tensor, int
 
 
 def gather_packed_rows(local: torch.Tensor, *, plan) -> torch.Tensor:
-    from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import gather_seq
+    from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
+        gather_seq,
+    )
 
     if plan.sp_size <= 1:
         return local
