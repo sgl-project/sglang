@@ -6,10 +6,12 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import base64
 import os
+import socket
 import tempfile
 import time
 import unittest
 from concurrent.futures import Future
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -227,6 +229,17 @@ class TestSupernodeTransport(CustomTestCase):
             finally:
                 service.close()
             self.assertFalse(Path(endpoint).exists())
+
+    def test_control_service_queues_a_burst_of_callers(self):
+        """Callers that arrive while another request is served must wait, not fail."""
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
+            os.chmod(tmp, 0o700)
+            endpoint = str(Path(tmp) / "peer.sock")
+            cleanup.callback(ControlService(endpoint, lambda message: message).close)
+            for _ in range(32):
+                caller = cleanup.enter_context(socket.socket(socket.AF_UNIX))
+                caller.settimeout(1)
+                caller.connect(endpoint)
 
     def test_row_runs_coalesces_adjacent_steps(self):
         runs = list(_row_runs([0, 4, 8, 20, 24], [12, 16, 20, 4, 8], step=4))

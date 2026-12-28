@@ -140,8 +140,15 @@ class _ControlHandler(socketserver.StreamRequestHandler):
                 on_reply_failed(message)
 
 
+class _UnixServer(socketserver.UnixStreamServer):
+    # Requests are served one at a time. A full Unix backlog refuses callers at
+    # once, and the default of 5 is less than one burst of peer lookups.
+    request_queue_size = socket.SOMAXCONN
+
+
 class _TlsTcpServer(socketserver.TCPServer):
     allow_reuse_address = True
+    request_queue_size = socket.SOMAXCONN
 
     def get_request(self):
         conn, address = super().get_request()
@@ -180,7 +187,7 @@ class ControlService:
             try:
                 fcntl.flock(self.socket_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 _replace_stale_socket(self.socket_path)
-                self.server = socketserver.UnixStreamServer(endpoint, _ControlHandler)
+                self.server = _UnixServer(endpoint, _ControlHandler)
                 try:
                     self.socket_path.chmod(0o600)
                 except OSError:
