@@ -88,7 +88,7 @@ sgl-eval run gsm8k \\
   cells: [
     {
       match: { hw: "arc_b", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
-      verified: false,
+      verified: true,
       flags: [
         "--model {{MODEL_NAME}}",
         "--device xpu",
@@ -99,7 +99,7 @@ sgl-eval run gsm8k \\
     },
     {
       match: { hw: "arc_b", variant: "default", quant: "fp8", strategy: "high-throughput", nodes: "single" },
-      verified: false,
+      verified: true,
       flags: [
         "--model {{MODEL_NAME}}",
         "--device xpu",

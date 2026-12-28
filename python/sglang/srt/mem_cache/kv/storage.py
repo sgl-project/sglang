@@ -370,6 +370,7 @@ class KVStorage:
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
         reprefill_tail_tokens: int = 0,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         """Apply checkpoint tracking and retire rows outside the read window.
 
@@ -402,7 +403,15 @@ class KVStorage:
             free_segment=lambda ids, start_pos: self._allocator.free_window_segment(
                 sub_pool, ids, start_pos=start_pos
             ),
+            retain_ranges=retain_ranges,
         )
+
+    def free_window_rows(
+        self, sub_pool: str, ids: torch.Tensor, *, start_pos: int
+    ) -> None:
+        """Give back one window's rows of a request's row positions starting at
+        ``start_pos`` (a retained window the tree did not adopt)."""
+        self._allocator.free_window_segment(sub_pool, ids, start_pos=start_pos)
 
     def release_row(self, holder) -> None:
         """Give back ``holder``'s row; its ids went back before. An active
@@ -498,16 +507,21 @@ class KVStorage:
         """Give back rows `take_units` handed out."""
         self._band(sub_pool).free(ids)
 
-    def free_units(self, sub_pool: str, ids: torch.Tensor) -> None:
+    def free_units(
+        self, sub_pool: str, ids: torch.Tensor, *, rotation_base: Optional[int] = None
+    ) -> None:
         """Give back a sub-pool's rows the tree held, as page-exact segments of
         owner token ids: the owner's rows alone, or a window's rows of those
-        token ids."""
+        token ids. A unified pool has no owner classes and ignores
+        ``rotation_base``."""
         if sub_pool in self._allocator.window_allocators:
             self._allocator.free_window_segment(sub_pool, ids, start_pos=0)
         else:
             self._band(sub_pool).free_segment(ids, start_pos=0)
 
-    def free_token_rows(self, ids: torch.Tensor) -> None:
+    def free_token_rows(
+        self, ids: torch.Tensor, *, rotation_base: Optional[int] = None
+    ) -> None:
         """Give back every sub-pool's rows of these owner token ids."""
         self._allocator.free_segment(ids, start_pos=0)
 
@@ -1177,7 +1191,6 @@ class KVStorage:
             # The table gather is a fresh tensor, and so is a cat: the state
             # band's ledger keeps it without a copy of its own.
             state = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
-        self._allocator.set_latest_forward_done_event(forward_done)
         self._allocator.set_inflight_forward(
             forward_done,
             written_tokens,

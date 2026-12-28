@@ -24,6 +24,7 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
+    LinearBase,
     RowParallelLinear,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -806,6 +807,11 @@ class MiniMaxVLVisionModel(nn.Module):
             prefix=add_prefix("patch_merge_mlp", prefix),
             use_data_parallel=self.use_data_parallel,
         )
+        # Skip AITER: FlyDSL is slow on new image sizes and adds host time per call.
+        # TODO(aiter#9069): remove once ROCm/aiter#9069 is in the aiter pin
+        for module in self.modules():
+            if isinstance(module, LinearBase):
+                module.skip_aiter_gemm = True
         self.dtype = self.vision_model.embeddings.patch_embedding.weight.dtype
         # Required by run_dp_sharded_mrope_vision_model when input is empty.
         self.out_hidden_size = text_hidden_size
