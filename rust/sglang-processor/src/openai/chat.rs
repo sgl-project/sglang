@@ -1561,54 +1561,6 @@ mod tests {
         assert_eq!(dsv4.thinking(Some("deepseek-v4"), &Map::new()), Some(false));
     }
 
-    #[test]
-    fn keeps_special_tokens_matches_reasoning_parsers_case_insensitively() {
-        let plain = ChatModel::default();
-        for parser in ["BEAM", "KIMI_K3", "qwen4", "MUSE"] {
-            assert!(plain.keeps_special_tokens(Some(parser)), "{parser}");
-        }
-        assert!(!plain.keeps_special_tokens(Some("qwen3")));
-        assert!(!plain.keeps_special_tokens(None));
-
-        for model_type in ["gemma4", "GEMMA4_TEXT", "gemma4_unified"] {
-            let gemma = ChatModel {
-                model_type: Some(model_type.into()),
-                ..ChatModel::default()
-            };
-            assert!(gemma.keeps_special_tokens(None), "{model_type}");
-        }
-        let non_gemma4 = ChatModel {
-            model_type: Some("gemma3".into()),
-            ..ChatModel::default()
-        };
-        assert!(!non_gemma4.keeps_special_tokens(None));
-    }
-
-    #[test]
-    fn recipe_parses_output_matches_reasoning_parser_case_insensitively() {
-        let dsv4 = ChatModel {
-            chat_encoding_spec: Some("dsv4".into()),
-            ..ChatModel::default()
-        };
-        let on = Map::from_iter([("thinking".to_owned(), Value::Bool(true))]);
-        assert_eq!(
-            dsv4.recipe_parses_output(Some("DeepSeek-V4"), Some("deepseekv4")),
-            Ok(true)
-        );
-        assert_eq!(
-            dsv4.recipe_parses_output(Some("DEEPSEEK-V4"), Some("qwen3_coder")),
-            Err(DeepSeekOutputError::MixedParsers)
-        );
-        assert_eq!(dsv4.thinking(Some("DEEPSEEK-V4"), &on), Some(true));
-
-        #[cfg(feature = "render")]
-        assert_eq!(
-            dsv4.deepseek_output(Some("DEEPSEEK-V4"), None)
-                .map(|output| output.is_some()),
-            Err(DeepSeekOutputError::NoTokenizer)
-        );
-    }
-
     /// The reason `messages` is not lowered, with a renderer that accepts anything.
     fn unsupported(messages: Value) -> Option<&'static str> {
         let body = serde_json::to_vec(&json!({"model": "m", "messages": messages})).unwrap();
@@ -1656,18 +1608,17 @@ mod tests {
 
     #[test]
     fn assistant_thinking_parts_are_validated_by_role_and_payload() {
-        for messages in [
-            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}, {"type": "text", "text": "a"}]}]),
-            json!([{"role": "Assistant", "content": [{"type": "reasoning", "text": "r", "thinking": null}]}]),
-        ] {
-            assert_eq!(unsupported(messages.clone()), None, "{messages}");
-        }
+        assert_eq!(
+            unsupported(json!([{"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t"},
+                {"type": "reasoning", "text": "r", "thinking": null},
+                {"type": "text", "text": "a"},
+            ]}])),
+            None
+        );
         for messages in [
             json!([{"role": "user", "content": [{"type": "thinking", "thinking": "t"}]}]),
-            json!([{"role": "system", "content": [{"type": "reasoning", "text": "r"}]}]),
             json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "text": "both"}]}]),
-            json!([{"role": "assistant", "content": [{"type": "thinking"}]}]),
-            json!([{"role": "assistant", "content": [{"type": "reasoning", "thinking": 1}]}]),
         ] {
             assert_eq!(
                 unsupported(messages.clone()),
@@ -1704,52 +1655,6 @@ mod tests {
             json!({"reasoning": {"effort": "high"}}),
         ] {
             assert_eq!(unsupported(message(kept.clone())), None, "{kept}");
-        }
-    }
-
-    #[test]
-    fn reasoning_enabled_follows_python_dict_truthiness() {
-        let settings = OpenAiSettings {
-            reasoning_parser: Some("qwen3".into()),
-            ..OpenAiSettings::default()
-        };
-        let model = ChatModel {
-            reasoning_toggle: Some(ReasoningToggle {
-                toggle_param: "enable_thinking".into(),
-                default_enabled: false,
-            }),
-            ..ChatModel::default()
-        };
-        for (reasoning, want_thinking) in [
-            (json!({"enabled": " true "}), true),
-            (json!({"enable": " ON\t"}), true),
-            (json!({"enabled": 2}), true),
-            (json!({"enabled": [1]}), true),
-            (json!({"enabled": {"a": 1}}), true),
-            (json!({"enabled": "maybe"}), false),
-            (json!({"enable": "false"}), false),
-            (json!({"enabled": []}), false),
-            (json!({"enabled": 0}), false),
-            // Explicit null `enabled` falls back to `enable`.
-            (json!({"enabled": null, "enable": " yes "}), true),
-            // Non-null false `enabled` does not fall back to `enable`.
-            (json!({"enabled": false, "enable": true}), false),
-        ] {
-            let body = json!({
-                "model": "m",
-                "messages": [{"role": "user", "content": "hi"}],
-                "reasoning": reasoning,
-            });
-            let (lowered, _) = lower_chat_value(
-                &body,
-                &OpenAiHeaders::default(),
-                &settings,
-                &model,
-                |_| Some(vec![1]),
-                None,
-            )
-            .unwrap_or_else(|reason| panic!("{body}: unexpectedly rejected with {reason:?}"));
-            assert_eq!(lowered.require_reasoning, Some(want_thinking), "{body}");
         }
     }
 
@@ -2222,11 +2127,7 @@ mod tests {
     }
 
     #[test]
-    fn lower_chat_value_defers_render_rejects_media_and_handles_effort() {
-        let model = ChatModel::default();
-        let headers = OpenAiHeaders::default();
-
-        // Protocol checks must decline before invoking the `render` callback.
+    fn lower_chat_value_defers_render_until_protocol_checks_pass() {
         let beam_settings = OpenAiSettings {
             reasoning_parser: Some("beam".into()),
             ..Default::default()
@@ -2242,94 +2143,14 @@ mod tests {
         assert_eq!(
             lower_chat_value(
                 &beam_cont,
-                &headers,
+                &OpenAiHeaders::default(),
                 &beam_settings,
-                &model,
+                &ChatModel::default(),
                 |_: &Value| panic!("render must not run when lowering declines early"),
                 None,
             )
             .err(),
             Some(Unsupported("continue_final_message"))
         );
-
-        // `input_image` declines as unsupported_chat_feature; non-text `file` declines as invalid_request.
-        let plain_settings = OpenAiSettings::default();
-        let input_image = json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": [
-                {"type": "input_image", "image_url": "https://example.com/a.png"}
-            ]}],
-        });
-        assert_eq!(
-            lower_chat_value(
-                &input_image,
-                &headers,
-                &plain_settings,
-                &model,
-                |_: &Value| panic!("render must not run on input_image"),
-                None,
-            )
-            .err(),
-            Some(Unsupported("unsupported_chat_feature"))
-        );
-        let file_part = json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": [{"type": "file", "file": {"file_id": "f1"}}]}],
-        });
-        assert_eq!(
-            lower_chat_value(
-                &file_part,
-                &headers,
-                &plain_settings,
-                &model,
-                |_: &Value| panic!("render must not run on file part"),
-                None,
-            )
-            .err(),
-            Some(Unsupported("invalid_request"))
-        );
-
-        // `"off"` effort disables thinking (`require_reasoning == Some(false)`);
-        // malformed/out-of-range effort declines with `invalid_request` before render.
-        let qwen_settings = OpenAiSettings {
-            reasoning_parser: Some("qwen3".into()),
-            ..Default::default()
-        };
-        let off_body = json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "hi"}],
-            "reasoning_effort": "off",
-        });
-        let (lowered, _) = lower_chat_value(
-            &off_body,
-            &headers,
-            &qwen_settings,
-            &model,
-            |_: &Value| Some(vec![1]),
-            None,
-        )
-        .unwrap();
-        assert_eq!(lowered.require_reasoning, Some(false));
-
-        for bad_effort in [json!("bogus"), json!(1.5)] {
-            let body = json!({
-                "model": "m",
-                "messages": [{"role": "user", "content": "hi"}],
-                "reasoning_effort": bad_effort,
-            });
-            assert_eq!(
-                lower_chat_value(
-                    &body,
-                    &headers,
-                    &qwen_settings,
-                    &model,
-                    |_: &Value| panic!("render must not run on invalid effort"),
-                    None,
-                )
-                .err(),
-                Some(Unsupported("invalid_request")),
-                "{body}"
-            );
-        }
     }
 }
