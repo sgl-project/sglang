@@ -105,12 +105,12 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
     TopkTransformMethod,
 )
-from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
-    DSAPagedMQALogitsBackend,
-)
 from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
     KPoolWritePlan,
+)
+from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
+    DSAPagedMQALogitsBackend,
 )
 from sglang.srt.layers.attention.dsa.prims_ts import (
     PrimsTSSparseMLA,
@@ -1647,7 +1647,10 @@ class DeepseekSparseAttnBackend(
                 metadata.cache_seqlens_int32,
                 out=metadata.paged_mqa_schedule_metadata,
             )
-            if metadata.paged_mqa_schedule_metadata is None and new_schedule is not None:
+            if (
+                metadata.paged_mqa_schedule_metadata is None
+                and new_schedule is not None
+            ):
                 object.__setattr__(
                     metadata, "paged_mqa_schedule_metadata", new_schedule
                 )
