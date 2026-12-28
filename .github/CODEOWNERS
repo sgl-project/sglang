@@ -120,27 +120,39 @@
 /docs/docs/advanced_features/paged_experts.mdx @N3mezis @BBuf
 /python/sglang/srt/layers/cp/ @Fridge003 @Shunkangz
 /python/sglang/srt/mem_cache/page_interleave.py @Shunkangz
-/python/sglang/srt/models/nemotron* @nvpohanh
-/python/sglang/srt/models/nano_nemotron_vl.py @nvpohanh
-/python/sglang/srt/models/jet_nemotron.py @nvpohanh
-/python/sglang/srt/models/jet_vlm.py @nvpohanh
-/python/sglang/srt/models/radio.py @nvpohanh
-/python/sglang/srt/models/parakeet.py @nvpohanh
-/python/sglang/srt/configs/nemotron* @nvpohanh
-/python/sglang/srt/configs/nano_nemotron_vl.py @nvpohanh
-/python/sglang/srt/configs/jet_nemotron.py @nvpohanh
-/python/sglang/srt/configs/jet_vlm.py @nvpohanh
-/python/sglang/srt/configs/radio.py @nvpohanh
-/python/sglang/srt/configs/parakeet.py @nvpohanh
-/python/sglang/srt/arg_groups/model_overrides/nemotron* @nvpohanh
-/python/sglang/srt/arg_groups/nemotron_shortcut_hook.py @nvpohanh
-/python/sglang/cli/_commands/nvidia--NVIDIA-Nemotron-* @nvpohanh
-/test/registered/unit/**/*nemotron* @nvpohanh
-/test/registered/unit/models/test_radio.py @nvpohanh
-/test/registered/e2e/**/*nemotron* @nvpohanh
-/test/registered/vlm/*nemotron* @nvpohanh
-/test/registered/dllm/*nemotron* @nvpohanh
-/test/registered/attention/**/*nemotron* @nvpohanh
-/test/registered/kernels/**/*nemotron* @nvpohanh
-/test/registered/xpu/**/*nemotron* @nvpohanh
-/test/manual/models/*nemotron* @nvpohanh
+/python/sglang/srt/models/nemotron* @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/models/nano_nemotron_vl.py @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/models/jet_nemotron.py @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/models/jet_vlm.py @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/models/radio.py @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/models/parakeet.py @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/configs/nemotron* @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/configs/nano_nemotron_vl.py @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/configs/jet_nemotron.py @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/configs/jet_vlm.py @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/configs/radio.py @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/configs/parakeet.py @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/arg_groups/model_overrides/nemotron* @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/arg_groups/nemotron_shortcut_hook.py @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/cli/_commands/nvidia--NVIDIA-Nemotron-* @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/multimodal/processors/*nemotron* @mickqian @JustinTong0323 @yhyang201 @yuan-luo @HaiShaw @yctseng0211 @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/parser/nemotron* @JustinTong0323 @Jiminator @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/entrypoints/systemone/nemotron* @ispobock @CatherineSue @slin1237 @merrymercy @JustinTong0323 @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/layers/attention/nemotron* @merrymercy @Fridge003 @ispobock @Qiaolin-Yu @hebiao064 @HaiShaw @1am9trash @kkHuang-amd @zijiecode @RolaoDenthu @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/srt/dllm/algorithm/nemotron* @ClawSeven @btw616 @rwang5203 @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/kernels/ops/moe/shortcut.py @DarkSharpness @HaiShaw @BBuf @celve @HydraQYH @yuan-luo @1am9trash @kkHuang-amd @zijiecode @rystewart-nvidia @elvischenv @NVShreyas
+/python/sglang/kernels/ops/sampling/nemotron* @DarkSharpness @HaiShaw @BBuf @celve @HydraQYH @yuan-luo @1am9trash @kkHuang-amd @zijiecode @rystewart-nvidia @elvischenv @NVShreyas
+/docs/cookbook/autoregressive/NVIDIA/Nemotron* @wisclmy0611 @zijiexia @Richardczl98 @JustinTong0323 @HaiShaw @sogalin @1am9trash @kkHuang-amd @rystewart-nvidia @elvischenv @NVShreyas
+/docs/src/snippets/configs/nvidia/nemotron* @wisclmy0611 @zijiexia @Richardczl98 @JustinTong0323 @HaiShaw @sogalin @1am9trash @kkHuang-amd @rystewart-nvidia @elvischenv @NVShreyas
+/test/registered/unit/**/*nemotron* @rystewart-nvidia @elvischenv @NVShreyas
+/test/registered/unit/models/test_radio.py @rystewart-nvidia @elvischenv @NVShreyas
+/test/registered/e2e/**/*nemotron* @rystewart-nvidia @elvischenv @NVShreyas
+/test/registered/vlm/*nemotron* @rystewart-nvidia @elvischenv @NVShreyas
+/test/registered/dllm/*nemotron* @rystewart-nvidia @elvischenv @NVShreyas
+/test/registered/attention/**/*nemotron* @rystewart-nvidia @elvischenv @NVShreyas
+/test/registered/kernels/**/*nemotron* @rystewart-nvidia @elvischenv @NVShreyas
+/test/registered/xpu/**/*nemotron* @rystewart-nvidia @elvischenv @NVShreyas
+/test/registered/npu/**/*nemotron* @ping1jing2 @ssshinigami @e-martirosian @rystewart-nvidia @elvischenv @NVShreyas
+/test/registered/prefill_only/*nemotron* @sundar24295s @fortunecookiee @rystewart-nvidia @elvischenv @NVShreyas
+/test/manual/models/*nemotron* @rystewart-nvidia @elvischenv @NVShreyas
+/test/manual/prefill_only/*nemotron* @sundar24295s @fortunecookiee @rystewart-nvidia @elvischenv @NVShreyas
