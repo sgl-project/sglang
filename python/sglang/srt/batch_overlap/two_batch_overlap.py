@@ -824,7 +824,6 @@ class TboForwardBatchPreparer:
             "capture_hidden_mode",
             "defer_logits_to_eager",  # forward-level flag, inherited by both child batches
             "full_prefill_cuda_graph_capture",  # forward-level flag, inherited by both child batches
-            "input_ids_from_graph",
             "orig_seq_lens",  # only used by qwen-1m, thus not care
             "return_pooled_hidden_states",
             "reuse_dsa_topk_indices",  # forward-level flag, inherited by both child batches
@@ -897,6 +896,10 @@ class TboForwardBatchPreparer:
                 temperature=None,
                 top_p=None,
                 mm_inputs=None,
+                # The parent embeds the full batch before splitting hidden states.
+                input_embeds=None,
+                replace_embeds=None,
+                replace_positions=None,
                 top_logprobs_nums=None,
                 input_candidate_selectors=None,
                 token_ids_logprobs=None,

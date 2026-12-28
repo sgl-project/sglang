@@ -126,18 +126,13 @@ class TestReleaseAllCudaGraphs(CustomTestCase):
     def test_target_and_spec_graphs_are_released_in_one_pass(self):
         """The target's runners and the spec worker's go through one release, so
         a runner both hold (an adaptive state's active verify graph) is freed
-        once. A model runner that never captured lists None for both."""
+        once, and None entries are passed through unchanged."""
         tp_worker = MagicMock(
             spec=TpModelWorker,
-            model_runner_list=[
-                SimpleNamespace(
-                    prefill_cuda_graph_runner="target prefill",
-                    decode_cuda_graph_runner="target decode",
-                ),
-                SimpleNamespace(
-                    prefill_cuda_graph_runner=None, decode_cuda_graph_runner=None
-                ),
-            ],
+            model_runner=SimpleNamespace(
+                prefill_cuda_graph_runner="target prefill",
+                decode_cuda_graph_runner="target decode",
+            ),
         )
         tp_worker.cuda_graph_runners = MethodType(
             TpModelWorker.cuda_graph_runners, tp_worker
@@ -146,7 +141,7 @@ class TestReleaseAllCudaGraphs(CustomTestCase):
         scheduler = SimpleNamespace(
             tp_worker=tp_worker,
             draft_worker=SimpleNamespace(
-                cuda_graph_runners=lambda: ["target decode", "draft decode"]
+                cuda_graph_runners=lambda: ["target decode", None, "draft decode"]
             ),
         )
         released = []
@@ -164,9 +159,8 @@ class TestReleaseAllCudaGraphs(CustomTestCase):
                 [
                     "target prefill",
                     "target decode",
-                    None,
-                    None,
                     "target decode",
+                    None,
                     "draft decode",
                 ]
             ],

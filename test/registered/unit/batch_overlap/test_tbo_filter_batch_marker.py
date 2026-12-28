@@ -75,6 +75,21 @@ class TestTboFilterBatchMarker(CustomTestCase):
         self.assertEqual(second.extend_is_final_cpu, [True, False])
         self.assertEqual(parent.extend_is_final_cpu, [False, False, True, False])
 
+    def test_embedding_overrides_stay_on_parent(self):
+        """The parent applies embedding overrides before the first split layer."""
+        parent = _make_target_verify_batch(4)
+        parent.forward_mode = ForwardMode.EXTEND
+        parent.extend_num_tokens = 4
+        parent.input_embeds = torch.arange(8).reshape(4, 2)
+        parent.replace_positions = torch.tensor([3])
+        parent.replace_embeds = torch.tensor([[9, 10]])
+
+        child = _filter(parent, lo=2, hi=4)
+        self.assertIsNone(child.input_embeds)
+        self.assertIsNone(child.replace_positions)
+        self.assertIsNone(child.replace_embeds)
+        self.assertEqual(parent.replace_positions.tolist(), [3])
+
     def test_filter_batch_counts_extend_start_loc_from_the_child(self):
         # Attention indexes a child's rows with these offsets.
         parent = _make_target_verify_batch(4)

@@ -4,7 +4,9 @@ import torch
 
 from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+from sglang.srt.layers.moe import MoeA2ABackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_flags
 from sglang.srt.utils import get_device_sm
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
@@ -202,7 +204,10 @@ class TestTboAttnDenseAttentionBackendCorrectness(CustomTestCase):
         wrapper.primary = primary_mock
         wrapper.children = child_mocks
 
-        wrapper.init_forward_metadata_out_graph(fb_view, in_capture=False)
+        with get_flags().moe.override(
+            tbo_enabled=True, a2a_backend=MoeA2ABackend.DEEPEP
+        ):
+            wrapper.init_forward_metadata_out_graph(fb_view, in_capture=False)
 
         primary_mock.init_forward_metadata_out_graph.assert_called_once()
         for child_mock in child_mocks:
