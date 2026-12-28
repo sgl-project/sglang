@@ -515,10 +515,11 @@ class Step3VLImageProcessor(SGLangBaseProcessor):
         *args,
         **kwargs,
     ):
+        if request_obj.video_data:
+            raise ValueError("Step3VLImageProcessor does not support video inputs.")
         base_output = await self.load_mm_data(
             prompt=input_text,
             image_data=image_data,
-            video_data=request_obj.video_data,
             multimodal_tokens=self.mm_tokens,
         )
 
