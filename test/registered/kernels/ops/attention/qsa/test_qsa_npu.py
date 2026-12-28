@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend_module
-from sglang.srt.layers.attention.qsa import kernel, mqa, qsa_indexer
+from sglang.srt.layers.attention.qsa import kernel, mqa, tp_shard
 from sglang.srt.layers.attention.qsa.metadata import (
     QSAIndexerMetadata,
     build_qsa_row_ranges,
@@ -142,7 +142,7 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
         assert (sent[:, -3:] == -1).all().item()
         return full_blocks[4096:7168]
 
-    monkeypatch.setattr(qsa_indexer, "qsa_all_to_all", exchange)
+    monkeypatch.setattr(tp_shard, "qsa_all_to_all", exchange)
     actual = QSAIndexer.forward_npu(
         indexer,
         q,
@@ -419,6 +419,7 @@ def _block_backend(width=4):
                 head_dim=256,
                 get_num_attention_heads=lambda tp: 3,
                 get_num_kv_heads=lambda tp: 1,
+                get_total_num_kv_heads=lambda: 1,
             ),
         )
     )
@@ -503,6 +504,7 @@ def test_qwen38_block_prefill(block_backend):
     batch = SimpleNamespace(
         forward_mode=ForwardMode.EXTEND,
         _original_forward_mode=None,
+        attn_cp_metadata=None,
         batch_size=3,
         input_ids=torch.zeros_like(positions, device="npu"),
         req_pool_indices=torch.arange(1, 4, device="npu", dtype=torch.int32),
@@ -683,6 +685,135 @@ def test_qwen38_draft_blocks_follow_request_ids():
     # Looking up an earlier step must still start from the original selection.
     original = cache.lookup(requests, requests.new_tensor([6, 4098]), 3)
     torch.testing.assert_close(original.sort(1).values, blocks.sort(1).values)
+
+
+@pytest.mark.parametrize("parts", (2, 8))
+def test_prefill_indexer_shard_keeps_query_endpoints(parts, monkeypatch):
+    from itertools import accumulate
+
+    from sglang.srt.hardware_backend.npu.attention import qsa
+    from sglang.srt.layers.attention.qsa.config import QSAProfile
+
+    # The first shard starts below top-k. The last row of the long request and
+    # the first of the next request can land on the same rank.
+    sizes = [1025, 0, 7, 11]
+    prefixes = [2049, 0, 2, 4095]
+    lengths = [prefix + size for prefix, size in zip(prefixes, sizes)]
+    ends = list(accumulate(sizes, initial=0))
+    visible = torch.tensor(
+        [p + row + 1 for p, size in zip(prefixes, sizes) for row in range(size)],
+        dtype=torch.int32,
+        device="npu",
+    )
+    pages_per_request = (max(lengths) + 127) // 128
+    pages = torch.arange(
+        len(sizes) * pages_per_request, dtype=torch.int32, device="npu"
+    ).view(len(sizes), -1)
+    cache = _index_keys(pages.numel() * 32).view(-1, 32, 1, 128)
+    q = torch.ones(ends[-1], 4, 128, dtype=torch.bfloat16, device="npu")
+    profile = QSAProfile(
+        n_heads=4, kv_heads=1, head_dim=128, budget=2048, compress_ratio=4
+    )
+    metadata = SimpleNamespace(
+        prefill_sequence_lengths_cpu=lengths,
+        sequence_lengths=visible.new_tensor(lengths),
+    )
+    pool = SimpleNamespace(
+        get_qsa_compressed_k_buffer=lambda _: cache,
+        qsa_compressed_page_size=32,
+        qsa_index_kv_heads=1,
+        qsa_index_head_dim=128,
+    )
+
+    def prepare(layout=None):
+        plan = qsa.NPUQSAIndexerMetadata(False, ForwardMode.EXTEND, None)
+        plan.prepare_prefill(
+            metadata, sizes, ends, pages, visible, profile, layout=layout
+        )
+        return plan
+
+    gathered = []
+    for rank in range(parts):
+        layout = QSAPrefillTPLayout.build(ends[-1], parts, rank, num_kv_groups=2)
+        plan = prepare(layout)
+        assert plan.prefill_layout == layout
+        local_q = q[layout.indexer_slice]
+        blocks = (
+            plan.short_blocks
+            if plan.indexer is None
+            else qsa._lightning_indexer(local_q, cache, plan.indexer)
+        )
+        gathered.append(
+            torch.nn.functional.pad(
+                blocks, (0, 0, 0, layout.rows_per_rank - blocks.size(0)), value=-1
+            )
+        )
+
+    def exchange(blocks, splits):
+        assert splits == layout.peer_splits
+        torch.testing.assert_close(blocks.sort(1).values, gathered[-1].sort(1).values)
+        return torch.cat([shard for shard, size in zip(gathered, splits) if size])
+
+    monkeypatch.setattr(tp_shard, "qsa_all_to_all", exchange)
+    actual = qsa.select_blocks(local_q, pool, 0, plan)
+    expected = qsa.select_blocks(q, pool, 0, prepare())[layout.attention_slice]
+    assert torch.equal(actual.sort(1).values, expected.sort(1).values)
+
+
+def test_block_attention_tp_restores_sender_heads_and_padding():
+    from itertools import accumulate
+
+    from sglang.srt.hardware_backend.npu.attention.qsa import (
+        NPUQSAAttentionMetadata,
+        forward_npu_qsa_block_path,
+    )
+    from sglang.srt.layers.attention.qsa.config import QSAProfile
+
+    # Rank 1 gets rows 4..6 plus one padding row from each of two Q-head owners.
+    layout = QSAPrefillTPLayout.build(7, tp_size=4, rank=1, num_kv_groups=2)
+    sizes, lengths = [5, 2], [80, 24578]  # FIA then GBSA
+    visible = torch.tensor([76, 77, 78, 79, 80, 24577, 24578], device="npu")
+    pages = torch.arange(386, device="npu", dtype=torch.int32).reshape(2, 193)
+    ranks = torch.arange(512, device="npu", dtype=torch.int32)
+    blocks = torch.where(ranks < (visible // 4)[:, None], ranks, -1)
+    torch.manual_seed(42)
+    k, v = [
+        torch.randn(386, 128, 1, 256, device="npu", dtype=torch.bfloat16)
+        for _ in range(2)
+    ]
+    q = torch.randn(2, 7, 3, 256, device="npu", dtype=torch.bfloat16)
+
+    metadata = SimpleNamespace(
+        prefill_sequence_lengths_cpu=lengths,
+        sequence_lengths=pages.new_tensor(lengths),
+    )
+    profile = QSAProfile(
+        n_heads=4, kv_heads=1, head_dim=128, budget=2048, compress_ratio=4
+    )
+    ends = list(accumulate(sizes, initial=0))
+
+    def make_plan(tp_layout):
+        plan = NPUQSAAttentionMetadata(128, visible.int())
+        plan.prepare_prefill(
+            metadata, sizes, ends, pages, (3, 1, 256), profile, layout=tp_layout
+        )
+        return plan
+
+    full = make_plan(None)
+    rows = layout.attention_slice
+    expected = torch.stack(
+        [
+            forward_npu_qsa_block_path(peer, k, v, blocks, 256**-0.5, full)[rows]
+            for peer in q
+        ]
+    )
+    packed = torch.nn.functional.pad(q[:, rows], (0, 0, 0, 0, 0, 1)).flatten(0, 1)
+    actual = forward_npu_qsa_block_path(
+        packed, k, v, blocks[rows], 256**-0.5, make_plan(layout)
+    )
+    actual = actual.view(2, 4, 3, 256)
+    torch.testing.assert_close(actual[:, :3], expected, atol=0.005, rtol=0.02)
+    assert not actual[:, 3].count_nonzero().item()
 
 
 if __name__ == "__main__":

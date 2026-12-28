@@ -1034,8 +1034,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         if (
             _is_npu
             and self.qsa_profile is not None
-            # The FIA/GBSA block plan uses full-request query rows and page tables.
-            and not self.use_npu_qsa_block_path
             and forward_batch.forward_mode.is_context_parallel_extend()
             and forward_batch.attn_cp_metadata is None
             and not self.runner.is_draft_worker
@@ -1109,7 +1107,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         npu_qsa, npu_attention = build_indexer_and_attention_metadata(
             self, indexer_metadata, batch, mode, spec_info
         )
-        return msgspec.structs.replace(indexer_metadata, npu_qsa=npu_qsa), npu_attention
+        return (
+            msgspec.structs.replace(
+                indexer_metadata,
+                npu_qsa=npu_qsa,
+                prefill_tp_layout=npu_qsa.prefill_layout,
+            ),
+            npu_attention,
+        )
 
     def init_forward_metadata(self, forward_batch):
         if self._cp_kv_pending is not None:
@@ -1951,9 +1956,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         layout = None
         if self.qsa_profile is not None and metadata is not None:
             layout = metadata.indexer_metadata.prefill_tp_layout
-            if layout is not None and layout.num_kv_groups >= len(
-                layout.attention_splits
-            ):
+            plan = metadata.npu_attention
+            if plan is not None and self._uses_block_indices(topk_indices):
+                layout = plan.prefill_layout
+            if layout is not None and layout.ranks_per_kv_group == 1:
                 layout = None
         num_valid_rows = (
             metadata.token_to_batch_idx.numel()
@@ -1977,61 +1983,52 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
         if _is_npu or not q.is_cuda:
             metadata = self._resolve_metadata(forward_batch)
-            if _is_npu and self._uses_block_indices(topk_indices):
-                npu_attention = metadata.npu_attention
-                if npu_attention is not None:
-                    from sglang.srt.hardware_backend.npu.attention.qsa import (
-                        forward_npu_qsa_block_path,
-                    )
-
-                    # [NPU QSA block path] Pass block IDs to the FIA/GBSA prefill plan.
-                    cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
-                    output = forward_npu_qsa_block_path(
-                        q,
-                        cache.key(),
-                        cache.value(),
-                        topk_indices,
-                        layer.scaling,
-                        npu_attention,
-                    )
-                    return self._pad_extend_output(output, num_output_rows)
-                # Unlike decode, ordinary prefill has no defer_expansion option.
-                # Expanding here lets prefill accept either block IDs
-                # or token IDs from the indexer.
-                topk_indices = expand_qsa_block_indices(
-                    topk_indices,
-                    forward_batch.positions.flatten()[:num_valid_rows],
-                    metadata.indexer_metadata.get_seqlens_expanded(),
-                    self.compress_ratio,
-                    self.qsa_profile.budget,
-                )
             if layout is not None:
                 padded_rows = sum(layout.attention_splits)
                 if num_valid_rows != padded_rows:
                     q = F.pad(q, (0, 0, 0, 0, 0, padded_rows - num_valid_rows))
                 q = qsa_all_to_all(q.contiguous(), layout.attention_splits)
 
-            slots = self._logical_to_physical(
-                topk_indices,
-                metadata,
-                layout.attention_slice if layout is not None else None,
-            )
-            if layout is not None:
-                local_rows = layout.num_kv_groups * layout.rows_per_rank
-                if slots.shape[0] != local_rows:
-                    padded = slots.new_full((local_rows, slots.shape[1]), -1)
-                    padded[: slots.shape[0]].copy_(slots)
-                    slots = padded
-                # Preserve the per-rank head shape for each SFA invocation.
-                q = q.view(-1, local_rows, *q.shape[1:])
+            kv = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+            use_blocks = _is_npu and self._uses_block_indices(topk_indices)
+            plan = metadata.npu_attention if use_blocks else None
+            if plan is not None:
+                # [NPU QSA block path] FIA/GBSA consume the exchanged block IDs directly.
+                from sglang.srt.hardware_backend.npu.attention.qsa import (
+                    forward_npu_qsa_block_path,
+                )
 
-            pool = self.token_to_kv_pool
-            if _is_npu:
-                attention = _npu_sparse_attention
+                output = forward_npu_qsa_block_path(
+                    q, kv.key(), kv.value(), topk_indices, layer.scaling, plan
+                )
             else:
-                attention = qsa_sparse_attention
-            kv = pool.layer_router.read(layer.layer_id)
-            output = attention(q, kv.key(), kv.value(), slots, layer.scaling)
+                if use_blocks:
+                    # Unlike decode, ordinary prefill has no defer_expansion option.
+                    # Expanding here lets prefill accept either block IDs
+                    # or token IDs from the indexer.
+                    topk_indices = expand_qsa_block_indices(
+                        topk_indices,
+                        forward_batch.positions.flatten()[:num_valid_rows],
+                        metadata.indexer_metadata.get_seqlens_expanded(),
+                        self.compress_ratio,
+                        self.qsa_profile.budget,
+                    )
+                slots = self._logical_to_physical(
+                    topk_indices,
+                    metadata,
+                    layout.attention_slice if layout is not None else None,
+                )
+                if layout is not None:
+                    local_rows = layout.num_kv_groups * layout.rows_per_rank
+                    if slots.shape[0] != local_rows:
+                        padded = slots.new_full((local_rows, slots.shape[1]), -1)
+                        padded[: slots.shape[0]].copy_(slots)
+                        slots = padded
+                    # Preserve the per-rank head shape for each SFA invocation.
+                    q = q.view(-1, local_rows, *q.shape[1:])
+
+                attention = _npu_sparse_attention if _is_npu else qsa_sparse_attention
+                output = attention(q, kv.key(), kv.value(), slots, layer.scaling)
             if layout is not None:
                 output = qsa_all_to_all(output, layout.attention_splits)[
                     :num_valid_rows
