@@ -12,7 +12,6 @@ import torch
 from safetensors import safe_open
 from torch import nn
 
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -80,18 +79,18 @@ def resolve_qwen_tp_size(
     return 1
 
 
-def is_qwen_tp_enabled(group) -> bool:
+def is_qwen_tp_enabled(group, encoder_parallel: str) -> bool:
     """Return whether MAGI-2 Qwen3.5 tensor parallelism should activate on ``group``."""
     if current_platform.is_npu() or group.world_size <= 1:
         return False
-    if not envs.SGLANG_MAGI2_QWEN_TP:
+    if encoder_parallel != "fold":
         return False
     if resolve_qwen_tp_size(group.world_size) == group.world_size:
         return True
     if group.world_size not in _WARNED_UNSUPPORTED_TP_WORLDS:
         _WARNED_UNSUPPORTED_TP_WORLDS.add(group.world_size)
         logger.warning(
-            "SGLANG_MAGI2_QWEN_TP=1 ignored: world_size=%d is not supported for "
+            "--encoder-parallel fold ignored: world_size=%d is not supported for "
             "MAGI-2 Qwen3.5 tensor parallelism, falling back to rank-0 encoding",
             group.world_size,
         )
