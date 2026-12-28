@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """SGLang's post-verify CUDA graphs for the EAGLE verify
-(SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH): sampling and acceptance, the commit
+(SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH): sampling and acceptance, the commit
 outputs and, on a side stream, the mamba state commit, for every batch a graph can
 reproduce; any other batch runs SGLang's eager path.
 
