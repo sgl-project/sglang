@@ -8,6 +8,7 @@ import os
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
+    _INTEL_XPU_MAX_Q_GROUP_SIZE,
     attention_backends_of,
     mamba_extra_buffer_of,
     model_config_of,
@@ -46,16 +47,12 @@ from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
 
 logger = logging.getLogger(__name__)
-
-
-# Largest GQA group DISPATCH_DECODE instantiates in sgl-kernel-xpu flash_attention.cpp.
-XPU_DECODE_MAX_Q_GROUP_SIZE = 16
 
 
 def _check_dcp_kv_head_layout(model_config: Any, tp_size: int, dcp_size: int) -> None:
@@ -184,17 +181,16 @@ def _check_xpu_dcp_mha(
     q_heads = max(1, model_config.get_max_num_attention_heads() // attn_tp_size)
     kv_heads = max(1, model_config.get_num_kv_heads(attn_tp_size, dcp_size))
     q_group = q_heads * dcp_size // kv_heads
-    if q_group > XPU_DECODE_MAX_Q_GROUP_SIZE:
+    if q_group > _INTEL_XPU_MAX_Q_GROUP_SIZE:
         raise ValueError(
             f"--dcp-size {dcp_size} gives the intel_xpu decode kernel a GQA group of "
-            f"{q_group}, above the {XPU_DECODE_MAX_Q_GROUP_SIZE} it is built for. Use "
+            f"{q_group}, above the {_INTEL_XPU_MAX_Q_GROUP_SIZE} it is built for. Use "
             "a smaller --dcp-size or a larger --tp-size."
         )
 
 
 def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
     from sglang.srt.configs.model_config import is_deepseek_dsa
-    from sglang.srt.runtime_context import attn_tp_size_of
 
     view = resolved_view(server_args)
     tp_size, dcp_size = view.tp_size, view.dcp_size
@@ -225,7 +221,9 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
             "--dcp-size > 1 is not supported on Intel XPU for encoder-decoder models."
         )
 
-    attn_tp_size = attn_tp_size_of(view)
+    attn_tp_size = derive_attn_tp_size(
+        tp_size=tp_size, attn_cp_size=view.attn_cp_size, attn_dp_size=view.attn_dp_size
+    )
     if is_dsa:
         # The dsa backend is outside handle_xpu_attention_backend_compatibility,
         # so drop the default decode graph here; an explicit one is refused.
