@@ -3310,6 +3310,12 @@ _msgpack_batch_decoder = msgspec.msgpack.Decoder(
 _USE_PICKLE_IPC = envs.SGLANG_USE_PICKLE_IPC.get()
 
 
+def uses_pickle_ipc() -> bool:
+    """Whether sock_send pickles messages. Multimodal deployments use the typed
+    MessagePack schema regardless of SGLANG_USE_PICKLE_IPC."""
+    return _USE_PICKLE_IPC and not uses_multimodal_ipc()
+
+
 def hook_custom_types(*new_types: Type):
     global _msgpack_decoder, _msgpack_batch_decoder, _all_types
     _all_types = tuple(dict.fromkeys(_all_types + new_types))

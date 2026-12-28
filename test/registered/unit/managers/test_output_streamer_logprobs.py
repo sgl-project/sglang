@@ -1,8 +1,12 @@
 import unittest
 from array import array
 from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers import io_struct
 from sglang.srt.managers.io_struct import RequestOutputStats
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.output_streamer import (
@@ -10,6 +14,7 @@ from sglang.srt.managers.scheduler_components.output_streamer import (
     _GenerationStreamAccumulator,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.utils.flatten import RaggedPairColumns
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
 
@@ -129,6 +134,67 @@ class TestOutputStreamerLogprobs(unittest.TestCase):
 
         self.assertEqual(accumulator.rids, ["req"])
         self.assertEqual(accumulator.cached_tokens, [7])
+
+
+class TestDenseTopLogprobTransport(unittest.TestCase):
+    """Dense decode rows are numpy views; each receiver gets what it can read."""
+
+    values = np.array([[-0.5, -1.25], [-0.125, -2.5]], dtype=np.float32)
+    indices = np.array([[7, 9], [3, 4]], dtype=np.int64)
+
+    def _payload(self, output_sink: OutputSink = OutputSink.DETOKENIZER):
+        req = _FakeReq(is_retracted=False, max_new_tokens=16)
+        req.output_ids = req.output_ids_through_stop = [7, 3]
+        req.logprob.output_token_logprobs_val = [-0.5, -0.125]
+        req.logprob.output_token_logprobs_idx = [7, 3]
+        req.logprob.output_top_logprobs_val = list(self.values)
+        req.logprob.output_top_logprobs_idx = list(self.indices)
+        req.logprob.output_token_ids_logprobs_val = []
+        req.logprob.output_token_ids_logprobs_idx = []
+        accumulator = _make_accumulator(output_sink=output_sink)
+        accumulator.accept(req=req)
+        return accumulator
+
+    def test_pickle_ipc_sends_arrays(self):
+        with (
+            patch.object(io_struct, "_USE_PICKLE_IPC", True),
+            patch.object(io_struct, "uses_multimodal_ipc", return_value=False),
+        ):
+            payload = self._payload()
+        np.testing.assert_array_equal(payload.output_top_logprobs_val[0], self.values)
+        self.assertIsInstance(payload.output_top_logprobs_val[0], np.ndarray)
+        self.assertIsInstance(payload.output_top_logprobs_idx[0], np.ndarray)
+
+    def test_msgpack_ipc_round_trips(self):
+        # Multimodal deployments use MessagePack even with pickle IPC on.
+        for use_pickle, multimodal in ((True, True), (False, False)):
+            with (
+                self.subTest(use_pickle=use_pickle, multimodal=multimodal),
+                patch.object(io_struct, "_USE_PICKLE_IPC", use_pickle),
+                patch.object(io_struct, "uses_multimodal_ipc", return_value=multimodal),
+            ):
+                message = self._payload().to_payload(dp_rank=0, is_idle_batch=False)
+                decoded = io_struct.msgpack_decode(io_struct.msgpack_encode(message))
+                self.assertEqual(
+                    decoded.output_top_logprobs_val, [self.values.tolist()]
+                )
+                self.assertEqual(
+                    decoded.output_top_logprobs_idx, [self.indices.tolist()]
+                )
+
+    def test_rust_frontend_packs_rows(self):
+        payload = self._payload(OutputSink.RUST)
+        columns = RaggedPairColumns(
+            "output_top_logprobs",
+            payload.output_top_logprobs_val,
+            payload.output_top_logprobs_idx,
+        )
+        columns.fill(1)
+        self.assertEqual(columns.header_cols(), [[2], [2, 2]])
+        self.assertEqual(
+            columns.data_cols(),
+            [self.values.tobytes(), self.indices.astype(np.int32).tobytes()],
+        )
 
 
 class TestOutputStreamerReasoningUsage(unittest.TestCase):

@@ -72,6 +72,7 @@ def _recv(values, indices):
         input_top_logprobs_val=None,
         input_top_logprobs_val_flat=None,
         input_top_logprobs_weights=None,
+        input_logprob_columns=None,
         output_top_logprobs_val=[values],
         output_top_logprobs_idx=[indices],
         input_token_ids_logprobs_val=None,
@@ -157,7 +158,9 @@ class TestDenseDecodeTopk(CustomTestCase):
 
 class TestStreamerPacking(CustomTestCase):
     def test_numpy_rows_pack_into_one_array(self):
-        packed = output_streamer._pack_top_logprob_rows([_VALUES[i] for i in range(3)])
+        packed = output_streamer._pack_top_logprob_rows(
+            [_VALUES[i] for i in range(3)], as_array=True
+        )
         self.assertIsInstance(packed, np.ndarray)
         self.assertEqual(packed.dtype, np.float32)
         np.testing.assert_array_equal(packed, _VALUES)
@@ -166,27 +169,35 @@ class TestStreamerPacking(CustomTestCase):
     def test_prefill_list_row_then_numpy_rows(self):
         rows = [_VALUES[0].tolist(), _VALUES[1], _VALUES[2]]
         np.testing.assert_array_equal(
-            output_streamer._pack_top_logprob_rows(rows), _VALUES
+            output_streamer._pack_top_logprob_rows(rows, as_array=True), _VALUES
+        )
+
+    def test_numpy_rows_then_list_row(self):
+        rows = [_VALUES[0], _VALUES[1], _VALUES[2].tolist()]
+        packed = output_streamer._pack_top_logprob_rows(rows, as_array=True)
+        self.assertIsInstance(packed, np.ndarray)
+        np.testing.assert_array_equal(packed, _VALUES)
+        self.assertEqual(
+            output_streamer._pack_top_logprob_rows(rows, as_array=False),
+            _VALUES.tolist(),
         )
 
     def test_list_rows_unchanged(self):
         rows = [[-0.5, -1.0], [-0.25, -2.0]]
-        self.assertIs(output_streamer._pack_top_logprob_rows(rows), rows)
-        self.assertEqual(output_streamer._pack_top_logprob_rows([]), [])
+        self.assertIs(output_streamer._pack_top_logprob_rows(rows, as_array=True), rows)
+        self.assertEqual(output_streamer._pack_top_logprob_rows([], as_array=True), [])
 
     def test_ragged_rows_fall_back_to_lists(self):
         rows = [[], np.array([-0.5, -1.0], dtype=np.float32)]
         self.assertEqual(
-            output_streamer._pack_top_logprob_rows(rows), [[], [-0.5, -1.0]]
+            output_streamer._pack_top_logprob_rows(rows, as_array=True),
+            [[], [-0.5, -1.0]],
         )
 
-    def test_msgpack_ipc_sends_lists(self):
-        original = output_streamer._USE_PICKLE_IPC
-        output_streamer._USE_PICKLE_IPC = False
-        try:
-            packed = output_streamer._pack_top_logprob_rows([_VALUES[0], _VALUES[1]])
-        finally:
-            output_streamer._USE_PICKLE_IPC = original
+    def test_without_arrays_rows_become_lists(self):
+        packed = output_streamer._pack_top_logprob_rows(
+            [_VALUES[0], _VALUES[1]], as_array=False
+        )
         self.assertEqual(packed, _VALUES[:2].tolist())
 
 
