@@ -301,9 +301,7 @@ class TestCombineAllGather(CustomTestCase):
 
         with (
             patch.object(disp.dist, "get_rank", return_value=0),
-            patch.object(
-                disp.dist, "reduce_scatter_tensor", side_effect=_reduce_scatter
-            ),
+            patch.object(disp, "reduce_scatter_single", side_effect=_reduce_scatter),
         ):
             result = dispatcher._combine_allgather(contributions, self._state([2, 2]))
 
@@ -320,9 +318,7 @@ class TestCombineAllGather(CustomTestCase):
 
         with (
             patch.object(disp.dist, "get_rank", return_value=0),
-            patch.object(
-                disp.dist, "reduce_scatter_tensor", side_effect=_reduce_scatter
-            ),
+            patch.object(disp, "reduce_scatter_single", side_effect=_reduce_scatter),
         ):
             result = dispatcher._combine_allgather(contributions, self._state([1, 3]))
 
