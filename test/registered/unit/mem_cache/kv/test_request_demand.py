@@ -809,7 +809,7 @@ def _window_rows_beside_the_locked_prompt(
     of chunks, inserts and decode steps (under overlap the last chunk enters
     the tree after the first decode step is allocated), with no forward.
     ``running_pricings`` collects (`request_demand`,
-    `reserve_running_windows`) pairs per re-pricing; ``publications`` collects
+    `reserve_running_requests`) pairs per re-pricing; ``publications`` collects
     each prefix length published into the tree."""
     from array import array
 
@@ -997,13 +997,15 @@ def _window_rows_beside_the_locked_prompt(
                 running.append((recommitted, len(trace) - 1))
                 if running_pricings is not None:
                     before = budget.window_offsets[name]
-                    budget.reserve_running_windows(
+                    before_total = budget.total_offset
+                    budget.reserve_running_requests(
                         [req], [new_tokens - len(req.output_ids)]
                     )
                     running_pricings.append(
                         (recommitted, budget.window_offsets[name] - before)
                     )
                     budget.window_offsets[name] = before
+                    budget.total_offset = before_total
             batch.maybe_evict_swa()
             record()
             # The step writes position prompt + step - 1, in whole pages.

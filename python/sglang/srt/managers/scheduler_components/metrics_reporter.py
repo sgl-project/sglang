@@ -153,7 +153,7 @@ class PrefillStats:
             log_device_hit_tokens=adder.log_device_hit_tokens,
             log_host_hit_tokens=adder.log_host_hit_tokens,
             log_storage_hit_tokens=adder.log_storage_hit_tokens,
-            new_token_ratio=adder.new_token_ratio,
+            new_token_ratio=adder.decode_estimator.new_token_ratio,
             num_running_reqs=QueueCount.from_reqs(
                 running_reqs, enable_priority_scheduling
             ),

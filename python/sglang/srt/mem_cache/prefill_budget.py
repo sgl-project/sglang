@@ -583,10 +583,11 @@ class PrefillBudget:
         # A future block competes for total capacity but writes nothing now.
         self.total_offset += tokens
 
-    def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
-        """Commit the window rows the running requests ``reqs`` may still add
-        as they decode ``max_new_tokens`` more each; pools of their own commit
-        only their token rows, which `total_offset` charges."""
+    def reserve_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        self.total_offset += sum(max_new_tokens)
+
+    def release_running_request(self, req, max_new_tokens: float) -> None:
+        self.total_offset -= max_new_tokens
 
 
 class SWAPrefillBudget(PrefillBudget):
@@ -821,7 +822,7 @@ class SWAPrefillBudget(PrefillBudget):
             )
         check = self.swa_tokens(
             write.extend_input_len,
-            write.decode_to_check,
+            write.max_new_tokens,
             chunk_limit=write.chunk_limit,
             window_host_hit_lengths=write.window_host_hit_lengths,
         )
@@ -1550,12 +1551,11 @@ class ChainPrefillBudget(PrefillBudget):
             or write.deferred_max_new_tokens
             or write.checked_input_tokens is not None
             or write.window_host_hit_lengths
-            or write.decode_to_check != write.max_new_tokens
             or write.storage_tokens is not None
         ):
             required = self.request_demand(
                 raw,
-                write.decode_to_check,
+                write.max_new_tokens,
                 chunk_limit=limit,
                 host_hit_lengths=write.window_host_hit_lengths,
                 state_slots=write.state_slots,
@@ -1595,10 +1595,8 @@ class ChainPrefillBudget(PrefillBudget):
         for name, tokens in window_tokens.items():
             self.window_offsets[name] = max(self.window_offsets[name], tokens)
 
-    def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
-        """Commit to each window what the running requests ``reqs`` may still
-        add to it, decoding ``max_new_tokens`` more each (`DemandPurpose.RUNNING`);
-        this pass's forward rows are unchanged."""
+    def reserve_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        super().reserve_running_requests(reqs, max_new_tokens)
         if not self.windows:
             return
         pricing = self.running_window_pricing()
@@ -1609,12 +1607,26 @@ class ChainPrefillBudget(PrefillBudget):
         # Accepted, as the token sub-pool counts it twice alike: `total_offset`
         # takes both the mixed decode tokens and each running request's
         # estimated decode.
-        for req, new_tokens in zip(reqs, max_new_tokens):
-            pricing.add_window_tokens(
+        for req, new_tokens in zip(reqs, max_new_tokens, strict=True):
+            pricing.adjust_window_tokens(
                 self.window_offsets,
                 min(new_tokens, clip),
                 self._retiring_window_rows(req),
             )
+
+    def release_running_request(self, req, max_new_tokens: float) -> None:
+        # Must run before retract_victim resets decode_batch_idx and KV cursors.
+        super().release_running_request(req, max_new_tokens)
+        if not self.windows:
+            return
+        pricing = self.running_window_pricing()
+        clip = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+        pricing.adjust_window_tokens(
+            self.window_offsets,
+            min(max_new_tokens, clip),
+            self._retiring_window_rows(req),
+            sign=-1,
+        )
 
     def running_window_pricing(self) -> RunningWindowPricing:
         """The window bound of a running request in this pool

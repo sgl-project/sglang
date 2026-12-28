@@ -27,6 +27,9 @@ from typing import (
 import msgspec
 import torch
 
+from sglang.srt.managers.scheduler_components.decode_estimator import (
+    clipped_remaining_decode,
+)
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import (
     KEY_DOC_ID,
     KEY_KEEP,
@@ -1012,15 +1015,10 @@ class DocReuse:
         return True
 
     def _admission_need(self, req) -> int:
-        from sglang.srt.managers.scheduler_components.prefill_admission import (
-            CLIP_MAX_NEW_TOKENS,
-        )
-
-        max_new = max(req.sampling_params.max_new_tokens - len(req.output_ids), 0)
         return (
             len(req.full_untruncated_fill_ids)
             - req.prefix_len
-            + min(max_new, CLIP_MAX_NEW_TOKENS)
+            + clipped_remaining_decode(req)
             + self._cache.page_size
         )
 
