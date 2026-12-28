@@ -2684,7 +2684,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if self._on_disagg_decode_commit is not None:
             self._on_disagg_decode_commit(
                 slot=decode_req.req.kv.req_pool_idx,
-                seq_len=len(decode_req.req.origin_input_ids),
+                seq_len=pre_alloc_fill_len(decode_req.req),
                 is_fake_transfer=is_fake,
             )
 

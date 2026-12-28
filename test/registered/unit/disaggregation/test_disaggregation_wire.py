@@ -5533,7 +5533,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 )
             )
 
-            self.assertEqual(tail, dict(slot=2, seq_len=67, is_fake_transfer=False))
+            self.assertEqual(tail, dict(slot=2, seq_len=68, is_fake_transfer=False))
             self.assertEqual(req.output_ids, [5, 6])
             self.assertEqual(req.customized_info, {"token_ids": [5, 6]})
             self.assertEqual(
