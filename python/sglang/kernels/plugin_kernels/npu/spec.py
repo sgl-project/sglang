@@ -1,19 +1,18 @@
 """NPU megakernel provider contract and opt-in discovery."""
 
-from dataclasses import dataclass
 from importlib import import_module
 from typing import Any, Callable, Literal, Optional, Protocol, Union
 
+import msgspec
 
-@dataclass(frozen=True)
-class PreparationView:
+
+class PreparationView(msgspec.Struct, frozen=True):
     model: Any
     token_to_kv_pool: Any
     physical_slots: bool
 
 
-@dataclass(frozen=True)
-class Decline:
+class Decline(msgspec.Struct, frozen=True):
     """A refusal from prepare. Expected refusals are logged at info level."""
 
     reason: str
@@ -28,8 +27,7 @@ class NpuBinding(Protocol):
     def graph_backend(self, runner: Any, enable_memory_saver: bool) -> Any: ...
 
 
-@dataclass(frozen=True)
-class MegakernelSpec:
+class MegakernelSpec(msgspec.Struct, frozen=True):
     """Run ``prepare`` without TP collectives because a peer may decline locally.
 
     SGLang calls ``build`` only after all TP ranks agree to use the binding.
