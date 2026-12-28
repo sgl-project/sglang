@@ -13,10 +13,10 @@ from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.platforms.npu import NPUSRTPlatform
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_npu_ci(est_time=5, suite="extra-a-test-npu")
 
 
 class TestNpuConvWeightRefit(CustomTestCase):
@@ -157,13 +157,24 @@ class TestNpuConvWeightRefit(CustomTestCase):
             self.platform.on_weights_updated(self.model)
 
         modules.assert_called_once_with()
-        self._check_new_weights()
+        self.assertIs(self.model.attn._conv_weights_t, self.captured)
+        torch.testing.assert_close(self.captured, self.replacement[:, 0, :].T)
+        self.assertNotEqual(
+            self.old_view.data_ptr(), self.model.attn.conv_weights.data_ptr()
+        )
+        self.assertEqual(
+            self.model.attn.conv_weights.data_ptr(), self.replacement.data_ptr()
+        )
 
     def test_model_without_conv_layers_is_only_scanned_once(self):
         model = nn.Sequential(nn.Linear(4, 4))
-        with patch.object(model, "modules", wraps=model.modules) as modules:
-            self.platform.on_weights_updated(model)
-            self.platform.on_weights_updated(model)
+        inputs = torch.arange(1.0, 5.0).reshape(1, 4)
+        with torch.inference_mode():
+            expected = model(inputs)
+            with patch.object(model, "modules", wraps=model.modules) as modules:
+                for _ in range(2):
+                    self.platform.on_weights_updated(model)
+                    torch.testing.assert_close(model(inputs), expected, rtol=0, atol=0)
 
         modules.assert_called_once_with()
 
