@@ -138,7 +138,7 @@ restrictions.
 ## Launch command
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3.8-27B \
   --host 127.0.0.1 --port 30000
 ```
@@ -328,7 +328,7 @@ These models mix full and linear attention. Answer probabilities can move by up 
 Base Labs' [elephant-1](https://huggingface.co/baselabs/elephant-1) and [mammoth-1](https://huggingface.co/baselabs/mammoth-1) are trained with a block-bidirectional mask on their full-attention layers, declared as `modeling_overrides.attention.full_attention: "block_bidirectional"` in `config.json`. The state tokens attend to each other in both directions without seeing the question, the question tokens attend to the whole prompt, and the linear-attention (GDN) layers stay causal. SGLang does not read this declaration: a default launch serves these checkpoints with causal attention, which is not what they were trained for. To get the trained mask, launch with the Triton attention backend and send the boundary with every request.
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path baselabs/elephant-1 \
   --attention-backend triton \
   --host 127.0.0.1 --port 30000

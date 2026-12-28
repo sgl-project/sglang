@@ -1,3 +1,4 @@
+import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -92,7 +93,7 @@ def test_ipc_transport_reinitializes_only_for_a_different_rank_pair(new_ranks):
 
     with (
         patch(f"{_IPC}.IPC_A2A", state),
-        patch(f"{_IPC}.envs.SGLANG_DIFFUSION_IPC_A2A", True),
+        patch.dict(os.environ, {"SGLANG_DIFFUSION_IPC_A2A": "1"}),
         patch(f"{_IPC}.dist.get_process_group_ranks", return_value=new_ranks),
         patch(
             "sglang.multimodal_gen.runtime.platforms.current_platform.is_cuda",

@@ -104,6 +104,11 @@ def _reject_unsupported_hyv4_parallelism(cfg: Any, model_arch: str) -> None:
 
 
 def _reject_unsupported_hyv4_flash_parallelism(cfg: Any, model_arch: str) -> None:
+    if cfg.pp_size > 1:
+        raise ValueError(
+            "--pp-size > 1 is not supported for Hy4-Flash. "
+            f"Got architecture={model_arch!r} and pp_size={cfg.pp_size!r}."
+        )
     if cfg.enable_prefill_cp:
         raise ValueError(
             "--enable-prefill-cp is not supported for HYV4 because its "
@@ -176,11 +181,14 @@ def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
         "DP attention": attn_dp_enabled_of(cfg),
         "--moe-a2a-backend": cfg.moe_a2a_backend not in (None, "none")
         or cfg.enable_waterfill,
-        "--enable-hierarchical-cache": cfg.enable_hierarchical_cache,
         "--enable-hisparse": cfg.enable_hisparse,
+        "--enable-unified-memory": cfg.enable_unified_memory,
         "two-batch overlap": cfg.enable_two_batch_overlap,
         "single-batch overlap": cfg.enable_single_batch_overlap,
-        "PD disaggregation": cfg.disaggregation_mode != "null",
+        "host-pool PD decode retraction": (
+            cfg.disaggregation_decode_retraction_backup == "host_pool"
+            or cfg.disaggregation_decode_host_receive_threshold < 1
+        ),
     }
     names = [name for name, enabled in unsupported.items() if enabled]
     if names:
@@ -316,9 +324,7 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
             )
 
             if get_platform().is_hip and not aiter_can_use_preshuffle_paged_mqa():
-                # Legacy ROCm DSA path: aiter's gluon paged-MQA kernel is
-                # unavailable (Triton<3.5 and AITER_ENABLE_AOT_GLUON_PA_MQA_LOGITS
-                # not set, or SGLANG_DSA_HIP_DISABLE_PRESHUFFLE=1 / SGLANG_USE_AITER=0).
+                # AITER needs its Gluon paged-MQA kernel for multi-token pages.
                 overrides["page_size"] = 1
                 logger.warning(
                     "Setting page size to 1 for DeepSeek DSA on ROCm "

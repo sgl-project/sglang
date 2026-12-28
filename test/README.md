@@ -2,6 +2,7 @@
 
 This page covers principles and essentials: folder layout, how to run tests, registration, and suite selection. For complete references, see the skill guides:
 
+- **Unit test admission** -- whether to add a unit test at all (default: no): [`.claude/rules/unit-test-admission.md`](../.claude/rules/unit-test-admission.md)
 - **Writing tests** — templates, fixtures, model selection, complete suite tables, checklist: [`.agents/skills/write-sglang-test/SKILL.md`](../.agents/skills/write-sglang-test/SKILL.md)
 - **CI pipeline internals** — stage flow diagrams, fail-fast layers, gating, partitioning, execution modes, debugging failures: [`.agents/skills/ci-workflow-guide/SKILL.md`](../.agents/skills/ci-workflow-guide/SKILL.md)
 
@@ -104,7 +105,7 @@ Use the lightest suite that meets your test's needs. Full suite tables are in th
 
 | Need | Suite |
 |------|-------|
-| No GPU required | `base-a-test-cpu` |
+| Hardware-agnostic CPU component contract (meets [unit-test-admission](../.claude/rules/unit-test-admission.md)) | `base-a-test-cpu` |
 | Small GPU (fits 5090, 32GB) | `base-b-test-1-gpu-small` (most tests go here) |
 | Large GPU memory or Hopper features | `base-b-test-1-gpu-large` |
 | JIT kernel correctness | `base-b-kernel-unit-test-1-gpu-small`; `base-b-kernel-unit-test-1-gpu-large` only for SM90-specific code or more than 32 GB |
@@ -114,7 +115,10 @@ Use the lightest suite that meets your test's needs. Full suite tables are in th
 
 ## Steps for Adding a Test
 
-See the [write-sglang-test skill](../.agents/skills/write-sglang-test/SKILL.md) for templates, fixtures, model selection, and a complete checklist.
+**Default to no new unit test.** Read
+[`.claude/rules/unit-test-admission.md`](../.claude/rules/unit-test-admission.md)
+first; see the [write-sglang-test skill](../.agents/skills/write-sglang-test/SKILL.md)
+for templates, fixtures, model selection, and a complete checklist.
 
 Before adding a registered test, identify the production change that would make
 it fail. Prefer extending an existing fixture/server launch over adding another
@@ -136,7 +140,7 @@ This README mostly describes the NVIDIA GPU CI pipeline. Other hardware backends
 
 ## Tips
 
-- Learn from existing examples in [test/registered](https://github.com/sgl-project/sglang/tree/main/test/registered).
+- Do not copy arbitrary older files under `test/registered/` as templates -- many predate current admission rules. For clean CPU unit-test examples, see `test/registered/unit/elastic_ep/test_fan_out_straggler.py` and `test/registered/unit/constrained/test_llguidance_accept_token.py`.
 - Reuse servers — launching is expensive. Share one server across many test methods via `setUpClass`.
 - Use as few GPUs as possible. Prefer 1-GPU runners.
 - Each test file should take < 500 seconds; split if longer.
