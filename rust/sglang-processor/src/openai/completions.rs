@@ -142,6 +142,9 @@ pub fn lower_completion(
 ) -> Result<(GenerateRequest, CompletionResponder), Unsupported> {
     let mut request: CompletionRequest =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
+    if super::has_out_of_range_integer(body) {
+        return Err(Unsupported("out_of_range_integer"));
+    }
     if settings.completion_template.is_some() {
         return Err(Unsupported("completion_template"));
     }
@@ -624,6 +627,19 @@ mod tests {
                 "n={n}"
             );
         }
+    }
+
+    /// A `custom_params` value past `i64` would be rounded by `serde_json`, so
+    /// the request goes to the engine.
+    #[test]
+    fn integer_past_i64_goes_to_the_engine() {
+        let body =
+            br#"{"model": "m", "prompt": "hi", "custom_params": {"id": 18446744073709551616}}"#;
+        let settings = OpenAiSettings::default();
+        let reason = lower_completion(body, &OpenAiHeaders::default(), &settings, None)
+            .err()
+            .map(|reason| reason.0);
+        assert_eq!(reason, Some("out_of_range_integer"));
     }
 
     /// A zero-token choice reports `"token_ids": []` unary and streamed, as Python does.

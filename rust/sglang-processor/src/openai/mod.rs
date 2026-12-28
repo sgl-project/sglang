@@ -138,3 +138,65 @@ pub trait OpenAiTokenizer: Send + Sync {
 /// Why a request is left to the engine's own OpenAI route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unsupported(pub &'static str);
+
+/// Whether `body` holds an integer literal that fits neither `i64` nor `u64`.
+/// `serde_json` reads such a literal as an `f64` and rounds it, where Python
+/// keeps it exact, so the request is left to the engine's own OpenAI route.
+fn has_out_of_range_integer(body: &[u8]) -> bool {
+    let mut i = 0;
+    while i < body.len() {
+        match body[i] {
+            b'"' => {
+                i += 1;
+                while i < body.len() && body[i] != b'"' {
+                    i += if body[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += 1;
+                while i < body.len()
+                    && matches!(body[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                let literal = &body[start..i];
+                let integer = !literal.iter().any(|b| matches!(b, b'.' | b'e' | b'E'));
+                if integer
+                    && std::str::from_utf8(literal).is_ok_and(|text| {
+                        text.parse::<i64>().is_err() && text.parse::<u64>().is_err()
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_integers_past_i64_and_u64_only_outside_strings() {
+        for body in [
+            r#"{"minimum": -9223372036854775809}"#,
+            r#"{"maximum": 18446744073709551616}"#,
+            r#"[1, {"a": [100000000000000000000]}]"#,
+        ] {
+            assert!(has_out_of_range_integer(body.as_bytes()), "{body}");
+        }
+        for body in [
+            r#"{"minimum": -9223372036854775808, "maximum": 18446744073709551615}"#,
+            r#"{"x": 1.5e300, "y": -9223372036854775809.0, "z": 1e20}"#,
+            r#"{"text": "-9223372036854775809", "quoted": "a\"99999999999999999999\""}"#,
+            r#"{}"#,
+        ] {
+            assert!(!has_out_of_range_integer(body.as_bytes()), "{body}");
+        }
+    }
+}
