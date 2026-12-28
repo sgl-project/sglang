@@ -1,0 +1,473 @@
+---
+title: MAGI-2
+description: "Run MAGI-2 (482B) on NVIDIA and AMD GPUs. Choose a configuration, generate a clip with audio, and measure memory and latency."
+tag: NEW
+modalities: [video, audio]
+use_cases: [video-generation]
+capabilities: [t2v, i2v, moe]
+highlights: ["482B", "Multi-reference", "720p"]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>482B</span><span>Multi-reference</span><span>720p</span></div>
+
+import { Deployment } from '/src/snippets/_deployment.jsx';
+import { config } from '/src/snippets/configs/SandAI/magi-2-base.jsx';
+
+## 1. Quick start
+
+Install MAGI-2 from [SGLang PR #62561](https://github.com/sgl-project/sglang/pull/62561). Check the [SGLang Diffusion prerequisites](/docs/sglang-diffusion/installation) and have Git, Rust (Cargo), FFmpeg and jq available on Linux. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
+
+```bash Fetch the MAGI-2 implementation
+git init sglang-magi2
+cd sglang-magi2
+git fetch --depth=1 https://github.com/sgl-project/sglang.git refs/pull/62561/head
+git checkout --detach FETCH_HEAD
+export MODEL_PATH=/data/MAGI-2
+```
+
+<Tabs>
+<Tab title="NVIDIA CUDA">
+Use `uv` and a driver compatible with CUDA 13.4. The default BF16 configuration on four B300s streams part of the DiT from host memory. Budget about **1 TiB of host RAM**.
+
+```bash Install from the PR checkout
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install -e "python[diffusion]" --prerelease=allow
+```
+</Tab>
+<Tab title="AMD ROCm">
+Start with [ROCm](/docs/hardware-platforms/amd_gpu) and matching PyTorch and AITER builds. Use the HIP package configuration in this checkout.
+
+```bash Install from the PR checkout
+(cd python/sglang/kernels/aot && python setup_rocm.py install)
+cp python/pyproject_other.toml python/pyproject.toml
+python -m pip install -e "python[all_hip]"
+```
+</Tab>
+</Tabs>
+
+Start with a 2-second 720p clip in BF16 with Cache-DiT off. Then [choose a profile](#three-starting-configurations) for longer clips.
+
+<Deployment config={config} />
+
+## 2. Model capabilities
+
+[MAGI-2](https://huggingface.co/sand-ai/MAGI-2) runs a 482B mixture-of-experts diffusion transformer (`Magi2BasePipeline`: 40 blocks, hidden size 6144, 64Q/8KV GQA with attention sinks, 4-stream mHC, 16-head × 256-expert top-8 MoE on blocks 2–37) that synthesizes video and synchronized 44.1 kHz stereo audio in one 16-step Euler trajectory without classifier-free guidance (`guidance_scale=1`). You can condition on text alone, lock the opening latent with a first frame, or pass ordered reference images, videos, and audio tracks (`ref_1`, `ref_2`, ...).
+
+Choose MAGI-2 for direct 720p/25 fps or 540p/12.5 fps generation with multimodal references. The [114B Preview and Refiner pipeline](/cookbook/diffusion/SandAI/MAGI-2-preview) uses separate checkpoints and a two-stage 1080p refiner; a MAGI-2 Base request runs a single stage and does not invoke the refiner automatically.
+
+<Note>
+**Environment parity notes from the native `MAGI-2/` reference code.**
+- **Transformers version** — For parity with the original implementation, match its encoder environment (`transformers==5.17.0`). The performance runs used 5.19.0 on both sides. Changing the version can affect chat templates and video sampling.
+- **CUDA Conv3d stability:** On PyTorch 2.9+ CUDA builds, install `nvidia-cudnn-cu13>=9.15` to avoid BF16 Conv3d OOMs and slowdowns in the VAEs.
+- **Prompt enhancement:** The native `entry.py` rewrites unreferenced short prompts into structured Markdown captions via an LLM when `MAGI2_PE_API_KEY` is set (disable with `--no-enhance`). SGLang passes your `prompt` verbatim, so compare identical enhanced prompts when checking parity against native runs.
+- **NVLink SHARP VRAM:** Native memory numbers disable NVLS (`NCCL_ALGO=^NVLS NCCL_NVLS_ENABLE=0`) because NVLS reserves extra GPU memory per NCCL communicator.
+</Note>
+
+### Prepare the checkpoint
+
+Point `MODEL_PATH` at the directory containing `base/` (recognized via `base/model.safetensors.index.json` regardless of directory name). Budget about 1 TB of disk for the assembled weights plus download cache. The Base model and Turbo VAE decoder require separate downloads. Check that you have access to both. Record the Base and decoder revisions separately. The tables below identify the weights used for each run.
+
+<Accordion title="Assemble the model, text encoder and codecs">
+```bash Download into a dedicated directory
+export MODEL_PATH=/data/MAGI-2
+hf download sand-ai/MAGI-2 --local-dir "$MODEL_PATH/base"
+hf download sand-ai/MAGI-2-TurboVAED --local-dir "$MODEL_PATH/turbo_vae"
+hf download Qwen/Qwen3.5-27B --local-dir "$MODEL_PATH/text_encoder"
+hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$MODEL_PATH/vae"
+hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$MODEL_PATH/ear_vae"
+```
+</Accordion>
+
+```bash Check the local layout
+(
+  cd "$MODEL_PATH" || exit 1
+  for file in base/model.safetensors.index.json base/audio_latent_stats.safetensors \
+              text_encoder/config.json vae/Wan2.2_VAE.pth ear_vae/pretrained_weight/ear_vae_44k.pyt; do
+    test -s "$file" || { echo "Missing $file" >&2 && exit 1; }
+  done
+  test -d turbo_vae || { echo "Missing turbo_vae/" >&2 && exit 1; }
+)
+```
+
+## 3. Quality gates and evaluation caveats
+
+Select weights at server startup and set `quality` on each request.
+
+- **`exact`** uses the BF16 reference path. Turn off Cache-DiT and leave `SGLANG_MAGI2_BASE_TIER` unset. Use it to check a port against the original implementation with identical inputs.
+- **`lossless`** uses optimized BF16 kernels. Floating-point rounding can differ. Keep caching off for a dense baseline.
+- **`high`** allows approximate execution. Use it with FP8 or MXFP4 weights. For a controlled comparison, change one setting at a time and keep the prompt, seed and reference order fixed.
+
+<Warning>
+Set `"enable_cache_dit": false` for a dense baseline. Cache-DiT reuses video updates and can change the output even on a BF16 server. For speech, listen for missing words, late starts and lip sync. For references, check identity and motion as well as sharpness.
+</Warning>
+
+## 4. Choose a hardware configuration
+
+Use a single node with one Ulysses rank per GPU. Set `--num-gpus` and `--ulysses-degree` to the same value. The picker generates the launch command and matching JSON. Start from these configurations for a 720p clip.
+
+<table>
+  <thead><tr><th>GPUs</th><th>Attention</th><th>BF16 resident layers</th><th>FP8 tier</th><th>FP8 resident layers</th></tr></thead>
+  <tbody>
+    <tr><td>4 × B300</td><td>fa</td><td>30/40</td><td><code>fp8_experts_fast</code></td><td>40/40</td></tr>
+    <tr><td>4 × H200</td><td>fa</td><td>12/40</td><td><code>fp8_experts_sm90</code></td><td>16/40</td></tr>
+    <tr><td>8 × H200</td><td>fa</td><td>24/40</td><td><code>fp8_experts_sm90</code></td><td>40/40</td></tr>
+    <tr><td>8 × MI355X</td><td>aiter</td><td>40/40</td><td><code>fp8_mxfp8attn</code></td><td>40/40</td></tr>
+  </tbody>
+</table>
+
+- **Blackwell** requires four ranks for FP8 experts. Use BF16 on eight B300s. Leave breakable CUDA graphs off initially and time actual replay before opting in.
+- **Hopper** needs a Triton build with Hopper Gluon support for FP8 experts. On four H200s, layers stream from host memory. Run once with caching off, then enable W8-S5 for Balanced or Fast.
+- **AMD gfx950** uses AITER. Keep all 40 DiT layers resident with either quantized profile. On four MI355Xs, use `--num-gpus 4 --ulysses-degree 4` and check memory on your inputs. The [eight-GPU timings](#text-to-video-with-audio) apply only to MI355X with eight ranks.
+- **B200 and MI350X** have launch commands but no measured results on this page. Check memory and speed on your own inputs.
+- **RTX PRO 6000** has no verified MAGI-2 Base recipe here.
+
+### Three starting configurations
+
+Select the server profile in the picker and restart the server when you change it. Set **Quality gate** to **Auto** and select **Cache-DiT** separately. The picker starts with caching off.
+
+<table>
+  <thead><tr><th>Profile</th><th>4 × B300 or 4/8 × H200</th><th>8 × MI355X</th><th>Request settings</th></tr></thead>
+  <tbody>
+    <tr><td>Reference</td><td>BF16 dense</td><td>BF16 dense</td><td><code>lossless</code>, cache off</td></tr>
+    <tr><td>Balanced</td><td>FP8 experts + FlashAttention (FA)</td><td>FP8 experts + AITER MXFP8 attention</td><td><code>high</code>, W8-S5</td></tr>
+    <tr><td>Fast</td><td>FP8 + Sol</td><td>A8W4 experts (MXFP4) + AITER MXFP8 attention</td><td><code>high</code>, W8-S5</td></tr>
+  </tbody>
+</table>
+
+Use `"scm_preset": "magi2_s5"` for both Balanced and Fast. The cache alias `"fast"` selects a different schedule with six skipped steps.
+
+- **NVIDIA Fast** uses [Sol](#try-sol-on-nvidia-gpus) with `tau=1.0`. Keep the first 3 steps dense on four B300s, 4 on eight H200s or 2 on four H200s. The four-H200 configuration uses 16 resident layers.
+- **MI355X Fast** uses `mxfp4_fast` to reduce expert memory. If memory is not a limit, [Sol on 8× MI355X](#sol-mi355x) was faster on our 10-second text clip. Both AMD profiles use MXFP8 video attention with BF16 for audio and text. Balanced (`fp8_mxfp8attn`) also keeps attention in BF16 for the first four steps. Prefer it for speech.
+
+For dialogue or multiple references, generate a Reference clip with the same prompt, seed and inputs. Compare spoken words, timing, motion and subject identity before choosing a faster profile.
+
+<a id="try-sol-on-four-nvidia-gpus" />
+
+### Try Sol on NVIDIA GPUs
+
+MAGI-2 needs the per-query log-sum-exp (LSE) to apply learned attention sinks. The pinned Sol 0.5.0 CuTe path below computes LSE but returns only the attention output. A parameter check alone will miss this. Use an isolated copy for MAGI-2 to keep other models' return types unchanged. Skip this setup if your build already returns `(output, lse)` and supports `exact_block_mask`.
+
+```bash Prepare Sol for this MAGI-2 server
+export MAGI2_SOL_DIR="$(mktemp -d)"
+uv pip install --no-deps --target "$MAGI2_SOL_DIR" \
+  'git+https://github.com/NVlabs/Sana.git@a95ad62f8ef298a4fab78476f7258751d7c3516e#subdirectory=techniques/sparse_backends'
+python - <<'PY'
+import hashlib
+import os
+from pathlib import Path
+
+path = Path(os.environ["MAGI2_SOL_DIR"]) / "sol_attn" / "interface.py"
+source = path.read_bytes()
+if hashlib.sha256(source).hexdigest() != "2d7cd74f7528f883cb41c23b3ac6a1f6b7a2ae82eafdef10c198f335af66c378":
+    raise SystemExit("Unexpected Sol source. Check the installed revision.")
+updated = source.replace(b"    return output\n", b"    return output, lse\n", 1)
+if hashlib.sha256(updated).hexdigest() != "d4781c3a4e7c05e8f9248e32eddc2d76f82bef098a19cd37df5457485dca513c":
+    raise SystemExit("The CuTe return site did not match.")
+path.write_bytes(updated)
+PY
+export PYTHONPATH="$MAGI2_SOL_DIR${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+Launch the Sol server in the same shell. Keep this directory available for all worker processes. The [Sol backend guide](/docs/sglang-diffusion/attention_backends) lists the runtime prerequisites.
+
+In the picker, select **FP8 + Sol**, **10s · 720p** and **W8-S5**. Alternatively, replace `--attention-backend fa` in the matching FP8 command below with one of these flag pairs.
+
+```bash 4 × B300 · 40 resident layers
+--attention-backend sol_attn --attention-backend-config '{"tau":1.0,"dense_steps":3,"kv_splits":"auto"}'
+```
+
+```bash 4 × H200 · 16 resident layers
+--attention-backend sol_attn --attention-backend-config '{"tau":1.0,"dense_steps":2,"kv_splits":"auto"}'
+```
+
+```bash 8 × H200 · 40 resident layers
+--attention-backend sol_attn --attention-backend-config '{"tau":1.0,"dense_steps":4,"kv_splits":"auto"}'
+```
+
+Set `"quality":"high"` and `"enable_cache_dit":true` on the request. Check for `MAGI-2 Sol attention active` in the worker log on a fresh server. Short inputs (under 65,536 valid tokens), video references and missing mask or LSE support can trigger dense fallback. A 10-second text-to-video clip at 540p and 12.5 fps is below that limit, so use Balanced for it. A two-second smoke test alone cannot confirm sparse execution.
+
+<a id="sol-mi355x" />
+
+### Try Sol on 8× MI355X
+
+This optional profile is faster than Balanced and uses the same memory. Start from the **8× MI355X Balanced** command below and set one more variable before launching. The picker does not include it.
+
+```bash Enable AITER sparse attention
+export SGLANG_MAGI2_SOL_ATTN_BETA=0.5
+```
+
+Keep the AITER backend and the `fp8_mxfp8attn` tier. Send these fields with a 16-step request.
+
+```json Request fields
+{
+  "quality": "high",
+  "enable_cache_dit": true,
+  "cache_dit_params": { "scm_preset": "magi2_s7" }
+}
+```
+
+The first four steps keep dense BF16 attention. S7 skips video on seven steps instead of five and still computes audio on all 16. See the [measured results](#sol-mi355x-results).
+
+- **Speech:** S7 starts skipping at step 5, earlier than S5. Prefer Balanced for dialogue, or compare both clips first.
+- **Length:** Clips up to 15 seconds completed. A 20-second run failed during decoding with an out-of-resources error, so use Balanced for longer clips.
+- **Fallback:** An AITER build without Sol support can run dense attention without a warning. Compare the time with the results below.
+
+To return to Balanced, unset the variable, restart the server and use `magi2_s5`.
+
+### Launch examples
+
+Set `MODEL_PATH` in your launch shell. Choose one server command. The offline smoke check runs without a server.
+
+<Accordion title="NVIDIA B300 (SM103) & B200 (SM100)">
+```bash 4x B300 or B200 — FP8 experts and EP overlap
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_BASE_TIER=fp8_experts_fast \
+SGLANG_MAGI2_SM103_EP_OVERLAP=1 \
+sglang serve --model-path "$MODEL_PATH" \
+  --num-gpus 4 --ulysses-degree 4 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
+  --host 127.0.0.1 --port 30000
+```
+
+```bash 4x B300 — Exact BF16 offline smoke check (2s 720p)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 4 --ulysses-degree 4 --attention-backend fa \
+  --dit-layerwise-offload --dit-layerwise-resident-layers 30 \
+  --dit-layerwise-residency-policy strided \
+  --dit-layerwise-residency-lifetime permanent --dit-offload-prefetch-size 1 \
+  --use-fsdp-inference false --warmup-mode off --quality exact \
+  --seed 42 --num-inference-steps 16 \
+  --width 1280 --height 720 --num-frames 50 --fps 25 --save-output \
+  --prompt "A ferry crosses a quiet harbor. Waves lap against the hull."
+```
+</Accordion>
+
+<Accordion title="NVIDIA H200 (SM90)">
+```bash 8x H200 — Resident FP8 experts
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_BASE_TIER=fp8_experts_sm90 \
+SGLANG_MAGI2_SM90_EP_DIRECT=1 \
+SGLANG_MAGI2_SM90_EP_OVERLAP=0 \
+sglang serve --model-path "$MODEL_PATH" \
+  --num-gpus 8 --ulysses-degree 8 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
+  --host 127.0.0.1 --port 30000
+```
+
+```bash 4x H200 — Strided FP8 experts
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_BASE_TIER=fp8_experts_sm90 \
+sglang serve --model-path "$MODEL_PATH" \
+  --num-gpus 4 --ulysses-degree 4 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
+  --dit-layerwise-resident-layers 16 --dit-layerwise-residency-policy strided \
+  --dit-layerwise-residency-lifetime permanent --dit-offload-prefetch-size 1 \
+  --host 127.0.0.1 --port 30000
+```
+</Accordion>
+
+<Accordion title="AMD MI355X & MI350X (CDNA4 gfx950)">
+```bash 8x MI355X — Fast (A8W4 experts and MXFP8 attention)
+SGLANG_USE_AITER=1 \
+SGLANG_ROCM_MHA_V4=1 \
+SGLANG_MAGI2_BASE_TIER=mxfp4_fast \
+sglang serve --model-path "$MODEL_PATH" \
+  --num-gpus 8 --ulysses-degree 8 --attention-backend aiter \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
+  --host 127.0.0.1 --port 30000
+```
+
+```bash 8x MI355X — Balanced (FP8 experts and MXFP8 attention)
+SGLANG_USE_AITER=1 \
+SGLANG_ROCM_MHA_V4=1 \
+SGLANG_MAGI2_BASE_TIER=fp8_mxfp8attn \
+sglang serve --model-path "$MODEL_PATH" \
+  --num-gpus 8 --ulysses-degree 8 --attention-backend aiter \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
+  --host 127.0.0.1 --port 30000
+```
+</Accordion>
+
+### Fit longer clips
+
+Layerwise offload trades GPU memory for host RAM and PCIe transfers. Budget about **1 TiB of host RAM** across ranks plus loading overhead for a full BF16 CPU copy. Keep `--dit-offload-prefetch-size 1` and `--dit-layerwise-residency-policy strided` while tuning the resident block count.
+
+- On **8× H200**, FP8 multi-reference experiments with six full-resolution images used `40`, `20`, and `12` resident blocks at 10, 20, and 30 seconds respectively (40 blocks left under 1 GiB free at 20 s).
+- On **4× MI355X**, `fp8_mxfp8attn` with all 40 layers resident completed a 215k-token multi-reference request with about 86 GiB free HBM. Try `mxfp4_fast` if you need more headroom.
+
+For BF16 or Hopper FP8, replace the entire `--component-residency` option with this fragment to keep 12 DiT layers resident:
+
+```bash Strided layerwise placement flags
+--component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
+--dit-layerwise-resident-layers 12 --dit-layerwise-residency-policy strided \
+--dit-layerwise-residency-lifetime permanent --dit-offload-prefetch-size 1
+```
+
+Always validate the first two denoising steps, final VAE decode, and a second consecutive request — a two-step probe alone does not capture decode or inter-request peaks.
+
+## 5. Send a request
+
+Use the request from the picker, or run this example against one of the FP8 servers above. For a BF16 server, set `quality` to `lossless`. The first request may compile kernels.
+
+```bash Generate and download a two-second clip
+(
+  set -eu
+  api=http://127.0.0.1:30000/v1/videos
+  job=$(curl -fsS "$api" -H 'Content-Type: application/json' -d '{
+    "prompt": "A ferry crosses a quiet harbor. Waves lap against the hull.",
+    "target": {"resolution":"720p","aspect_ratio":"16:9","fps":25,"duration_seconds":2},
+    "quality":"high","enable_cache_dit":false,"seed":42,
+    "num_inference_steps":16,"guidance_scale":1
+  }')
+  id=$(printf '%s' "$job" | jq -er '.id')
+  for i in $(seq 1 600); do
+    job=$(curl -fsS "$api/$id")
+    case "$(printf '%s' "$job" | jq -er '.status')" in
+      completed) break ;;
+      queued|in_progress|processing|running) sleep 3 ;;
+      *) printf '%s\n' "$job" >&2 && exit 1 ;;
+    esac
+  done
+  printf '%s' "$job" | jq -e '.status == "completed"' >/dev/null || {
+    echo "Timed out waiting for $id" >&2 && exit 1
+  }
+  curl -fsS "$api/$id/content" -o clip.mp4
+  ffprobe -v error -show_entries stream=codec_type,width,height,avg_frame_rate,nb_frames,sample_rate,channels -of json clip.mp4
+)
+```
+
+Check for both video and audio streams. Set `target.duration_seconds` to `10` for the longer test. To change the input, edit the JSON in the same POST request.
+
+- **Text (T2VA):** Keep `guidance_scale` at `1` and omit `negative_prompt`. Default sampling is 16 Euler steps with synchronized 44.1 kHz stereo audio.
+- **First frame (I2VA):** Set `input_reference` (or `--image-path` in `sglang generate`) to a server-readable image. MAGI-2 center-crops it and holds the first video latent clean at every step.
+- **Multimodal references (Ref2VA):** Pass `reference_groups` with server-readable paths; slots map to `ref_1`, `ref_2`, ... in list order. Reference images guide appearance without locking the opening frame, and can be combined with `input_reference`.
+
+```json Mixed image, video+audio, and standalone audio references
+{
+  "prompt": "Show the ferry from ref_1 moving as in ref_2, with the harbor sounds from ref_3.",
+  "reference_groups": [
+    {"image_path": "/data/ferry.png"},
+    {"video_path": "/data/motion.mp4", "audio_path": "/data/motion.mp4"},
+    {"audio_path": "/data/harbor.wav"}
+  ]
+}
+```
+
+Input limits are **50 images, 10 videos, and 10 standalone audio clips** (2–30 s per clip, up to 60 s total per kind).
+
+### Set duration, resolution, and frame rate
+
+Use the nested `target` object and omit top-level `fps` and `num_frames`:
+
+- **720p at 25 fps (default):** 1280 × 720 for 16:9. Frame count aligns to `4n + 2` including a repeated last frame (`50, 126, 250, 378, 502, 750` frames for `2, 5, 10, 15, 20, 30` seconds).
+- **540p at 12.5 fps:** Set `target.resolution` to `"540p"` and `target.fps` to `12.5` (896 × 512 for 16:9; `4n + 1` frames, e.g. `125` frames for 10 seconds). Both resolutions support all six native aspect ratios (`16:9`, `9:16`, `4:3`, `3:4`, `1:1`, `21:9`).
+
+### Override Cache-DiT presets per request
+
+With `"enable_cache_dit": true`, MAGI-2 defaults to **`W8-S5` (`magi2_s5`)** — skipping video computation on late steps `8, 10, 11, 13, 14` while updating audio against cached video KV when memory permits. To switch schedules without restarting the server, pass `cache_dit_params`:
+
+```json Per-request Cache-DiT preset override
+{
+  "enable_cache_dit": true,
+  "cache_dit_params": { "scm_preset": "magi2_s4" }
+}
+```
+
+## 6. Check speed and quality
+
+### Text to video with audio
+
+These measurements use MAGI-2 Base revision `3cd23d8b`. The airport departure board prompt generates 10 seconds at 1280 × 720, 25 fps (250 frames), 16 Euler steps and seed 42. Each GPU group lists Reference, Balanced and Fast in order. Speedup is relative to BF16 on the same hardware. On NVIDIA it also reflects placement, because the BF16 runs stream part of the DiT from host memory (see the [resident layers](#4-choose-a-hardware-configuration)). D2, D3 and D4 give the number of initial dense steps.
+
+<table>
+  <thead><tr><th>GPUs</th><th>Profile</th><th>Time (speedup)</th><th>Peak GiB/GPU</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
+  <tbody>
+    <tr><td>4 × B300</td><td>BF16</td><td>229.79 s (1.00×)</td><td>214.75</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>4 × B300</td><td>FP8 + FA</td><td>153.47 s (1.50×)</td><td>192.39</td><td>18.98 dB</td><td>0.2923</td><td>0.9770</td></tr>
+    <tr><td>4 × B300</td><td>FP8 + Sol D3</td><td>122.57 s (1.87×)</td><td>192.39</td><td>19.31 dB</td><td>0.3055</td><td>0.9694</td></tr>
+    <tr><td>4 × H200</td><td>BF16</td><td>518.42 s (1.00×)</td><td>84.88</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>4 × H200</td><td>FP8 + FA</td><td>360.93 s (1.44×)</td><td>110.36</td><td>20.31 dB</td><td>0.1844</td><td>0.9731</td></tr>
+    <tr><td>4 × H200</td><td>FP8 + Sol D2</td><td>217.23 s (2.39×)</td><td>110.36</td><td>19.02 dB</td><td>0.2961</td><td>0.9259</td></tr>
+    <tr><td>8 × H200</td><td>BF16</td><td>269.03 s (1.00×)</td><td>103.45</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>8 × H200</td><td>FP8 + FA</td><td>178.96 s (1.50×)</td><td>114.50</td><td>22.96 dB</td><td>0.1620</td><td>0.9953</td></tr>
+    <tr><td>8 × H200</td><td>FP8 + Sol D4</td><td>115.54 s (2.33×)</td><td>114.50</td><td>22.61 dB</td><td>0.1902</td><td>0.9859</td></tr>
+    <tr><td>8 × MI355X</td><td>BF16</td><td>132.99 s (1.00×)</td><td>154.38</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>8 × MI355X</td><td>FP8 + MXFP8 attention</td><td>68.50 s (1.94×)</td><td>225.80</td><td>19.74 dB</td><td>0.2670</td><td>0.9832</td></tr>
+    <tr><td>8 × MI355X</td><td>A8W4 + AITER</td><td>56.58 s (2.35×)</td><td>88.98</td><td>18.62 dB</td><td>0.2977</td><td>0.4133</td></tr>
+  </tbody>
+</table>
+
+On four B300s, D2 finished in 119.36 s with PCM cosine 0.8255. D3 retained more of the waveform. On eight H200s, D4 improved LPIPS from 0.2742 to 0.1902 compared with D2 on this prompt. Check speech and motion on your own inputs before reducing the number of dense steps.
+
+On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU and saved 11.92 s over Balanced. PCM cosine fell from 0.9832 to 0.4133 on this prompt. Listen to both clips to assess speech quality. Balanced exceeded BF16 peak memory because it retained a BF16 copy of the experts for non-video tokens.
+
+<Accordion title="Measurement method and warmup">
+- **Software** used Transformers 5.19.0 and PyTorch 2.15.0+cu134 on NVIDIA or 2.11.0+rocm10.0.0 on AMD. The eight-GPU MI355X runs enabled `SGLANG_ROCM_MHA_V4=1`.
+- **Timing** measures the slowest rank from pipeline entry through audio and video decoding. It excludes model loading, HTTP and MP4 encoding. Each row is a single observation following a shorter request. The B300 Sol row uses a repeat (144.47 s on the first request after reloading). Four H200s ran D2 first. Eight H200s ran D4 after D2. Warm each configuration separately before comparing steady-state latency.
+- **Memory** is the highest `torch.cuda.max_memory_allocated()` across ranks. It excludes unused allocator reservations and external buffers. Caching video KV can increase memory use even with smaller weights.
+- **Quality** compares against the same input on the same hardware in BF16 before encoding. PSNR uses global RGB error over all frames. LPIPS uses AlexNet v0.1 on 25 evenly spaced full-resolution frames. PCM cosine compares aligned stereo waveforms. These metrics measure similarity to one output. Listen to the audio and check identity and motion separately.
+</Accordion>
+
+<a id="sol-mi355x-results" />
+
+### Sol on 8× MI355X
+
+These 720p runs compare Balanced with `beta=0.5` and S7. Speedup is relative to Balanced. LPIPS and PCM cosine compare each clip with BF16.
+
+<table>
+  <thead><tr><th>Input</th><th>BF16</th><th>Balanced</th><th>Sol + S7 (speedup)</th><th>Peak GiB/GPU</th><th>LPIPS ↓ Balanced / Sol</th><th>PCM cosine ↑ Balanced / Sol</th></tr></thead>
+  <tbody>
+    <tr><td>Text, 10 s</td><td>132.29 s</td><td>68.51 s</td><td>47.65 s (1.44×)</td><td>225.81</td><td>0.2670 / 0.2837</td><td>0.9832 / 0.9817</td></tr>
+    <tr><td>First frame, 10 s</td><td>131.19 s</td><td>67.81 s</td><td>48.76 s (1.39×)</td><td>225.82</td><td>0.0020 / 0.0083</td><td>0.9981 / 0.9980</td></tr>
+    <tr><td>Three references, 10 s</td><td>145.32 s</td><td>74.71 s</td><td>53.64 s (1.39×)</td><td>227.28</td><td>0.2159 / 0.2209</td><td>0.9980 / 0.9853</td></tr>
+    <tr><td>Text, 15 s</td><td>278.18 s</td><td>142.28 s</td><td>95.49 s (1.49×)</td><td>240.12</td><td>0.3252 / 0.3415</td><td>0.9391 / 0.9414</td></tr>
+  </tbody>
+</table>
+
+Each row is one offline run with seed 42, timed as in the table above. The speedup combines sparse attention and two more skipped video steps. On the 10-second text clip, S7 with dense attention took 59.23 s. Only the first-frame clip contains a short spoken line, so check dialogue on your own inputs.
+
+### 540p at 12.5 fps
+
+These runs use the same prompt, seed, step count and weights at 896 × 512 and 12.5 fps (125 frames, 10 seconds). Each time is the second identical request after loading. Balanced and Fast use W8-S5.
+
+<table>
+  <thead><tr><th>GPUs</th><th>Profile</th><th>Time (speedup)</th><th>Peak GiB/GPU</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
+  <tbody>
+    <tr><td>4 × B300</td><td>BF16</td><td>40.80 s (1.00×)</td><td>206.43</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>4 × B300</td><td>FP8 + FA</td><td>19.68 s (2.07×)</td><td>157.45</td><td>25.28 dB</td><td>0.1544</td><td>0.9821</td></tr>
+    <tr><td>4 × H200</td><td>BF16</td><td>60.43 s (1.00×)</td><td>76.63</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>4 × H200</td><td>FP8 + FA</td><td>43.91 s (1.38×)</td><td>76.94</td><td>18.14 dB</td><td>0.3882</td><td>0.9922</td></tr>
+    <tr><td>8 × H200</td><td>BF16</td><td>34.12 s (1.00×)</td><td>97.26</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>8 × H200</td><td>FP8 + FA</td><td>18.43 s (1.85×)</td><td>97.18</td><td>17.60 dB</td><td>0.3948</td><td>0.9062</td></tr>
+    <tr><td>8 × MI355X</td><td>BF16</td><td>14.84 s (1.00×)</td><td>147.98</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>8 × MI355X</td><td>FP8 + MXFP8 attention</td><td>9.20 s (1.61×)</td><td>204.95</td><td>18.94 dB</td><td>0.3955</td><td>0.9848</td></tr>
+    <tr><td>8 × MI355X</td><td>A8W4 + AITER</td><td>8.54 s (1.74×)</td><td>68.07</td><td>17.10 dB</td><td>0.4246</td><td>0.9806</td></tr>
+  </tbody>
+</table>
+
+The BF16 runs on NVIDIA stream part of the DiT from host memory, as in the 720p table. The first request after loading is slower. On four B300s, Balanced took 33.03 s on its first request. The table omits Sol on NVIDIA because this clip has 58,293 valid tokens, below the 65,536-token minimum. On four B300s, the Sol server ran every step dense and took 19.65 s.
+
+### Image conditioning
+
+<table>
+  <thead><tr><th>GPUs</th><th>Input</th><th>BF16</th><th>FP8 + Sol + S5</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
+  <tbody>
+    <tr><td>4 × B300</td><td>First frame</td><td>230.64 s</td><td>138.04 s (D3)</td><td>32.54 dB</td><td>0.0128</td><td>0.9949</td></tr>
+    <tr><td>4 × B300</td><td>Three references</td><td>252.26 s</td><td>158.80 s (D3)</td><td>19.53 dB</td><td>0.2083</td><td>0.5746</td></tr>
+    <tr><td>8 × H200</td><td>First frame</td><td>269.25 s</td><td>121.49 s (D4)</td><td>33.48 dB</td><td>0.0105</td><td>0.9965</td></tr>
+    <tr><td>8 × H200</td><td>Three references</td><td>306.06 s</td><td>139.78 s (D4)</td><td>20.33 dB</td><td>0.1936</td><td>0.9781</td></tr>
+  </tbody>
+</table>
+
+The three-image examples use different inputs across machines. On the B300 example, audio similarity also dropped with FP8 + FA + S5 (0.3314). For audio-sensitive references, start with BF16 and test quantization, caching and sparse attention separately.
+
+A separate four-H200 **HTTP** check took 518.56 s with BF16 and 227.28 s with Sol D2 for a first-frame dialogue clip. This measures submission through completion polling and excludes the file download.
+
+See [MAGI-2 optimization](https://github.com/sgl-project/sglang/blob/6a10b48e052d6288810cdd89620b26d1775bc483/docs/docs/sglang-diffusion/magi2-optimization.mdx) for attention, expert kernels, communication and cache schedules.
