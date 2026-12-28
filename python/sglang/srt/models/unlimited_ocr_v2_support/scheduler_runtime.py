@@ -13,6 +13,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.models.unlimited_ocr_v2_support.async_shm import (
+    AsyncShmMaterializer,
     create_async_shm_materializer,
 )
 from sglang.srt.models.unlimited_ocr_v2_support.document_prefetch import (
@@ -28,10 +29,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import (
 from sglang.srt.models.unlimited_ocr_v2_support.overlap_release import (
     DeferredOverlapRelease,
 )
-from sglang.srt.models.unlimited_ocr_v2_support.request_receiver import (
-    UocrRequestReceiver,
-)
-from sglang.srt.runtime_context import get_schedule
+from sglang.srt.runtime_context import get_mm, get_parallel, get_schedule
 
 if TYPE_CHECKING:
     import torch
@@ -40,6 +38,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.overlap_utils import FutureMap
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
     from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
@@ -125,6 +124,23 @@ class UocrSchedulerRuntime:
         """Release reuse and prefetch state of a dropped or aborted request."""
         self._reuse.on_req_dropped(req)
         self._prefetch.release_early(req.rid)
+
+    def free_for_admission(self, waiting_queue: IndexedReqList) -> bool:
+        return self._reuse.free_for_admission(waiting_queue)
+
+    def defer_new_document(
+        self, *, req: Req, adder: PrefillAdder, nothing_running: bool
+    ) -> bool:
+        return self._reuse.defer_new_document(
+            req=req, adder=adder, nothing_running=nothing_running
+        )
+
+    def on_no_token(
+        self, *, req: Req, adder: PrefillAdder, nothing_running: bool
+    ) -> bool:
+        return self._reuse.on_no_token(
+            req=req, adder=adder, nothing_running=nothing_running
+        )
 
     def free_for_decode(self, batch: ScheduleBatch) -> None:
         """Evict retained windows before the decode batch would retract."""
@@ -258,23 +274,26 @@ class UocrSchedulerRuntime:
     def close(self) -> None:
         self._crop_transfer.close()
 
-    def create_request_receiver(
-        self, *, parallel, attn_dp_enabled: bool, mm_feature_transport: str, **kwargs
-    ) -> UocrRequestReceiver:
-        materializer = create_async_shm_materializer(
-            max_recv_per_poll=kwargs["max_recv_per_poll"],
+    def create_async_shm_materializer(
+        self,
+        *,
+        max_recv_per_poll: int,
+        scripted_runtime: bool,
+        rust_server: bool,
+    ) -> Optional[AsyncShmMaterializer]:
+        parallel = get_parallel()
+        return create_async_shm_materializer(
+            max_recv_per_poll=max_recv_per_poll,
             tp_size=parallel.tp_size,
             pp_size=parallel.pp_size,
             dp_size=parallel.num_dp_ranks,
-            attn_cp_size=parallel.attn_cp_size if attn_dp_enabled else 1,
+            attn_cp_size=parallel.attn_cp_size if parallel.attn_dp_enabled else 1,
             nnodes=parallel.nnodes,
-            mm_feature_transport=mm_feature_transport,
-            scripted_runtime=kwargs["scripted_scheduler_hook"] is not None,
-            rust_server=kwargs["rust_server_mode"],
+            mm_feature_transport=get_mm().mm_feature_transport,
+            scripted_runtime=scripted_runtime,
+            rust_server=rust_server,
             is_unlimited_ocr=True,
         )
-        return UocrRequestReceiver(
-            **kwargs,
-            async_shm_materializer=materializer,
-            submit_crop_prefetch=self._crop_transfer.prefetch_requests,
-        )
+
+    def prefetch_requests(self, requests: List) -> None:
+        self._crop_transfer.prefetch_requests(requests)

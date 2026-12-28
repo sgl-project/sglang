@@ -57,6 +57,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
         scheduler.request_receiver.input_blocker = None
+        scheduler.request_receiver.async_shm_materializer = None
         scheduler.pause_state = PauseState()
         scheduler.pause_state.pause()
         self.enterContext(

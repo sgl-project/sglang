@@ -32,6 +32,7 @@ from sglang.srt.managers.io_struct import (
     tokenized_requests,
 )
 from sglang.srt.managers.load_snapshot import IntakeCounter
+from sglang.srt.managers.mm_utils import has_shm_features
 from sglang.srt.managers.scheduler_components.request_frame import (
     EMPTY_HEADER,
     RequestHeader,
@@ -80,6 +81,7 @@ class SchedulerRequestReceiver:
     mm_request_processor: Optional[MultimodalRequestProcessor] = None
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
+    async_shm_materializer: Optional[Any] = None
     # The generation requests taken in from a TokenizerManager, for the load
     # snapshot; in rust_server_mode the ``RustServer`` counts them instead.
     received: IntakeCounter = field(default_factory=IntakeCounter)
@@ -88,6 +90,8 @@ class SchedulerRequestReceiver:
     last_header: Optional[RequestHeader] = field(default=None, init=False)
 
     def __post_init__(self) -> None:
+        if self.async_shm_materializer is not None:
+            self.max_recv_per_poll = self.async_shm_materializer.max_recv_per_poll
         if self.use_multimodal_ipc:
             self.batch_wire = (
                 RequestBatchWire if self.rust_server_mode else PreparedRequestBatchWire
@@ -104,7 +108,17 @@ class SchedulerRequestReceiver:
         local_reqs are aborts the caller decided on this rank; they ride the
         same broadcast as the pulled requests.
         """
-        return self._recv_requests(local_reqs)
+        if self.async_shm_materializer is not None:
+            return self._recv_requests_async(local_reqs)
+        if not self._advance_poll_gate():
+            return []
+
+        recv_reqs = self._recv_and_broadcast(local_reqs)
+
+        if self.mm_request_processor is not None:
+            self.mm_request_processor.prepare_features(recv_reqs)
+
+        return recv_reqs
 
     def send_pp_reqs(self, reqs: List) -> List[P2PWork]:
         """Relay a stage's requests and frame header to the next PP stage."""
@@ -128,13 +142,18 @@ class SchedulerRequestReceiver:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
 
     def has_pending(self) -> bool:
-        return False
+        return (
+            self.async_shm_materializer is not None
+            and self.async_shm_materializer.has_pending()
+        )
 
     def wait_for_progress(self) -> None:
-        pass
+        if self.async_shm_materializer is not None:
+            self.async_shm_materializer.wait_for_progress()
 
     def close(self) -> None:
-        pass
+        if self.async_shm_materializer is not None:
+            self.async_shm_materializer.shutdown()
 
     def _advance_poll_gate(self) -> bool:
         if self.scripted_scheduler_hook is not None:
@@ -143,16 +162,32 @@ class SchedulerRequestReceiver:
             self.get_last_batch()
         )
 
-    def _recv_requests(self, local_reqs: Optional[List[AbortReq]]) -> List:
-        if not self._advance_poll_gate():
-            return []
+    def _recv_requests_async(self, local_reqs: Optional[List[AbortReq]]) -> List:
+        materializer = self.async_shm_materializer
+        ready = materializer.pop_ready()
 
-        recv_reqs = self._recv_and_broadcast(local_reqs)
+        if not self._advance_poll_gate() or not materializer.reserve_receive(
+            extra_items=len(local_reqs or ())
+        ):
+            return ready
 
-        if self.mm_request_processor is not None:
-            self.mm_request_processor.prepare_features(recv_reqs)
+        try:
+            recv_reqs = self._recv_and_broadcast(local_reqs)
+            materializer.submit(
+                recv_reqs,
+                finalize=(
+                    self.mm_request_processor.prepare_features
+                    if self.mm_request_processor is not None
+                    else lambda _reqs: None
+                ),
+                has_shm=has_shm_features,
+            )
+            ready = ready + materializer.pop_ready()
+        except BaseException:
+            materializer.cancel_receive()
+            raise
 
-        return recv_reqs
+        return ready
 
     def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
         recv_reqs, header = self._pull_raw_reqs()

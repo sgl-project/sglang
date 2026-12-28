@@ -6,12 +6,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.scheduler_components.request_receiver import (
+    SchedulerRequestReceiver,
+)
 from sglang.srt.models.unlimited_ocr_v2_support.async_shm import (
     AsyncShmMaterializer,
     create_async_shm_materializer,
-)
-from sglang.srt.models.unlimited_ocr_v2_support.request_receiver import (
-    UocrRequestReceiver,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -213,8 +213,7 @@ class AsyncShmMaterializerTest(CustomTestCase):
         coordinator.cancel_receive()
 
         # The receiver stops pulling at the materializer's batch, and only then.
-        limit_reached = UocrRequestReceiver.recv_limit_reached
-        receiver = UocrRequestReceiver(
+        bounded = SchedulerRequestReceiver(
             recv_from_tokenizer=None,
             recv_skipper=None,
             input_blocker=None,
@@ -222,13 +221,20 @@ class AsyncShmMaterializerTest(CustomTestCase):
             get_last_batch=lambda: None,
             rust_server_mode=False,
             async_shm_materializer=coordinator,
-            submit_crop_prefetch=Mock(),
         )
         limit = coordinator.max_recv_per_poll
-        self.assertFalse(limit_reached(receiver, limit - 1))
-        self.assertTrue(limit_reached(receiver, limit))
-        receiver.async_shm_materializer = None
-        self.assertFalse(limit_reached(receiver, 10_000))
+        self.assertFalse(bounded.recv_limit_reached(limit - 1))
+        self.assertTrue(bounded.recv_limit_reached(limit))
+
+        unbounded = SchedulerRequestReceiver(
+            recv_from_tokenizer=None,
+            recv_skipper=None,
+            input_blocker=None,
+            max_recv_per_poll=-1,
+            get_last_batch=lambda: None,
+            rust_server_mode=False,
+        )
+        self.assertFalse(unbounded.recv_limit_reached(10_000))
 
 
 if __name__ == "__main__":

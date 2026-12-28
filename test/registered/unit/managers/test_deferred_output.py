@@ -186,6 +186,7 @@ def test_held_responses_do_not_change_idle_state():
     scheduler = _scheduler()
     scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
     scheduler.request_receiver.input_blocker = None
+    scheduler.request_receiver.async_shm_materializer = None
     scheduler.pause_state = PauseState()
     scheduler.last_batch = None
     scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
