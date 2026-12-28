@@ -1,0 +1,256 @@
+"""SGLANG_GLM53_FLASH_PRESET: one decode env var per GLM-5.3-Flash NVFP4 GB300 AgentX submission point.
+
+Each preset expands to that point's exact optimization-switch set (on/off and kernel-selection switches) as
+verified (image validation lowlat-f0f3516, renders exp/iv-*-p{1,3,6,8,9}), under the agentx-final-v2 names
+(notes/flag-rename-map.md). It does not hold infra / serving env (NCCL_*, MC_*, DYN_*, NVSHMEM_*,
+SGLANG_DISAGGREGATION_*, SGLANG_MOONCAKE_*, timeouts, threading, CUTE_DSL_ARCH, HF_*), capacity knobs, the
+precision pins, the warmup switches, SGLANG_SIMULATE_ACC_* or anything prefill sets: the recipe keeps those.
+
+Expansion happens when sglang.srt.environ is imported (the first sglang import of every process, before sglang or
+sgl-nvidia-mega reads a switch) with os.environ.setdefault: an explicitly set variable wins, and the scheduler, TP
+workers and any spawned child inherit the expanded values through the environment.
+
+Stdlib only: this module is imported from sglang.srt.environ.
+"""
+
+import os
+
+PRESET_ENV = "SGLANG_GLM53_FLASH_PRESET"
+
+# Shared by all five presets.
+_COMMON = {
+    "SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH": "1",
+    "SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING": "1",
+    "SGLANG_OPT_EH_NORM_SM103": "1",
+    "SGLANG_OPT_EH_NORM_SM103_HALF_WARPS": "4",
+    "SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION": "1",
+    "SGLANG_ENABLE_METADATA_GLUE_GRAPH": "0",
+    "SGLANG_SPEC_DRAFT_ARGMAX_EXCHANGE": "1",
+    "SGLANG_SPEC_DRAFT_TOPK1_SINK": "1",
+    "SGLANG_SPEC_DRAFT_INPUT_NO_COPY": "1",
+    "SGLANG_NEXTN_MOE_DEFER_FINALIZE": "1",
+    "SGLANG_OPT_MULTIMEM_AG_MNNVL": "1",
+    "SGLANG_OPT_BF16_TGV_H4096_DISPATCH": "1",
+    "SGLANG_NVIDIA_MEGA_MOE_FUSED_ROUTE_MAX_M": "4",
+    "SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP4_SHAPES": "1",
+    "SGLANG_OPT_INDEXER_HEAD_GATE_FUSED": "1",
+    "SGLANG_NVIDIA_MEGA_LM_HEAD_FI": "1",
+    "SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH": "1",
+    "SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER": "1",
+    "SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL": "1",
+    "SGLANG_NVIDIA_MEGA_KDA_CLUSTER_FOLD_GATE_PROJ": "1",
+    "SGLANG_OPT_DSA_ABSORB_UNDER_INDEXER": "1",
+    "SGLANG_OPT_DSA_QFP8_ON_ALT": "1",
+    "SGLANG_OPT_DSA_NOPE_PT_FUSED": "1",
+    "SGLANG_OPT_INDEXER_QPATH_FUSED": "1",
+    "SGLANG_OPT_INDEXER_HEAD_GATE_SIDE": "1",
+    "SGLANG_ENABLE_EMBED_REPLICATION": "1",
+    "SGLANG_OPT_DSA_ABSORB_DRAFT": "1",
+    "SGLANG_NVIDIA_MEGA_MOE_FUSED_INPUT_QUANT": "1",
+    "SGLANG_NVIDIA_MEGA_MOE_FAST_PACK": "1",
+    "SGLANG_NVIDIA_MEGA_MOE_RING_DEPTH": "3",
+    "SGLANG_NVIDIA_MEGA_L2_PREFETCH": "1",
+    "SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER": "pl2",
+    "SGLANG_NVIDIA_MEGA_L2_PREFETCH_CTAS": "0",
+    "SGLANG_NVIDIA_MEGA_L2_PREFETCH_MODE": "strided",
+    "SGLANG_NVIDIA_MEGA_L2_PREFETCH_MB": "26",
+    "SGLANG_NVIDIA_MEGA_L2_PREFETCH_POINTS": "attn",
+    "SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH": "0",
+    "SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH_CHAIN_VERIFY": "1",
+    "SGLANG_SPEC_STEP_GRAPH_FUSED_INPUT_COPY": "1",
+    "SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH_PD_DECODE": "1",
+    "SGLANG_NVIDIA_MEGA_MOE_FLASH_MAX_M": "32",
+    "SGLANG_OPT_DSA_DRAFT_SIBLING_METADATA_FUSED_COPY": "1",
+    "SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS": "1",
+    "SGLANG_OPT_SPEC_SPLIT_ROW_ARGMAX": "1",
+    "SGLANG_NVIDIA_MEGA_ARMHC_FAST_SINKHORN": "0",
+    "SGLANG_NVIDIA_MEGA_ARMHC_DEFER_SINKHORN": "1",
+    "SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE": "1",
+    "SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL": "1",
+    "SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M": "28",
+    "SGLANG_NVIDIA_MEGA_KDA_VERIFY_TUNED_SCHEDULES": "1",
+    "SGLANG_OPT_BF16_GLM_TP4_TACTICS": "1",
+    "SGLANG_NVIDIA_MEGA_ARMHC_PUSH_TAIL": "1",
+    "SGLANG_OPT_DSA_INDEXER_STREAM_SCHED": "1",
+    "SGLANG_NVIDIA_MEGA_KDA_PERSIST": "1",
+    "SGLANG_NVIDIA_MEGA_MOE_QUANT_BEFORE_WAIT": "1",
+    "SGLANG_NVIDIA_MEGA_ARMHC_XFIRST": "1",
+    "SGLANG_OPT_DSA_DECODE_ABSORB_SPLIT_STREAMS": "1",
+    "SGLANG_OPT_DSA_INDEXER_PRELAUNCH": "1",
+    "SGLANG_OPT_INDEXER_HEAD_GATE_UNROLL": "1",
+}
+
+
+
+class Preset:
+    def __init__(self, name, doc, flags):
+        self.name, self.__doc__, self.flags = name, doc, dict(flags)
+
+
+PRESETS = {}
+
+
+def _add(name, doc, flags):
+    PRESETS[name] = Preset(name, doc, flags)
+
+_add(
+    "gb300-tp4-c44",
+    """#3 v-r3n12b-int12pd-c44: GB300, 1 prefill tray (2x TP2) + 5 TP4 decode workers, concurrency 44.
+    The base TP4 decode stack: the megakernel step graph, the ARMHC cluster all-reduce + mHC, the KDA cluster
+    and persistent verify kernels, the flash MoE, the L2 weight prefetch, the DSA indexer / absorb fusions and
+    stream schedule, chain top-p verify, and the BF16 GLM TP4 tactics.""",
+    {
+        **_COMMON,
+    },
+)
+_add(
+    "gb300-tp4-c48",
+    """#1 v-r3n3c48-int13b: GB300, 1 prefill tray (2x TP2) + 3 TP4 decode workers, concurrency 48.
+    gb300-tp4-c44 + the DSA stage-metadata kernel + the BF16 GLM TP4 big-M tactics.""",
+    {
+        **_COMMON,
+        "SGLANG_OPT_DSA_STAGE_METADATA_KERNEL": "1",
+        "SGLANG_OPT_BF16_GLM_TP4_TACTICS_BIGM": "1",
+    },
+)
+_add(
+    "gb300-tp4-c1",
+    """#6 v-c1tp4pd1: GB300, 1 prefill tray (1x TP4) + 1 TP4 decode worker, concurrency 1.
+    gb300-tp4-c48 + the mega fused MoE router.""",
+    {
+        **_COMMON,
+        "SGLANG_OPT_DSA_STAGE_METADATA_KERNEL": "1",
+        "SGLANG_OPT_BF16_GLM_TP4_TACTICS_BIGM": "1",
+        "SGLANG_NVIDIA_MEGA_MOE_ROUTER_FUSED": "1",
+    },
+)
+_add(
+    "gb300-tp8-c1",
+    """#8 v-c1i18d-1w: GB300, 1 prefill tray (1x TP4) + 1 TP8 decode worker (2 trays, MNNVL), concurrency 1.
+    gb300-tp4-c1 + the TP8 set: ARMHC TP8 cluster + parallel lane poll, FlashInfer eh_proj / lm_head / fused_a at
+    TP8, the KDA persist PB/GOFF build options, the S8 step-graph glue (KDA conv commit, prelude, publish,
+    stream-ordered seq lens, grouped draft copy, ring commit), the S9 draft-extend top-1 / seed rows / DSA
+    chain-verify tree, the fused sparse MLA core with the merge in W_UV, the one-pass verify logits and the
+    S12 NextN draft fusions.""",
+    {
+        **_COMMON,
+        "SGLANG_OPT_DSA_STAGE_METADATA_KERNEL": "1",
+        "SGLANG_OPT_BF16_GLM_TP4_TACTICS_BIGM": "1",
+        "SGLANG_NVIDIA_MEGA_MOE_ROUTER_FUSED": "1",
+        "SGLANG_NVIDIA_MEGA_ARMHC_TP8_CLUSTER": "1",
+        "SGLANG_OPT_MLA_FUSED_A_FLASHINFER": "1",
+        "SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_FI": "1",
+        "SGLANG_NVIDIA_MEGA_LM_HEAD_FI_ALL_SHAPES": "1",
+        "SGLANG_OPT_DRAFT_EXTEND_GRAPH_TOP1_PROPOSAL": "1",
+        "SGLANG_OPT_DSA_SEED_ROWS_INDEX_SELECT": "1",
+        "SGLANG_OPT_DSA_CHAIN_VERIFY_TREE": "1",
+        "SGLANG_OPT_DSA_FUSED_SPARSE_MLA": "1",
+        "SGLANG_OPT_DSA_FUSED_SPARSE_MLA_W_UV": "1",
+        "SGLANG_OPT_KDA_CONV_COMMIT_ONE_LAUNCH": "1",
+        "SGLANG_OPT_SPEC_STEP_GRAPH_FUSED_PRELUDE": "1",
+        "SGLANG_OPT_SPEC_STEP_GRAPH_PUBLISH_IN_GRAPH": "1",
+        "SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS": "1",
+        "SGLANG_OPT_SPEC_STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER": "1",
+        "SGLANG_OPT_SPEC_DRAFT_DECODE_GROUPED_COPY": "1",
+        "SGLANG_OPT_SPEC_STEP_GRAPH_RING_COMMIT_ONE_LAUNCH": "1",
+        "SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_LANE_POLL": "1",
+        "SGLANG_OPT_DSA_VERIFY_LOGITS_ONE_PASS": "1",
+        "SGLANG_NVIDIA_MEGA_KDA_PERSIST_BATCHED_K_POLL": "1",
+        "SGLANG_NVIDIA_MEGA_KDA_PERSIST_GATE_OFF_CRITICAL_PATH": "1",
+        "SGLANG_OPT_NEXTN_EMBED_EH_NORM_FUSED": "1",
+        "SGLANG_OPT_NEXTN_DRAFT_AR_FUSION": "1",
+        "SGLANG_OPT_NEXTN_LAZY_ZERO_BUFFER": "1",
+    },
+)
+_add(
+    "gb300-tp8-c1-2w",
+    """#9 v-c1i18n-2w-b2: GB300, 1 prefill tray (1x TP4) + 2 TP8 decode workers (4 trays), concurrency 1
+    (frontend: --router-session-affinity-mode soft).
+    gb300-tp8-c1 + ARMHC parallel poll + parallel tail, KDA persist acquire-exit ticket, MoE SMEM expert
+    scales + skip exit cluster barrier, fused sparse MLA W_UV=2 + bulk KV gather, B1 dynamic-tile verify
+    logits, the S14 indexer q chain (deferred KV-norm join, fused q proj + norm, fused k gate GEMM), FlashInfer
+    autotune side stream, the S15 NextN draft hop (no extend) + attention front + inline draft q chain, the S16
+    draft MoE in one launch, the NVFP4 CuTe-DSL low-latency GEMM up to M 8, the S18 mHC terminal fused norm
+    and the small embedding gather.""",
+    {
+        **_COMMON,
+        "SGLANG_OPT_DSA_STAGE_METADATA_KERNEL": "1",
+        "SGLANG_OPT_BF16_GLM_TP4_TACTICS_BIGM": "1",
+        "SGLANG_NVIDIA_MEGA_MOE_ROUTER_FUSED": "1",
+        "SGLANG_NVIDIA_MEGA_ARMHC_TP8_CLUSTER": "1",
+        "SGLANG_OPT_MLA_FUSED_A_FLASHINFER": "1",
+        "SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_FI": "1",
+        "SGLANG_NVIDIA_MEGA_LM_HEAD_FI_ALL_SHAPES": "1",
+        "SGLANG_OPT_DRAFT_EXTEND_GRAPH_TOP1_PROPOSAL": "1",
+        "SGLANG_OPT_DSA_SEED_ROWS_INDEX_SELECT": "1",
+        "SGLANG_OPT_DSA_CHAIN_VERIFY_TREE": "1",
+        "SGLANG_OPT_DSA_FUSED_SPARSE_MLA": "1",
+        "SGLANG_OPT_DSA_FUSED_SPARSE_MLA_W_UV": "2",
+        "SGLANG_OPT_KDA_CONV_COMMIT_ONE_LAUNCH": "1",
+        "SGLANG_OPT_SPEC_STEP_GRAPH_FUSED_PRELUDE": "1",
+        "SGLANG_OPT_SPEC_STEP_GRAPH_PUBLISH_IN_GRAPH": "1",
+        "SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS": "1",
+        "SGLANG_OPT_SPEC_STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER": "1",
+        "SGLANG_OPT_SPEC_DRAFT_DECODE_GROUPED_COPY": "1",
+        "SGLANG_OPT_SPEC_STEP_GRAPH_RING_COMMIT_ONE_LAUNCH": "1",
+        "SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_LANE_POLL": "1",
+        "SGLANG_OPT_DSA_VERIFY_LOGITS_ONE_PASS": "1",
+        "SGLANG_NVIDIA_MEGA_KDA_PERSIST_BATCHED_K_POLL": "1",
+        "SGLANG_NVIDIA_MEGA_KDA_PERSIST_GATE_OFF_CRITICAL_PATH": "1",
+        "SGLANG_NVIDIA_MEGA_KDA_PERSIST_ACQUIRE_EXIT_TICKET": "1",
+        "SGLANG_OPT_NEXTN_EMBED_EH_NORM_FUSED": "1",
+        "SGLANG_OPT_NEXTN_DRAFT_AR_FUSION": "1",
+        "SGLANG_OPT_NEXTN_LAZY_ZERO_BUFFER": "1",
+        "SGLANG_OPT_DSA_DEFER_KV_NORM_JOIN": "1",
+        "SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ": "1",
+        "SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_BUILD_DIR": "/tmp/sglang_h89_iq",
+        "SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_NORM": "1",
+        "SGLANG_OPT_DSA_INDEXER_FUSED_K_GATE_GEMM": "1",
+        "SGLANG_OPT_FLASHINFER_AUTOTUNE_SIDE_STREAM": "1",
+        "SGLANG_OPT_NEXTN_DRAFT_HOP": "1",
+        "SGLANG_OPT_NEXTN_DRAFT_HOP_EXTEND": "0",
+        "SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL": "1",
+        "SGLANG_OPT_DSA_VERIFY_LOGITS_B1_DYNAMIC_TILES": "1",
+        "SGLANG_OPT_NEXTN_DRAFT_MOE_ONE_LAUNCH": "1",
+        "SGLANG_OPT_DSA_FUSED_SPARSE_MLA_BULK_KV_GATHER": "1",
+        "SGLANG_NVIDIA_MEGA_MOE_SMEM_EXPERT_SCALES": "1",
+        "SGLANG_NVIDIA_MEGA_MOE_SKIP_EXIT_CLUSTER_BARRIER": "1",
+        "SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_POLL": "1",
+        "SGLANG_OPT_NVFP4_CUTEDSL_LL_MAX_M": "8",
+        "SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT": "1",
+        "SGLANG_OPT_DSA_DRAFT_DECODE_Q_CHAIN_INLINE": "1",
+        "SGLANG_OPT_MHC_TERMINAL_FUSED_NORM": "1",
+        "SGLANG_OPT_SMALL_EMBEDDING_GATHER": "1",
+    },
+)
+
+
+# Filled by apply_preset_from_env(): (name, [(key, preset value, effective value)]) or None.
+RESOLVED = None
+
+
+def apply_preset_from_env(environ=None):
+    """Expand SGLANG_GLM53_FLASH_PRESET into environ with setdefault. Idempotent; raises on an unknown preset."""
+    global RESOLVED
+    environ = os.environ if environ is None else environ
+    name = environ.get(PRESET_ENV, "").strip()
+    if not name:
+        return None
+    if name not in PRESETS:
+        raise ValueError(f"{PRESET_ENV}={name!r} is not a preset; choose one of {sorted(PRESETS)}")
+    rows = []
+    for key, value in PRESETS[name].flags.items():
+        rows.append((key, value, environ.setdefault(key, value)))
+    RESOLVED = (name, rows)
+    return RESOLVED
+
+
+def startup_line():
+    """The one startup log line: the preset and every key=value it resolved; '(explicit, preset X)' marks a
+    value that an explicitly set variable overrides."""
+    if RESOLVED is None:
+        return None
+    name, rows = RESOLVED
+    parts = [k + "=" + eff + ("" if eff == val else f" (explicit, preset {val})") for k, val, eff in rows]
+    n_over = sum(eff != val for _, val, eff in rows)
+    return f"{PRESET_ENV}={name}: {len(rows)} switches, {n_over} overridden: " + " ".join(parts)

@@ -7,6 +7,12 @@ from contextlib import contextmanager
 from enum import IntEnum
 from typing import Any, Callable, Dict, Iterator, Optional
 
+from sglang.srt.presets.glm53_flash import apply_preset_from_env as _apply_glm53_flash_preset
+
+# SGLANG_GLM53_FLASH_PRESET: expand the preset's switches (os.environ.setdefault) before anything reads them; this is
+# the first sglang module every process imports, and children inherit the expanded environment.
+_apply_glm53_flash_preset()
+
 
 @functools.lru_cache(maxsize=1)
 def _default_hip() -> bool:

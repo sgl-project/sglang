@@ -181,6 +181,15 @@ asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 _is_cuda = is_cuda()
 
 
+def _log_glm53_flash_preset() -> None:
+    """One startup line: SGLANG_GLM53_FLASH_PRESET and every switch it resolved (expanded in sglang.srt.environ)."""
+    from sglang.srt.presets import glm53_flash
+
+    line = glm53_flash.startup_line()
+    if line is not None:
+        logger.info(line)
+
+
 def _server_args_for_logging(server_args: ServerArgs) -> Dict[str, Any]:
     return redact_server_args_secrets(server_args.resolved_dict())
 
@@ -1199,6 +1208,7 @@ class Engine(EngineScoreMixin, EngineBase):
 
         # Configure global environment
         configure_logger(server_args)
+        _log_glm53_flash_preset()
         server_args.resolve_once()
 
         _set_envs_and_config(server_args)
