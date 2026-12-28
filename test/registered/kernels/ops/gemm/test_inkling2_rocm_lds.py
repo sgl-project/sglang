@@ -11,6 +11,7 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 from sglang.kernels.ops.gemm import inkling2_linear as linear
+from sglang.kernels.ops.gemm import triton_lds
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -26,11 +27,12 @@ BF16 = 2
 
 @pytest.fixture
 def arch(monkeypatch, request):
-    monkeypatch.setattr(linear, "_is_hip", True)
+    monkeypatch.delenv("TRITON_HIP_USE_ASYNC_COPY", raising=False)
+    monkeypatch.setattr(triton_lds, "_is_hip", True)
     monkeypatch.setattr(
-        linear,
+        triton_lds,
         "lds_layout",
-        lambda device: (LDS_BYTES[request.param], request.param == "gfx942"),
+        lambda device: (LDS_BYTES[request.param], request.param),
     )
     linear._k_group_partials_stages.cache_clear()
     return request.param
@@ -88,37 +90,49 @@ def test_router_tile_overflows_gfx942_at_three_stages(arch):
     assert linear._k_group_partials_stages(block_m, block_n, 256, BF16, DEVICE) == 2
 
 
-def test_fit_num_stages_is_a_noop_off_rocm(monkeypatch):
-    monkeypatch.setattr(linear, "_is_hip", False)
-    assert linear.fit_num_stages(4, 1 << 30, DEVICE) == 4
-
-
-@pytest.mark.parametrize("arch", list(LDS_BYTES), indirect=True)
-def test_one_stage_that_does_not_fit_raises(arch):
-    limit = LDS_BYTES[arch]
-    assert linear.fit_num_stages(3, limit, DEVICE) == (2 if arch == "gfx942" else 1)
-    with pytest.raises(ValueError, match="does not fit"):
-        linear.fit_num_stages(3, limit + 1, DEVICE)
+# Forcing async copy (or turning it off) changes what the compiler puts in LDS;
+# the fitted stage count must still match what it emits.
+@pytest.mark.parametrize(
+    "arch, async_copy, requested",
+    [("gfx942", "1", 3), ("gfx950", "0", 4)],
+    indirect=["arch"],
+)
+def test_fit_follows_forced_async_copy(arch, async_copy, requested, monkeypatch):
+    monkeypatch.setenv("TRITON_HIP_USE_ASYNC_COPY", async_copy)
+    monkeypatch.setenv("TRITON_ALWAYS_COMPILE", "1")
+    block_m, block_n = linear._k_group_blocks(128, 384)
+    stage_bytes = (block_m + block_n) * 256 * BF16
+    stages = triton_lds.fit_num_stages(requested, stage_bytes, DEVICE)
+    assert stages == (1 if arch == "gfx942" else 4)
+    assert _compile_partials(arch, block_m, block_n, stages, 384) <= LDS_BYTES[arch]
+    if arch == "gfx942":
+        assert _compile_partials(arch, block_m, block_n, 2, 384) > LDS_BYTES[arch]
 
 
 def test_lds_is_read_from_the_tensors_device(monkeypatch):
+    monkeypatch.delenv("TRITON_HIP_USE_ASYNC_COPY", raising=False)
     linear._k_group_partials_stages.cache_clear()
-    monkeypatch.setattr(linear, "_is_hip", True)
+    monkeypatch.setattr(triton_lds, "_is_hip", True)
     monkeypatch.setattr(linear.torch.cuda, "current_device", lambda: 0)
     asked = []
     monkeypatch.setattr(
-        linear, "lds_layout", lambda device: asked.append(device) or (65536, True)
+        triton_lds,
+        "lds_layout",
+        lambda device: asked.append(device) or (65536, "gfx942"),
     )
     linear._k_group_partials_stages(64, 32, 256, BF16, torch.device("cuda", 3))
     assert asked == [3]
 
 
 def test_stage_selection_cached_by_device_tile_dtype_and_request(monkeypatch):
+    monkeypatch.delenv("TRITON_HIP_USE_ASYNC_COPY", raising=False)
     linear._k_group_partials_stages.cache_clear()
-    monkeypatch.setattr(linear, "_is_hip", True)
+    monkeypatch.setattr(triton_lds, "_is_hip", True)
     calls = []
     monkeypatch.setattr(
-        linear, "lds_layout", lambda device: calls.append(device) or (65536, True)
+        triton_lds,
+        "lds_layout",
+        lambda device: calls.append(device) or (65536, "gfx942"),
     )
     choose = linear._k_group_partials_stages
     for _ in range(3):
