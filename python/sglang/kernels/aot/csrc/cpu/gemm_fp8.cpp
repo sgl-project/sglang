@@ -422,9 +422,9 @@ void fp8_scaled_mm_kernel_impl(
   const int64_t packed_K = get_row_size<packed_t>(K);
 
   if constexpr (std::is_same_v<scalar_t, at::BFloat16> && scale_mode == FP8ScaleMode::PerTensor) {
-    if (use_brgemm) {
-      // L2-aware K/N blocking for BF16 PerTensor prefill (~1 MB Btmp per core)
-      constexpr int64_t kMaxSingleK = 4096;
+    constexpr int64_t kMaxSingleK = 4096;
+    if (use_brgemm && K > kMaxSingleK) {
+      // L2-aware K-blocking for large-K BF16 PerTensor prefill (~1 MB Btmp + 512 KB C_acc per core)
       constexpr int64_t kBlockK = 2048;
       constexpr int64_t kCacheMB = 16;
       AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
@@ -460,44 +460,6 @@ void fp8_scaled_mm_kernel_impl(
                     out_strideM,
                     BLOCK_N,
                     kFP8_BIAS_F);
-              }
-            }
-          } else if (K <= kMaxSingleK) {
-            const int64_t CACHE_NB = std::clamp<int64_t>((512 * 1024) / (BLOCK_N * K), 1, 8);
-            at::BFloat16* Btmp = btmp_scratch.get<at::BFloat16>(CACHE_NB * BLOCK_N * K);
-            alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
-
-            for (int64_t nb_base = nb0; nb_base < nb1; nb_base += CACHE_NB) {
-              int64_t nb_cnt = std::min(CACHE_NB, nb1 - nb_base);
-              for (int64_t j = 0; j < nb_cnt; ++j) {
-                int64_t nb = nb_base + j;
-                int64_t nb_start = nb * BLOCK_N;
-                int64_t nb_size = std::min(N - nb_start, BLOCK_N);
-                unpack_B(Btmp + j * BLOCK_N * K, mat2 + nb_start * packed_K, nb_size, K, nb_size, BLOCK_N);
-              }
-              for (int64_t mb = mb0; mb < mb1; ++mb) {
-                int64_t mb_start = mb * BLOCK_M;
-                int64_t mb_size = std::min(M - mb_start, BLOCK_M);
-                const at::BFloat16* A_ptr = mat1 + mb_start * mat1_strideM;
-                for (int64_t j = 0; j < nb_cnt; ++j) {
-                  int64_t nb = nb_base + j;
-                  int64_t nb_start = nb * BLOCK_N;
-                  int64_t nb_size = std::min(N - nb_start, BLOCK_N);
-                  brgemm_with_post_op<at::BFloat16, PostOpScale::PerTensor, has_bias>(
-                      A_ptr,
-                      Btmp + j * BLOCK_N * K,
-                      out + mb_start * out_strideM + nb_start,
-                      Ctmp,
-                      scales2,
-                      has_bias ? bias + nb_start : nullptr,
-                      mb_size,
-                      nb_size,
-                      K,
-                      mat1_strideM,
-                      BLOCK_N,
-                      out_strideM,
-                      kFP8_BIAS_F);
-                }
               }
             }
           } else {
@@ -658,8 +620,9 @@ at::Tensor fp8_scaled_mm_dispatch(
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_scaled_mm_kernel_impl", [&] {
     cpu::Workspace ws;
-    constexpr bool uses_thread_local_scratch =
-        std::is_same_v<scalar_t, at::BFloat16> && (scale_mode == FP8ScaleMode::PerTensor);
+    constexpr int64_t kMaxSingleK = 4096;
+    const bool uses_thread_local_scratch =
+        std::is_same_v<scalar_t, at::BFloat16> && (scale_mode == FP8ScaleMode::PerTensor) && (K > kMaxSingleK);
     scalar_t* buffer =
         (use_brgemm && !uses_thread_local_scratch) ? ws.alloc<scalar_t>(num_threads * size_per_thread) : nullptr;
     fp8_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn, scale_mode>(
