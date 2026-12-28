@@ -48,6 +48,7 @@ class TestNvFp4MoeBackends(CustomTestCase):
         apply_router_weight_on_input: bool = False,
         w3_magnitude: float = 1.0,
         check_magnitude: bool = False,
+        check_halves: bool = False,
     ):
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
         from sglang.srt.layers.moe.topk import TopKConfig, select_experts
@@ -101,6 +102,7 @@ class TestNvFp4MoeBackends(CustomTestCase):
             }
             act_scale = 1.0 / (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX)
             for e in range(E):
+                ws = {}
                 for shard_id in ("w1", "w3", "w2"):
                     rows, cols = (
                         (intermediate_size, H)
@@ -109,10 +111,20 @@ class TestNvFp4MoeBackends(CustomTestCase):
                     )
                     # A w3 of another magnitude gets its own global scale.
                     magnitude = w3_magnitude if shard_id == "w3" else 1.0
-                    w = torch.randn(rows, cols, dtype=torch.bfloat16, device="cuda") * (
-                        magnitude / 10
+                    ws[shard_id] = torch.randn(
+                        rows, cols, dtype=torch.bfloat16, device="cuda"
+                    ) * (magnitude / 10)
+                # Marlin applies w1's global scale to both halves (and refuses
+                # differing ones on a shard it pads), so Marlin quantizes w1 and
+                # w3 with one scale that fits either.
+                gs13 = None
+                if backend == "marlin":
+                    amax = torch.maximum(ws["w1"].abs().max(), ws["w3"].abs().max())
+                    gs13 = FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / amax.to(torch.float32)
+                for shard_id, w in ws.items():
+                    w_q, sf_linear, gs, w_dequant = quantize_nvfp4_shard(
+                        w, gs=gs13 if shard_id in ("w1", "w3") else None
                     )
-                    w_q, sf_linear, gs, w_dequant = quantize_nvfp4_shard(w)
                     prefix = "w13" if shard_id in ("w1", "w3") else "w2"
                     shards = [
                         ("weight", w_q),
@@ -188,21 +200,25 @@ class TestNvFp4MoeBackends(CustomTestCase):
                 out = out[0] if isinstance(out, tuple) else out.hidden_states
 
             backend_used = layer.quant_method.get_moe_runner_backend(layer)
-            ref = self._torch_moe_reference(
-                x,
-                topk_weights,
-                topk_ids,
-                refs["w1"],
-                refs["w3"],
-                refs["w2"],
-                swiglu_limit,
-                # A W4A16 layer's activations are quantized with the default
-                # activation scale of 1.
-                act_scale=1.0 if is_w4a16 else act_scale,
-                apply_router_weight_on_input=apply_router_weight_on_input,
-                # Marlin keeps 16-bit activations.
-                fp4_activations=not backend_used.is_marlin(),
-            )
+
+            def reference(w1, w3):
+                return self._torch_moe_reference(
+                    x,
+                    topk_weights,
+                    topk_ids,
+                    w1,
+                    w3,
+                    refs["w2"],
+                    swiglu_limit,
+                    # A W4A16 layer's activations are quantized with the default
+                    # activation scale of 1.
+                    act_scale=1.0 if is_w4a16 else act_scale,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    # Marlin keeps 16-bit activations.
+                    fp4_activations=not backend_used.is_marlin(),
+                )
+
+            ref = reference(refs["w1"], refs["w3"])
             assert_output_close(self, out, ref)
             if check_magnitude:
                 # The cosine check cannot see a scale error, such as a router
@@ -210,6 +226,14 @@ class TestNvFp4MoeBackends(CustomTestCase):
                 # w1's global scale.
                 norm_ratio = (out.float().norm() / ref.norm()).item()
                 self.assertLess(abs(norm_ratio - 1), 0.1)
+            if check_halves:
+                # Gate and up are told apart: the output must not also match
+                # the reference with w1 and w3 swapped.
+                swapped = reference(refs["w3"], refs["w1"])
+                swapped_cos = torch.nn.functional.cosine_similarity(
+                    out.float().flatten(), swapped.flatten(), dim=0
+                ).item()
+                self.assertLess(swapped_cos, 0.99)
             return layer
 
     @staticmethod
@@ -273,6 +297,18 @@ class TestNvFp4MoeBackends(CustomTestCase):
                     "flashinfer_cutlass",
                     w3_magnitude=w3_magnitude,
                     check_magnitude=True,
+                )
+
+    def test_marlin(self):
+        """Gated widths no Marlin tile fits (96, Qwen3-30B-A3B's 768 at TP8)
+        are padded per half."""
+        for intermediate_size in (I, 96):
+            with self.subTest(intermediate_size=intermediate_size):
+                self._run_backend(
+                    "marlin",
+                    intermediate_size,
+                    check_magnitude=True,
+                    check_halves=True,
                 )
 
     def test_auto(self):
