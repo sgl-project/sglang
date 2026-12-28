@@ -57,7 +57,7 @@ def _copy_loader(param, loaded_weight, *args, **kwargs):
     param.data.copy_(loaded_weight)
 
 
-def _compressed_tensors_layer(w_q, w_s, k, n):
+def _build_compressed_tensors_layer(w_q, w_s, k, n):
     weight_args = QuantizationArgs(
         num_bits=8, type="float", strategy="group", group_size=GROUP_SIZE
     )
@@ -77,6 +77,11 @@ def _compressed_tensors_layer(w_q, w_s, k, n):
     layer.weight.data.copy_(w_q)
     layer.weight_scale.data.copy_(w_s)
     scheme.process_weights_after_loading(layer)
+    return scheme, layer
+
+
+def _compressed_tensors_layer(w_q, w_s, k, n):
+    scheme, layer = _build_compressed_tensors_layer(w_q, w_s, k, n)
     return lambda x: scheme.apply_weights(layer, x)
 
 
@@ -162,6 +167,25 @@ def test_both_methods_match(x_shape, n):
     ref = x.float().reshape(-1, k) @ _dequant(w_q, w_s).t()
     rel = (out_fp8.float().reshape(-1, n) - ref).norm() / ref.norm()
     assert rel < REL_TOL, f"relative error {rel:.4f} vs dequantized reference"
+
+
+def test_compressed_tensors_reload_in_place_matches_fresh_load():
+    torch.manual_seed(0)
+    k, n = 256, 128
+    old_q, old_s = _mxfp8_quantize(torch.randn(n, k, dtype=torch.bfloat16))
+    new_q, new_s = _mxfp8_quantize(torch.randn(n, k, dtype=torch.bfloat16))
+    new_q, new_s = new_q.to(DEVICE), new_s.to(DEVICE)
+    x = torch.randn(8, k, dtype=torch.bfloat16, device=DEVICE)
+
+    scheme, layer = _build_compressed_tensors_layer(
+        old_q.to(DEVICE), old_s.to(DEVICE), k, n
+    )
+    layer.weight.weight_loader(layer.weight, new_q)
+    layer.weight_scale.weight_loader(layer.weight_scale, new_s)
+    scheme.process_weights_after_loading(layer)
+
+    expected = _compressed_tensors_layer(new_q, new_s, k, n)(x)
+    torch.testing.assert_close(scheme.apply_weights(layer, x), expected, rtol=0, atol=0)
 
 
 def test_explicit_xpu_scaled_mm_backend_matches_auto():

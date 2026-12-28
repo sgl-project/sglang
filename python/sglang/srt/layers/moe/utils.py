@@ -1297,6 +1297,18 @@ def post_experts_reduction_group():
     return parallel.moe_tp_group
 
 
+def shared_expert_tp1_enabled() -> bool:
+    """Whether shared experts are replicated instead of TP-sharded.
+
+    An explicit environment value wins. Otherwise only DeepSeek-V4.1 XPU
+    prefill CP enables this process-local default.
+    """
+    value = envs.SGLANG_SHARED_EXPERT_TP1.get()
+    if envs.SGLANG_SHARED_EXPERT_TP1.is_set():
+        return bool(value)
+    return get_context().flags.xpu.dsv41_prefill_cp
+
+
 def post_experts_sum_is_one_all_reduce() -> bool:
     """Whether the sum an FFN leaves out when it skips its post-experts (or
     down-projection) all-reduce is one full-precision all-reduce over the TP
@@ -1310,7 +1322,7 @@ def post_experts_sum_is_one_all_reduce() -> bool:
         get_moe_a2a_backend().is_none()
         and not post_experts_output_is_complete(is_tp_path=True)
         and not get_exec().comm.enable_quant_communications
-        and not envs.SGLANG_SHARED_EXPERT_TP1.get()
+        and not shared_expert_tp1_enabled()
         and not get_lora().enable_lora
         # Some MoE blocks reduce EP and MoE-TP in two steps instead of merging.
         and not (parallel.moe_ep_size > 1 and parallel.moe_tp_size > 1)

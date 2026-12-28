@@ -145,6 +145,7 @@ from sglang.srt.layers.moe.utils import (
     is_deepep_class_backend,
     is_sbo_enabled,
     is_tbo_enabled,
+    shared_expert_tp1_enabled,
     should_add_replicated_moe_output,
     sum_post_experts_output,
 )
@@ -1031,7 +1032,7 @@ class DeepseekV2MoE(nn.Module):
                 or get_moe_a2a_backend().is_mscclpp()
                 or get_moe_a2a_backend().is_mlu()
                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
-                or envs.SGLANG_SHARED_EXPERT_TP1.get()
+                or shared_expert_tp1_enabled()
             )
             self.shared_experts = DeepseekV2MLP(
                 hidden_size=config.hidden_size,

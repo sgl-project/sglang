@@ -22,7 +22,6 @@ import msgspec
 import torch
 
 from sglang.srt.distributed import GroupCoordinator
-from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     can_use_dp_reduce_scatter,
     dp_gather_is_variable,
@@ -64,6 +63,7 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
     post_experts_reduction_group,
+    shared_expert_tp1_enabled,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import (
@@ -204,7 +204,7 @@ def _fused_consumer_sum() -> bool:
     # when the sum is deferred. Preserve these fused paths, but keep their
     # producer-side reduction order when no fused consumer is enabled.
     return (
-        (get_lora().enable_lora or envs.SGLANG_SHARED_EXPERT_TP1.get())
+        (get_lora().enable_lora or shared_expert_tp1_enabled())
         and get_moe_a2a_backend().is_none()
         and not get_exec().comm.enable_quant_communications
         and post_experts_reduction_group() is get_parallel().tp_group

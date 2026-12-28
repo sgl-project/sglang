@@ -159,12 +159,11 @@ class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
             return
         if not _is_xpu:
             return
-        # XPU keeps the weight [N, K] and the scale as a contiguous [K/32, N] e8m0
-        # (see xpu_mxfp8_scaled_mm_linear_kmajor).
-        weight_scale_e8m0 = (
+        # GEMMs read a contiguous [K/32, N] scale; retain the loaded [N, K/32]
+        # parameter so online reloads still use its checkpoint loader and shape.
+        layer.weight_scale_kmajor = (
             layer.weight_scale.data.view(torch.float8_e8m0fnu).t().contiguous()
         )
-        layer.weight_scale = torch.nn.Parameter(weight_scale_e8m0, requires_grad=False)
         # sgl_kernel.mxfp8_linear for large M: it reads a prepacked
         # copy of the weight and the [K/32, N] scale above.
         layer.weight_prepacked = None
@@ -211,12 +210,12 @@ def _apply_weights_xpu(
         return mxfp8_linear(
             x,
             weight_packed=layer.weight_prepacked,
-            weight_scale=layer.weight_scale,
+            weight_scale=layer.weight_scale_kmajor,
         )
     return xpu_mxfp8_scaled_mm_linear_kmajor(
         input=x,
         weight=layer.weight,
-        weight_scale=layer.weight_scale,
+        weight_scale=layer.weight_scale_kmajor,
         bias=bias,
         output_dtype=layer.orig_dtype,
     )

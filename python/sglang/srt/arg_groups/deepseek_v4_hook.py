@@ -140,28 +140,9 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
     logger.info("DeepSeek-V4.1 Engram tables: %s", config)
 
 
-def _apply_dsv41_xpu_env_defaults(server_args: ServerArgs) -> None:
-    """DeepSeek-V4.1 on XPU under prefill CP: the replicated shared expert, read
-    before the model is built; an explicit setting wins. The in-process switches
-    live in models/deepseek_common/dsv41_xpu.py."""
-    cfg = resolving_view(server_args)
-    if not (
-        get_platform().is_xpu
-        and cfg.enable_prefill_cp
-        and model_config_of(server_args).hf_config.model_type == "deepseek_v41"
-    ):
-        return
-    # The CP MoE prequant runs the replicated shared expert on the local shard;
-    # without CP it costs decode ~1 ms per step and breaks DSpark.
-    if not envs.SGLANG_SHARED_EXPERT_TP1.is_set():
-        envs.SGLANG_SHARED_EXPERT_TP1.set(True)
-
-
 def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None:
     """Apply DeepSeek V4 environment defaults, request limits, and validation."""
     cfg = resolving_view(server_args)
-    _apply_dsv41_xpu_env_defaults(server_args)
-
     # The kv-cache dtype default moved to the resolution pipeline
     # (arg_groups/overrides.py: _deepseek_v4_kv_cache_dtype), invoked here at
     # its legacy slot.

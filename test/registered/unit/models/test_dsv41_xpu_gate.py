@@ -6,7 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.moe.utils import shared_expert_tp1_enabled
 from sglang.srt.models.deepseek_common import dsv41_xpu
+from sglang.srt.runtime_context import get_context, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -19,11 +21,14 @@ V4 = SimpleNamespace(model_type="deepseek_v4")
 
 class TestDsv41XpuGate(CustomTestCase):
     def setUp(self):
-        self._state = patch.multiple(
-            dsv41_xpu, _enabled=False, _cp_enabled=False, _moe_mxfp4_input=False
+        state = get_context().flags.xpu.override(
+            dsv41=False,
+            dsv41_prefill_cp=False,
+            dsv41_moe_mxfp4_input=False,
+            dsv41_kernel_switches_on=False,
         )
-        self._state.start()
-        self.addCleanup(self._state.stop)
+        state.__enter__()
+        self.addCleanup(state.__exit__, None, None, None)
 
     def _configure(self, hf_config, *, xpu=True, cp=False):
         # sgl_kernel may be absent here; the gate must not depend on it.
@@ -140,6 +145,37 @@ class TestDsv41XpuGate(CustomTestCase):
             or dsv41_xpu.cp_enabled()
             or dsv41_xpu.moe_mxfp4_input_enabled()
         )
+        self.assertEqual(
+            sorted(calls),
+            [
+                ("combine", False),
+                ("fused", False),
+                ("no_sync", False),
+                ("rs", False, False),
+            ],
+        )
+
+    def test_reset_context_clears_state_and_kernel_switches(self):
+        calls = []
+        kernel = self._kernel(calls)
+        with (
+            patch.object(dsv41_xpu, "is_xpu", return_value=True),
+            patch.dict("sys.modules", {"sgl_kernel": kernel}),
+            envs.SGLANG_SHARED_EXPERT_TP1.override(None),
+        ):
+            envs.SGLANG_SHARED_EXPERT_TP1.clear()
+            dsv41_xpu.configure(hf_config=V41, enable_prefill_cp=True)
+            self.assertTrue(shared_expert_tp1_enabled())
+            with envs.SGLANG_SHARED_EXPERT_TP1.override(False):
+                self.assertFalse(shared_expert_tp1_enabled())
+            calls.clear()
+            reset_context()
+            self.assertFalse(
+                dsv41_xpu.enabled()
+                or dsv41_xpu.cp_enabled()
+                or dsv41_xpu.moe_mxfp4_input_enabled()
+                or shared_expert_tp1_enabled()
+            )
         self.assertEqual(
             sorted(calls),
             [
