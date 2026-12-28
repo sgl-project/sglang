@@ -405,10 +405,7 @@ class LayerwiseOffloadManager:
         m = self._layer_name_re.search(name)
         if not m:
             return None
-        try:
-            return int(m.group("layer_idx"))
-        except Exception:
-            return None
+        return int(m.group("layer_idx"))
 
     def _managed_parameter_bytes(self) -> int:
         total_bytes = 0
@@ -1559,7 +1556,7 @@ class LayerwiseOffloadManager:
         started = time.perf_counter()
         try:
             event, tensors = courier.collect(layer_idx)
-        except BaseException as exc:
+        except Exception as exc:
             # The courier is out of service: fall back to the direct
             # synchronous path for this and every later layer.
             logger.warning(
