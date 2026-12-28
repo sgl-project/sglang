@@ -64,6 +64,7 @@ def cutlass_w4a8_moe(
     a2_scale: Optional[torch.Tensor] = None,
     apply_router_weight_on_input: bool = False,
     routed_scaling_factor: float = 1.0,
+    swiglu_limit: Optional[float] = None,
 ) -> torch.Tensor:
     """
     This function computes a w4a8-quantized Mixture of Experts (MoE) layer
@@ -224,11 +225,23 @@ def cutlass_w4a8_moe(
     if a2_scale is None:
         a2_scale = torch.zeros(1, dtype=torch.float32, device=device)
         silu_mul_dynamic_tensorwise_quant_for_cutlass_moe(
-            c1, intermediate_q, a2_scale, expert_offsets[-1:], m * topk, n
+            c1,
+            intermediate_q,
+            a2_scale,
+            expert_offsets[-1:],
+            m * topk,
+            n,
+            swiglu_limit=swiglu_limit,
         )
     else:
         silu_mul_static_tensorwise_quant_for_cutlass_moe(
-            c1, intermediate_q, a2_scale.float(), expert_offsets[-1:], m * topk, n
+            c1,
+            intermediate_q,
+            a2_scale.float(),
+            expert_offsets[-1:],
+            m * topk,
+            n,
+            swiglu_limit=swiglu_limit,
         )
 
     cutlass_w4a8_moe_mm(

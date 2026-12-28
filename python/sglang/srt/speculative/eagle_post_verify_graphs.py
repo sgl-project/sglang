@@ -17,6 +17,7 @@ temporaries live in the pool."""
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
 from types import SimpleNamespace
@@ -600,38 +601,46 @@ class _PostVerifyGraphs:
         ):
             presize = self.presize(slot, self._reserved)
             self._reserved = max(self._reserved, presize)
-        graph = torch.cuda.CUDAGraph()
-        with graph_capture(stream=torch.cuda.current_stream()) as ctx:
+        gc_was_enabled = gc.isenabled()
+        # A collection here can destroy an unreachable older graph, which is not
+        # permitted on a capturing stream and aborts the process.
+        gc.disable()
+        try:
+            graph = torch.cuda.CUDAGraph()
+            with graph_capture(stream=torch.cuda.current_stream()) as ctx:
+                with torch.cuda.graph(
+                    graph,
+                    pool=self._pool,
+                    stream=ctx.stream,
+                    capture_error_mode="thread_local",
+                ):
+                    if presize:  # one segment for the largest key; later keys split it
+                        scratch = torch.empty(
+                            presize, dtype=torch.uint8, device=slot.device
+                        )
+                        del scratch
+                    reserved = _large_pool_reserved()
+                    _copy_outputs(slot.outputs, self._body(slot))
+                    grew = _large_pool_reserved() > reserved
+            # Captured after the main graph in the same pool and replayed after it.
+            commit_graph = torch.cuda.CUDAGraph()
+            self._side_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.graph(
-                graph,
+                commit_graph,
                 pool=self._pool,
-                stream=ctx.stream,
+                stream=self._side_stream,
                 capture_error_mode="thread_local",
             ):
-                if presize:  # one segment for the largest key; later keys split it
-                    scratch = torch.empty(
-                        presize, dtype=torch.uint8, device=slot.device
-                    )
-                    del scratch
-                reserved = _large_pool_reserved()
-                _copy_outputs(slot.outputs, self._body(slot))
-                grew = _large_pool_reserved() > reserved
+                self._commit(slot, slot.outputs)
+            torch.cuda.current_stream().wait_stream(self._side_stream)
+        finally:
+            if gc_was_enabled:
+                gc.enable()
         # e.g. no presize, a larger adaptive draft, or a padded sharded body's gather
         if self._max_states > _MAX_UNPRESIZED_POST_VERIFY_STATES and _on_any_tp_rank(
             grew
         ):
             self._max_states = _MAX_UNPRESIZED_POST_VERIFY_STATES
-        # Captured after the main graph in the same pool and replayed after it.
-        commit_graph = torch.cuda.CUDAGraph()
-        self._side_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.graph(
-            commit_graph,
-            pool=self._pool,
-            stream=self._side_stream,
-            capture_error_mode="thread_local",
-        ):
-            self._commit(slot, slot.outputs)
-        torch.cuda.current_stream().wait_stream(self._side_stream)
         slot.graph, slot.commit_graph = graph, commit_graph
         logger.info(
             "Captured the EAGLE post-verify graphs for batch size %d",
