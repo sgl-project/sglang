@@ -1,6 +1,6 @@
 ---
 title: MAGI-2
-description: "Run MAGI-2 (482B) on NVIDIA and AMD GPUs. Choose a configuration, generate a clip with audio, and measure memory and latency."
+description: "Run MAGI-2 (482B) on NVIDIA and AMD GPUs and Ascend 950 NPUs. Choose a configuration, generate a clip with audio, and measure memory and latency."
 tag: NEW
 modalities: [video, audio]
 use_cases: [video-generation]
@@ -15,7 +15,7 @@ import { config } from '/src/snippets/configs/SandAI/magi-2-base.jsx';
 
 ## 1. Quick start
 
-Install SGLang directly from [PR #62561](https://github.com/sgl-project/sglang/pull/62561). On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
+Choose the installation instructions for your hardware. On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
 
 <Tabs>
 <Tab title="NVIDIA CUDA">
@@ -43,6 +43,70 @@ python -m pip list --format=freeze | grep -E '^(torch|triton)' > rocm-constraint
 python -m pip install -c rocm-constraints.txt -e "python[all_hip]"
 export MODEL_PATH=/data/MAGI-2
 ```
+</Tab>
+<Tab title="Ascend 950">
+Start with the [Ascend NPU environment](/docs/hardware-platforms/ascend-npus/getting-started/installation) and matching PyTorch, torch_npu, Triton and sgl_kernel_npu builds.
+
+**Install the MindIE-SD 3.4.0 wheel.** MAGI-2 on Ascend needs two operators that earlier releases do not ship: the EagleQBSA sparse-attention operator with the native learnable sink, and the d512 MHMoE local experts. Both are in the 3.4.0 wheel, along with the fused MHMoE router and a prebuilt torch_npu plugin for PyTorch 2.10 through 2.13. The wheel depends on `torch` and `torch_npu` without pinning them, so constrain both to the versions your environment already has; it also needs `ascend-catlass-dsl`.
+
+```bash Install MindIE-SD
+python3 -m pip install "mindiesd==3.4.0" "torch==2.13.0" "torch_npu==2.13.0"
+```
+
+Replace `2.13.0` with your installed versions if they differ (`python3 -m pip show torch torch_npu`).
+
+Check that both halves of each operator are present before starting the server. A Python wrapper without the matching native plugin is rejected at startup rather than silently falling back.
+
+```bash Verify the MindIE-SD operators
+python3 - <<'PY'
+import inspect, torch, torch_npu, mindiesd
+from mindiesd.layers import _custom_ops
+from mindiesd.layers.mhmoe import mhmoe_common
+print("MindIE-SD:", mindiesd.__version__)
+print("EQBSA python sink:", "learnable_sink" in inspect.signature(
+    _custom_ops.eagle_quant_block_sparse_attention).parameters)
+schema = torch._C._dispatch_find_schema_or_throw(
+    "mindiesd::eagle_quant_block_sparse_attention", "").schema()
+print("EQBSA native sink:", "learnable_sink" in str(schema))
+for name, sym in (
+    ("local_moe_ffn_w8a8", "aclnnLocalMoeFfnW8a8D512"),
+    ("local_moe_ffn_w4a4", "aclnnLocalMoeFfnW4a4D512"),
+):
+    print(sym, mhmoe_common.is_op_backend_available(name, sym))
+PY
+```
+
+Every line must print `True`. If the two EQBSA lines disagree, the Python package and the native plugin come from different builds; reinstall both from the same wheel.
+
+<Accordion title="Build MindIE-SD from source">
+  Use this only when the wheel does not match your Python, architecture or torch_npu version. The operators above are on the `dev` branch of [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD); use a revision at or after `d66e099`, which contains [PR #1223](https://gitcode.com/Ascend/MindIE-SD/pull/1223) (EQBSA sink) and [PR #1235](https://gitcode.com/Ascend/MindIE-SD/pull/1235) (d512 MHMoE). Build with the CANN toolkit loaded.
+
+  ```bash Build MindIE-SD from source
+  source /usr/local/Ascend/ascend-toolkit/set_env.sh
+  git clone --branch dev --single-branch https://gitcode.com/Ascend/MindIE-SD.git
+  cd MindIE-SD
+  git checkout d66e099
+  python3 -m pip install "setuptools>=65.5,<80" build wheel packaging "cmake<4.1"
+  MINDIE_SD_VERSION_OVERRIDE=3.4.0 ASCEND_COMPUTE_UNIT=ascend950 \
+    python3 -m build --wheel --no-isolation
+  python3 -m pip install --no-deps dist/mindiesd-3.4.0-*.whl
+  ```
+
+  Run the verification above on the built wheel before you start the server.
+</Accordion>
+
+The [Ascend changes in #62576](https://github.com/sgl-project/sglang/pull/62576) include the MAGI-2 base implementation from #62561.
+
+```bash Use the Ascend checkout in an existing SGLang NPU environment
+git init sglang-magi2-ascend
+cd sglang-magi2-ascend
+git fetch --depth=1 https://github.com/sgl-project/sglang.git refs/pull/62576/head
+git checkout --detach FETCH_HEAD
+export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
+export MODEL_PATH=/data/MAGI-2
+```
+
+Continue with the [Ascend 950 server and request examples](#ascend-950).
 </Tab>
 </Tabs>
 
@@ -327,6 +391,225 @@ sglang serve --model-path "$MODEL_PATH" \
 ```
 </Accordion>
 
+### Ascend 950
+
+Use eight Ascend 950 devices with Ulysses degree 8 and `quality="high"`. Two settings decide whether a long clip fits: the routed-expert precision and the DiT placement. Every row below is a measured run on 8 × Ascend 950 at 720p with 80% sparse attention and the same prompt. `Fn`/`Bn` are the always-computed first and last blocks, `RDT` the residual-diff threshold and `MC` the maximum consecutive cached steps. The runs used a development build in which MHMoE, MXFP8 Ulysses and the fused QKV and mHC kernels were enabled by environment variables; this branch selects them automatically or per request, as the commands below show. Re-measure on your own host before treating these numbers as expectations.
+
+| DiT weights | Placement | Frames | Steps | Cache-DiT | Time | Peak memory |
+|---|---|---:|---:|---|---:|---:|
+| MXFP8, all 36 MoE blocks | resident, 40/40 | 102 | 100 | Fn=1, Bn=0, RDT=0.5, MC=unlimited | 53.7 s | 81.3 GB |
+| MXFP8, all 36 MoE blocks | 32 resident + 8 streamed | 102 | 16 | Fn=1, Bn=0, RDT=0.5, MC=unlimited | 70.4 s | 76.0 GB |
+| MXFP8, all 36 MoE blocks | 32 resident + 8 streamed | 250 | 16 | off | 95.4 s | 88.7 GB |
+| MXFP4 in 20 blocks, MXFP8 elsewhere | resident, 40/40 | 250 | 16 | off | 70.4 s | 79.5 GB |
+| MXFP4 in 20 blocks, MXFP8 elsewhere | resident, 40/40 | 250 | 100 | Fn=2, Bn=1, RDT=0.4, MC=4 | 275.5 s | 81.5 GB |
+| MXFP4 in 20 blocks, MXFP8 elsewhere | resident, 40/40 | 250 | 100 | off | 289.8 s | 88.5 GB |
+| MXFP4 in 24 blocks, MXFP8 elsewhere | resident, 40/40 | 250 | 100 | off | 156.4 s | 87.6 GB |
+
+The two Cache-DiT configurations are not interchangeable. The 102-frame runs used one computed front block, no computed back block and no limit on consecutive cached steps. The 250-frame, 100-step run used two front blocks, one back block and at most four consecutive cached steps. Use the request shown with each command; they differ. Each cached step keeps a residual snapshot, so a lower `max_continuous_cached_steps` leaves more room, and the tighter `:24` run finished its denoising with 1.1 GiB free.
+
+Peak memory is the reserved high-water mark of the slowest rank for the whole request, including text encoding and decoding. All-MXFP8 weights take 73.9 GiB per rank and leave about 16.8 GiB for activations, which covers 102 frames but not the roughly 24 GiB that 250 frames need. Each MoE block moved to MXFP4 frees about 0.45 to 0.5 GiB per rank: 20 blocks took the DiT from 73.9 to 63.2 GiB and 24 blocks to 60.0 GiB. A 250-frame, 100-step request with MXFP8 weights and streaming did not complete: the text encoder ran out of pinned host memory on one rank.
+
+#### Choose routed expert precision
+
+Start from the original checkpoint with `--quantization mxfp8`. `SGLANG_MAGI2_EXPERT_MXFP4` is read once at load and affects routed experts only; attention, shared experts and modality projections keep MXFP8.
+
+| Setting | Routed experts | MoE blocks |
+|---|---|---|
+| unset or `off` | MXFP8 | none |
+| `gate_up_down:20` | MXFP4 | 8–27 |
+| `gate_up_down:24` | MXFP4 | 6–29 |
+| `gate_up_down` | MXFP4 | all 36 |
+| `gate_up_down:2-5,20,37` | MXFP4 | the listed blocks |
+
+A number after the colon is a **count**. The count is taken from the middle of the stack outward, so the opening MoE blocks stay MXFP8: they set the low-frequency layout that later blocks refine, and the middle blocks are the ones Cache-DiT skips most often. Explicit indices are zero-based and must name MoE blocks (2–37). An invalid value is rejected before any weight is read.
+
+MXFP4 changes the output. The same weight format with all 36 blocks on MI355X lowered audio PCM cosine against BF16 from 0.983 to 0.413 on one prompt. Compare against `off` at a fixed seed and listen to speech before using MXFP4 for dialogue.
+
+#### Launch the server
+
+The three commands below correspond to the measured rows. Use the request shown with each one; the Cache-DiT parameters differ between them. Set `enable_cache_dit` to `false` for an uncached control.
+
+**MXFP8 with layerwise offload.** All weights stay MXFP8. Keep 32 DiT blocks on the device permanently and stream the other 8 from host memory each step. This is the reference for quality. It fits 250 frames at 16 steps. The streamed layers add about 15 GiB of pageable host memory per rank on top of the checkpoint.
+
+```bash Ascend 950, MXFP8, 250 frames, 16 steps, layerwise offload
+OMP_NUM_THREADS=64 \
+HCCL_ALGO=mesh \
+PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_LOAD_THREADS=8 \
+SGLANG_MAGI2_CPU_PARALLEL_LOAD=1 \
+SGLANG_MAGI2_NPU_MHC_BACKEND=triton \
+SGLANG_MAGI2_SHARED_EXPERT_OVERLAP=0 \
+SGLANG_CACHE_DIT_ENABLED=true \
+SGLANG_CACHE_DIT_FN=1 \
+SGLANG_CACHE_DIT_BN=0 \
+SGLANG_CACHE_DIT_WARMUP=4 \
+SGLANG_CACHE_DIT_RDT=0.5 \
+SGLANG_CACHE_DIT_MC=-1 \
+SGLANG_CACHE_DIT_TAYLORSEER=true \
+SGLANG_CACHE_DIT_TS_ORDER=2 \
+sglang serve \
+  --pipeline-class-name Magi2BasePipeline \
+  --model-path "$MODEL_PATH" \
+  --num-gpus 8 \
+  --ulysses-degree 8 \
+  --attention-backend ascend_sparse_attn \
+  --attention-backend-config sparsity=0.8 \
+  --quantization mxfp8 \
+  --dit-layerwise-offload true \
+  --dit-layerwise-resident-layers 32 \
+  --dit-layerwise-residency-lifetime permanent \
+  --dit-layerwise-residency-policy strided \
+  --dit-offload-prefetch-size 1 \
+  --component-residency text_encoder=component-offload \
+    vae=component-offload \
+    turbo_vae=component-offload \
+    audio_vae=component-offload \
+  --use-fsdp-inference false \
+  --pin-cpu-memory false \
+  --warmup-mode off \
+  2>&1 | tee magi2_ascend_mxfp8_offload.log
+```
+
+Send the request with `num_frames` 250, `num_inference_steps` 16 and `enable_cache_dit` false; that is the 95.4 s row. With `enable_cache_dit` true and the server defaults above (Fn=1, Bn=0, RDT=0.5, no limit on cached steps) the same server decoded 102 frames at 16 steps in 70.4 s. Streaming is about twice as slow per step as a resident DiT. Keep this configuration for the MXFP8 quality reference and use the next one for speed.
+
+**MXFP4 without offloading, 250 frames, 100 steps.** Move the routed experts of 20 MoE blocks to MXFP4 and keep all 40 DiT blocks on the device. This is the only measured configuration that completes a ten-second clip at 100 steps with every DiT block resident: 275.5 s with adaptive Cache-DiT and 289.8 s uncached.
+
+```bash 250-frame request, adaptive Cache-DiT, at most four consecutive cached steps
+curl -fsS http://127.0.0.1:30000/v1/videos \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "prompt": "A cinematic close-up of a waterfall cascading over moss-covered rocks in a lush green forest, sunlight filtering through the trees, realistic water movement, natural ambient sounds, slowly moving camera.",
+    "quality": "high",
+    "ulysses_comm_quantization": "fp8",
+    "size": "1280x720",
+    "num_frames": 250,
+    "fps": 25,
+    "num_inference_steps": 100,
+    "seed": 42,
+    "enable_cache_dit": true,
+    "cache_dit_params": {
+      "enable_adaptive_rdt": true,
+      "residual_diff_threshold": 0.4,
+      "Fn_compute_blocks": 2,
+      "Bn_compute_blocks": 1,
+      "max_warmup_steps": 4,
+      "max_continuous_cached_steps": 4,
+      "enable_taylorseer": true,
+      "taylorseer_order": 2
+    }
+  }'
+```
+
+```bash Ascend 950, MXFP4 in 20 blocks, resident DiT, 250 frames, 100 steps
+OMP_NUM_THREADS=64 \
+HCCL_ALGO=mesh \
+PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_LOAD_THREADS=8 \
+SGLANG_MAGI2_CPU_PARALLEL_LOAD=1 \
+SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:20 \
+SGLANG_MAGI2_SHARED_EXPERT_OVERLAP=0 \
+SGLANG_MAGI2_NPU_MHC_BACKEND=triton \
+sglang serve \
+  --pipeline-class-name Magi2BasePipeline \
+  --model-path "$MODEL_PATH" \
+  --num-gpus 8 \
+  --ulysses-degree 8 \
+  --attention-backend ascend_sparse_attn \
+  --attention-backend-config sparsity=0.8 \
+  --quantization mxfp8 \
+  --component-residency transformer=resident \
+    text_encoder=component-offload \
+    vae=component-offload \
+    turbo_vae=component-offload \
+    audio_vae=component-offload \
+  --use-fsdp-inference false \
+  --pin-cpu-memory false \
+  --warmup-mode off \
+  2>&1 | tee magi2_ascend_mxfp4_resident.log
+```
+
+Cache-DiT is configured per request here. `gate_up_down:24` was measured in a separate server session, uncached, at 100 steps: 156.4 s, with 1.1 GiB free at the end of denoising. Its per-step time was about half the uncached `:20` run above, which four extra MXFP4 blocks do not explain; the two numbers come from different sessions and should not be read as a `:20` versus `:24` speed comparison. Treat `:24` as the memory-tighter setting and re-measure on your own host before choosing.
+
+If decoding runs out of memory, the log shows `Memory_Allocation_Failure` from HCCL while the Turbo VAE builds its communicator. This PR creates that communicator at DiT load, while the device still has room. If it still fails, send the request with a smaller `max_continuous_cached_steps`; TaylorSeer keeps a full residual snapshot per cached step. `max_continuous_cached_steps` 2 was not measured.
+
+**MXFP8 without offloading, 102 frames, 100 steps.** All weights MXFP8 with every DiT block resident. The shortest measured time to a full-quality clip: 53.7 s for 100 steps. It does not fit 250 frames.
+
+```bash Ascend 950, MXFP8, resident DiT, 102 frames, 100 steps
+OMP_NUM_THREADS=64 \
+HCCL_ALGO=mesh \
+PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_LOAD_THREADS=8 \
+SGLANG_MAGI2_CPU_PARALLEL_LOAD=1 \
+SGLANG_MAGI2_NPU_MHC_BACKEND=triton \
+SGLANG_MAGI2_SHARED_EXPERT_OVERLAP=0 \
+SGLANG_CACHE_DIT_ENABLED=true \
+SGLANG_CACHE_DIT_FN=1 \
+SGLANG_CACHE_DIT_BN=0 \
+SGLANG_CACHE_DIT_WARMUP=4 \
+SGLANG_CACHE_DIT_RDT=0.5 \
+SGLANG_CACHE_DIT_MC=-1 \
+SGLANG_CACHE_DIT_TAYLORSEER=true \
+SGLANG_CACHE_DIT_TS_ORDER=2 \
+sglang serve \
+  --pipeline-class-name Magi2BasePipeline \
+  --model-path "$MODEL_PATH" \
+  --num-gpus 8 \
+  --ulysses-degree 8 \
+  --attention-backend ascend_sparse_attn \
+  --attention-backend-config sparsity=0.8 \
+  --quantization mxfp8 \
+  --dit-cpu-offload false \
+  --component-residency text_encoder=component-offload \
+  --use-fsdp-inference false \
+  --pin-cpu-memory false \
+  --warmup-mode off \
+  2>&1 | tee magi2_ascend_mxfp8_resident.log
+```
+
+```bash 102-frame request, adaptive Cache-DiT
+curl -fsS http://127.0.0.1:30000/v1/videos \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "prompt": "A cinematic close-up of a waterfall cascading over moss-covered rocks in a lush green forest, sunlight filtering through the trees, realistic water movement, natural ambient sounds, slowly moving camera.",
+    "quality": "high",
+    "ulysses_comm_quantization": "fp8",
+    "size": "1280x720",
+    "num_frames": 102,
+    "fps": 25,
+    "num_inference_steps": 100,
+    "seed": 42,
+    "enable_cache_dit": true,
+    "cache_dit_params": {
+      "enable_adaptive_rdt": true,
+      "residual_diff_threshold": 0.5,
+      "Fn_compute_blocks": 1,
+      "Bn_compute_blocks": 0,
+      "max_warmup_steps": 4,
+      "enable_taylorseer": true,
+      "taylorseer_order": 2
+    }
+  }'
+```
+
+This request omits `max_continuous_cached_steps`, so the server default of -1 applies and cached steps are unlimited. That is how the 53.7 s row was measured.
+
+#### Check what ran
+
+```bash
+grep -E 'W4A4 routed experts in|using mhMoE|using EagleQBSA|packed MXFP8 Ulysses|DiT resident blocks|after denoising|Pixel data generated' \
+  magi2_ascend_mxfp4_resident.log
+```
+
+| Line | Meaning |
+|---|---|
+| `W4A4 routed experts in 20/36 MoE blocks: [8, 9, … 27]` | the exact blocks converted to MXFP4 |
+| `using mhMoE w4a4` and `using mhMoE w8a8` | both local expert operators executed; a `declined input` line means a block fell back to grouped matmul |
+| `using EagleQBSA mix, sparsity=0.8, KV blocks kept per row=356/1776` | sparse attention ran on 250 frames; 147/733 is the 102-frame mask |
+| `packed MXFP8 Ulysses executed` | Q, K, V and the attention output crossed ranks as MXFP8 |
+| `DiT resident blocks=40/40` | nothing streamed from host during denoising |
+
+MHMoE, the fused QKV projection and the fused mHC normalization are selected automatically when the operators are available. MXFP8 Ulysses is opt-in per request: `"ulysses_comm_quantization": "fp8"` compresses the Ulysses exchange and requires `quality: high`. It changes attention numerics slightly; omit it for a BF16 exchange control.
+
 ### Fit longer clips
 
 Layerwise offload trades GPU memory for host RAM and PCIe transfers. Budget about **1 TiB of host RAM** across ranks plus loading overhead for a full BF16 CPU copy. Keep `--dit-offload-prefetch-size 1` and `--dit-layerwise-residency-policy strided` while tuning the resident block count.
@@ -405,7 +688,7 @@ Use the nested `target` object and omit top-level `fps` and `num_frames`:
 
 ### Override Cache-DiT presets per request
 
-With `"enable_cache_dit": true`, MAGI-2 defaults to **`W8-S5` (`magi2_s5`)** — skipping video computation on late steps `8, 10, 11, 13, 14` while updating audio against cached video KV when memory permits. To switch schedules without restarting the server, pass `cache_dit_params`:
+For 16-step requests with `"enable_cache_dit": true` and no threshold or schedule overrides, MAGI-2 defaults to **`W8-S5` (`magi2_s5`)** — skipping video computation on late steps `8, 10, 11, 13, 14` while updating audio against cached video KV when memory permits. To switch schedules without restarting the server, pass `cache_dit_params`:
 
 ```json Per-request Cache-DiT preset override
 {
