@@ -172,20 +172,24 @@ def _anthropic_usage_from_openai(
 
 
 async def _expand_counted_mm_prompt_ids(
-    manager, processed: MessageProcessingResult, prompt_ids: list[int]
+    chat, processed: MessageProcessingResult, prompt_ids: list[int]
 ) -> list[int]:
     """Expand media placeholders like the generate path so counted tokens
     match the input_tokens reported by /v1/messages."""
+    manager = chat.tokenizer_manager
     mm_processor = manager.mm_processor
     if mm_processor is None:
         raise ValueError(
             "Counting multimodal tokens requires the multimodal processor."
         )
-    mm_input = (
-        prompt_ids
-        if mm_processor.prefer_tokenized_input
-        else (processed.prompt or prompt_ids)
-    )
+    # Mirror the generate path's two-stage choice: _engine_prompt keeps
+    # control-token ids on lossy tokenizers (e.g. mistral-common vision),
+    # then TokenizerManager hands ids to processors that prefer them.
+    _, mm_input = chat._engine_prompt(processed, True)
+    if mm_input is None or (
+        mm_processor.prefer_tokenized_input and not isinstance(mm_input, list)
+    ):
+        mm_input = prompt_ids
     mm_request = GenerateReqInput(
         text=mm_input if isinstance(mm_input, str) else None,
         input_ids=mm_input if isinstance(mm_input, list) else None,
@@ -2434,7 +2438,7 @@ class AnthropicServing:
                 processed.image_data or processed.audio_data or processed.video_data
             ):
                 prompt_ids = await _expand_counted_mm_prompt_ids(
-                    manager=manager, processed=processed, prompt_ids=prompt_ids
+                    chat=chat, processed=processed, prompt_ids=prompt_ids
                 )
             input_tokens = len(prompt_ids)
 
