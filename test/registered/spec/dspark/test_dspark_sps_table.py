@@ -46,21 +46,38 @@ class TestProfileSpsTable(CustomTestCase):
 
     def test_additive_fit_preserves_verify_cost_in_single_bin_sweep(self):
         """A small sweep still prices larger verify budgets higher."""
+        # postprocess_round's M: nearly every (bs, frac) cell has its own.
+        cells = [
+            (bs, bs + int(frac * bs * 7)) for bs in (1, 2, 4) for frac in (0.25, 0.5, 1)
+        ]
         summaries = [
             dict(
                 batch_size_per_rank=bs,
-                batch_tokens=verify_tokens,
-                steps_per_sec=1 / (0.01 + 0.001 * bs + 0.0001 * verify_tokens),
+                batch_tokens=batch_tokens,
+                steps_per_sec=1 / (0.01 + 0.001 * bs + 0.0001 * batch_tokens),
             )
-            for bs in (3, 4)
-            for verify_tokens in (8, 16, 32)
+            for bs, batch_tokens in cells
         ]
         table = build_table_from_summaries(
             summaries=summaries, max_batch_tokens=None, offdiag=True
         )
-        # At four requests, budgets of 4 and 28 correspond to 8 and 32 verify rows.
-        self.assertAlmostEqual(table.step_time(num_reqs=4, budget=4), 0.0148)
-        self.assertAlmostEqual(table.step_time(num_reqs=4, budget=28), 0.0172)
+        for bs in (1, 2, 4):
+            for budget in (1, 9, 18, 28):
+                self.assertAlmostEqual(
+                    table.step_time(num_reqs=bs, budget=budget),
+                    0.01 + 0.001 * bs + 0.0001 * (bs + budget),
+                )
+
+    def test_additive_fit_keeps_one_bin_without_a_budget_sweep(self):
+        """One M per batch size leaves the slope and the batch cost tied."""
+        summaries = [
+            dict(batch_size_per_rank=bs, batch_tokens=8 * bs, steps_per_sec=100 / bs)
+            for bs in (1, 2, 3, 4)
+        ]
+        table = build_table_from_summaries(
+            summaries=summaries, max_batch_tokens=None, offdiag=True
+        )
+        self.assertEqual(table.m_probes, [0])
 
     def test_additive_fit_keeps_coarse_bins_for_wide_sweep(self):
         summaries = [
