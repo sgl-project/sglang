@@ -2246,15 +2246,20 @@ class CommonKVManager(BaseKVManager):
             minimax_state_types
             and info.attn_tp_size != self.attn_tp_size
             and (
-                not self.kv_args.main_kv_page_row
+                not (
+                    self.kv_args.main_kv_page_row or self.slices_minimax_token_major_kv
+                )
                 or StateType.MINIMAX_DENSE_KV in minimax_state_types
+                # A HiSparse decode receives target KV at host pages and draft KV at
+                # device pages; the head-sliced senders take one page list.
+                or get_memory().enable_hisparse
             )
         ):
-            # Only the NVFP4 page-row main KV has a head-sliced sender; dense KV
-            # state is a compacted layer list with no per-head split.
+            # Dense KV state is a compacted layer list with no per-head split.
             raise RuntimeError(
-                "MiniMax sparse PD with different attention TP sizes needs the "
-                "NVFP4 page-row KV pool and no dense layers: "
+                "MiniMax sparse PD with different attention TP sizes needs a "
+                "head-sliced sender (the NVFP4 page-row KV pool, or Mooncake), no "
+                "dense layers and no HiSparse decode: "
                 f"prefill={info.attn_tp_size}, decode={self.attn_tp_size}."
             )
 

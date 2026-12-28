@@ -285,6 +285,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    slices_minimax_token_major_kv = True
 
     def __init__(
         self,
@@ -1455,8 +1456,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
         fully_checked = True
         for i, st in enumerate(state_types):
-            if not self._is_generic_kvcache_state_type(st):
-                # Mamba, DSA tail and MiniMax send paths check their own layout.
+            index_k = st == StateType.MINIMAX_INDEX_K
+            if not (index_k or self._is_generic_kvcache_state_type(st)):
+                # Mamba, DSA tail and MiniMax dense send paths check their own layout.
                 continue
             dst_keys = peer.keys.state[i] if i < len(peer.keys.state) else ()
             dst_item_lens = (
@@ -1492,7 +1494,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     dst_item_lens=dst_item_lens,
                     state_type=st,
                     force_flat=(
-                        st in _REPLICATED_STATE_TYPES
+                        index_k
+                        or st in _REPLICATED_STATE_TYPES
                         or get_memory().enable_unified_memory
                     ),
                     src_layer_ids=(
@@ -2425,12 +2428,35 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         src_data_ptrs = self.kv_args.kv_data_ptrs
         src_layer_ids = self.kv_args.kv_layer_ids
+        draft_copies = []
         if src_layer_ids or layout.kv_layer_ids:
+            item_lens = self.kv_args.kv_item_lens
+            num_draft = self.kv_args.num_draft_entries
+            num_target = len(src_data_ptrs) - num_draft
+            # A draft KV of another dtype (bf16 beside an fp8 target) has its own
+            # page widths on both peers, so it takes its own slices.
+            if (
+                num_draft > 0
+                and self.kv_args.draft_kv_head_num > 0
+                and (
+                    any(n != src_kv_item_len for n in item_lens[-num_draft:])
+                    or any(
+                        n != layout.kv_item_len
+                        for n in layout.kv_item_lens[-num_draft:]
+                    )
+                )
+            ):
+                try:
+                    draft_copies = self._draft_head_slice_copies(
+                        peer, prefill_kv_indices, dst_kv_indices
+                    )
+                except (ValueError, RuntimeError) as e:
+                    logger.error(f"[{peer.session_id}] head-sliced draft KV: {e}")
+                    return -1
+                item_lens = item_lens[:num_target]
             # Draft buffers break the flat [K block, V block] layout, so pair by
             # layer ID instead of the half-split used by get_mha_kv_ptrs_with_pp.
-            if any(
-                item_len != src_kv_item_len for item_len in self.kv_args.kv_item_lens
-            ):
+            if any(item_len != src_kv_item_len for item_len in item_lens):
                 logger.error(
                     f"[{peer.session_id}] head-sliced transfer assumes one item "
                     f"length for every KV entry, got {set(self.kv_args.kv_item_lens)}"
@@ -2443,6 +2469,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 len(peer.keys.kv),
                 allow_positional_fallback=self.pp_size == 1,
             )
+            if draft_copies:
+                entry_pairs = [(i, j) for i, j in entry_pairs if i < num_target]
         else:
             src_k, src_v, dst_k, dst_v, layers_current_pp_stage = (
                 self.get_mha_kv_ptrs_with_pp(
@@ -2502,7 +2530,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         futures = [
             executor.submit(process_layer_tp_aware, src_entry, dst_entry)
             for src_entry, dst_entry in entry_pairs
-        ]
+        ] + [executor.submit(self._transfer_copies, peer, [c]) for c in draft_copies]
 
         return self._await_transfer_futures(futures)
 

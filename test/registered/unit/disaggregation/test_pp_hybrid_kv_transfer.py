@@ -1,11 +1,13 @@
 """Unit tests for full-attention KV transfer with prefill pp_size > 1 on
-hybrid-linear models."""
+hybrid-linear models and MiniMax sparse pools."""
 
 import concurrent.futures
+import ctypes
 import unittest
 from types import SimpleNamespace
 
 import numpy as np
+import torch
 
 from sglang.srt.disaggregation.ascend.conn import AscendKVManager
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
@@ -17,11 +19,16 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
+    build_staging_slot_metadata,
     build_transfer_entry_pairs,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
+    MHATokenToKVPool,
+    MiniMaxSparseKVPool,
+)
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -912,6 +919,252 @@ class TestDraftBandPairsAcrossPipelineStages(CustomTestCase):
                 (2 * len(stage1) + 1, 2 * len(full) + 1),
             ],
         )
+
+
+class TestTokenMajorDraftOfAnotherDtype(CustomTestCase):
+    """A bf16 draft K/V appended to an fp8 token-major target (the M3.1 Quark export's
+    defaults) has twice the target's page width. The head-sliced send refused it, which
+    failed the session on its first request at another attention TP size."""
+
+    HEADS, PAGE = 4, 2
+
+    def _send(self, *, src_tp, dst_tp, src_rank, dst_rank, src_ids, dst_ids):
+        """Send pages [1, 2] to pages [3, 0]; head bytes encode (entry, token, head)."""
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.addCleanup(reset_context)
+        draft = 100
+
+        def pool(ids, tp, rank, fill):
+            heads = self.HEADS // tp
+            out = []
+            for n, layer in enumerate(ids):
+                width = 2 if layer >= draft else 1
+                buf = np.full((4 * self.PAGE, heads, width), 255, dtype=np.uint8)
+                if fill:
+                    kind = ids[:n].count(layer)  # 0 = K, 1 = V
+                    for token in range(len(buf)):
+                        for head in range(heads):
+                            buf[token, head] = self._tag(
+                                layer, kind, token, rank * heads + head
+                            )
+                out.append(buf)
+            return out
+
+        src = pool(src_ids, src_tp, src_rank, True)
+        dst = pool(dst_ids, dst_tp, dst_rank, False)
+        lens = [[b[0].nbytes * self.PAGE for b in side] for side in (src, dst)]
+        manager = _RecordingKVManager(prefill_start_layer=0, pp_size=2)
+        manager.attn_tp_size = src_tp
+        manager._await_transfer_futures = (
+            MooncakeKVManager._await_transfer_futures.__get__(manager)
+        )
+        manager._record = lambda session, blocks: (
+            [ctypes.memmove(d, s, n) for s, d, n in blocks] and 0
+        )
+        manager.kv_args = SimpleNamespace(
+            engine_rank=src_rank,
+            page_size=self.PAGE,
+            total_kv_head_num=self.HEADS,
+            kv_head_num=self.HEADS // src_tp,
+            num_draft_entries=sum(layer >= draft for layer in src_ids),
+            draft_kv_head_num=self.HEADS // src_tp,
+            kv_data_ptrs=[b.ctypes.data for b in src],
+            kv_item_lens=lens[0],
+            kv_layer_ids=src_ids,
+        )
+        dst_ptrs = [b.ctypes.data for b in dst]
+        manager.attach(kv=manager.kv_args.kv_data_ptrs, peer_kv=dst_ptrs)
+        peer = mooncake_peer(
+            manager.transport,
+            "session",
+            kv=dst_ptrs,
+            layout=peer_layout(
+                tp_rank=dst_rank,
+                attn_tp_size=dst_tp,
+                kv_item_len=lens[1][0],
+                kv_item_lens=lens[1],
+                kv_layer_ids=dst_ids,
+            ),
+        )
+        manager._peers["session"] = peer
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            rc = MooncakeKVManager.send_kvcache_slice(
+                manager,
+                peer,
+                np.array([1, 2], dtype=np.int32),
+                np.array([3, 0], dtype=np.int32),
+                executor,
+            )
+        self.assertEqual(rc, 0)
+        return dst
+
+    @staticmethod
+    def _tag(layer, kind, token, head):
+        return (layer % 100 * 64 + kind * 32 + token * 4 + head) % 251
+
+    def _check(self, *, src_tp, dst_tp, src_ids, dst_ids):
+        heads = self.HEADS // dst_tp
+        for dst_rank in range(dst_tp):
+            ratio = max(1, src_tp // dst_tp)
+            got = None
+            for src_rank in (
+                range(dst_rank * ratio, (dst_rank + 1) * ratio)
+                if src_tp > dst_tp
+                else [dst_rank * src_tp // dst_tp]
+            ):
+                sent = self._send(
+                    src_tp=src_tp,
+                    dst_tp=dst_tp,
+                    src_rank=src_rank,
+                    dst_rank=dst_rank,
+                    src_ids=src_ids,
+                    dst_ids=dst_ids,
+                )
+                got = (
+                    sent
+                    if got is None
+                    else [np.minimum(a, b) for a, b in zip(got, sent)]
+                )
+            for n, layer in enumerate(dst_ids):
+                want = np.full_like(got[n], 255)
+                if layer in src_ids:
+                    for src_page, dst_page in ((1, 3), (2, 0)):
+                        for t in range(self.PAGE):
+                            for h in range(heads):
+                                want[dst_page * self.PAGE + t, h] = self._tag(
+                                    layer,
+                                    dst_ids[:n].count(layer),
+                                    src_page * self.PAGE + t,
+                                    dst_rank * heads + h,
+                                )
+                np.testing.assert_array_equal(got[n], want)
+
+    def test_target_and_draft_heads_land_across_tp_sizes(self):
+        decode = [0, 1, 0, 1, 100, 100]
+        for src_tp, dst_tp in ((1, 4), (1, 2), (4, 2)):
+            # The last PP stage: target layer 1 and the draft.
+            with self.subTest(src_tp=src_tp, dst_tp=dst_tp):
+                self._check(
+                    src_tp=src_tp,
+                    dst_tp=dst_tp,
+                    src_ids=[1, 1, 100, 100],
+                    dst_ids=decode,
+                )
+        # Stages holding only the draft, and only target entries.
+        for src_ids in ([100, 100], [0, 0]):
+            with self.subTest(src_ids=src_ids):
+                self._check(src_tp=1, dst_tp=4, src_ids=src_ids, dst_ids=decode)
+
+
+class TestMiniMaxFp8StagingAcrossPipelineStages(CustomTestCase):
+    """Bug regression: SGLANG_DISAGG_STAGING_BUFFER found no K/V tensors to stage
+    for a MiniMax FP8 pool, which failed the decode at startup and left a TP1
+    prefill sending one small write per token, layer and head. A PP stage's
+    staged slots (and its DSpark draft's) must pair with the decode's by
+    layer id."""
+
+    LAYERS = 8
+    DRAFT_LAYERS = 2
+    STAGES = ((0, 4), (4, 8))
+
+    def _pool(self, start, end, kv_heads, dense_layers=()):
+        layers = [i for i in range(self.LAYERS) if i not in dense_layers]
+        return MiniMaxSparseKVPool(
+            size=16,
+            page_size=4,
+            dtype=torch.float8_e4m3fn,
+            head_num=kv_heads,
+            head_dim=8,
+            idx_head_dim=8,
+            dense_layer_ids=list(dense_layers),
+            sparse_layer_ids=layers,
+            disable_value_sparse_layer_ids=layers,
+            device="cpu",
+            start_layer=start,
+            end_layer=end,
+        )
+
+    def _staging(self, pool, draft_dtype=None):
+        draft = None
+        if draft_dtype is not None:
+            draft = MHATokenToKVPool(
+                size=16,
+                page_size=4,
+                dtype=draft_dtype,
+                head_num=pool.head_num,
+                head_dim=8,
+                layer_num=self.DRAFT_LAYERS,
+                device="cpu",
+                enable_memory_saver=False,
+            )
+        num_draft_entries = 2 * self.DRAFT_LAYERS if draft is not None else 0
+        kv_layer_ids = build_kv_layer_ids(
+            token_to_kv_pool=pool,
+            storage=_static_storage(pool),
+            draft_token_to_kv_pool=draft,
+            num_draft_entries=num_draft_entries,
+            num_hidden_layers=self.LAYERS,
+        )
+        return build_staging_slot_metadata(
+            kv_layer_ids=kv_layer_ids,
+            num_draft_entries=num_draft_entries,
+            kv_pool=pool,
+            draft_kv_pool=draft,
+        )
+
+    def test_stage_slots_pair_with_the_decode(self):
+        draft_ids = list(range(self.LAYERS, self.LAYERS + self.DRAFT_LAYERS))
+        decode_ids = self._staging(
+            self._pool(0, self.LAYERS, 1), draft_dtype=torch.float8_e4m3fn
+        )[2]
+        for start, end in self.STAGES:
+            with self.subTest(start=start):
+                has_draft = end == self.LAYERS  # the draft runs on the last stage
+                stage = self._pool(start, end, 4)
+                k_buffers, v_buffers, slot_ids = self._staging(
+                    stage, draft_dtype=torch.float8_e4m3fn if has_draft else None
+                )
+                local = list(range(start, end)) + (draft_ids if has_draft else [])
+                # Gather order: every K buffer, then every V buffer.
+                self.assertEqual(slot_ids, local + local)
+                self.assertEqual(
+                    v_buffers[end - start - 1].data_ptr(),
+                    stage.get_value_buffer(end - 1).data_ptr(),
+                )
+                pairs = build_transfer_entry_pairs(
+                    slot_ids, decode_ids, len(slot_ids), len(decode_ids)
+                )
+                self.assertEqual(len(pairs), len(slot_ids))
+                self.assertEqual(
+                    [slot_ids[i] for i, _ in pairs], [decode_ids[j] for _, j in pairs]
+                )
+
+    def test_draft_owning_stage_without_sparse_layers_stages_the_draft(self):
+        # The last stage holds only dense layers (which ride the state channel)
+        # and the draft: its staged slots are the draft's, sized by the draft.
+        dense = range(4, 8)
+        draft_ids = list(range(self.LAYERS, self.LAYERS + self.DRAFT_LAYERS))
+        decode_ids = self._staging(
+            self._pool(0, self.LAYERS, 1, dense), draft_dtype=torch.float8_e4m3fn
+        )[2]
+        k_buffers, v_buffers, slot_ids = self._staging(
+            self._pool(4, 8, 4, dense), draft_dtype=torch.float8_e4m3fn
+        )
+        self.assertEqual(slot_ids, draft_ids + draft_ids)
+        self.assertEqual((len(k_buffers), len(v_buffers)), (2, 2))
+        pairs = build_transfer_entry_pairs(
+            slot_ids, decode_ids, len(slot_ids), len(decode_ids)
+        )
+        self.assertEqual(
+            [slot_ids[i] for i, _ in pairs], [decode_ids[j] for _, j in pairs]
+        )
+        self.assertEqual(len(pairs), len(slot_ids))
+
+    def test_draft_of_another_geometry_is_rejected(self):
+        # The gather sizes every slot by the first buffer: a bf16 draft behind
+        # the FP8 target K/V would be staged at half its size.
+        with self.assertRaisesRegex(RuntimeError, "cannot stage this draft KV"):
+            self._staging(self._pool(4, 8, 4), draft_dtype=torch.bfloat16)
 
 
 if __name__ == "__main__":
