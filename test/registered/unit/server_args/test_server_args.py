@@ -2987,6 +2987,26 @@ class TestMooncakeA2aArgs(CustomTestCase):
                 resolution_result(self._handle("cuda"), "chunked_prefill_size")
             )
 
+    def test_xpu_starts_without_a_decode_graph(self):
+        # XPUGraphRunner rejects the MLP sync Mooncake EP needs, so the default
+        # decode graph killed every rank at startup.
+        def decode_backend(device, **kwargs):
+            server_args = ServerArgs(
+                model_path="dummy",
+                device=device,
+                tp_size=4,
+                moe_a2a_backend="mooncake",
+                **kwargs,
+            )
+            handle_cuda_graph_config(server_args)
+            handle_a2a_moe(server_args)
+            return resolution_result(server_args, "cuda_graph_config").decode.backend
+
+        self.assertEqual(decode_backend("xpu"), Backend.DISABLED)
+        with self.assertRaisesRegex(ValueError, "does not support decode graphs"):
+            decode_backend("xpu", cuda_graph_backend_decode=Backend.FULL)
+        self.assertEqual(decode_backend("cuda"), Backend.FULL)
+
 
 class TestFlashinferMegaMoeConfig(CustomTestCase):
     def setUp(self):

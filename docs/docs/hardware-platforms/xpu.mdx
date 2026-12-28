@@ -318,7 +318,7 @@ sglang serve                         \
 | MoE weights | BF16, with gated SiLU or GELU experts. Quantized MoE, expert biases, `gemm1_alpha`/`gemm1_beta`, clamp or SwiGLU limits and router weights applied on the input are rejected when the model is built |
 | Dispatch mode | Low latency; `--deepep-mode auto` resolves to it |
 | Batch size | Prefill chunks and running requests are capped at `SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` (default 128) times `--tp`, i.e. 512 at TP4. Raise the variable (up to 1024) for larger batches, at the cost of a larger EP buffer |
-| XPU graphs | Not validated with Mooncake EP; they are off by default on XPU |
+| XPU graphs | Decode graphs are turned off for Mooncake EP, which needs MLP sync that XPU graphs do not support yet; an explicit `--cuda-graph-backend-decode full` is rejected at startup. Prefill graphs are not validated with Mooncake EP |
 | Mooncake | v0.3.14 or newer, built from source with `-DUSE_XPU=ON -DWITH_EP=ON`. A CUDA-built or older Mooncake is rejected at startup |
 | GPUs | Validated on 4x Intel Arc Pro B60 (Xe2 / BMG) with Qwen/Qwen3-30B-A3B. The GPUs need peer-to-peer access, and the ranks must share a host and PID namespace |
 
@@ -368,9 +368,11 @@ sglang serve --model-path <MODEL> --device xpu \
 ```
 
 When the decode graph backend is not explicitly set, SGLang disables it for PD
-`prefill` roles. If either attention phase uses `intel_xpu`, decode graphs are
-also disabled for DCP, encoder-decoder attention, and MHA `page_size=1`
-(including Mamba `no_buffer`), because those paths require Eager execution.
+`prefill` roles and for [Mooncake EP](#expert-parallelism-with-mooncake-ep)
+(which also rejects an explicit one). If either attention phase uses
+`intel_xpu`, decode graphs are also disabled for DCP, encoder-decoder
+attention, and MHA `page_size=1` (including Mamba `no_buffer`), because those
+paths require Eager execution.
 Explicit decode graph backend settings are preserved, and pure `triton`
 attention keeps the default `full` decode graph.
 

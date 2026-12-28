@@ -712,6 +712,30 @@ def _fit_batches_to_mooncake_dispatch(server_args: Any, cfg: Any) -> None:
         )
 
 
+def _disable_xpu_decode_graph_for_mooncake(server_args: Any, cfg: Any) -> None:
+    # Mooncake EP needs the gathered attention-TP buffer (MLP sync), which
+    # XPUGraphRunner asserts against at startup.
+    graph_config = cfg.cuda_graph_config
+    if graph_config is None or graph_config.decode.backend == Backend.DISABLED:
+        return
+    if (Phase.DECODE, "backend") in server_args._cuda_graph_config_locked:
+        raise ValueError(
+            "moe_a2a_backend='mooncake' on XPU does not support decode graphs yet; "
+            "drop --cuda-graph-backend-decode or set it to disabled."
+        )
+    declare_resolution(
+        server_args,
+        "_handle_a2a_moe",
+        cuda_graph_config=with_phase(
+            graph_config, Phase.DECODE, backend=Backend.DISABLED
+        ),
+    )
+    logger.info(
+        "Disabling the XPU decode graph for Mooncake EP, which needs MLP sync "
+        "that XPUGraphRunner does not support yet."
+    )
+
+
 def handle_a2a_moe(server_args: Any):
     # The backend overrides and the ep_size=tp_size adjustments moved to
     # the resolution pipeline (arg_groups/overrides.py:
@@ -1084,6 +1108,7 @@ def handle_a2a_moe(server_args: Any):
         if cfg.device == "xpu":
             _check_mooncake_xpu_scope(cfg)
             _fit_batches_to_mooncake_dispatch(server_args, cfg)
+            _disable_xpu_decode_graph_for_mooncake(server_args, cfg)
         if cfg.deepep_mode == "normal":
             raise ValueError(
                 "moe_a2a_backend='mooncake' only supports low-latency mode; "
