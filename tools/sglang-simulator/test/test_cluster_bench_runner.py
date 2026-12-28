@@ -70,18 +70,39 @@ def test_cluster_router_and_recorded_cluster_router_contracts():
 def test_cluster_bench_runner_rejects_non_offline_mode(
     monkeypatch: pytest.MonkeyPatch,
 ):
+    from types import SimpleNamespace
+
+    import benchmark.simulator.cluster_bench_runner as cluster_mod
     from benchmark.simulator.cluster_bench_runner import ClusterBenchmarkRunner
     from sglang.srt.server_args import ServerArgs
 
-    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
     args = ServerArgs(
         model_path=str(ASSETS / "qwen3-8b"),
         device="cpu",
         load_format="dummy",
         skip_tokenizer_init=True,
     )
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
     with pytest.raises(ValueError, match="OFFLINE"):
         ClusterBenchmarkRunner([args])
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    with pytest.raises(ValueError, match="routing_rounds"):
+        ClusterBenchmarkRunner([args], routing_rounds=0)
+
+    started, closed = [], []
+
+    def _fail_second_replica(_args, output_dir=None):
+        if len(started) == 1:
+            raise RuntimeError("replica-1 startup failed")
+        started.append(output_dir)
+        return SimpleNamespace(shutdown=lambda: closed.append(output_dir))
+
+    with monkeypatch.context() as m:
+        m.setattr(cluster_mod, "SGLangBenchmarkRunner", _fail_second_replica)
+        with pytest.raises(RuntimeError, match="replica-1 startup failed"):
+            ClusterBenchmarkRunner([args, args])
+    assert closed == started and len(closed) == 1
 
 
 def test_cluster_bench_runner_two_replica_routing_and_load_feedback_e2e(
