@@ -221,27 +221,37 @@ class Xing4_0Detector(BaseFormatDetector):
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
+        segments = self.parse_streaming_segments(new_text, tools)
+        return StreamingParseResult(
+            normal_text="".join(segment.normal_text for segment in segments),
+            calls=[call for segment in segments for call in segment.calls],
+        )
+
+    def parse_streaming_segments(
+        self, new_text: str, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
         self._buffer += new_text
-        content = ""
-        calls: List[ToolCallItem] = []
+        segments = [StreamingParseResult()]
 
         while True:
             start_idx = self._buffer.find(self.bot_token)
+            text_end = start_idx
             if start_idx == -1:
-                partial_len = _partial_suffix_len(self._buffer, self.bot_token)
-                if partial_len:
-                    content += self._buffer[:-partial_len]
-                    self._buffer = self._buffer[-partial_len:]
-                else:
-                    content += self._buffer
-                    self._buffer = ""
-                return StreamingParseResult(normal_text=content, calls=calls)
+                text_end = len(self._buffer) - _partial_suffix_len(
+                    self._buffer, self.bot_token
+                )
 
-            content += self._buffer[:start_idx]
-            self._buffer = self._buffer[start_idx:]
+            if text_end:
+                if segments[-1].calls:
+                    segments.append(StreamingParseResult())
+                segments[-1].normal_text += self._buffer[:text_end]
+                self._buffer = self._buffer[text_end:]
+
+            if start_idx == -1:
+                return segments
             end_idx = self._buffer.find(self.eot_token)
             if end_idx == -1:
-                return StreamingParseResult(normal_text=content, calls=calls)
+                return segments
 
             end_pos = end_idx + len(self.eot_token)
             tool_text = self._buffer[:end_pos]
@@ -250,7 +260,7 @@ class Xing4_0Detector(BaseFormatDetector):
             for call in extracted.calls:
                 self.current_tool_id += 1
                 call.tool_index = self.current_tool_id
-                calls.append(call)
+                segments[-1].calls.append(call)
 
             self._buffer = self._buffer[end_pos:]
 

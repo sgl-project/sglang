@@ -254,14 +254,24 @@ class TestXing4_0DetectorStreaming(CustomTestCase):
         )
 
     def test_finish_preserves_text_after_call(self):
-        """A partial opener after a complete call is literal text at stream end."""
-        detector = Xing4_0Detector()
-        text = _json_call("get_time", {"timezone": "UTC"}) + "x <"
-        result = detector.parse_streaming_increment(text, self.tools)
-        self.assertEqual([call.name for call in result.calls], ["get_time"])
-        self.assertEqual(result.normal_text, "x ")
-        self.assertEqual(detector.finish(self.tools).normal_text, "<")
-        self.assertEqual(detector.finish(self.tools).normal_text, "")
+        """Text after a call must follow it even when both share a chunk."""
+        call = _json_call("get_time", {"timezone": "UTC"})
+        for chunks in ([call + "x <"], [call, "x <"]):
+            with self.subTest(chunks=chunks):
+                detector = Xing4_0Detector()
+                segments = []
+                for chunk in chunks:
+                    segments.extend(
+                        detector.parse_streaming_segments(chunk, self.tools)
+                    )
+                segments.extend(detector.finish_streaming_segments(self.tools))
+                events = []
+                for segment in segments:
+                    if segment.normal_text:
+                        events.append(segment.normal_text)
+                    events.extend(item.name for item in segment.calls)
+                self.assertEqual(events, ["get_time", "x ", "<"])
+                self.assertEqual(detector.finish(self.tools).normal_text, "")
 
     def test_partial_start_token_is_buffered(self):
         detector = Xing4_0Detector()
