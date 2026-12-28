@@ -644,7 +644,8 @@ def hot_reload_forward(
             _all_ranks(scheduler, lambda: grid.check(scheduler, runner, reduced=True))
         except Exception:
             slot.candidate_grid = None
-            _swap(
+            restore_swap = functools.partial(
+                _swap,
                 scheduler,
                 runner,
                 slot,
@@ -653,7 +654,28 @@ def hot_reload_forward(
                 layer_forward=slot.original_layer_forward,
                 prefill_graphs=slot.active_prefill_graphs,
                 decode_bs=None,
-                rollback=False,
+            )
+            needs_teardown = _every_rank(scheduler, _teardown(slot.active) is not None)
+            if any(needs_teardown):
+                slot.broken = True
+                _unwind(
+                    scheduler,
+                    slot.active,
+                    "rolling back a failed candidate_buckets check",
+                )
+            try:
+                restore_swap(rollback=False)
+            except Exception as exc:
+                slot.broken = True
+                raise SystemExit(
+                    "candidate_buckets check failed, and restoring the original "
+                    f"forward failed: {exc}"
+                ) from exc
+            slot.calls = _no_calls()
+            _verify_original(
+                scheduler,
+                slot,
+                "original forward restored after failed candidate_buckets check",
             )
             raise
     calls = _every_rank(scheduler, dict(slot.calls))

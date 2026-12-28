@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import torch
 
-SUPPORTED_TP_SIZES = frozenset((1, 2, 4, 8, 16, 32))
-SUPPORTED_DRAFT_WIDTHS = frozenset(range(1, 9))
-
 
 def _valid_bucket_list(values) -> bool:
     return (
@@ -117,7 +114,7 @@ def _bindings(
     config = graph.cuda_graph_config
     world_size = dist.get_world_size(scheduler.tp_group.cpu_group)
     if (
-        world_size not in SUPPORTED_TP_SIZES
+        world_size <= 0
         or config.decode.backend != Backend.FULL
         or config.prefill.backend != Backend.DISABLED
         or tuple(config.decode.bs) != full
@@ -210,9 +207,9 @@ class CandidateGrid:
                 "candidate_buckets requires a captured decode CUDA graph runner"
             )
         draft_width = decode.captured_req_width
-        if type(draft_width) is not int or draft_width not in SUPPORTED_DRAFT_WIDTHS:
+        if type(draft_width) is not int or draft_width <= 0:
             raise RuntimeError(
-                f"unsupported draft_width={draft_width!r} for candidate_buckets"
+                f"invalid draft_width={draft_width!r} for candidate_buckets"
             )
         if not speculative and draft_width != 1:
             raise RuntimeError(

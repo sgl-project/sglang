@@ -549,6 +549,17 @@ def candidate_buckets_rank_main(rank, root):
                 assert runner.replay(x).item() == 6
                 assert runner.decode_cuda_graph_capture_bs == [1, 2, 4, 8]
                 assert runner.forward_hot_reload_slot.candidate_grid is None
+
+                # A teardown candidate whose reduced check fails must also unwind.
+                with patch.object(fhr, "CandidateGrid", side_effect=_make_failing_grid):
+                    with case.assertRaisesRegex(
+                        RuntimeError, "reduced grid check failed"
+                    ):
+                        load(scheduler, "teardown", candidate_buckets=[2, 8])
+                assert torch._forward_hot_reload_test_patch is False
+                assert runner.replay(x).item() == 6
+                assert runner.decode_cuda_graph_capture_bs == [1, 2, 4, 8]
+                assert runner.forward_hot_reload_slot.candidate_grid is None
     finally:
         dist.destroy_process_group()
 

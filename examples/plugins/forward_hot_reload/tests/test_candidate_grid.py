@@ -159,7 +159,8 @@ def _make_topology(
         (1, (1, 2, 4, 8), [2, 8], SpeculativeAlgorithm.NONE, 1, "triton"),
         (1, (1, 2, 4, 8), [2, 8], SpeculativeAlgorithm.NONE, 1, "flashinfer"),
         (2, (1, 2, 3, 4), [2, 4], SpeculativeAlgorithm.DFLASH, 4, "flashinfer"),
-        (4, (1, 2, 3, 4), [2, 4], SpeculativeAlgorithm.DFLASH, 8, "flashinfer"),
+        (3, (1, 2, 4, 8), [2, 8], SpeculativeAlgorithm.NONE, 1, "triton"),
+        (4, (1, 2, 3, 4), [2, 4], SpeculativeAlgorithm.DFLASH, 16, "flashinfer"),
         (8, (1, 2, 4, 8), [4, 8], SpeculativeAlgorithm.NONE, 1, "dsa"),
         (32, (1, 2, 4, 8), [1, 8], SpeculativeAlgorithm.DFLASH, 8, "kda"),
     ],
@@ -232,17 +233,17 @@ def test_candidate_grid_rejects_invalid_bucket_subsets(monkeypatch, bad_buckets)
 
 
 def test_candidate_grid_rejects_unsafe_topology_and_draft_mutations(monkeypatch):
-    # Unsupported TP size (e.g., TP=3) must be rejected.
-    sched3, run3 = _make_topology(
+    # Non-speculative runs must still require draft_width == 1.
+    sched_w, run_w = _make_topology(
         monkeypatch,
-        world_size=3,
+        world_size=2,
         full_buckets=(1, 2, 4),
         spec_algo=SpeculativeAlgorithm.NONE,
-        draft_width=1,
+        draft_width=4,
         backend_name="triton",
     )
-    with pytest.raises(RuntimeError, match="supported full decode grid"):
-        cg.CandidateGrid(sched3, run3, [2, 4])
+    with pytest.raises(RuntimeError, match="requires draft_width=1"):
+        cg.CandidateGrid(sched_w, run_w, [2, 4])
 
     # Unsupported speculative workers (e.g., EAGLEWorkerV2) must be rejected cleanly.
     sched_e, run_e = _make_topology(
