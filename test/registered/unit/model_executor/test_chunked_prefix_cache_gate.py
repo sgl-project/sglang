@@ -26,14 +26,9 @@ class TestChunkedPrefixCacheGate(CustomTestCase):
 
     def test_unsupported_backend_disables_on_the_bag(self):
         self._seed(attention_backend="triton")
-        maybe_disable_chunked_prefix_cache(use_mla_backend=True, is_draft_worker=False)
+        maybe_disable_chunked_prefix_cache(use_mla_backend=True)
         self.assertTrue(get_schedule().disable_chunked_prefix_cache)
         self.assertFalse(get_server_args().disable_chunked_prefix_cache)
-
-    def test_draft_worker_never_writes(self):
-        self._seed(attention_backend="triton")
-        maybe_disable_chunked_prefix_cache(use_mla_backend=False, is_draft_worker=True)
-        self.assertFalse(get_schedule().disable_chunked_prefix_cache)
 
     def test_republish_discards_the_gate_so_it_must_run_after_publish(self):
         # Pins the ordering contract in ModelRunner.__init__: publishing
@@ -41,20 +36,10 @@ class TestChunkedPrefixCacheGate(CustomTestCase):
         # the target-worker publish.
         self._seed(attention_backend="triton")
         sa = get_server_args()
-        maybe_disable_chunked_prefix_cache(use_mla_backend=True, is_draft_worker=False)
+        maybe_disable_chunked_prefix_cache(use_mla_backend=True)
         self.assertTrue(get_schedule().disable_chunked_prefix_cache)
         get_context().set_server_args(sa)  # what a later republish would do
         self.assertFalse(get_schedule().disable_chunked_prefix_cache)
-
-    def test_the_gate_survives_a_draft_build(self):
-        # The draft build no longer publishes a config of its own, so the gate
-        # the target resolved stays in the bags for the rest of the process.
-        self._seed(attention_backend="triton")
-        maybe_disable_chunked_prefix_cache(use_mla_backend=True, is_draft_worker=False)
-        self.assertTrue(get_schedule().disable_chunked_prefix_cache)
-
-        maybe_disable_chunked_prefix_cache(use_mla_backend=False, is_draft_worker=True)
-        self.assertTrue(get_schedule().disable_chunked_prefix_cache)
 
 
 if __name__ == "__main__":

@@ -66,7 +66,7 @@ class TestSplitBackendsReachTheDecisions(CustomTestCase):
             decode_attention_backend="triton",
             disable_chunked_prefix_cache=False,
         )
-        maybe_disable_chunked_prefix_cache(use_mla_backend=True, is_draft_worker=False)
+        maybe_disable_chunked_prefix_cache(use_mla_backend=True)
         self.assertFalse(get_schedule().disable_chunked_prefix_cache)
 
         # And an unsupported one still switches it off.
@@ -76,7 +76,7 @@ class TestSplitBackendsReachTheDecisions(CustomTestCase):
             decode_attention_backend="fa3",
             disable_chunked_prefix_cache=False,
         )
-        maybe_disable_chunked_prefix_cache(use_mla_backend=True, is_draft_worker=False)
+        maybe_disable_chunked_prefix_cache(use_mla_backend=True)
         self.assertTrue(get_schedule().disable_chunked_prefix_cache)
 
     def test_the_flashinfer_version_guard_sees_a_split_launch(self):

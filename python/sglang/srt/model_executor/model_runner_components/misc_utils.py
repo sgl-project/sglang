@@ -25,17 +25,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def maybe_disable_chunked_prefix_cache(
-    *, use_mla_backend: bool, is_draft_worker: bool
-) -> None:
+def maybe_disable_chunked_prefix_cache(*, use_mla_backend: bool) -> None:
     # Chunked prefix caching requires an MLA model on a backend whose
     # kernels read that layout. This is a load-time gate, not a
     # resolution-time one: out-of-tree platforms register their supported
     # backends in init_backend(), which runs when this module is imported
-    # — after ServerArgs.__post_init__. Target runner only: a draft
+    # -- after ServerArgs.__post_init__. Target runner only: a draft
     # model's (often non-MLA) config must not flip the shared setting.
-    if is_draft_worker:
-        return
     # Chunked prefix cache is a prefill feature: the prefill half decides.
     prefill_backend, _ = attention_backends()
     if (

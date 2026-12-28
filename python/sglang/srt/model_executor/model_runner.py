@@ -450,8 +450,7 @@ class ModelRunner:
         from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 
         return (
-            not self.is_draft_worker
-            and self.is_generation
+            self.is_generation
             and not use_mlx()
             and get_exec().dllm.dllm_algorithm is None
             and self.spec_algorithm.is_none()
@@ -531,9 +530,6 @@ class ModelRunner:
         self.elastic_park_hook: Optional[Callable[[], None]] = None
         self.init_new_workspace = False
         self.draft_model_idx = draft_model_idx
-        # HiSparse owns target KV only. Draft KV keeps its logical GPU page
-        # space and must not construct a second sparse coordinator.
-        self.enable_hisparse = get_memory().enable_hisparse and not is_draft_worker
         self._sampling_observer: Optional[SamplingObserver] = None
         self._forward_observer: Optional[ForwardObserver] = None
         self.sampling_prewarm_result = SamplingPrewarmResult()
@@ -551,10 +547,14 @@ class ModelRunner:
         # Auxiliary hidden capture: from the draft, or --enable-return-aux-hidden-states.
         self.init_spec_aux_hidden_state()
 
-        misc_utils.maybe_disable_chunked_prefix_cache(
-            use_mla_backend=self.use_mla_backend,
-            is_draft_worker=self.is_draft_worker,
-        )
+        # HiSparse owns target KV only. Draft KV keeps its logical GPU page
+        # space and must not construct a second sparse coordinator.
+        self.enable_hisparse = False
+        if not self.is_draft_worker:
+            self.enable_hisparse = get_memory().enable_hisparse
+            misc_utils.maybe_disable_chunked_prefix_cache(
+                use_mla_backend=self.use_mla_backend,
+            )
 
         # Set float32 matmul precision
         if get_exec().features.enable_tf32_matmul:
@@ -724,11 +724,16 @@ class ModelRunner:
         if not self._joiner_ready_is_deferred():
             self._finish_joiner_ready(width)
 
+    def _is_elastic_ep_target(self) -> bool:
+        return (
+            get_exec().moe.elastic_ep_backend is not None and not self.is_draft_worker
+        )
+
     def _joiner_ready_is_deferred(self) -> bool:
         """Defer ready to capture; it resolves the graph config survivors all-gather."""
         return (
-            get_exec().moe.is_ep_offset_joiner
-            and not self.is_draft_worker
+            self._is_elastic_ep_target()
+            and get_exec().moe.is_ep_offset_joiner
             and self._elastic_cuda_graph_enabled()
         )
 
@@ -812,15 +817,11 @@ class ModelRunner:
         )
 
     def maybe_init_watermark(self):
-        self.watermark = (
-            make_watermark_engine(
-                max_num_reqs=self.req_to_token_pool.req_to_token.shape[0],
-                max_contexts_per_req=self.req_to_token_pool.row_width,
-                vocab_size=self.model_config.vocab_size,
-                device=self.device,
-            )
-            if not self.is_draft_worker
-            else None
+        self.watermark = make_watermark_engine(
+            max_num_reqs=self.req_to_token_pool.req_to_token.shape[0],
+            max_contexts_per_req=self.req_to_token_pool.row_width,
+            vocab_size=self.model_config.vocab_size,
+            device=self.device,
         )
 
     def init_sampling_pipeline(self):
@@ -845,15 +846,21 @@ class ModelRunner:
     def initialize(self):
         self.init_memory_saver_adapter()
         self.maybe_init_remote_instance_transfer_engine()
-        self.maybe_init_expert_location_metadata()
-        self.maybe_init_lplb_solvers()
-        self.maybe_init_eplb_manager()
+        self.eplb_manager = None
+        self._token_oracle_manager = None
+        if not self.is_draft_worker:
+            self._init_target_pre_load()
         self.expert_location_updater = ExpertLocationUpdater()
         self.maybe_init_elastic_ep()
-        self.init_token_oracle()
         self.sampler = create_sampler()
         self.load_model()
         self._prepare_loaded_model()
+
+    def _init_target_pre_load(self):
+        self.maybe_init_expert_location_metadata()
+        self.maybe_init_lplb_solvers()
+        self.maybe_init_eplb_manager()
+        self.init_token_oracle()
 
     @_in_model_scope
     def _prepare_loaded_model(self):
@@ -865,12 +872,12 @@ class ModelRunner:
         prepare_moe_topk(model=self.model, model_config=self.model_config)
         self.maybe_warmup_bf16_gemms()
 
-        self.maybe_init_dwdp()
-
-        # Must run before backend/graph init so no draft graph records a
-        # routed-experts capture-write kernel.
         if self.is_draft_worker:
+            # Must run before backend/graph init so no draft graph records a
+            # routed-experts capture-write kernel.
             disable_routed_experts_capture_for_draft(self.model)
+        else:
+            self.maybe_init_dwdp()
         self.maybe_init_expert_backup_client()
         self.remote_instance_weight_transporter.maybe_register_and_publish_weight_info()
         self.layer_info: ModelLayerInfo = resolve_layer_indices(
@@ -880,7 +887,8 @@ class ModelRunner:
             draft_model_idx=self.draft_model_idx,
         )
         self.maybe_apply_post_load_model_transforms()
-        self.maybe_init_lora_manager()
+        if not self.is_draft_worker:
+            self.maybe_init_lora_manager()
         self.beam_trie_compact_enabled = configure_model_trie_output_heads(
             self.model,
             self.model_config,
@@ -918,8 +926,6 @@ class ModelRunner:
             self.remote_instance_weight_transporter.init_engine()
 
     def maybe_init_expert_location_metadata(self):
-        if self.is_draft_worker:
-            return
         expert_rank = get_parallel().moe_ep_rank + (
             get_parallel().ep_join_rank_offset
             if get_exec().moe.is_ep_offset_joiner
@@ -947,7 +953,7 @@ class ModelRunner:
         )
 
     def maybe_init_lplb_solvers(self):
-        if get_exec().moe.ep_dispatch_algorithm == "lp" and not self.is_draft_worker:
+        if get_exec().moe.ep_dispatch_algorithm == "lp":
             init_lplb_solvers(model_config=self.model_config)
 
     def maybe_init_eplb_manager(self):
@@ -959,7 +965,7 @@ class ModelRunner:
                 get_expert_backup_client=lambda: self.expert_backup_client,
                 get_weight_updater=lambda: self.weight_updater,
             )
-            if get_exec().moe.enable_eplb and (not self.is_draft_worker)
+            if get_exec().moe.enable_eplb
             else None
         )
 
@@ -968,11 +974,6 @@ class ModelRunner:
             ElasticEPStateManager.init(self.server_args)
 
     def init_token_oracle(self):
-        # The oracle sampler is process-wide, so a draft would overwrite the
-        # target's with its own vocab -- which a DFlash draft does not have.
-        if self.is_draft_worker:
-            self._token_oracle_manager = None
-            return
         self._token_oracle_manager = install_token_oracle_from_env(
             vocab_size=self.model_config.vocab_size,
         )
@@ -1002,8 +1003,7 @@ class ModelRunner:
             self.lora_manager, self.uno_lora_id = init_uno_lora_manager(self)
             return
 
-        # Adapters apply to the target model only; the draft runs unadapted.
-        if get_lora().enable_lora and not self.is_draft_worker:
+        if get_lora().enable_lora:
             self.init_lora_manager()
 
     def maybe_enable_batch_invariant_mode(self):
@@ -1197,12 +1197,10 @@ class ModelRunner:
 
         # Init ngram embedding token table
         self.init_ngram_embedding_manager()
-        self.maybe_init_watermark()
+        self.watermark = None
+        if not self.is_draft_worker:
+            self._init_target_post_pool()
         self.init_sampling_pipeline()
-
-        self.maybe_init_hisparse_coordinator()
-
-        self.init_routed_experts_capturer()
         self.init_indexer_capturer()
 
         self.graph_shared_output = None
@@ -1211,6 +1209,11 @@ class ModelRunner:
         self.decode_cuda_graph_captured = False
         # Captured decode bs; exposed via /server_info for role-switch queries.
         self.decode_cuda_graph_capture_bs: list[int] = []
+
+    def _init_target_post_pool(self):
+        self.maybe_init_watermark()
+        self.maybe_init_hisparse_coordinator()
+        self.init_routed_experts_capturer()
 
     def maybe_init_hisparse_coordinator(self):
         if not self.enable_hisparse:
@@ -1529,15 +1532,9 @@ class ModelRunner:
         #     )
 
         #     warmup_all_flashinfer_megamoe_layers(self.model)
-        is_scale_joiner = (
-            get_exec().moe.is_ep_offset_joiner and not self.is_draft_worker
-        )
-        defer_decode_capture = (
-            is_scale_joiner
-            and capture_decode_cuda_graph
-            and self._elastic_cuda_graph_enabled()
-        )
-        if is_scale_joiner:
+        joiner_ready_deferred = self._joiner_ready_is_deferred()
+        defer_decode_capture = joiner_ready_deferred and capture_decode_cuda_graph
+        if joiner_ready_deferred:
             self._validate_elastic_cuda_graph_recapture()
         capture = capture_cuda_graphs(
             model_runner=self,
@@ -1557,7 +1554,7 @@ class ModelRunner:
         )
 
         # Must match the joiner init's predicate exactly: a second post waits forever.
-        if self._joiner_ready_is_deferred():
+        if joiner_ready_deferred:
             if defer_decode_capture:
                 self._recapture_elastic_cuda_graphs()
                 finalize_cuda_graph_capture(self)
@@ -1569,12 +1566,6 @@ class ModelRunner:
 
     @_in_model_scope
     def init_routed_experts_capturer(self):
-        if self.is_draft_worker:
-            # Capture is target-only. The draft worker runs in the same process
-            # as its target and inits after it, so installing a capturer here
-            # would overwrite the target's process-global one.
-            return
-
         set_global_experts_capturer(
             RoutedExpertsCapturer.create(
                 model_config=self.model_config,
@@ -1830,8 +1821,6 @@ class ModelRunner:
         )
 
     def maybe_init_dwdp(self):
-        if self.is_draft_worker:
-            return
         if get_parallel().dwdp_size <= 1:
             return
         from sglang.srt.layers.moe.dwdp import DwdpManager
@@ -2266,21 +2255,15 @@ class ModelRunner:
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
         if isinstance(output.logits_output, LogitsProcessorOutput):
             output.logits_output.own_customized_info()
-        if (
-            not self.is_draft_worker
-            and (placement := getattr(self.model, "expert_placement", None)) is not None
-        ):
-            placement.on_forward_end(forward_batch)
-
-        if (
-            not self.is_draft_worker
-            and (experts_capturer := get_global_experts_capturer()) is not None
-        ):
-            output.routed_experts_output = experts_capturer.on_forward_end(
-                forward_batch=forward_batch,
-                can_run_graph=output.can_run_graph,
-                cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
-            )
+        if not self.is_draft_worker:
+            if (placement := getattr(self.model, "expert_placement", None)) is not None:
+                placement.on_forward_end(forward_batch)
+            if (experts_capturer := get_global_experts_capturer()) is not None:
+                output.routed_experts_output = experts_capturer.on_forward_end(
+                    forward_batch=forward_batch,
+                    can_run_graph=output.can_run_graph,
+                    cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
+                )
 
         if (indexer_capturer := get_global_indexer_capturer()) is not None:
             output.indexer_topk_output = indexer_capturer.on_forward_end(
@@ -2334,7 +2317,6 @@ class ModelRunner:
             or self.is_draft_worker
             or not forward_batch.forward_mode.is_extend()
             or forward_batch.forward_mode.is_target_verify()
-            or forward_batch.forward_mode.is_draft_extend_v2()
         ):
             return
         if (
@@ -2781,8 +2763,7 @@ class ModelRunner:
         self._elastic_pending_graph_recapture = False
         # Not _elastic_cuda_graph_enabled(): shrink-only cohorts keep stale graphs too.
         if not (
-            get_exec().moe.elastic_ep_backend is not None
-            and not self.is_draft_worker
+            self._is_elastic_ep_target()
             and check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
             and self.decode_cuda_graph_runner is not None
         ):
