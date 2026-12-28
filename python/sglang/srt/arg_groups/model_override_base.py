@@ -10,9 +10,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
-from sglang.srt.utils.device import is_mps
+from sglang.srt.utils.device import is_gfx1250_supported, is_mps
 
 logger = logging.getLogger(__name__)
 
@@ -761,6 +762,19 @@ def intel_xpu_serves_model(cfg: Any, model_config) -> bool:
     return True
 
 
+def _gfx1250_keeps_aiter_mha(model_config: Any) -> bool:
+    """Whether a non-MLA model stays on aiter on gfx1250, although aiter builds
+    paged_attention_ragged and the CK batch prefill for GFX9 only. Drop once it has both."""
+    return (
+        envs.SGLANG_USE_AITER_UNIFIED_ATTN.get()
+        # No other backend reads this KV layout.
+        or envs.SGLANG_AITER_KV_CACHE_LAYOUT.get().lower() == "vectorized_5d"
+        # A sliding-window KV pool runs on unified_attention;
+        # _hybrid_swa_memory_backend_disable drops the pool of layer_types-only models.
+        or (model_config.is_hybrid_swa and not model_config.is_layer_types_hybrid_swa)
+    )
+
+
 def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_config):
     """
     Auto select the fastest attention backend.
@@ -813,6 +827,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         ):
             return _sm100_mha_backend(model_config)
         elif get_platform().is_hip:
+            if is_gfx1250_supported() and not _gfx1250_keeps_aiter_mha(model_config):
+                return "triton"
             return "aiter"
         elif (
             get_platform().is_xpu
