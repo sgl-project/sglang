@@ -502,6 +502,18 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         return input_ids, offsets, modality_list
 
     def compute_mrope_positions(self, input_ids, mm_items):
+        # The scheduler may have replaced image token IDs with cache IDs
+        # before computing missing M-RoPE positions for gRPC requests.
+        mrope_result = self._compute_image_only_mrope_positions_from_offsets(
+            input_len=len(input_ids),
+            mm_items=mm_items,
+            dtype=torch.long,
+            device=torch.device("cpu"),
+        )
+        if mrope_result is not None:
+            positions, delta = mrope_result
+            return positions.squeeze(1), delta
+
         image_grid_thw = self._concat_mm_item_grid(
             mm_items, "image_grid_thw", Modality.IMAGE
         )
@@ -1374,17 +1386,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
             for grid, offset in zip(image_grid_thw, offsets)
         ]
-        mrope_result = self._compute_image_only_mrope_positions_from_offsets(
-            input_len=len(input_ids_list),
-            mm_items=template_items,
-            dtype=torch.long,
-            device=torch.device("cpu"),
+        mrope_positions, mrope_position_delta = self.compute_mrope_positions(
+            input_ids_list, template_items
         )
-        if mrope_result is None:
-            mrope_result = self.compute_mrope_positions(input_ids_list, template_items)
-        mrope_positions, mrope_position_delta = mrope_result
-        if mrope_positions is not None and mrope_positions.ndim == 3:
-            mrope_positions = mrope_positions.squeeze(1)
         return input_ids_list, offsets, mrope_positions, mrope_position_delta
 
     async def _preprocess_videos(self, videos):
