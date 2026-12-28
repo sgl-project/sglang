@@ -11,7 +11,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from sglang.multimodal_gen.runtime.postprocess.ffmpeg_video_encoder import X264_PRESET
+from sglang.multimodal_gen.runtime.postprocess.video.ffmpeg import X264_PRESET
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 try:

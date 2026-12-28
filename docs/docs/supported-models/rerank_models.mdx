@@ -65,7 +65,7 @@ ROCm is not supported: its default AITER prefill path uses causal attention, and
 Launch on an NVIDIA GPU with enough memory for the BF16 checkpoint:
 
 ```bash
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path nvidia/Nemotron-3.5-Rerank-8B-BF16 \
   --context-length 32768
 ```
@@ -107,7 +107,7 @@ The response is sorted by descending raw score. Scores are not probabilities and
 ### Launch Command
 
 ```shell
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path BAAI/bge-reranker-v2-m3 \
   --host 0.0.0.0 \
   --disable-radix-cache \
@@ -158,7 +158,7 @@ for item in response_json:
 ### Launch Command
 
 ```shell
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-Reranker-0.6B \
   --trust-remote-code \
   --disable-radix-cache \
@@ -254,7 +254,7 @@ Qwen3-VL-Reranker extends the Qwen3-Reranker to support multimodal content, allo
 ### Launch Command
 
 ```shell
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-VL-Reranker-2B \
   --trust-remote-code \
   --disable-radix-cache \

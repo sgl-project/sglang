@@ -25,8 +25,8 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     save_materialized_output,
     save_outputs,
 )
-from sglang.multimodal_gen.runtime.postprocess import ffmpeg_video_encoder as x264
 from sglang.multimodal_gen.runtime.postprocess.pyav_video_encoder import save_video_pyav
+from sglang.multimodal_gen.runtime.postprocess.video import ffmpeg as x264
 
 FPS = 8
 FRAMES = 8
