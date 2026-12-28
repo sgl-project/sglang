@@ -466,8 +466,11 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
         miss_count_out[bid] = 0;
       }
     }
+    // Keep padded output rows invalid for the sparse attention kernels. A
+    // non-negative loc (0 is device-buffer row 0) would make every padded
+    // row gather real KV entries, and all of them the same row 0.
     for (int64_t i = tid; i < total_occurrences; i += BLOCK_SIZE)
-      req_top_k_device_locs[i] = PassThroughDeviceLocs ? -1 : 0;
+      req_top_k_device_locs[i] = -1;
     return;
   }
 
