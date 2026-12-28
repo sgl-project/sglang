@@ -1344,8 +1344,13 @@ class Qwen4ExpPLELayer(nn.Module):
             bias=False,
         )
         nn.init.zeros_(self.conv1d.weight)
+        # A gather on its own stream waits there for the previous forward, which the PP
+        # copy engine avoids (pp_copy_engine.py).
         self._prefetch_stream = (
-            torch.get_device_module().Stream() if config.ple_offload_embedding else None
+            torch.get_device_module().Stream()
+            if config.ple_offload_embedding
+            and get_parallel().pp_transport_backend != "copy_engine"
+            else None
         )
         self._graph_prefetch_buffers = {}
         self._eager_prefetch_buffer = None

@@ -1467,6 +1467,8 @@ class Scheduler(
 
         model_runner = self.tp_worker.model_runner
         self.finalize_post_capture()
+        # After KV sizing, like the connections NCCL makes on first use without it.
+        self.maybe_connect_pp_nccl_neighbours()
 
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.finalize_startup_weight_load()
@@ -2495,7 +2497,8 @@ class Scheduler(
             # stream aliases forward_stream, which would eliminate scheduler
             # overlap. Only CUDA/HIP streams expose a ``cuda_stream`` handle;
             # other accelerators (e.g. NPU/XPU) skip the alias check.
-            if self._gpu_work_on_forward_stream():
+            # The PP copy engine needs the same: see pp_copy_engine.py.
+            if self._gpu_work_on_forward_stream() or self.pp_copy_engine is not None:
                 self.schedule_stream = self.forward_stream
             elif self.schedule_stream.cuda_stream == self.forward_stream.cuda_stream:
                 self.schedule_stream = allocate_distinct_stream(

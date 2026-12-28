@@ -174,7 +174,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         ):
-            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            _prefetch_last_send_indices(scheduler, [req])
         req.start_send_idx = page_size
         SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
         np.testing.assert_array_equal(np.asarray(sender.send.call_args.args[0]), [3, 4])
@@ -188,7 +188,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         ):
-            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            _prefetch_last_send_indices(scheduler, [req])
         req.start_send_idx = req.disagg_decode_prefix_len = page_size
         SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
         self.assertEqual(len(events), 3)
@@ -200,7 +200,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         ):
-            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            _prefetch_last_send_indices(scheduler, [req])
         self.assertIsNotNone(req.disagg_send_prefetch)
         _drop_send_prefetch(req)
         self.assertIsNone(req.disagg_send_prefetch)
