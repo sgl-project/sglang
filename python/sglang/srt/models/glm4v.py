@@ -67,6 +67,7 @@ from sglang.srt.multimodal.packed_pixels import (
     materialize_pixel_features,
     run_dp_sharded_pixel_vision_model,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_mm,
     get_parallel,
@@ -879,8 +880,8 @@ class Glm4vForConditionalGeneration(nn.Module):
         else:
             del self.lm_head.weight
             self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
 
 EntryClass = [Glm4vForConditionalGeneration]
