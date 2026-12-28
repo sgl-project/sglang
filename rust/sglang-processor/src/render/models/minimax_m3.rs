@@ -15,9 +15,9 @@ use super::template_context::{
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::py::{py_truthy, python_json_compact};
+use crate::reasoning::normalized_request_effort;
 use crate::render::RenderError;
 use crate::render::media::MediaRef;
-use crate::render::reasoning::requested_effort;
 
 /// `serving_chat._M3_THINKING_TYPES`.
 const THINKING_TYPES: &[&str] = &["adaptive", "enabled", "disabled"];
@@ -47,7 +47,10 @@ pub(crate) fn render(
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
-    let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let mut messages: Vec<Value> = messages
+        .iter()
+        .map(engine_message)
+        .collect::<Result<_, _>>()?;
     validate(&request, &messages).map_err(RenderError::Failed)?;
     let args = prepare_model_jinja_args_with_normalizer(
         &request,
@@ -70,7 +73,7 @@ pub(crate) fn render(
             Ok(())
         },
     )?;
-    let tools = template_tools(&request, true)?;
+    let tools = template_tools(&request)?;
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -143,10 +146,13 @@ fn validate(request: &Value, messages: &[Value]) -> Result<(), String> {
     }
     // The request's own effort (`reasoning_effort`, or the kwargs one when that is
     // unset) must be in the enum; a server default outside it is dropped instead.
-    let effort = requested_effort(request)
-        .or_else(|| request["chat_template_kwargs"].get("reasoning_effort"))
-        .filter(|effort| !effort.is_null());
-    if let Some(effort) = effort.filter(|effort| {
+    let effort = normalized_request_effort(request)?.or_else(|| {
+        request["chat_template_kwargs"]
+            .get("reasoning_effort")
+            .filter(|effort| !effort.is_null())
+            .cloned()
+    });
+    if let Some(effort) = effort.as_ref().filter(|effort| {
         !effort
             .as_str()
             .is_some_and(|effort| REASONING_EFFORTS.contains(&effort))

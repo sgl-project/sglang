@@ -157,7 +157,8 @@
     "registered/unit/server_args/test_page_major_backend_allowlist.py",
     "registered/unit/server_args/test_unified_prefill_cuda_graph_gate.py",
     "registered/unit/server_args/test_unified_tbo_gate.py",
-    "registered/unit/test_model_overrides.py"
+    "registered/unit/test_model_overrides.py",
+    "registered/unit/test_xpu_attention_backend_default.py"
   ],
   "lora": [
     "registered/basic_perf/test_lora_latency.py",
