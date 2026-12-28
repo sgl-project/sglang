@@ -23,6 +23,7 @@ import torch
 
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
+from sglang.srt.configs.embedding_model_spec import is_jina_ranking
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.dllm.overlap import run_overlap as run_dllm_overlap
 from sglang.srt.hf_transformers import (
@@ -494,16 +495,14 @@ class TpModelWorker(BaseTpWorker):
             single_token_read=single_token_read,
             kv_page_overhead=kv_page_overhead,
         )
-        embedding_model_spec = self.model_config.embedding_model_spec
         # These run each prompt in one unchunked prefill, so it must fit the SWA pool.
-        needs_unchunked_swa_limit = is_beam_classifier or (
-            embedding_model_spec is not None
-            and embedding_model_spec.family == "jina_ranking"
-        )
         if (
-            needs_unchunked_swa_limit
-            and isinstance(allocator, SWATokenToKVPoolAllocator)
+            isinstance(allocator, SWATokenToKVPoolAllocator)
             and not allocator.swa_req_ring
+            and (
+                is_beam_classifier
+                or is_jina_ranking(self.model_config.embedding_model_spec)
+            )
         ):
             swa_capacity = allocator.size_swa * kv_shard_size
             swa_page_size = allocator.page_size * kv_shard_size

@@ -488,3 +488,23 @@ def resolve_embedding_model_spec(
         bidirectional_attention=False,
         bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
     )
+
+
+# Ids of <|embed_token|> and <|rerank_token|> in the Jina reranker tokenizer.
+JINA_DOC_EMBED_TOKEN_ID = 151670
+JINA_QUERY_EMBED_TOKEN_ID = 151671
+
+
+def is_jina_ranking(spec: EmbeddingModelSpec | None) -> bool:
+    return spec is not None and spec.family == "jina_ranking"
+
+
+def validate_jina_rerank_markers(input_ids: Sequence[int]) -> None:
+    """Marker-free input (e.g. warmup) passes; otherwise one query and >= 1 document marker."""
+    num_query = input_ids.count(JINA_QUERY_EMBED_TOKEN_ID)
+    num_docs = input_ids.count(JINA_DOC_EMBED_TOKEN_ID)
+    if (num_query or num_docs) and (num_query != 1 or num_docs == 0):
+        raise ValueError(
+            "JinaForRanking needs one <|rerank_token|> and at least one "
+            f"<|embed_token|>, got {num_query} and {num_docs}; use /v1/rerank."
+        )

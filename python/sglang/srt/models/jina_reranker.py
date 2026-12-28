@@ -26,15 +26,16 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.embedding_model_spec import (
+    JINA_DOC_EMBED_TOKEN_ID,
+    JINA_QUERY_EMBED_TOKEN_ID,
+)
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_classification import Qwen3ForPooledOutput
 
-# Ids of <|embed_token|> and <|rerank_token|> in the Jina reranker tokenizer.
-DOC_EMBED_TOKEN_ID = 151670
-QUERY_EMBED_TOKEN_ID = 151671
 _PROJECTOR_DIM = 512
 
 
@@ -83,8 +84,8 @@ class JinaForRanking(Qwen3ForPooledOutput):
     def _score_documents(
         self, *, token_ids: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        doc_states = hidden_states[token_ids == DOC_EMBED_TOKEN_ID]
-        query_states = hidden_states[token_ids == QUERY_EMBED_TOKEN_ID]
+        doc_states = hidden_states[token_ids == JINA_DOC_EMBED_TOKEN_ID]
+        query_states = hidden_states[token_ids == JINA_QUERY_EMBED_TOKEN_ID]
         if query_states.shape[0] != 1 or doc_states.shape[0] == 0:
             # Not a rerank prompt (warmup or raw /encode input); raising would stop the scheduler.
             return hidden_states.new_zeros(0, dtype=torch.float32)

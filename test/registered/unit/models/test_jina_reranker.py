@@ -11,15 +11,16 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.models.jina_reranker import (  # noqa: E402
-    DOC_EMBED_TOKEN_ID,
-    QUERY_EMBED_TOKEN_ID,
-    JinaForRanking,
+from sglang.srt.configs.embedding_model_spec import (  # noqa: E402
+    JINA_DOC_EMBED_TOKEN_ID,
+    JINA_QUERY_EMBED_TOKEN_ID,
+    validate_jina_rerank_markers,
 )
+from sglang.srt.models.jina_reranker import JinaForRanking  # noqa: E402
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-_DOC, _QUERY = DOC_EMBED_TOKEN_ID, QUERY_EMBED_TOKEN_ID
+_DOC, _QUERY = JINA_DOC_EMBED_TOKEN_ID, JINA_QUERY_EMBED_TOKEN_ID
 
 
 def _scores(token_ids):
@@ -37,6 +38,14 @@ class TestJinaForRankingScores(CustomTestCase):
         self.assertEqual(_scores([1, _DOC, 2, _QUERY, 3, _QUERY]).numel(), 0)
         self.assertEqual(_scores([1, _DOC, 2, _DOC]).numel(), 0)
         self.assertEqual(_scores([1, _DOC, 2, _DOC, _QUERY]).numel(), 2)
+
+    def test_incomplete_marker_set_is_rejected_before_dispatch(self):
+        """Raw /encode input needs a full marker set; marker-free warmup still passes."""
+        validate_jina_rerank_markers([1, 2, 3])
+        validate_jina_rerank_markers([1, _DOC, 2, _DOC, _QUERY])
+        for token_ids in ([_DOC], [_QUERY], [_DOC, _DOC], [_DOC, _QUERY, _QUERY]):
+            with self.assertRaises(ValueError):
+                validate_jina_rerank_markers(token_ids)
 
 
 if __name__ == "__main__":

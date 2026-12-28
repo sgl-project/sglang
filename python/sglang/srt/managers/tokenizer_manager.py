@@ -69,6 +69,10 @@ from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
 )
+from sglang.srt.configs.embedding_model_spec import (
+    is_jina_ranking,
+    validate_jina_rerank_markers,
+)
 from sglang.srt.configs.model_config import (
     ModelConfig,
     is_encoderless_language_only_model,
@@ -834,6 +838,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     tokenizer_ipc_name: Optional[str] = None
     enable_priority_scheduling: bool = False
     default_priority_value: int = 0
+    _is_jina_ranking: bool = False
     _predecessor_waiters: Optional[
         Dict[str, list[tuple[str, asyncio.Future[bool]]]]
     ] = None
@@ -969,6 +974,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_config = model_config_class.from_server_args(server_args)
         self.is_generation = self.model_config.is_generation
         self.is_single_token_read = is_nemotron_decision(self.model_config.hf_config)
+        self._is_jina_ranking = is_jina_ranking(self.model_config.embedding_model_spec)
         self.decision_packing_error = (
             nemotron_decision_packing_error(
                 self.model_config.hf_config,
@@ -2348,6 +2354,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._validate_for_matryoshka_dim(obj)
 
         self._validate_token_indices_to_pool(obj, input_ids)
+        # After any auto-truncation, so the final prompt is checked.
+        if self._is_jina_ranking and input_ids is not None:
+            validate_jina_rerank_markers(input_ids)
 
         # Validate generation-specific fields
         if isinstance(obj, GenerateReqInput):
