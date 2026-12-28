@@ -5048,43 +5048,19 @@ class DeepseekV4AscendAttnBackend(
         self.forward_metadata = ctx.fm
 
     def _draft_metadata_glue_enabled(self, ctx) -> bool:
-        """Whether this replay can use the fused draft metadata launch.
-
-        Scoped to the DSpark draft worker's static verify replay with a SWA
-        ring; ragged/CP replays keep the eager chain.
-        """
-        if not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get():
-            return False
-        if getattr(self, "_draft_glue_failed", False):
-            return False
-        if not (self._is_dspark_draft_worker and ctx.graph_mode.is_target_verify()):
-            return False
-        if ctx.is_idle_replay or ctx.ragged_layout is not None or ctx.has_compress:
-            return False
-        if self._draft_swa_ring_size is None:
-            return False
-        fm = ctx.fm
-        if getattr(fm, "request_window_layout", None) is not None:
-            return False
+        """Whether this replay can use the fused draft metadata launch."""
         positions = ctx.forward_batch.positions
-        if positions is None or int(positions.numel()) != int(ctx.bs) * int(
-            ctx.tokens_per_bs
-        ):
-            return False
-        if (
-            getattr(fm, "ori_sparse_indices", None) is None
-            or getattr(fm, "ori_topk_length", None) is None
-            or getattr(fm, "swa_loc", None) is None
-            or "swa_page_table" not in self.graph_metadata
-        ):
-            return False
-        if self._dsv4_has_low_ratio and (
-            getattr(fm, "dsv41_win_sparse_indices", None) is None
-            or getattr(fm, "dsv41_win_topk_length", None) is None
-            or getattr(fm, "dsv41_live_mask_buf", None) is None
-        ):
-            return False
-        return True
+        return (
+            envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get()
+            and not getattr(self, "_draft_glue_failed", False)
+            and self._draft_swa_ring_size is not None
+            and not self.glue_draft_metadata()
+            and ctx.graph_mode.is_target_verify()
+            and not ctx.is_idle_replay
+            and ctx.ragged_layout is None
+            and positions is not None
+            and int(positions.numel()) == int(ctx.bs) * int(ctx.tokens_per_bs)
+        )
 
     def _refresh_draft_metadata_glue(self, ctx) -> bool:
         """One fused launch for the draft replay metadata.
