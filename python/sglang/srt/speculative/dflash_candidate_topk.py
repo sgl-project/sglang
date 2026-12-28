@@ -21,11 +21,18 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dflash_utils import is_dense_head_weight
-from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
+from sglang.srt.utils import (
+    is_gfx95_supported,
+    is_gfx942_supported,
+    is_gfx1250_supported,
+)
 
 _is_gfx1250 = is_gfx1250_supported()
 muse_gfx95_like = is_gfx95_supported() or _is_gfx1250
-if muse_gfx95_like:
+# The fused candidate and grouped-convolution kernels of the draft. gfx942 runs these, but not the attention paths
+# that muse_gfx95_like stands for.
+dflash_fused_kernels = muse_gfx95_like or is_gfx942_supported()
+if dflash_fused_kernels:
     from sglang.kernels.ops.speculative.dflash_candidates import (
         merge_candidates,
         topk_packed,

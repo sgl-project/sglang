@@ -123,8 +123,29 @@ _GFX942_ROW_MAJOR = {
     (8192, 2048, 32): (64, 256, 2, 8, 2),
     # MoE unpooler at 17..32 rows (21.8 vs 24.9)
     (8192, 4096, 32): (64, 128, 4, 8, 2),
+    # DFlash2 draft: MLP down (28.1 / 29.0 / 30.9 vs 32.4 / 32.7 / 33.8 at 8 / 16 / 32 rows)
+    (8192, 7168, 16): (64, 128, 4, 4, 2),
+    (8192, 7168, 32): (32, 256, 2, 4, 2),
+    # DFlash2 draft: MLP gate/up (53.3 / 53.6 / 57.5 vs 65.1 / 65.5 / 71.4)
+    (14336, 8192, 16): (64, 256, 1, 4, 2),
+    (14336, 8192, 32): (64, 256, 1, 4, 2),
+    # DFlash2 draft: convolution coefficients, summed by the convolution (10.3 / 10.5 / 10.6 / 13.0 vs
+    # 13.8 / 13.8 / 14.8 / 17.3 at 8 / 16 / 32 / 64 rows)
+    (2048, 8192, 16): (64, 256, 8, 4, 2),
+    (2048, 8192, 32): (64, 256, 8, 8, 2),
+    (2048, 8192, 64): (64, 256, 8, 8, 2),
 }
-_GFX942_ROW_MAJOR_ROT = {(4608, 8192, 16): 3}
+_GFX942_DRAFT_SHAPES = (
+    (8192, 7168),
+    (14336, 8192),
+    (2048, 8192),
+    (2048, 40960),
+)
+_GFX942_ROW_MAJOR_ROT = {
+    (4608, 8192, 16): 3,
+    (14336, 8192, 16): 7,
+    (14336, 8192, 32): 3,
+}
 # gfx1250 (wave32): row-major launches tuned at the Muse TP8 decode / verify shapes (M 8 / 32 / 64 / 128).
 _GFX1250_ROW_MAJOR = {
     (8192, 4096, 16): (64, 256, 1, 4, 3),
@@ -220,6 +241,11 @@ try:
         ROW_MAJOR.update(_GFX1250_ROW_MAJOR)
         FLYDSL.update(_GFX1250_FLYDSL)
     elif "gfx942" in _arch:
+        # The DFlash2 draft's shapes run only the launches tuned here: the gfx950 ones were not checked against
+        # gfx942's 64 KB LDS.
+        for _key in [key for key in ROW_MAJOR if key[:2] in _GFX942_DRAFT_SHAPES]:
+            del ROW_MAJOR[_key]
+            ROW_MAJOR_ROT.pop(_key, None)
         ROW_MAJOR.update(_GFX942_ROW_MAJOR)
         ROW_MAJOR_ROT.update(_GFX942_ROW_MAJOR_ROT)
 except Exception:

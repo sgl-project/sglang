@@ -1,5 +1,5 @@
-"""gfx942's row-major BF16 launches at Muse Spark's TP4 decode shapes (bf16_tiled_small_m_gemm): every launch
-against an FP32 reference, the joint router + pooler GEMM against the separate one, and the linear layers' dispatch."""
+"""gfx942's row-major BF16 launches at the TP4 decode shapes of Muse Spark and its DFlash2 draft
+(bf16_tiled_small_m_gemm): every launch against an FP32 reference, the joint router + pooler GEMM against the separate one, and the linear layers' dispatch."""
 
 import sys
 
@@ -12,6 +12,8 @@ from sglang.test.ci.ci_register import register_amd_ci
 register_amd_ci(est_time=60, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 QKV, O_PROJ, UNPOOLER = (4608, 8192), (8192, 2048), (8192, 4096)
+# The draft's MLP down and gate/up projections, and its convolution coefficients.
+DRAFT_DOWN, DRAFT_GATE_UP, DRAFT_CONV = (8192, 7168), (14336, 8192), (2048, 8192)
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -34,7 +36,10 @@ def _error(got: torch.Tensor, want: torch.Tensor) -> float:
     "shape,rows",
     [(QKV, m) for m in (1, 7, 16, 17, 32)]
     + [(O_PROJ, m) for m in (1, 7, 16, 17, 32)]
-    + [(UNPOOLER, m) for m in (17, 25, 32)],
+    + [(UNPOOLER, m) for m in (17, 25, 32)]
+    + [(DRAFT_DOWN, m) for m in (1, 8, 16, 17, 32)]
+    + [(DRAFT_GATE_UP, m) for m in (1, 8, 16, 17, 32)]
+    + [(DRAFT_CONV, m) for m in (1, 8, 16, 17, 32, 33, 64)],
 )
 def test_launch_matches_an_fp32_reference(shape, rows):
     from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
@@ -47,8 +52,35 @@ def test_launch_matches_an_fp32_reference(shape, rows):
     assert out.dtype == torch.bfloat16 and out.shape == (rows, n)
     assert _error(out, want) < 3e-3  # BF16 rounding of the output
     partials = gemm.rowmajor_gemm_partials(x, weight)
-    assert partials.shape[0] == gemm.rowmajor_gemm_partials_split(rows, n, k) > 1
-    assert _error(partials.sum(0), want) < 1e-5
+    split = gemm.rowmajor_gemm_partials_split(rows, n, k)
+    if split == 1:  # no partials: the BF16 output itself
+        assert torch.equal(partials, out)
+    else:
+        assert partials.shape == (split, rows, n)
+        assert _error(partials.sum(0), want) < 1e-5
+
+
+# A launch that does not divide K skips its last columns.
+def test_every_launch_covers_k():
+    from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
+
+    assert not [
+        key
+        for key, (_, block_k, split_k, *_) in gemm.ROW_MAJOR.items()
+        if key[1] % (block_k * split_k)
+    ]
+
+
+# The gfx950 launches of the draft's shapes are gone: only the ones measured here run.
+@pytest.mark.parametrize(
+    "shape,rows", [(DRAFT_DOWN, 33), (DRAFT_GATE_UP, 33), (DRAFT_CONV, 65)]
+)
+def test_draft_shapes_stop_at_the_measured_rows(shape, rows):
+    from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
+
+    weight, x = _bf16(*shape, seed=1), _bf16(rows, shape[1], seed=2)
+    assert gemm.rowmajor_gemm_applies(x[:-1], weight)
+    assert not gemm.rowmajor_gemm_applies(x, weight)
 
 
 @pytest.mark.parametrize("rows", [1, 2, 7, 9, 16, 17, 31, 32])
@@ -70,7 +102,7 @@ def test_joint_router_pooler_matches_the_separate_gemms(rows):
     assert _error(y, want_y.float()) < 3e-3
 
 
-@pytest.mark.parametrize("shape", [QKV, O_PROJ])
+@pytest.mark.parametrize("shape", [QKV, O_PROJ, DRAFT_DOWN, DRAFT_GATE_UP])
 def test_linear_layers_use_the_launches_up_to_32_rows(shape, monkeypatch):
     from sglang.srt.layers.quantization import unquant
 
