@@ -78,10 +78,11 @@ from sglang.srt.models.deepseek_common.utils import (
     fuse_qkv_a_proj_tensors,
     is_wint4afp8_or_wint4a16_config,
 )
-from sglang.srt.utils import log_info_on_rank0
+from sglang.srt.utils import is_gfx942_supported, log_info_on_rank0
 from sglang.srt.utils.aiter import use_aiter_gfx95
 
 _use_aiter_gfx95 = use_aiter_gfx95()
+_is_gfx942_supported = is_gfx942_supported()
 if _use_aiter_gfx95:
     from sglang.srt.layers.quantization.quark.utils import quark_post_load_weights
 
@@ -255,18 +256,32 @@ def _load_fused_expert_tensor(
     params_dict: Dict[str, torch.Tensor],
 ) -> Optional[str]:
     mappings = (
-        (".experts.gate_up_proj_scale", ".experts.w13_weight_scale_inv", "w13"),
-        (".experts.down_proj_scale", ".experts.w2_weight_scale_inv", "w2"),
-        (".experts.gate_up_proj", ".experts.w13_weight", "w13"),
-        (".experts.down_proj", ".experts.w2_weight", "w2"),
+        (".experts.gate_up_proj_packed", (".experts.w13_weight_packed",), "w13"),
+        (".experts.down_proj_packed", (".experts.w2_weight_packed",), "w2"),
+        (
+            ".experts.gate_up_proj_scale",
+            (".experts.w13_weight_scale", ".experts.w13_weight_scale_inv"),
+            "w13",
+        ),
+        (
+            ".experts.down_proj_scale",
+            (".experts.w2_weight_scale", ".experts.w2_weight_scale_inv"),
+            "w2",
+        ),
+        (".experts.gate_up_proj", (".experts.w13_weight",), "w13"),
+        (".experts.down_proj", (".experts.w2_weight",), "w2"),
     )
-    for source, target, shard_id in mappings:
+    for source, targets, shard_id in mappings:
         if not name.endswith(source):
             continue
-        param_name = name[: -len(source)] + target
-        param = params_dict.get(param_name)
-        if param is None:
+        prefix = name[: -len(source)]
+        param_name = next(
+            (prefix + target for target in targets if prefix + target in params_dict),
+            None,
+        )
+        if param_name is None:
             return None
+        param = params_dict[param_name]
         weight_loader = param.weight_loader
         for expert_id, expert_weight in enumerate(loaded_weight):
             if shard_id == "w13":
@@ -474,6 +489,14 @@ class DeepseekV2WeightLoaderMixin:
                 )
                 if fused_expert_param is not None:
                     loaded_params.add(fused_expert_param)
+                    if fused_expert_param.endswith("_weight_packed"):
+                        # Fused packed compressed-tensors checkpoints do not store
+                        # unused per-expert weight_shape metadata tensors.
+                        shape_param = (
+                            fused_expert_param.removesuffix("_packed") + "_shape"
+                        )
+                        if shape_param in params_dict:
+                            loaded_params.add(shape_param)
                     continue
 
                 if "rotary_emb.inv_freq" in name:
@@ -513,6 +536,7 @@ class DeepseekV2WeightLoaderMixin:
                     if ("mlp.experts." in name) and name not in params_dict:
                         continue
                     name = name.replace(weight_name, param_name)
+                    name = _resolve_quark_fp8_block_scale_name(name, params_dict)
                     # Skip loading extra bias for GPTQ models.
                     if name.endswith(".bias") and name not in params_dict:
                         continue
@@ -997,6 +1021,16 @@ class DeepseekV2WeightLoaderMixin:
                     )
                     self_attn.w_vc = (
                         self_attn.w_vc.to(torch.bfloat16) * self_attn.w_scale
+                    )
+                # gfx942 absorbs V with torch.bmm, which needs bf16: keep the
+                # dequantized FP8 w_vc instead of rebuilding it on every call.
+                if (
+                    _is_gfx942_supported
+                    and self_attn.w_vc.dtype == torch.float8_e4m3fnuz
+                ):
+                    self_attn.w_vc_bf16 = bind_or_assign(
+                        self_attn.w_vc_bf16,
+                        self_attn.w_vc.to(torch.bfloat16) * self_attn.w_scale,
                     )
             else:
                 num_tiles_k = self_attn.qk_nope_head_dim // weight_block_size[1]

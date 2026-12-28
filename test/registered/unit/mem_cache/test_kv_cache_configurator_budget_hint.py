@@ -26,7 +26,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from sglang.srt.mem_cache import kv_cache_configurator as kcc
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -43,6 +43,7 @@ def profile(
     mm_reservation,
     draft_ring,
     dfly_buffer=0.0,
+    indexpool_ring=0.0,
 ):
     configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
     configurator.device = "cpu"
@@ -81,6 +82,11 @@ def profile(
             "_hyv4_dfly_buffer_bytes",
             new=lambda self: int(dfly_buffer * (1 << 30)),
         ),
+        patch.object(
+            kcc.KVCacheConfigurator,
+            "_hy4_flash_indexpool_ring_bytes",
+            new=lambda self: int(indexpool_ring * (1 << 30)),
+        ),
     ):
         return configurator._profile_available_bytes(pre)
 
@@ -115,6 +121,16 @@ class TestBudgetHint(CustomTestCase):
             mm_reservation=0.0,
             draft_ring=0.0,
             dfly_buffer=0.5,
+        )
+
+    def test_hy4_flash_indexpool_ring(self):
+        self.assert_hint_is_the_minimum(
+            0.10,
+            available=40.0,
+            pre=45.0,
+            mm_reservation=0.0,
+            draft_ring=0.0,
+            indexpool_ring=0.5,
         )
 
 
