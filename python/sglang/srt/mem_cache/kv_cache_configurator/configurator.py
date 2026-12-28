@@ -3853,6 +3853,7 @@ class KVCacheConfigurator:
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+        runtime_reserve_gb = 0.0
         if (
             self.device == "npu"
             and not self.is_draft_worker
@@ -3880,10 +3881,10 @@ class KVCacheConfigurator:
                 kv_element_size=self.kv_cache_dtype.itemsize,
                 page_size=get_schedule().page_size,
             )
-            slack_gb += gather_bytes / (1 << 30)
-            logger.info(
-                "NPU DCP runtime gather reserve: %.3f GiB", gather_bytes / (1 << 30)
-            )
+            runtime_reserve_gb = gather_bytes / (1 << 30)
+            slack_gb += runtime_reserve_gb
+            logger.info("NPU DCP runtime gather reserve: %.3f GiB", runtime_reserve_gb)
+        self.runtime_reserve_gb = runtime_reserve_gb
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.

@@ -1607,6 +1607,31 @@ class Scheduler(
         self.startup_available_gpu_memory_gb = get_available_gpu_memory(
             memory_device, get_device().gpu_id, empty_cache=False
         )
+        if memory_device == "npu":
+            configurator = getattr(
+                self.tp_worker.model_runner, "kv_cache_configurator", None
+            )
+            runtime_reserve_gb = getattr(configurator, "runtime_reserve_gb", 0.0)
+            min_headroom_gb = max(runtime_reserve_gb, 0.5)
+            if runtime_reserve_gb > 0:
+                logger.info(
+                    "Post-init NPU HBM headroom: %.2f GB free, %.2f GB reserved for "
+                    "runtime gather/collective buffers",
+                    self.startup_available_gpu_memory_gb,
+                    runtime_reserve_gb,
+                )
+            if self.startup_available_gpu_memory_gb < min_headroom_gb:
+                logger.warning(
+                    "Post-init NPU HBM headroom %.2f GB is below the %.2f GB minimum "
+                    "runtime headroom; allocator mappings may retry with recoverable "
+                    "OOM warnings and silently degrade inference latency. Lower "
+                    "--mem-fraction-static (currently %.3f), lower "
+                    "--max-total-tokens/--max-running-requests or --dcp-size, "
+                    "or pass --no-dcp-replicate-q-proj.",
+                    self.startup_available_gpu_memory_gb,
+                    min_headroom_gb,
+                    get_schedule().mem_fraction_static,
+                )
         if get_parallel().tp_rank == 0:
             logger.info(
                 f"max_total_num_tokens={self.max_total_num_tokens}, "
