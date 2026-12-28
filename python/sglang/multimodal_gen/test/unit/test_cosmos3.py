@@ -1467,7 +1467,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 return_value="/tmp/cosmos3.mp4",
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.entrypoints.utils.CudaVideoEncoder.open",
+                "sglang.multimodal_gen.runtime.postprocess.video.encoder.CudaVideoEncoder.open",
                 return_value=encoder,
             ),
         ):
@@ -1516,8 +1516,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 return_value="/tmp/cosmos3_audio.mp4",
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
-                "supports_nvenc",
+                "sglang.multimodal_gen.runtime.postprocess.video.nvenc.supports_nvenc",
                 return_value=False,
             ) as supports,
             mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
@@ -1549,8 +1548,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
         with (
             mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
             mock.patch(
-                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
-                "supports_nvenc",
+                "sglang.multimodal_gen.runtime.postprocess.video.nvenc.supports_nvenc",
                 return_value=True,
             ),
             mock.patch(
@@ -1561,7 +1559,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 f"{_COSMOS3_STAGES}.EncodeWhileDecoding", side_effect=open_stream
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.entrypoints.utils."
+                "sglang.multimodal_gen.runtime.postprocess.video.encoder."
                 "_maybe_mux_audio_into_mp4"
             ) as mux,
         ):
@@ -1583,7 +1581,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 return_value="/tmp/cosmos3_audio.mp4",
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.entrypoints.utils."
+                "sglang.multimodal_gen.runtime.postprocess.video.encoder."
                 "_maybe_mux_audio_into_mp4"
             ) as cpu_mux,
         ):
@@ -1614,11 +1612,11 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
         with (
             mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
             mock.patch(
-                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
+                "sglang.multimodal_gen.runtime.postprocess.video.nvenc."
                 "NvencVideoEncoder.open"
             ) as nvenc_open,
             mock.patch(
-                "sglang.multimodal_gen.runtime.entrypoints.utils.CudaVideoEncoder.open"
+                "sglang.multimodal_gen.runtime.postprocess.video.encoder.CudaVideoEncoder.open"
             ) as cpu_open,
         ):
             frames = torch.zeros(3, 1, 6, 8)
