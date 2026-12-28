@@ -18,9 +18,10 @@ from sglang.srt.layers.quantization.quark.weights import (
     _load_gptoss_quark_expert_weights,
 )
 from sglang.srt.models.gpt_oss import GptOssForCausalLM
-from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
+from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.parallel_groups import loading_override
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=20, stage="nightly", runner_config="1-gpu-small")
@@ -29,30 +30,6 @@ EXPERT_PATTERN = re.compile(
     r"^(.*\.mlp\.experts)\.(\d+)\.(gate_up_proj|down_proj)\."
     r"(weight|weight_scale|input_scale|bias)$"
 )
-
-
-def loading_scope(changed):
-    if not changed:
-        return nullcontext()
-    return get_parallel().override(
-        tp_size=1,
-        tp_rank=0,
-        tp_group=None,
-        attn_tp_size=1,
-        attn_tp_rank=0,
-        attn_tp_group=None,
-        attn_dp_size=1,
-        attn_dp_rank=0,
-        attn_cp_size=1,
-        attn_cp_rank=0,
-        moe_tp_size=1,
-        moe_tp_rank=0,
-        moe_ep_size=1,
-        moe_ep_rank=0,
-        moe_ep_group=None,
-        moe_dp_size=1,
-        moe_dp_rank=0,
-    )
 
 
 def quark_config():
@@ -220,7 +197,7 @@ def load_experts(model, kind, *, changed=False, offset=0):
                 )
         checkpoint.append(("not-an-expert-weight", torch.ones(1, device=device)))
     before = {name: param.detach().clone() for name, param in module.named_parameters()}
-    with loading_scope(changed):
+    with loading_override(changed):
         loaded = (
             model._load_mxfp4_experts_weights(iter(checkpoint))
             if kind == "mxfp4"
@@ -326,7 +303,7 @@ class TestGptOssExpertLoaderLayout(CustomTestCase):
                 for changed in (False, True):
                     bias = values((4, 128), module.w2_weight_bias.dtype)
                     expected = bias.clone() if rank == 0 else torch.zeros_like(bias)
-                    with loading_scope(changed):
+                    with loading_override(changed):
                         model._load_normal_weights(
                             [("model.layers.0.mlp.experts.down_proj_bias", bias)],
                             is_nextn=False,

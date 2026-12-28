@@ -16,6 +16,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import cuda_rsqrtf, mul_rn_f32
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 
 _HEAD_DIM = 128
 
@@ -85,6 +86,7 @@ def can_use_qkv_head_rmsnorm(qkv, q_weight, k_weight) -> bool:
     )
 
 
+@replay_launches
 def qkv_head_rmsnorm_bitexact(
     qkv: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

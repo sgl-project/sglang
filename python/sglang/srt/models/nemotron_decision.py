@@ -1,7 +1,11 @@
 # Copyright 2026 SGLang Team
+# Copyright contributors to the vLLM project
 # Licensed under the Apache License, Version 2.0.
+# Bounded sequence grouping adapted from:
+# https://github.com/vllm-project/vllm/blob/bffb4bb3495e8c9e967cc78cc8f6a1990d5ea50f/vllm/model_executor/models/nemotron_packed_layout.py#L174
 """Nemotron Decision: a bidirectional Ministral3 with a vocabulary readout."""
 
+import msgspec
 import torch
 
 from sglang.srt.configs.nemotron_decision import nemotron_decision_state_end_token_id
@@ -16,7 +20,23 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.ministral3 import Ministral3ForCausalLM, Ministral3Model
 from sglang.srt.runtime_context import get_buffer, get_exec
-from sglang.srt.utils.device import get_device_sm
+from sglang.srt.utils.device import get_device_sm, is_sm100_supported
+
+
+class _PackedFA4Call(msgspec.Struct):
+    query_start: int
+    query_end: int
+    query_ptr: torch.Tensor
+    key_ptr: torch.Tensor | None
+    key_rows: torch.Tensor
+    max_query_length: int
+    max_key_length: int
+    page_table: torch.Tensor | None = None
+    seqused_k: torch.Tensor | None = None
+
+
+# Match the FA4 KV tile so paged reads can use TMA.
+_FA4_PAGE_SIZE = 128
 
 
 def _expand_ranges(ranges, size, *, dtype, device):
@@ -35,11 +55,23 @@ def _expand_ranges(ranges, size, *, dtype, device):
 
 
 class PackedDecisionAttention:
-    def __init__(self, deterministic=False):
+    def __init__(self, *, use_fa4=False, deterministic=False):
         self.active = False
         self.wrapper = None
         self.needs_plan = False
+        self.use_fa4 = use_fa4
         self.deterministic = deterministic
+        self.fa4_num_splits = 1 if deterministic else 0
+        if use_fa4 and deterministic:
+            from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
+                set_batch_invariant,
+            )
+
+            # Set this before FA4 compiles the packed attention kernel.
+            set_batch_invariant(True)
+        self.fa4_kernel = None
+        self.fa4_keys = None
+        self.fa4_values = None
 
     def prepare(self, forward_batch, positions):
         layouts = forward_batch.decision_layouts
@@ -90,6 +122,8 @@ class PackedDecisionAttention:
         self.needs_plan = True
 
     def run(self, q, k, v, layer):
+        if self.use_fa4:
+            return self._run_fa4(q, k, v, layer)
         if self.wrapper is None:
             from flashinfer import BatchPrefillWithPagedKVCacheWrapper
 
@@ -137,6 +171,171 @@ class PackedDecisionAttention:
             padded[: self.num_tokens].copy_(out)
             return padded
         return out
+
+    def _shared_fa4_call(self, query_ptr, key_ptr, max_rows, layer):
+        # Each state is followed by its questions. Only complete state pages
+        # can be shared: a partial page must end with that question's own KV.
+        page = _FA4_PAGE_SIZE
+        # Keep the dense kernel for deterministic reads and other head sizes
+        # (in particular, SM100 HD256 does not support seqused_k).
+        if self.deterministic or layer.head_dim != 128 or layer.v_head_dim != 128:
+            return None
+        # Only switch when staging, including padding, is at least halved.
+        row_limit = min(max_rows, key_ptr[-1] // 2)
+        if query_ptr[-1] > row_limit:
+            return None
+        q_lens = [b - a for a, b in zip(query_ptr, query_ptr[1:])]
+        k_lens = [b - a for a, b in zip(key_ptr, key_ptr[1:])]
+        width = (max(k_lens) + page - 1) // page
+        # Avoid a large rectangular table for very skewed batches.
+        if width * len(k_lens) > key_ptr[-1]:
+            return None
+
+        rows = []
+        table = []
+        state_page = next_page = 0
+        for start, q_len, k_len in zip(key_ptr, q_lens, k_lens):
+            shared = k_len - q_len
+            if shared == 0:
+                state_page = next_page
+            reuse = shared // page
+            count = (k_len + page - 1) // page
+            end_page = next_page + count - reuse
+            if end_page * page > row_limit:
+                return None
+            pages = list(range(state_page, state_page + reuse))
+            pages.extend(range(next_page, end_page))
+            table.append(pages + [0] * (width - count))
+            next_page = end_page
+            rows.append(self.kv_indices[start + reuse * page : start + k_len])
+            if padding := -k_len % page:
+                # seqused_k masks padding. Keep every gather index in bounds.
+                rows.append(self.kv_indices[:1].expand(padding))
+
+        device = self.kv_indices.device
+        return _PackedFA4Call(
+            query_start=0,
+            query_end=query_ptr[-1],
+            query_ptr=self.query_ptr_cpu.to(device),
+            key_ptr=None,
+            key_rows=torch.cat(rows),
+            max_query_length=max(q_lens),
+            max_key_length=max(k_lens),
+            page_table=torch.tensor(table, dtype=torch.int32, device=device),
+            seqused_k=torch.tensor(k_lens, dtype=torch.int32, device=device),
+        )
+
+    def _plan_fa4(self, k, v, layer):
+        query_ptr = self.query_ptr_cpu.tolist()
+        key_ptr = self.key_ptr_cpu.tolist()
+        row_bytes = k.element_size() * (
+            layer.tp_k_head_num * layer.head_dim
+            + layer.tp_v_head_num * layer.v_head_dim
+        )
+        # Limit state duplication when a request has many questions.
+        # One sequence must keep all its keys together.
+        max_rows = max(1, envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get() // row_bytes)
+        shared = self._shared_fa4_call(query_ptr, key_ptr, max_rows, layer)
+        if shared is not None:
+            self.fa4_calls = [shared]
+        else:
+            self.fa4_calls = self._group_fa4_calls(query_ptr, key_ptr, max_rows)
+        rows = max(call.key_rows.numel() for call in self.fa4_calls)
+        if self.fa4_keys is None or self.fa4_keys.shape[0] < rows:
+            self.fa4_keys = torch.empty(
+                rows,
+                layer.tp_k_head_num,
+                layer.head_dim,
+                dtype=k.dtype,
+                device=k.device,
+            )
+            self.fa4_values = torch.empty(
+                rows,
+                layer.tp_v_head_num,
+                layer.v_head_dim,
+                dtype=v.dtype,
+                device=v.device,
+            )
+        self.needs_plan = False
+
+    def _group_fa4_calls(self, query_ptr, key_ptr, max_rows):
+        device = self.kv_indices.device
+        groups = []
+        first = 0
+        for end in range(1, len(key_ptr)):
+            if end > first + 1 and key_ptr[end] - key_ptr[first] > max_rows:
+                groups.append((first, end - 1))
+                first = end - 1
+        groups.append((first, len(key_ptr) - 1))
+        calls = []
+        for first, end in groups:
+            calls.append(
+                _PackedFA4Call(
+                    query_start=query_ptr[first],
+                    query_end=query_ptr[end],
+                    query_ptr=(
+                        self.query_ptr_cpu[first : end + 1] - query_ptr[first]
+                    ).to(device),
+                    key_ptr=(self.key_ptr_cpu[first : end + 1] - key_ptr[first]).to(
+                        device
+                    ),
+                    key_rows=self.kv_indices[key_ptr[first] : key_ptr[end]],
+                    max_query_length=max(
+                        query_ptr[i + 1] - query_ptr[i] for i in range(first, end)
+                    ),
+                    max_key_length=max(
+                        key_ptr[i + 1] - key_ptr[i] for i in range(first, end)
+                    ),
+                )
+            )
+        return calls
+
+    def _run_fa4(self, q, k, v, layer):
+        if self.fa4_kernel is None:
+            from sglang.kernels.ops.attention.flash_attention_v4 import (
+                flash_attn_varlen_func,
+            )
+
+            self.fa4_kernel = flash_attn_varlen_func
+        if self.needs_plan:
+            self._plan_fa4(k, v, layer)
+        query = q[: self.num_tokens].view(-1, layer.tp_q_head_num, layer.head_dim)
+        keys = k.view(-1, layer.tp_k_head_num, layer.head_dim)
+        values = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
+        total_tokens = q.shape[0]
+        output = torch.empty(
+            total_tokens,
+            layer.tp_q_head_num,
+            layer.v_head_dim,
+            dtype=q.dtype,
+            device=q.device,
+        )
+        for call in self.fa4_calls:
+            rows = call.key_rows.numel()
+            kk, vv = self.fa4_keys[:rows], self.fa4_values[:rows]
+            torch.index_select(keys, 0, call.key_rows, out=kk)
+            torch.index_select(values, 0, call.key_rows, out=vv)
+            if call.page_table is not None:
+                kk = kk.unflatten(0, (-1, _FA4_PAGE_SIZE))
+                vv = vv.unflatten(0, (-1, _FA4_PAGE_SIZE))
+            self.fa4_kernel(
+                q=query[call.query_start : call.query_end],
+                k=kk,
+                v=vv,
+                out=output[call.query_start : call.query_end],
+                cu_seqlens_q=call.query_ptr,
+                cu_seqlens_k=call.key_ptr,
+                page_table=call.page_table,
+                seqused_k=call.seqused_k,
+                max_seqlen_q=call.max_query_length,
+                max_seqlen_k=call.max_key_length,
+                softmax_scale=layer.scaling,
+                causal=False,
+                num_splits=self.fa4_num_splits,
+            )
+        if total_tokens > self.num_tokens:
+            output[self.num_tokens :].zero_()
+        return output.reshape(total_tokens, -1)
 
 
 class NemotronDecisionRadixAttention(RadixAttention):
@@ -190,8 +389,19 @@ class NemotronDecisionModel(Ministral3Model):
                 for layer_config in quant_config.quantized_layers.values()
             )
         )
+        deterministic = get_exec().deterministic.enable_deterministic_inference
+        # The loader sets the model dtype during construction.
         self.packed_attention = packed_attention = PackedDecisionAttention(
-            deterministic=get_exec().deterministic.enable_deterministic_inference
+            deterministic=deterministic,
+            use_fa4=(
+                (
+                    quant_config is None
+                    or quant_config.get_name()
+                    in ("fp8", "modelopt_fp4", "modelopt_mixed")
+                )
+                and torch.get_default_dtype() == torch.bfloat16
+                and is_sm100_supported()
+            ),
         )
 
         def packed_read_active() -> bool:

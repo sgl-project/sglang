@@ -41,6 +41,7 @@ from sglang.srt.models.gigachat35 import (
     _remap_gigachat_weight_names,
     build_norm,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import BumpAllocator
 
@@ -195,9 +196,8 @@ class GigaChat35ForCausalLMNextN(DeepseekV2WeightLoaderMixin, nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     def _initialize_nextn_conf(self, is_nextn: bool):
         if not is_nextn:

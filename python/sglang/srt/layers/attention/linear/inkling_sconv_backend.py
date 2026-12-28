@@ -68,6 +68,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
 )
 from sglang.srt.layers.attention.linear.short_conv_backend import ShortConvAttnBackend
 from sglang.srt.layers.attention.linear.utils import (
+    request_scratch_rows,
     select_verify_intermediate_state_indices,
     verify_scratch_source_rows,
 )
@@ -116,6 +117,10 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
     # Fully device-side extend path, so the ZAYA1-style host mirrors would only
     # add a device->host sync per step.
     needs_extend_host_mirrors: bool = False
+    # Its in-graph metadata prep refills its own request units, verify scratch
+    # rows and state slots from the batch, over any map the debug verify
+    # scratch audit sets: the audit skips it.
+    audits_verify_scratch_maps: bool = False
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
@@ -330,13 +335,15 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
             units = buf[:n]
         self._request_units = units
         if need_scratch:
+            # Padded requests write the request sub-pool's padding unit.
             rows = self._graph_verify_scratch_rows
             if n <= rows.shape[0]:
-                torch.clamp(units, min=0, out=rows[:n])
+                request_scratch_rows(units, self._request_ids, out=rows[:n])
                 self._verify_scratch_rows = rows[:n]
             else:
-                # Padded requests write the sink unit 0.
-                self._verify_scratch_rows = units.clamp(min=0)
+                self._verify_scratch_rows = request_scratch_rows(
+                    units, self._request_ids
+                )
 
     def _prepare_track_indices(self, forward_batch: ForwardBatch):
         # Every metadata view must explicitly provide virtual IDs or None.
@@ -660,6 +667,7 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
         if mamba_track_indices is not None:
             assert state_slots.track is not None
             mamba_track_indices = state_slots.track[:bs]
+        by_request_unit = self.state_pool.verify_scratch_by_request_unit
         scatter_mamba_states_after_mtp_verify(
             self.state_pool.get_speculative_mamba2_params_all_layers(),
             state_slots.working[:bs],
@@ -667,10 +675,11 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
             mamba_track_indices,
             mamba_steps_to_track,
             verify_scratch_source_rows(
-                by_request_unit=self.state_pool.verify_scratch_by_request_unit,
+                by_request_unit=by_request_unit,
                 state_slots=state_slots,
                 request_rows=req_pool_indices,
                 num_requests=bs,
+                request_ids=self._request_ids if by_request_unit else None,
             ),
         )
 

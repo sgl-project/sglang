@@ -66,19 +66,23 @@ _DEFAULT_PERCENTILE_LINES: list[str] = [
     "      [blue]p99       [/]     1.8000       1.8000   [dim]+0.00e+00[/]",
 ]
 
-_DEFAULT_PERCENTILE_LINES: list[str] = [
-    "      [blue]p1        [/]    -1.8000      -1.8000   [dim]+0.00e+00[/]",
-    "      [blue]p5        [/]    -1.5000      -1.5000   [dim]+0.00e+00[/]",
-    "      [blue]p50       [/]     0.0000       0.0000   [dim]+0.00e+00[/]",
-    "      [blue]p95       [/]     1.5000       1.5000   [dim]+0.00e+00[/]",
-    "      [blue]p99       [/]     1.8000       1.8000   [dim]+0.00e+00[/]",
-]
-
 
 # Snapshot strings below are intentionally spelled out in full per test.
 # The shared skeleton (stats block, diff block) looks duplicated, but keeping
 # each test self-contained makes failures immediately readable without chasing
 # helper functions.  Do not extract common fragments.
+def _tp_replication_check(*, passed: bool, diff) -> ReplicatedCheckResult:
+    return ReplicatedCheckResult(
+        axis="tp",
+        group_index=0,
+        compared_index=1,
+        baseline_index=0,
+        passed=passed,
+        atol=0.001,
+        diff=diff,
+    )
+
+
 class TestFormatComparison:
     def test_normal(self):
         info = TensorComparisonInfo(
@@ -443,15 +447,20 @@ def _make_traced_plan(
 # ---------------------------------------------------------------------------
 
 
+def _format_checked(*, verbosity, **record_kwargs) -> str:
+    record = _make_comparison_record(**record_kwargs)
+    result = format_comparison_rich(record, verbosity=verbosity)
+    assert_rich_tags_balanced(result)
+    return result
+
+
 class TestFormatComparisonRichMinimal:
     """format_comparison_rich() with verbosity='minimal'."""
 
     def test_passed(self) -> None:
-        record: ComparisonTensorRecord = _make_comparison_record(
-            diff=_make_diff(rel_diff=1e-4, passed=True),
+        result = _format_checked(
+            verbosity="minimal", diff=_make_diff(rel_diff=0.0001, passed=True)
         )
-        result: str = format_comparison_rich(record, verbosity="minimal")
-        assert_rich_tags_balanced(result)
 
         assert result == (
             "[green]✅[/] [bold green]hidden_states                 [/] "
@@ -459,22 +468,16 @@ class TestFormatComparisonRichMinimal:
         )
 
     def test_failed(self) -> None:
-        record: ComparisonTensorRecord = _make_comparison_record(
-            diff=_make_diff(rel_diff=0.5, passed=False),
+        result = _format_checked(
+            verbosity="minimal", diff=_make_diff(rel_diff=0.5, passed=False)
         )
-        result: str = format_comparison_rich(record, verbosity="minimal")
-        assert_rich_tags_balanced(result)
 
         assert result == (
             "[red]❌[/] [bold red]hidden_states                 [/] rel_diff=5.00e-01"
         )
 
     def test_shape_mismatch(self) -> None:
-        record: ComparisonTensorRecord = _make_comparison_record(
-            shape_mismatch=True,
-        )
-        result: str = format_comparison_rich(record, verbosity="minimal")
-        assert_rich_tags_balanced(result)
+        result = _format_checked(verbosity="minimal", shape_mismatch=True)
 
         assert result == (
             "[red]❌[/] [bold red]hidden_states                 [/] "
@@ -482,9 +485,7 @@ class TestFormatComparisonRichMinimal:
         )
 
     def test_no_diff(self) -> None:
-        record: ComparisonTensorRecord = _make_comparison_record()
-        result: str = format_comparison_rich(record, verbosity="minimal")
-        assert_rich_tags_balanced(result)
+        result = _format_checked(verbosity="minimal")
 
         assert result == ("[red]❌[/] [bold red]hidden_states                 [/]")
 
@@ -493,11 +494,9 @@ class TestFormatComparisonRichNormal:
     """format_comparison_rich() with verbosity='normal'."""
 
     def test_passed(self) -> None:
-        record: ComparisonTensorRecord = _make_comparison_record(
-            diff=_make_diff(rel_diff=1e-4, passed=True),
+        result = _format_checked(
+            verbosity="normal", diff=_make_diff(rel_diff=0.0001, passed=True)
         )
-        result: str = format_comparison_rich(record, verbosity="normal")
-        assert_rich_tags_balanced(result)
 
         assert result == (
             "[green]✅[/] [bold green]hidden_states[/] [dim cyan]── float32  [4, 8][/]\n"
@@ -517,13 +516,12 @@ class TestFormatComparisonRichNormal:
         )
 
     def test_failed(self) -> None:
-        record: ComparisonTensorRecord = _make_comparison_record(
+        result = _format_checked(
+            verbosity="normal",
             diff=_make_diff(
                 rel_diff=0.5, max_abs_diff=1.0, mean_abs_diff=0.3, passed=False
             ),
         )
-        result: str = format_comparison_rich(record, verbosity="normal")
-        assert_rich_tags_balanced(result)
 
         assert result == (
             "[red]❌[/] [bold red]hidden_states[/] [dim cyan]── float32  [4, 8][/]\n"
@@ -546,11 +544,7 @@ class TestFormatComparisonRichNormal:
         )
 
     def test_shape_mismatch(self) -> None:
-        record: ComparisonTensorRecord = _make_comparison_record(
-            shape_mismatch=True,
-        )
-        result: str = format_comparison_rich(record, verbosity="normal")
-        assert_rich_tags_balanced(result)
+        result = _format_checked(verbosity="normal", shape_mismatch=True)
 
         assert result == (
             "[red]❌[/] [bold red]hidden_states[/] [dim cyan]── float32  [4, 8][/]\n"
@@ -570,13 +564,12 @@ class TestFormatComparisonRichNormal:
         )
 
     def test_with_downcast(self) -> None:
-        record: ComparisonTensorRecord = _make_comparison_record(
+        result = _format_checked(
+            verbosity="normal",
             diff=_make_diff(rel_diff=0.01, passed=False),
-            diff_downcast=_make_diff(rel_diff=1e-5, passed=True),
+            diff_downcast=_make_diff(rel_diff=1e-05, passed=True),
             downcast_dtype="torch.bfloat16",
         )
-        result: str = format_comparison_rich(record, verbosity="normal")
-        assert_rich_tags_balanced(result)
 
         assert result == (
             "[red]❌[/] [bold red]hidden_states[/] [dim cyan]── float32  [4, 8][/]\n"
@@ -604,12 +597,11 @@ class TestFormatComparisonRichNormal:
             x=_make_bundle_side_info(num_files=2, dims="b s h(tp) d"),
             y=_make_bundle_side_info(num_files=2, dims="b s h(tp) d"),
         )
-        record: ComparisonTensorRecord = _make_comparison_record(
+        result = _format_checked(
+            verbosity="normal",
             diff=_make_diff(passed=True),
             raw_bundle_info=bundle_info,
         )
-        result: str = format_comparison_rich(record, verbosity="normal")
-        assert_rich_tags_balanced(result)
 
         assert result == (
             "[green]✅[/] [bold green]hidden_states[/] [dim cyan]── float32  [4, 8][/]\n"
@@ -633,12 +625,11 @@ class TestFormatComparisonRichNormal:
 
     def test_with_plan(self) -> None:
         plan: AlignerPlan = _make_simple_aligner_plan(with_unsharder=True)
-        record: ComparisonTensorRecord = _make_comparison_record(
+        result = _format_checked(
+            verbosity="normal",
             diff=_make_diff(passed=True),
             traced_plan=_make_traced_plan(plan),
         )
-        result: str = format_comparison_rich(record, verbosity="normal")
-        assert_rich_tags_balanced(result)
 
         assert result == (
             "[green]✅[/] [bold green]hidden_states[/] [dim cyan]── float32  [4, 8][/]\n"
@@ -665,12 +656,11 @@ class TestFormatComparisonRichVerbose:
     """format_comparison_rich() with verbosity='verbose'."""
 
     def test_passed_full_detail(self) -> None:
-        record: ComparisonTensorRecord = _make_comparison_record(
-            diff=_make_diff(rel_diff=1e-4, passed=True),
+        result = _format_checked(
+            verbosity="verbose",
+            diff=_make_diff(rel_diff=0.0001, passed=True),
             sample="tensor([0.1, 0.2, ...])",
         )
-        result: str = format_comparison_rich(record, verbosity="verbose")
-        assert_rich_tags_balanced(result)
 
         assert result == (
             "[green]✅[/] [bold green]hidden_states[/] [dim cyan]── float32  [4, 8][/]\n"
@@ -701,12 +691,11 @@ class TestFormatComparisonRichVerbose:
             x=_make_bundle_side_info(num_files=2, with_parallel_info=True),
             y=_make_bundle_side_info(num_files=2, with_parallel_info=True),
         )
-        record: ComparisonTensorRecord = _make_comparison_record(
+        result = _format_checked(
+            verbosity="verbose",
             diff=_make_diff(passed=True),
             raw_bundle_info=bundle_info,
         )
-        result: str = format_comparison_rich(record, verbosity="verbose")
-        assert_rich_tags_balanced(result)
 
         assert result == (
             "[green]✅[/] [bold green]hidden_states[/] [dim cyan]── float32  [4, 8][/]\n"
@@ -738,7 +727,8 @@ class TestFormatComparisonRichVerbose:
 
     def test_with_plan_and_traces(self) -> None:
         plan: AlignerPlan = _make_simple_aligner_plan(with_unsharder=True)
-        record: ComparisonTensorRecord = _make_comparison_record(
+        result = _format_checked(
+            verbosity="verbose",
             diff=_make_diff(passed=True),
             traced_plan=_make_traced_plan(
                 plan,
@@ -746,8 +736,6 @@ class TestFormatComparisonRichVerbose:
                 target_output_shapes=[[4, 4096]],
             ),
         )
-        result: str = format_comparison_rich(record, verbosity="verbose")
-        assert_rich_tags_balanced(result)
 
         assert result == (
             "[green]✅[/] [bold green]hidden_states[/] [dim cyan]── float32  [4, 8][/]\n"
@@ -1063,14 +1051,11 @@ class TestFormatReplicatedChecks:
 
     def test_all_passed(self) -> None:
         checks: list[ReplicatedCheckResult] = [
-            ReplicatedCheckResult(
-                axis="tp",
-                group_index=0,
-                compared_index=1,
-                baseline_index=0,
+            _tp_replication_check(
                 passed=True,
-                atol=1e-3,
-                diff=_make_diff(rel_diff=1e-6, max_abs_diff=1e-5, mean_abs_diff=1e-6),
+                diff=_make_diff(
+                    rel_diff=1e-06, max_abs_diff=1e-05, mean_abs_diff=1e-06
+                ),
             ),
         ]
         result: str = format_replicated_checks(checks)
@@ -1083,13 +1068,8 @@ class TestFormatReplicatedChecks:
 
     def test_one_failed(self) -> None:
         checks: list[ReplicatedCheckResult] = [
-            ReplicatedCheckResult(
-                axis="tp",
-                group_index=0,
-                compared_index=1,
-                baseline_index=0,
+            _tp_replication_check(
                 passed=False,
-                atol=1e-3,
                 diff=_make_diff(rel_diff=0.5, max_abs_diff=1.0, mean_abs_diff=0.3),
             ),
         ]
