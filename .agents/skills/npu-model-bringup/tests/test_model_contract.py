@@ -40,18 +40,16 @@ class ContractTest(unittest.TestCase):
         path.write_bytes(struct.pack("<Q", len(raw)) + raw + bytes(len(names)))
 
     def collect(self, expected=0, *extra):
+        return self.invoke(expected, "--weights", self.model, *extra)
+
+    def import_summary(self, expected=0, *, digest=None, run=None):
+        if digest is None:
+            digest = hashlib.sha256((self.out / "summary.json").read_bytes()).hexdigest()
+        return self.invoke(expected, "--run", run or self.root, "--resume-summary-sha256", digest)
+
+    def invoke(self, expected, *args):
         result = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                S1 / "collect.py",
-                "--weights",
-                self.model,
-                "--out",
-                self.out,
-                *extra,
-            ],
+            [sys.executable, "-I", "-B", S1 / "collect.py", "--out", self.out, *args],
             cwd=self.model,
             env=dict(os.environ, PYTHONPATH=str(self.model)),
             capture_output=True,
@@ -79,7 +77,8 @@ class ContractTest(unittest.TestCase):
         templates = S1.parents[1] / "references/state-templates.md"
         state = templates.read_text(encoding="utf-8").split("## `STATE.md`", 1)[1]
         self.state.write_text(state.split("```markdown\n", 1)[1].split("```", 1)[0])
-        self.collect(0, "--run", self.root)
+        self.collect()
+        self.import_summary()
         saved = self.state.read_text()
         self.assertIn("current_trial: scan-01", saved)
         self.assertIn("G2=pending", saved)
@@ -88,7 +87,8 @@ class ContractTest(unittest.TestCase):
     def test_checkpoint_written_before_review_and_resume_idempotent(self):
         self.initialize_run()
         self.shard("model.safetensors", ["head.weight"])
-        self.collect(0, "--run", self.root)
+        self.collect()
+        self.import_summary()
         digest = hashlib.sha256((self.out / "summary.json").read_bytes()).hexdigest()
         before = self.state.read_bytes(), self.contract.read_bytes()
         self.assertIn("current_trial: scan-01", self.state.read_text())
@@ -96,7 +96,7 @@ class ContractTest(unittest.TestCase):
         self.assertIn("G2=pending", self.state.read_text())
         self.assertIn("Reviewer note", self.contract.read_text())
         self.assertIn('"num_hidden_layers":4', self.contract.read_text())
-        self.collect(0, "--run", self.root, "--resume-summary-sha256", digest)
+        self.import_summary(digest=digest)
         self.assertEqual(before, (self.state.read_bytes(), self.contract.read_bytes()))
 
     def test_resume_existing_evidence_checks_binding_and_inflight(self):
@@ -106,23 +106,62 @@ class ContractTest(unittest.TestCase):
         data = (self.out / "summary.json").read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         old = self.state.read_text()
-        self.collect(1, "--run", self.root, "--resume-summary-sha256", "0" * 64)
+        self.import_summary(1, digest="0" * 64)
         self.assertEqual(self.state.read_text(), old)
         for state in (old.replace("unsubmitted", "job 123"), old.replace("stage: S1", "stage: S3")):
             self.state.write_text(state)
-            self.collect(1, "--run", self.root, "--resume-summary-sha256", digest)
+            self.import_summary(1, digest=digest)
             self.assertEqual(self.state.read_text(), state)
         self.state.write_text(old.replace("unsubmitted", "none (E0 complete)"))
-        self.collect(0, "--run", self.root, "--resume-summary-sha256", digest)
+        self.import_summary(digest=digest)
         self.assertEqual((self.out / "summary.json").read_bytes(), data)
         self.assertIn(digest, self.contract.read_text())
         self.assertIn(digest, self.state.read_text())
+
+    def test_import_without_weights_verifies_transferred_files_before_updating_state(self):
+        self.initialize_run()
+        self.shard("model.safetensors", ["x"])
+        remote = self.root / "target" / "trials" / "scan-01" / "s1"
+        cmd = [sys.executable, "-I", "-B", S1 / "collect.py"]
+        receipt = json.loads(
+            subprocess.check_output([*cmd, "--weights", self.model, "--out", remote])
+        )
+        self.assertFalse((self.root / "target/STATE.md").exists())
+        self.assertFalse((self.root / "target/MODEL_CONTRACT.md").exists())
+        self.model.rename(self.root / "inaccessible")
+        digest = receipt["summary_sha256"]
+        self.assertEqual(digest, hashlib.sha256((remote / "summary.json").read_bytes()).hexdigest())
+        self.out.mkdir(parents=True)
+        for name in ("summary.json", "metadata.json", "weights.json"):
+            (self.out / name).write_bytes((remote / name).read_bytes())
+        resume = [*cmd, "--out", self.out, "--run", self.root, "--resume-summary-sha256", digest]
+        before = self.state.read_bytes(), self.contract.read_bytes()
+        inventory = self.out / "tensors.jsonl"
+        original = (remote / inventory.name).read_bytes()
+        for case in ("missing", "truncated", "linked"):
+            with self.subTest(case=case):
+                if case == "truncated":
+                    inventory.write_bytes(original[:-1])
+                if case == "linked":
+                    inventory.unlink()
+                    inventory.symlink_to(remote / inventory.name)
+                result = subprocess.run(resume, capture_output=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual((self.state.read_bytes(), self.contract.read_bytes()), before)
+        inventory.unlink()
+        inventory.write_bytes(original)
+        local = json.loads(subprocess.check_output(resume))
+        self.assertEqual(local["summary"], str(self.out / "summary.json"))
+        self.assertEqual(local["summary_sha256"], digest)
+        self.assertIn(digest, self.state.read_text())
+        self.assertIn(digest, self.contract.read_text())
 
     def test_invalid_scan_never_seeds_contract_or_advances_gate(self):
         self.initialize_run()
         (self.model / "broken.safetensors").write_bytes(b"bad")
         initial = self.contract.read_bytes()
-        self.collect(1, "--run", self.root)
+        self.collect(1)
+        self.import_summary(1)
         self.assertEqual(initial, self.contract.read_bytes())
         self.assertIn("status=invalid", self.state.read_text())
         self.assertIn("stage: S1", self.state.read_text())
@@ -130,12 +169,15 @@ class ContractTest(unittest.TestCase):
     def test_checkpoint_refuses_foreign_paths_and_symlinks(self):
         self.initialize_run()
         self.shard("model.safetensors", ["x"])
-        self.collect(2, "--run", self.model)
+        self.collect(2, "--run", self.root)
+        self.invoke(2, "--run", self.root)
         self.assertFalse(self.out.exists())
+        self.collect()
+        self.import_summary(2, run=self.model)
         self.contract.unlink()
         self.contract.symlink_to(self.model / "config.json")
         before = (self.model / "config.json").read_bytes()
-        self.collect(1, "--run", self.root)
+        self.import_summary(1)
         self.assertEqual((self.model / "config.json").read_bytes(), before)
         self.assertIn("last_evidence: E0", self.state.read_text())
 

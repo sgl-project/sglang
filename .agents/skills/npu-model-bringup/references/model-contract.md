@@ -2,6 +2,22 @@
 
 Start from the existing `summary.json` and static contract, not a new scan. The architecture worker drafts the model and reference findings in its own trial. Check only relevant fields and serving code. Standalone collection without `--run` writes evidence only.
 
+## Collect once
+
+**Target container.** PM stages and hash-checks the three `scripts/s1/` files under `$REMOTE_RUN`. Using Python 3.11+, scan the verified read-only weights once into a fresh execution directory. `--weights` and `--run` are mutually exclusive.
+
+```bash
+python3 -I -B "$REMOTE_RUN/scripts/s1/collect.py" --weights "$WEIGHTS" --out "$REMOTE_TRIAL/s1"
+```
+
+**Coordinator.** Save the producer exit and compact receipt in `$LOCAL_TRIAL`. Match the container, trial and summary path. Set `SAVED_SHA256` from the original `summary_sha256`. [Retrieve](state-templates.md#artifact-transfer) `summary.json` into `$LOCAL_TRIAL/s1/` and verify the digest before reading it. Fetch only `metadata.json`, `weights.json`, `tensors.jsonl` and, when listed under `artifacts`, `prompts.json`. Never download weights or checkpoint code.
+
+With `stage: S1` and no outstanding job, import the verified files on the coordinator. This checks each digest before updating `$RUN/STATE.md` and `$RUN/MODEL_CONTRACT.md`. It does not load a tokenizer or access the weights. An invalid scan records failure only. A missing or mismatched file requires transfer recovery, not another scan.
+
+```bash
+python3 -I -B "$SKILL/scripts/s1/collect.py" --run "$RUN" --out "$LOCAL_TRIAL/s1" --resume-summary-sha256 "$SAVED_SHA256"
+```
+
 ## Follow up only where needed
 
 | Finding | Next check |
@@ -10,7 +26,7 @@ Start from the existing `summary.json` and static contract, not a new scan. The 
 | `partial` (exit 0) | Keep usable findings. Resolve each issue separately; missing metadata is not proof that the model is unsupported. |
 | Mixed quantization or nested configs | In `metadata.json`, inspect `facts` by relative filename, especially `text_config`, draft configs and quantization `layer_ranges`. `.weight` label counts exclude scales and offsets; they are not parameter counts. Check actual packing, scales and exceptions against the loader. |
 | Index or mapping discrepancy | In `weights.json` inspect the affected index, standalone shards and shape/dtype patterns. `complete` but not `matches` means all mapped keys exist with extra entries. Check `duplicate_targets`, `unlisted_in_shard` and loader precedence. Filter `tensors.jsonl` by key/shard. Header hashes do not prove payload equality. |
-| Missing static handoff | Verify the original trial, weights and summary digest. While `stage: S1` and `in_flight: unsubmitted`, repeat the collector command with the original output directory and `--resume-summary-sha256 "$SAVED_SHA256"`. This reuses the summary. If the state already cites it and the contract file exists, the collector leaves both untouched. PM restores missing review notes from verified trial records. |
+| Missing static handoff | Match the job, container, weight path, trial and original summary digest. Resume the [local import](#collect-once) from verified files. Recover missing files from the same producer without scanning again. Existing review notes stay in place. If the state already cites the evidence, check the linked contract and restore missing decisions from the local trial. |
 | Missing or conflicting prompt protocol | Check `summary.json` → `prompts.status` and `reason`. An `unverified` probe may have no `prompts.json`. Compare the original template and available samples with the pinned serving encoder, including special tokens and stop rules. Verify `tokenizer-compat/` before use. Never invent a template or execute unapproved checkpoint code. |
 
 ## Knowledge lookup

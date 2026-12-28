@@ -3,7 +3,7 @@
 ## Evidence rules
 
 - Every conclusion in `reports/gates.md` must point to a concrete artifact: path, script, command, exit code, and SHA256 (where applicable).
-- Store raw evidence under `trials/<trial-id>/`; never overwrite an earlier attempt. Re-runs create a new trial id.
+- Keep [verified evidence](state-templates.md#artifact-transfer) in the coordinator's `trials/<trial-id>/`. Label any target-only raw files explicitly. Preserve earlier attempts and use a new trial ID for reruns.
 - Use the locked `ENDSTATE.md` criteria. Only explicit prospective user changes may alter them.
 - Check the producer exit, logs, gate result and cleanup. A detached launch or SSH disconnect leaves completion unverified.
 - Cite the workload digest and actual lengths, concurrency, reuse and sampling with any rate or ratio.
@@ -51,7 +51,7 @@ Evidence: comparison scripts/results, graph-mode toggle logs, acceptance-rate lo
 
 ### One real answer (S2–S3)
 
-Reuse a completed, checkable S2 answer from the same deployment. Otherwise, ask one simple question. For example, in a fresh private trial directory, substitute the verified served ID and loopback port:
+Reuse a completed, checkable S2 answer from the same deployment. Otherwise ask once. Run the example under `$REMOTE_TRIAL` on the serving side with the verified ID and loopback port, then return `reply.json` to the local trial.
 
 ```bash
 curl -qfsS --noproxy '*' http://127.0.0.1:30000/v1/chat/completions \

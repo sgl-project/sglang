@@ -20,14 +20,19 @@ Follow project instructions (`AGENTS.md` or `CLAUDE.md` when present). Read only
 
 Ask once for missing inputs. Record the full model and precision, platform (A3/A5), SSH alias or `[user@]host:port`, exact dedicated weights directory, and approved running container or trusted image. Missing weights require an approved source, revision and destination. Creation requires explicit approval for privileged mode, host networking and IPC. Mount only the specified model directory as read-only user data. Never mount a parent, home or workspace, or replace an existing container.
 
-Set a unique run ID, private coordinator directory, skill `VERSION` and commit or snapshot hash. Keep the serving revision separate. Record any user workload, percentile, concurrency, budget and `stop_after` overrides. Default to the [measurement contract](references/gates.md#tuning-checks-s3s5) and [S6 accuracy gate](references/gates.md#g2-gpqa-diamond-accuracy). Stop at the requested boundary and verify cleanup unless a live handoff was requested.
+Record the run ID, skill `VERSION` and commit or snapshot hash separately from the serving revision. Record user workload, percentile, concurrency, budget and `stop_after` overrides. Default to the [measurement contract](references/gates.md#tuning-checks-s3s5) and [S6 accuracy gate](references/gates.md#g2-gpqa-diamond-accuracy). Stop at the requested boundary and verify cleanup unless a live handoff was requested.
+
+## Files and execution
+
+- **Coordinator** (where the agent runs, including its local container). PM creates one private absolute `$RUN` outside the checkout for this run and tells the user its location. PM and workers share it. Keep E0 files, state, assignments, drafts, analysis and reports here. Each owner writes `meta.json`, scripts, patches and results in `$LOCAL_TRIAL=$RUN/trials/<trial-id>`. Unqualified artifact paths are local.
+- **Target container** (execution only). Use `$REMOTE_RUN=<work_root>/<run_id>` for device locks and `$REMOTE_TRIAL=$REMOTE_RUN/trials/<trial-id>` for jobs that need the target. Stage only required scripts, patches and runtime inputs. Never mirror `$RUN`, mount it on the target or maintain a remote copy of agent state. Follow the [transfer and evidence rules](references/state-templates.md#artifact-transfer).
 
 ## Dispatch and ownership
 
 Use native subagents. PM chooses context inheritance per assignment. If delegation is unavailable or prohibited, record why and perform both roles serially. Never start nested CLIs or change permissions.
 
-- **PM** owns scope, assignments, shared decisions, acceptance and user updates. Give one owner the objective, authorized scope, verified paths and revisions, relevant guide sections by absolute path, trial, gates and stop point. Link existing evidence instead of pasting it. Do not repeat delegated work or research later stages while waiting.
-- **Workers** own source and KB searches, code, launchers, probes, benchmarks, monitoring and detailed analysis for their assignment. Keep large outputs in the private trial. Report material changes or blockers, then return at most 200 words plus evidence paths: result, decisive numbers, producer exit or live job ID, hashes, gaps and next action.
+- **PM** owns scope, assignments, shared decisions, acceptance and user updates. Give each owner the absolute local trial and expected filenames. Label any remote execution path separately. Specify the objective, scope, revisions, guide sections by absolute path, gates and stop point. Link existing evidence. Do not repeat delegated work or research later stages while waiting.
+- **Workers** own source and KB searches, code, launchers, probes, benchmarks, monitoring and detailed analysis for their assignment. Large traces may be analyzed on the target. Write conclusions and supporting results locally. Report material changes or blockers, then return at most 200 words plus local evidence paths covering decisive numbers, producer exit or live job ID, hashes, gaps and next action.
 
 - **Authority.** `static-only` is the default. Allow authorized setup, static analysis and inspection. No model load, service, NPU compute, benchmark or profiling. With `direct`, workers [lock original logical device IDs](references/adaptation.md#device-ownership) themselves. Full loads, services and formal measurements default to all authorized IDs. Independent probes may use disjoint subsets. Serialize shared writers, caches, ports and AISBench tools. Never preempt, reset or modify the host.
 - **Access.** Use the approved SSH route, strict host verification and native Docker by ID, including during recovery. No direct fallback, secrets, environment dumps or unapproved checkpoint code. After installation and doctor, MindIE-Agent is for KB access only. Require [KB evidence](references/model-contract.md#knowledge-lookup) in S1, on failures and before tuning changes. Reuse matching findings. Report MindIE failures and missing knowledge separately.
@@ -38,13 +43,15 @@ Use native subagents. PM chooses context inheritance per assignment. If delegati
 
 ### Wait and verify
 
-Use the client's native wait for the next handoff. Only the job owner monitors startup, compilation, traffic and shutdown. A wait timeout alone is not a stall. Do not poll the same logs, rewrite unchanged state or start a second monitor. If status is uncertain, ask the owner for the last change and check only the disputed process or evidence.
+Use the client's native wait for the next handoff. Only the job owner monitors startup, compilation, traffic and shutdown. A wait timeout alone is not a stall. Do not poll the same logs, rewrite unchanged state or start a second monitor. If status is uncertain, check the owner's latest progress and the [recovery evidence](#progress-and-recovery).
 
 PM verifies each handoff independently. Start with the summary, then check the worker and trial IDs, hashes, exit or live ownership, decisive results and cleanup against primary evidence. Filter at the source: request fields, counts or relevant lines, not whole files. For example, compare formal request timestamps with compile and profiling events. Return missing or conflicting evidence to the owner. Reconcile live jobs before clearing them or closing a worker.
 
 ### Progress and recovery
 
-Before E0 handoff use the coordinator binding and [E0 recovery](references/environment.md#recovery). Afterwards start with the verified target's `STATE.md` and linked evidence. Recheck E0 without `--apply` only on environment drift. Preserve the original full receipt and digest before any command that rewrites its path.
+Before E0 handoff use the coordinator binding and [E0 recovery](references/environment.md#recovery). Afterwards resume from `$RUN/STATE.md` and the local evidence index. Keep existing runs on their recorded layout. Recheck E0 without `--apply` only on environment drift. Preserve the original full receipt and digest before any command that rewrites its path.
+
+- Before declaring a stall or closing a worker, check the exact assigned local paths, drafts, tool results and any pending transfer with the owner. Missing files or an idle device alone prove nothing. Recover misplaced work and resume from verified progress instead of restarting the survey.
 
 - Reconcile owner, trial, process group, locks, device occupancy, port and receipts before retrying. Wait for confirmed work, including compilation, loading, measurement and external device contention. Investigate unknown status without resubmitting. On tuning resume, reconcile `open_diagnoses` with `BOTTLENECKS.md` and run the next outstanding test before starting a new direction.
 - On failure, preserve the attempt and send the smallest reproducer to its owner for [triage and retest](references/adaptation.md#failure-triage). Resume at the earliest affected step. Continue independent work unless scope, a user decision or a real external blocker prevents it.
@@ -54,23 +61,17 @@ Before E0 handoff use the coordinator binding and [E0 recovery](references/envir
 
 ### E0 ENVIRONMENT
 
-Give the [environment worker](references/environment.md) the intake, mode, run ID and coordinator directory. Include authorized MindIE installation and client configuration paths. A plan ends here with its actual status. For a successful full check or setup, verify the original receipt locally in that directory using `$SKILL` and the worker's digest.
+Give the [environment worker](references/environment.md) the intake, mode, run ID and absolute `$RUN` path. Include authorized MindIE installation and client configuration paths. A plan ends here with its actual status. For a successful full check or setup, verify the original receipt on the coordinator using the worker's digest.
 
 ```bash
-python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --handoff "$RECEIPT_SHA256" --json
+python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config "$RUN/e0.json" --handoff "$RECEIPT_SHA256" --json
 ```
 
-Require exit 0 and `phase=all, status=ok`. Match the action, actual SSH destination including overrides, scope, image, container, weights and paths to this assignment. The digest authenticates neither freshness nor authorization. On mismatch preserve the originals and return the failing check to the [owner for handoff recovery](references/environment.md#handoff-failure). Stop after inspection or setup-only work. Otherwise verify `$RUN=<work_root>/<run_id>` and the initial context hash, then initialize [STATE.md](references/state-templates.md#statemd).
+Require exit 0 and `phase=all, status=ok`. Match the action, actual SSH destination including overrides, scope, image, container, weights and paths to this assignment. The digest authenticates neither freshness nor authorization. On mismatch preserve the originals and return the failing check to the [owner for handoff recovery](references/environment.md#handoff-failure). Stop after inspection or setup-only work. Otherwise check both roots and the local `CONTEXT.md` digest, then initialize [STATE.md](references/state-templates.md#statemd) in `$RUN`.
 
 ### S1 CONTRACT
 
-On a fresh run, use the initial `STATE.md` values. Sync and hash-check `scripts/s1/` outside the weights. Run the CPU collector once on target with Python 3.11+, the verified `$WEIGHTS` directory and a fresh trial ID.
-
-```bash
-python3 -I -B "$RUN/scripts/s1/collect.py" --weights "$WEIGHTS" --run "$RUN" --out "$RUN/trials/$TRIAL/s1"
-```
-
-PM checks the collector exit and summary. Route [scan issues](references/model-contract.md#follow-up-only-where-needed) to the relevant specialist. Give three workers the same summary and verified evidence paths. Run concurrently when possible. Workers may write their own trial notes only. No device tests or model edits.
+PM runs [one target scan and a local import](references/model-contract.md#collect-once) for the assigned trial. Keep weights on the target. Check the producer exit, summary and imported evidence before dispatch. Route [scan issues](references/model-contract.md#follow-up-only-where-needed) to the relevant specialist. Give three workers the same local evidence paths and separate local trials. Run concurrently when possible. Workers may write their own trial notes only. No device tests or model edits.
 
 1. [Architecture](references/model-contract.md) traces the text path, loader, quantization, KV, tokenizer and serving protocol.
 2. [Knowledge](references/model-contract.md#knowledge-lookup) checks KBs and related changes for fixes, gaps and boundary tests.

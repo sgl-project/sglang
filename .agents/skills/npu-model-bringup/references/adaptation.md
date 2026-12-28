@@ -1,6 +1,6 @@
 # Adaptation and service workers
 
-Work only on the assigned gap, files and trial. Do not delegate or change acceptance criteria. Read the model cookbook if present, record gaps or deviations and follow applicable component rules (e.g. `@kernel-organization`, `@env-var-conventions`, `@speculative-naming`). Use the pinned serving revision. Keep raw evidence in the trial; send PM decisions, unresolved items and paths.
+Work only on the assigned gap, files and trial. Do not delegate or change acceptance criteria. Read the model cookbook if present, record gaps or deviations and follow applicable component rules (e.g. `@kernel-organization`, `@env-var-conventions`, `@speculative-naming`). Use the pinned serving revision. Author patches and scripts in `$LOCAL_TRIAL` on the coordinator. [Stage execution files and collect results](state-templates.md#artifact-transfer) for each attempt. Send PM decisions, unresolved items and local paths.
 
 ## S2 adaptation
 
@@ -32,14 +32,14 @@ Test the hypothesis, make the smallest fix, rebuild if needed and rerun the fail
 
 Under `direct`, choose the smallest authorized set that tests the claim: one logical device for an isolated kernel, a topology-compatible group for a collective. Disjoint probes may run concurrently with separate writable resources and ports. Full-model loads, services and formal measurements default to all authorized devices. Never shrink a required topology because a device is busy or use a subset result as full-model evidence.
 
-In the verified target container, use one lock per **original logical device ID** under the same `$RUN` for all cooperating workers. These locks only coordinate that run. Check for other jobs independently and wait if ownership is unclear. Full jobs take the same per-ID locks. Set `ids` to unique authorized IDs in ascending order and `job` to the command that checks occupancy and runs the foreground test. Use Bash arrays.
+In the verified target container, all cooperating workers use the same `$REMOTE_RUN` for locks, one per **original logical device ID**. These locks only coordinate that run. Check for other jobs independently and wait if ownership is unclear. Full jobs take the same per-ID locks. Set `ids` to unique authorized IDs in ascending order and `job` to the command that checks occupancy and runs the foreground test. Use Bash arrays.
 
 ```bash
-[[ ${RUN:-} == /* && -d $RUN ]] && ((${#ids[@]} && ${#job[@]})) || exit 2
+[[ ${REMOTE_RUN:-} == /* && -d $REMOTE_RUN ]] && ((${#ids[@]} && ${#job[@]})) || exit 2
 locks=()
 for id in "${ids[@]}"; do
     [[ $id =~ ^(0|[1-9][0-9]*)$ ]] || exit 2
-    locks+=(flock -n -E 75 "$RUN/npu-$id.lock")
+    locks+=(flock -n -E 75 "$REMOTE_RUN/npu-$id.lock")
 done
 "${locks[@]}" "${job[@]}"
 ```

@@ -11,7 +11,7 @@ For an approved existing container replace `image` and `privileged` with `name`.
 Use the Python entry point first. Choose exactly one mode. For authorized setup run
 
 ```bash
-python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --apply --json
+python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config "$RUN/e0.json" --apply --json
 ```
 
 - For inspection omit `--apply`. Checks may use temporary files and save a coordinator receipt. Do not install, provision or initialize a run. If all target writes including scratch space are forbidden, limit work to a plan or existing evidence and report the constraint.
@@ -29,9 +29,9 @@ Verify these fields against the full receipt and approved assignment. Record mis
 - Container and image IDs, mounts, read-only weights, Python, `torch_npu`, CANN, device count, repository pins, AISBench verification and both coordinator KBs.
 - `evidence.accuracy` with EvalScope runtime, container ID if applicable, version, executable, dataset revision, directory, digest and offline load of all 198 samples. Do not install a second client or run inference.
 
-Only a full `--apply` with exit 0, `phase=all, status=ok` permits initialization when continuing beyond E0. Use strict SSH and native Docker by verified ID. Create `$RUN=<work_root>/<run_id>` exclusively with `scripts`, `reports` and `trials` subdirectories. Seed [CONTEXT.md](state-templates.md#contextmd) with the receipt path and digest, supplementary evidence and any import drift. Leave later-stage fields pending for PM. Never overwrite a run.
+Only after a full `--apply` with exit 0, `phase=all, status=ok` and work beyond E0, initialize `trials/`, `reports/` and [CONTEXT.md](state-templates.md#contextmd) beside `e0.json` in the coordinator's `$RUN`. Record the receipt path and digest, both roots and any import drift. Using strict SSH and native Docker by verified ID, create only the execution directory `$REMOTE_RUN=<work_root>/<run_id>` in the target container. Never reuse an existing directory for a new run.
 
-Return status, exit, receipt path and `sha256sum E0_RESULT.json` when produced, run path and context digest if initialized, and any blocker or next action. Keep installer logs and inventories private. PM verifies the handoff separately.
+Return status, exit, receipt path and `sha256sum E0_RESULT.json` when produced, both labeled paths and the local context digest if initialized, and any blocker or next action. Keep installer logs and inventories private. PM verifies the handoff separately.
 
 ## Configuration options
 

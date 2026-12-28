@@ -1,6 +1,12 @@
 # Run record templates
 
-Open only the section for the file being created. On resume, use the existing run records. Never replace live evidence with example values. E0 seeds the context, PM owns shared records after handoff, and trial owners write their own metadata.
+Keep all records on the coordinator. E0 seeds the context, PM owns shared records after handoff, and trial owners write their own metadata. On resume, open the existing records in their original location. Do not silently migrate a live run.
+
+## Artifact transfer
+
+1. Create the assigned local trial first. For a remote job, confirm the E0 target, full container ID, mounts, execution directory and deployed revision. Prepare changes locally against that revision. Transfer only named inputs over verified SSH and `docker exec -i`. Compare SHA256, check `git apply --check` before applying a patch and verify the resulting diff. Preserve unrelated changes.
+2. Return the actual producer exit, logs, results and gate evidence to the local trial, including on failure. Stream named regular files without a TTY into fresh private staging, reject links and traversal, and compare hashes before accepting them. Do not transfer weights, credentials or data outside the approved scope. If interrupted, reconcile the job and retry only the missing transfer.
+3. Analyze oversized traces or dumps in place when necessary. Keep the analysis, relevant excerpts and an index of the container ID, absolute paths, sizes and digests locally. Retain originals. Record missing or restricted evidence explicitly. Do not accept a result that cannot be checked. Verify local retention or authorized export before disposing of any container.
 
 ## `STATE.md`
 
@@ -20,7 +26,7 @@ Allowed stages are `E0|S1|S2|S3|S3.5|S4|S5|S6|blocked`. Status is `in_progress`,
 - stop_after: <stage or ->
 - gates: G1=pending, G2=pending, G3=pending, G4=pending
 - current_trial: -
-- workers: <role, worker ID or inline reason, assigned files, evidence path, status>
+- workers: <role, worker ID or inline reason, absolute local trial, assigned files, status>
 - in_flight: unsubmitted
 - last_evidence: <confirmed or falsified fact, path:line or hash>
 - phase_pairs: P=<baseline, candidate>; D=<baseline, candidate>; <deferred dependency + next probe>
@@ -38,8 +44,8 @@ The [environment worker](environment.md#handoff) links the original coordinator 
 # Shared anchors
 - e0_receipt: <coordinator path to E0_RESULT.json> sha256=<digest>
 - machine: <IP> (hostname=<hostname>, host_tz=<tz>, container_tz=<tz>)
-- container: <name> image_id=<digest> image_labels=<...> mounts=<...>
-- repo: <path> commit=<sha> dirty=<yes/no> dirty_diff_sha=<...>
+- container: <name> id=<full container ID> image_id=<digest> image_labels=<...> mounts=<...>
+- repo: <target runtime path> commit=<sha> dirty=<yes/no> dirty_diff_sha=<...>
 - KB_ROOT: <coordinator-local knowledge root>
 - knowledge_repo: <coordinator path and verified revision for cannbot-knowledge>
 - sglang_kb_repo: <coordinator path and verified revision for sglang-kb>
@@ -54,10 +60,11 @@ The [environment worker](environment.md#handoff) links the original coordinator 
 - npu_devices: host=<N> visible=<M> authorized=<logical IDs> probe=<IDs and rank mapping> full_topology=<all authorized IDs unless explicitly limited>
 - host_inventory: <SSH verification, health, busy IDs, evidence>
 - npu_access_mode: <direct | static-only>
-- scripts: <path> sha256=<...>
+- scripts: <local trial path> sha256=<...> deployed_path=<target copy when applicable>
 - accuracy: <E0 runtime, EvalScope CLI/version, GPQA-Diamond directory/revision/SHA256, 198 samples>
 - kb_refs: [id@rev, ...] (conditions matched: apply|reference)
-- run_dir: <container-local work_root>/<run_id>
+- run_dir: <absolute coordinator path to $RUN>
+- remote_run: <container-local work_root>/<run_id>
 - host_mounts: <only user-authorized mounts, e.g. weights ro>
 ```
 
@@ -93,7 +100,7 @@ PM starts this at [S3.5](performance-tuning.md#s35-baseline-diagnosis). Keep P a
 
 ## trial `meta.json`
 
-Keep the exit code null until the producer exits. Record its actual status and only the outputs that exist.
+Write `$LOCAL_TRIAL/meta.json` on the coordinator before starting. Use local paths relative to that trial for `script_path` and `outputs`. Set `remote_trial` only for jobs staged on the target. Keep the exit code null until the producer exits. Record only outputs that exist.
 
 ```json
 {
@@ -105,7 +112,8 @@ Keep the exit code null until the producer exits. Record its actual status and o
   "container": "<name>",
   "image_id": "<image id>",
   "source_commit": "<sha>",
-  "script_path": "<repo-relative path>",
+  "script_path": "<trial-relative script path>",
+  "remote_trial": null,
   "script_sha256": "<sha256>",
   "params": {},
   "workload_digest": "<digest>",

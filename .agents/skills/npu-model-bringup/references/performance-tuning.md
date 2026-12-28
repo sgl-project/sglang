@@ -12,10 +12,10 @@ Replay the matching [AISBench case](measurement.md#aisbench) separately from [fo
 
 Use [profile.sh](../assets/profile/profile.sh) when the client shares the server's SGLang environment and output path. The script runs `exec python3 -m sglang.profiler` with `--num-steps 5`. Capture ends automatically after five forward steps. The service keeps running. Do not send `/stop_profile`.
 
-Check `python3 -m sglang.profiler --help` on that build. Copy the script to `scripts/<full-model-name>/profile/` in the private trial and verify the loopback URL. From `scripts/<full-model-name>/` in a second terminal, use a fresh absolute `TRIAL` path and separate `P` and `D` directories.
+Check `python3 -m sglang.profiler --help` on that build. Keep the script in the local trial under `scripts/<full-model-name>/profile/` and [stage the verified copy](state-templates.md#artifact-transfer). Run from its model directory in the serving container. Use separate fresh `P` and `D` output paths visible to the server.
 
 ```bash
-export SGLANG_TORCH_PROFILER_DIR="${TRIAL:?}/profiles/P"
+export SGLANG_TORCH_PROFILER_DIR="${REMOTE_TRIAL:?}/profiles/P"
 bash profile/profile.sh
 ```
 
@@ -46,7 +46,7 @@ printf 'Authorization: Bearer %s\n' "$SGLANG_ADMIN_API_KEY" |
 
 ### Verify and analyze
 
-A successful response does not prove export completion. Wait for parsing, check server logs and verify per-rank `*_ascend_pt/ASCEND_PROFILER_OUTPUT/` results for the requested phase and actual NPU events. Check the slow rank and its communication peers. Open `trace_view.json` locally in MindStudio Insight and inspect available `kernel_details.csv`, `operator_details.csv` and `step_trace_time.csv`. Use compatible official Ascend tools such as msprof-analyze for offline analysis. Reparse incomplete exports on a copy only. Use `llm-torch-profiler-analysis` only as a reference after checking format support. Its CUDA examples and accuracy checks do not define this workflow.
+A successful response does not prove export completion. Wait for parsing, check server logs and verify per-rank `*_ascend_pt/ASCEND_PROFILER_OUTPUT/` results for the requested phase and actual NPU events. Check the slow rank and its communication peers. Analyze large exports on the target with compatible official tools such as msprof-analyze. Use MindStudio Insight for `trace_view.json` and inspect available `kernel_details.csv`, `operator_details.csv` and `step_trace_time.csv`. Save conclusions, supporting numbers and the [raw file index](state-templates.md#artifact-transfer) under `$LOCAL_TRIAL/profiles/`. Reparse incomplete exports on a copy only. Use `llm-torch-profiler-analysis` only as a reference after checking format support. Its CUDA examples and accuracy checks do not define this workflow.
 
 If blocked, record the sanitized command, version, error or missing evidence. Fix authentication, configuration and export issues first. If native capture is unsupported, use the installed Ascend `msprof` workflow for the owned job. Do not inject scheduler hooks or build custom collectors, load generators or database analyzers. If official tools cannot answer a specific question, report the gap and obtain explicit user approval before minimal supplemental instrumentation. Continue independent work.
 

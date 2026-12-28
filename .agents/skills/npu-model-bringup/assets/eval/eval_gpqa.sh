@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 ROOT=/workspace/bringup/accuracy
-RECEIPT="$ROOT/../E0_RESULT.json"
+RECEIPT="$(dirname -- "$0")/accuracy-input.json"
 RUNTIME=container
 MODEL=Qwen3.5-397B-A17B
 API_URL=http://127.0.0.1:30000/v1

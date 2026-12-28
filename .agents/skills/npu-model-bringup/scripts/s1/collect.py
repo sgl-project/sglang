@@ -1,4 +1,4 @@
-"""Collect S1 checkpoint evidence on CPU. Use a fresh output directory per attempt."""
+"""Scan a target checkpoint on CPU or import its verified evidence on the coordinator."""
 
 import argparse
 import hashlib
@@ -229,6 +229,20 @@ def probe_prompts(files, out):
     return brief
 
 
+def evidence_hashes(out: Path, *, prompt_status: str) -> dict[str, str]:
+    names = ["metadata.json", "weights.json", "tensors.jsonl"]
+    if prompt_status in {"rendered", "candidate"}:
+        names.append("prompts.json")
+    digests = {}
+    for name in names:
+        path = out / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Missing or linked S1 evidence: {name}")
+        with path.open("rb") as stream:
+            digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return digests
+
+
 def collect(root, out):
     files, facts, issues = metadata(root, out)
     weights, errors = scan_weights(files, out)
@@ -262,6 +276,7 @@ def collect(root, out):
         quantized_weight_labels=quant.get("weights", {}),
         prompts=prompts,
         issues=issues,
+        artifacts=evidence_hashes(out, prompt_status=prompts["status"]),
     )
     (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
@@ -344,51 +359,59 @@ def replace_run_file(path: Path, text: str) -> None:
     os.replace(tmp.name, path)
 
 
+def import_evidence(*, run: Path, out: Path, expected: str) -> dict:
+    summary = out / "summary.json"
+    if summary.is_symlink() or not summary.is_file():
+        raise ValueError("Missing or linked S1 summary")
+    data = summary.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("S1 summary hash mismatch")
+    result = json.loads(data, object_pairs_hook=unique_keys)
+    artifacts = evidence_hashes(out, prompt_status=result["prompts"]["status"])
+    if result["artifacts"] != artifacts:
+        raise ValueError("S1 evidence hash mismatch")
+    save_checkpoint(run, out, result, expected)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--weights", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--run", type=Path, help="Update S1 checkpoint in an initialized run")
-    parser.add_argument(
-        "--resume-summary-sha256", help="Reuse a verified summary without rescanning"
-    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--weights", type=Path, help="Scan the target checkpoint on CPU")
+    mode.add_argument("--run", type=Path, help="Import evidence into the coordinator run")
+    parser.add_argument("--out", type=Path, required=True, help="S1 evidence directory")
+    parser.add_argument("--resume-summary-sha256", help="Original scan digest, required with --run")
     args = parser.parse_args()
-    root, out = args.weights.resolve(), args.out.resolve()
-    if not root.is_dir() or out.is_relative_to(root) or args.out.is_symlink():
-        parser.error("Require a checkpoint directory and an output path outside it")
-    if args.run is not None:
-        run = args.run.resolve()
-        trial = out.parent.name
-        if (
-            run.is_relative_to(root)
-            or out != run / "trials" / trial / "s1"
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", trial)
-        ):
-            parser.error("Require <run>/trials/<trial>/s1 outside the checkpoint")
-    elif args.resume_summary_sha256 is not None:
-        parser.error("--resume-summary-sha256 requires --run")
+    out = args.out.resolve()
+    digest = args.resume_summary_sha256
+    if args.out.is_symlink():
+        parser.error("Refusing linked S1 directory")
+    if (args.run is None) != (digest is None):
+        parser.error("Use --run and --resume-summary-sha256 together")
     os.umask(0o077)
     try:
-        summary = out / "summary.json"
-        if args.resume_summary_sha256 is not None:
-            if summary.is_symlink():
-                raise ValueError("Refusing linked summary")
-            data = summary.read_bytes()
-            if hashlib.sha256(data).hexdigest() != args.resume_summary_sha256:
-                raise ValueError("S1 summary hash mismatch")
-            result = json.loads(data)
+        if args.run is not None:
+            run = args.run.resolve()
+            trial = args.out.parent.name
+            if out != run / "trials" / trial / "s1" or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9_.-]*", trial
+            ):
+                parser.error("Require <run>/trials/<trial>/s1 on the coordinator")
+            result = import_evidence(run=run, out=out, expected=digest)
         else:
+            root = args.weights.resolve()
+            if not root.is_dir() or out.is_relative_to(root):
+                parser.error("Require a checkpoint directory and an output path outside it")
             out.mkdir(parents=True, exist_ok=False)
             result = collect(root, out)
-            data = summary.read_bytes()
-        if args.run is not None:
-            save_checkpoint(run, out, result, hashlib.sha256(data).hexdigest())
+            digest = hashlib.sha256((out / "summary.json").read_bytes()).hexdigest()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         sys.exit(f"S1 collection failed: {exc}")
     weights = result["weights"]
     receipt = dict(
         status=result["status"],
         summary=str(out / "summary.json"),
+        summary_sha256=digest,
         shards=weights["shards"],
         tensors=weights["tensors"],
         prompts=result["prompts"]["status"],
