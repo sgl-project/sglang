@@ -151,10 +151,7 @@ def _check_init_model_worker(
             receiver, name = _call_receiver_and_name(call.func)
             if receiver == "self" and name in _WORKER_STAGES:
                 all_stages.append(name)
-                if (
-                    isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign))
-                    and stmt.value is call
-                ):
+                if isinstance(stmt, ast.Expr) and stmt.value is call:
                     top_stages.append(name)
             elif (
                 receiver in ("tp_worker", "draft_worker")

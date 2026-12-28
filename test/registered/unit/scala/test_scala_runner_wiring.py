@@ -120,7 +120,6 @@ class _DispatchRunner:
     device_timer = None
     attn_backend = None
     hisparse_coordinator = None
-    uocr_greedy_graph = None
 
 
 class TestRunnerUnitDispatch(CustomTestCase):
@@ -286,9 +285,12 @@ class TestRunnerRuntimeConstruction(CustomTestCase):
                 runner.max_running_requests,
             )
         )
-        result = kv_cache_configurator.allocate_runner_memory_pool(
-            runner, configurator=SimpleNamespace(configure=lambda **kwargs: pools)
-        )
+        with patch.object(
+            kv_cache_configurator,
+            "build_kv_cache_configurator",
+            return_value=SimpleNamespace(configure=lambda **kwargs: pools),
+        ):
+            result = kv_cache_configurator.allocate_runner_memory_pool(runner)
         ModelRunner.bind_memory_pool(runner, result)
         # The hooks must be in place before post-pool setup and graph capture.
         self.assertEqual(

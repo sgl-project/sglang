@@ -22,10 +22,6 @@ from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import (
     forced_len,
     validate_reuse_request,
 )
-from sglang.srt.models.unlimited_ocr_v2_support.overlap_release import (
-    DeferredOverlapRelease,
-)
-from sglang.srt.runtime_context import get_schedule
 
 if TYPE_CHECKING:
     import torch
@@ -35,11 +31,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
-    from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-    from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
-        UOCRDecodeGraphIO,
-    )
 
 logger = logging.getLogger(__name__)
 
@@ -75,14 +67,10 @@ class UocrSchedulerRuntime:
         device: torch.device,
         forward_stream: Optional[torch.cuda.Stream],
         tp_size: int,
-        decode_graph_io: Callable[[], Optional[UOCRDecodeGraphIO]],
         crop_transfer,
         abort_windows: Callable[..., None],
     ):
         self._crop_transfer = crop_transfer
-        self.overlap_release = (
-            DeferredOverlapRelease() if get_schedule().launches_before_result else None
-        )
         self._prefetch = DocPrefetch(
             early=early_embeddings,
             device=device,
@@ -99,9 +87,6 @@ class UocrSchedulerRuntime:
         if backend is not None:
             backend.attach_doc_reuse(self._reuse)
         tree_cache.enable_uocr_doc_reuse(self._reuse)
-        # Resolved per step: a decode-graph recapture replaces the runner's I/O.
-        self._decode_graph_io = decode_graph_io
-        self._last_graph_io: Optional[UOCRDecodeGraphIO] = None
 
     # -- Waiting queue and admission --
 
@@ -170,50 +155,16 @@ class UocrSchedulerRuntime:
 
     # -- Forward --
 
-    def _resolve_graph_io(
-        self, output_tokens_buf: Optional[torch.Tensor]
-    ) -> Optional[UOCRDecodeGraphIO]:
-        io = self._decode_graph_io()
-        if io is not self._last_graph_io:
-            if (
-                io is not None
-                and output_tokens_buf is not None
-                and io.relay.shape == output_tokens_buf.shape
-            ):
-                # A recaptured graph starts from an empty relay; every replay
-                # loads its inputs from it, and the future map holds them all.
-                io.relay.copy_(output_tokens_buf)
-            self._last_graph_io = io
-        return io
-
     def resolve_forward_inputs(
-        self, batch: ScheduleBatch, future_map: FutureMap
-    ) -> bool:
-        """Apply forced decode inputs; True if the decode graph loads the inputs."""
+        self, batch: ScheduleBatch, future_map: Optional[FutureMap]
+    ) -> None:
+        """Apply forced decode inputs before the forward gathers relayed tokens."""
         output_tokens_buf = (
             future_map.output_tokens_buf if future_map is not None else None
         )
-        graph_io = self._resolve_graph_io(output_tokens_buf)
-        # Forced inputs must land before any gather of the relayed tokens.
-        self._reuse.apply_input_overrides(
-            output_tokens_buf=output_tokens_buf,
-            relay=graph_io.relay if graph_io is not None else None,
-        )
+        self._reuse.apply_input_overrides(output_tokens_buf=output_tokens_buf)
         self._reuse.note_prompt_lens(batch)
-        if graph_io is not None and graph_io.can_defer(batch):
-            return True
-        return resolve_forward_inputs(batch, future_map)
-
-    def relay_result(
-        self,
-        batch: ScheduleBatch,
-        batch_result: GenerationBatchResult,
-        future_indices: torch.Tensor,
-    ) -> None:
-        """Seed the graph relay from a result the decode graph did not publish."""
-        graph_io = self._decode_graph_io()
-        if graph_io is not None:
-            graph_io.relay_result(batch, batch_result, future_indices)
+        resolve_forward_inputs(batch, future_map)
 
     def after_forward(
         self, batch: ScheduleBatch, *, chunked_req: Optional[Req]
