@@ -177,7 +177,10 @@ from sglang.kernels.ops.kvcache.shuffle_5d_cache import (
     launch_gather_shuffle_5d_to_linear,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, scaled_fp8_quant
-from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.configs.model_config import (
+    AttentionArch,
+    gfx1250_unified_attention_covers,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.aiter_mla_gluon import (
     log_mla_gluon_capability,
@@ -1055,12 +1058,17 @@ class AiterAttnBackend(AttentionBackend):
         )
         _require_untranslated_storage(model_runner.token_to_kv_pool, self.swa_kv_pool)
 
-        if self.use_sliding_window_kv_pool:
-            self.use_triton_unified_attention = True
-        else:
-            self.use_triton_unified_attention = get_bool_env_var(
-                "SGLANG_USE_AITER_UNIFIED_ATTN"
+        # aiter builds paged_attention_ragged and the CK mha_batch_prefill for GFX9 only.
+        self.use_triton_unified_attention = (
+            self.use_sliding_window_kv_pool
+            or get_bool_env_var("SGLANG_USE_AITER_UNIFIED_ATTN")
+            or (
+                is_gfx1250_supported()
+                and not self.use_mla
+                and not self.kv_cache_is_vectorized_5d
+                and gfx1250_unified_attention_covers(model_runner.model_config)
             )
+        )
         # Deterministic mode allows aiter decode only for the paged_attention_ragged
         # path and aiter prefill only for the batch prefill path; the unified-attention
         # and 5D-pool kernels are not verified batch-invariant.

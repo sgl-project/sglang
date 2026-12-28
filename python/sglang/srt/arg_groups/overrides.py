@@ -75,6 +75,7 @@ from sglang.srt.utils.device import (
     is_confidential_compute,
     is_fi_a2a_supported,
     is_gfx95_supported,
+    is_gfx1250_supported,
     xpu_has_xmx_support,
 )
 
@@ -2123,6 +2124,7 @@ def _deterministic_aiter_prefill_page_size(view: Any) -> dict:
 def _page_size_default(view: Any) -> dict:
     if view.page_size is not None:
         return {}
+    from sglang.srt.configs.model_config import gfx1250_unified_attention_covers
 
     # SHUFFLE 5D vectorized KV layout (aiter backend + pa_decode_gluon)
     # is tuned for and prefers page_size=64 — making it the default
@@ -2140,6 +2142,24 @@ def _page_size_default(view: Any) -> dict:
             "SGLANG_AITER_KV_CACHE_LAYOUT=vectorized_5d."
         )
         return {"page_size": 64}
+    # AiterAttnBackend runs these models on unified_attention on gfx1250, whose prefill
+    # reads one page per tile. The no_buffer Mamba radix cache and speculative topk > 1
+    # need page_size=1; topk is resolved after this pass. A launch that sets
+    # SGLANG_USE_AITER_UNIFIED_ATTN already ran at page_size=1 and keeps it.
+    if (
+        get_platform().is_hip
+        and is_gfx1250_supported()
+        and attention_backends_of(view)[0] == "aiter"
+        and not use_mla_backend(view)
+        and gfx1250_unified_attention_covers(model_config_of(view))
+        and view.mamba_radix_cache_strategy != "no_buffer"
+        and view.speculative_algorithm is None
+        and not envs.SGLANG_USE_AITER_UNIFIED_ATTN.get()
+    ):
+        logger.info(
+            "Setting page_size=32 as default for aiter unified attention on gfx1250."
+        )
+        return {"page_size": 32}
     if not get_platform().is_musa:
         return {"page_size": 1}
     return {"page_size": 64}

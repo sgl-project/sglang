@@ -3470,6 +3470,15 @@ def is_hybrid_swa_model(
     )
 
 
+def gfx1250_unified_attention_covers(model_config: ModelConfig) -> bool:
+    """Whether a non-MLA model without an SWA KV pool can run on AITER's gfx1250
+    unified_attention: its 2D kernel needs a power-of-2 head_dim, and on Gemma 3 it
+    loses long-range context (see _hybrid_swa_memory_backend_disable)."""
+    return model_config.head_dim.bit_count() == 1 and not is_hybrid_swa_model(
+        model_config.hf_config.architectures, model_config.hf_text_config
+    )
+
+
 def is_layer_types_hybrid_swa_model(
     model_architectures: List[str],
     hf_text_config: Optional[PretrainedConfig],
