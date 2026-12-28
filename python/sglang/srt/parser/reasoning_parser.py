@@ -1564,6 +1564,13 @@ class MiniMaxM3Detector(BaseReasoningFormatDetector):
                 return StreamingParseResult()
         return super().parse_streaming_increment(new_text)
 
+    def finish(self) -> StreamingParseResult:
+        if self._lead_buffer:
+            text = self._lead_buffer
+            self._lead_buffer = ""
+            return StreamingParseResult(normal_text=text)
+        return super().finish()
+
 
 def _single_token_id(tokenizer: PreTrainedTokenizerBase, marker: str) -> Optional[int]:
     # mistral-common encodes marker text as plain pieces ([/THINK] -> "[/", "TH",

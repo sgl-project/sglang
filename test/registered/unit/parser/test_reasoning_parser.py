@@ -16,6 +16,7 @@ from sglang.srt.parser.reasoning_parser import (
     InklingDetector,
     KimiDetector,
     Ling3Detector,
+    MiniMaxM3Detector,
     MistralDetector,
     Nemotron3Detector,
     Qwen3Detector,
@@ -1060,6 +1061,17 @@ class TestBufferLossBugFix(CustomTestCase):
         self.assertEqual(result.reasoning_text, "")
         self.assertTrue(detector._in_reasoning)
         self.assertTrue(detector.stripped_think_start)
+
+
+class TestMiniMaxM3Detector(CustomTestCase):
+    def test_finish_preserves_whitespace_only_reply(self):
+        """Streaming must preserve a whitespace-only answer like one-shot parsing."""
+        detector = MiniMaxM3Detector()
+        chunks = ["  ", "\n"]
+        results = [detector.parse_streaming_increment(chunk) for chunk in chunks]
+        results.append(detector.finish())
+        self.assertEqual("".join(r.normal_text for r in results), "".join(chunks))
+        self.assertEqual(detector.finish().normal_text, "")
 
 
 class TestMistralDetector(CustomTestCase):
