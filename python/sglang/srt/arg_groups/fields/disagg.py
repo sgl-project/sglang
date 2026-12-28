@@ -77,8 +77,8 @@ class Disagg(msgspec.Struct):
         bool,
         "PD decode with DP attention: choose each request's DP rank when its KV "
         "is ready instead of at admission, on the least-loaded rank with KV room. "
-        "Overrides the DP rank a router picks. Needs a just_in_time or "
-        "prefill_complete allocation policy, the mooncake transfer backend and "
+        "Overrides the DP rank a router picks. Needs a just_in_time, prefill_start "
+        "or prefill_complete allocation policy, the mooncake transfer backend and "
         "--load-balance-method total_requests or total_tokens. Disabled by default.",
     ] = False
     disaggregation_decode_first_token_stream: A[

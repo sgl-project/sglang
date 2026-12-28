@@ -605,13 +605,19 @@ class TestDeploymentGate(CustomTestCase):
             load_balance_method="total_requests",
         )
         kwargs.update(overrides)
-        handle_pd_disaggregation(ServerArgs(**kwargs))
+        args = ServerArgs(**kwargs)
+        handle_pd_disaggregation(args)
+        return args
+
+    def test_accepts_every_supported_allocation_policy(self):
+        for policy in ("just_in_time", "prefill_start", "prefill_complete"):
+            with self.subTest(policy=policy):
+                args = self._validate(disaggregation_decode_allocation_policy=policy)
+                self.assertTrue(args.disaggregation_decode_late_dp_placement)
 
     def test_rejects_an_unsupported_deployment_at_startup(self):
-        self._validate()
         for override in (
             dict(disaggregation_decode_allocation_policy="early"),
-            dict(disaggregation_decode_allocation_policy="prefill_start"),
             dict(disaggregation_decode_enable_radix_cache=True),
             dict(disaggregation_transfer_backend="nixl"),
             dict(attn_dp_size=1),

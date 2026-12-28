@@ -333,10 +333,12 @@ def _validate_decode_late_dp_placement(server_args: ServerArgs) -> None:
         missing.append("--disaggregation-mode decode")
     if cfg.disaggregation_decode_allocation_policy not in (
         "just_in_time",
+        "prefill_start",
         "prefill_complete",
     ):
         missing.append(
-            "--disaggregation-decode-allocation-policy just_in_time or prefill_complete"
+            "--disaggregation-decode-allocation-policy just_in_time, prefill_start "
+            "or prefill_complete"
         )
     # Placement goes by load, not by the prefix a decode rank has cached.
     if cfg.disaggregation_decode_enable_radix_cache:
