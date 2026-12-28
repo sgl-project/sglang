@@ -6,6 +6,7 @@
 
 from functools import lru_cache
 from itertools import accumulate, groupby
+import weakref
 
 import torch
 from sgl_kernel_npu.operators import attention
@@ -49,6 +50,8 @@ _INDEXER_MIN_BLOCK_COUNT = 1
 _PADDING_PAGE_ID = 0
 _INVALID_BLOCK_ID = -1
 
+_WARMED_GBSA_HCCL_GROUPS: weakref.WeakSet = weakref.WeakSet()
+
 
 def try_fused_norm_rope(tensor, rope_positions, norm, rotary):
     """Normalize and rotate indexer Q or K in one call, or return None to fall back."""
@@ -81,6 +84,30 @@ def try_fused_norm_rope(tensor, rope_positions, norm, rotary):
         rotary.rotary_dim,
         positions=rope_positions if lookup_positions else None,
     )
+
+
+def _prewarm_gbsa_hccl(device):
+    if not torch.distributed.is_initialized():
+        return
+
+    tp_group = get_parallel().tp_group
+    if tp_group is None or tp_group.world_size <= 1:
+        return
+    device_group = tp_group.device_group
+    if device_group is None or device_group in _WARMED_GBSA_HCCL_GROUPS:
+        return
+
+    device_module = tp_group.device_module
+    is_capturing = getattr(device_module, "is_current_stream_capturing", None)
+    if callable(is_capturing) and is_capturing():
+        return
+
+    # Workaround for sgl-project/sglang#62469 on CANN 9.3; remove when CANN
+    # fixes this ordering dependency before GenericBlockSparseAttentionMetadata.
+    warmup_tensor = torch.zeros(1, dtype=torch.bfloat16, device=device)
+    torch.distributed.all_reduce(warmup_tensor, group=device_group)
+    device_module.synchronize()
+    _WARMED_GBSA_HCCL_GROUPS.add(device_group)
 
 
 class GBSAMetadata:
@@ -116,6 +143,7 @@ class GBSAMetadata:
 
     def _build_schedule(self):
         """Split GBSA work across cores based on the block count for each query."""
+        _prewarm_gbsa_hccl(self.pages.device)
         return attention.generic_block_sparse_attention_metadata(
             self.block_ids_template,
             self.schedule_counts,

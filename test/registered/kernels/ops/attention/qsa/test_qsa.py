@@ -2812,5 +2812,131 @@ def test_qsa_triton_empty_rows_and_all_masked_tiles_are_finite():
     assert torch.equal(out_pf[1], torch.zeros_like(out_pf[1]))
 
 
+def _import_npu_qsa_with_stub(monkeypatch, attention_stub):
+    import importlib
+
+    pkg = ModuleType("sgl_kernel_npu")
+    ops = ModuleType("sgl_kernel_npu.operators")
+    ops.attention = attention_stub
+    indexer_mod = ModuleType("sgl_kernel_npu.operators.indexer")
+    indexer_mod.lightning_indexer_v2 = Mock()
+    indexer_mod.lightning_indexer_v2_metadata = Mock()
+    norm_mod = ModuleType("sgl_kernel_npu.operators.norm")
+    norm_mod.can_use_qsa_rmsnorm_mrope = Mock(return_value=False)
+    norm_mod.qsa_rmsnorm_mrope = Mock()
+
+    monkeypatch.setitem(sys.modules, "sgl_kernel_npu", pkg)
+    monkeypatch.setitem(sys.modules, "sgl_kernel_npu.operators", ops)
+    monkeypatch.setitem(sys.modules, "sgl_kernel_npu.operators.attention", attention_stub)
+    monkeypatch.setitem(sys.modules, "sgl_kernel_npu.operators.indexer", indexer_mod)
+    monkeypatch.setitem(sys.modules, "sgl_kernel_npu.operators.norm", norm_mod)
+    monkeypatch.delitem(
+        sys.modules, "sglang.srt.hardware_backend.npu.attention.qsa", raising=False
+    )
+    return importlib.import_module("sglang.srt.hardware_backend.npu.attention.qsa")
+
+
+def test_npu_gbsa_prewarms_tp_hccl_before_first_metadata_call(monkeypatch):
+    events = []
+
+    class _FakeGroup:
+        pass
+
+    def _fake_meta(*args, **kwargs):
+        events.append("metadata")
+        return torch.zeros(4, dtype=torch.int32)
+
+    attention_stub = SimpleNamespace(generic_block_sparse_attention_metadata=_fake_meta)
+    npu_qsa = _import_npu_qsa_with_stub(monkeypatch, attention_stub)
+
+    group_1 = _FakeGroup()
+    capturing = {"val": False}
+    tp_state = {
+        "group": SimpleNamespace(
+            world_size=4,
+            device_group=group_1,
+            device_module=SimpleNamespace(
+                synchronize=lambda: events.append("sync"),
+                is_current_stream_capturing=lambda: capturing["val"],
+            ),
+        )
+    }
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda tensor, group=None: events.append(("all_reduce", group, tensor.dtype)),
+    )
+    monkeypatch.setattr(
+        npu_qsa, "get_parallel", lambda: SimpleNamespace(tp_group=tp_state["group"])
+    )
+
+    profile = SimpleNamespace(compress_ratio=4, block_topk=8)
+    pages = torch.zeros((2, 4), dtype=torch.int32)
+    cu_q = torch.tensor([0, 1, 2], dtype=torch.int64)
+    lengths = torch.tensor([8, 8], dtype=torch.int32)
+    visible = torch.tensor([8, 8], dtype=torch.int32)
+
+    # First GBSAMetadata must warm up TP HCCL and synchronize BEFORE metadata kernel.
+    meta = npu_qsa.GBSAMetadata(
+        pages, cu_q, lengths, visible, (4, 1, 256), 1, profile=profile, page_size=128
+    )
+    assert events == [
+        ("all_reduce", group_1, torch.bfloat16),
+        "sync",
+        "metadata",
+    ]
+
+    # Subsequent schedule refresh on the same group must not repeat all_reduce.
+    events.clear()
+    meta.refresh_graph(visible)
+    assert events == ["metadata"]
+
+    # Re-initializing with a new process group warms up the new group once.
+    group_2 = _FakeGroup()
+    tp_state["group"] = SimpleNamespace(
+        world_size=2,
+        device_group=group_2,
+        device_module=SimpleNamespace(
+            synchronize=lambda: events.append("sync"),
+            is_current_stream_capturing=lambda: False,
+        ),
+    )
+    events.clear()
+    npu_qsa.GBSAMetadata(
+        pages, cu_q, lengths, visible, (4, 1, 256), 1, profile=profile, page_size=128
+    )
+    assert events == [
+        ("all_reduce", group_2, torch.bfloat16),
+        "sync",
+        "metadata",
+    ]
+
+    # Single-card TP=1 and active graph capture must skip prewarm.
+    group_3 = _FakeGroup()
+    tp_state["group"] = SimpleNamespace(
+        world_size=1,
+        device_group=group_3,
+        device_module=SimpleNamespace(synchronize=lambda: events.append("sync")),
+    )
+    events.clear()
+    npu_qsa._prewarm_gbsa_hccl(torch.device("cpu"))
+    assert events == []
+
+    group_4 = _FakeGroup()
+    capturing["val"] = True
+    tp_state["group"] = SimpleNamespace(
+        world_size=4,
+        device_group=group_4,
+        device_module=SimpleNamespace(
+            synchronize=lambda: events.append("sync"),
+            is_current_stream_capturing=lambda: capturing["val"],
+        ),
+    )
+    npu_qsa._prewarm_gbsa_hccl(torch.device("cpu"))
+    assert events == []
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
