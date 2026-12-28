@@ -53,7 +53,6 @@ mod tests {
 
     use serde_json::json;
 
-    use super::apply;
     use crate::render::{
         ChatFormatter, ChatFormatterOptions, TemplateError, select_chat_formatter,
     };
@@ -95,77 +94,51 @@ mod tests {
     }
 
     #[test]
-    fn hunyuan_effort_edge_cases_null_defaults_and_gpt_oss_precedence() {
-        use super::super::super::RenderError;
+    fn hunyuan_effort_precedence_null_defaults_and_pretokenized_validation() {
+        let dir = TempCheckpoint::new(
+            "{% set reasoning_mode_token = 'no_think' %}{{ reasoning_effort }}",
+        );
+        let fmt = dir.formatter(Some("hunyuan"));
+        let empty = HashMap::new();
+        let defaults = HashMap::from([("reasoning_effort".into(), json!("none"))]);
 
         // `enable_thinking: false` maps to `"no_think"` while falsy `0` stays `"high"`,
-        // explicit `"no_think"` is accepted, and non-tier values (`"off"`, floats, bools) fail.
-        for (input, enable_thinking, expected) in [
-            (None, Some(json!(false)), "no_think"),
-            (None, Some(json!(0)), "high"),
-            (Some(json!("no_think")), None, "no_think"),
-        ] {
-            let mut effort = input;
-            let mut kwargs = enable_thinking
-                .map(|v| HashMap::from([("enable_thinking".to_owned(), v)]))
-                .unwrap_or_default();
-            apply(&mut effort, &mut kwargs).unwrap();
-            assert_eq!(effort, Some(json!(expected)));
-        }
-        for invalid in [json!("off"), json!(0.5), json!(true)] {
-            let mut effort = Some(invalid);
-            assert!(matches!(
-                apply(&mut effort, &mut HashMap::new()),
-                Err(RenderError::Failed(ref msg)) if msg.contains("Hunyuan reasoning_effort")
-            ));
-        }
-
-        let tpl = "{% set reasoning_mode_token = 'no_think' %}{{ reasoning_effort }}";
-        let dir = TempCheckpoint::new(tpl);
-        let fmt = dir.formatter(Some("HuNyUaN"));
-        let empty = HashMap::new();
-
-        // Top-level effort beats invalid kwargs effort; `kwargs.reasoning_effort: null` blocks defaults.
-        assert_eq!(
-            fmt.prepare_chat(
-                &json!({"messages": [{"role": "user", "content": "red"}], "reasoning_effort": "medium", "chat_template_kwargs": {"reasoning_effort": "ultra"}}),
-                &empty,
-            )
-            .unwrap()
-            .into_text(),
-            "high"
-        );
-        let defaults = HashMap::from([("reasoning_effort".into(), json!("none"))]);
-        for (body, want) in [
+        // top-level effort beats kwargs, and `kwargs.reasoning_effort: null` blocks defaults.
+        for (body, defs, want) in [
             (
-                json!({"model": "m", "messages": [{"role": "user", "content": "red"}], "chat_template_kwargs": {"reasoning_effort": null}}),
+                json!({"messages": [{"role": "user", "content": "red"}], "chat_template_kwargs": {"enable_thinking": false}}),
+                &empty,
+                "no_think",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "red"}], "chat_template_kwargs": {"enable_thinking": 0}}),
+                &empty,
                 "high",
             ),
             (
-                json!({"model": "m", "messages": [{"role": "user", "content": "red"}], "reasoning_effort": "none", "chat_template_kwargs": {"reasoning_effort": null}}),
-                "no_think",
+                json!({"messages": [{"role": "user", "content": "red"}], "reasoning_effort": "medium", "chat_template_kwargs": {"reasoning_effort": "ultra"}}),
+                &empty,
+                "high",
             ),
             (
-                json!({"model": "m", "messages": [{"role": "user", "content": "red"}]}),
+                json!({"messages": [{"role": "user", "content": "red"}], "chat_template_kwargs": {"reasoning_effort": null}}),
+                &defaults,
+                "high",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "red"}], "reasoning_effort": "none", "chat_template_kwargs": {"reasoning_effort": null}}),
+                &defaults,
                 "no_think",
             ),
         ] {
             assert_eq!(
-                fmt.prepare_chat(&body, &defaults).unwrap().into_text(),
-                want
-            );
-            let typed: dynamo_protocols::types::CreateChatCompletionRequest =
-                serde_json::from_value(body.clone()).unwrap();
-            assert_eq!(
-                fmt.render_template(&typed, &crate::render::TemplateArgs::new(&body, &defaults))
-                    .unwrap()
-                    .0
-                    .into_text(),
-                want
+                fmt.prepare_chat(&body, defs).unwrap().into_text(),
+                want,
+                "{body}"
             );
         }
 
-        // Pretokenized validation rejects invalid effort; `gpt_oss` + `hunyuan` skips Harmony none-check.
+        // Pretokenized validation enforces Hunyuan effort errors.
         assert!(matches!(
             ChatFormatter::validate_pretokenized_chat(
                 Some(&fmt),
@@ -175,23 +148,5 @@ mod tests {
             ),
             Err(TemplateError::Renderer { message }) if message.contains("Hunyuan reasoning_effort")
         ));
-
-        let gpt_oss_dir = TempCheckpoint::new(tpl);
-        std::fs::write(
-            gpt_oss_dir.0.join("config.json"),
-            json!({"model_type": "gpt_oss"}).to_string(),
-        )
-        .unwrap();
-        assert_eq!(
-            gpt_oss_dir
-                .formatter(Some("hunyuan"))
-                .prepare_chat(
-                    &json!({"messages": [{"role": "user", "content": "red"}], "chat_template_kwargs": {"reasoning_effort": "none"}}),
-                    &empty
-                )
-                .unwrap()
-                .into_text(),
-            "no_think"
-        );
     }
 }

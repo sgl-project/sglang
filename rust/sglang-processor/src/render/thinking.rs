@@ -111,10 +111,7 @@ fn fixed_checkpoint_policy(source: &str) -> Option<ThinkingPolicy> {
         Some(ThinkingPolicy::Always)
     } else if source.contains("reasoning_effort") && source.contains("[THINK]") {
         Some(ThinkingPolicy::ReasoningEffort)
-    } else if source.contains("reasoning_effort")
-        && source.contains("reasoning_mode_token")
-        && source.contains("no_think")
-    {
+    } else if super::models::hunyuan::matches_template(source) {
         // Rule 6 (`hunyuan_reasoning_effort`): short-circuit before toggle rules.
         Some(ThinkingPolicy::Unknown)
     } else {
@@ -155,12 +152,14 @@ pub(super) fn detect_model_effort(template: &str) -> super::models::ModelEffort 
     if always_thinks(template)
         || super::models::is_glm53(template)
         || (template.contains("reasoning_effort") && template.contains("[THINK]"))
-        || is_qwen4_template(template)
     {
         return ModelEffort::Default;
     }
     if hunyuan::matches_template(template) {
         return ModelEffort::Hunyuan;
+    }
+    if is_qwen4_template(template) {
+        return ModelEffort::Default;
     }
     let filters = DefaultFilters::parse(template);
     if filters.is_some_and(|f| f.has("enable_thinking", false)) {
@@ -198,9 +197,7 @@ fn detect_toggle_policy(
                 default_enabled: false,
             });
         }
-        if (key == "enable_thinking"
-            && template.contains("low_effort")
-            && template.contains("truncate_history_thinking"))
+        if (key == "enable_thinking" && super::models::nemotron::matches_template(template))
             || has_raw_toggle_default_true(template, key)
             || filters.is_some_and(|f| f.has(key, true))
         {

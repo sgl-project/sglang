@@ -10,9 +10,9 @@ use dynamo_renderer::{PromptFormatter, RenderedPrompt};
 use serde_json::{Value, json};
 
 use super::models::{
-    BorrowedTemplateRequest, ModelEffort, ModelReasoningHooks, TokenizationKwargMode,
-    continues_final_message, engine_message, normalize_tools, parse_tool_arguments,
-    prints_unlike_python, split_jinja_continuation, tool_model_dump, validate_jinja_kwargs,
+    BorrowedTemplateRequest, ModelReasoningHooks, TokenizationKwargMode, continues_final_message,
+    engine_message, normalize_tools, parse_tool_arguments, prints_unlike_python,
+    split_jinja_continuation, tool_model_dump, validate_jinja_kwargs,
 };
 use super::{
     ChatFormatter, PreparedChat, RenderError, TemplateArgsRequest, TemplateError,
@@ -172,7 +172,6 @@ pub struct JinjaTemplate {
     context: String,
     special_tokens: HashMap<String, Value>,
     content_parts: Option<bool>,
-    effort: ModelEffort,
     model_hooks: ModelReasoningHooks,
 }
 
@@ -183,10 +182,6 @@ impl JinjaTemplate {
         content_parts: Option<bool>,
         model_type: Option<&str>,
     ) -> Self {
-        let effort = config["chat_template"]
-            .as_str()
-            .map(ModelEffort::detect)
-            .unwrap_or_default();
         Self {
             context,
             special_tokens: [
@@ -208,14 +203,13 @@ impl JinjaTemplate {
             })
             .collect(),
             content_parts,
-            effort,
-            model_hooks: ModelReasoningHooks::from_model_type(model_type),
+            model_hooks: ModelReasoningHooks::from_model_type(model_type)
+                .with_template(config["chat_template"].as_str()),
         }
     }
 
     pub(super) fn configure_reasoning_parser(&mut self, parser: Option<&str>) {
-        self.model_hooks
-            .configure_template_parser(parser, self.effort);
+        self.model_hooks.configure_template_parser(parser);
     }
 
     pub(super) fn render(
@@ -233,7 +227,6 @@ impl JinjaTemplate {
             .validate_chat_request(body)
             .map_err(RenderError::Failed)?;
         let (mut kwargs, effort) = template_reasoning_args(body, defaults, hooks)?;
-        self.effort.apply(effort.as_ref(), &mut kwargs);
         if let Some(effort) = effort {
             kwargs.entry("reasoning_effort".into()).or_insert(effort);
         }
@@ -634,7 +627,7 @@ impl ChatFormatter {
     fn render_template_parts(
         &self,
         request: &CreateChatCompletionRequest,
-        mut kwargs: HashMap<String, Value>,
+        kwargs: HashMap<String, Value>,
         effort: Option<Value>,
         continuing: bool,
         tools: Option<&Value>,
@@ -670,13 +663,6 @@ impl ChatFormatter {
             )?,
         }
         .unzip();
-        if let ChatFormatter::HuggingFace {
-            mode: super::HuggingFaceMode::Strict(jinja),
-            ..
-        } = self
-        {
-            jinja.effort.apply(effort.as_ref(), &mut kwargs);
-        }
         let tools = self.uses_jinja_tools().then_some(tools);
         let request = TemplateArgsRequest {
             request,
