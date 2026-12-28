@@ -69,6 +69,7 @@ def _make_triton_backend(*, window):
     pool.layer_router = PlainPoolRouter(pool, "full")
     config = SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["DSparkDraftModel"]),
+        context_len=128,
         attention_arch=AttentionArch.MHA,
         get_max_num_attention_heads=lambda: 4,
         get_num_kv_heads=lambda tp, dcp: 2,
@@ -87,7 +88,9 @@ def _make_triton_backend(*, window):
         sliding_window_size=window,
         token_to_kv_pool=pool,
         token_to_kv_pool_allocator=None,
-        req_to_token_pool=SimpleNamespace(size=4, row_width=128, req_to_token=None),
+        req_to_token_pool=SimpleNamespace(
+            size=4, row_width=config.context_len, req_to_token=None
+        ),
         runner_ids=SimpleNamespace(
             window_sub_pools=(), is_translating=False, window_storage="full"
         ),
@@ -257,6 +260,7 @@ def _draft_worker(*, backend=None):
         sample_from_anchor=True,
         uses_own_vocab_modules=True,
         supports_pre_gather_target_hidden_projection=False,
+        lm_head=torch.nn.Linear(draft_config.hidden_size, target_config.vocab_size),
         markov_head=None,
         confidence_head=None,
     )
