@@ -378,7 +378,11 @@ def load_model(server_args, port_args, gpu_id, tp_rank):
         model_runner = ModelRunner(**runner_kwargs)
         if get_model().is_startup_weight_load_overlap:
             model_runner.start_startup_weight_load()
-        model_runner.alloc_memory_pool()
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            allocate_runner_memory_pool,
+        )
+
+        model_runner.bind_memory_pool(allocate_runner_memory_pool(model_runner))
         model_runner.init_attention_backends()
         # model_batch bypasses the Scheduler, so the Mamba SSU backend that
         # Scheduler.init_mamba_backend() would set up is never initialized. Do it
@@ -531,6 +535,7 @@ def extend(reqs, model_runner):
         tree_cache=dummy_tree_cache,
         model_config=model_runner.model_config,
         spec_algorithm=SpeculativeAlgorithm.NONE,
+        device=model_runner.device,
     )
     batch.prepare_for_extend()
     model_runner.sampling_params_pool.write(reqs)
@@ -1101,6 +1106,11 @@ def main(server_args, bench_args):
 
         for proc in workers:
             proc.join()
+        for tp_rank, proc in enumerate(workers, start=local_rank_start):
+            if proc.exitcode != 0:
+                raise RuntimeError(
+                    f"Model batch worker on TP rank {tp_rank} exited with code {proc.exitcode}"
+                )
 
 
 def cli_main():
