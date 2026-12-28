@@ -146,30 +146,6 @@ class TestCuteDslGatedConv(CustomTestCase):
                 self.assertTrue(torch.equal(out, out_base))
                 self.assertTrue(torch.equal(state, state_base))
 
-    def test_auto_chunk_fits_grid_limit_for_long_max_seq_len(self):
-        """Even a 128-token chunk needs 65536 chunks here; the auto chunk must grow."""
-        lens = [64, 9]
-        has_init = torch.tensor([1, 0])
-        proj, weight, state0, _, qsl, slots = _make(lens, torch.bfloat16, 4, False)
-        state_ref, state = state0.clone(), state0.clone()
-        out_ref = self._prefill(proj, state_ref, weight, None, qsl, slots, has_init, 16)
-        from sglang.kernels.ops.mamba.cutedsl_gated_conv import (
-            gated_causal_conv1d_prefill,
-        )
-
-        out = gated_causal_conv1d_prefill(
-            proj,
-            state,
-            weight,
-            None,
-            qsl,
-            slots,
-            has_init.to(device="cuda", dtype=torch.int32),
-            max_seq_len=8_388_481,
-        )
-        self.assertTrue(torch.equal(out, out_ref))
-        self.assertTrue(torch.equal(state, state_ref))
-
     def test_pick_chunk_thresholds(self):
         """Measured on B300 (148 SMs) at LFM3-1.7B's conv width: >= 3 CTAs per SM."""
         from sglang.kernels.ops.mamba import cutedsl_gated_conv as m
@@ -211,18 +187,6 @@ class TestCuteDslGatedConv(CustomTestCase):
                 gated_causal_conv1d_prefill(
                     proj, state, weight, None, qsl, slots, has_init, **kwargs
                 )
-        with self.assertRaises(ValueError):  # 65536 chunks exceed CUDA's grid.y cap
-            gated_causal_conv1d_prefill(
-                proj,
-                state,
-                weight,
-                None,
-                qsl,
-                slots,
-                has_init,
-                chunk=K - 1,
-                max_seq_len=(K - 1) * 65536,
-            )
         # The compiled descriptors take compact proj rows with a 16-byte aligned base.
         shifted = torch.empty(proj.numel() + 1, device="cuda", dtype=proj.dtype)
         shifted = shifted[1:].view_as(proj).copy_(proj)

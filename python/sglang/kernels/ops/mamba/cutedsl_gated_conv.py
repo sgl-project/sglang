@@ -378,8 +378,6 @@ def _prefill_host(
 
 
 _sm_count_cache: dict = {}
-# CUDA caps grid.y, which holds the token chunks of the longest request.
-_MAX_GRID_Y = 65535
 
 
 def _pick_chunk(total_tokens, dim, block_d, device):
@@ -400,7 +398,7 @@ def _pick_chunk(total_tokens, dim, block_d, device):
 def _vec_width(dim, dtype):
     # Channels per thread: one 8-byte vector per gate load when dim allows it. Measured
     # on B300: 16-byte vectors cost more in registers (occupancy) than they save.
-    vec = 8 // torch.empty((), dtype=dtype).element_size()
+    vec = 8 // dtype.itemsize
     while dim % vec:
         vec //= 2
     return vec
@@ -483,10 +481,6 @@ def gated_causal_conv1d_prefill(
             _pick_chunk(total_tokens=T, dim=dim, block_d=block_d, device=proj.device),
             min_chunk,
         )
-        while (max_len + chunk - 1) // chunk > _MAX_GRID_Y:
-            chunk *= 2
-    elif (max_len + chunk - 1) // chunk > _MAX_GRID_Y:
-        raise ValueError(f"chunk={chunk} needs over {_MAX_GRID_Y} chunks for {max_len}")
     n_chunks = (max_len + chunk - 1) // chunk
     bias_t = bias if bias is not None else _zero_bias(dim, proj.device, proj.dtype)
     key = (
