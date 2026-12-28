@@ -316,6 +316,15 @@ def prepare_cp_forward(forward_batch) -> None:
         else len(forward_batch.input_ids)
     )
     if forward_batch.attn_cp_metadata is None:
+        # Mirrorless prefill still needs prefix-inclusive causal KV endpoints.
+        if seq_lens_cpu is None and isinstance(strategy, ZigzagCPStrategy):
+            prefixes = _to_int_list(
+                getattr(forward_batch, "extend_prefix_lens_cpu", None)
+            )
+            if prefixes is not None and extend_lens_cpu is not None:
+                seq_lens_cpu = [
+                    p + n for p, n in zip(prefixes, extend_lens_cpu, strict=True)
+                ]
         forward_batch.attn_cp_metadata = strategy.build_metadata(
             num_tokens=num_tokens,
             seqs_len=seq_lens_cpu,

@@ -14,9 +14,10 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import npu_format_cast
+from sglang.srt.layers.cp.zigzag import get_zigzag_extend_metadata
 from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPBuffer
 from sglang.srt.layers.moe.utils import DeepEPMode
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -43,20 +44,50 @@ def forward_fuseep(
     hidden_states: torch.Tensor,
     topk_output: TopKOutput,
 ) -> torch.Tensor:
+    mode = get_exec().moe.fuseep_mode
+    capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+    meta = get_zigzag_extend_metadata(get_forward().forward_batch)
+    chunk_size = hidden_states.shape[0]
+    if (rows := getattr(meta, "npu_moe_rows", None)) is not None:
+        assert hidden_states.shape[0] == rows.maximum
+        routes_per_row = 1
+        if mode == 2:
+            # DispatchFFNCombine limits received routes, including zero weights.
+            routes_per_row = get_parallel().moe_ep_size * topk_output.topk_ids.shape[1]
+        if capacity < routes_per_row:
+            raise ValueError(
+                "Zigzag FuseEP requires SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK "
+                f">= {routes_per_row} for fuseep_mode={mode}"
+            )
+        # FusedDeepMoe on A3 accepts at most 256 input tokens per rank.
+        chunk_size = min(capacity, 256) if mode == 1 else capacity // routes_per_row
+
     buf = _get_fuseep_buffer(layer)
+    ids, weights = topk_output.topk_ids, topk_output.topk_weights
+    if hidden_states.shape[0] <= chunk_size:
+        return _run_fuseep(buf, layer, capacity, mode, hidden_states, ids, weights)
+
+    chunks = zip(
+        hidden_states.split(chunk_size),
+        ids.split(chunk_size),
+        weights.split(chunk_size),
+        strict=True,
+    )
+    return torch.cat([_run_fuseep(buf, layer, capacity, mode, *c) for c in chunks])
+
+
+def _run_fuseep(buf, layer, capacity, mode, hidden_states, ids, weights):
     hidden_states, _ = buf.fused_deep_moe(
         hidden_states,
-        topk_idx=topk_output.topk_ids,
-        topk_weights=topk_output.topk_weights,
+        topk_idx=ids,
+        topk_weights=weights,
         gmm1_permuted_weight=layer.w13_weight,
         gmm1_permuted_weight_scale=layer.w13_weight_scale,
         gmm2_weight=layer.w2_weight,
         gmm2_weight_scale=layer.w2_weight_scale,
-        num_max_dispatch_tokens_per_rank=(
-            envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
-        ),
+        num_max_dispatch_tokens_per_rank=capacity,
         num_experts=layer.num_experts,
-        fuse_mode=get_exec().moe.fuseep_mode,
+        fuse_mode=mode,
     )
     return hidden_states
 

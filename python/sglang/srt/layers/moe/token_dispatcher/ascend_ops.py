@@ -22,6 +22,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
     npu_moe_init_routing,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.cp.zigzag import get_zigzag_extend_metadata
 from sglang.srt.layers.dp_attention import (
     ascend_allgather_row_sizes_for_batch,
     get_dp_global_num_tokens,
@@ -154,6 +155,9 @@ class _MegaMoEState:
     buffer_capacity: int
     valid_topk_ids: bool = False
     ep_size: int = 0
+    chunk_count: int = 1
+    # The prefill limit may be smaller than the shared prefill/decode buffer.
+    chunk_size: int = 0
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -323,13 +327,23 @@ class AscendOpsDispatcher(BaseDispatcher):
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
         max_rows = max(num_tokens, max(dp_rows or (), default=0))
-        if max_rows > capacity:
-            phase = "prefill" if is_prefill else "decode"
-            raise ValueError(
-                f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
-                f"per rank, exceeding the MegaMoE capacity of {capacity}"
-            )
         forward = get_forward()
+        meta = get_zigzag_extend_metadata(forward.forward_batch) if is_prefill else None
+        rows = getattr(meta, "npu_moe_rows", None)
+        if rows is not None:
+            # Even a shorter rank must join every collective.
+            assert num_tokens == rows.routed
+            max_rows = rows.maximum
+        chunk_count = 1
+        if max_rows > capacity:
+            if rows is not None and capacity > 0:
+                chunk_count = (max_rows + capacity - 1) // capacity
+            else:
+                phase = "prefill" if is_prefill else "decode"
+                raise ValueError(
+                    f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
+                    f"per rank, exceeding the MegaMoE capacity of {capacity}"
+                )
         valid_topk_ids = bool(forward.npu_moe_valid_topk_ids)
         if valid_topk_ids:
             forward.set("npu_moe_valid_topk_ids", False)
@@ -348,6 +362,8 @@ class AscendOpsDispatcher(BaseDispatcher):
                 buffer_capacity=self._fused_buffer_capacity,
                 valid_topk_ids=valid_topk_ids,
                 ep_size=self.ep_size,
+                chunk_count=chunk_count,
+                chunk_size=capacity if chunk_count > 1 else 0,
             ),
         )
 

@@ -544,6 +544,24 @@ def _prepare_inputs_fast(
 def run_mega_moe(
     x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState
 ) -> torch.Tensor:
+    if state.chunk_count > 1:
+        from dataclasses import replace
+
+        outputs = []
+        for step in range(state.chunk_count):
+            block = slice(step * state.chunk_size, (step + 1) * state.chunk_size)
+            # Use the general preparation path for sliced routes. It derives
+            # the mask from each chunk and joins even on an empty A5 rank.
+            chunk = replace(
+                state,
+                topk_ids=state.topk_ids[block],
+                topk_weights=state.topk_weights[block],
+                valid_topk_ids=False,
+                chunk_count=1,
+            )
+            outputs.append(run_mega_moe(x[block], config, chunk))
+        return torch.cat(outputs)
+
     mega_moe, _ = _mega_moe_ops()
 
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (

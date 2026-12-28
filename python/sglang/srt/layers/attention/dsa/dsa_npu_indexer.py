@@ -1251,10 +1251,6 @@ class DSANPUIndexerMixin:
             and forward_batch.attn_cp_metadata is not None
             and not use_quant_indexer
         ):
-            if use_quant_indexer:
-                raise RuntimeError(
-                    "DSANPUIndexerMixin.do_npu_cp_balance_indexer is not implemented for quantized indexer cache"
-                )
             topk_indices = self.do_npu_cp_balance_indexer(
                 q.view(-1, self.n_heads, self.head_dim),
                 past_key_states,
@@ -1263,7 +1259,6 @@ class DSANPUIndexerMixin:
                 actual_seq_lengths_kv,
                 block_table,
             )
-            return topk_indices
         else:
             if is_prefill and uses_prefill_cp:
                 weights = weights.contiguous().view(-1, weights.shape[-1])
@@ -1467,7 +1462,11 @@ class DSANPUIndexerMixin:
             else:
                 forward_batch.npu_indexer_topk_is_local = False
             # Keep DSA top-k as [T, K]; NPU attention expands it when needed.
-            return topk_indices
+        if is_prefill and uses_prefill_cp:
+            live = getattr(attn_backend.forward_metadata, "cp_query_num_tokens", None)
+            if live is not None and live < topk_indices.shape[0]:
+                topk_indices[live:].fill_(-1)
+        return topk_indices
 
     def do_npu_cp_balance_indexer(
         self,
