@@ -7,7 +7,7 @@ from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.model_executor import graph_memory_usage
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative import eagle_worker_v2
+from sglang.srt.speculative import eagle_draft_extend, eagle_worker_v2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -85,8 +85,19 @@ class TestOOTSpecGraphRunnerSelection(CustomTestCase):
             graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode_cfg))
         )
         with contextlib.ExitStack() as stack:
-            for flag in DEVICE_FLAGS:
-                stack.enter_context(patch.object(eagle_worker_v2, flag, False))
+            for mod in (eagle_worker_v2, eagle_draft_extend):
+                for flag in DEVICE_FLAGS:
+                    if hasattr(mod, flag):
+                        stack.enter_context(patch.object(mod, flag, False))
+                for name, value in (
+                    ("current_platform", platform),
+                    ("check_cuda_graph_backend", lambda *args: False),
+                    ("get_model", lambda: SimpleNamespace(model_impl="auto")),
+                    ("get_exec", lambda: exec_cfg),
+                    ("get_batch_sizes_to_capture", lambda runner: ([1], None)),
+                ):
+                    if hasattr(mod, name):
+                        stack.enter_context(patch.object(mod, name, value))
             stack.enter_context(
                 patch.object(
                     graph_memory_usage,
@@ -94,15 +105,7 @@ class TestOOTSpecGraphRunnerSelection(CustomTestCase):
                     lambda *args, **kwargs: 0.0,
                 )
             )
-            for name, value in (
-                ("current_platform", platform),
-                ("check_cuda_graph_backend", lambda *args: False),
-                ("get_model", lambda: SimpleNamespace(model_impl="auto")),
-                ("get_exec", lambda: exec_cfg),
-                ("get_batch_sizes_to_capture", lambda runner: ([1], None)),
-            ):
-                stack.enter_context(patch.object(eagle_worker_v2, name, value))
-            eagle_worker_v2.EagleDraftWorker._capture_cuda_graphs(worker)
+            eagle_worker_v2.EAGLEWorkerV2._capture_cuda_graphs(worker)
         for phase, runner in runners.items():
             runner.assert_called_once_with(worker)
         self.assertIs(worker.cuda_graph_runner, runners["draft_decode"].return_value)

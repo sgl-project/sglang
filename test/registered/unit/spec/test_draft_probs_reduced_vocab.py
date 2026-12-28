@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 from sglang.srt.speculative.spec_utils import scatter_draft_probs_to_target_vocab
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -120,9 +120,9 @@ class TestScatterDraftProbsToTargetVocab(CustomTestCase):
 
 class TestVerifyDraftProbsVocabularyMapping(CustomTestCase):
     def make_worker(self, hot_token_id, target_vocab_size):
-        worker = object.__new__(EagleDraftWorker)
+        worker = object.__new__(EAGLEWorkerV2)
         worker.hot_token_id = hot_token_id
-        worker.target_worker = SimpleNamespace(
+        worker._target_worker = SimpleNamespace(
             model_config=SimpleNamespace(vocab_size=target_vocab_size)
         )
         worker._init_draft_probs_vocab_scatter()
@@ -171,7 +171,7 @@ class TestVerifyDraftProbsAssert(CustomTestCase):
     """The ``q > 0`` probe in ``_build_verify_draft_probs`` under async asserts."""
 
     def setUp(self):
-        self.worker = object.__new__(EagleDraftWorker)
+        self.worker = object.__new__(EAGLEWorkerV2)
         self.worker.hot_token_id = torch.tensor([1, 3, 4, 9, 15], dtype=torch.int64)
         self.worker.target_vocab_size = 16
         self.worker.draft_probs_need_vocab_scatter = True
