@@ -2,6 +2,7 @@
 
 import importlib
 import inspect
+import json
 import os
 from importlib import metadata
 from importlib.util import find_spec
@@ -16,6 +17,12 @@ CPU_ATTENTION_OVERRIDES = {
     "prefill_attention_backend": "torch_native",
     "decode_attention_backend": "torch_native",
 }
+
+# DeepSeek-V4.1 attention backends that require CUDA GPUs.
+_CUDA_ONLY_DSV4_ATTN_BACKENDS = frozenset(("flashmla_mega", "trtllm"))
+
+# DeepSeek-V4.1 Engram lookup modes that require CUDA in deepseek_v4_hook.
+_CUDA_ONLY_ENGRAM_LOOKUPS = frozenset(("peer_read", "reduce_scatter", "all_to_all"))
 
 
 # SGLang validates the production backend on prefill. Simulator hooks select
@@ -92,6 +99,28 @@ def validate_pd_simulation_mode() -> None:
         )
 
 
+def _neutralize_engram_config(raw):
+    """Replace CUDA-only Engram lookup modes with auto on CPU, preserving placement."""
+    if raw is None:
+        return None
+    was_str = isinstance(raw, str)
+    if was_str:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return raw
+    elif isinstance(raw, dict):
+        parsed = dict(raw)
+    else:
+        return raw
+    if not isinstance(parsed, dict):
+        return raw
+    if parsed.get("lookup") in _CUDA_ONLY_ENGRAM_LOOKUPS:
+        parsed["lookup"] = "auto"
+        return json.dumps(parsed) if was_str else parsed
+    return raw
+
+
 def apply_simulator_server_args(target) -> None:
     """Apply simulator-owned values before constructing the final ServerArgs."""
     mode = _server_option(target, "disaggregation_mode")
@@ -103,6 +132,13 @@ def apply_simulator_server_args(target) -> None:
     )
     if device == "cpu" or is_cpu_engine_enabled():
         overrides.update(CPU_ATTENTION_OVERRIDES)
+        if _server_option(target, "dsv4_attn_backend") in _CUDA_ONLY_DSV4_ATTN_BACKENDS:
+            overrides["dsv4_attn_backend"] = "flashmla"
+        raw_engram = _server_option(target, "engram_config")
+        if raw_engram is not None:
+            neut_engram = _neutralize_engram_config(raw_engram)
+            if neut_engram != raw_engram:
+                overrides["engram_config"] = neut_engram
     if mode == "decode":
         overrides.update(SIMULATOR_DECODE_OVERRIDES)
 

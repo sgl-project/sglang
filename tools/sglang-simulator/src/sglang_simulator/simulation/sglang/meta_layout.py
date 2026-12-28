@@ -67,6 +67,68 @@ def build_meta_model(config, device):
                 qwen4_exp, "allocate_ple_host_table", host_table
             )
 
+    # DeepSeek-V4.1 Engram host tables (placement="cpu") bypass torch meta
+    # allocation via mmap + pre-fault + cudaHostRegister + cuda.current_device.
+    # Mirror the PLE host-table stub above so CPU simulation builds zero-RAM
+    # meta views tagged _simulated_host_storage=True (excluded from HBM sizing).
+    engram_host_table_context = nullcontext()
+    if getattr(config.hf_text_config, "model_type", None) == "deepseek_v41":
+        try:
+            from sglang.srt.layers import engram
+        except ImportError:
+            engram = None
+        if engram is not None and hasattr(engram, "EngramEmbedding"):
+
+            class _MetaEngramHostTable:
+                def __init__(self, replication: str, nbytes: int, group):
+                    self.replication = replication
+                    self.nbytes = nbytes
+                    self.group = group
+                    self.dirty = False
+                    self.fd = None
+                    self.mm = None
+                    self.bytes = torch.empty((nbytes,), dtype=torch.uint8, device="cpu")
+                    self.device_ptr = 0
+
+            def _meta_init_host_table(
+                self, num_embeddings: int, dim: int, layer_id: int, replication: str
+            ):
+                from torch import nn
+
+                from sglang.srt.runtime_context import get_parallel
+
+                per_node = replication == engram.EngramReplication.PER_NODE
+                n = num_embeddings if per_node else self.rows
+                w_bytes = n * self.row_bytes
+                s_bytes = n * (dim // engram.FP8_BLOCK_SIZE)
+                self.host_table = _MetaEngramHostTable(
+                    replication, max(1, w_bytes + s_bytes), get_parallel().tp_group
+                )
+                weight, scale = engram._table_views(
+                    self.host_table.bytes, n, dim, self.mxfp4
+                )
+                self.weight = nn.Parameter(weight, requires_grad=False)
+                self.scale = nn.Parameter(scale, requires_grad=False)
+                self._host_table_ptrs = (0, w_bytes)
+                self._sort_host_reads = False
+
+            engram_host_table_context = patch.object(
+                engram.EngramEmbedding, "_init_host_table", _meta_init_host_table
+            )
+
+    # On CPU simulation, DeepseekV4ForCausalLM._v41_vision_a2a_supported checks
+    # module-cached _is_cuda when MegaMoE is restored for Meta weight sizing.
+    dsv4_vision_context = nullcontext()
+    if device == "cpu" and getattr(config.hf_text_config, "model_type", None) == "deepseek_v41":
+        try:
+            from sglang.srt.models import deepseek_v4
+        except ImportError:
+            deepseek_v4 = None
+        if deepseek_v4 is not None and hasattr(deepseek_v4, "_v41_vision_a2a_supported"):
+            dsv4_vision_context = patch.object(
+                deepseek_v4, "_v41_vision_a2a_supported", lambda: True
+            )
+
     load = LoadConfig(load_format="dummy")
     rope_context = nullcontext()
     device_context = nullcontext()
@@ -116,6 +178,8 @@ def build_meta_model(config, device):
         MetaFactories(),
         rope_context,
         host_table_context,
+        engram_host_table_context,
+        dsv4_vision_context,
         device_context,
         same_node_context,
     ):

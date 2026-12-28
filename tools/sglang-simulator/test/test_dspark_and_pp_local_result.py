@@ -94,3 +94,24 @@ def test_dspark_swa_sizing_scope_and_draft_layer_transfer_scaling(monkeypatch):
     assert get_transfer_size_per_unit(swa_pool, None, idx_swa) == pytest.approx(
         149760 * 40
     )
+
+
+def test_apply_simulator_server_args_dsv41_flashmla_mega_and_engram(monkeypatch):
+    from types import SimpleNamespace
+    from sglang_simulator.compat import apply_simulator_server_args
+
+    monkeypatch.setenv("SGLANG_USE_CPU_ENGINE", "1")
+    args = SimpleNamespace(
+        device="cpu",
+        disaggregation_mode="decode",
+        tp_size=16,
+        ep_size=16,
+        dsv4_attn_backend="flashmla_mega",
+        engram_config='{"placement":"cpu","lookup":"peer_read"}',
+        disable_decode_cuda_graph=False,
+        disable_prefill_cuda_graph=False,
+    )
+    apply_simulator_server_args(args)
+    assert args.dsv4_attn_backend == "flashmla"
+    assert '"placement": "cpu"' in args.engram_config
+    assert '"lookup": "auto"' in args.engram_config
