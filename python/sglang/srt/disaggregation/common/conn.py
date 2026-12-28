@@ -191,6 +191,7 @@ class PrefillServerInfo:
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
     kv_layout: Optional[str] = None
+    resolved_kv_cache_dtype: Optional[str] = None
     watermark_policy: Optional[str] = None
     # The (state type, sub-pool, window tail) entries every prefill rank registers;
     # None when pipeline stages register different ones or ranks do not report them.
@@ -235,6 +236,11 @@ class PrefillServerInfo:
         self.page_size = int(self.page_size) if self.page_size is not None else None
         self.kv_cache_dtype = (
             str(self.kv_cache_dtype) if self.kv_cache_dtype is not None else None
+        )
+        self.resolved_kv_cache_dtype = (
+            str(self.resolved_kv_cache_dtype)
+            if self.resolved_kv_cache_dtype is not None
+            else None
         )
         self.follow_bootstrap_room = bool(self.follow_bootstrap_room)
         self.enable_dsa_cache_layer_split = bool(self.enable_dsa_cache_layer_split)
@@ -394,6 +400,7 @@ class CommonKVManager(BaseKVManager):
     _success_times: Optional[Dict[int, float]] = None
 
     transfer_backend: Optional[str] = None
+    resolved_kv_cache_dtype: Optional[str] = None
     kv_layout: Optional[str] = None
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
@@ -439,6 +446,7 @@ class CommonKVManager(BaseKVManager):
             get_disagg().disaggregation_decode_enable_radix_cache
         )
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
+        self.resolved_kv_cache_dtype = getattr(args, "resolved_kv_cache_dtype", None)
         self.transfer_backend = get_disagg().disaggregation_transfer_backend
         self.supported_versions = cap_versions(
             self.supported_versions,
@@ -2238,6 +2246,19 @@ class CommonKVManager(BaseKVManager):
                 f"Both servers must use the same --kv-cache-dtype value."
             )
 
+        if (
+            info.resolved_kv_cache_dtype is not None
+            and self.resolved_kv_cache_dtype is not None
+            and info.resolved_kv_cache_dtype != self.resolved_kv_cache_dtype
+        ):
+            raise RuntimeError(
+                f"Resolved KV cache dtype mismatch: prefill server resolved "
+                f"kv_cache_dtype={info.kv_cache_dtype} to {info.resolved_kv_cache_dtype}, "
+                f"but decode server resolved kv_cache_dtype={self.kv_cache_dtype_str} to "
+                f"{self.resolved_kv_cache_dtype}. Both servers must use the same KV cache "
+                f"element dtype."
+            )
+
         minimax_state_types = set(getattr(self.kv_args, "state_types", ())) & {
             StateType.MINIMAX_INDEX_K,
             StateType.MINIMAX_DENSE_KV,
@@ -2522,6 +2543,7 @@ class CommonKVManager(BaseKVManager):
             "rank_port": self.rank_port,
             "page_size": self.kv_args.page_size,
             "kv_cache_dtype": self.kv_cache_dtype_str,
+            "resolved_kv_cache_dtype": self.resolved_kv_cache_dtype,
             "transfer_backend": self.transfer_backend,
             "kv_layout": self.kv_layout,
             "dsv41_spec_layout": self.dsv41_spec_layout,
@@ -4306,6 +4328,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.dp_size = None
         self.page_size = None
         self.kv_cache_dtype: Optional[str] = None
+        self.resolved_kv_cache_dtype: Optional[str] = None
         self.transfer_backend: Optional[str] = None
         self.header_vers: Optional[list] = None
         self.transport_vers: Optional[list] = None
@@ -4439,6 +4462,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         rank_port = int(data["rank_port"])
         page_size = int(data["page_size"])
         kv_cache_dtype = data["kv_cache_dtype"]
+        resolved_kv_cache_dtype = data.get("resolved_kv_cache_dtype")
         kv_layout = data.get("kv_layout")
         prefill_http_port = data.get("prefill_http_port")
         dsv41_spec_layout = data.get("dsv41_spec_layout")
@@ -4471,6 +4495,15 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         ):
             return web.Response(
                 text="Speculative KV layout differs across prefill ranks", status=400
+            )
+        if (
+            self.resolved_kv_cache_dtype is not None
+            and resolved_kv_cache_dtype is not None
+            and self.resolved_kv_cache_dtype != resolved_kv_cache_dtype
+        ):
+            return web.Response(
+                text="Resolved KV cache dtype differs across prefill ranks",
+                status=400,
             )
         policy = data.get("decode_allocation_policy", "early")
         if self._registered_count and self.decode_allocation_policy != policy:
@@ -4524,6 +4557,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
 
         if self.kv_cache_dtype is None and kv_cache_dtype is not None:
             self.kv_cache_dtype = kv_cache_dtype
+
+        if self.resolved_kv_cache_dtype is None and resolved_kv_cache_dtype is not None:
+            self.resolved_kv_cache_dtype = resolved_kv_cache_dtype
 
         if self.kv_layout is None and kv_layout is not None:
             self.kv_layout = kv_layout
@@ -4619,6 +4655,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 pp_size=self.pp_size,
                 page_size=self.page_size,
                 kv_cache_dtype=self.kv_cache_dtype,
+                resolved_kv_cache_dtype=self.resolved_kv_cache_dtype,
                 transfer_backend=self.transfer_backend,
                 header_vers=self.header_vers,
                 transport_vers=self.transport_vers,
@@ -4648,6 +4685,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("spec_kv_layout")
             if info.kv_layout is None:
                 payload.pop("kv_layout")
+            if info.resolved_kv_cache_dtype is None:
+                payload.pop("resolved_kv_cache_dtype")
             if info.transfer_backend is None:
                 payload.pop("transfer_backend")
             if info.header_vers is None:

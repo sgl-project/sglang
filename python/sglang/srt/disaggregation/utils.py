@@ -2291,6 +2291,29 @@ def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
     }
 
 
+def get_pd_resolved_kv_cache_dtype(
+    kv_cache_dtype_str: str,
+    token_to_kv_pool,
+    kv_cache_dtype: Optional[torch.dtype] = None,
+) -> Optional[str]:
+    """Resolved KV element dtype when ``--kv-cache-dtype`` is ``auto``.
+
+    Explicit ``kv_cache_dtype_str`` labels are already checked directly in the
+    PD handshake, so this returns ``None`` for them. For ``auto``, it reads the
+    pool's logical dtype (falling back to ``model_runner.kv_cache_dtype``) and
+    returns a single canonical string, or ``None`` if no ``torch.dtype`` can be
+    determined reliably.
+    """
+    if kv_cache_dtype_str != "auto":
+        return None
+    dtype = getattr(token_to_kv_pool, "dtype", None)
+    if not isinstance(dtype, torch.dtype):
+        dtype = kv_cache_dtype
+    if not isinstance(dtype, torch.dtype):
+        return None
+    return str(dtype).removeprefix("torch.")
+
+
 def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:
     """The KV byte layout both PD roles must share, for pools that have more than one."""
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool

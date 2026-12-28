@@ -51,6 +51,8 @@ struct PrefillServerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     transport_vers: Option<Vec<[u16; 2]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_kv_cache_dtype: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     kv_layout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dsv41_spec_layout: Option<serde_json::Value>,
@@ -140,6 +142,7 @@ struct Topology {
     header_vers: Option<Vec<u16>>,
     /// Inclusive `[min, max]` `Transport Ver` under each `header_vers` entry.
     transport_vers: Option<Vec<[u16; 2]>>,
+    resolved_kv_cache_dtype: Option<String>,
     kv_layout: Option<String>,
     dsv41_spec_layout: Option<serde_json::Value>,
     spec_kv_layout: Option<serde_json::Value>,
@@ -240,6 +243,8 @@ struct Route {
     #[serde(default)]
     kv_cache_dtype: Option<String>,
     #[serde(default)]
+    resolved_kv_cache_dtype: Option<String>,
+    #[serde(default)]
     transfer_backend: Option<String>,
     #[serde(default)]
     header_vers: Option<Vec<u16>>,
@@ -286,6 +291,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     let mut wire_mismatch = false;
     let mut layout_mismatch = false;
     let mut spec_mismatch = false;
+    let mut resolved_dtype_mismatch = false;
     let mut watermark_mismatch = false;
     let mut state_wire_mismatch = false;
     let mut aux_item_lens_mismatch = false;
@@ -300,6 +306,9 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         spec_mismatch = topo.spec_kv_layout.is_some()
             && body.spec_kv_layout.is_some()
             && topo.spec_kv_layout != body.spec_kv_layout;
+        resolved_dtype_mismatch = topo.resolved_kv_cache_dtype.is_some()
+            && body.resolved_kv_cache_dtype.is_some()
+            && topo.resolved_kv_cache_dtype != body.resolved_kv_cache_dtype;
         state_wire_mismatch = topo
             .state_wire_by_stage
             .get(&body.pp_rank)
@@ -311,6 +320,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         if wire_mismatch
             || layout_mismatch
             || spec_mismatch
+            || resolved_dtype_mismatch
             || state_wire_mismatch
             || watermark_mismatch
             || aux_item_lens_mismatch
@@ -335,6 +345,9 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         topo.page_size.get_or_insert(body.page_size);
         if topo.kv_cache_dtype.is_none() {
             topo.kv_cache_dtype = body.kv_cache_dtype.clone();
+        }
+        if topo.resolved_kv_cache_dtype.is_none() {
+            topo.resolved_kv_cache_dtype = body.resolved_kv_cache_dtype.clone();
         }
         if topo.kv_layout.is_none() {
             topo.kv_layout = body.kv_layout.clone();
@@ -380,6 +393,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         return json_error(
             StatusCode::BAD_REQUEST,
             "Speculative KV layout differs across prefill ranks",
+        );
+    }
+    if resolved_dtype_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Resolved KV cache dtype differs across prefill ranks",
         );
     }
     if watermark_mismatch {
@@ -455,6 +474,7 @@ async fn route_get(
             pp_size: topo.pp_size.unwrap(),
             page_size: topo.page_size,
             kv_cache_dtype: topo.kv_cache_dtype.clone(),
+            resolved_kv_cache_dtype: topo.resolved_kv_cache_dtype.clone(),
             transfer_backend: topo.transfer_backend.clone(),
             header_vers: topo.header_vers.clone(),
             transport_vers: topo.transport_vers.clone(),
