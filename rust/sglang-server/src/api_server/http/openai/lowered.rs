@@ -344,7 +344,7 @@ async fn lower(
             return None;
         }
         lower_chat_value(
-            serde_json::from_slice(&body).ok()?,
+            &serde_json::from_slice(&body).ok()?,
             &headers,
             &openai.settings,
             &openai.model,
