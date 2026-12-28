@@ -318,10 +318,8 @@ class ModelSlimConfig(QuantizationConfig):
             packed_modules_mapping if packed_modules_mapping is not None else {}
         )
 
-        # LayerNorm submodules that merely match "norm.bias": patching them
-        # with the RMSNorm-with-bias forward would silently drop the
-        # subtract-mean term. Keyed off the hf config (index_k_norm_type)
-        # rather than key suffixes so RMSNorm k_norm biases stay covered.
+        # Patch only keys identified as genuine RMSNorm biases; indexer keys
+        # are resolved from hf_config while known vision LayerNorm keys stay excluded.
         if any(
             self._is_rmsnorm_bias_key(name, hf_config)
             for name in self.quant_description.keys()
