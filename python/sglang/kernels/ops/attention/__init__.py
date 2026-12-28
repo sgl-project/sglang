@@ -652,3 +652,11 @@ register_op(
     spec.CUDA_SM9X_SM10X,
     module="clover_gdn_triton",
 )
+for _fn in ("qsa_mqa_decode_fp8_jit", "qsa_mqa_prefill_relative_fp8_jit"):
+    register_op(
+        f"attention.{_fn}",
+        KernelBackend.JIT,
+        spec.CUDA_SM89_PLUS,
+        module="qsa_mqa",
+    )
+del _fn

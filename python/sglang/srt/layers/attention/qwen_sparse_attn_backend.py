@@ -548,6 +548,33 @@ class QwenSparseAttnBackend(AttentionBackend):
         # (layer_id, k_full, v_full) of the prefill-CP K/V gather prefetch_cp_kv
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
+        if (
+            self.qsa_profile is not None
+            and torch.cuda.is_available()
+            and not is_hip()
+            and not _is_npu
+        ):
+            try:
+                from sglang.kernels.ops.attention.qsa_mqa import (
+                    prewarm_qsa_mqa_jit,
+                )
+                from sglang.srt.mem_cache.qsa_kv_pool import (
+                    resolve_qsa_indexer_dtype,
+                )
+                from sglang.srt.runtime_context import get_model
+
+                scoring_dtype = resolve_qsa_indexer_dtype(
+                    get_model().qsa_indexer_dtype
+                )
+                if (
+                    scoring_dtype == torch.float8_e4m3fn
+                    and self.qsa_profile.n_heads == 4
+                    and self.qsa_profile.head_dim == 128
+                    and prewarm_qsa_mqa_jit()
+                ):
+                    logger.info("Prewarmed JIT QSA FP8 MQA decode/prefill kernels.")
+            except Exception as exc:
+                logger.warning("QSA MQA prewarm skipped: %s", exc)
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
