@@ -118,10 +118,13 @@ def _top_p_pass_kernel(
             other=0.0,
         )
         mass = tl.sum(mass, axis=0)
-        target = 1.0 - tl.load(top_ps_ptr + row)
+        # Discard the prefix with cumulative mass <= 1 - top_p (matching CUDA /
+        # FlashInfer's right=True boundary). Clamp below 1.0 in fp32 so tiny
+        # top_p (where 1 - top_p rounds to 1.0) still keeps the max token(s).
+        target = tl.minimum(1.0 - tl.load(top_ps_ptr + row), 0.99999994)
         # The last candidate is hi; if rounding leaves even it short, keep hi.
         first = tl.minimum(
-            tl.min(tl.where(mass >= target, j, FANOUT), axis=0), FANOUT - 1
+            tl.min(tl.where(mass > target, j, FANOUT), axis=0), FANOUT - 1
         )
         prev_cand = tl.sum(tl.where(j == first - 1, cand, 0), axis=0)
         hi = tl.sum(tl.where(j == first, cand, 0), axis=0)
@@ -308,9 +311,11 @@ def top_k_renorm_probs_triton(
         )
 
     # Match FlashInfer's threshold semantics: sort descending, keep the k highest
-    # probabilities, and retain all ties at the pivot.
+    # probabilities, and retain all ties at the pivot. Non-positive top_k (e.g.
+    # SGLang's -1 sentinel) disables top-k filtering and retains all tokens.
     sorted_probs = torch.sort(probs_fp32, dim=-1, descending=True).values
-    cutoff = (top_ks - 1).clamp_(min=0, max=vocab_size - 1)
+    effective_top_k = torch.where(top_ks <= 0, vocab_size, top_ks)
+    cutoff = (effective_top_k - 1).clamp_(min=0, max=vocab_size - 1)
     pivots = sorted_probs.gather(1, cutoff.unsqueeze(1)).squeeze(1).contiguous()
 
     return _renorm_from_pivots(probs_fp32, pivots)
