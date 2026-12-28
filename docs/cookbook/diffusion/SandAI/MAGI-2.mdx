@@ -131,7 +131,7 @@ Use a single node with one Ulysses rank per device. Set `--num-gpus` and `--ulys
     <tr><td>8 × H200</td><td>fa</td><td>24/40</td><td><code>fp8_experts_sm90</code></td><td>40/40</td></tr>
     <tr><td>8 × MI355X</td><td>aiter</td><td>40/40</td><td><code>fp8_mxfp8attn</code></td><td>40/40</td></tr>
     <tr><td>4 × MI350X</td><td>aiter</td><td>30/40</td><td><code>fp8_mxfp8attn</code></td><td>40/40</td></tr>
-    <tr><td><a href="#launch-examples">8 × Ascend 950</a></td><td>ascend_sparse_attn</td><td>—</td><td><code>--quantization mxfp8</code></td><td>32/40</td></tr>
+    <tr><td><a href="#launch-examples">8 × Ascend 950</a></td><td>ascend_sparse_attn</td><td>—</td><td><code>{"--quantization mxfp8"}</code></td><td>32/40</td></tr>
   </tbody>
 </table>
 
@@ -611,7 +611,22 @@ On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU 
 
 On eight Ascend 950 NPUs, mixed precision kept all 40 DiT blocks resident and used MXFP4 for routed experts in 16 blocks. Streamed MXFP8 kept 32 blocks resident. Check video and audio quality against BF16 before switching profiles.
 
-<Accordion title="Ascend 950 at 100 steps">
+<Accordion title="Ascend 950 at 102 frames (16 and 100 steps)">
+For a four-second clip at 25 fps, set `num_frames` to `102` in the [waterfall request](#ascend-request). MAGI-2 aligns 25 fps clips to `4n + 2` frames. These runs used eight Ascend 950 NPUs at 720p with adaptive Cache-DiT.
+
+| Steps | DiT configuration | Run | Denoising (s) | Pipeline total (s) | Peak reserved (GiB) |
+|---:|---|---|---:|---:|---:|
+| 16 | Resident MXFP8 | Warm | 24.24 | 30.90 | 86.46 |
+| 16 | Streamed MXFP8 | Warm | 42.48 | 49.08 | 76.59 |
+| 16 | Resident MXFP8 + MXFP4 ×16 | Cold | 23.08 | 48.75 | 73.89 |
+| 100 | Resident MXFP8 | Warm | 119.24 | 126.01 | 85.99 |
+| 100 | Resident MXFP8 + MXFP4 ×16 | Warm | 111.79 | 118.58 | 73.90 |
+| 100 | Streamed MXFP8 | Warm | 209.32 | 215.87 | 75.49 |
+
+At 16 steps, keeping MXFP8 resident reduced warm pipeline time from 49.08 s to 30.90 s. The mixed-precision run was the first request after startup and included 21.14 s of text encoding.
+</Accordion>
+
+<Accordion title="Ascend 950 at 250 frames (100 steps)">
 The [250-frame request](#ascend-request) uses a residual difference threshold (RDT) of 0.4 and allows up to two consecutive cached steps. Each row shows one warm run on eight NPUs.
 
 | DiT configuration | RDT | Denoising (s) | Pipeline total (s) | Peak reserved (GiB) |
