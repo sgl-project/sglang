@@ -1,6 +1,5 @@
 #include <c10/util/Unroll.h>
 
-#include <cstdlib>
 #include <cstring>
 
 #include "common.h"
@@ -14,24 +13,10 @@
 
 namespace {
 
-struct AlignedScratch {
-  void* ptr = nullptr;
-  size_t cap = 0;
-  ~AlignedScratch() {
-    std::free(ptr);
-  }
-  template <typename T>
-  T* get(size_t count) {
-    size_t bytes = ((count * sizeof(T) + 63) / 64) * 64;
-    if (bytes > cap) {
-      std::free(ptr);
-      ptr = std::aligned_alloc(64, bytes);
-      TORCH_CHECK(ptr != nullptr, "AlignedScratch allocation failed");
-      cap = bytes;
-    }
-    return reinterpret_cast<T*>(ptr);
-  }
-};
+constexpr int64_t kLargeKThreshold = 4096;
+constexpr int64_t kLargeKBlockK = 2048;
+constexpr int64_t kLargeKCacheNB = 8;
+constexpr int64_t kLargeKCacheMB = 16;
 
 inline void unpack_B(
     at::BFloat16* __restrict__ Btmp,
@@ -412,7 +397,8 @@ void fp8_scaled_mm_kernel_impl(
     int64_t out_strideM,
     int64_t block_size_K,
     int64_t buffer_size_per_thread,
-    const func_t& scale_offset_per_block) {
+    const func_t& scale_offset_per_block,
+    float* __restrict__ c_acc_buffer = nullptr) {
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
   const int64_t MB = div_up(M, BLOCK_M);
@@ -422,15 +408,13 @@ void fp8_scaled_mm_kernel_impl(
   const int64_t packed_K = get_row_size<packed_t>(K);
 
   if constexpr (std::is_same_v<scalar_t, at::BFloat16> && scale_mode == FP8ScaleMode::PerTensor) {
-    constexpr int64_t kMaxSingleK = 4096;
-    if (use_brgemm && K > kMaxSingleK) {
+    if (use_brgemm && K > kLargeKThreshold) {
       // L2-aware K-blocking for large-K BF16 PerTensor prefill (~1 MB Btmp + 512 KB C_acc per core)
-      constexpr int64_t kBlockK = 2048;
-      constexpr int64_t kCacheMB = 16;
+      constexpr int64_t kBlockK = kLargeKBlockK;
+      constexpr int64_t kCacheMB = kLargeKCacheMB;
+      constexpr int64_t CACHE_NB = kLargeKCacheNB;
       AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
         parallel_2d(MB, NB, 1, 4, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-          thread_local AlignedScratch btmp_scratch;
-
           if (mb1 - mb0 <= 1) {
             // Single M-block per thread: no M-reuse of unpacked B, stream K in L1-hot chunks
             if (mb0 < mb1) {
@@ -464,10 +448,9 @@ void fp8_scaled_mm_kernel_impl(
             }
           } else {
             // Large K (e.g. K=14336 down_proj): K-block into L2-resident Btmp (1 MB) + C_acc (512 KB)
-            constexpr int64_t CACHE_NB = 8;
-            thread_local AlignedScratch cacc_scratch;
-            at::BFloat16* Btmp = btmp_scratch.get<at::BFloat16>(CACHE_NB * BLOCK_N * kBlockK);
-            float* C_acc = cacc_scratch.get<float>(kCacheMB * CACHE_NB * BLOCK_M * BLOCK_N);
+            const int tid = get_thread_num();
+            at::BFloat16* Btmp = buffer + tid * (CACHE_NB * BLOCK_N * kBlockK);
+            float* C_acc = c_acc_buffer + tid * (kCacheMB * CACHE_NB * BLOCK_M * BLOCK_N);
 
             for (int64_t nb_base = nb0; nb_base < nb1; nb_base += CACHE_NB) {
               int64_t nb_cnt = std::min(CACHE_NB, nb1 - nb_base);
@@ -620,11 +603,24 @@ at::Tensor fp8_scaled_mm_dispatch(
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_scaled_mm_kernel_impl", [&] {
     cpu::Workspace ws;
-    constexpr int64_t kMaxSingleK = 4096;
-    const bool uses_thread_local_scratch =
-        std::is_same_v<scalar_t, at::BFloat16> && (scale_mode == FP8ScaleMode::PerTensor) && (K > kMaxSingleK);
-    scalar_t* buffer =
-        (use_brgemm && !uses_thread_local_scratch) ? ws.alloc<scalar_t>(num_threads * size_per_thread) : nullptr;
+    constexpr int64_t BLOCK_M = block_size_m();
+    scalar_t* buffer = nullptr;
+    float* c_acc_buffer = nullptr;
+    if (use_brgemm) {
+      if constexpr (std::is_same_v<scalar_t, at::BFloat16> && scale_mode == FP8ScaleMode::PerTensor) {
+        if (K > kLargeKThreshold) {
+          const size_t off_btmp = ws.reserve<scalar_t>(num_threads * kLargeKCacheNB * BLOCK_N * kLargeKBlockK);
+          const size_t off_cacc = ws.reserve<float>(num_threads * kLargeKCacheMB * kLargeKCacheNB * BLOCK_M * BLOCK_N);
+          ws.allocate();
+          buffer = ws.ptr<scalar_t>(off_btmp);
+          c_acc_buffer = ws.ptr<float>(off_cacc);
+        } else {
+          buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
+        }
+      } else {
+        buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
+      }
+    }
     fp8_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn, scale_mode>(
         out.data_ptr<scalar_t>(),
         mat1.data_ptr<scalar_t>(),
@@ -639,7 +635,8 @@ at::Tensor fp8_scaled_mm_dispatch(
         out.stride(0),
         block_size_K,
         size_per_thread,
-        scale_offset_per_block);
+        scale_offset_per_block,
+        c_acc_buffer);
   });
 
   return out;
