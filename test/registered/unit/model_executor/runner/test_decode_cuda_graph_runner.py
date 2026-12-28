@@ -31,6 +31,8 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
@@ -398,6 +400,48 @@ class TestSkipPrefilledInputs(CustomTestCase):
         r._prefilled_inputs = (other.input_ids, other.positions)
         r._copy_replay_inputs(self._batch())
         self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
+
+
+class TestKvCanaryReadFence(CustomTestCase):
+    def _read_end(self, declared, *, canary, marker=True):
+        runner = SimpleNamespace(
+            model_runner=SimpleNamespace(canary_manager=canary),
+            in_graph_metadata_prep_done=object() if marker else None,
+        )
+        backend = SimpleNamespace(shared_read_ends=lambda mode: declared)
+        return DecodeCudaGraphRunner._resolve_shared_read_ends(
+            runner, backend, ForwardMode.DECODE
+        )
+
+    def test_read_end_follows_the_canary_resolve(self):
+        self.assertIs(
+            self._read_end(SharedReadEnds.PRE_REPLAY, canary=None),
+            SharedReadEnds.PRE_REPLAY,
+        )
+        canary = SimpleNamespace(reads_shared_tables_after_forward=False)
+        for declared in (SharedReadEnds.PRE_REPLAY, SharedReadEnds.IN_REPLAY):
+            self.assertIs(
+                self._read_end(declared, canary=canary), SharedReadEnds.IN_REPLAY
+            )
+
+    def test_missing_marker_defers_a_canary_reader_until_replay_ends(self):
+        canary = SimpleNamespace(reads_shared_tables_after_forward=False)
+        for declared in (SharedReadEnds.PRE_REPLAY, SharedReadEnds.IN_REPLAY):
+            self.assertIs(
+                self._read_end(declared, canary=canary, marker=False),
+                SharedReadEnds.POST_REPLAY,
+            )
+
+    def test_a_canary_read_after_the_forward_publishes_no_event(self):
+        canary = SimpleNamespace(reads_shared_tables_after_forward=True)
+        for declared in (
+            SharedReadEnds.PRE_REPLAY,
+            SharedReadEnds.IN_REPLAY,
+            SharedReadEnds.POST_REPLAY,
+        ):
+            self.assertIs(
+                self._read_end(declared, canary=canary), SharedReadEnds.UNKNOWN
+            )
 
 
 class TestInstalledRunnerClass(CustomTestCase):

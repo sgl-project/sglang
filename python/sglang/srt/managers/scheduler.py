@@ -779,15 +779,27 @@ class Scheduler(
         # Init cache and memory pool
         self.init_tree_cache()
         self._prefix_checker = None
-        if (
-            self.is_generation
-            and (c := self.tp_worker.model_runner.canary_manager) is not None
-        ):
+        self._canary_managers = ()
+        if (c := self.tp_worker.model_runner.canary_manager) is not None:
             from sglang.srt.kv_canary.prefix import PrefixChecker
 
-            self._prefix_checker = PrefixChecker(
-                c, (get_parallel().pp_rank, get_parallel().tp_rank)
+            drafts = (
+                self.spec_worker.draft_model_runners()
+                if self.spec_worker is not None
+                else ()
             )
+            self._canary_managers = (
+                c,
+                *(
+                    runner.canary_manager
+                    for runner in drafts
+                    if runner.canary_manager is not None
+                ),
+            )
+            if self.is_generation:
+                self._prefix_checker = PrefixChecker(
+                    c, (get_parallel().pp_rank, get_parallel().tp_rank)
+                )
 
         # Init running status
         self.init_running_status()
@@ -2527,16 +2539,23 @@ class Scheduler(
         self._copy_done_idx = (idx + 1) & 3
         return events[idx]
 
-    def _apply_war_barrier(self):
-        # WAR: keep later schedule_stream writes behind this forward's shared reads.
-        # Clearing matters: a phase that skips the publish then falls back to coarse.
+    def _consume_canary_late_shared_read(self) -> bool:
+        # Consume every flag, including the target's when a later draft
+        # forward published the early read event.
+        late = False
+        for manager in self._canary_managers:
+            late |= manager.consume_late_shared_table_read()
+        return late
+
+    def _apply_war_barrier(self, *, canary_late_read: Optional[bool] = None):
+        # PD decode needs this same decision before it can reclaim window slots.
         if not self._war_barrier_enabled:
             return
+        if canary_late_read is None and self._canary_managers:
+            canary_late_read = self._consume_canary_late_shared_read()
         runner = self.active_worker.last_shared_read_runner
-        ev = runner.shared_read_done_event
+        ev = None if canary_late_read else runner.shared_read_done_event
         runner.shared_read_done_event = None
-        if runner.canary_manager is not None:
-            ev = None
         if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
             self.schedule_stream.wait_event(ev)
         else:

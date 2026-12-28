@@ -642,6 +642,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
 
     def _pd_decode_scheduler(self, backend="cpu_tensor"):
         scheduler = self._new_scheduler()
+        scheduler._canary_managers = ()
         self.enterContext(
             get_context().override_server_args(
                 disable_overlap_schedule=False,

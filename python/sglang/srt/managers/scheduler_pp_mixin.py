@@ -955,6 +955,15 @@ class SchedulerPPMixin:
                     )
                 )
 
+                # Reclamation in this loop can evict SWA mappings before we
+                # retire the older microbatch. Order it after this launch's
+                # sweep. Keep the normal late barrier on all other steps.
+                late_read = (
+                    cur_batch is not None and self._consume_canary_late_shared_read()
+                )
+                if late_read:
+                    self._apply_war_barrier(canary_late_read=True)
+
                 if get_disagg().disaggregation_decode_enable_offload_kvcache:
                     self.decode_offload_manager.check_offload_progress()
 
@@ -1017,8 +1026,8 @@ class SchedulerPPMixin:
                 release_rids = next_release_rids
                 consensus_retract_rids = next_consensus_retract_rids
                 consensus_prealloc_rids = next_consensus_prealloc_rids
-                if cur_batch:
-                    self._pp_apply_war_barrier()
+                if cur_batch and not late_read:
+                    self._apply_war_barrier(canary_late_read=False)
 
                 self.running_batch.batch_is_full = False
 

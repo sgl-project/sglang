@@ -170,7 +170,9 @@ class TestPaddedForward(CustomTestCase):
                 batch.swa_stores = batch.swa_stores[:-1]
                 with self.assertRaisesRegex(ValueError, "Invalid physical write slice"):
                     self._forward(batch)
-        # A rejected batch must leave the manager ready for the next forward.
+                with self.assertRaisesRegex(RuntimeError, "failed closed"):
+                    self._forward(self._prefill(123, 128))
+        self._init_manager()
         res = self._forward(self._prefill(123, 128))
         self.assertEqual(res, [[123]] * 2)
         self.assertEqual(self.log.violation_write_index.item(), 0)
