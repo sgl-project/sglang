@@ -286,7 +286,13 @@ class ModelBatchArgs(BatchRunArgs):
         super().add_cli_args(parser)
         parser.add_argument("--prompt-filename", type=str, default=cls.prompt_filename)
         parser.add_argument("--correctness-test", action="store_true")
-        parser.add_argument("--cut-len", type=int, default=cls.cut_len)
+        parser.add_argument(
+            "--cut-len",
+            type=int,
+            default=cls.cut_len,
+            help="Correctness-test prefix length. Use zero to prefill the full "
+            "prompt in one pass, or leave at least one token for the suffix.",
+        )
         parser.add_argument(
             "--log-decode-step",
             type=int,
@@ -441,9 +447,12 @@ def prepare_inputs_for_correctness_test(bench_args, tokenizer, custom_prompts):
 
     reqs = []
     for i in range(len(prompts)):
-        assert len(input_ids[i]) > bench_args.cut_len
-
-        tmp_input_ids = input_ids[i][: bench_args.cut_len]
+        cut = bench_args.cut_len
+        if not 0 <= cut < len(input_ids[i]):
+            raise ValueError(
+                f"--cut-len must be in [0, {len(input_ids[i])}) for prompt {i}, got {cut}"
+            )
+        tmp_input_ids = input_ids[i][:cut] if cut else input_ids[i]
         req = Req(
             rid=i,
             origin_input_text=prompts[i],
