@@ -181,6 +181,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION` | Clip max new tokens estimation for memory planning | `4096` |
 | `SGLANG_DECODE_PROJECTION_HEADROOM` | Scale the projected decode peak that admits an `ignore_eos` request; values below 1 count as 1 | `1.0` |
 | `SGLANG_DETOKENIZER_MAX_STATES` | Maximum states for detokenizer | `65536` |
+| `SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS` | Token budget of the cache of encoded chat prompt segments that each tokenizer process keeps for models with a Python chat template; one entry holds at most an eighth of it. A full cache takes about 260 MB per tokenizer process with large entries and up to about 1 GB with entries of a couple of tokens; lower it on a host that is short of memory | `8388608` |
 | `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK` | Enable checks for memory imbalance across Tensor Parallel ranks | `true` |
 | `SGLANG_CUSTOM_MEM_POOL` | Allocate the KV cache from a custom memory pool for PD disaggregation, with either the Mooncake or the NIXL transfer backend. Supports `NVLINK` (cuMemCreate fabric memory for MNNVL), `BAREX` and `INTRA_NODE_NVLINK` (Mooncake only). If set to `true`, it defaults to `NVLINK`. `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` is a deprecated alias. | `None` |
 
