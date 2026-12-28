@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.utils import is_gfx1250_supported
+
 _BLOCK_SIZE = 1024
 
 
@@ -78,6 +80,7 @@ def _top_p_pass_kernel(
     BLOCK: tl.constexpr,
     FANOUT: tl.constexpr,
     ONE_KEY: tl.constexpr,
+    CAP_TARGET: tl.constexpr = False,
 ):
     # The pivot is the smallest probability v with mass(probs <= v) >= 1 - top_p,
     # i.e. the ascending sort / cumsum / searchsorted pivot, found without a sort:
@@ -119,6 +122,10 @@ def _top_p_pass_kernel(
         )
         mass = tl.sum(mass, axis=0)
         target = 1.0 - tl.load(top_ps_ptr + row)
+        if CAP_TARGET:
+            # Rounding can leave the row's whole mass below 1 - top_p. The pivot is
+            # then the largest probability, not the empty range above it.
+            target = tl.minimum(target, tl.max(mass, axis=0))
         # The last candidate is hi; if rounding leaves even it short, keep hi.
         first = tl.minimum(
             tl.min(tl.where(mass >= target, j, FANOUT), axis=0), FANOUT - 1
@@ -274,6 +281,8 @@ def top_p_renorm_probs_triton(
             BLOCK=_TOP_P_BLOCK,
             FANOUT=_TOP_P_FANOUT,
             ONE_KEY=_ONE_KEY,
+            # Gated to gfx1250, the only target known to round below 1 - top_p.
+            CAP_TARGET=is_gfx1250_supported(),
             num_warps=4,
         )
     return out
