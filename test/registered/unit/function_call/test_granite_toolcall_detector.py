@@ -100,6 +100,58 @@ class TestGraniteToolCallDetector(CustomTestCase):
             {"city": "Paris", "days": 3, "verbose": True},
         )
 
+    def test_local_ref_parameters_are_parsed_as_declared_types(self):
+        """A local `$ref` parameter must coerce to the referenced type, not stay a JSON string."""
+        tools = [
+            Tool(
+                function=Function(
+                    name="place",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "where": {"$ref": "#/$defs/Point"},
+                            "count": {"$ref": "#/$defs/Count"},
+                            "label": {"type": "string"},
+                            "days": {"type": "integer"},
+                            "missing": {"$ref": "#/$defs/Missing"},
+                        },
+                        "$defs": {
+                            "Point": {
+                                "type": "object",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"},
+                                },
+                            },
+                            "Count": {"type": "integer"},
+                        },
+                    },
+                )
+            )
+        ]
+        text = _call(
+            "place",
+            [
+                ("where", '{"x": 1.5, "y": 2}'),
+                ("count", "7"),
+                ("label", "hello"),
+                ("days", "3"),
+                ("missing", '{"a": 1}'),
+            ],
+        )
+        result = GraniteToolCallDetector().detect_and_parse(text, tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {
+                "where": {"x": 1.5, "y": 2},
+                "count": 7,
+                "label": "hello",
+                "days": 3,
+                "missing": '{"a": 1}',
+            },
+        )
+
     def test_content_is_not_stripped(self):
         # Newline handling belongs to the reasoning parser, not the tool parser.
         text = "\n\nanswer\n" + _call("noargs", [])

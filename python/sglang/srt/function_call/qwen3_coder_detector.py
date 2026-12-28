@@ -14,6 +14,7 @@ from sglang.srt.function_call.utils import (
     convert_string_union_value,
     get_schema_properties,
     infer_type_from_json_schema,
+    resolve_local_ref,
     safe_literal_eval,
 )
 
@@ -92,9 +93,25 @@ class Qwen3CoderDetector(BaseFormatDetector):
         logger.warning(f"Tool '{func_name}' is not defined in the tools list.")
         return {}, {}
 
-    def _get_param_type(self, param_schema: Any) -> str:
+    def _get_param_type(
+        self, param_schema: Any, root_schema: Optional[dict] = None
+    ) -> str:
         """Infer the parser conversion type from a JSON schema parameter."""
-        inferred_type = infer_type_from_json_schema(param_schema)
+        schema = param_schema
+        if isinstance(schema, dict) and isinstance(root_schema, dict):
+            seen = set()
+            while isinstance(ref := schema.get("$ref"), str):
+                if ref in seen:
+                    break
+                seen.add(ref)
+                resolved = resolve_local_ref(ref, root_schema)
+                if not isinstance(resolved, dict):
+                    break
+                schema = {
+                    **resolved,
+                    **{k: v for k, v in schema.items() if k != "$ref"},
+                }
+        inferred_type = infer_type_from_json_schema(schema)
         if inferred_type is None:
             return "string"
         return str(inferred_type).strip().lower()
@@ -120,7 +137,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 )
             return param_value
 
-        param_type = self._get_param_type(param_config[param_name])
+        param_type = self._get_param_type(param_config[param_name], parameters)
         if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
             return convert_string_union_value(
                 value=param_value,
