@@ -98,8 +98,8 @@ def _window(keys: int, ks: torch.Tensor, ke: torch.Tensor) -> torch.Tensor:
 
 
 def _assert_scores_match(got, ref, window):
-    # measured on real GLM-5.3-Flash prefill calls and on random batches:
-    # at most 3 ulp of the largest score apart; the bound is 8x that
+    # the two kernels order the fp32 operations differently, so scores differ by a
+    # few ulp of the call's largest score; the bound is 24 ulp of it
     top = ref[window].abs().max()
     ulp = float(torch.nextafter(top, top.new_tensor(torch.inf)) - top)
     torch.testing.assert_close(got[window], ref[window], rtol=0, atol=24 * ulp)
