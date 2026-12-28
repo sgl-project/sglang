@@ -30,7 +30,7 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
 )
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache
 from sglang.srt.layers.attention.dsa import dsa_backend_hip
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=35, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -218,6 +218,10 @@ def test_decode_plan_leaves_few_rows_to_the_block_h16_path():
     assert _decode_splitk_splits(129, 2048, 64, 256) is None
 
 
+@pytest.mark.skipif(
+    is_gfx1250_supported(),
+    reason="gfx1250 never uses D_CHUNK > 64 and contracts the two tilings differently",
+)
 @pytest.mark.parametrize("active_splits", [2, 4])
 def test_reduce_d_chunk_is_bitwise_identical(active_splits):
     torch.manual_seed(active_splits)

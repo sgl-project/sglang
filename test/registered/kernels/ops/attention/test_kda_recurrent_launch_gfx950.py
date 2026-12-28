@@ -10,8 +10,10 @@ from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd-mi35x")
 
-if not (torch.version.hip and torch.cuda.is_available() and is_gfx95_supported()):
-    pytest.skip("requires AMD gfx95", allow_module_level=True)
+pytestmark = pytest.mark.skipif(
+    not (torch.version.hip and torch.cuda.is_available() and is_gfx95_supported()),
+    reason="requires AMD gfx95",
+)
 
 from sglang.kernels.ops.attention.linear import (  # noqa: E402
     fused_sigmoid_gating_recurrent as recurrent_module,

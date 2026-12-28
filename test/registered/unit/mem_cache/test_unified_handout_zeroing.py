@@ -291,7 +291,8 @@ class TestUnifiedHandoutZeroing(unittest.TestCase):
                     torch.cuda.synchronize()
                 self.assertIsNotNone(out)
                 launches = [
-                    e.name
+                    # ROCm 10.1 reports the kernel descriptor's symbol, "<name>.kd".
+                    e.name.removesuffix(".kd")
                     for e in prof.events()
                     if e.device_type.name == "CUDA"
                     and ("bind" in e.name or "zero_pages" in e.name)

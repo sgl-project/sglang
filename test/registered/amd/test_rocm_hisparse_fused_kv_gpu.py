@@ -1,4 +1,4 @@
-"""Model-free AITER KV-write regression for MI35x, including graph replay."""
+"""Model-free AITER KV-write regression for gfx95 and gfx1250, including graph replay."""
 
 import unittest
 from types import SimpleNamespace
@@ -19,17 +19,20 @@ class TestRocmHiSparseFusedKVKernel(CustomTestCase):
         if not torch.version.hip or not torch.cuda.is_available():
             raise AssertionError("The MI35x regression requires ROCm and an AMD GPU")
         arch = torch.cuda.get_device_properties(0).gcnArchName
-        if not arch.startswith("gfx95"):
-            raise AssertionError("The MI35x regression requires gfx95 hardware")
+        if not arch.startswith(("gfx95", "gfx1250")):
+            raise AssertionError("The regression requires gfx95 or gfx1250 hardware")
 
         from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
         from sglang.srt.models.deepseek_common.attention_forward_methods import (
             forward_mla_rocm,
         )
 
-        if not forward_mla_rocm._use_aiter_gfx95:
+        if not (
+            forward_mla_rocm._use_aiter_gfx95
+            or forward_mla_rocm._use_gfx1250_fused_mla_rope
+        ):
             raise AssertionError(
-                "This gfx95 regression must run with the fused MLA path; "
+                "This regression must run with the fused MLA path; "
                 "set SGLANG_USE_AITER=1 before starting Python"
             )
 
@@ -61,6 +64,8 @@ class TestRocmHiSparseFusedKVKernel(CustomTestCase):
                 is_neox_style=False,
             ),
         )
+        rope = self.attn.rotary_emb  # gfx1250 reads cos and sin as one table
+        rope.cos_sin_cache = torch.cat((rope.cos_cache, rope.sin_cache), dim=-1)
         self.qn = torch.ones((3, 8, 512), dtype=torch.bfloat16, device="cuda")
         self.qr = torch.ones((3, 8, 64), dtype=torch.bfloat16, device="cuda")
         self.kn = (

@@ -96,6 +96,7 @@ class TestQuarkMxfp4AsmNarrowLayer(CustomTestCase):
             mock.patch.object(
                 quark_w4a4_mxfp4, "is_gfx95_supported", return_value=True
             ),
+            mock.patch.object(quark_w4a4_mxfp4, "_dequant_linear_to_bf16", False),
         ):
             scheme.process_weights_after_loading(layer)
 

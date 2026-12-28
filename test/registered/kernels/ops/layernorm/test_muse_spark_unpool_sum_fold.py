@@ -23,11 +23,15 @@ from sglang.srt.rocm_muse_spark.layers import (
     MuseSpark1xRMSNorm,
     MuseSpark1xRMSNormWithInputScale,
 )
+from sglang.srt.utils import is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU kernel")
+needs_split_k = pytest.mark.skipif(
+    is_gfx1250_supported(), reason="gfx1250 does not split K at 65-128 rows"
+)
 
 H, K = 8192, 4096
 
@@ -59,6 +63,7 @@ def _bits(outputs):
     return [t.view(torch.uint8) for t in outputs if t is not None]
 
 
+@needs_split_k
 def test_two_way_split_at_65_to_128_rows():
     assert all(rowmajor_gemm_partials_split(m, H, K) == 2 for m in (65, 96, 128))
     assert rowmajor_gemm_partials_split(64, H, K) == 1
@@ -77,6 +82,7 @@ def test_fold_applies_only_where_the_boundary_runs_triton(monkeypatch):
 
 
 @needs_gpu
+@needs_split_k
 @pytest.mark.parametrize("m", [65, 104, 128])
 def test_partials_match_summed_branch(m):
     torch.manual_seed(m)
@@ -111,6 +117,7 @@ def _unpooler():
 
 
 @needs_gpu
+@needs_split_k
 @pytest.mark.parametrize("m", [65, 104, 128])
 def test_unpool_partials_then_boundary_matches_unpool_then_boundary(m):
     torch.manual_seed(m)

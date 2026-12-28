@@ -58,6 +58,8 @@ def one_count_per_dp_rank(monkeypatch):
     counts are attention TP."""
     import sglang.srt.layers.moe.mega_moe_flydsl as mega
 
+    # MegaMoEV2 is the gfx950 op; gfx1250 builds MegaMoEGfx1250 instead.
+    monkeypatch.setattr(mega, "_is_gfx1250", False)
     monkeypatch.setattr(
         mega, "dp_gather_width", lambda: len(mega.get_dp_global_num_tokens() or [0])
     )

@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention.dflash_draft_swa_verify import (
     draft_swa_verify_fwd,
 )
 from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
+from sglang.srt.utils import is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -116,6 +117,7 @@ def _fused(c, l, window, n_splits=None):
     return o.float()
 
 
+@unittest.skipIf(is_gfx1250_supported(), "the kernel does not serve gfx1250")
 class TestDFlashDraftSwaVerify(CustomTestCase):
     @classmethod
     def setUpClass(cls):

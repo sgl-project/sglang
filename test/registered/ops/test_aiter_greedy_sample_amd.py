@@ -16,7 +16,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.utils.device import is_hip
+from sglang.srt.utils.device import is_gfx1250_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
@@ -266,7 +266,10 @@ class TestAiterGreedyIntegration(unittest.TestCase):
         out_aiter = self._run_sampler(True, logits, sampling_info)
         out_argmax = self._run_sampler(False, logits, sampling_info)
 
-        self.assertEqual(out_aiter.dtype, torch.int32)
+        # The sampler keeps torch.argmax on gfx1250.
+        self.assertEqual(
+            out_aiter.dtype, torch.int64 if is_gfx1250_supported() else torch.int32
+        )
         self.assertEqual(out_argmax.dtype, torch.int64)
 
     def test_various_batch_sizes_through_sampler(self):
