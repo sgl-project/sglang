@@ -157,6 +157,7 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.models.unlimited_ocr_v2_support.chat import ChatDocSplitter
 from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.parser.conversation import generate_chat_conv
+from sglang.srt.parser.deepseek_recipe_renderer import TASKS_AFTER_HEADER
 from sglang.srt.parser.hunyuan_reasoning import (
     normalize_hunyuan_reasoning_effort,
     uses_hunyuan_reasoning_effort,
@@ -1508,9 +1509,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 self._default_chat_template(), "response_format"
             )
         )
-        self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
-            OrderedDict()
-        )
+        # The decoded prompt is None until a request reads it.
+        self._chat_template_cache: OrderedDict[
+            bytes, tuple[tuple[int, ...], Optional[str]]
+        ] = OrderedDict()
         self._tool_call_constraint_cache = ToolCallConstraintCache(
             max_entries=_TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES,
             max_bytes=_TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES,
@@ -2512,8 +2514,8 @@ class OpenAIServingChat(OpenAIServingBase):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
 
-    def _can_reuse_text_only_prompt_ids(
-        self, processed_messages: MessageProcessingResult, is_multimodal: bool
+    def _text_only_prompt_ids_are_reusable(
+        self, is_multimodal: bool, *, has_media: bool
     ) -> bool:
         # Moss-VL invokes its processor for text-only requests, and that processor
         # requires the rendered text rather than pre-tokenized ids.
@@ -2528,12 +2530,48 @@ class OpenAIServingChat(OpenAIServingBase):
             and self.template_manager.chat_template_name is None
             and not self._prompt_text_round_trip_is_lossy
             and not self._tokenizer_auto_adds_specials
+            and not has_media
+        )
+
+    def _can_reuse_text_only_prompt_ids(
+        self, processed_messages: MessageProcessingResult, is_multimodal: bool
+    ) -> bool:
+        has_media = bool(
+            processed_messages.image_data
+            or processed_messages.video_data
+            or processed_messages.audio_data
+            or processed_messages.modalities
+        )
+        return (
+            self._text_only_prompt_ids_are_reusable(is_multimodal, has_media=has_media)
             and isinstance(processed_messages.prompt_ids, list)
             and bool(processed_messages.prompt_ids)
-            and not processed_messages.image_data
-            and not processed_messages.video_data
-            and not processed_messages.audio_data
-            and not processed_messages.modalities
+        )
+
+    def _needs_prompt_text(
+        self,
+        is_multimodal: bool,
+        *,
+        sends_text_only_prompt_as_ids: bool,
+        has_media: bool,
+    ) -> bool:
+        if not is_multimodal:
+            return False
+        # A prompt that goes to the engine as ids has one reader of its text left:
+        # _prompt_ends_with_open_reasoning, for a detector with an optional opener.
+        detector = self._reasoning_detector
+        tokenizer = self.tokenizer_manager.tokenizer
+        if (
+            isinstance(detector, BaseReasoningFormatDetector)
+            and tokenizer is not None
+            and detector.get_optional_think_start_token_id(tokenizer) is not None
+        ):
+            return True
+        return not (
+            sends_text_only_prompt_as_ids
+            and self._text_only_prompt_ids_are_reusable(
+                is_multimodal, has_media=has_media
+            )
         )
 
     def _prepare_reasoning_effort(self, request: ChatCompletionRequest) -> None:
@@ -2608,7 +2646,9 @@ class OpenAIServingChat(OpenAIServingBase):
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
 
         # Process messages and apply chat template
-        processed_messages = self._process_messages(request, is_multimodal)
+        processed_messages = self._process_messages(
+            request, is_multimodal, sends_text_only_prompt_as_ids=True
+        )
         # Build sampling parameters
         sampling_params = request.to_sampling_params(
             stop=processed_messages.stop,
@@ -3240,6 +3280,7 @@ class OpenAIServingChat(OpenAIServingBase):
         *,
         output_constrained: bool = False,
         answer_json_schema: Optional[str] = None,
+        sends_text_only_prompt_as_ids: bool = False,
     ) -> MessageProcessingResult:
         """Process chat messages and apply chat template"""
         self._apply_request_defaults(request)
@@ -3271,7 +3312,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 stop=request.stop or [],
             )
         elif self.template_manager.chat_template_name is None:
-            result = self._apply_jinja_template(request, tools, is_multimodal)
+            result = self._apply_jinja_template(
+                request,
+                tools,
+                is_multimodal,
+                sends_text_only_prompt_as_ids=sends_text_only_prompt_as_ids,
+            )
         else:
             result = self._apply_conversation_template(request, is_multimodal)
 
@@ -3608,6 +3654,8 @@ class OpenAIServingChat(OpenAIServingBase):
         request: ChatCompletionRequest,
         tools: list[dict] | None,
         is_multimodal: bool,
+        *,
+        sends_text_only_prompt_as_ids: bool = False,
     ) -> MessageProcessingResult:
         """Apply Jinja chat template"""
         prompt = ""
@@ -3832,6 +3880,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            needs_prompt_text = self._needs_prompt_text(
+                is_multimodal,
+                sends_text_only_prompt_as_ids=sends_text_only_prompt_as_ids,
+                has_media=bool(image_data or video_data or audio_data or modalities),
+            )
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
@@ -3839,6 +3892,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
                     use_cache=is_multimodal and not uses_image_placeholders,
+                    decode_prompt=needs_prompt_text,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
             except Exception:
@@ -3856,6 +3910,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
                         use_cache=is_multimodal and not uses_image_placeholders,
+                        decode_prompt=needs_prompt_text,
                         add_generation_prompt=add_generation_prompt is not False,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
@@ -3872,7 +3927,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            # Ids that cannot be reused go to the engine as text.
+            if needs_prompt_text or (
+                is_multimodal and not (isinstance(prompt_ids, list) and prompt_ids)
+            ):
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
@@ -3902,6 +3960,7 @@ class OpenAIServingChat(OpenAIServingBase):
         template_kwargs: Dict[str, Any],
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
+        decode_prompt: bool = True,
         add_generation_prompt: bool = True,
     ) -> tuple[List[int], Optional[str]]:
         cache_key = None
@@ -3930,6 +3989,11 @@ class OpenAIServingChat(OpenAIServingBase):
             if cached is not None:
                 self._chat_template_cache.move_to_end(cache_key)
                 prompt_ids, decoded_prompt = cached
+                if decoded_prompt is None and decode_prompt:
+                    decoded_prompt = self.tokenizer_manager.tokenizer.decode(
+                        list(prompt_ids)
+                    )
+                    self._chat_template_cache[cache_key] = (prompt_ids, decoded_prompt)
                 return list(prompt_ids), decoded_prompt
 
         if self._prompt_text_round_trip_is_lossy:
@@ -3971,7 +4035,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
+            if cache_key is not None and decode_prompt
             else None
         )
 
@@ -5426,8 +5490,10 @@ class OpenAIServingChat(OpenAIServingBase):
         request.chat_template_kwargs = chat_template_kwargs
 
     def _thinking_requested(self, request: ChatCompletionRequest) -> bool:
-        return (request.chat_template_kwargs or {}).get(
-            "thinking", envs.SGLANG_DEFAULT_THINKING.get()
+        return bool(
+            (request.chat_template_kwargs or {}).get(
+                "thinking", envs.SGLANG_DEFAULT_THINKING.get()
+            )
         )
 
     def _prompt_ends_with(self, prompt_ids: str | list[int], token: str) -> bool:
@@ -5450,6 +5516,16 @@ class OpenAIServingChat(OpenAIServingBase):
             return False
 
         if self.chat_encoding_spec in ("dsv4", "dsv41"):
+            # Mirrors DeepSeekRecipe.parse_start: a task outside
+            # TASKS_AFTER_HEADER replaces the think header, so the output is
+            # answer-only whatever the resolved thinking setting.
+            return self._thinking_requested(request) and (
+                request.task is None or request.task in TASKS_AFTER_HEADER
+            )
+
+        if self.chat_encoding_spec == "dsv32":
+            # The dsv32 encoder opens the prompt's thinking block from the
+            # same resolved setting (_apply_jinja_template), like dsv4/dsv41.
             return self._thinking_requested(request)
 
         if (

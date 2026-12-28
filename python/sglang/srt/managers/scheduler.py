@@ -106,6 +106,7 @@ from sglang.srt.configs.model_execution import (
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
+from sglang.srt.disaggregation.admit_cap import maybe_create_decode_admit_cap
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
@@ -1395,7 +1396,18 @@ class Scheduler(
     @torch.no_grad()
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
-        self.tp_worker.init_cuda_graphs()
+        # Raw NPUGraphs sharing a pool must capture in replay order.
+        pool_scope = None
+        if (
+            _is_npu
+            and self.draft_worker is not None
+            and self.spec_algorithm.is_dspark()
+        ):
+            pool_scope = self.draft_worker.target_graph_pool_scope()
+        if pool_scope is not None:
+            self.draft_worker.init_cuda_graphs()
+        with pool_scope or nullcontext():
+            self.tp_worker.init_cuda_graphs()
         if model_execution_config(ModelRole.DRAFT) is not None:
             # The target's graphs took memory: every rank, including stages
             # without a draft, refreshes the shared DeepGEMM budget here.
@@ -1406,7 +1418,7 @@ class Scheduler(
             refresh_deep_gemm_layout_memory_budget(
                 self.tp_worker.model_runner, only_if_initialized=True
             )
-        if self.draft_worker is not None:
+        if self.draft_worker is not None and pool_scope is None:
             self.draft_worker.init_cuda_graphs()
 
     def release_all_cuda_graphs(self) -> None:
@@ -1906,6 +1918,7 @@ class Scheduler(
         )
         self.disagg_decode_prealloc_queue = None
         self.disagg_decode_transfer_queue = None
+        self.disagg_decode_admit_cap = None
 
         self.transfer_backend = TransferBackend(
             get_disagg().disaggregation_transfer_backend
@@ -2014,6 +2027,13 @@ class Scheduler(
                 draft_kv_ring=draft_kv_ring,
                 corrector_context=corrector_context,
                 corrector_on_wire=corrector_on_wire,
+            )
+
+            self.disagg_decode_admit_cap = maybe_create_decode_admit_cap(
+                k=get_disagg().disaggregation_decode_admission_cap,
+                max_wait_ms=get_disagg().disaggregation_decode_admission_max_wait_ms,
+                sync_groups=[self.attn_tp_cpu_group, self.attn_cp_cpu_group],
+                log_stats=get_parallel().tp_rank == 0,
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
