@@ -26,8 +26,21 @@
 
 """Upstream-Triton shims for the gfx950 kernels in this package."""
 
+from dataclasses import fields
+from functools import lru_cache
+
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
+
+
+@lru_cache(maxsize=1)
+def max_ilp_options() -> dict:
+    """ROCm 7.2 Triton rejects unknown launch keywords, even scheduling hints."""
+    from triton.backends.amd.compiler import HIPOptions
+
+    if any(field.name == "llvm_fn_attrs" for field in fields(HIPOptions)):
+        return {"llvm_fn_attrs": "amdgpu-sched-strategy=max-ilp"}
+    return {}
 
 
 def compile_ahead(kernel, *args, **kwargs) -> None:
