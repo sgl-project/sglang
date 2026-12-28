@@ -910,7 +910,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         return (
             self.skip_rope
             or positions.ndim == 1
-            or hasattr(self.rotary_emb, "cos_sin_rows")
+            or hasattr(self.rotary_emb, "cos_sin_rows_and_indices")
         )
 
     def _fused_rope_args(
@@ -929,16 +929,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             not positions.is_inference()
             and not _is_in_piecewise_or_breakable_cuda_graph()
         ):
-            key = (positions._version, torch.cuda.is_current_stream_capturing())
+            capturing = positions.is_cuda and torch.cuda.is_current_stream_capturing()
+            key = (id(self.rotary_emb), positions._version, capturing)
             cached = getattr(positions, "_dsa_indexer_rope_rows", None)
             if cached is not None and cached[0] == key:
                 return cached[1], cached[2]
-        rows_and_indices = getattr(self.rotary_emb, "cos_sin_rows_and_indices", None)
-        if rows_and_indices is not None:
-            rows, pos_indices = rows_and_indices(positions)
-        else:
-            rows = self.rotary_emb.cos_sin_rows(positions)
-            pos_indices = torch.arange(positions.shape[-1], device=positions.device)
+        rows, pos_indices = self.rotary_emb.cos_sin_rows_and_indices(positions)
         if key is not None:
             positions._dsa_indexer_rope_rows = (key, rows, pos_indices)
         return rows, pos_indices
