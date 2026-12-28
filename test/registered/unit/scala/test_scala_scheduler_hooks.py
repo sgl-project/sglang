@@ -5,6 +5,7 @@
 
 import unittest
 from array import array
+from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -638,7 +639,6 @@ class TestNoForwardRetirement(CustomTestCase):
             load_inquirer=Mock(),
             metrics_reporter=Mock(),
             dp_attn_adapter=Mock(),
-            request_receiver=SimpleNamespace(wait_for_progress=Mock()),
             _last_stall_publish_ts=float("-inf"),
         )
 
@@ -657,7 +657,8 @@ class TestNoForwardRetirement(CustomTestCase):
             order.mock_calls,
             [call.retire(has_inflight_consumer=False), call.is_fully_idle()],
         )
-        scheduler.request_receiver.wait_for_progress.assert_called_once_with()
+        scheduler.publish_load_snapshot.assert_called_once_with(force=True)
+        self.assertGreater(scheduler._last_stall_publish_ts, float("-inf"))
 
     def test_on_idle_completes_without_a_scala_allocator(self):
         for allocator in _non_scala_allocators():
@@ -666,7 +667,7 @@ class TestNoForwardRetirement(CustomTestCase):
                 Scheduler.on_idle(scheduler)
                 scheduler.is_fully_idle.assert_called_once_with()
                 self.assertGreater(scheduler._last_stall_publish_ts, float("-inf"))
-                scheduler.request_receiver.wait_for_progress.assert_called_once_with()
+                scheduler.publish_load_snapshot.assert_called_once_with(force=True)
                 if isinstance(allocator, MagicMock):
                     allocator.retire_scala_pages.assert_not_called()
 
@@ -1019,22 +1020,52 @@ class TestPrefillAdmissionGate(CustomTestCase):
             self.assertEqual(adder.can_run_list, [req])
 
     def test_batch_is_not_full_while_a_reclaim_is_pending(self):
-        """A retirement boundary, not a finishing request, returns quarantined
-        pages: the next pass must be allowed to try again."""
-        req = object()
-        native = self._adder(scala=False)
-        native.can_run_list.append(object())
-        self.assertTrue(native.batch_is_full_after_no_token(req))
+        """Page retirement allows another pass before a running request finishes."""
 
-        adder = self._adder(scala=True)
+        def scan(adder):
+            running = adder.running_batch
+            running.batch_is_full = False
+            scheduler = SimpleNamespace(
+                token_to_kv_pool_allocator=adder.token_to_kv_pool_allocator,
+                schedule_planner=SimpleNamespace(bounded_lpm_active=False),
+                waiting_queue=[self._req("waiting", 8)],
+                _compatible_prefill_candidate=lambda **kw: True,
+                _has_prefill_slot=lambda **kw: True,
+                enable_hicache_storage=False,
+                enable_lmcache=False,
+                enable_unified_cache_external_linker=False,
+                uocr_runtime=None,
+                chunked_req=None,
+                truncation_align_size=None,
+                prefill_admission_no_token=False,
+            )
+            Scheduler._scan_waiting_queue(
+                scheduler,
+                adder,
+                running,
+                SimpleNamespace(match=lambda req: nullcontext()),
+                waiting_held_rows=0,
+                running_loras=None,
+            )
+            self.assertTrue(scheduler.prefill_admission_no_token)
+            return running.batch_is_full
+
+        native = self._adder(scala=False)
+        native.can_run_list.append(self._req("admitted", 8))
+        native.token_to_kv_pool_allocator.available_size.return_value = 0
+        self.assertTrue(scan(native))
+
+        adder = self._adder(scala=True, verdicts=[False])
         adder.running_batch.is_empty.return_value = False
         adder.memory_budget.reclaim_pending = True
-        self.assertFalse(adder.batch_is_full_after_no_token(req))
+        self.assertFalse(scan(adder))
+        self.assertEqual(adder.memory_budget.calls, [(0, 8)])
 
         adder.memory_budget.reclaim_pending = False
-        self.assertTrue(adder.batch_is_full_after_no_token(req))
+        adder.token_to_kv_pool_allocator.available_size.return_value = 0
+        self.assertTrue(scan(adder))
         adder.running_batch.is_empty.return_value = True
-        self.assertFalse(adder.batch_is_full_after_no_token(req))
+        self.assertFalse(scan(adder))
 
 
 class TestInternalStateScala(CustomTestCase):

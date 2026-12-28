@@ -161,7 +161,6 @@ class _LoopScheduler:
     _arm_prefill_decode_interval = Scheduler._arm_prefill_decode_interval
     process_pending_chunked_abort = Scheduler.process_pending_chunked_abort
     stash_chunked_request = Scheduler.stash_chunked_request
-    get_prefill_adder_class = Scheduler.get_prefill_adder_class
     still_in_batch = Scheduler.still_in_batch
     _on_step_launch = Scheduler._on_step_launch
     _on_step_processed = Scheduler._on_step_processed

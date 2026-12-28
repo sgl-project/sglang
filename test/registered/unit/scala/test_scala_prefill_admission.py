@@ -74,7 +74,6 @@ class _AdmissionHarness:
     _build_prefill_batch = Scheduler._build_prefill_batch
     _mix_prefill_with_running = Scheduler._mix_prefill_with_running
     _maybe_log_schedule_decision = Scheduler._maybe_log_schedule_decision
-    get_prefill_adder_class = Scheduler.get_prefill_adder_class
     get_max_running_requests = Scheduler.get_max_running_requests
     process_pending_chunked_abort = Scheduler.process_pending_chunked_abort
     chunked_req = Scheduler.chunked_req
