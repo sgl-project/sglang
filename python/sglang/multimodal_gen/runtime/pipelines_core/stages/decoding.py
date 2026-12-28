@@ -283,6 +283,69 @@ class DecodingStage(PipelineStage):
             on_frames(image)
         return image
 
+    @staticmethod
+    def _effective_cuda_free_bytes(device: torch.device) -> int | None:
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(device)
+        except Exception:
+            return None
+        cap_gib = diffusion_envs.SGLANG_DIFFUSION_TEST_CAP_DEVICE_MEMORY_GIB
+        if cap_gib is not None:
+            reserved = torch.cuda.memory_reserved(device)
+            cap_free = max(0, int(cap_gib * (1024**3)) - reserved)
+            return min(free_bytes, cap_free)
+        return free_bytes
+
+    @classmethod
+    def _maybe_reclaim_cuda_cache_before_decode(
+        cls,
+        device: torch.device,
+        *,
+        tight_free_bytes: int = 16 * (1024**3),
+        min_reclaimable_bytes: int = 1024**3,
+    ) -> int | None:
+        """Release cached denoising segments before VAE decode when VRAM is tight."""
+        effective_free = cls._effective_cuda_free_bytes(device)
+        if effective_free is None:
+            return None
+        reclaimable = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
+            device
+        )
+        if effective_free < tight_free_bytes and reclaimable >= min_reclaimable_bytes:
+            torch.cuda.empty_cache()
+            effective_free = cls._effective_cuda_free_bytes(device)
+        return effective_free
+
+    def _should_auto_enable_tiling_for_decode(
+        self,
+        latents: torch.Tensor,
+        vae_dtype: torch.dtype,
+        effective_free_bytes: int,
+    ) -> bool:
+        """Enable temporary VAE tiling only as a tight-VRAM safety valve."""
+        if (
+            latents.ndim != 5
+            or getattr(self.vae, "use_tiling", False)
+            or not hasattr(self.vae, "enable_tiling")
+            or not hasattr(self.vae, "disable_tiling")
+        ):
+            return False
+        spatial_scale = getattr(self.vae, "spatial_compression_ratio", 8)
+        frame_pixels = (
+            int(latents.shape[-2])
+            * spatial_scale
+            * int(latents.shape[-1])
+            * spatial_scale
+        )
+        # Untiled 720p (~921k px) FP32 video VAE decode requires ~9 GiB of
+        # peak activations + causal cache; only auto-tile when free VRAM is
+        # genuinely below the estimated working set so normal runs stay bit-exact.
+        if frame_pixels < 512 * 512:
+            return False
+        dtype_scale = 2.0 if vae_dtype == torch.float32 else 1.0
+        estimated_working_bytes = int(frame_pixels * 5.0 * 1024 * dtype_scale)
+        return effective_free_bytes < estimated_working_bytes
+
     @torch.no_grad()
     def decode_raw(
         self,
@@ -304,61 +367,85 @@ class DecodingStage(PipelineStage):
         latents = server_args.pipeline_config.preprocess_decoding(
             latents, server_args, vae=self.vae
         )
+        temp_tiling_prev = None
         if latents.device.type == "mps":
             torch.mps.synchronize()
             torch.mps.empty_cache()
+        elif latents.device.type == "cuda" and latents.ndim == 5:
+            # Only video VAEs (5D latents) allocate multi-GiB decode working
+            # sets; skipping 4D image decodes avoids cudaFree latency spikes on
+            # 24-32 GiB GPUs where free VRAM is routinely below 16 GiB.
+            effective_free_bytes = self._maybe_reclaim_cuda_cache_before_decode(
+                latents.device
+            )
+            if (
+                not server_args.pipeline_config.vae_tiling
+                and effective_free_bytes is not None
+                and self._should_auto_enable_tiling_for_decode(
+                    latents, vae_dtype, effective_free_bytes
+                )
+            ):
+                temp_tiling_prev = getattr(self.vae, "use_tiling", False)
+                self.vae.enable_tiling()
 
         # Decode latents
-        with autocast_context(vae_dtype, server_args.disable_autocast):
-            # not every VAE supports toggling tiling at runtime; say so instead
-            # of dropping the request, since the OOM advice below points here
-            if server_args.pipeline_config.vae_tiling:
-                try:
+        try:
+            with autocast_context(vae_dtype, server_args.disable_autocast):
+                # not every VAE supports toggling tiling at runtime; say so instead
+                # of dropping the request, since the OOM advice below points here
+                if server_args.pipeline_config.vae_tiling:
+                    try:
+                        self.vae.enable_tiling()
+                    except AttributeError:
+                        logger.warning(
+                            "--vae-tiling has no effect: %s does not support "
+                            "enabling tiling at runtime. Whether it tiles is fixed "
+                            "by its VAE config.",
+                            type(self.vae).__name__,
+                        )
+                should_cast_vae = not vae_autocast_enabled
+                if not vae_autocast_enabled:
+                    latents = latents.to(vae_dtype)
+                decode_kwargs = {}
+                streams_frames = getattr(self.vae, "supports_decode_on_frames", False)
+                if on_frames is not None and streams_frames:
+                    decode_kwargs["on_frames"] = on_frames
+                with temporary_module_dtype(
+                    self.vae, vae_dtype, enabled=should_cast_vae
+                ) as vae:
+                    try:
+                        decode_output = self._get_vae_decode_fn(vae, server_args)(
+                            latents, **decode_kwargs
+                        )
+                    except Exception as error:
+                        if "out of memory" in str(error).lower():
+                            # decode runs after denoising, so the DiT and encoders
+                            # are idle but may still hold VRAM; freeing them is the
+                            # lever here. --vae-cpu-offload is not: it moves VAE
+                            # weights, not the activations that overflow.
+                            if not server_args.pipeline_config.vae_tiling:
+                                logger.warning(
+                                    "OOM detected during VAE decoding. Enable "
+                                    "--vae-tiling to bound the decode working set, "
+                                    "and free the components that finished earlier "
+                                    "with --cpu-offload-components dit,text_encoder."
+                                )
+                            else:
+                                logger.warning(
+                                    "OOM detected during VAE decoding with tiling enabled. "
+                                    "Free the components that finished earlier with "
+                                    "--cpu-offload-components dit,text_encoder, then "
+                                    "lower the tile size in the model's VAE config, "
+                                    "then reduce resolution or frame count."
+                                )
+                        raise
+                    image = _ensure_tensor_decode_output(decode_output)
+        finally:
+            if temp_tiling_prev is not None:
+                if temp_tiling_prev:
                     self.vae.enable_tiling()
-                except AttributeError:
-                    logger.warning(
-                        "--vae-tiling has no effect: %s does not support "
-                        "enabling tiling at runtime. Whether it tiles is fixed "
-                        "by its VAE config.",
-                        type(self.vae).__name__,
-                    )
-            should_cast_vae = not vae_autocast_enabled
-            if not vae_autocast_enabled:
-                latents = latents.to(vae_dtype)
-            decode_kwargs = {}
-            streams_frames = getattr(self.vae, "supports_decode_on_frames", False)
-            if on_frames is not None and streams_frames:
-                decode_kwargs["on_frames"] = on_frames
-            with temporary_module_dtype(
-                self.vae, vae_dtype, enabled=should_cast_vae
-            ) as vae:
-                try:
-                    decode_output = self._get_vae_decode_fn(vae, server_args)(
-                        latents, **decode_kwargs
-                    )
-                except Exception as error:
-                    if "out of memory" in str(error).lower():
-                        # decode runs after denoising, so the DiT and encoders
-                        # are idle but may still hold VRAM; freeing them is the
-                        # lever here. --vae-cpu-offload is not: it moves VAE
-                        # weights, not the activations that overflow.
-                        if not server_args.pipeline_config.vae_tiling:
-                            logger.warning(
-                                "OOM detected during VAE decoding. Enable "
-                                "--vae-tiling to bound the decode working set, "
-                                "and free the components that finished earlier "
-                                "with --cpu-offload-components dit,text_encoder."
-                            )
-                        else:
-                            logger.warning(
-                                "OOM detected during VAE decoding with tiling enabled. "
-                                "Free the components that finished earlier with "
-                                "--cpu-offload-components dit,text_encoder, then "
-                                "lower the tile size in the model's VAE config, "
-                                "then reduce resolution or frame count."
-                            )
-                    raise
-                image = _ensure_tensor_decode_output(decode_output)
+                else:
+                    self.vae.disable_tiling()
 
         if (
             on_frames is not None

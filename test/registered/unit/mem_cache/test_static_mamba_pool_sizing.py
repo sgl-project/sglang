@@ -106,8 +106,8 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload import (
             config as sparse_config,
         )
-        from sglang.srt.mem_cache import kv_cache_configurator as kcc
-        from sglang.srt.model_executor import pool_configurator as pc
+        from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
+        from sglang.srt.mem_cache.kv_cache_configurator import pool_sizing as pc
         from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
             SpecAuxHiddenStateConfig,
         )
@@ -132,13 +132,14 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         )
         draft = (
             SimpleNamespace(
+                attention_arch=kcc.AttentionArch.MLA,
                 hf_config={
                     "architectures": ["DFlashDraftModel"],
                     "num_hidden_layers": 1,
                     "dflash_config": {"attention_mode": "mla"},
                     "layer_types": ["sliding_attention"],
                     "sliding_window": 12,
-                }
+                },
             )
             if draft_ring
             else None
