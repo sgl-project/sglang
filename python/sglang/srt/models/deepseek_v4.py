@@ -3229,6 +3229,20 @@ class MQALayer(MqaAttentionBase):
             else projected
         )
 
+    def _npu_mxfp8_wo_a(self, out_fp8, o_scale):
+        return npu_matmul_ops.transpose_quant_batchmatmul(
+            out_fp8,
+            self.wo_a.weight,
+            dtype=torch.bfloat16,
+            bias=None,
+            group_sizes=(0, 0, 32),
+            x1_scale=o_scale.view(torch.float8_e8m0fnu),
+            x2_scale=self.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
+            perm_x1=(1, 0, 2),
+            perm_x2=(0, 1, 2),
+            perm_y=(1, 0, 2),
+        )
+
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
         if self.use_npu_arch35_mxfp8_wo_a and isinstance(o, tuple):
             # Fused FlashMLA prefill already applied inverse RoPE and emitted
@@ -3238,20 +3252,8 @@ class MQALayer(MqaAttentionBase):
                 out_sf.contiguous()
                 .view(torch.uint8)
                 .view(out_fp8.shape[0], self.n_local_groups, -1, 2)
-                .view(torch.float8_e8m0fnu)
             )
-            return npu_matmul_ops.transpose_quant_batchmatmul(
-                out_fp8,
-                self.wo_a.weight,
-                dtype=torch.bfloat16,
-                bias=None,
-                group_sizes=(0, 0, 32),
-                x1_scale=o_scale,
-                x2_scale=self.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
-                perm_x1=(1, 0, 2),
-                perm_x2=(0, 1, 2),
-                perm_y=(1, 0, 2),
-            )
+            return self._npu_mxfp8_wo_a(out_fp8, o_scale)
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
             G = self.n_local_groups
@@ -3340,18 +3342,7 @@ class MQALayer(MqaAttentionBase):
                 o, o_scale = npu_quant_ops.dynamic_mx_quant(
                     o, dst_type=torch.float8_e4m3fn
                 )
-                o = npu_matmul_ops.transpose_quant_batchmatmul(
-                    o,
-                    self.wo_a.weight,
-                    dtype=torch.bfloat16,
-                    bias=None,
-                    group_sizes=(0, 0, 32),
-                    x1_scale=o_scale.view(torch.float8_e8m0fnu),
-                    x2_scale=self.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
-                    perm_x1=(1, 0, 2),
-                    perm_x2=(0, 1, 2),
-                    perm_y=(1, 0, 2),
-                )
+                o = self._npu_mxfp8_wo_a(o, o_scale)
             elif self.wo_a_fp8 and _wo_a_fp8_mxscale is not None:
                 # ROCm gfx950/gfx1250: same fp8 absorb GEMM as the DeepGEMM path below,
                 # but through aiter's e8m0 block-scale batched GEMM. The

@@ -34,7 +34,7 @@ This document provides a list of commonly used environment variables and aims to
     </tr>
     <tr>
       <td><code>SGLANG_NPU_DSV41_FLASHMLA_PREFILL</code></td>
-      <td>Enables FlashMLA sparse prefill with TileLang paged KV dequantization (<code>load_paged_kv_cache</code>) for DeepSeek-V4.1 on Ascend 950 (arch35) using the existing 544B SWA and 320B compressed KV pools.</td>
+      <td>Enables FlashMLA sparse prefill with TileLang paged KV dequantization (<code>load_paged_kv_cache</code>) for DeepSeek-V4.1 on Ascend 950 (arch35) using the existing 544B SWA and 320B compressed KV pools. When the top-k list has fewer entries than the compressed prefix, prefill gathers only distinct selected slots. This option disables breakable V4.1 prefill graph capture.</td>
       <td><code>false</code></td>
     </tr>
     <tr>

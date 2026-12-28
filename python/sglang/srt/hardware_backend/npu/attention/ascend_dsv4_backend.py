@@ -5,10 +5,10 @@ import logging
 import math
 from contextlib import contextmanager
 from copy import copy
-from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
+import msgspec
 import torch
 import torch.nn.functional as F
 import torch_npu
@@ -37,6 +37,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
 from sglang.srt.hardware_backend.npu.dsv4.decoder_replay import build_tail, tail_lengths
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import uses_full_bf16
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
+from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla import compact_kv_plan
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowController,
     NPUWindowLayout,
@@ -1360,8 +1361,7 @@ class C4IndexerAscendBackendMixin:
         return local if local is not None else forward_batch.positions
 
 
-@dataclass(frozen=True)
-class _FusedFlashMLAPrefillConfig:
+class _FusedFlashMLAPrefillConfig(msgspec.Struct, frozen=True):
     positions: torch.Tensor
     cos_sin: torch.Tensor
     n_wv_group: int
@@ -2763,6 +2763,45 @@ class LowRatioCompressAscendBackendMixin:
         fm._dsv41_swa_plan_entry = (layout, t, plan)
         return plan
 
+    def _dsv41_prefill_compressed_kv(self, fm, forward_batch, ratio, cache, topk, t):
+        """Return gather segments and indices relative to the compressed section."""
+        entry = getattr(fm, "_dsv41_selected_kv", None)
+        if entry is not None and entry[0] is topk and entry[1] == (ratio, t):
+            return entry[2]
+
+        indices = topk[:t]
+        lengths = getattr(fm, f"dsv41_cmp_topk_length_c{ratio}")[:t].reshape(t, 1)
+        seq_lens = self._dsv41_cpu_int_list(forward_batch.seq_lens_cpu)
+        page_size = cache.shape[1]
+        table = getattr(fm, f"c{ratio}_page_table")
+        capacity = table.shape[1] * page_size
+        kv_lens = [min(length // ratio, capacity) for length in seq_lens]
+        # Sort only when even disjoint top-k lists read fewer rows than a full gather.
+        if indices.numel() < sum(kv_lens):
+            plan = compact_kv_plan(
+                topk=indices,
+                lengths=lengths,
+                page_table=table,
+                query_lens=self._dsv41_prefill_query_lens_cpu(
+                    fm, forward_batch, len(seq_lens), seq_lens
+                ),
+                kv_lens=kv_lens,
+                page_size=page_size,
+                num_pages=cache.shape[0],
+            )
+        else:
+            size, segments, base = self._dsv41_prefill_cmp_plan(
+                fm, forward_batch, ratio, cache, t, seq_lens, kv_lens
+            )
+            cols = torch.arange(
+                indices.shape[-1], dtype=torch.int32, device=indices.device
+            )
+            valid = (indices >= 0) & (cols < lengths)
+            relative = indices if base is None else indices + base
+            plan = size, segments, torch.where(valid, relative, -1)
+        fm._dsv41_selected_kv = (topk, (ratio, t), plan)
+        return plan
+
     def _dsv41_prefill_cmp_plan(
         self,
         fm,
@@ -2770,6 +2809,8 @@ class LowRatioCompressAscendBackendMixin:
         compress_ratio: int,
         cmp_cache: torch.Tensor,
         t: int,
+        seq_lens_cpu: list[int],
+        cmp_lens: list[int],
     ) -> tuple[int, torch.Tensor, Optional[torch.Tensor]]:
         """Build (cmp_size, cmp_segments, per_row_cmp_base) once per (fm, ratio)."""
         cmp_plans = getattr(fm, "_dsv41_cmp_plans", None)
@@ -2784,13 +2825,7 @@ class LowRatioCompressAscendBackendMixin:
         device = cmp_cache.device
         cmp_page = int(cmp_cache.shape[1])
         cmp_bt = getattr(fm, f"c{compress_ratio}_page_table")
-        seq_lens_cpu = self._dsv41_cpu_int_list(forward_batch.seq_lens_cpu)
         bs = len(seq_lens_cpu)
-        max_tokens_per_req = int(cmp_bt.shape[1]) * cmp_page
-        cmp_lens = [
-            min(seq_len // compress_ratio, max_tokens_per_req)
-            for seq_len in seq_lens_cpu
-        ]
         cmp_size = sum(cmp_lens)
         if cmp_size == 0:
             plan = (0, torch.empty((0, 4), dtype=torch.int32, device=device), None)
@@ -2894,12 +2929,6 @@ class LowRatioCompressAscendBackendMixin:
         fused_flashmla_cfg: Optional[_FusedFlashMLAPrefillConfig] = None,
     ):
         """A5 FlashMLA prefill over upstream 544B/320B (or 528B/288B) paged KV pools."""
-        from sgl_kernel_npu.operators.attention import (
-            flash_mla_sparse_prefill,
-            fused_flash_mla_prefill,
-        )
-        from sgl_kernel_npu.operators.mem_cache import load_paged_kv_cache
-
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
         query_tokens = self._dsv41_query_row_count(forward_batch)
@@ -2915,7 +2944,7 @@ class LowRatioCompressAscendBackendMixin:
         cmp_size = 0
         topk = None
         cmp_segments = None
-        cmp_row_base = None
+        cmp_relative = None
         cmp_source_meta = None
         cmp_cache = None
         if compress_ratio > 0:
@@ -2929,8 +2958,8 @@ class LowRatioCompressAscendBackendMixin:
             cmp_cache = pool.get_compress_buffer(layer.layer_id, False).view(
                 torch.uint8
             )
-            cmp_size, cmp_segments, cmp_row_base = self._dsv41_prefill_cmp_plan(
-                fm, forward_batch, compress_ratio, cmp_cache, t
+            cmp_size, cmp_segments, cmp_relative = self._dsv41_prefill_compressed_kv(
+                fm, forward_batch, compress_ratio, cmp_cache, topk, t
             )
             item = pool.layer_mapping[layer.layer_id]
             cmp_source_meta = (
@@ -2944,22 +2973,25 @@ class LowRatioCompressAscendBackendMixin:
             win_size + cmp_size, head_dim, attention_q.device
         )
         if win_size:
-            load_paged_kv_cache(
+            npu_cache_ops.load_paged_kv_cache(
                 win_cache,
                 win_segments,
                 win_size,
                 out=kv[:win_size].view(win_size, head_dim),
             )
         loaded_src = cache.get("kv_loaded_source")
-        loaded_key = (id(fm), kv.data_ptr(), cmp_source_meta)
-        if cmp_size and loaded_src != loaded_key:
-            load_paged_kv_cache(
+        if cmp_size and (
+            loaded_src is None
+            or loaded_src[0] is not cmp_segments
+            or loaded_src[1] != cmp_source_meta
+        ):
+            npu_cache_ops.load_paged_kv_cache(
                 cmp_cache,
                 cmp_segments,
                 cmp_size,
                 out=kv[win_size:].view(cmp_size, head_dim),
             )
-            cache["kv_loaded_source"] = loaded_key
+            cache["kv_loaded_source"] = (cmp_segments, cmp_source_meta)
 
         idx_meta = (int(compress_ratio), win_size, cmp_size, t)
         cached_idx = getattr(fm, "_dsv41_kv_index_entry", None)
@@ -2971,21 +3003,7 @@ class LowRatioCompressAscendBackendMixin:
             kv_index = cached_idx[2]
         else:
             if cmp_size:
-                topk_t = topk[:t]
-                k_width = int(topk_t.shape[-1])
-                cmp_lens = getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}")[
-                    :t
-                ].reshape(t, 1)
-                col_key = ("col_arange", k_width, str(attention_q.device))
-                cols = cache.get(col_key)
-                if cols is None:
-                    cols = torch.arange(
-                        k_width, dtype=torch.int32, device=attention_q.device
-                    ).unsqueeze(0)
-                    cache[col_key] = cols
-                valid = (topk_t >= 0) & (cols < cmp_lens)
-                offset = win_size if cmp_row_base is None else (cmp_row_base + win_size)
-                cmp_index = torch.where(valid, topk_t + offset, -1)
+                cmp_index = torch.where(cmp_relative >= 0, cmp_relative + win_size, -1)
                 kv_index_2d = torch.cat((win_index, cmp_index), dim=-1)
             else:
                 kv_index_2d = win_index
@@ -3017,7 +3035,7 @@ class LowRatioCompressAscendBackendMixin:
                 live_rows = self._dsv41_live_rows_for(fm, forward_batch, t)
                 if live_rows is not None:
                     dead_rows = ~live_rows.reshape(-1)
-            out_fp8, out_sf = fused_flash_mla_prefill(
+            out_fp8, out_sf = npu_attention_ops.fused_flash_mla_prefill(
                 attention_q,
                 kv,
                 kv_index,
@@ -3041,7 +3059,7 @@ class LowRatioCompressAscendBackendMixin:
                 )
             return out_fp8, out_sf
 
-        attn_out = flash_mla_sparse_prefill(
+        attn_out = npu_attention_ops.flash_mla_sparse_prefill(
             attention_q,
             kv,
             kv_index,
@@ -4068,6 +4086,9 @@ class DeepseekV4AscendAttnBackend(
         The caller has already rejected non-arch35 devices; this method owns
         the remaining topology and candidate-spec constraints.
         """
+        # Compact FlashMLA gathers have data-dependent segment counts.
+        if self.use_dsv41_flashmla_prefill:
+            return False
         if (
             self.enable_encoder_swa_bounded_replay
             or self.enable_decoder_swa_bounded_replay

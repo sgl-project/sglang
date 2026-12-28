@@ -183,6 +183,32 @@ class TestNpuDsv41FlashMLAPrefill(CustomTestCase):
         self.assertEqual(int(win_idx2[40, 0]), 150 + (250 - 113))
         self.assertEqual(int(segs2.shape[0]), 2 + 3)
 
+    def test_compact_gather_shared_pages_and_holes(self):
+        be = _make_stub_backend()
+        fm = types.SimpleNamespace(
+            c2_page_table=torch.tensor([[3, 4, 5], [3, 1, 2]], dtype=torch.int32),
+            actual_seq_lengths_q_pa_cpu=[0, 1, 3],
+            dsv41_cmp_topk_length_c2=torch.tensor([4, 3, 0]),
+        )
+        fb = types.SimpleNamespace(seq_lens_cpu=[24, 24])
+        cache = torch.empty((6, 4, 1, 320), dtype=torch.uint8)
+        topk = torch.tensor(
+            [[3, 4, 4, -1], [3, 6, 12, 1], [1, 2, 3, 4]], dtype=torch.int32
+        )
+        plan = be._dsv41_prefill_compressed_kv(fm, fb, 2, cache, topk, 3)
+        size, segments, ids = plan
+        self.assertEqual(size, 3)
+        self.assertEqual(segments.tolist(), [[1, 2, 3, 0], [3, 3, 4, 1], [4, 0, 1, 2]])
+        self.assertEqual(ids.tolist(), [[1, 2, 2, -1], [1, 0, -1, -1], [-1] * 4])
+        self.assertIs(be._dsv41_prefill_compressed_kv(fm, fb, 2, cache, topk, 3), plan)
+        empty = torch.full_like(topk, -1)
+        size, segments, ids = be._dsv41_prefill_compressed_kv(
+            fm, fb, 2, cache, empty, 3
+        )
+        self.assertEqual(size, 0)
+        self.assertEqual(segments.shape, (0, 4))
+        self.assertTrue(torch.equal(ids, empty))
+
     def test_prefill_cmp_plan_bs1_and_bs2(self):
         be = _make_stub_backend()
         page = 128
@@ -195,10 +221,15 @@ class TestNpuDsv41FlashMLAPrefill(CustomTestCase):
             seq_lens_cpu=[300, 400],  # cmp_lens = [150, 200]
             extend_seq_lens_cpu=[32, 48],
         )
-        cmp_size, segs, row_base = be._dsv41_prefill_cmp_plan(fm, fb, 2, cmp_cache, 80)
+        topk = torch.arange(8, dtype=torch.int32).expand(80, -1)
+        fm.dsv41_cmp_topk_length_c2 = torch.full((80,), 7, dtype=torch.int32)
+        cmp_size, segs, ids = be._dsv41_prefill_compressed_kv(
+            fm, fb, 2, cmp_cache, topk, 80
+        )
         self.assertEqual(cmp_size, 350)
-        self.assertEqual(int(row_base[0, 0]), 0)
-        self.assertEqual(int(row_base[32, 0]), 150)
+        self.assertEqual(int(ids[0, 0]), 0)
+        self.assertEqual(int(ids[32, 0]), 150)
+        self.assertEqual(int(ids[32, 7]), -1)
         expected_segs = torch.tensor(
             [[2, 0, 128, 0], [9, 0, 22, 128], [5, 0, 128, 150], [6, 0, 72, 278]],
             dtype=torch.int32,
