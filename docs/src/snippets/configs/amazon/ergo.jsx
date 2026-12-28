@@ -288,7 +288,7 @@ sgl-eval run gsm8k \\
             flags: ["--moe-a2a-backend deepep_v2"],
             envOverrides: [
               {
-                when: { hw: ["b300"], quant: ["mxfp8"], strategy: ["low-latency"] },
+                when: { hw: ["b300"], quant: ["mxfp4", "mxfp8"], strategy: ["low-latency"] },
                 env: ["SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK=2048", "EP_DISABLE_GIN=1"],
               },
               {
@@ -539,6 +539,7 @@ sgl-eval run gsm8k \\
 
     const mnnvl = (extra = []) => ["NCCL_MNNVL_ENABLE=1", ...extra];
     const cap = (n) => `SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK=${n}`;
+    const singleDomainWarn = "Use one NVLink domain. For hybrid mode across domains, remove EP_DISABLE_GIN=1 and configure RDMA.";
     const megaWarn = "MegaMoE requires the full-stack image (lmsysorg/sglang:ergo) until the Python backend lands.";
 
     const vrLowLatencyEnv = mnnvl();
@@ -647,7 +648,8 @@ sgl-eval run gsm8k \\
         match: { hw: "b300", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: [cap(2048)],
+        warn: singleDomainWarn,
+        env: [cap(2048), "EP_DISABLE_GIN=1"],
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
@@ -669,7 +671,7 @@ sgl-eval run gsm8k \\
         match: { hw: "b300", quant: "mxfp8", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        warn: "Use one NVLink domain. For hybrid mode across domains, remove EP_DISABLE_GIN=1 and configure RDMA.",
+        warn: singleDomainWarn,
         env: [cap(2048), "EP_DISABLE_GIN=1"],
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
