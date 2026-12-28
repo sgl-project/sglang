@@ -1,15 +1,19 @@
 """Real GPU gather + page-write geometry; fake transport, no RDMA required."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
-from sglang.srt.disaggregation.mori.packed import MoriPackedKVSender
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.mori_stub import mori_stub
 
-register_amd_ci(est_time=30, suite="nightly-amd-kernel-1-gpu", nightly=True)
+with mori_stub() or nullcontext():
+    from sglang.srt.disaggregation.mori.packed import MoriPackedKVSender
+
+register_amd_ci(est_time=30, suite="nightly-kernel-test-1-gpu-amd", nightly=True)
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 
@@ -96,6 +100,4 @@ def test_random_page_gather_and_complete_destination_bytes(page_size, capacity_p
 
 
 if __name__ == "__main__":
-    import sys
-
-    sys.exit(pytest.main([__file__] + sys.argv[1:]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

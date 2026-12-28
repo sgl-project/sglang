@@ -185,7 +185,12 @@ class MoriTransport(Transport):
         )
 
     def write_packed(
-        self, *, sender, remote: MoriRemoteBuffers, dst_keys: Sequence[BufferKey], **kwargs
+        self,
+        *,
+        sender,
+        remote: MoriRemoteBuffers,
+        dst_keys: Sequence[BufferKey],
+        **kwargs,
     ) -> List[MoriHandle]:
         statuses = sender.send(
             dst_descs=[remote.descs[key] for key in dst_keys], **kwargs

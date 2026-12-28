@@ -19,7 +19,7 @@ from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_amd_ci(est_time=30, suite="nightly-amd-kernel-1-gpu", nightly=True)
+register_amd_ci(est_time=30, suite="nightly-kernel-test-1-gpu-amd", nightly=True)
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 
@@ -127,3 +127,7 @@ def test_real_unified_page_envelope_is_conservative_fallback():
     assert storage is not None
     # Unified arena registers page envelopes, not K-layer/V-layer row spans.
     assert describe_packable_storage(storage) is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

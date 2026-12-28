@@ -166,7 +166,9 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
             if _has(msg, 17)
             else None
         ),
-        pack_layout=msgspec.msgpack.decode(msg[18], type=dict) if _has(msg, 18) else None,
+        pack_layout=msgspec.msgpack.decode(msg[18], type=dict)
+        if _has(msg, 18)
+        else None,
     )
 
 

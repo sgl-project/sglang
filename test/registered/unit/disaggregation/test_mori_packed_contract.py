@@ -257,7 +257,9 @@ class TestMoriPackedContract(unittest.TestCase):
             descs={k: k for k in ("k", "v", "dk", "dv", "swa-dk", "swa-dv")}
         )
         manager = SimpleNamespace(
-            _peers={"peer": SimpleNamespace(remote=remote, keys=SimpleNamespace(kv=[]))},
+            _peers={
+                "peer": SimpleNamespace(remote=remote, keys=SimpleNamespace(kv=[]))
+            },
             transport=SimpleNamespace(
                 write_packed=lambda **kw: calls.append(kw) or ["status"]
             ),
