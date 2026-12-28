@@ -1676,16 +1676,17 @@ class FlashInferAttnBackend(AttentionBackend):
             )
             q_3d = q.view(-1, layer.tp_q_head_num, layer.head_dim)
             out = getattr(forward_batch, "_attn_output", None)
-            expected_o_dtype = (
-                getattr(prefill_wrapper_paged, "_cached_o_data_type", None) or q.dtype
-            )
             if (
                 out is not None
                 and getattr(prefill_wrapper_paged, "_batch_invariant", None) is None
                 and out.is_contiguous()
                 and out.data_ptr() % 16 == 0
                 and out.shape == (q_3d.shape[0], layer.tp_q_head_num * layer.v_head_dim)
-                and out.dtype == expected_o_dtype
+                and out.dtype
+                == (
+                    getattr(prefill_wrapper_paged, "_cached_o_data_type", None)
+                    or q.dtype
+                )
                 and out.device == q.device
                 and out.untyped_storage().data_ptr() != q.untyped_storage().data_ptr()
             ):
