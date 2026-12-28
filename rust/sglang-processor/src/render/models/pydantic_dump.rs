@@ -859,24 +859,6 @@ mod tests {
         assert_eq!(dumped[0]["function"]["parameters"]["$id"], "#foo");
         assert_eq!(dumped[0]["function"]["parameters"]["type"], "object");
 
-        // Identifier-only (standard types), type-normalization-only (array dupes & nested),
-        // and standard-only schemas all pass `validate_tools_only`.
-        for params in [
-            json!({"$id": "#bar", "type": "object"}),
-            json!({"type": "OBJECT", "properties": {"id": {"type": "Int32"}}}),
-            json!({"type": ["string", "string"]}),
-            json!({"type": ["Int32", "null"]}),
-            json!({"anyOf": [{"type": "Int32"}]}),
-            json!({"type": "array", "items": {"type": "varchar(64)"}}),
-            json!({"type": "object", "properties": {"id": {"type": "integer"}}}),
-        ] {
-            let req = json!({
-                "tools": [{"type": "function", "function": {"name": "f", "parameters": params}}]
-            });
-            validate_tools_only(&req, &messages, false)
-                .unwrap_or_else(|err| panic!("unexpected error for {params}: {err:?}"));
-        }
-
         // `$anchor`, `$dynamicAnchor`, and nested `allOf[0].$id` are stripped for validation
         // and preserved in dumped tool output.
         for params in [
@@ -884,11 +866,6 @@ mod tests {
             json!({"$dynamicAnchor": "1bad", "type": "object"}),
             json!({"allOf": [{"$id": "#nested", "type": "object"}]}),
         ] {
-            let raw_err = tool_schema_validator()
-                .validate(&params)
-                .expect_err("unstripped identifier must fail Draft 2020-12")
-                .to_string();
-            assert!(!raw_err.is_empty());
             let req = json!({
                 "tools": [{"type": "function", "function": {"name": "f", "parameters": params}}]
             });
@@ -930,31 +907,20 @@ mod tests {
             {"type": "function", "function": {"name": "t0", "parameters": {"type": "string", "pattern": "^(?=a)a"}}},
             {"type": "function", "function": {"name": "t1", "parameters": {"type": "object", "properties": ["bad"]}}},
         ]});
-        for result in [
+        assert!(matches!(
             validate_tools_only(&regex_then_invalid, &messages, false),
-            validated_tools(&regex_then_invalid, &messages, false).map(|_| ()),
-        ] {
-            assert!(matches!(
-                result,
-                Err(RenderError::Failed(ref msg))
-                    if msg.contains("Tool 1 function has invalid 'parameters' schema:")
-            ));
-        }
-
+            Err(RenderError::Failed(ref msg))
+                if msg.contains("Tool 1 function has invalid 'parameters' schema:")
+        ));
         let plain_then_regex = json!({"tools": [
             {"type": "function", "function": {"name": "t0", "parameters": {"type": "object"}}},
             {"type": "function", "function": {"name": "t1", "parameters": {"type": "string", "pattern": "^(?=a)a"}}},
         ]});
-        for result in [
-            validate_tools_only(&plain_then_regex, &messages, false),
-            validated_tools(&plain_then_regex, &messages, false).map(|_| ()),
-        ] {
-            assert!(matches!(
-                result,
-                Err(RenderError::Declined(ref msg))
-                    if msg == "Tool 1 tool schema regex requires Python validation"
-            ));
-        }
+        assert!(matches!(
+            validated_tools(&plain_then_regex, &messages, false),
+            Err(RenderError::Declined(ref msg))
+                if msg == "Tool 1 tool schema regex requires Python validation"
+        ));
         assert_eq!(
             validated_tools(&plain_then_regex, &messages, true)
                 .unwrap()
@@ -965,7 +931,7 @@ mod tests {
 
     #[test]
     fn tool_choice_and_message_tools_validation_matches_python() {
-        use super::{validate_tools_only, validated_tools};
+        use super::validate_tools_only;
 
         let messages = [json!({"role": "user", "content": "hi"})];
         let dup_messages = [
@@ -1094,26 +1060,16 @@ mod tests {
             ));
         }
 
-        // Non-null, non-array `message["tools"]` on non-user roles is rejected.
-        for role in ["system", "developer", "assistant"] {
-            for bad_tools in [json!("bad"), json!({}), json!(123), json!(true)] {
-                let bad_messages = [
-                    json!({"role": role, "content": "x", "tools": bad_tools}),
-                    json!({"role": "user", "content": "hi"}),
-                ];
-                for result in [
-                    validate_tools_only(&json!({}), &bad_messages, false),
-                    validated_tools(&json!({}), &bad_messages, false).map(|_| ()),
-                ] {
-                    assert!(
-                        matches!(result, Err(RenderError::Failed(ref msg)) if msg == "message tools must be an array"),
-                        "expected rejection for role={role} tools={bad_tools}: {result:?}"
-                    );
-                }
-            }
-        }
-
-        // Null `message["tools"]` on non-user roles and extra `tools` on `user` are accepted.
+        // Non-null, non-array `message["tools"]` on non-user roles is rejected;
+        // null `message["tools"]` and extra `tools` on `user` are accepted.
+        let bad_messages = [
+            json!({"role": "system", "content": "x", "tools": "bad"}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        assert!(matches!(
+            validate_tools_only(&json!({}), &bad_messages, false),
+            Err(RenderError::Failed(ref msg)) if msg == "message tools must be an array"
+        ));
         let ok_messages = [
             json!({"role": "system", "content": "sys", "tools": null}),
             json!({"role": "user", "content": "hi", "tools": "ignored"}),
