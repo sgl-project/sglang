@@ -10,7 +10,7 @@ from typing import Optional
 
 import msgspec
 
-from .config import snapshot_support
+from .config import vmm_snapshot_support
 from .protocol import MAX_MSG_SIZE, handshake_with_daemon, recv_msg, send_msg
 from .schema import LoadSpec, SnapshotManifest
 from .snapshot_loader import (
@@ -59,7 +59,7 @@ class LocalDaemonSource(SnapshotSource):
         version = reply.get("publication_id")
         if backend != VMM_FD_BACKEND or not isinstance(version, str) or not version:
             raise RuntimeError("Expected a versioned VMM daemon publication")
-        reason = snapshot_support(spec)
+        reason = vmm_snapshot_support(spec)
         if reason is not None:
             raise RuntimeError(f"Cannot attach to daemon snapshot: {reason}")
         return cls(

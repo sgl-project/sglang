@@ -31,6 +31,8 @@ Before attention reads a cached prefix, each rank contributes its owned pages to
 
 Two buffers alternate across layers so the next gather can overlap with current-layer computation. Their memory is included in the cache budget. A prefix hit saves recomputation, but still incurs the cost of gathering the distributed KV.
 
+On a single node, SGLang uses CUDA multicast to gather the prefix on copy engines when all ranks have a multicast mapping. It uses NCCL for multi-node groups, GPUs without multicast support, missing mappings, memory saver mode, and custom memory pools.
+
 ### HiCache and MTP integration
 
 [HiCache](/docs/advanced_features/hicache) preserves page ownership during GPU-to-host backup and host-to-GPU reload. Each rank backs up and restores its own pages. For each layer, execution follows this order:
@@ -72,7 +74,7 @@ Run this command on the prefill node. It enables interleave CP, page-based KV sh
 
 ```bash Prefill worker
 source ./kv-shard.env
-python -m sglang.launch_server \
+sglang serve \
   --model-path "$MODEL_PATH" \
   --revision "$MODEL_REVISION" \
   --served-model-name glm-kv-shard \
@@ -121,7 +123,7 @@ Run this command on the decode node. The target uses attention DP4 and FlashInfe
 
 ```bash Decode worker
 source ./kv-shard.env
-python -m sglang.launch_server \
+sglang serve \
   --model-path "$MODEL_PATH" \
   --revision "$MODEL_REVISION" \
   --served-model-name glm-kv-shard \

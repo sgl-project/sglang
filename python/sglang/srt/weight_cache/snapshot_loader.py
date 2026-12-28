@@ -604,6 +604,12 @@ class SnapshotLoader(BaseModelLoader):
                 draft_model_idx=self.load_config.draft_model_idx,
             )
             raw_only = snapshot_support(spec)
+            # Legacy ModelOpt requests can share an unquantized checkpoint's LoadSpec.
+            if raw_only is None and (
+                getattr(model_config, "modelopt_quant", None)
+                or getattr(self.load_config.modelopt_config, "quant", None)
+            ):
+                raw_only = "ModelOpt quantization requires a raw load"
             source_ids = tuple(_backend_id(s) for s in self.sources)
             if len(set(source_ids)) != len(source_ids):
                 raise ValueError("Snapshot sources need distinct backend_id values")
@@ -681,18 +687,17 @@ class SnapshotLoader(BaseModelLoader):
         manifest: SnapshotManifest,
         spec: LoadSpec,
         group: Optional[GroupCoordinator],
-    ) -> tuple[nn.Module, Any]:
-        """Build the meta skeleton, verify ``manifest`` is installable, record
-        the skeleton baseline, and sync before any rank fetches bytes."""
+    ) -> nn.Module:
+        """Build and check the meta skeleton before any rank fetches bytes."""
 
         # Every rank agrees on the lookup before any rank builds the reader's
         # skeleton: a model's constructor may run collectives, which a rank that
         # missed would never join.
-        def prepare() -> tuple[nn.Module, Any]:
+        def prepare() -> nn.Module:
             with MetaDeviceGuard():
                 skeleton = self._build_skeleton(model_config)
                 load_diff.check_install(skeleton=skeleton, manifest=manifest, spec=spec)
-                return skeleton, validator.record_construction(skeleton)
+                return skeleton
 
         return self._sync_call(
             group=group, fn=prepare, what="Snapshot skeleton preparation failed"
@@ -706,7 +711,7 @@ class SnapshotLoader(BaseModelLoader):
         spec: LoadSpec,
         raw_only: Optional[str],
         manifest: Optional[SnapshotManifest],
-        prepared: Optional[tuple[nn.Module, Any]],
+        skeleton: Optional[nn.Module],
         already_published: bool,
         group: Optional[GroupCoordinator],
     ) -> nn.Module:
@@ -730,13 +735,11 @@ class SnapshotLoader(BaseModelLoader):
             origin = WeightsOrigin.RAW
         else:
             try:
-                assert prepared is not None
-                skeleton, constructed = prepared
+                assert skeleton is not None
                 model, maps, preloaded_bytes, storages = self._load_snapshot(
                     manifest=manifest,
                     spec=spec,
                     skeleton=skeleton,
-                    constructed=constructed,
                     device_config=device_config,
                 )
                 write_back = self.publisher is not None and not already_published
@@ -798,7 +801,7 @@ class SnapshotLoader(BaseModelLoader):
         spec, raw_only, manifest, already_published = self._select_snapshot(
             model_config=model_config, device_config=device_config, group=group
         )
-        prepared = (
+        skeleton = (
             self._prepare_skeleton(
                 model_config=model_config, manifest=manifest, spec=spec, group=group
             )
@@ -811,7 +814,7 @@ class SnapshotLoader(BaseModelLoader):
             spec=spec,
             raw_only=raw_only,
             manifest=manifest,
-            prepared=prepared,
+            skeleton=skeleton,
             already_published=already_published,
             group=group,
         )
@@ -1079,7 +1082,6 @@ class SnapshotLoader(BaseModelLoader):
         manifest: SnapshotManifest,
         spec: LoadSpec,
         skeleton: nn.Module,
-        constructed: Any,
         device_config: DeviceConfig,
     ) -> tuple[nn.Module, bool, int, dict[str, torch.Tensor]]:
         """Install one reader's storages and retain their owner independently of the session."""
@@ -1112,7 +1114,6 @@ class SnapshotLoader(BaseModelLoader):
                 model=model,
                 storages=storages,
                 attestation=manifest.attestation,
-                constructed=constructed,
                 spec=spec,
             )
         finally:
@@ -1141,19 +1142,14 @@ class SnapshotLoader(BaseModelLoader):
             return _initialize_model(model_config, self.load_config, quant_config)
 
     def _export_model(
-        self, *, model: nn.Module, constructed: tuple[Any, Any], spec: LoadSpec
+        self, *, model: nn.Module, constructed: Any, spec: LoadSpec
     ) -> Exported:
         """Owner: export and attest ``model`` right after its raw load."""
         try:
-            diff_record, check_record = constructed
+            # Freeze the reference before export can mutate the raw model.
+            attestation = validator.attest(model=model, spec=spec)
             storages, payload = load_diff.export(
-                model=model, constructed=diff_record, spec=spec
-            )
-            attestation = validator.attest(
-                model=model,
-                storages=storages,
-                constructed=check_record,
-                spec=spec,
+                model=model, constructed=constructed, spec=spec
             )
             return Exported(
                 storages=storages,
@@ -1204,16 +1200,9 @@ class SnapshotLoader(BaseModelLoader):
         model = loader.construct_model(
             model_config=model_config, device_config=device_config
         )
-        constructed = self._record_construction(model)
+        constructed = load_diff.record_construction(model)
         model = loader.load_weights(
             model=model, model_config=model_config, device_config=device_config
         )
         exported = self._export_model(model=model, constructed=constructed, spec=spec)
         return model, exported
-
-    @staticmethod
-    def _record_construction(model: nn.Module) -> tuple[Any, Any]:
-        return (
-            load_diff.record_construction(model),
-            validator.record_construction(model),
-        )
