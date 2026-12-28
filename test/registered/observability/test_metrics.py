@@ -1,7 +1,10 @@
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
+import uuid
 from typing import Dict, List
 from unittest.mock import patch
 
@@ -29,8 +32,8 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=146, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=32, suite="base-b-test-1-gpu-small-amd")
+register_cuda_ci(est_time=160, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=45, suite="base-b-test-1-gpu-small-amd")
 
 _MODEL_NAME = "Qwen/Qwen3-0.6B"
 _GRAPH_PHASES = {
@@ -162,6 +165,8 @@ class TestEnableMetrics(CustomTestCase):
                 )
                 self.assertEqual(response.status_code, 200)
 
+            self._verify_received_prompt_tokens_counted_at_arrival()
+
             # Get metrics
             metrics_response = requests.get(f"{DEFAULT_URL_FOR_TEST}/metrics")
             self.assertEqual(metrics_response.status_code, 200)
@@ -176,6 +181,77 @@ class TestEnableMetrics(CustomTestCase):
         finally:
             kill_process_tree(process.pid)
 
+    def _verify_received_prompt_tokens_counted_at_arrival(self):
+        """sglang:received_prompt_tokens_total must count a request's prompt
+        tokens at receipt, while sglang:prompt_tokens_total still waits for
+        completion: with a request in flight, only the received counter has
+        moved."""
+
+        def _sum_tokens(metrics_text: str, name: str) -> float:
+            metrics = _parse_prometheus_metrics(metrics_text)
+            return sum(sample.value for sample in metrics.get(name, []))
+
+        metrics_text = requests.get(f"{DEFAULT_URL_FOR_TEST}/metrics").text
+        received_before = _sum_tokens(
+            metrics_text, "sglang:received_prompt_tokens_total"
+        )
+        finished_before = _sum_tokens(metrics_text, "sglang:prompt_tokens_total")
+
+        # A long-running request: its input has arrived, but it cannot
+        # finish within this check, so only the arrival-time counter may
+        # move.
+        num_input_ids = 200
+        rid = f"metrics-arrival-check-{uuid.uuid4().hex}"
+
+        def _send_long_request():
+            requests.post(
+                f"{DEFAULT_URL_FOR_TEST}/generate",
+                json={
+                    "rid": rid,
+                    "input_ids": list(range(num_input_ids)),
+                    "sampling_params": {
+                        "temperature": 0,
+                        "max_new_tokens": 8192,
+                        "ignore_eos": True,
+                    },
+                },
+            )
+
+        sender = threading.Thread(target=_send_long_request)
+        sender.start()
+        try:
+            deadline = time.monotonic() + 30
+            received_after = -1
+            while time.monotonic() < deadline:
+                metrics_text = requests.get(f"{DEFAULT_URL_FOR_TEST}/metrics").text
+                received_after = _sum_tokens(
+                    metrics_text, "sglang:received_prompt_tokens_total"
+                )
+                if received_after >= received_before + num_input_ids:
+                    break
+                time.sleep(0.1)
+            self.assertGreaterEqual(
+                received_after,
+                received_before + num_input_ids,
+                "sglang:received_prompt_tokens_total did not count the "
+                "in-flight request's input tokens at receipt",
+            )
+            # The request is still generating: the completion-time counter
+            # must not have moved.
+            self.assertEqual(
+                _sum_tokens(metrics_text, "sglang:prompt_tokens_total"),
+                finished_before,
+                "sglang:prompt_tokens_total moved for a request that has not finished",
+            )
+        finally:
+            requests.post(
+                f"{DEFAULT_URL_FOR_TEST}/abort_request",
+                json={"rid": rid, "abort_all": False},
+                timeout=10,
+            )
+            sender.join(timeout=120)
+            self.assertFalse(sender.is_alive(), "the in-flight request hung")
+
     def _verify_metrics_common(self, metrics_text, metrics, expect_mfu_metrics: bool):
         essential_metrics = [
             "sglang:num_running_reqs",
@@ -189,6 +265,7 @@ class TestEnableMetrics(CustomTestCase):
             "sglang:prompt_tokens_total",
             "sglang:generation_tokens_total",
             "sglang:cached_tokens_total",
+            "sglang:received_prompt_tokens_total",
             "sglang:num_requests_total",
             "sglang:time_to_first_token_seconds",
             "sglang:inter_token_latency_seconds",
@@ -260,6 +337,8 @@ class TestEnableMetrics(CustomTestCase):
                 "sglang:request_time_per_output_token_seconds_count",
                 {"is_streaming": "true"},
             ),
+            ("sglang:received_prompt_tokens_total", {"is_streaming": "true"}),
+            ("sglang:received_prompt_tokens_total", {"is_streaming": "false"}),
         ]
         _check_metrics_positive(self, metrics, metrics_to_check)
 

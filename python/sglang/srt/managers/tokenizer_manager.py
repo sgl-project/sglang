@@ -2752,6 +2752,41 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"got {logprob_start_len!r}."
             )
 
+    def _request_metric_labels(
+        self, obj: Union[GenerateReqInput, EmbeddingReqInput]
+    ) -> Dict[str, str]:
+        """The per-request labels shared by the tokenizer metrics."""
+        labels = dict(self.metrics_collector.labels)
+        custom_labels = getattr(obj, "custom_labels", None)
+        if custom_labels:
+            labels.update(custom_labels)
+        if self.enable_priority_scheduling:
+            priority = getattr(obj, "priority", None)
+            if priority is not None:
+                labels["priority"] = str(priority)
+        return labels
+
+    def _observe_received_prompt_tokens(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        input_ids: Optional[List[int]],
+    ) -> None:
+        """Count a request's prompt tokens at receipt time.
+
+        The completion-time ``sglang:prompt_tokens_total`` only moves when
+        a request finishes, so under load it lags arrivals. This counter
+        moves as soon as the request is tokenized and dispatched, making
+        ``rate(sglang:received_prompt_tokens_total)`` the input token
+        arrival rate.
+        """
+        if not (self.enable_metrics and obj.log_metrics):
+            return
+        self.metrics_collector.observe_received_prompt_tokens(
+            self._request_metric_labels(obj),
+            len(input_ids) if input_ids is not None else 0,
+            stream=bool(getattr(obj, "stream", False)),
+        )
+
     def _create_tokenized_object(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -2762,6 +2797,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         token_type_ids: Optional[List[int]] = None,
     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
         """Create a tokenized request object from common parameters."""
+        self._observe_received_prompt_tokens(obj, input_ids)
         input_ids_arr: Optional[array[int]] = (
             array("q", input_ids) if input_ids is not None else None
         )
@@ -5608,14 +5644,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else 0
         )
 
-        custom_labels = getattr(state.obj, "custom_labels", None)
-        labels = dict(self.metrics_collector.labels)
-        if custom_labels:
-            labels.update(custom_labels)
-        if self.enable_priority_scheduling:
-            priority = getattr(state.obj, "priority", None)
-            if priority is not None:
-                labels["priority"] = str(priority)
+        labels = self._request_metric_labels(state.obj)
         finish_type = (recv_obj.finished_reasons[i] or {}).get("type")
         if not state.ttft_observed:
             # PD prefill workers never observe TTFT, so they never reach ITL.

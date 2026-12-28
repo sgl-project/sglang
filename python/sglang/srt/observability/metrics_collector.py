@@ -1916,6 +1916,18 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             documentation="Number of generation tokens processed.",
             labelnames=list(labels.keys()) + ["is_streaming"],
         )
+        self.received_prompt_tokens_total = Counter(
+            name="sglang:received_prompt_tokens_total",
+            documentation=(
+                "Number of prompt tokens received, counted once per request "
+                "when it is tokenized and dispatched. Unlike "
+                "sglang:prompt_tokens_total, which is only updated at request "
+                "completion, this counter tracks arrivals, so its rate is the "
+                "input token arrival rate even while requests are queued, "
+                "running or aborted."
+            ),
+            labelnames=list(labels.keys()) + ["is_streaming"],
+        )
         self.spec_verify_calls_total = Counter(
             name="sglang:spec_verify_calls_total",
             documentation="Number of speculative decoding verification calls.",
@@ -2142,6 +2154,13 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
                 **self.labels,
                 phase=phase,
             ).set(float(duration))
+
+    def observe_received_prompt_tokens(
+        self, labels: Dict[str, str], prompt_tokens: int, *, stream: bool
+    ):
+        self.received_prompt_tokens_total.labels(
+            **labels, is_streaming="true" if stream else "false"
+        ).inc(prompt_tokens)
 
     def observe_one_finished_request(
         self,
