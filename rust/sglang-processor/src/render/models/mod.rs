@@ -54,6 +54,7 @@ pub(super) use self::template_context::{
 /// template preparation without embedding model rules in `template.rs`.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModelReasoningHooks {
+    template_effort: ModelEffort,
     hunyuan_effort: bool,
     minimax_m3: bool,
     gpt_oss: bool,
@@ -64,11 +65,19 @@ impl ModelReasoningHooks {
     pub(super) fn from_model_type(model_type: Option<&str>) -> Self {
         let is = |expected: &str| model_type.is_some_and(|t| t.eq_ignore_ascii_case(expected));
         Self {
+            template_effort: ModelEffort::Default,
             hunyuan_effort: false,
             minimax_m3: is("minimax_m3_vl"),
             gpt_oss: is("gpt_oss"),
             gigachat4: is("gigachat4"),
         }
+    }
+
+    pub(super) fn with_template(mut self, source: Option<&str>) -> Self {
+        if let Some(source) = source {
+            self.template_effort = super::thinking::detect_model_effort(source);
+        }
+        self
     }
 
     pub(super) fn merge_model_type(mut self, model_type: Option<&str>) -> Self {
@@ -82,9 +91,9 @@ impl ModelReasoningHooks {
     /// Enable template-specific reasoning-parser rules (e.g. Hunyuan effort
     /// normalization when `--reasoning-parser hunyuan` pairs with a matching
     /// checkpoint template).
-    pub(super) fn configure_template_parser(&mut self, parser: Option<&str>, effort: ModelEffort) {
+    pub(super) fn configure_template_parser(&mut self, parser: Option<&str>) {
         self.hunyuan_effort =
-            effort == ModelEffort::Hunyuan && parser.is_some_and(hunyuan::is_parser);
+            self.template_effort == ModelEffort::Hunyuan && parser.is_some_and(hunyuan::is_parser);
     }
 
     /// Whether `chat_template_kwargs.reasoning_effort` moves onto the request
@@ -165,6 +174,8 @@ impl ModelReasoningHooks {
         }
         if self.hunyuan_effort {
             hunyuan::apply(effort, kwargs)?;
+        } else if self.template_effort == ModelEffort::Nemotron {
+            nemotron::apply(effort.as_ref(), kwargs);
         }
         Ok(())
     }
@@ -176,20 +187,4 @@ pub(super) enum ModelEffort {
     Nemotron,
     #[default]
     Default,
-}
-
-impl ModelEffort {
-    pub(super) fn detect(source: &str) -> Self {
-        super::thinking::detect_model_effort(source)
-    }
-
-    pub(super) fn apply(
-        self,
-        effort: Option<&serde_json::Value>,
-        kwargs: &mut std::collections::HashMap<String, serde_json::Value>,
-    ) {
-        if self == Self::Nemotron {
-            nemotron::apply(effort, kwargs);
-        }
-    }
 }
