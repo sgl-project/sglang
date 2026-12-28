@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
 from sglang.srt.configs.gigachat35 import GigaChat35Config
 from sglang.srt.configs.linear_attn_model_registry import (
     LinearAttnModelSpec,
@@ -87,3 +88,5 @@ register_linear_attn_model(
         support_mamba_cache_extra_buffer=True,
     )
 )
+
+register_draft_model_arch("GigaChat4ForCausalLM", "GigaChat4ForCausalLMNextN")

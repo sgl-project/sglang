@@ -23,6 +23,7 @@ from sglang.srt.runtime_context import (
     get_context,
     install_model_execution_configs,
 )
+from sglang.srt.speculative import draft_worker_common
 from sglang.srt.speculative import eagle_worker_v2 as eagle
 from sglang.srt.speculative import multi_layer_eagle_worker_v2 as multi_layer
 from sglang.srt.speculative import standalone_worker_v2 as standalone
@@ -80,7 +81,16 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
             raise _Built
 
         with (
-            mock.patch.object(module, "TpModelWorker", side_effect=record_build),
+            mock.patch.object(
+                draft_worker_common,
+                "_build_draft_model_config",
+                return_value=SimpleNamespace(vocab_size=8),
+            ),
+            mock.patch.object(
+                draft_worker_common,
+                "_create_draft_model_runner",
+                side_effect=record_build,
+            ),
             mock.patch.object(
                 module, "resolve_draft_parallel_layout", return_value=None
             ),

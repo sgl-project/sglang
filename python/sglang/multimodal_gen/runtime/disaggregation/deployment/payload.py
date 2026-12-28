@@ -136,6 +136,11 @@ class _ContextEncoder(RequestEncoder):
         super().__init__()
         self.tensors = {}
 
+    def pack(self, obj):
+        if isinstance(obj, torch.device):
+            return ["context_device", str(obj)]
+        return super().pack(obj)
+
     def pack_buffer(self, obj):
         key = str(len(self.tensors))
         rng = isinstance(obj, torch.Generator)
@@ -167,6 +172,13 @@ class _ContextDecoder(RequestDecoder):
         self.device = device
 
     def unpack_special(self, tag, args):
+        if tag == "context_device":
+            device = torch.device(args[0])
+            return (
+                torch.device(self.device)
+                if device.type == torch.device(self.device).type
+                else device
+            )
         if tag in ("rng_ref", "tensor_ref"):
             key, kind = args
             tensor = self.tensors[key]
