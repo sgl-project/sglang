@@ -43,16 +43,21 @@ def validate_ring_swa_config(
 
 
 def ring_swa_requested() -> bool:
-    """Whether --uocr-ring-swa is on (Ascend only; off without config namespaces)."""
+    """Whether --uocr-ring-swa is on (Ascend only; off until the flag is published)."""
     from sglang.srt.runtime_context import get_mm
     from sglang.srt.utils import is_npu
 
     if not is_npu():
         return False
     try:
-        return bool(get_mm().uocr_ring_swa)
+        mm = get_mm()
     except ValueError:
         return False
+    # The flag is declared in a separate PR; stay on the growing-length path
+    # until it lands, so this PR can merge independently.
+    if "uocr_ring_swa" not in mm:
+        return False
+    return bool(mm.uocr_ring_swa)
 
 
 class RingRegionAllocator(msgspec.Struct):
