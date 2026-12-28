@@ -143,5 +143,43 @@ class TestDeepGemmUE8M0Requant(CustomTestCase):
         requant.assert_not_called()
 
 
+class TestUe8m0ToFp32(CustomTestCase):
+    def test_ue8m0_endpoints_and_dequant(self):
+        """UE8M0 byte 0 must decode to 2**-127 and byte 255 to NaN, matching OCP MX v1.0."""
+        from sglang.srt.layers.quantization.mxfp8_block_convert import (
+            _ue8m0_to_fp32,
+            convert_mxfp8_weight_to_block_fp8,
+            dequant_mxfp8_2d_to_bf16,
+        )
+
+        codes = torch.tensor([0, 1, 127, 254, 255], dtype=torch.uint8)
+        decoded = _ue8m0_to_fp32(codes)
+        self.assertEqual(decoded[0].view(torch.int32).item(), 0x00400000)
+        self.assertEqual(decoded[1].item(), 2.0**-126)
+        self.assertEqual(decoded[2].item(), 1.0)
+        self.assertEqual(decoded[3].item(), 2.0**127)
+        self.assertTrue(torch.isnan(decoded[4]).item())
+
+        non_contig = torch.arange(256, dtype=torch.uint8).reshape(16, 16).t()
+        self.assertFalse(non_contig.is_contiguous())
+        actual_nc = _ue8m0_to_fp32(non_contig)
+        self.assertEqual(actual_nc.shape, non_contig.shape)
+        self.assertEqual(actual_nc[0, 0].view(torch.int32).item(), 0x00400000)
+        self.assertTrue(torch.isnan(actual_nc[15, 15]).item())
+        self.assertEqual(actual_nc[15, 7].item(), 1.0)
+
+        weight = torch.full((2, 32), 16.0, dtype=torch.float8_e4m3fn)
+        scales = torch.tensor([[0], [255]], dtype=torch.uint8)
+        deq = dequant_mxfp8_2d_to_bf16(weight, scales)
+        self.assertEqual(
+            deq[0, 0].item(),
+            torch.tensor(16.0 * (2.0**-127), dtype=torch.bfloat16).item(),
+        )
+        self.assertTrue(torch.isnan(deq[1, 0]).item())
+
+        _, block_scale = convert_mxfp8_weight_to_block_fp8(weight, scales, block=128)
+        self.assertTrue(torch.isnan(block_scale[0, 0]).item())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=3)
