@@ -654,7 +654,7 @@ class TestStandaloneOperators(CustomTestCase):
             patch.object(operators, "current_arch", return_value=self.arch)
         )
         self.register = partial(
-            operators.register, devices=frozenset({"test_isa"}), api_version=(3, 0)
+            operators.register, devices=frozenset({"test_isa"}), api_version=(1, 0)
         )
 
     def test_only_compatible_factories_can_load(self):
@@ -665,9 +665,9 @@ class TestStandaloneOperators(CustomTestCase):
         self.register(name="scale", path=path)
         with self.assertRaisesRegex(ValueError, "scale"):
             self.register(name="scale", path="other:prepare_scale")
-        self.register(name="older", path=path, api_version=(2, 1))
-        self.register(name="newer", path=path, api_version=(4, 1))
-        with patch.object(self.ops, "OPERATOR_API_VERSION", (3, 1)):
+        self.register(name="older", path=path, api_version=(0, 1))
+        self.register(name="newer", path=path, api_version=(2, 1))
+        with patch.object(self.ops, "OPERATOR_API_VERSION", (1, 1)):
             for name in ("older", "newer", "scale"):
                 self.assertIn("API", self.ops.prepare(name))
         self.assertIn("missing_provider", self.ops.prepare("scale"))
@@ -676,7 +676,7 @@ class TestStandaloneOperators(CustomTestCase):
 
     def test_prepared_calls_keep_their_own_weights(self):
         """The registry shares factory paths, never bound weights or device state."""
-        self.register(name="scale", path=f"{__name__}:_Scale", api_version=(3, 1))
+        self.register(name="scale", path=f"{__name__}:_Scale", api_version=(1, 1))
         first = self.ops.prepare("scale", torch.tensor(2))
         second = self.ops.prepare("scale", torch.tensor(-3))
         self.arch.hip.gcn_arch = "other_isa"

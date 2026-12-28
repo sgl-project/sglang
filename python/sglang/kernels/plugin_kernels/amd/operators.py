@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-OPERATOR_API_VERSION = (3, 0)
+OPERATOR_API_VERSION = (1, 0)
 
 
 class _Operator(msgspec.Struct, frozen=True):
