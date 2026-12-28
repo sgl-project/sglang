@@ -1231,6 +1231,15 @@ class Glm45Detector(BaseReasoningFormatDetector):
             If True, streams reasoning content as it arrives.
     """
 
+    def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
+        # A first opener after the tool boundary belongs to the call. It
+        # cannot retroactively turn the answer before the call into reasoning.
+        if not self._in_reasoning:
+            opener = text.find(self.think_start_token)
+            if opener > 0 and 0 <= self._find_tool_start(text) < opener:
+                return StreamingParseResult(normal_text=text)
+        return super()._detect_and_parse_impl(text)
+
     def __init__(
         self,
         stream_reasoning: bool = True,

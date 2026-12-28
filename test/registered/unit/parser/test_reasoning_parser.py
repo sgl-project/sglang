@@ -398,6 +398,18 @@ class TestGlm45Detector(CustomTestCase):
             "<tool_call>first tool<tool_call>second tool<tool_call>final tool",
         )
 
+    def test_tool_argument_cannot_reclassify_visible_prefix(self):
+        """A literal think tag in a call must leave the preceding answer visible."""
+        call = (
+            "<tool_call>write<arg_key>text</arg_key>"
+            "<arg_value>x<think>y</think>z</arg_value></tool_call>"
+        )
+        for detector in (Glm45Detector, Ling3Detector):
+            with self.subTest(detector=detector):
+                result = detector().detect_and_parse("answer" + call)
+                self.assertEqual(result.normal_text, "answer" + call)
+                self.assertEqual(result.reasoning_text, "")
+
     def test_detect_and_parse_normal_text_only(self):
         """Test parsing text without reasoning block."""
         text = "Just the answer without any reasoning."
