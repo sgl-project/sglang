@@ -4737,15 +4737,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     )
                 )
             elif self.reasoning_parser and request.separate_reasoning:
-                force_reasoning = (
-                    self.template_manager.force_reasoning
-                    or self._get_reasoning_from_request(request)
-                )
                 try:
                     parser = ReasoningParser(
                         model_type=self.reasoning_parser,
                         stream_reasoning=False,
-                        force_reasoning=force_reasoning,
+                        force_reasoning=self._output_starts_in_reasoning(request),
                         request=request,
                         tokenizer=self.tokenizer_manager.tokenizer,
                         tool_call_parser_active=self._tool_call_parsing_active(request),
@@ -5172,6 +5168,16 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         return ChoiceLogprobs(content=token_logprobs)
 
+    def _output_starts_in_reasoning(self, request: ChatCompletionRequest) -> bool:
+        # Set only for Qwen4: its prompt can be past </think> with thinking on, and
+        # the output then has no </think> to end the reasoning.
+        if request._inline_reasoning_open is False:
+            return False
+        return (
+            self.template_manager.force_reasoning
+            or self._get_reasoning_from_request(request)
+        )
+
     def _process_reasoning_stream(
         self,
         index: int,
@@ -5183,14 +5189,10 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> tuple[str | None, str]:
         """Process reasoning content in streaming response"""
         if index not in reasoning_parser_dict:
-            is_force_reasoning = (
-                self.template_manager.force_reasoning
-                or self._get_reasoning_from_request(request)
-            )
             reasoning_parser_dict[index] = ReasoningParser(
                 self.reasoning_parser,
                 request.stream_reasoning,
-                is_force_reasoning,
+                self._output_starts_in_reasoning(request),
                 request,
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=self._tool_call_parsing_active(request),

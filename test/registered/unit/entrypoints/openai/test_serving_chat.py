@@ -4992,7 +4992,8 @@ class ServingChatTestCase(CustomTestCase):
 
     def test_qwen4_reasoning_gate_follows_the_prompt(self):
         """A prompt that already closed its think block must not leave the scheduler
-        waiting for </think>, or the grammar never applies to the answer."""
+        or the output parser waiting for </think>: the grammar would never apply, and
+        the answer would come back as reasoning."""
         tids = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
 
         class Qwen4Tokenizer:
@@ -5035,6 +5036,27 @@ class ServingChatTestCase(CustomTestCase):
                 )
                 adapted, _ = chat._convert_to_internal_request(request)
                 self.assertIs(adapted.require_reasoning, expected)
+
+                reasoning = "I think" if expected else ""
+                output = f"{reasoning}</think>42" if expected else "42"
+                ret = {
+                    "text": output,
+                    "meta_info": {
+                        "id": "chatcmpl-test",
+                        "prompt_tokens": 4,
+                        "completion_tokens": 2,
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": "default",
+                    },
+                }
+                response = chat._build_chat_response(request, [ret], 0)
+                message = response.choices[0].message
+                self.assertEqual(message.content, "42")
+                self.assertEqual(message.reasoning_content or "", reasoning)
+                streamed = chat._process_reasoning_stream(
+                    0, output, {}, {}, request, finish_reason_type="stop"
+                )
+                self.assertEqual((streamed[0] or "", streamed[1]), (reasoning, "42"))
 
 
 class TestProcessToolCallsWithRequiredToolChoice(unittest.TestCase):
