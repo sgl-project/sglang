@@ -412,7 +412,10 @@ class LayerwiseOffloadManager:
 
     def _managed_parameter_bytes(self) -> int:
         total_bytes = 0
+        parameter_filter = getattr(self.model, "layerwise_parameter_filter", None)
         for name, tensor in self.model.named_parameters():
+            if parameter_filter is not None and not parameter_filter(name):
+                continue
             layer_idx = self._match_layer_idx(name)
             if layer_idx is None or layer_idx >= self.num_layers:
                 continue
@@ -660,7 +663,10 @@ class LayerwiseOffloadManager:
         # 1. collect and group layer parameters by dtype. Keep buffers resident:
         # shared buffers such as RoPE caches may be referenced by many layers.
         layer_groups: Dict[int, Dict[torch.dtype, List[Tuple[str, torch.Tensor]]]] = {}
+        parameter_filter = getattr(self.model, "layerwise_parameter_filter", None)
         for name, tensor in self.model.named_parameters():
+            if parameter_filter is not None and not parameter_filter(name):
+                continue
             layer_idx = self._match_layer_idx(name)
             if layer_idx is None or layer_idx >= self.num_layers:
                 continue

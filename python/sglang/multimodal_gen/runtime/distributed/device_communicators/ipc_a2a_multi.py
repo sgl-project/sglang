@@ -203,16 +203,58 @@ class _PipelinePlan:
     def is_uniform(self) -> bool:
         return not self.group_sizes or len(set(self.group_sizes)) == 1
 
+    @property
+    def kv_shared(self) -> bool:
+        """True when multiple query groups share a local KV head (e.g. GQA
+        with H_q=64, H_kv=8 at world=8 -> 8 Q / 1 KV per rank)."""
+        return self.heads[1] < self.heads[0] and self.groups > self.local_heads(1)
+
     def local_heads(self, part: int) -> int:
         return self.heads[part] // self.world
+
+    def group_kv_range(self, group: int) -> tuple[int, int]:
+        """``(kv_start, kv_count)`` within one rank's local KV heads needed by
+        query group ``group``."""
+        if self.heads[1] == self.heads[0]:
+            return self.group_head_offset(0, group), self.group_heads(0, group)
+        ratio = self.heads[0] // self.heads[1]
+        q0 = self.group_head_offset(0, group)
+        q1 = q0 + self.group_heads(0, group)
+        kv0 = q0 // ratio
+        kv1 = (q1 - 1) // ratio + 1
+        return kv0, kv1 - kv0
+
+    def kv_exchange_groups(self) -> tuple[tuple[int, int, int], ...]:
+        """Unique ``(kv_start, kv_count, first_q_group)`` spans exchanged for
+        K and V, ordered by first consuming query group."""
+        seen: dict[tuple[int, int], int] = {}
+        spans: list[tuple[int, int, int]] = []
+        for g in range(self.groups):
+            key = self.group_kv_range(g)
+            if key not in seen:
+                seen[key] = len(spans)
+                spans.append((key[0], key[1], g))
+        return tuple(spans)
+
+    def group_kv_slot(self, group: int) -> int:
+        """Index into ``kv_exchange_groups()`` serving query group ``group``."""
+        target = self.group_kv_range(group)
+        for idx, (kv0, kvc, _) in enumerate(self.kv_exchange_groups()):
+            if (kv0, kvc) == target:
+                return idx
+        raise ValueError(f"no KV exchange slot for group {group}")
 
     def part_group_sizes(self, part: int) -> tuple[int, ...]:
         """Number of heads in each group for ``part`` (0=q, 1=k, 2=v)."""
         if not self.group_sizes:
+            if part > 0 and self.kv_shared:
+                return tuple(self.group_kv_range(g)[1] for g in range(self.groups))
             gh = self.heads[part] // (self.world * self.groups)
             return (gh,) * self.groups
         if self.heads[part] == self.heads[0]:
             return self.group_sizes
+        if self.kv_shared:
+            return tuple(self.group_kv_range(g)[1] for g in range(self.groups))
         ratio = self.heads[0] // self.heads[part]
         return tuple(size // ratio for size in self.group_sizes)
 
@@ -290,15 +332,38 @@ def _balanced_head_partition(total: int, groups: int) -> tuple[int, ...]:
     return tuple(sizes)
 
 
-def _explicit_pipeline_group_sizes(plan: _PipelinePlan, groups: int) -> tuple[int, ...]:
-    """Per-group query head counts for an explicit ``groups >= 2``, or ``()``
-    when the request cannot be partitioned cleanly.
+def _partition_shared_kv_q_groups(
+    hq_local: int, hk_local: int, groups: int
+) -> tuple[int, ...]:
+    """Partition ``hq_local`` query heads into ``groups`` (> ``hk_local``)
+    sub-groups such that no query group straddles a KV head boundary."""
+    if (
+        hk_local <= 0
+        or hq_local % hk_local != 0
+        or groups <= hk_local
+        or groups > hq_local
+    ):
+        return ()
+    ratio = hq_local // hk_local
+    if hk_local == 1:
+        return _balanced_head_partition(hq_local, groups)
+    sub_counts = tuple(reversed(_balanced_head_partition(groups, hk_local)))
+    sizes: list[int] = []
+    for sub in sub_counts:
+        if sub > ratio:
+            return ()
+        if sub == 1:
+            sizes.append(ratio)
+        else:
+            sizes.extend(_balanced_head_partition(ratio, sub))
+    return tuple(sizes)
 
-    Divisible counts remain uniform; non-divisible counts in
-    ``[2, local_kv_heads]`` use ``_balanced_head_partition`` so callers can A/B
-    e.g. ``GROUPS=3`` on 14 local heads ``(4, 5, 5)`` or 7 local heads
-    ``(2, 3, 2)``.
-    """
+
+def _explicit_pipeline_group_sizes(
+    plan: _PipelinePlan, groups: int, *, allow_shared_kv: bool = False
+) -> tuple[int, ...]:
+    """Per-group query head counts for an explicit ``groups >= 2``, or ``()``
+    when the request cannot be partitioned cleanly."""
     if groups < 2 or plan.world <= 0 or any(h % plan.world != 0 for h in plan.heads):
         return ()
     split = plan.world * groups
@@ -307,16 +372,15 @@ def _explicit_pipeline_group_sizes(plan: _PipelinePlan, groups: int) -> tuple[in
     hq_local = plan.heads[0] // plan.world
     hk_local = plan.heads[1] // plan.world
     hv_local = plan.heads[2] // plan.world
-    if (
-        hk_local != hv_local
-        or hk_local <= 0
-        or hq_local % hk_local != 0
-        or groups > hk_local
-    ):
+    if hk_local != hv_local or hk_local <= 0 or hq_local % hk_local != 0:
         return ()
-    ratio = hq_local // hk_local
-    kv_sizes = _balanced_head_partition(hk_local, groups)
-    return tuple(size * ratio for size in kv_sizes)
+    if groups <= hk_local:
+        ratio = hq_local // hk_local
+        kv_sizes = _balanced_head_partition(hk_local, groups)
+        return tuple(size * ratio for size in kv_sizes)
+    if allow_shared_kv and groups <= hq_local:
+        return _partition_shared_kv_q_groups(hq_local, hk_local, groups)
+    return ()
 
 
 _UNSET = object()
@@ -743,6 +807,7 @@ class IpcA2AMultiState:
         self.ops = None
         # insertion-ordered so eviction is identical on every rank
         self.staging = OrderedDict()
+        self._captured_staging: set[tuple[int, torch.dtype]] = set()
         self.flags = None
         self.peer_flags = None
         self.seq = None
@@ -788,7 +853,10 @@ class IpcA2AMultiState:
             return
         if torch.cuda.is_available():
             torch.cuda.synchronize()
-        self.staging.clear()
+        # A graph may outlive the warmup probe. Group reset releases its mappings.
+        for key in list(self.staging):
+            if key not in self._captured_staging:
+                del self.staging[key]
         self.pools.clear()
         if torch.cuda.is_available():
             torch.cuda.ipc_collect()
@@ -934,26 +1002,48 @@ class IpcA2AMultiState:
         return bool(agreed.item())
 
     def get_staging(self, chunk: int, dtype: torch.dtype) -> list[torch.Tensor] | None:
-        """Every member's two-slot `[2, world, chunk]` receive buffer (mine at
-        my rank). Creation is a group collective, so every rank must reach a
-        new key at the same call site; a miss during capture returns None."""
-        key = (chunk, dtype)
-        buffers = self.staging.get(key)
-        if buffers is None:
-            if torch.cuda.is_current_stream_capturing():
-                return None
-            local = ipc_shareable_zeros(2, self.world, chunk, dtype=dtype)
-            buffers = self._share(local, self.group)
-            self._insert(key, buffers)
-        return buffers
+        """Share two receive slots per dtype across plain equal-split exchanges.
 
-    def _insert(self, key, value) -> None:
-        if len(self.staging) >= self.max_buffers:
-            # queued copies may still target the evicted peer mappings
-            torch.cuda.synchronize()
-            self.staging.popitem(last=False)
-            self._release_shared()
-        self.staging[key] = value
+        Growth replaces the last allocation unless a graph captured its address.
+        Allocation and eviction are collective and only allowed outside capture.
+        """
+        capturing = torch.cuda.is_current_stream_capturing()
+        key = next((k for k in reversed(self.staging) if k[1] == dtype), None)
+        if key is None or chunk > key[0]:
+            if capturing or not self._reserve_staging(key):
+                return None
+            key = (chunk, dtype)
+            local = ipc_shareable_zeros(2, self.world, chunk, dtype=dtype)
+            self.staging[key] = self._share(local, self.group)
+
+        if capturing:
+            self._captured_staging.add(key)
+        buffers = self.staging[key]
+        if chunk == key[0]:
+            return buffers
+        # Trim each slot's contiguous prefix, preserving the second slot's offset.
+        return [
+            b.flatten(1)[:, : self.world * chunk].view(2, self.world, chunk)
+            for b in buffers
+        ]
+
+    def _reserve_staging(self, previous: tuple[int, torch.dtype] | None) -> bool:
+        if previous is not None and previous not in self._captured_staging:
+            victim = previous
+        elif len(self.staging) < self.max_buffers:
+            return True
+        else:
+            victim = next(
+                (k for k in self.staging if k not in self._captured_staging), None
+            )
+            if victim is None:
+                return False
+
+        # Queued copies may still target the old peer mappings.
+        torch.cuda.synchronize()
+        del self.staging[victim]
+        self._release_shared()
+        return True
 
     def pipelined_attention(
         self,
@@ -1808,6 +1898,10 @@ def plain_exchange_ready(group, nbytes: int) -> bool:
             and nbytes >= threshold
             and current_platform.is_blackwell()
         )
+    # Replay cannot advance the Python slot counter. Use NCCL even if
+    # eager warmup already initialized the plain IPC transport.
+    if enabled and torch.cuda.is_current_stream_capturing():
+        return False
     return ipc_a2a_multi_ready(group, enabled)
 
 
@@ -1830,9 +1924,38 @@ def ulysses_pipelined_attention(
     when the Ulysses group cannot use it (the caller keeps its NCCL path).
     See ``IpcA2AMultiState.pipelined_attention`` for the arguments."""
     from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_group
+    from sglang.multimodal_gen.runtime.platforms import current_platform
 
     group = get_sp_group().ulysses_group
-    if group is None or not ipc_a2a_multi_ready(group, enabled=True):
+    if group is None:
+        return None
+    if current_platform.is_rocm():
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            SDMA_A2A,
+            sdma_a2a_ready,
+        )
+
+        if (
+            torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+            or not sdma_a2a_ready(group)
+        ):
+            return None
+        return SDMA_A2A.pipelined_attention(
+            q,
+            k,
+            v,
+            attend,
+            groups,
+            fill=fill,
+            sequential=sequential,
+            signature=signature,
+            replicated=replicated,
+            replicated_first=replicated_first,
+            attend_into=attend_into,
+            fill_all=fill_all,
+        )
+    if not ipc_a2a_multi_ready(group, enabled=True):
         return None
     return IPC_A2A_MULTI.pipelined_attention(
         q,
