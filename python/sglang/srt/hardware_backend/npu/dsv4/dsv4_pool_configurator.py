@@ -101,12 +101,9 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             draft_bytes = 0
             if (
                 kvc.spec_algorithm.is_dspark()
-                and kvc.draft_runners
+                and self._dspark_draft_layers > 0
                 and uses_draft_swa_ring()
             ):
-                layers = sum(
-                    int(r.layer_info.num_effective_layers) for r in kvc.draft_runners
-                )
                 ring = get_draft_swa_ring_size(
                     self.sliding_window_size, draft_tokens, self.page_size
                 )
@@ -114,7 +111,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                 page_bytes = v4_layout.page_bytes(
                     self.page_size, self.qk_nope_head_dim, self.qk_rope_head_dim
                 )
-                draft_bytes = pages * layers * page_bytes
+                draft_bytes = pages * self._dspark_draft_layers * page_bytes
             self.request_window_bytes = max(
                 self.request_window_bytes, spec.nbytes + draft_bytes
             )

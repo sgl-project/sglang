@@ -144,6 +144,28 @@ def _dense_draft_cell_size(
     return cell_size
 
 
+def _dflash_draft_runner_cell_size(
+    draft_runner: ModelRunner, *, draft_tp: int, dcp_size: int
+) -> int:
+    from sglang.srt.speculative.dflash_utils import dflash_draft_cell_size_per_token
+
+    draft_mc = draft_runner.model_config
+    cell_size = dflash_draft_cell_size_per_token(
+        draft_model_config=draft_mc,
+        draft_num_layers=int(draft_runner.layer_info.num_effective_layers),
+        draft_kv_cache_dtype=draft_runner.kv_cache_dtype,
+        tp_size=draft_tp,
+    )
+    if cell_size <= 0:
+        return 0
+    loc_scale = sizing_helpers.draft_loc_space_scale(
+        hf_config=draft_mc.hf_config,
+        use_mla_backend=draft_runner.use_mla_backend,
+        dcp_size=dcp_size,
+    )
+    return int(cell_size) * loc_scale
+
+
 def dflash_draft_kv_follows_target_swa(kvc: KVCacheConfigurator) -> bool:
     """Whether the target sizes its compact-window DFLASH draft pool per
     sliding-window token (SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV). The draft's whole
@@ -400,24 +422,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         draft_dtype_str = draft_runner.kv_cache_dtype_str
 
         if draft_runner.spec_algorithm.is_dflash_family():
-            from sglang.srt.speculative.dflash_utils import (
-                dflash_draft_cell_size_per_token,
+            return _dflash_draft_runner_cell_size(
+                draft_runner, draft_tp=kvc.draft_attn_tp_size, dcp_size=dcp_size
             )
-
-            cell_size = dflash_draft_cell_size_per_token(
-                draft_model_config=draft_mc,
-                draft_num_layers=draft_num_layers,
-                draft_kv_cache_dtype=draft_dtype,
-                tp_size=kvc.draft_attn_tp_size,
-            )
-            if cell_size <= 0:
-                return 0
-            loc_scale = sizing_helpers.draft_loc_space_scale(
-                hf_config=draft_mc.hf_config,
-                use_mla_backend=draft_runner.use_mla_backend,
-                dcp_size=dcp_size,
-            )
-            return int(cell_size) * loc_scale
 
         draft_hisparse_scale = (
             parse_hisparse_config().host_to_device_ratio
@@ -1153,25 +1160,11 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             draft_kv_size = torch._utils._element_size(draft_runner.kv_cache_dtype)
 
             if draft_runner.spec_algorithm.is_dflash_family():
-                from sglang.srt.speculative.dflash_utils import (
-                    dflash_draft_cell_size_per_token,
+                runner_bytes = _dflash_draft_runner_cell_size(
+                    draft_runner, draft_tp=draft_tp, dcp_size=dcp_size
                 )
-
-                draft_num_layers = int(draft_li.num_effective_layers)
-                cell_size = dflash_draft_cell_size_per_token(
-                    draft_model_config=draft_mc,
-                    draft_num_layers=draft_num_layers,
-                    draft_kv_cache_dtype=draft_runner.kv_cache_dtype,
-                    tp_size=draft_tp,
-                )
-                if cell_size <= 0:
+                if runner_bytes <= 0:
                     continue
-                loc_scale = sizing_helpers.draft_loc_space_scale(
-                    hf_config=draft_mc.hf_config,
-                    use_mla_backend=draft_runner.use_mla_backend,
-                    dcp_size=dcp_size,
-                )
-                runner_bytes = int(cell_size) * loc_scale
                 if follows_swa:
                     self._draft_follows_swa = True
                     self._draft_swa_cell_bytes += runner_bytes
