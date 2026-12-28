@@ -592,14 +592,10 @@ class WanTransformerBlock(nn.Module):
                 prefix=add_prefix("attn1", prefix),
             )
         else:
-            # TODO Need to create mxfp8 attention scheme and port the code below
-            from sglang.multimodal_gen import envs
-
             quant_description = getattr(quant_config, "quant_description", {})
             self.use_offline_qk_rotation = (
                 quant_description.get(f"{prefix}.attn1.q_rot") == "FLOAT"
                 and quant_description.get(f"{prefix}.attn1.k_rot") == "FLOAT"
-                and envs.SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION
             )
             if self.use_offline_qk_rotation:
                 self.register_buffer(
@@ -620,7 +616,6 @@ class WanTransformerBlock(nn.Module):
                     ),
                     persistent=True,
                 )
-                quant_config.use_offline_qk_rotation = True
 
             self.attn1 = USPAttention(
                 num_heads=self.local_num_heads,
@@ -629,6 +624,9 @@ class WanTransformerBlock(nn.Module):
                 causal=False,
                 supported_attention_backends=self_attn_backends,
                 prefix=add_prefix("attn1", prefix),
+                get_rotation_buffer=(
+                    self.get_buffer if self.use_offline_qk_rotation else None
+                ),
                 quant_config=quant_config,
                 is_cross_attention=False,
             )
@@ -1147,10 +1145,8 @@ class WanTransformerBlock(nn.Module):
         """Self-attention whose q/k norm-RoPE pass writes straight into the Ulysses
         exchange blocks (this rank's own slot rows and the peers' send blocks), so no
         own-row copy of q and k runs; None, with q/k untouched, when it cannot."""
-        if (
-            type(self.attn1) is not USPAttention
-            or self.use_offline_qk_rotation
-            or not self._fuses_qk_norm_rope(query, key, rope_cos_sin_cache)
+        if type(self.attn1) is not USPAttention or not self._fuses_qk_norm_rope(
+            query, key, rope_cos_sin_cache
         ):
             return None
         q2d, k2d = (x.view(-1, x.shape[-1]) for x in (query, key))
@@ -1482,18 +1478,6 @@ class WanTransformerBlock(nn.Module):
                 sin=sin,
                 cos_sin_cache=rope_cos_sin_cache,
             )
-
-        if (
-            self.use_offline_qk_rotation
-            and self.attn1.backend is AttentionBackendEnum.FA
-            and query.shape[1:3] == key.shape[1:3]
-            and key.shape == value.shape
-            and (query.shape[0] * query.shape[1]) % 64 == 0
-        ):
-            self.q_rot = self.q_rot.to(device=query.device, dtype=query.dtype)
-            self.k_rot = self.k_rot.to(device=key.device, dtype=key.dtype)
-            query = torch.matmul(query, self.q_rot)
-            key = torch.matmul(key, self.k_rot)
 
         return self.attn1(query, key, value)
 
