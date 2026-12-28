@@ -10,6 +10,7 @@ import torch
 from diffusers.image_processor import VaeImageProcessor
 from PIL import Image
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.pipeline_configs import qwen_image as qwen_config
 from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImageEditPlusPipelineConfig,
@@ -21,7 +22,6 @@ from sglang.multimodal_gen.configs.sample.qwenimage import (
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.entrypoints import diffusion_generator as dg
 from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import DiffGenerator
 from sglang.multimodal_gen.runtime.entrypoints.utils import map_request_outputs

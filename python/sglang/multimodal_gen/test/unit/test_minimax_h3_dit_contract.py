@@ -24,6 +24,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
     SDPAImpl,
 )
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _usp_input_all_to_all_packed_qkv,
+)
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     component_attn_backend_context_manager,
 )
@@ -33,7 +36,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8LinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
-from sglang.multimodal_gen.runtime.layers.usp import _usp_input_all_to_all_packed_qkv
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     _needs_device_weight_postprocess,
 )
@@ -368,7 +370,9 @@ def test_unbucketed_varlen_attention_keeps_bcg_break(monkeypatch):
     attn.bcg_breakpoint = True
     attn._attention_backend_enum = AttentionBackendEnum.FA
     attn.to_gate_compress = None
-    attn._attention_impl = SimpleNamespace(forward_varlen=Mock(return_value=direct_out))
+    attn._attention_impl = SimpleNamespace(
+        forward_padded_single_sequence=Mock(return_value=direct_out)
+    )
 
     bcg_core = Mock(return_value=bcg_out)
     monkeypatch.setattr(h3, "_apply_qk_norm", lambda q, k, *a, **kw: (q, k))
@@ -391,7 +395,7 @@ def test_unbucketed_varlen_attention_keeps_bcg_break(monkeypatch):
             ring_active=False,
         )
         assert bcg_core.call_count == 1
-        assert attn._attention_impl.forward_varlen.call_count == 0
+        assert attn._attention_impl.forward_padded_single_sequence.call_count == 0
         torch.testing.assert_close(unbucketed, bcg_out.reshape(16, 64))
 
         bucketed = attn._attend(
@@ -408,7 +412,7 @@ def test_unbucketed_varlen_attention_keeps_bcg_break(monkeypatch):
             ring_active=False,
         )
         assert bcg_core.call_count == 1
-        assert attn._attention_impl.forward_varlen.call_count == 1
+        assert attn._attention_impl.forward_padded_single_sequence.call_count == 1
         torch.testing.assert_close(bucketed, direct_out.reshape(16, 64))
     finally:
         live_packed_prompt.reset(token)
@@ -416,28 +420,39 @@ def test_unbucketed_varlen_attention_keeps_bcg_break(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay")
 @torch.no_grad()
-def test_capture_reads_updated_device_boundaries(monkeypatch):
+@pytest.mark.parametrize("total, heads", [(512, 2), (8448, 56)])
+def test_capture_reads_updated_device_boundaries(monkeypatch, total, heads):
     from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
 
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("This parity test exercises the Blackwell CuTe FA4 build")
+    if heads == 56 and torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("The padded single-sequence path requires SM103")
     monkeypatch.setattr(flash_attn, "fa_ver", 4)
     attn = flash_attn.FlashAttentionImpl(
-        2, 128, False, 128**-0.5, packed_trailing_padding=True
+        heads, 128, False, 128**-0.5, packed_trailing_padding=True
     )
-    total = 512
     q, k, v = torch.randn(
-        (3, total, 2, 128), device="cuda", dtype=torch.bfloat16
-    ).unbind(0)
+        (total, 3, heads, 128), device="cuda", dtype=torch.bfloat16
+    ).unbind(1)
     cu = torch.tensor([0, total, total], dtype=torch.int32, device="cuda")
 
     def device_fwd():
-        return attn.forward_varlen(q, k, v, cu_seqlens=cu, max_seqlen=total)
+        return attn.forward_padded_single_sequence(
+            q, k, v, cu_seqlens=cu, max_seqlen=total
+        )
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        device_fwd()
+        with patch.object(
+            attn, "forward_varlen", wraps=attn.forward_varlen
+        ) as fallback:
+            device_fwd()
+        if heads == 56:
+            fallback.assert_not_called()
+        else:
+            fallback.assert_called_once()
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
@@ -454,7 +469,9 @@ def test_capture_reads_updated_device_boundaries(monkeypatch):
             max_seqlen=max(used, total - used),
             cu_seqlens_host=bounds,
         )
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        # The single-sequence kernel leaves the discarded query tail unspecified.
+        rows = used if heads == 56 else total
+        torch.testing.assert_close(actual[:rows], expected[:rows], rtol=0, atol=0)
 
 
 def test_pruned_adaln_lora_projection_preserves_affine_term():
@@ -1348,7 +1365,7 @@ def test_sdpa_varlen_fallback_matches_naive_packed_reference():
 
 
 @patch(
-    "sglang.multimodal_gen.runtime.layers.usp.get_ulysses_parallel_world_size",
+    "sglang.multimodal_gen.runtime.layers.attention.parallel.usp.get_ulysses_parallel_world_size",
     return_value=2,
 )
 def test_packed_qkv_exchange_preserves_rank_and_head_order(_):
@@ -1381,7 +1398,7 @@ def test_packed_qkv_exchange_preserves_rank_and_head_order(_):
         )
 
     with patch(
-        "sglang.multimodal_gen.runtime.layers.usp._usp_all_to_all_single",
+        "sglang.multimodal_gen.runtime.layers.attention.parallel.usp._usp_all_to_all_single",
         side_effect=fake_all_to_all,
     ):
         actual = _usp_input_all_to_all_packed_qkv(q_ranks[0], k_ranks[0], v_ranks[0])
