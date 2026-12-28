@@ -1,6 +1,6 @@
 # Adaptation and service workers
 
-Work only on the assigned gap, files and trial. Do not delegate or change acceptance criteria. Read the model cookbook, record deviations and follow applicable component rules (e.g. `@kernel-organization`, `@env-var-conventions`, `@speculative-naming`). Use the pinned serving revision. Keep raw evidence in the trial; send PM decisions, unresolved items and paths.
+Work only on the assigned gap, files and trial. Do not delegate or change acceptance criteria. Read the model cookbook if present, record gaps or deviations and follow applicable component rules (e.g. `@kernel-organization`, `@env-var-conventions`, `@speculative-naming`). Use the pinned serving revision. Keep raw evidence in the trial; send PM decisions, unresolved items and paths.
 
 ## S2 adaptation
 
@@ -10,13 +10,13 @@ Choose the smallest test that answers the question. Under `direct` you can sched
 - Quantization, attention or MoE: exercise the actual installed operator at representative shapes, checking layout, scales, packing, activation and dispatch. Reuse compatible operators before implementing new ones.
 - Loader, distributed execution, memory or end-to-end behavior: go directly to the required load, collective or [minimal service](#minimal-service). Do not wait for unrelated CPU suites.
 
-For a demonstrated defect or valid low GPQA score use [precision debugging](precision-debugging.md). Token drift alone is not a defect. Save the reproducer first. Capture the first failing operation, stderr and producer exit (`pipefail` for pipelines). Distinguish harness failures from runtime defects. Check relevant KB and source evidence, make the smallest fix, rebuild as needed and rerun the failing case. Record the patch, SHA256, regression and rollback. Keep unexplained failures open. Verify the integrated text path when authorized; a CPU pass or smoke request alone is not G1–G4 acceptance.
+For a demonstrated numerical or state defect use [precision debugging](precision-debugging.md). Token drift alone is not a defect. Save the reproducer first. Capture the first failing operation, stderr and producer exit (`pipefail` for pipelines). Distinguish harness failures from runtime defects. Check relevant KB and source evidence, make the smallest fix, rebuild as needed and rerun the failing case. Record the patch, SHA256, regression and rollback. Keep unexplained failures open. Verify the integrated text path when authorized; a CPU pass or smoke request alone is not G1–G4 acceptance.
 
 ## Device ownership
 
 Under `direct`, choose the smallest authorized set that tests the claim: one logical device for an isolated kernel, a topology-compatible group for a collective. Disjoint probes may run concurrently with separate writable resources and ports. Full-model loads, services and formal measurements default to all authorized devices. Never shrink a required topology because a device is busy or use a subset result as full-model evidence.
 
-In the verified target container, use one shared lock per **original logical device ID**, not a physical package, process-local rank, trial or entire run. Full jobs take the same per-ID locks. Set `ids` to authorized IDs in ascending order and `job` to the command that checks occupancy and runs the foreground test. Use Bash arrays:
+In the verified target container, use one lock per **original logical device ID** under the same `$RUN` for all cooperating workers. These locks only coordinate that run. Check for other jobs independently and wait if ownership is unclear. Full jobs take the same per-ID locks. Set `ids` to unique authorized IDs in ascending order and `job` to the command that checks occupancy and runs the foreground test. Use Bash arrays.
 
 ```bash
 [[ ${RUN:-} == /* && -d $RUN ]] && ((${#ids[@]} && ${#job[@]})) || exit 2
@@ -30,16 +30,16 @@ done
 
 Reserve exit 75 for lock contention; record job start and its real exit separately. If any lock fails the command unwinds without launching the job or holding a partial set. Never unlink lock files. Retry after release or pick an equivalent free set for a flexible probe. Escalate unresolved conflicts to PM with the pending test and evidence.
 
-Locks cover cooperating workers only. Under lock recheck the container, image, mounts, code, selected devices, memory and ports via strict SSH, Docker by ID, `npu-smi info` and `ss -ltnp`. Restrict visibility to the chosen IDs for the job process only, before runtime initialization (e.g. `ASCEND_RT_VISIBLE_DEVICES` where supported). Verify the effective mapping and record IDs, ranks and PID. If isolation is uncertain, do not launch concurrently. Do not preempt or reset. Keep locks through job exit, not just SSH submission. Reconcile live processes before retry or transfer; hand over a service only with explicit acknowledgement of its container, PID, process group, port, logs and trial.
+Under lock, recheck identity, mounts, code, selected devices and memory using strict SSH, native Docker by ID and `npu-smi info`. Check the listener in the service network namespace with `ss -ltnp` or `/proc/net/tcp{,6}`. The host view applies only to host networking. Do not treat a missing `ss` as a failed service, a free port or a reason to rebind one. Restrict visibility to the chosen IDs for the job process only, before runtime initialization (e.g. `ASCEND_RT_VISIBLE_DEVICES` where supported). Verify the effective mapping and record IDs, ranks and PID. If isolation is uncertain, do not launch concurrently. Do not preempt or reset. Keep locks through job exit, not just SSH submission. Reconcile live processes before retry or transfer; hand over a service only with explicit acknowledgement of its container, PID, process group, port, logs and trial.
 
 ## Minimal service
 
-Use the [serve example](../assets/README.md#adapt-the-scripts) as syntax, not defaults. Save the actual launch script under the trial, use `bash -n` and verify its hash. Keep required operators but disable optional graphs, speculation, overlap and fusions. Never execute unapproved model code.
+Use the [service example](../assets/README.md#service) as syntax. Verify the deployed model precision, KV and index cache storage, and actual attention compute dtype separately. Keep required quantization and operators. Disable optional graphs, speculation, overlap and fusions for smoke. Never execute unapproved model code.
 
 Resolve absolute paths before `cd`. Record PID, group, port, argv, startup log and real exit status. Stop polling when the process exits or a scheduler fails; inspect the first failing rank. Verify `/health`, `/server_info` and [one real answer](gates.md#one-real-answer-s2s3) reusable in S3. Report a live service to PM; retain it for S3 only within scope. At a stop boundary drain and verify cleanup unless the user requested a live handoff.
 
 ## S3 acceptance and baseline
 
-Reuse the S2 service if its ownership, running revision, patch, weights, topology and flags match, with no debug hooks. Recheck health and effective configuration. If a restart is necessary, drain only your own service and use the [same launch rules](#device-ownership). Reuse matching evidence for [G1](gates.md#g1-loader--config), [G3](gates.md#g3-state-graph-speculation) and [G4](gates.md#g4-serving-end-to-end). Check [one real answer](gates.md#one-real-answer-s2s3), not a benchmark. Leave G2 pending until S6. Return failures to the code owner for [triage and retest](gates.md#failure-triage-matrix).
+Reuse an uninstrumented S2 service only when its owner, serving revision, patch, weights, topology and flags match. Recheck health and effective configuration. If restarting, drain only the owned service and follow [device ownership](#device-ownership). Reuse matching [G1](gates.md#g1-loader--config), [G3](gates.md#g3-state-graph-speculation) and [G4](gates.md#g4-serving-end-to-end) evidence. Fill missing checks before timing. Send failures to the owner for [triage](gates.md#failure-triage-matrix).
 
-For performance, match `tools/config.py` to the service. Use official AISBench only. Freeze ordered inputs and hashes, exclude D warmup and report unprofiled formal P/D results separately under the [measurement rules](gates.md#tuning-checks-s3s5). Drain and verify cleanup or complete an explicit handoff.
+Run the [AISBench cases](../assets/README.md#aisbench) under the [measurement rules](gates.md#tuning-checks-s3s5). Preserve both reports. Keep the verified owner for [baseline diagnosis](performance-tuning.md#s35-baseline-diagnosis) if in scope, otherwise drain or complete an explicit handoff.

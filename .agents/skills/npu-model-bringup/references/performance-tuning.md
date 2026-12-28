@@ -1,12 +1,12 @@
 # S3.5–S5 tuning guide
 
-Before running any candidate, require the PM's [S3 entry evidence](../SKILL.md#s3-baseline). Require G1, G3 and G4 to pass; G2 is pending until S6. Return unresolved failures to the PM before launching a probe. Do only the assigned direction, using the last PM-approved control and your own trial copy. Adapt missing code, verify active dispatch, rerun affected gates and compare one change at a time. Leave the S3 reference intact. Record the rollback and result; PM decides whether to stack the feature. For authorized trials, [schedule device work directly](adaptation.md#device-ownership). Follow the [service and measurement rules](adaptation.md#s3-acceptance-and-baseline); only the owner controls an existing service. A profiling analyst needs trace paths, not device access. `@generate-profile` and `@llm-torch-profiler-analysis` are optional.
+Before S3.5–S5, including resume, check the verified control with PM. Require G1, G3 and G4, including [one real answer](gates.md#one-real-answer-s2s3). Keep [G2](gates.md#g2-gpqa-diamond-accuracy) pending for S6. Tune only the assigned direction. Change one factor in a private trial, preserve the control and record rollback. Recheck affected gates and the answer after inference changes. A failed candidate returns to its owner for repair. PM may continue independent work with a healthy control.
 
-After an inference change, recheck the affected paths and [one real answer](gates.md#one-real-answer-s2s3). Reserve [G2](gates.md#g2-gpqa-diamond-accuracy) for the final candidate, separate from timing. Do not tune on GPQA answers or use AISBench as an accuracy score.
+Only the [service owner](adaptation.md#device-ownership) controls the service and captures traces. Analysts can work from those traces. `@generate-profile` and `@llm-torch-profiler-analysis` are optional. Apply the [formal measurement rules](gates.md#tuning-checks-s3s5) separately from profiling.
 
 ## Official sources
 
-Use the SGLang checkout that will actually serve the model. Start with `E0_RESULT.json` → `evidence.repos.sglang` (`path`, `commit`); reconcile any import or revision drift in `CONTEXT.md`. Paths below are relative to `docs/docs/hardware-platforms/ascend-npus/` in that checkout unless marked repo-root.
+Use the SGLang checkout that actually serves the model. Compare its imported path and revision with `E0_RESULT.json` → `evidence.repos.sglang` (`path`, `commit`). Record any difference in `CONTEXT.md`. Paths below are relative to `docs/docs/hardware-platforms/ascend-npus/` in that checkout unless marked repo-root.
 
 | Decision | Read only the relevant section |
 | --- | --- |
@@ -16,7 +16,7 @@ Use the SGLang checkout that will actually serve the model. Start with `E0_RESUL
 | Distinguish queueing from memory or batch limits | Repo-root `docs/docs/advanced_features/hyperparameter_tuning.mdx`. Check Ascend applicability before adopting a general recommendation. |
 | Diagnose a feature result or locate a hotspot at any tuning step | Follow `optimization/profiling.mdx` for trace collection and `development/operator_performance_optimizing.mdx` for operator benchmarks. |
 
-Cross-check the recommendation with the coordinator KBs, MindIE KB, pinned source and installed runtime. Log the revision, path/section, applicable conditions and one testable change in `KNOWLEDGE_LOG.md`. Reuse that lookup until the question or revision changes. If a page is missing or conflicts with the runtime, record the gap and verify locally. Never infer unsupported status from missing documentation or claim a gain without a matched trial.
+Use the [knowledge lookup procedure](model-contract.md#knowledge-lookup) and verify each recommendation against pinned source and the installed runtime. Send the PM the revision, path or section, applicable conditions and one testable change. Missing documentation leaves applicability open.
 
 ## S3.5 baseline diagnosis
 
@@ -29,9 +29,9 @@ Start from the verified S3 service and its unprofiled P and D results. Preserve 
 
 ## Diagnose a tie or regression
 
-Use profiling whenever it can guide the next change. For a baseline fix or feature, investigate a flat or worse result on each affected phase before closing the investigation. A speedup in P does not explain a regression in D.
+Use profiling to guide the next change. Investigate a tie or regression in each affected phase, including after a baseline fix.
 
-1. **Compare the same work.** Keep the unprofiled AISBench results. Have the service owner collect short, warmed control and candidate traces with `msprof` or `torch_npu.profiler` in separate diagnostic windows. Reuse matching traces. Match the frozen workload and deployment except for the change under test. Check actual batches, cache reuse and any coupled changes. If a dependency also changed, isolate it or limit the finding to the combination.
+1. **Compare the same work.** Use the [baseline trace method](#s35-baseline-diagnosis) for both paths. Match the deployment except for the change under test. If a dependency also changed, isolate it or limit the finding to the combination.
 2. **Prove execution and account for time.** Locate the expected calls on the host and device timelines. Quantify coverage and fallback at the measured shapes. Compare time per equivalent batch or delivered token on the critical rank and its peers. Show where time was saved, added or hidden by overlap. Include exposed copies, synchronization, idle gaps and communication. Flags, stack samples and summed kernel durations alone cannot establish this.
 3. **Test the explanation.** For graphs, compare replay coverage with refresh and copy costs. For overlap, measure concurrent work and waits at the join. For near-zero speculative acceptance, check proposals and verification against the same committed history, positions and KV state. Separate draft and verify cost per committed token. Investigate unexpected counters even when the feature ran.
 4. **Resolve or keep open.** If dispatch is missing, falls back unexpectedly or reveals a defect, correct it, recheck affected gates, profile the fix and retime without instrumentation. Reuse valid unprofiled results for unchanged builds and settings. Repeat a matched comparison if noise could explain the difference. Cite both traces, the mechanism and unprofiled measurements for any no-gain verdict. If capture fails, distorts the path or leaves the cause unclear, record the gap and next test. Continue independent work with the verified control.
@@ -51,8 +51,8 @@ Use profiling whenever it can guide the next change. For a baseline fix or featu
 ## S5: improve and confirm the operating point
 
 - **Reuse first.** Check the [operator catalog](operator-catalog.md) and [related fixes](model-contract.md#related-prs). Verify actual dispatch, scaling, clipping order, rounding, padded rows and fallback for the installed version.
-- **Profile P and D separately.** Trace the critical rank and its peers through host preparation, launches, collectives and device idle gaps. Count only exposed time. A shorter host step can overlap an unchanged device step.
+- **Profile P and D separately.** Apply the [baseline trace method](#s35-baseline-diagnosis) to the selected deployment after existing fusions. Reuse valid traces for unchanged paths. Prioritize remaining exposed time on the critical path.
 - **Remove redundant work.** Check repeated casts, transposes and index expansion. Fold constants or prepack weights at load time only after checking every consumer, including cached and draft paths. Preserve an unfused control. Write new performance kernels only for remaining measured gaps. Verify service gains without profiling.
 - **Host.** For exposed stalls, trace data-dependent indexing, scalar reads and device-to-host copies. Check whether valid metadata already exists where it is consumed and how it stays current. For input starvation, isolate tokenization, output processing and process affinity within assigned CPUs. Leave host-wide settings untouched.
-- **Capacity and load.** Inspect redundant KV, index and workspace allocations before sizing the final graph, draft and communication buffers. Measure capacity separately from same-load speed and maximum eligible throughput. Tune batch limits and admitted requests one at a time.
-- **Search and accept.** Freeze the server for each client sweep. Start at the agreed point (default C32/N64). If latency misses, try lower concurrency; if it passes, increase and refine near the boundary. Do not sweep when fixed. Keep at least one full batch; if more requests are needed, freeze a new dataset and rerun the control. Compare finalists against matched controls at the same concurrency using [the measurement gates](gates.md#tuning-checks-s3s5). Retain the original point and report the best observed eligible results, not a theoretical maximum.
+- **Capacity and load.** Inspect redundant KV, index and workspace allocations before sizing the final graph, draft and communication buffers. Distinguish submitted requests, admitted requests and active rows per group. Tune one limit at a time. Report capacity separately from same-load speed and maximum eligible throughput.
+- **Search and accept.** Freeze the server for each client sweep. Start at the agreed point. If latency misses, try lower concurrency. If it passes, increase and refine near the boundary. Do not sweep a fixed load. Keep at least one full batch. If more requests are needed, freeze a new dataset and rerun the control. Verify finalists against matched controls at the same concurrency in alternating AB/BA order. Retain the original point and report the best observed eligible results or the misses.

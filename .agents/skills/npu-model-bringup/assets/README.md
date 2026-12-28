@@ -1,69 +1,60 @@
 # Bring-up examples
 
-| File | Use |
+| Stage | Private copy or reference |
 | --- | --- |
-| [config/e0.example.json](config/e0.example.json) | Copy to a private `e0.json` for environment setup only. |
-| [serve/serve.sh](serve/serve.sh) | A3 MoE tuning example with fused dispatch and decode graphs. Adapt the copy to the actual model. |
-| [S3 answer check](../references/gates.md#one-real-answer-s2s3) | Reuse the S2 answer or send one `curl` request. |
-| [S6 accuracy](eval/eval_gpqa.sh) | EvalScope GPQA-Diamond, 198 questions on the final deployment only. |
-| [Pure P](bench/bench_16k_0k_r0_p0_cc32_rr0_n64.sh) | 16,384 in, 1 out, little or no prefix reuse. |
-| [Pure D](bench/bench_16k_1k_r100_p1_cc32_rr0_n64.sh) | 16,384 in, 1,024 out, native single-prefix prewarm. |
+| E0 | [e0.example.json](config/e0.example.json) → coordinator `e0.json` |
+| S2 | [serve.sh](serve/serve.sh) → `serve/mix/serve.sh` after adapting the tuning example for smoke |
+| S3 | [One real answer](../references/gates.md#one-real-answer-s2s3) and separate [P](bench/bench_16k_0k_r0_p0_cc32_rr0_n64.sh) and [D](bench/bench_16k_1k_r100_p1_cc32_rr0_n64.sh) scripts in `bench/` |
+| S3.5–S5 | [Profiling and retests](../references/performance-tuning.md), keeping the S3 originals |
+| S6 | [eval_gpqa.sh](eval/eval_gpqa.sh) → `eval/eval_gpqa.sh` on the E0-selected client |
 
 ## Bootstrap
 
-Run on the coordinator with Python 3.11+. `$SKILL` is the absolute path to `npu-model-bringup`. In a **new private run directory** outside the checkout, fill `e0.json` with the SSH alias, platform, access mode, `container.image`, dedicated model directory and a fresh absolute, container-local `work_root`. In Codex, leave `mindie.client` unset for auto-detection. Outside the client, provide the integration ID (e.g. `codex` or `cc`), not a hostname. Never put credentials in JSON. For creation the example assumes a trusted image and approval for `privileged: true`, host networking and host IPC. Never infer privilege merely from a supplied image. For an existing container, replace `image` and `privileged` with its approved `name`. The bootstrap runs first; consult [E0 recovery](../references/e0-recovery.md) only for a specific blocker.
+Use the [E0 worker instructions](../references/environment.md) for the setup command and modes. The coordinator needs Python 3.11+. `$SKILL` is the absolute skill directory. Choose `target.machine_type` from `A3` and `A5`. Device visibility checks cover all host logical devices. A later job may use only its authorized subset.
 
-```bash
-python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --dry-run --json
-python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --apply --json
-```
+Optional settings in `e0.json` include the following fields.
 
-- `--apply` installs and checks MindIE-Agent for KB access on the coordinator. E0 uses SSH with host-key checks for inventory and native Docker for provisioning. It also prepares the repos and private AISBench settings. No host registration is required. Keep `E0_CONTAINER.json` for retries. The generated container runs only `sleep infinity`. A named existing container is inspected, not created or restarted. The script does not download weights or run inference. E0 never computes on NPU. Use `target.npu_mode=static-only` for setup only (default); use `direct` for an authorized run. Old shared/exclusive configs must be reviewed and updated explicitly; never infer compute permission. Do not reuse a stale generated `config.py`: use a fresh work root if it differs.
-- Without `--apply`, verify the existing setup only. `--dry-run` returns `planned` without contacting the target or writing receipts. A single-phase check (`--phase local|host|container|repos|benchmark|kb|accuracy`) cannot replace the full receipt. Remote phases repeat prerequisite inventory checks.
-- Exit `0` is success or a plan, `1` is a failed step, `2` is a bad config. Only `status=ok, phase=all` passes E0. The coordinator writes `E0_RESULT[.<phase>].json` beside the input. Use one config directory per run. Inspect only the failing component, retry, and transfer the full receipt as evidence. Check `npu-smi info` and `ss -ltnp` before compute. Busy or unhealthy devices are not available.
-- Optional settings: `target.host/user/port/ssh_config/identity_file`, `mindie.bin`, `mindie.bundle_dir` (trusted offline release containing `install.py`), `mindie.auto_install=false`, `container.image` (compare local image ID), `container.approved_mounts` (reviewed `source:destination:ro|rw` strings), `model.served_model_name`, `aisbench.host_ip/host_port/pod_info`, `kb.root` (local only). Use `repos.sglang`, `repos.sgl-kernel-npu`, `repos.ops-transformer`, `aisbench.benchmark`, `aisbench.tools`, `kb.repos.sglang-kb`, `kb.repos.cannbot-knowledge` for `{ "url": "...", "ref": "..." }` overrides. Reuse matching clean checkouts without silently advancing branches; use a fresh root to refresh or avoid dirty checkouts. Offline Git mirrors use absolute `file:///...` URLs on the machine doing the clone.
-- `work_root/aisbench/bin/ais_bench` uses the image Python. E0 verifies the GSM8K and stream client imports, not just `--help`. Missing allowlisted wheels (including `evaluate` and `janus`) go into private `aisbench/lib`. The private model template declares streaming at model level before AISBench validates latency. Existing different files are never overwritten; see E0.5.
+- `target.host`, `user`, `port`, `ssh_config`, `identity_file` control SSH. `host` takes precedence over `alias`. Keep the approved route and verify the actual endpoint. Use paths only for identities.
+- Codex can auto-detect the client. Otherwise set `mindie.client` to the integration ID, e.g. `cc`. Set `mindie.bin`, a trusted offline `mindie.bundle_dir` containing `install.py`, or `mindie.auto_install=false` as needed.
+- For an existing container, optional `container.image` verifies the image ID. List only explicitly reviewed extra mounts in `container.approved_mounts` as `source:destination:ro|rw`. Never authorize a broad home or work bind. Keep `work_root` inside the container and separate from mounts.
+- `model.served_model_name` and `aisbench.host_ip`, `host_port`, `pod_info` configure the client. Verify against the actual service before sending traffic.
+- Set `kb.root` on the coordinator. Override `repos.sglang`, `repos.sgl-kernel-npu`, `repos.ops-transformer`, `aisbench.benchmark`, `aisbench.tools`, `kb.repos.sglang-kb` or `kb.repos.cannbot-knowledge` with `{ "url": "...", "ref": "..." }`. Use absolute `file:///...` mirrors on the cloning machine. Preserve clean pins. `ops-transformer` prefers the matching CANN branch and can fall back to `master` if unavailable. Retain the original repository receipt for offline checks or specify the verified ref explicitly.
 
-The E0 worker runs the setup. The PM uses the returned receipt digest for a local read-only check: `python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --handoff "$RECEIPT_SHA256" --json`. This compares the full receipt to the exact config bytes, runtime evidence and applicable creation binding. Compare `action`, target, scope, image and paths to the approved request. It never probes the host, refreshes evidence or authorizes a launch. A changed or older receipt without a config digest needs reconciliation, not a blind retry.
+Use `--phase local|host|container|repos|benchmark|kb|accuracy` only to isolate a step. The bootstrap checks prerequisites for remote phases. A check can use scratch files. The full receipt is `E0_RESULT.json` and targeted checks use `E0_RESULT.<phase>.json`. Exit 1 indicates a failed step. Configuration errors exit 2 without writing a new receipt. The [PM handoff](../SKILL.md#e0-environment) verifies saved evidence locally and cannot establish current device availability.
 
-## Where fixed steps run
-
-`scripts/e0/e0_bootstrap.py` is the only setup command. It checks `accuracy` with Python in the verified container first; the other six phases use `install_mindie.sh`, `setup_host.sh`, `create_container.sh`, `prepare_repos.sh`, `prepare_aisbench.sh`, `prepare_kb.sh`. Invoke only the Python entry point so that host identity, `--apply`, run binding and pre-start validation stay in effect. No model calls, NPU compute, broad data mounts or automatic container replacement. Diagnostics go to stderr; stdout is the receipt.
-
-Select `target.machine_type` from `A3` or `A5`. Use the actual target image and model path. The coordinator compares the platform with the probed product and any explicit image tag marker. New A5 containers set `ASCEND_USE_FIA=1`; keep it enabled in A5 service copies. Device IDs control topology, physical card counts control AISBench normalization. Run `python3 -I "$SKILL/tests/test_workflow.py" -v` for CPU-only regressions.
-
-For new containers, if a `devlib/device` directory precedes the mounted HAL driver directory in the image library path, Docker puts the driver before that directory. Other entries retain their relative order. `evidence.container.hal_library` records the loaded HAL when visible. Existing containers are never patched.
-
-Keep the original full or repository-phase receipt with the binding. The default `ops-transformer` selection prefers the CANN version branch and can fall back to `master` when the upstream has no matching branch. An offline check uses the recorded ref and commit for the same container, image, CANN version, path and origin. Without that evidence, specify the verified ref explicitly; a shallow checkout alone cannot establish that a branch was missing upstream.
+E0 prepares a private `work_root/aisbench/` with a `bin/ais_bench` launcher using the image Python and private dependencies under `lib/`. It checks GSM8K and streaming imports and the model-level stream setting. Preserve changed files and follow [E0 recovery](../references/e0-recovery.md) on conflicts.
 
 ## Accuracy
 
-E0 checks the bound image's Python and EvalScope entry point, rule judge, report API and offline adapter before installing anything for accuracy. Use the recorded `evidence.accuracy.runtime` and version for every comparison. `--phase accuracy` rechecks host and container identity but does not provision a container. Under `--apply`, reuse verified data or stage only the pinned `train.jsonl` from [AI-ModelScope/gpqa_diamond](https://www.modelscope.cn/datasets/AI-ModelScope/gpqa_diamond) via the coordinator. Require its SHA256 and all 198 samples; never replace conflicting files. A check does not install or stage data.
+E0 checks the bound image's EvalScope CLI, rule judge, report API and offline adapter. `--phase accuracy` rechecks the host and existing container. With `--apply`, missing data can be staged from the coordinator using the pinned [GPQA-Diamond train.jsonl](https://www.modelscope.cn/datasets/AI-ModelScope/gpqa_diamond). Never overwrite conflicting data. For offline setup pre-stage that file under the coordinator's `accuracy/gpqa_diamond/` beside `e0.json`.
 
-- `container`: use the installed CLI with the image Python inside the same verified container. No pip install, extra host mount or tunnel. Copy the verified full E0 receipt unchanged into the private trial, verify its digest and point `RECEIPT` there. Never use another run's binding.
-- `coordinator`: only when the image client is absent or incompatible. Reuse the private `accuracy/venv` beside `e0.json` or install `evalscope==1.16.0` there. Use the original full receipt and a verified loopback-only SSH tunnel (`-N -o ExitOnForwardFailure=yes -L 127.0.0.1:<local-port>:127.0.0.1:<service-port>`) for a remote service. Stop only this tunnel afterward. Never send prompts to an external service. For offline setup pre-stage the pinned file under `accuracy/gpqa_diamond/` and supply a trusted wheelhouse via `PIP_NO_INDEX=1` and `PIP_FIND_LINKS` if needed.
+Use `evidence.accuracy` from the verified full receipt. The runtime must match `runtime`, `version`, `cli`, dataset directory and digest. A check without `--apply` can try an existing coordinator installation if the image lacks the dataset. This alone says nothing about compatibility of the image client.
 
-At S6, before stopping the final service, copy [eval_gpqa.sh](eval/eval_gpqa.sh) to the selected trial's `scripts/<model>/eval/`. Set `RUNTIME`, `ROOT` (parent of `dataset_dir`), `RECEIPT`, `MODEL` (the actual served ID) and `API_URL`. Use **16 concurrent requests, max_tokens 65536**. Check that the served context and KV capacity can accommodate the longest prompt plus that output budget. This is an output cap, not a forced length.
-
-Default to `temperature=1.0` and `top_p=0.95`. Omit `top_k` rather than sending a placeholder. Keep these defaults unless the user specifies otherwise. Keep [G2](../references/gates.md#g2-gpqa-diamond-accuracy) fixed. Run `bash eval_gpqa.sh` without arguments; record its exit and the printed fresh output directory. `G2=pass` with exit 0 is eligible; `G2=fail` with exit 10 means low accuracy. Missing verdicts are invalid even if a subprocess exits 0. Keep the full native report, predictions, reviews and effective configuration private.
+- `container` uses the same container and its installed Python and CLI. Copy the full receipt unchanged to the private trial and verify its digest. Use the service's loopback endpoint.
+- `coordinator` uses the private `accuracy/venv`. Setup installs `evalscope==1.16.0` there only if needed. For offline installation provide a trusted wheelhouse via `PIP_NO_INDEX=1` and `PIP_FIND_LINKS`. Use the original receipt and an authorized SSH tunnel with `-N -o ExitOnForwardFailure=yes -L 127.0.0.1:<local-port>:127.0.0.1:<service-port>`. Close only this tunnel afterward.
 
 ## Adapt the scripts
 
-These are real commands, not dry runs. For static-only work, inspect the files and run `bash -n` only. After authorization, use the model cookbook, S1 contract and E0 inventory to edit private copies under `scripts/<full-model-name>/`. Keep the baseline and trial variants separate.
+Use `scripts/<full-model-name>/` in the assigned trial. Under `static-only`, inspect the examples or run `bash -n` only. For an authorized launch, use the cookbook, serving revision, S1 contract and E0 paths. Keep each variant separate, verify the copied script's syntax and digest and capture its logs and exit. Run with Bash and no arguments.
 
-- **Service:** copy to `serve/mix/serve.sh`. The A3 MoE example uses 16 logical devices on 8 physical cards. For a compatible single group use `--tp-size`, `--ep-size` and `--attn-dp-size` equal to the observed logical count (e.g. 8 on an eight-device A5). Do not also set `--dp-size` to that count. Verify head/expert partitioning, model context, page size, memory and graph batch sizes for the target. Set `ASCEND_USE_FIA=1` on A5. Remove `--trust-remote-code` unless model code is reviewed and approved.
-- **Environment:** keep the installed image's CANN setup path (`ascend-toolkit/latest/set_env.sh` or `cann/set_env.sh`). Put the mounted driver ahead of development stubs. The loopback interfaces are for one host. Check CPU affinity against the container CPU set and measure AIV, HCCL buffers, streams and allocator settings against the untuned baseline. Enable `SGLANG_NPU_USE_MULTI_STREAM` only on a model path that consumes it; try `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` separately when testing overlap. For `ascend_ops` fused decode, size `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` for actual per-rank rows including speculative verification and graph padding, not the prefill chunk.
-- **Tuning vs smoke:** the example enables full decode graphs and `ascend_ops` fused MoE. For initial smoke, set decode graphs to `disabled`, remove the decode batch list and start with the simplest working MoE backend. Omit EP and MoE-only flags on dense models. The example's 30,720-token chunk splits into 1,920 tokens per attention-DP rank. Only use the commented `fused_op_max_tokens_per_rank` variant if the target parser supports it; recheck capacity when topology changes. The service example uses `--disable-radix-cache` for P. Omit it for D. A running radix-enabled service can also measure P when the prompts share little text.
-- **Bench:** copy both scripts to `bench/`. Match `AISBENCH` and `tools/config.py` to the service. Set `--npu_num` to the physical card count and D's `--dp` to the number of prefix caches to warm (16 here). Both cases use 64 formal requests, concurrency 32 and unlimited request rate. Run each separately after checking `/server_info`. For repeat P trials preserve the baseline JSONL, verify its SHA256 and add `--dataset <frozen-jsonl>` to the command. A seed alone does not fix the questions.
-- **Run:** sync the reviewed copies, verify hashes and device/port availability, then run each script with Bash and no arguments. Capture logs in the trial directory. Do not run concurrent clients against the same tools checkout.
+### Service
 
-Both cases use `tools/GSM8K.jsonl` as the source of question text, not as an accuracy test. `--dataset_type` selects how to build prompts, not the corpus. The wrapper repeats or truncates tokenized questions to the requested length. `normal` may reuse an existing file; `prefix_cache` with `--prefix_seed 42` and 100% repetition shares one question across the warmup and formal requests. `--dataset` takes a prepared JSONL path, not the name `gsm8k`.
+The A3 example illustrates tuning with 16 logical devices on 8 physical packages. For S2 smoke disable decode graphs, remove the decode batch list and replace the optional fused MoE configuration with the simplest compatible backend. Omit EP and MoE flags on dense models. Keep required precision and cache semantics. Remove `--trust-remote-code` unless the code was reviewed and approved.
 
-Read the official AISBench total and request details. For D, use the second report and exclude prefix warmup. `--repeat_rate 100%` controls prompt repetition. Confirm 64/64 successes and report actual lengths and cache reuse using the [tuning checks](../references/gates.md#tuning-checks-s3s5).
+Use the observed device count and valid head and expert partitioning. In the example, `--tp-size`, `--ep-size` and `--attn-dp-size` are equal. Do not set `--dp-size` to that count as well. Check context, memory, page size and graph batches. The example splits a 30,720-token chunk into 1,920 per attention group. Use the commented `fused_op_max_tokens_per_rank` variant only if supported. For fused decode, size `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` for actual rows including speculative verification and padding.
 
-For a native stable summary, reuse the formal output directory as `out`. Do not rerun requests or overwrite total. If the required files are missing, report that stable is unavailable.
+Use the installed CANN setup path and put the mounted driver ahead of development stubs. New A5 containers set `ASCEND_USE_FIA=1`. The loopback interfaces assume one host. Verify CPU affinity and measure AIV, HCCL buffers, streams and allocator settings against the baseline. Enable `SGLANG_NPU_USE_MULTI_STREAM` only on a path that consumes it. Test `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` separately.
+
+### AISBench
+
+Match `AISBENCH` and `tools/config.py` to `/server_info`. Serialize clients using the same tools checkout. Set `--npu_num` to physical packages and D's `--dp` to the number of prefix caches to warm. Use [the measurement contract](../references/gates.md#tuning-checks-s3s5) for workloads, validity and scoring.
+
+Both scripts use `tools/GSM8K.jsonl`. The wrapper repeats or truncates tokenized questions. `normal` may reuse an existing file. Preserve the baseline JSONL and its SHA256 and use `--dataset <frozen-jsonl>` on repeat P runs. A running radix-enabled service can measure P when reuse is low. For D remove `--disable-radix-cache`. Preserve `--prefix_test`, `--prefix_seed 42` and `--repeat_rate 100%`. They construct and warm a shared prefix. Read the second report for D.
+
+For an optional native stable summary use the formal output directory as `out`. Preserve total and send no more requests. Check the actual subdirectory and configuration names first. If required files are missing, record that stable is unavailable.
 
 ```bash
+set -o pipefail
 folder=performances/vllm-api-stream-chat
 mkdir "$out/stable" && mkdir -p "$out/stable/$folder" &&
     cp -r --reflink=auto "$out/$folder/"{gsm8k_details.jsonl,db_data} "$out/stable/$folder/" &&
@@ -71,3 +62,7 @@ mkdir "$out/stable" && mkdir -p "$out/stable/$folder" &&
         --mode perf_viz --summarizer stable_stage --work-dir "$out" --reuse stable \
         2>&1 | tee "$out/stable/summary.log"
 ```
+
+### S6 evaluation
+
+Before stopping the final service, use the [selected runtime](#accuracy). The two example model names are independent placeholders. In the trial copy set `RUNTIME`, `ROOT` (parent of `dataset_dir`), `RECEIPT`, `MODEL` (actual served ID) and `API_URL` (verified loopback service or tunnel). Check all parameters against [G2](../references/gates.md#g2-gpqa-diamond-accuracy). Run `bash eval_gpqa.sh` once. Record the exit and fresh output path. A valid verdict requires both the printed `G2=pass` and exit 0, or `G2=fail` and exit 10. Missing or conflicting verdicts are invalid. Keep the native report, predictions, reviews and effective settings private.

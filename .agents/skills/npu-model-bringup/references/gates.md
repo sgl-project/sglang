@@ -1,19 +1,20 @@
 # Gates, Evidence, and State Templates
 
-Read this before G1–G4, before creating state files, and when a gate fails. For E0 failures see [E0 recovery](e0-recovery.md).
+Read only the section needed for the current decision. For E0 failures see [E0 recovery](e0-recovery.md).
 
 ## E0 environment evidence (before S1)
 
 Link the full `E0_RESULT.json` and its SHA256 in `CONTEXT.md` instead of copying its payload. A plan or partial run is not a pass. Record the following in the receipt or supplement missing fields in `CONTEXT.md`:
 
 - MindIE-Agent version/shim path and `mindie doctor --json` outcome (plus remediation if any, e.g. privacy `local-only` reset)
-- current client integration status (healthy or CLI fallback declared)
+- current client integration and doctor result. A CLI fallback for KB queries still requires a healthy integration.
 - `evidence.accuracy`: selected runtime and container ID if applicable, EvalScope version and executable, GPQA-Diamond revision, directory, data digest and offline sample count (198)
 - target alias/IP, verified host key fingerprint, SSH/auth method (no secrets), native `npu-smi` health and occupancy, physical card count and matching logical device nodes
-- container name + image ID/labels + mounts (only user-authorized user-data mounts, weights dir read-only default; tool-managed compiler cache mounts allowed; no host home/work/evidence bind mounts), host/container NPU device count (`npu_devices` must show all host devices by default; subset only on explicit user request), weights path/file stats, repo remotes/refs/commits/dirty state for SGLang, kernel, CANN knowledge-base, SGLang knowledge-base, and `ops-transformer` (CANN-matched branch) repositories, `python3`/`torch_npu`/CANN versions, host Python version, execution scope, busy device IDs and port check before compute
-- any user-approved exception (e.g. missing container creation pending) in `STATE.md` `waivers`
+- container ID, image ID, verified mounts and read-only model directory. E0 requires the full host logical device mapping. Restrict later jobs to the authorized IDs even if more are visible.
+- container Python, `torch_npu`, CANN, runtime device count, repository pins, AISBench verification, coordinator KBs and any import drift. Verify live port availability and occupation at launch.
+- any user-authorized change to scope or acceptance criteria, recorded by PM in `STATE.md`
 
-On a failed E0 step, record `stage: blocked` with the command, error and remediation. After a full successful receipt, honor the requested stopping point or enter S1 directly.
+For a failed E0 step, preserve the original error, exit and evidence and follow [recovery](e0-recovery.md). Reserve a blocked run for a genuine unresolved dependency. Before the target run exists, keep this record on the coordinator.
 
 ## S1 contract evidence (before adaptation)
 
@@ -21,12 +22,17 @@ Link the collector summary, `KNOWLEDGE_LOG.md` and the [S1 handoff](model-contra
 
 ## Tuning checks (S3–S5)
 
-Use the formal AISBench total only. Keep the original reports, per-request details, server counter deltas, warmup and compile audit. Read the official formal `gsm8k.json`, `gsm8k_details.jsonl` and timing data directly. The first report of a native D prefix test is warmup, not a measurement. Check `/server_info` before sending requests. The latency test is separate from request validity: exceeding a limit is a valid measurement but not an eligible result. Missing, failed, profiled, timed-out, compiling or mismatched runs are not comparable. Stable-stage visualization reuses the same outputs; it does not replace total.
+Use the [official AISBench examples](../assets/README.md#aisbench) with GSM8K, C32/N64 and request rate 0 by default. Freeze the JSONL and ordered prompt hashes. Require all requested cases to succeed. Use the formal `total` only. The first D prefix report is warmup. Keep the official `gsm8k.json`, `gsm8k_details.jsonl`, timing data, server counter deltas, warmup and compile audit. Exclude profiled, compiling, incomplete, timed-out or mismatched runs. An optional native stable summary reuses the same outputs. A valid latency miss is still a useful control.
+
+| Phase | Default workload | Eligibility | Maximize |
+| --- | --- | --- | --- |
+| P | ~16K input, 1 output, low prefix reuse | TTFT p95 < 6,000 ms | Input tokens/s |
+| D | ~16K input, 1,024 outputs, high reuse after native prefix warmup | TPOT p95 < 20 ms | Output tokens/s |
 
 - Target 16K input and preserve the same ordered requests across comparisons. Small template or tokenizer differences need no trimming or reruns.
-- Judge the workload as a whole. P should prefill most of the prompt. D should reuse most of the warmed prefix. Both allow small deviations, including shared template tokens in P and page-aligned reuse in D. Report actual lengths, cached tokens and hit rate from request details or server counters. Check the setup only if reuse materially changes the workload, such as D running cold.
+- Judge the workload as a whole. Small shared prefixes in P and short page-aligned tails in D are valid. Report actual lengths, cached tokens and hit rates from request details or server counters. Investigate material deviations such as cold D. Never patch, restart or rerun just to reach 0% or 100% reuse.
 - If timing is flagged invalid, check the resolved model-level stream setting and raw event times. Keep suspect latency diagnostic; never silence the warning or promote an invalid run.
-- For the default scenario use per-request TTFT (first token minus start) or TPOT (elapsed after first token divided by output length minus one). Compute p95 over all successful formal requests using linear interpolation, in ms, before rounding. Require P < 6,000 ms or D < 20 ms respectively; equality fails. Do not substitute average or another percentile. Record input tokens/s for P and output tokens/s for D, both from the official total. Per-card throughput uses physical packages.
+- Compute TTFT as `first_token_time - start_time` and TPOT as `(last_token_time - first_token_time) / (output_tokens - 1)` for outputs longer than one token. Convert to ms and take the linearly interpolated p95 over all successful formal requests before rounding. Equality misses the strict target. Use physical packages for per-card throughput.
 - Compare like phases with the same workload, precision, input digest, device set and concurrency. For topology trials change only the parallel split and its required dependencies. Establish a fresh control at the chosen split before claiming any subsequent feature gain. A concurrency sweep locates operating points, not a feature speedup.
 - Check actual execution and regressions in G1, G3 and G4. Defer G2 to S6. Joint eligibility requires both phases on the same configuration and concurrency apart from phase flags. Report non-dominated points when throughput trades off; never add P and D rates or promote incomplete pairs.
 - For each [tuning experiment from S3.5 onward](performance-tuning.md), record the hypothesis, applicability, effective path, patch/config SHA, P and D results or gaps, quality, rollback, decision and next action. A rejected flag alone is not an adaptation attempt. Separate tool errors from experiment failures.
@@ -36,9 +42,9 @@ Use the formal AISBench total only. Keep the original reports, per-request detai
 
 - Every conclusion in `reports/gates.md` must point to a concrete artifact: path, script, command, exit code, and SHA256 (where applicable).
 - Store raw evidence under `trials/<trial-id>/`; never overwrite an earlier attempt. Re-runs create a new trial id.
-- Lock G2 settings and the workload descriptor in `ENDSTATE.md` **before** running G2. Do not lower the threshold after seeing results. Record any prospective user-approved changes as a new comparison, not a retroactive pass.
+- In S1 initialize `ENDSTATE.md` using the [measurement contract](#tuning-checks-s3s5) and [G2 defaults](#g2-gpqa-diamond-accuracy). Fill actual workload digests and serving settings before each comparison. Only explicit prospective user changes may alter criteria.
 - Check the actual command exit status, logs, gate results and cleanup. SSH disconnects and detached launches do not prove completion. Reconcile container ID, process group, device occupancy and port before retrying. Never stop another job.
-- Percentages/ratios must cite the exact workload (prompt/output lens, concurrency, prefix reuse, sampling) and its digest. Never compare across workloads. Freeze and verify actual inputs; a seed is not a digest. Exclude any arm with runtime compilation inside the formal window.
+- Cite the workload digest and actual lengths, concurrency, reuse and sampling with any rate or ratio.
 
 ## G1 Loader / Config
 
@@ -46,7 +52,7 @@ Check:
 
 - Parse architecture, dtype, tokenizer and any quantization metadata from the actual checkpoint. Check nested configs and per-layer overrides.
 - SGLang model class resolves for this architecture; model instantiation/weight-load path reached.
-- Weight key mapping: every weight key mapped; missing/unexpected keys counted and explained (0 is target; non-zero must list exact keys and why acceptable).
+- Account for every checkpoint key. Record exact missing or unexpected keys and explain intentional exclusions such as non-text towers or separate draft weights. Verify all required text weights loaded.
 - Inventory each quantization scheme and missing operators. Check precision per projection before merging weights. Verify scales, offsets, packing, shard order, activation scaling and clipping order against the reference. Keep incompatible projections separate. Check the installed operator package version, signature and layout.
 - Reuse matching S2 tests and load logs. CPU checks can establish configuration or mapping, not real loading or device dispatch. Verify those on the actual serving revision and rerun what changed. No mandatory CPU simulation before NPU work.
 
@@ -56,12 +62,12 @@ Evidence: `trials/<id>/results/g1_*.log` (or json), key mapping report, `gates.m
 
 **S6 only, before shutdown.** During S3–S5, keep `G2=pending` and use the [G4 answer check](#one-real-answer-s2s3). A run that stops before S6 has no formal accuracy result.
 
-**Only EvalScope on the full served model decides accuracy.** Use the [GPQA script](../assets/eval/eval_gpqa.sh) and the exact tool and data prepared by E0. The named benchmark is `gpqa_diamond` (its evaluation split is named `train`), 198 questions, zero-shot, one prediction each, seed 42, built-in rule grading, primary metric `accuracy` (the `acc` alias). No subset, reused predictions, external judge, manual scoring or best-of retries. AISBench GSM8K is performance only.
+**Only EvalScope on the full served model decides accuracy.** Follow the [S6 script instructions](../assets/README.md#s6-evaluation) with the exact tool and data prepared by E0. Use `gpqa_diamond` (evaluation split `train`), 198 questions, zero-shot, one prediction each, seed 42, built-in rule grading and primary metric `accuracy/mean`. No subset, reused predictions, external judge, manual scoring or best-of retries. AISBench GSM8K is performance only.
 
 1. Lock the served model, quantization, topology, template and sampling. Use `eval_batch_size=16` and `max_tokens=65536` (an output cap, not a forced length). Default to `temperature=1.0`, `top_p=0.95` and omit `top_k`. Check `/server_info`, the served ID and room for the longest rendered prompt **plus** 65,536 output tokens. Confirm a real request reaches a final answer. Resolve insufficient context or silent clamping before evaluation.
 2. Run once on the full, uninstrumented service, separately from load tests. Require the correct model and dataset, 198 requested, successful and scored, no execution errors or truncation, and a finite native accuracy. Keep incorrect and unparseable completed answers in the native score. Never remove difficult questions. Check `execution_summary`, the primary metric, predictions and reviews, not shell success alone.
-3. **Pass** if valid accuracy is ≥70% (at least 139/198). **Fail** if valid and below 70% (including 50–60%). This default screens for obvious degradation, not parity with a published result. Only an explicit user decision before testing may replace the floor. For a low score inspect failed answers, template, quantization and actual dispatch; repair the cause and rerun all 198 under the locked criteria.
-4. **Invalid/blocked** if data, configuration, service, scorer, output budget or report is incomplete or wrong. Fix the test and repeat it in a fresh trial, preserving both attempts. Do not infer a low score or grant a pass. No independent logits or second inference engine are required. Token, logprob and tensor comparisons are diagnostic only.
+3. **Pass** if valid accuracy is ≥70% (at least 139/198). **Fail** if valid and below 70%. Only an explicit user decision before testing may replace the floor. Match the trial script to that threshold before execution. For a low score [diagnose the cause](precision-debugging.md), repair and rerun all 198.
+4. **Invalid** if data, configuration, service, scorer, output budget or report is incomplete or wrong. Repair and repeat in a fresh trial, preserving both attempts. Reserve `blocked` for a genuine external dependency. No independent inference engine or matching logits are required. Token, logprob and tensor comparisons are diagnostic only.
 
 Evidence: E0 receipt digest, model and serving revision, client script, producer exit, `configs/`, `predictions/`, `reviews/`, `reports/*/gpqa_diamond.json`, hashes, count, accuracy and verdict in `reports/gates.md`. A changed inference path needs its own G2 before acceptance; reuse a verified unchanged run.
 
@@ -72,17 +78,14 @@ Check the enabled paths for actual state corruption, not word-for-word repeatabi
 - **State and prefix reuse**: verify the same consumed prefix, expected positions and cache accounting on fresh and cached prompts at two or more lengths. Exercise whole vs chunked prefill and lengths just below, at and above the relevant page, window or compression boundary. Check logical positions, physical slots and multi-turn recurrent state or checksums where applicable.
 - **Isolation**: compare sequential and concurrent requests with different lengths. Check state after cancellation, release and slot reuse when changing allocation or scheduling.
 - **Graph replay**: verify valid row mapping and state updates in eager and replay, including a partial batch and idle ranks where applicable. Record actual replay buckets, fallback and padding. Check that stale rows do not affect valid tokens.
-- **Speculation**: verify draft, target verification and draft extension against non-speculative output. For partial acceptance, rejection or EOS check the committed prefix length, KV positions and rollback against the same accepted history. Report acceptance rate and length. Recheck with graphs enabled and disabled if the interaction changed.
+- **Speculation**: compare state transitions with non-speculative decoding on the same committed history. Check draft, target verification and draft extension. After partial acceptance, rejection or EOS, verify committed length, KV positions and rollback. Record acceptance rate and length. Recheck graph interactions when changed.
 
 Evidence: comparison scripts/results, graph-mode toggle logs, acceptance-rate log, checksum files.
 
 ## G4 Serving end-to-end
 
-- Server ready: startup log, `/health` (or `/health_generate`), `/server_info` (model, TP/DP, cache flags) recorded.
-- Real tokenizer requests (use actual tokenizer geometry; not synthetic token ids only) succeed.
-- Take `/metrics` snapshots before and after measurement windows. Record TTFT/TPOT p50/p95 and available tail metrics, throughput, preemption count (zero for stable acceptance unless explained), KV utilization and running/waiting counts. Use formal AISBench per-request results for the latency decision.
-- Separate server cold-boot/warmup from the measurement window; record warmup requests.
-- Record trial `meta.json` with all identity fields.
+- Before traffic check startup logs, `/health` or `/health_generate`, `/server_info`, model identity, parallelism and cache settings. Verify [one real answer](#one-real-answer-s2s3) through the actual tokenizer. This establishes serving readiness.
+- For performance trials, separate startup, compilation and warmup from formal timing. Take `/metrics` snapshots before and after. Record actual batch and queue counts, preemptions, KV use, throughput and applicable p50/p95 and available tail latency. Explain any preemption before claiming stability. Use [formal timing](#tuning-checks-s3s5) for eligibility. Smoke and diagnostic requests need no benchmark score.
 
 ### One real answer (S2–S3)
 
@@ -109,7 +112,7 @@ Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, request a
 | Low GPQA accuracy or proven numerical defect | Verify the harness and final answers, then [localize the defect](precision-debugging.md) if needed | Native report and reviews, fixed history, targeted replay |
 | Graph capture failure | Unsupported op, graph buckets, stream joins | Eager control, capture and replay logs |
 | OOM | Per-device HBM, KV pool and workspace | `npu-smi info`, allocation logs |
-| Server not ready | Startup errors, PID, port | `docker top`, `ss -ltnp`, health endpoint |
+| Server not ready | Startup errors, PID, [listener and ownership](adaptation.md#device-ownership) | `docker top`, health endpoint |
 
 Always append the triage record (hypothesis → fix → rerun gate) to the trial evidence; do not overwrite previous attempts.
 
@@ -145,7 +148,6 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - next_action: <one concrete next step>
 - blockers: <list with evidence paths>
 - waivers: <none | user-confirmed scope changes>
-- experiment_ref: <campaign/journal id or ->
 ```
 
 ### `CONTEXT.md`
@@ -155,19 +157,17 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - machine: <IP> (hostname=<hostname>, host_tz=<tz>, container_tz=<tz>)
 - container: <name> image_id=<digest> image_labels=<...> mounts=<...>
 - repo: <path> commit=<sha> dirty=<yes/no> dirty_diff_sha=<...>
-- KB_ROOT: <Codex/coordinator-local knowledge root>
-- knowledge_repo: <path> commit=<sha> (cannbot-knowledge, default ref master; Codex-local clone)
-- sglang_kb_repo: <path> commit=<sha> (pengpengR/sglang-kb, default ref main; Codex-local clone)
+- KB_ROOT: <coordinator-local knowledge root>
+- knowledge_repo: <coordinator path and verified revision for cannbot-knowledge>
+- sglang_kb_repo: <coordinator path and verified revision for sglang-kb>
 - ops_transformer_repo: <path> ref=<CANN-matched branch or master> commit=<sha>
 - aisbench_benchmark: <path> commit=<sha> cli_verified=<yes/no>
 - aisbench_auto_tools_prefix: <path> commit=<sha> config_sha256=<sha> cli_verified=<yes/no>
-- benchmark_contract: separate P (low prefix reuse) and D (native prefix_test with radix and high reuse), report measured hit rates
 - operator_catalog: OPERATOR_CATALOG.md sha256=<...>; missing ops=<n>; kernel_orders=<n>
 - knowledge_log: KNOWLEDGE_LOG.md sha256=<...>; queries=<n>; knowledge_gaps=<n>
-- knowledge_search: <terms + matching card paths recorded in MODEL_CONTRACT/CONTEXT; knowledge_gap if absent>
 - runtime: container_python=<ver> host_python=<ver> torch_npu=<ver> CANN=<ver> sglang=<ver>
 - import_paths: sglang=<path> sgl_kernel_npu=<path> checkout_drift=<none or evidence>
-- weights: <path> files=<n> total_bytes=<n> manifest_sha=<...>
+- weights: <verified path, size and source revision or manifest if available>
 - npu_devices: host=<N> visible=<M> authorized=<logical IDs> probe=<IDs and rank mapping> full_topology=<all authorized IDs unless explicitly limited>
 - host_inventory: <SSH verification, health, busy IDs, evidence>
 - npu_access_mode: <direct | static-only>
@@ -182,22 +182,21 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 
 ```markdown
 # Locked end-state contract
-- workload: GSM8K ~16K input, P target 1 output with low reuse, D target 1,024 outputs with high reuse, start C32 N64, <sweep policy + data digests>
-- slo: P TTFT p95 < 6000 ms; D TPOT p95 < 20 ms; maximize eligible P input / D output tokens per second
+- workload: <agreed P and D workload, concurrency policy and frozen input digests>
+- slo: <strict phase-specific latency targets and throughput objectives from the measurement contract>
 - topology_candidate: tp=<...> dp=<...> ep=<...> pp=<...> quant=<...>
 - concurrency: <initial, fixed or sweep, requests per comparison group>
-- g2: EvalScope <version>, gpqa_diamond <revision/SHA256>, 198 questions, 0-shot, repeats=1, seed=42, rule, accuracy >= 0.70
-- generation: eval_batch_size=16, max_tokens=65536, temperature=1.0, top_p=0.95, omit top_k, <served ID, template and smoke evidence>
-- diagnostics: <optional, not an accuracy score>
+- g2: <E0 EvalScope version and dataset digest, locked G2 settings and threshold>
+- generation: <served ID, template, locked generation settings, budget check and smoke evidence>
 ```
 
 ### `BOTTLENECKS.md`
 
 ```markdown
-# Profiling evidence for <feature> in <P or D>
-- Comparison: <control and candidate trial IDs, unprofiled results, workload, actual shapes and coupled changes>
-- Traces: <control and candidate paths, rank, stream and time range, active calls and fallback counts>
-- Critical path: <kernels, callers, dtypes, time per unit of work before and after, exposed costs and overlap>
+# Profiling evidence for <baseline or feature> in <P or D>
+- Comparison: <S3 reference or control, candidate if tested, unprofiled results, workload, actual shapes and coupled changes>
+- Traces: <paths for each measured arm, rank, stream, time range, active calls and fallback counts>
+- Critical path: <kernels, callers, dtypes, exposed time per unit of work, overlap, unexplained gaps and any measured change>
 - Diagnosis: <cause and test, or evidence gap, owner and next check>
 - Decision: <scope of finding, configuration retained, rollback and retest evidence>
 - Candidate ranking: <expected gain, risk, cost>

@@ -4,6 +4,8 @@ Use only after a valid low [GPQA score](gates.md#g2-gpqa-diamond-accuracy), a co
 
 Keep one owner and the original [device scope and service locks](adaptation.md#device-ownership). Reuse a healthy service if it can answer the question. Under `static-only`, inspect saved evidence only. Keep probes and private data in a new trial. Never replace an original failure, tune for speed or change the [locked verdict](gates.md#g2-gpqa-diamond-accuracy).
 
+For a low GPQA score, first verify the dataset, grader, template, output budget and recurring failure pattern. A single missed question does not establish a numerical bug. Choose a reproducible case that distinguishes a serving or model defect from normal sampling variation. For state errors start at the failing state boundary. Use token alignment below only when comparing numerical paths.
+
 ## 1. Pick the smallest failing pair
 
 Freeze the revision, actual weights and quantization, token IDs **after** templating, sampler settings, topology, graph and cache state. Record the actual forward mode, active/padded rows, sequence lengths, positions, rank and dispatch. Concurrent requests need not share a forward. Identify each request and its actual row at every step.

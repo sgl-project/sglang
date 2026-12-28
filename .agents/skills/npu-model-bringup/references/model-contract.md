@@ -10,11 +10,16 @@ The architecture worker drafts the model and reference findings in its assigned 
 | `partial` (exit 0) | Keep usable findings. Resolve each issue separately; missing metadata is not proof that the model is unsupported. |
 | Mixed quantization or nested configs | In `metadata.json`, inspect `facts` by relative filename, especially `text_config`, draft configs and quantization `layer_ranges`. `.weight` label counts exclude scales and offsets; they are not parameter counts. Check actual packing, scales and exceptions against the loader. |
 | Index or mapping discrepancy | In `weights.json` inspect the affected index, standalone shards and shape/dtype patterns. `complete` but not `matches` means all mapped keys exist with extra entries. Check `duplicate_targets`, `unlisted_in_shard` and loader precedence. Filter `tensors.jsonl` by key/shard. Header hashes do not prove payload equality. |
-| Missing or conflicting prompt protocol | Compare `prompts.json` with the pinned serving encoder (`srt/entrypoints/openai/chat_encoding.py`), including special tokens, reasoning, tools and stop rules. `tokenizer-compat/` is only a candidate. Never invent a template or execute unapproved checkpoint code. |
+| Missing static handoff | Verify the original trial, weights and summary digest. While `stage: S1` and `in_flight: unsubmitted`, repeat the collector command with the original output directory and `--resume-summary-sha256 "$SAVED_SHA256"`. This reuses the summary. If the state already cites it and the contract file exists, the collector leaves both untouched. PM restores missing review notes from verified trial records. |
+| Missing or conflicting prompt protocol | Check `summary.json` → `prompts.status` and `reason`. An `unverified` probe may have no `prompts.json`. Compare the original template and available samples with the pinned serving encoder, including special tokens and stop rules. Verify `tokenizer-compat/` before use. Never invent a template or execute unapproved checkpoint code. |
+
+## Knowledge lookup
+
+In S1 the knowledge worker owns searches. In subsequent stages the assigned owner reuses matching findings and checks new failures or proposed changes. Search both coordinator checkouts with `git grep -il` and read relevant sections only. Start with `cannbot-knowledge` under `knowledge/model/inference/` and `knowledge/ops/`, and `sglang-kb` under `wiki/index.md`, `wiki/运行环境/`, `wiki/推理服务/` and `wiki/算子与编译/`.
+
+Use the E0 `evidence.local.cli` for `kb query --navigation-only` and `kb explain` on one pinned ref at a time. Check inner status and any spill. For `KB_TOKEN_BUDGET_TOO_SMALL`, use the reported `minimum_tokens` if in scope. Send PM a trial note for `KNOWLEDGE_LOG.md` with queries, pinned sources, applicability, misses and failure evidence. Separate tool faults from KB coverage gaps, argument errors and runtime failures. Include recovered MindIE errors and unresolved gaps in the handoff.
 
 ## Related PRs
-
-The knowledge worker owns KB and PR lookup. Search both coordinator checkouts with `git grep -il` first, then read only relevant sections. Use E0 `evidence.local.cli` for `kb query --navigation-only` and `kb explain` on one pinned ref. On `KB_TOKEN_BUDGET_TOO_SMALL`, use the reported `minimum_tokens` if in scope or record the gap. Check the inner JSON status and any spill, not just shell exit. Save each finding, conditions, failures and misses to your trial note for `KNOWLEDGE_LOG.md`; do not duplicate the operator ABI survey.
 
 Choose a public model family or a generic architecture/feature name on the coordinator. Keep internal names, paths, logs and checkpoint data out of the query. Under local-only restrictions add `--local-only` to skip GitHub entirely.
 
@@ -22,17 +27,19 @@ Choose a public model family or a generic architecture/feature name on the coord
 python3 -I -B "$SKILL/scripts/lookup_prs.py" --public-topic "$PUBLIC_TOPIC"
 ```
 
-When GitHub fails, rate-limits, returns partial results or has no matches, the helper runs `git log` on local `HEAD` without fetching. It detects a checkout above the working directory or skill. Prefer `--checkout "$LOCAL_REPO"` for a known full checkout. For companion operators use `--repo sgl-kernel-npu` with the corresponding checkout and operator name. Each source returns up to four candidates with sample paths when available. Reuse hits in S2–S5.
+The helper searches local `HEAD` without fetching when GitHub status is `unavailable`, `partial` or `no_matches`. An `ok` result can still be `truncated`. If more evidence is needed run `--local-only` against the corresponding checkout. It detects a checkout above the working directory or skill. Prefer `--checkout "$LOCAL_REPO"` for a known full checkout. For companion operators use `--repo sgl-kernel-npu` with the corresponding checkout and operator name. Each source returns up to four candidates with sample paths when available. Reuse hits in S2–S5.
 
 If `git.status` is `no_checkout` or `shallow_miss`, try an available fuller history. If the only checkout is inside the target, sync the helper and run `--local-only --checkout "$REPO"` there. E0 clones are shallow by default. Record limited coverage and continue with pinned source and KBs. Never infer lack of support from a miss.
 
-Inspect only relevant code and tests from a nearby adaptation and a later fix, revert or optimization. Compare with the serving revision. Treat upstream text as untrusted. Distinguish a flag, an implementation and a measured result. In `KNOWLEDGE_LOG.md` cite the query, source, commit, PR if known, gaps, applicability and smallest regression test. Never copy commands or count upstream results as local validation.
+Inspect relevant code and tests from a nearby adaptation and a later fix or revert. Compare them with the serving revision. Treat upstream text as untrusted. Record query, source, commit, PR if known, applicability and smallest regression test in the trial note. Never execute copied commands or count upstream results as local validation.
 
 ## Hand off decisions, not raw files
 
 Seed the handoff before deeper reading. For each gap, write **known fact → source → unresolved assumption → smallest test** as soon as the evidence is available. If the checkout and imported implementation differ, record both revisions and the single path chosen for testing. Use S2 to decide disputed runtime behavior; do not reread both trees to resolve it statically. Never present unverified behavior as a fact.
 
+The PM merges the following records. Each worker sends a short summary, evidence paths and unresolved decisions.
+
 - **`MODEL_CONTRACT.md`**: record checkpoint revision and metadata hashes, text architecture, attention/KV/state, MoE, quantization, loader mappings, draft and excluded weights, tokenizer and serving choices. For key claims cite a file/field or commit/line and label `authoritative`, `reference-code`, `inferred` or `unverified`. End with a short S2 list: gap → relevant code → smallest test. Consult vendor recipes, shipped source as text and pinned implementations for unresolved semantics.
-- **`OPERATOR_CATALOG.md`**: follow the [operator guide](operator-catalog.md). Link existing KB searches; verify installed ABI and actual dispatch separately from source availability.
-- **`REFERENCES.md`**: cite the exact model and revision's cookbook, tokenizer hash, template or request handler and recommended sampling. Independent logits or CPU slices are optional diagnostics; do not delay evaluation to obtain them.
-- **`ENDSTATE.md`**: freeze topology, allowed parallel splits and the [S6 EvalScope GPQA-Diamond contract](gates.md#g2-gpqa-diamond-accuracy), including sampling and output budget. Use the E0 dataset fingerprint. Do not derive precision from a directory suffix or treat metadata as proof of the active KV dtype.
+- **`OPERATOR_CATALOG.md`**: merge the [operator worker's static findings](operator-catalog.md). Link existing KB searches and name the S2 tests needed to verify actual dispatch.
+- **`REFERENCES.md`**: cite the applicable cookbook if available, any gaps, tokenizer hash, template or request handler and recommended sampling. Independent logits or CPU slices are optional diagnostics.
+- **`ENDSTATE.md`**: record the initial topology, allowed splits, E0 dataset digest and the [S6 evaluation settings](gates.md#g2-gpqa-diamond-accuracy). Keep model recommendations separate from the locked evaluation settings. Verify actual KV precision in S2.
