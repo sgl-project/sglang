@@ -28,6 +28,7 @@ from sglang.srt.utils import (
     ceil_align,
     is_cpu,
     is_cuda,
+    is_gfx1250_supported,
     is_hip,
     is_musa,
     is_xpu,
@@ -329,6 +330,7 @@ def _per_token_group_quant_8bit(
     bit8_max,
     # Meta-parameters
     BLOCK: tl.constexpr,
+    SCALE_UE8M0: tl.constexpr = False,
 ):
     """A Triton-accelerated function to perform per-token-group quantization on a
     tensor.
@@ -349,6 +351,14 @@ def _per_token_group_quant_8bit(
     # Quant
     _absmax = tl.maximum(tl.max(tl.abs(y)), eps)
     y_s = _absmax / bit8_max
+    if SCALE_UE8M0:
+        # Round up to a power of two, retaining the FP32 scale layout expected
+        # by the stock block32 Triton matmul.
+        bits = y_s.to(tl.int32, bitcast=True)
+        exponent = (bits >> 23) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+        y_s = (tl.minimum(tl.maximum(exponent, 1), 254) << 23).to(
+            tl.float32, bitcast=True
+        )
     y_s_inv = 1.0 / y_s
     y_q = tl.clamp(y * y_s_inv, bit8_min, bit8_max).to(y_q_ptr.dtype.element_ty)
 
@@ -621,6 +631,40 @@ def _run_per_token_group_quant_8bit_kernel(
             fuse_silu_and_mul,
             masked_m,
             enable_v2=True,
+        )
+        return
+
+    # The CUDA JIT per_token_group_quant is not imported on HIP. Keep the
+    # stock gfx1250 V4.1 BF16 group32 projection usable for untuned draft rows
+    # and consumers outside the draft body (for example context-KV commit).
+    if (
+        _is_hip
+        and is_gfx1250_supported()
+        and scale_ue8m0
+        and group_size == 32
+        and x.ndim == 2
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and x_s.dtype == torch.float32
+        and x_s.is_contiguous()
+        and x_q.dtype == fp8_dtype
+        and x_q.is_contiguous()
+        and not fuse_silu_and_mul
+        and masked_m is None
+    ):
+        _per_token_group_quant_8bit[(x.numel() // group_size,)](
+            x,
+            x_q,
+            x_s,
+            group_size,
+            group_size,
+            eps,
+            bit8_min=fp8_min,
+            bit8_max=fp8_max,
+            BLOCK=group_size,
+            SCALE_UE8M0=True,
+            num_warps=1,
+            num_stages=1,
         )
         return
 
