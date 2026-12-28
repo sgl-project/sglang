@@ -16,7 +16,6 @@ from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     LayeredModelLoader,
-    ModelOptModelLoader,
     PreshardedModelLoader,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -392,12 +391,16 @@ class TestModelOptLoaderSelection(CustomTestCase):
                     kwargs = (
                         {workflow: os.path.join(directory, "out")} if workflow else {}
                     )
-                    loader = loader_mod.get_model_loader(
-                        LoadConfig(load_format=load_format, **kwargs), config
-                    )
-                    self.assertIsInstance(
-                        loader, shard_loader if serialized else ModelOptModelLoader
-                    )
+                    if serialized and not workflow:
+                        loader = loader_mod.get_model_loader(
+                            LoadConfig(load_format=load_format, **kwargs), config
+                        )
+                        self.assertIsInstance(loader, shard_loader)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "removed"):
+                            loader_mod.get_model_loader(
+                                LoadConfig(load_format=load_format, **kwargs), config
+                            )
 
     def test_nested_metadata_matches_quant_config_loading(self):
         """Text-only quant metadata must not send processed shards to calibration."""
@@ -464,12 +467,16 @@ class TestModelOptLoaderSelection(CustomTestCase):
                 self.assertEqual(parsed is not None, serialized)
                 for load_format, shard_loader in _shard_loaders():
                     with self.subTest(revision=revision, load_format=load_format):
-                        loader = loader_mod.get_model_loader(
-                            LoadConfig(load_format=load_format), config
-                        )
-                        self.assertIsInstance(
-                            loader, shard_loader if serialized else ModelOptModelLoader
-                        )
+                        if serialized:
+                            loader = loader_mod.get_model_loader(
+                                LoadConfig(load_format=load_format), config
+                            )
+                            self.assertIsInstance(loader, shard_loader)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "removed"):
+                                loader_mod.get_model_loader(
+                                    LoadConfig(load_format=load_format), config
+                                )
 
             # A cache miss online must ask the Hub about the same revision too.
             config.revision = "remote-export"
@@ -490,8 +497,8 @@ class TestModelOptLoaderSelection(CustomTestCase):
                     loader_mod.ShardedStateLoader,
                 )
 
-    def test_every_modelopt_quantization_selects_the_modelopt_loader(self):
-        """Without an explicit shard format, retain the ModelOpt loader."""
+    def test_every_modelopt_quantization_selects_the_default_loader(self):
+        """Without an explicit shard format, pre-quantized ModelOpt uses DefaultModelLoader."""
         for quantization in (
             "modelopt",
             "modelopt_fp8",
@@ -506,7 +513,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
                 )
                 self.assertIsInstance(
                     loader_mod.get_model_loader(LoadConfig(), model_config),
-                    ModelOptModelLoader,
+                    DefaultModelLoader,
                 )
 
 

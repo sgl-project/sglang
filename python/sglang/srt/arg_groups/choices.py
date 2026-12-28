@@ -43,7 +43,7 @@ QUANTIZATION_CHOICES = [
     "awq_marlin",
     "bitsandbytes",
     "gguf",
-    # Modelopt has some online quantization support through ModelOptModelLoader.
+    # Pre-quantized ModelOpt checkpoints load through DefaultModelLoader.
     "modelopt",
     "modelopt_fp8",
     "modelopt_fp4",

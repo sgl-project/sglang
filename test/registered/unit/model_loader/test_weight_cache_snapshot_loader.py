@@ -1067,34 +1067,6 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertFalse(loader.publisher.staged)
         self.assertFalse(loader.publisher.commits)
 
-    def test_owner_does_not_publish_a_modelopt_load(self):
-        loader = _loader(_load_config(), owner=True)
-        model_config = _model_config(modelopt_quant="fp8")
-        sync = _sync_failing_at()
-        modelopt_model = _TinyModel(model_config.hf_config)
-        with (
-            self._owner_parts(sync_ranks=sync),
-            _topology(),
-            mock.patch.object(
-                loader_mod.DefaultModelLoader,
-                "_load_modelopt_base_model",
-                return_value=modelopt_model,
-            ) as load_modelopt,
-            mock.patch.object(
-                loader_mod.DefaultModelLoader,
-                "construct_model",
-                side_effect=AssertionError("ModelOpt must not use construct_model"),
-            ),
-        ):
-            model = loader.load_model(model_config=model_config, device_config=_CPU)
-            self.assertIs(model, modelopt_model)
-            load_modelopt.assert_called_once_with(model_config)
-            with self.assertRaisesRegex(RuntimeError, "ModelOpt"):
-                loader.publish_snapshot()
-        self.assertIsNotNone(sync.calls[-1].error)
-        self.assertFalse(loader.publisher.staged)
-        self.assertFalse(loader.publisher.commits)
-
     def test_core_loader_has_no_snapshot_hooks(self):
         self.assertFalse(hasattr(loader_mod.BaseModelLoader, "close"))
         self.assertTrue(hasattr(snapshot_loader.SnapshotLoader, "close"))

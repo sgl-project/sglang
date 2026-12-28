@@ -104,19 +104,6 @@ class TestTransformersFallbackRemoteCode(CustomTestCase):
         self.assertIs(stop.exception.kwargs["trust_remote_code"], False)
         self.assertFalse(self.imported.exists())
 
-    def test_modelopt_base_model_load(self):
-        model_config = ModelConfig(str(self.model_dir), trust_remote_code=False)
-
-        with (
-            patch.object(
-                loader_module.AutoModelForCausalLM, "from_pretrained", side_effect=_stop
-            ),
-            self.assertRaises(_Stop) as stop,
-        ):
-            DefaultModelLoader(LoadConfig())._load_modelopt_base_model(model_config)
-        self.assertIs(stop.exception.kwargs["trust_remote_code"], False)
-        self.assertFalse(self.imported.exists())
-
 
 if __name__ == "__main__":
     unittest.main()

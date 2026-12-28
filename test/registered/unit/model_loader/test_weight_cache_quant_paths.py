@@ -3,7 +3,7 @@ CPU-only unit tests for quantized checkpoints on the weight-cache path.
 
 - Engine: a weight-cache client (LoadFormat.IPC_CACHE) gets the weight-cache
   loader for pre-quantized ModelOpt checkpoints, and refuses ModelOpt
-  quantization at load time, which only ModelOptModelLoader runs.
+  quantization at load time, which has been removed from the model loader.
 - Daemon: WeightCacheDaemon and launch_weight_cache_daemons read resolved
   server arguments, so model overrides reach the daemon's LoadSpec.
 
@@ -194,7 +194,7 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
 
     def test_client_gets_the_weight_cache_loader(self):
         """A weight-cache engine loads a pre-quantized ModelOpt checkpoint with
-        the weight-cache loader; only a disk load takes ModelOptModelLoader."""
+        the weight-cache loader; a disk load takes DefaultModelLoader."""
         for case, path, model_config, expected in self._model_configs():
             with self.subTest(checkpoint=case):
                 self.assertEqual(model_config.quantization, expected)
@@ -212,57 +212,16 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
                         loader.socket_path, load_config.weight_cache_socket
                     )
                 # From disk (a daemon, or an engine without the weight cache)
-                # the checkpoint still takes ModelOptModelLoader.
+                # the checkpoint takes DefaultModelLoader.
                 disk = loader_mod.get_model_loader(
                     load_config=LoadConfig(load_format="auto"),
                     model_config=model_config,
                 )
-                self.assertIs(type(disk), loader_mod.ModelOptModelLoader)
-
-    def test_nothing_modelopt_specific_is_skipped(self):
-        """A client bypasses ModelOptModelLoader, so for a pre-quantized
-        checkpoint that loader must stay DefaultModelLoader.load_model, which
-        the client's disk fallback runs."""
-        device_config = DeviceConfig("cpu")
-        for case, path, model_config, _ in self._model_configs():
-            with self.subTest(checkpoint=case):
-                calls = []
-
-                def default_load(loader, *, model_config, device_config):
-                    calls.append((type(loader), loader.load_config.load_format))
-                    return "model"
-
-                with mock.patch.object(
-                    loader_mod.DefaultModelLoader, "load_model", default_load
-                ):
-                    modelopt = loader_mod.ModelOptModelLoader(
-                        LoadConfig(load_format="auto")
-                    )
-                    self.assertEqual(
-                        modelopt.load_model(
-                            model_config=model_config, device_config=device_config
-                        ),
-                        "model",
-                    )
-                    client = loader_mod.get_model_loader(
-                        load_config=_engine_load_config("client"),
-                        model_config=model_config,
-                    )
-                    self.assertEqual(
-                        client._fallback_load(model_config, device_config), "model"
-                    )
-                self.assertEqual(
-                    calls,
-                    [
-                        (loader_mod.ModelOptModelLoader, LoadFormat.AUTO),
-                        (loader_mod.DefaultModelLoader, LoadFormat.AUTO),
-                    ],
-                )
+                self.assertIs(type(disk), loader_mod.DefaultModelLoader)
 
     def test_modelopt_quantization_at_load_is_refused(self):
-        """A client refuses a checkpoint that ModelOpt would quantize while
-        loading (calibration, checkpoint restore or export), instead of serving
-        the daemon's weights or loading it unquantized in the disk fallback."""
+        """Both disk and client loads refuse in-loader ModelOpt calibration,
+        checkpoint restore, and export."""
         plain = self.checkpoint("bf16", dict(_LLAMA))
         restore = LoadConfig(
             load_format="auto",
@@ -278,17 +237,13 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
             with self.subTest(quantization=quantization):
                 model_config = ModelConfig(model_path=plain, quantization=quantization)
                 self.assertFalse(model_config._is_already_quantized())
-                self.assertIs(
-                    type(
-                        loader_mod.get_model_loader(
-                            load_config=disk_config, model_config=model_config
-                        )
-                    ),
-                    loader_mod.ModelOptModelLoader,
-                )
+                with self.assertRaisesRegex(ValueError, "removed"):
+                    loader_mod.get_model_loader(
+                        load_config=disk_config, model_config=model_config
+                    )
                 client_config = _engine_load_config("client")
                 client_config.modelopt_config = disk_config.modelopt_config
-                with self.assertRaisesRegex(ValueError, "cannot quantize"):
+                with self.assertRaisesRegex(ValueError, "removed"):
                     loader_mod.get_model_loader(
                         load_config=client_config, model_config=model_config
                     )
