@@ -27,7 +27,7 @@ _SERVER_ARGS_DEFAULTS = {f.name: f.default for f in msgspec.structs.fields(Serve
 
 
 def server_is_up(base_url: str, timeout: float = DEFAULT_TIMEOUT) -> bool:
-    """Return True if a server answers /v1/models with 200 at base_url."""
+    """Return True on HTTP 200 and raise PermissionError on HTTP 401."""
     try:
         headers = {
             "Content-Type": "application/json; charset=utf-8",
@@ -35,9 +35,14 @@ def server_is_up(base_url: str, timeout: float = DEFAULT_TIMEOUT) -> bool:
         response = requests.get(
             f"{base_url}/v1/models", headers=headers, timeout=timeout
         )
-        return response.status_code == 200
     except requests.RequestException:
         return False
+    if response.status_code == 401:
+        raise PermissionError(
+            "GET /v1/models returned HTTP 401 Unauthorized. "
+            "The benchmark cannot verify server readiness without authentication."
+        )
+    return response.status_code == 200
 
 
 def _launch_server_target(server_args: ServerArgs):
@@ -79,8 +84,12 @@ def launch_or_reuse_server(server_args: ServerArgs):
                 f"Server process exited during startup (exit code "
                 f"{proc.exitcode}); see the traceback above for the cause."
             )
-        if server_is_up(base_url):
-            return proc, base_url
+        try:
+            if server_is_up(base_url):
+                return proc, base_url
+        except PermissionError:
+            kill_process_tree(proc.pid)
+            raise
         time.sleep(10)
 
     # Timed out: kill the half-started server so it does not linger as an orphan.

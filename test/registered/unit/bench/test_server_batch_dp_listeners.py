@@ -15,7 +15,7 @@ from unittest.mock import patch
 import requests
 
 from sglang.benchmark import server_batch
-from sglang.benchmark.endpoint import BenchEndpoint
+from sglang.benchmark.endpoint import BenchEndpoint, server_is_up
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -63,6 +63,7 @@ class _FakeListener:
         chunk_delay=0.0,
         keepalives=0,
         status=200,
+        models_status=404,
         metrics_delay=0.0,
         serves_metrics=False,
         stream_barrier=None,
@@ -94,7 +95,9 @@ class _FakeListener:
 
             def do_GET(self):
                 listener.requests.append(("GET", self.path, None))
-                if self.path == "/server_info":
+                if self.path == "/v1/models":
+                    self._reply(models_status, {})
+                elif self.path == "/server_info":
                     self._reply(200, listener.server_info)
                 elif self.path == "/metrics" and serves_metrics:
                     data = counters.text().encode()
@@ -387,6 +390,13 @@ class TestConnectWithBaseUrl(CustomTestCase):
         ):
             server_batch.cli_main()
         return saved["model_path"]
+
+    def test_unauthorized_models_probe_stops_launch(self):
+        """An occupied endpoint that requires authentication must stop auto-launch."""
+        listener = _FakeListener(_Counters(), models_status=401)
+        self.addCleanup(listener.close)
+        with self.assertRaisesRegex(PermissionError, "401"):
+            server_is_up(listener.url, timeout=5)
 
     def test_base_url_alone_takes_the_server_model(self):
         self.assertEqual(self._cli_main(), "served-model")
