@@ -1,4 +1,4 @@
-// MAGI-2 (480B single-stage Magi2BasePipeline) deployment command builder.
+// MAGI-2 (482B single-stage Magi2BasePipeline) deployment command builder.
 // Source of truth for hardware x quality-gate launch flags and /v1/videos payloads.
 export const config = (() => {
   const AMD = new Set(["mi355x", "mi350x"]);
@@ -55,15 +55,14 @@ export const config = (() => {
     overlayDims: [
       {
         id: "mode",
-        title: "Conditioning",
-        scope: "base",
+        title: "Input",
+        scope: "request",
         default: "text",
-        description: "Use server-readable paths for first frames and reference media.",
+        description: "For image inputs, keep the first frame, the references or both. Use server-readable paths.",
         learnMore: "#5-send-a-request",
         options: [
-          { id: "text", label: "Text (T2VA)" },
-          { id: "image", label: "First frame (I2VA)" },
-          { id: "refs", label: "Three references (Ref2VA)" },
+          { id: "text", label: "Text" },
+          { id: "refs", label: "First frame + references" },
         ],
       },
       {
@@ -149,6 +148,7 @@ export const config = (() => {
           { id: "smoke", label: "2s · 720p · 25 fps" },
           { id: "full", label: "10s · 720p · 25 fps" },
           { id: "low", label: "10s · 540p · 12.5 fps" },
+          { id: "long", label: "30s · 720p · 25 fps" },
         ],
       },
       {
@@ -307,8 +307,11 @@ export const config = (() => {
         flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
 
         const warnings = [
-          "Validate this exact HTTP server and request combination on your hardware; offline 480B benchmarks are listed below.",
+          "Validate this exact HTTP server and request combination on your hardware; offline 482B benchmarks are listed below.",
         ];
+        if (s.clip === "long") {
+          warnings.push("Check memory through VAE decoding for 30s clips. See Fit longer clips for DiT offload settings.");
+        }
         if (sol) {
           warnings.push("Check for MAGI-2 Sol attention active in the worker log. Short inputs and video references can fall back to FlashAttention.");
           if (s.clip === "low" && s.mode === "text") warnings.push("This 540p clip is too short for sparse attention and runs dense. Use FP8 experts instead.");
@@ -357,7 +360,7 @@ export const config = (() => {
           resolution: low ? "540p" : "720p",
           aspect_ratio: "16:9",
           fps: low ? 12.5 : 25,
-          duration_seconds: s.clip === "smoke" ? 2 : 10,
+          duration_seconds: s.clip === "smoke" ? 2 : s.clip === "long" ? 30 : 10,
         },
         seed: 42,
         num_inference_steps: 16,
@@ -368,8 +371,8 @@ export const config = (() => {
       if (["s4", "s5", "s6"].includes(s.cache)) {
         payload.cache_dit_params = { scm_preset: "magi2_" + s.cache };
       }
-      if (s.mode === "image") payload.input_reference = "/data/ferry.png";
       if (s.mode === "refs") {
+        payload.input_reference = "/data/first-frame.png";
         payload.prompt =
           "The ferry in ref_1 sails through the harbor in ref_2 under the sunset in ref_3. Waves lap against the hull.";
         payload.reference_groups = ["ferry", "harbor", "sunset"].map((name) => ({
