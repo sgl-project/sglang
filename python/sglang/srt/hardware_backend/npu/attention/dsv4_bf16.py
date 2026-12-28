@@ -98,10 +98,6 @@ def bf16_sparse_attention(
     """Attend to SWA and causal compressed rows with one A5 BF16 SMLA call."""
     if not q.shape[0] or not kv_lens.numel():
         return torch.zeros_like(q)
-    # The kernel receives ori_win_left=window-1. For window=0 that value is
-    # interpreted as an unlimited window, which changes model semantics.
-    if window <= 0:
-        raise ValueError("Sliding-window size must be positive")
     return _smla_attention(
         q,
         swa,
