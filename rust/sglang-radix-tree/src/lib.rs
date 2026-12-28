@@ -39,8 +39,8 @@ pub use components::{
     ComponentSet, ComponentType, FULL, Family, FullComponent, SWA, SwaComponent, TreeComponent,
 };
 pub use node::{
-    ChildKeyType, KeyNamespaceRef, Node, NodeAccessError, NodeId, NodeIdx_ as NodeIdx,
-    TreeCoreRuntimeError,
+    AccessEvents, ChildKeyType, KeyNamespaceRef, Node, NodeAccessError, NodeId,
+    NodeIdx_ as NodeIdx, TreeCoreRuntimeError,
 };
 pub use unified_tree_core::{
     CacheInitParams, CacheTransferPhase, DecLockRefParams, EvictLayer, EvictionStepResult,

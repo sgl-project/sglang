@@ -146,7 +146,8 @@ def item_repo_ids(
         for case_id, calls in visitor.case_calls.items()
     }
     for standalone_file in standalone_files:
-        path = os.path.normpath(repo_root / STANDALONE_DIR_REL_PATH / standalone_file)
+        filename = standalone_file.partition("::")[0]
+        path = os.path.normpath(repo_root / STANDALONE_DIR_REL_PATH / filename)
         found[standalone_file] = scanner.file_repo_ids(os.path.relpath(path, repo_root))
     # The NVFP4 pipeline loads its shared components from a second Hub repo.
     # Only partitions that load the Comfy checkpoint need to prefetch it.

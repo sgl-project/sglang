@@ -40,7 +40,6 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache import unified_draft_pool
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import DecLockRefParams
@@ -50,6 +49,7 @@ from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.decl import MHAGeometry, MLAGeometry, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.kv.requests import RequestTable
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
 from sglang.srt.mem_cache.layout.fused_draft import (
     FusedDraftPlacement,
 )
