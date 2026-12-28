@@ -33,8 +33,6 @@ _DUMMY_META_TENSOR = torch.empty(0, dtype=torch.uint8, device="meta")
 _DEFAULT_KV_POOLS = (None, "__default__", PoolName.KV)
 _SIDECAR_POOL_TAGS = frozenset(p.value for p in PoolName if p != PoolName.KV)
 
-HiCacheStorageConfig._sim_folded_configs = None
-
 
 def _pool_storage_key(key: str, pool_name: Optional[str] = None) -> str:
     if pool_name in _DEFAULT_KV_POOLS:
@@ -173,10 +171,9 @@ class MockHiCacheStorage(HiCacheStorage):
         self.backend_name = backend_name
         self.mem_pool_host = mem_pool_host
         self.registered_pools: dict[str, Any] = {}
+        folded = getattr(storage_config, "_sim_folded_configs", None)
         self._configs: tuple[HiCacheStorageConfig, ...] = (
-            ()
-            if storage_config is None
-            else (storage_config._sim_folded_configs or (storage_config,))
+            () if storage_config is None else (folded or (storage_config,))
         )
         if any(
             cfg.dcp_size != 1

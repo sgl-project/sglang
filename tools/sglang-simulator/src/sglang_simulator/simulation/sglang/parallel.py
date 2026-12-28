@@ -231,12 +231,7 @@ def _simulation_parallel_args(server_args: "ServerArgs") -> "ServerArgs":
 
 
 @contextmanager
-def model_parallel_layout(
-    server_args,
-    *,
-    tp_rank: int | None = None,
-    include_dcp: bool = False,
-):
+def model_parallel_layout(server_args):
     topology = getattr(server_args, "_simulator_parallel", None)
     if topology is None:
         yield
@@ -248,10 +243,9 @@ def model_parallel_layout(
     tp, ep = topology.tp_size, topology.ep_size
     attn_dp, attn_cp = topology.attn_dp_size, topology.attn_cp_size
     attn_tp = tp // (attn_dp * attn_cp)
-    # A folded replica represents its first TP lane by default. With an unfolded
+    # A folded replica represents its first TP lane. With an unfolded
     # multi-host TP layout the CPU lane already includes the CP offset.
-    if tp_rank is None:
-        tp_rank = parallel.attn_dp_rank * (tp // attn_dp) + parallel.attn_tp_rank
+    tp_rank = parallel.attn_dp_rank * (tp // attn_dp) + parallel.attn_tp_rank
     offset = topology.ep_join_rank_offset
     world_rank = offset + parallel.pp_rank * tp + tp_rank
     ranks = derive_spawn_ranks(
@@ -279,16 +273,6 @@ def model_parallel_layout(
         enable_cp_tp_group_sharing=topology.enable_cp_tp_group_sharing,
         moe_tp_size=tp // ep,
     )
-    if include_dcp and topology.dcp_size > 1:
-        dcp = topology.dcp_size
-        dcp_rank = tp_rank % dcp
-        fields.update(
-            dcp_size=dcp,
-            dcp_enabled=True,
-            attn_dcp_size=dcp,
-            dcp_rank=dcp_rank,
-            attn_dcp_rank=dcp_rank,
-        )
     for name, width, rank, stride in (
         ("tp_group", tp, tp_rank, 1),
         ("attn_tp_group", attn_tp, attn_tp_rank, 1),
@@ -305,26 +289,3 @@ def model_parallel_layout(
         fields[name] = group
     with parallel.override(**fields):
         yield
-
-
-def iter_folded_parallel_layouts(server_args):
-    """Yield parallel layouts for each deployment lane folded into this worker."""
-    topology = getattr(server_args, "_simulator_parallel", None)
-    if topology is None:
-        yield model_parallel_layout(server_args)
-        return
-
-    from sglang.srt.runtime_context import get_parallel
-
-    parallel = get_parallel()
-    replica_width = topology.tp_size // topology.attn_dp_size
-    if parallel.attn_tp_size * parallel.attn_cp_size >= replica_width:
-        tp_rank = parallel.attn_dp_rank * replica_width + parallel.attn_tp_rank
-        yield model_parallel_layout(server_args, tp_rank=tp_rank, include_dcp=True)
-        return
-
-    base_tp_rank = parallel.attn_dp_rank * replica_width
-    for lane in range(replica_width):
-        yield model_parallel_layout(
-            server_args, tp_rank=base_tp_rank + lane, include_dcp=True
-        )

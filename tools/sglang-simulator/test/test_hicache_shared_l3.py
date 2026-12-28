@@ -1,4 +1,4 @@
-"""Cross-process shared L3 key store, deployment key scoping, and BLOCKING cross-instance KV reuse invariants."""
+"""Cross-process shared L3 key store, deployment key scoping, and cross-instance KV reuse invariants."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from queue import Queue
 from types import SimpleNamespace
 
 import pytest
@@ -18,10 +17,6 @@ import torch
 from sglang_simulator.dataset import GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BenchmarkConfig
 from sglang_simulator.simulation.manager import ConfigManager
-from sglang_simulator.simulation.sglang.cache_controller import (
-    C_HiCacheController,
-    _complete_sidecar_prefetch,
-)
 from sglang_simulator.simulation.sglang.hicache_storage import (
     C_StorageBackendFactory,
     MockHiCacheStorage,
@@ -49,7 +44,6 @@ from sglang.srt.mem_cache.hicache_storage import (  # noqa: E402
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
-    PoolTransferResult,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout  # noqa: E402
 from sglang.srt.mem_cache.storage.backend_factory import (  # noqa: E402
@@ -404,32 +398,6 @@ def test_v2_all_pages_trailing_pages_and_block_groups(tmp_path: Path):
         assert res_capped.kv_hit_pages == 2
         assert res_capped.extra_pool_hit_pages[PoolName.DEEPSEEK_V4_C128] == 4
         assert res_capped.restorable_prefix_pages == [2]
-
-        # Verify scheduler-driven hybrid prefetch populates extra_pool_hit_pages
-        # and marks pool_transfers_done so UnifiedRadixCache retains sidecar hits.
-        swa_transfer = PoolTransfer(
-            name=PoolName.SWA,
-            keys=["k0", "k1"],
-            hit_policy=PoolHitPolicy.TRAILING_PAGES,
-        )
-        op = SimpleNamespace(
-            completed_tokens=32,
-            hash_value=["k0", "k1"],
-            sidecar_hash_values=None,
-            sidecar_hit_pages=0,
-            pool_transfers=[swa_transfer],
-            pool_storage_result=PoolTransferResult.empty(),
-            pool_transfers_done=False,
-        )
-        ctrl = SimpleNamespace(
-            page_size=16,
-            storage_backend=store,
-            _sync_trailing_keys=lambda transfers, hashes, hit_pages: None,
-            _resolve_sidecar_nonkv_derived_pool_transfers=lambda _op: None,
-        )
-        _complete_sidecar_prefetch(ctrl, op)
-        assert op.pool_transfers_done is True
-        assert op.pool_storage_result.extra_pool_hit_pages == {PoolName.SWA: 2}
     finally:
         store.close()
 
@@ -630,156 +598,6 @@ def test_rank_suffix_isolation_and_folded_tp_parity(tmp_path: Path):
         mc_other.close()
 
 
-def test_controller_folded_cp_scoping_and_chunked_prefetch_invariants(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from sglang_simulator.simulation.manager import StateManager
-    from sglang_simulator.simulation.sglang.req_stats_manager import (
-        request_stats_manager,
-    )
-
-    from sglang.srt.runtime_context import get_parallel
-
-    released = []
-
-    class _MiniController:
-        page_size = 16
-
-        def __init__(self):
-            self.enable_storage = True
-            self.backup_skip = True
-            self.prefetch_threshold = 32
-            self.prefetch_queue = Queue()
-            self.prefetch_hit_queue = Queue()
-            self.prefetch_buffer = None
-            self.backup_queue = Queue()
-            self.ack_backup_queue = Queue()
-            self.prefetch_hits_sync_groups = []
-            self.mem_pool_host = SimpleNamespace(size_per_token=100)
-
-        def reset(self):
-            self.prefetch_queue.queue.clear()
-            self.prefetch_hit_queue.queue.clear()
-
-        def terminate_prefetch(self, op):
-            op._terminated_flag = True
-            return op.completed_tokens, op.hash_value
-
-        def _storage_hit_query(self, op):
-            return ["h0", "h1", "h2", "h3"], op._hit_tokens
-
-        def append_host_mem_release(self, host_indices=None, extra_pools=None):
-            released.append((host_indices, extra_pools))
-
-        def get_attn_cp_rank_and_size(self):
-            return 0, 1
-
-        def _generate_storage_config(
-            self, model_name=None, storage_backend_extra_config=None, **kwargs
-        ):
-            cp_rank, cp_size = self.get_attn_cp_rank_and_size()
-            return SimpleNamespace(
-                tp_rank=get_parallel().tp_rank,
-                attn_cp_rank=cp_rank,
-                attn_cp_size=cp_size,
-                _sim_folded_configs=None,
-            )
-
-    C_HiCacheController.hook(_MiniController)
-    ctrl = _MiniController()
-
-    monkeypatch.setattr(
-        ConfigManager, "get_scheduler_config", classmethod(lambda cls: None)
-    )
-    assert ctrl._generate_storage_config().attn_cp_size == 1
-
-    topology = SimpleNamespace(
-        tp_size=4,
-        ep_size=1,
-        attn_dp_size=1,
-        attn_cp_size=2,
-        dcp_size=1,
-        enable_cp_tp_group_sharing=False,
-        ep_join_rank_offset=0,
-    )
-    monkeypatch.setattr(
-        ConfigManager,
-        "get_scheduler_config",
-        classmethod(
-            lambda cls: SimpleNamespace(
-                server_info=SimpleNamespace(_simulator_parallel=topology)
-            )
-        ),
-    )
-    groups = {
-        f"{name}_group": SimpleNamespace(world_size=1, ranks=[0])
-        for name in ("tp", "attn_tp", "attn_cp", "moe_ep", "moe_tp")
-    }
-    with get_parallel().override(
-        pp_size=1,
-        pp_rank=0,
-        tp_size=1,
-        tp_rank=0,
-        attn_dp_size=1,
-        attn_dp_rank=0,
-        attn_cp_size=1,
-        attn_cp_rank=0,
-        attn_tp_size=1,
-        attn_tp_rank=0,
-        **groups,
-    ):
-        folded_cfg = ctrl._generate_storage_config()
-    assert [
-        (c.tp_rank, c.attn_cp_rank, c.attn_cp_size)
-        for c in folded_cfg._sim_folded_configs
-    ] == [(0, 0, 2), (1, 0, 2), (2, 1, 2), (3, 1, 2)]
-
-    # Decode-side "__storage_hit_query__" probes must not create phantom RequestStats,
-    # and below-threshold hits still flow through prefetch_hit_queue.
-    request_stats_manager.reset()
-    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
-    monkeypatch.setattr(C_HiCacheController, "DISK_READ_BANDWIDTH_BYTES", 2560.0)
-    monkeypatch.setattr(StateManager, "get_current_inference_dur", lambda: 1.0)
-    probe_op = SimpleNamespace(
-        request_id="__storage_hit_query__",
-        _terminated_flag=False,
-        _hit_tokens=16,
-        hash_value=[],
-        storage_hit_count=0,
-    )
-    ctrl.prefetch_queue.put(probe_op)
-    ctrl.handle_prefetch_operation()
-    assert ctrl.prefetch_hit_queue.get_nowait() is probe_op
-    assert "__storage_hit_query__" not in request_stats_manager.stats
-
-    # Base operations without pool_transfers and chunked page-aligned progress + sidecar release.
-    base_backup = SimpleNamespace(id=1)
-    ctrl.backup_queue.put(base_backup)
-    ctrl.handle_backup_operation()
-    assert ctrl.ack_backup_queue.get_nowait() is base_backup
-
-    sidecar = [PoolTransfer(name=PoolName.SWA, host_indices=torch.arange(16))]
-    chunk_op = SimpleNamespace(
-        request_id="r_chunk",
-        _terminated_flag=False,
-        completed_tokens=0,
-        host_indices=torch.arange(64),
-        hash_value=["h0", "h1", "h2", "h3"],
-        pool_transfers=sidecar,
-        pool_transfers_done=False,
-    )
-    chunk_op.mark_terminate = lambda: setattr(chunk_op, "_terminated_flag", True)
-    ctrl.prefetch_buffer.put(chunk_op)
-    ctrl.handle_prefetch_operation()
-    assert chunk_op.completed_tokens == 16
-    chunk_op.mark_terminate()
-    ctrl.handle_prefetch_operation()
-    assert released[-1][0].tolist() == list(range(16, 64))
-    assert released[-1][1] is sidecar
-    ctrl.reset()
-    assert ctrl.sim_prefetch_buffer.empty() and ctrl.chunked_prefetch_operation is None
-
-
 def test_unified_key_scheme_shares_across_heterogeneous_folded_tp(tmp_path: Path):
     storage_path = str(tmp_path / "unified_hetero_tp.db")
     tp2_folded, _ = _make_folded_unified_configs(2)
@@ -809,23 +627,17 @@ def test_unified_key_scheme_shares_across_heterogeneous_folded_tp(tmp_path: Path
             r.close()
 
 
-def test_blocking_mode_cross_instance_shared_l3_reuse(
+def test_offline_cross_instance_shared_l3_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from benchmark.simulator.bench_runner import SGLangBlockingBenchmarkRunner
+    from benchmark.simulator.bench_runner import SGLangBenchmarkRunner
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.utils.network import get_free_port_below_ephemeral
 
-    l3_path = tmp_path / "blocking_shared_l3.db"
+    l3_path = tmp_path / "offline_shared_l3.db"
     table_path = tmp_path / "replay.json"
     table_path.write_text(
-        json.dumps(
-            {
-                "[[1025, 0]]": 0.250,
-                "[[1, 1024]]": 0.005,
-                "[[1, 1025]]": 0.005,
-            }
-        ),
+        json.dumps({"[[1025, 0]]": 0.010, "[[1, 1024]]": 0.001}),
         encoding="utf-8",
     )
     cfg_path = tmp_path / "sim_config.json"
@@ -850,7 +662,7 @@ def test_blocking_mode_cross_instance_shared_l3_reuse(
         ),
         encoding="utf-8",
     )
-    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
     monkeypatch.setenv("SGLANG_SIMULATOR_CONFIG_PATH", str(cfg_path))
     monkeypatch.setenv("SGLANG_SIMULATOR_HICACHE_STORAGE_KEYS_PATH", str(l3_path))
     ConfigManager.reset_config_cache()
@@ -871,52 +683,53 @@ def test_blocking_mode_cross_instance_shared_l3_reuse(
             skip_tokenizer_init=True,
         )
 
+    # Start both engines upfront so engine_b's worker process is already live
+    # before engine_a writes any L3 keys.
     prefix = [100 + (i % 500) for i in range(1024)]
-    engine_a = SGLangBlockingBenchmarkRunner(
-        _make_args(), output_dir=str(tmp_path / "blk_a")
-    )
-    engine_b = SGLangBlockingBenchmarkRunner(
-        _make_args(), output_dir=str(tmp_path / "blk_b")
-    )
+    engine_a = SGLangBenchmarkRunner(_make_args(), output_dir=str(tmp_path / "off_a"))
+    engine_b = SGLangBenchmarkRunner(_make_args(), output_dir=str(tmp_path / "off_b"))
     bench_cfg = BenchmarkConfig(ignore_request_timestamp=False)
     try:
         engine_a.clear_hicache_storage()
-        assert (
-            engine_a.benchmark(
-                bench_cfg,
-                SimpleDataset(
-                    reqs=[
-                        GenericRequest(
-                            token_ids=[*prefix, 9401],
-                            input_length=len(prefix) + 1,
-                            output_length=2,
-                            custom_params={"created_time": 0.0},
-                        )
-                    ]
+        # Two trailing requests give engine_a's scheduler loop two subsequent
+        # get_next_batch_to_run() ticks to drain write_through D2H -> L3.
+        writer_ds = SimpleDataset(
+            reqs=[
+                GenericRequest(
+                    token_ids=[*prefix, 9401],
+                    input_length=len(prefix) + 1,
+                    output_length=1,
+                    custom_params={"created_time": 0.0},
                 ),
-            )["completed"]
-            == 1
+                GenericRequest(
+                    token_ids=[501] * 257,
+                    input_length=257,
+                    output_length=1,
+                    custom_params={"created_time": 0.5},
+                ),
+                GenericRequest(
+                    token_ids=[601] * 257,
+                    input_length=257,
+                    output_length=1,
+                    custom_params={"created_time": 1.0},
+                ),
+            ]
         )
-        ttft_a = engine_a.get_request_stats()[0]["ttft"]
+        assert engine_a.benchmark(bench_cfg, writer_ds)["completed"] == 3
 
-        assert (
-            engine_b.benchmark(
-                bench_cfg,
-                SimpleDataset(
-                    reqs=[
-                        GenericRequest(
-                            token_ids=[*prefix, 9402],
-                            input_length=len(prefix) + 1,
-                            output_length=2,
-                            custom_params={"created_time": 0.0},
-                        )
-                    ]
-                ),
-            )["completed"]
-            == 1
+        reader_ds = SimpleDataset(
+            reqs=[
+                GenericRequest(
+                    token_ids=[*prefix, 9402],
+                    input_length=len(prefix) + 1,
+                    output_length=1,
+                    custom_params={"created_time": 0.0},
+                )
+            ]
         )
-        ttft_b = engine_b.get_request_stats()[0]["ttft"]
-        assert ttft_a >= 0.20 and ttft_b < ttft_a * 0.6
+        metrics_b = engine_b.benchmark(bench_cfg, reader_ds)
+        assert metrics_b["completed"] == 1
+        assert metrics_b["kv_cache_storage_hit_ratio"] > 0.95
     finally:
         engine_b.shutdown()
         engine_a.shutdown()
