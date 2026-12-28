@@ -5,6 +5,7 @@ import os
 import numpy as np
 import torch
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
     STAGE_2_DISTILLED_SIGMA_VALUES as _SHARED_STAGE_2_DISTILLED_SIGMA_VALUES,
 )
@@ -596,7 +597,7 @@ class LTX2TwoStageResidencyController:
     def _resolve_mode(cls, server_args: ServerArgs) -> str:
         mode = server_args.ltx2_two_stage_device_mode
         if mode is None:
-            env_mode = os.getenv("SGLANG_LTX2_TWO_STAGE_DEVICE_MODE")
+            env_mode = envs.SGLANG_LTX2_TWO_STAGE_DEVICE_MODE
             mode = (
                 _normalize_ltx2_two_stage_device_mode(env_mode)
                 if env_mode

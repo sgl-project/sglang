@@ -56,15 +56,14 @@ logger = logging.getLogger(__name__)
 
 
 def in_warmup_forward() -> bool:
-    try:
-        from sglang.multimodal_gen.runtime.managers.forward_context import (
-            get_forward_context,
-        )
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        get_forward_context_or_none,
+    )
 
-        forward_batch = get_forward_context().forward_batch
-    except Exception:
+    forward_context = get_forward_context_or_none()
+    if forward_context is None:
         return False
-    return bool(getattr(forward_batch, "is_warmup", False))
+    return bool(getattr(forward_context.forward_batch, "is_warmup", False))
 
 
 def _map_tensors(obj, fn):
