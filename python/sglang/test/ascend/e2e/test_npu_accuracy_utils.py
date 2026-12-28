@@ -45,6 +45,10 @@ logger.info(f"PYTHON_FOR_TEST_TOOL: {PYTHON_FOR_TEST_TOOL}")
 DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH = 3600
 MAX_SERVER_KEEP_ALIVE_TIME = 3600
 
+# The modelscope dataset cache under /root/.cache is read-only on the runners,
+# so keep the evalscope dataset cache under /tmp.
+DEFAULT_EVALSCOPE_DATASET_DIR = "/tmp/evalscope_datasets"
+
 ACCURACY_TOLERANCE = 0.99
 
 # Dataset total question counts and allowed fluctuation (in questions)
@@ -219,8 +223,7 @@ def run_evalscope(
     }
     if dataset_args:
         config_dict["dataset_args"] = dataset_args
-    if dataset_dir:
-        config_dict["dataset_dir"] = dataset_dir
+    config_dict["dataset_dir"] = dataset_dir or DEFAULT_EVALSCOPE_DATASET_DIR
 
     config_json = json.dumps(config_dict, ensure_ascii=False, indent=2)
     config_json_escaped = config_json.replace("\\", "\\\\").replace("'''", "\\'\\'\\'")
