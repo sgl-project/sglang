@@ -48,7 +48,7 @@ from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
-from sglang.kernels.plugin_kernels.nvidia.spec import SharedOutputFold
+from sglang.kernels.plugin_kernels.megakernel.spec import SharedOutputFold
 from sglang.srt.batch_overlap.single_batch_overlap import SboFlags, compute_overlap_args
 from sglang.srt.batch_overlap.two_batch_overlap import (
     MaybeTboDeepEPDispatcher,

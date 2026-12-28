@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+from sglang.kernels.plugin_kernels.megakernel.spec import MegakernelSlots
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import graph_utils
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod

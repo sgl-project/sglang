@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+from sglang.kernels.plugin_kernels.megakernel.spec import MegakernelSlots
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.models import deepseek_v2

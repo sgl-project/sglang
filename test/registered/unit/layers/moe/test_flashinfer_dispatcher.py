@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+from sglang.kernels.plugin_kernels.megakernel.spec import MegakernelSlots
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
     FlashinferCombineInput,

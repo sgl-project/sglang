@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
-from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots, Step
+from sglang.kernels.plugin_kernels.megakernel.spec import MegakernelSlots, Step
 from sglang.srt.kernel_plugins.nvidia import binding as mb
 from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci

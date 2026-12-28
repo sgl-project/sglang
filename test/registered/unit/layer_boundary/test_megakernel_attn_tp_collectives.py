@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+from sglang.kernels.plugin_kernels.megakernel.spec import MegakernelSlots
 from sglang.srt.layers.layer_boundary import ops, prepare
 from sglang.srt.layers.layer_boundary.adapters import attention
 from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT, PLAIN_ADD

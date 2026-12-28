@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+from sglang.kernels.plugin_kernels.megakernel.spec import MegakernelSlots
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_forward

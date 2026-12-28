@@ -16,7 +16,7 @@ from sglang.kernels.ops.moe.fill_padded_rows import (
     _fill_padded_rows,
 )
 from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
-from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+from sglang.kernels.plugin_kernels.megakernel.spec import MegakernelSlots
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.eplb.expert_distribution import _SelectExpertsSinglePassGatherer
 from sglang.srt.layers.moe import route_quant_handoff

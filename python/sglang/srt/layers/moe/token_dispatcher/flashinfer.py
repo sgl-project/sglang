@@ -61,7 +61,7 @@ except ImportError:
     use_flashinfer = False
 
 if TYPE_CHECKING:
-    from sglang.kernels.plugin_kernels.nvidia.spec import MoeA2ATransport
+    from sglang.kernels.plugin_kernels.megakernel.spec import MoeA2ATransport
 
 logger = logging.getLogger(__name__)
 

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+from sglang.kernels.plugin_kernels.megakernel.spec import MegakernelSlots
 from sglang.srt.batch_overlap.operations import (
     ExecutionOperation,
     _StageExecutor,

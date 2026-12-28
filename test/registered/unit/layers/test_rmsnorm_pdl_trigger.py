@@ -8,7 +8,7 @@ import torch
 
 from sglang.kernels.ops.layernorm import norm as jit_norm
 from sglang.kernels.ops.layernorm.norm import RMSNormMode, RMSNormSchedule
-from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+from sglang.kernels.plugin_kernels.megakernel.spec import MegakernelSlots
 from sglang.srt.layers import layernorm
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.runtime_context import get_context, get_forward
