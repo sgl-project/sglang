@@ -136,7 +136,7 @@ async def scrape_metrics(http, url, file, stopped):
                 response.raise_for_status()
                 row["text"] = await response.text()
         except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
-            row["error"] = str(exc)
+            row["error"] = str(exc) or type(exc).__name__
         row["duration_s"] = time.monotonic() - started
         record(file, row)
         try:
@@ -250,7 +250,7 @@ async def conversation(
                 ) as response:
                     response.raise_for_status()
             except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
-                event["error"] = str(exc)
+                event["error"] = str(exc) or type(exc).__name__
                 raise
             finally:
                 record(sessions, event)
