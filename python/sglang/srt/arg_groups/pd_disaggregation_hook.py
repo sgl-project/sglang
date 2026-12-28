@@ -258,8 +258,12 @@ def _validate_deferred_decode_allocation(server_args: ServerArgs) -> None:
         unsupported.append("HiSparse")
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         unsupported.append("decode host KV buffering")
-    if cfg.disaggregation_mode == "decode" and cfg.enable_hierarchical_cache:
-        unsupported.append("decode HiCache")
+    if (
+        cfg.disaggregation_mode == "decode"
+        and cfg.enable_hierarchical_cache
+        and cfg.hicache_storage_backend is not None
+    ):
+        unsupported.append("decode HiCache storage backends")
     if (
         cfg.disaggregation_mode == "prefill"
         and cfg.enable_hierarchical_cache
