@@ -27,10 +27,10 @@ from sglang.srt.kernel_plugins.amd.binding import (
 from sglang.srt.kernel_plugins.nvidia.binding import handle_nvidia_megakernel
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+register_xpu_ci(est_time=5, suite="extra-test-1-gpu-xpu")
 
 ARCH = "FakeXpuMonoForCausalLM"
 BACKEND = xpu_spec.BACKEND
@@ -210,8 +210,12 @@ class TestXpuMonokernel(CustomTestCase):
                 ValueError, "--enable-amd-monokernel is also set"
             ):
                 binding.handle_monokernel(cfg)
-        cfg = server_args(enable_nvidia_megakernel=True)
+        cfg = server_args(enable_megakernel=True)
         with (
+            patch(
+                "sglang.srt.kernel_plugins.nvidia.binding.current_platform",
+                SimpleNamespace(is_cuda=lambda: True),
+            ),
             patch(
                 "sglang.srt.kernel_plugins.nvidia.binding.resolving_view",
                 return_value=cfg,

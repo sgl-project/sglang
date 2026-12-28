@@ -13,10 +13,15 @@ register_npu_ci(est_time=800, suite="nightly-test-1-npu-a3", nightly=True)
 
 
 class TestNpuMlaNgram(ngram_checks.TestNpuNgram):
-    # Keep all 48 tokens inside a specified continuation. After the "first ten
-    # integers" task ends, BF16 kernel shapes can flip near-tied free-form choices.
-    prompts = ngram_checks.PROMPTS[:2] + [
-        "Continue the sequence: 101, 102, 103, 104, 105,"
+    # Send all prompts together so greedy and NGRAM use the same prefill batch.
+    enable_tokenizer_batch_encode = True
+
+    # Keep the pattern going for all 48 tokens. After ten repetitions, the
+    # prefill batch shape can tip a tie between another "hello" and a newline.
+    prompts = [
+        ngram_checks.PROMPTS[0],
+        "Repeat the following pattern: hello world hello world hello world",
+        "Continue the sequence: 101, 102, 103, 104, 105,",
     ]
 
     @unittest.skip("MLA NGRAM graph replay has known eager-parity differences.")
