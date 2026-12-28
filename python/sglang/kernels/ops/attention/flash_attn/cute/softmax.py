@@ -2,18 +2,75 @@
 
 import math
 import operator
+from typing import Optional, Tuple
 from dataclasses import dataclass
-from typing import Tuple
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Boolean, Float32
-from quack import layout_utils
-from quack.cute_dsl_utils import ParamsBase
+from cutlass import Float32, Boolean
 
+from quack import layout_utils
 import sglang.kernels.ops.attention.flash_attn.cute.utils as utils
+from quack.cute_dsl_utils import ParamsBase
 from sglang.kernels.ops.attention.flash_attn.cute.seqlen_info import SeqlenInfoQK
 from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData
+
+
+@cute.jit
+def load_learnable_sink(
+    learnable_sink: cute.Tensor,
+    head_idx,
+    packed_row,
+    qhead_per_kvhead: cutlass.Constexpr[int],
+    pack_gqa: cutlass.Constexpr[bool],
+    qhead_per_kvhead_valid: cutlass.Constexpr[Optional[int]] = None,
+) -> Float32:
+    """Load the sink logit for one output row; see `apply_learnable_sink`.
+
+    With pack_gqa the M tile interleaves the Q heads of one KV head, so `head_idx` is the KV
+    head and the Q head is `packed_row % qhead_per_kvhead`; otherwise `head_idx` is already
+    the Q head and `packed_row` is ignored.
+    Padded Q heads get -inf (no sink); see `pack_gqa.qheads_first_tma_view`.
+    """
+    if cutlass.const_expr(not pack_gqa):
+        return Float32(learnable_sink[head_idx])
+    if cutlass.const_expr(qhead_per_kvhead_valid is None):
+        qhead_per_kvhead_valid = qhead_per_kvhead
+    qhead = packed_row % qhead_per_kvhead
+    sink_val = -Float32.inf
+    if qhead < qhead_per_kvhead_valid:
+        sink_val = Float32(learnable_sink[head_idx * qhead_per_kvhead_valid + qhead])
+    return sink_val
+
+
+@cute.jit
+def apply_learnable_sink(
+    row_max_log2: Float32,
+    row_sum: Float32,
+    sink_val: Float32,
+    max_offset: Float32 = 0.0,
+    empty_row_sum: Float32 = 1.0,
+) -> tuple[Float32, Float32, Float32]:
+    """Fold one sink logit per query head into the final softmax statistics.
+
+    The sink is in natural-log units and is not multiplied by ``softmax_scale``.
+    It has no value vector: it adds weight to the denominator, not the numerator.
+    If all keys are masked, a finite sink gives zero output and LSE equal to the sink.
+
+    Return the updated log2 maximum, sum, and correction. When the sink raises
+    the maximum, multiply the accumulated output numerator by the correction.
+    The FP8 exponent offset scales the unit weight to ``empty_row_sum = 2**max_offset``
+    without changing the maximum.
+    """
+    sink_log2 = sink_val * utils.LOG2_E
+    correction = Float32(1.0)
+    if sink_log2 > row_max_log2:
+        correction = cute.math.exp2(row_max_log2 - sink_log2, fastmath=True)
+        row_sum = row_sum * correction + empty_row_sum
+        row_max_log2 = sink_log2
+    elif sink_log2 != -Float32.inf:
+        row_sum += cute.math.exp2(sink_log2 - row_max_log2 + max_offset, fastmath=True)
+    return row_max_log2, row_sum, correction
 
 
 @cute.jit
@@ -169,9 +226,7 @@ class Softmax(ParamsBase):
                 acc_S_row_exp = cute.math.exp2(
                     acc_S_row * scale_log2 - row_max_cur_scaled, fastmath=True
                 )
-                acc_S_row_sum = utils.fadd_reduce(
-                    acc_S_row_exp, init_val=None, arch=arch
-                )
+                acc_S_row_sum = utils.fadd_reduce(acc_S_row_exp, init_val=None, arch=arch)
                 row_scale[r] = 1.0
             else:
                 row_max_cur_scaled = row_max_cur * scale_log2
@@ -196,9 +251,7 @@ class Softmax(ParamsBase):
         self, final_scale: Float32 = 1.0, sink_val: Float32 | cute.Tensor | None = None
     ) -> cute.Tensor:
         """Finalize the online softmax by computing the scale and logsumexp."""
-        if cutlass.const_expr(
-            sink_val is not None and isinstance(sink_val, cute.Tensor)
-        ):
+        if cutlass.const_expr(sink_val is not None and isinstance(sink_val, cute.Tensor)):
             assert cute.size(sink_val) == cute.size(self.row_sum)
         row_sum = self.row_sum
         row_max = self.row_max
@@ -209,33 +262,24 @@ class Softmax(ParamsBase):
         row_scale = cute.make_fragment_like(row_max, Float32)
 
         for r in cutlass.range(cute.size(row_sum), unroll_full=True):
+            row_max_scaled = row_max[r] * scale_log2
+            output_scale = final_scale
             if cutlass.const_expr(sink_val is not None):
-                sink_val_cur = (
-                    sink_val if not isinstance(sink_val, cute.Tensor) else sink_val[r]
+                sink_val_cur = sink_val if not isinstance(sink_val, cute.Tensor) else sink_val[r]
+                row_max_scaled, row_sum[r], correction = apply_learnable_sink(
+                    row_max_scaled, row_sum[r], sink_val_cur
                 )
-                LOG2_E = math.log2(math.e)
-                if row_max[r] == -Float32.inf:
-                    # Fully-masked / empty row (can happen with SplitKV when a split's
-                    # blocks are all outside the local window)
-                    row_max[r] = sink_val_cur * (LOG2_E / scale_log2)
-                    row_sum[r] = 1.0
-                else:
-                    row_sum[r] += cute.math.exp2(
-                        sink_val_cur * LOG2_E - row_max[r] * scale_log2, fastmath=True
-                    )
+                output_scale = final_scale * correction
 
             # if row_sum is zero or nan, set acc_O_mn_row to 1.0
             acc_O_mn_row_is_zero_or_nan = row_sum[r] == 0.0 or row_sum[r] != row_sum[r]
             row_scale[r] = (
-                cute.arch.rcp_approx(
-                    row_sum[r] if not acc_O_mn_row_is_zero_or_nan else 1.0
-                )
-            ) * final_scale
+                cute.arch.rcp_approx(row_sum[r] if not acc_O_mn_row_is_zero_or_nan else 1.0)
+            ) * output_scale
             row_sum_cur = row_sum[r]
             LN2 = math.log(2.0)
             row_sum[r] = (
-                (row_max[r] * scale_log2 + cute.math.log2(row_sum_cur, fastmath=True))
-                * LN2
+                (row_max_scaled + cute.math.log2(row_sum_cur, fastmath=True)) * LN2
                 if not acc_O_mn_row_is_zero_or_nan
                 else -Float32.inf
             )
@@ -259,6 +303,7 @@ class Softmax(ParamsBase):
 class SoftmaxSm100(Softmax):
     rescale_threshold: cutlass.Constexpr[float] = 0.0
     max_offset: cutlass.Constexpr[int] = 0
+    row_sum_unquantized: cute.Tensor | None = None
 
     @staticmethod
     def create(
@@ -266,6 +311,7 @@ class SoftmaxSm100(Softmax):
         rescale_threshold: cutlass.Constexpr[float] = 0.0,
         softmax_scale: Float32 | None = None,
         max_offset: cutlass.Constexpr[int] = 0,
+        track_unquantized_sum: cutlass.Constexpr[bool] = False,
     ):
         num_rows = 1
         arch = 100
@@ -280,12 +326,13 @@ class SoftmaxSm100(Softmax):
             softmax_scale,
             rescale_threshold=rescale_threshold,
             max_offset=max_offset,
+            row_sum_unquantized=cute.make_rmem_tensor(num_rows, Float32)
+            if cutlass.const_expr(track_unquantized_sum)
+            else None,
         )
 
     @cute.jit
-    def compute_row_max_local(
-        self, acc_S_row: cute.TensorSSA, is_first: Boolean
-    ) -> Float32:
+    def compute_row_max_local(self, acc_S_row: cute.TensorSSA, is_first: Boolean) -> Float32:
         if cutlass.const_expr(is_first):
             row_max_new = self._compute_row_max(acc_S_row)
         else:
@@ -316,27 +363,26 @@ class SoftmaxSm100(Softmax):
         return row_max_safe, acc_scale
 
     @cute.jit
-    def update_row_max(
-        self,
-        acc_S_row: cute.TensorSSA,
-        is_first: int,
-        tile_row_max: Float32 | None = None,
+    def update_row_max_precomputed(
+        self, hw_row_max: Float32, is_first: int
     ) -> Tuple[Float32, Float32]:
-        # tile_row_max: max of acc_S_row computed elsewhere (e.g. by the sm_103
-        # tcgen05.ld.red TMEM load), used instead of reducing acc_S_row here.
+        """Row max already reduced in hardware (SM103 tcgen05.ld.red): skip the
+        software fmax tree — the TMEM controller computed the max during the S load."""
         if cutlass.const_expr(is_first):
-            if cutlass.const_expr(tile_row_max is None):
-                row_max_new = self._compute_row_max(acc_S_row)
-            else:
-                row_max_new = tile_row_max
+            row_max_new = hw_row_max
+        else:
+            row_max_new = cute.arch.fmax(hw_row_max, self.row_max[0])
+        return self.update_row_max_from_local(row_max_new, is_first)
+
+    @cute.jit
+    def update_row_max(self, acc_S_row: cute.TensorSSA, is_first: int) -> Tuple[Float32, Float32]:
+        if cutlass.const_expr(is_first):
+            row_max_new = self._compute_row_max(acc_S_row)
             row_max_safe = row_max_new if row_max_new != -cutlass.Float32.inf else 0.0
             acc_scale = 0.0
         else:
             row_max_old = self.row_max[0]
-            if cutlass.const_expr(tile_row_max is None):
-                row_max_new = self._compute_row_max(acc_S_row, init_val=row_max_old)
-            else:
-                row_max_new = utils.fmax(tile_row_max, row_max_old)
+            row_max_new = self._compute_row_max(acc_S_row, init_val=row_max_old)
             row_max_safe = row_max_new if row_max_new != -cutlass.Float32.inf else 0.0
             acc_scale_ = (row_max_old - row_max_safe) * self.scale_log2
             acc_scale = cute.math.exp2(acc_scale_, fastmath=True)
@@ -351,13 +397,38 @@ class SoftmaxSm100(Softmax):
     def update_row_sum(
         self, acc_S_row_exp: cute.TensorSSA, row_scale: Float32, is_first: int = False
     ) -> None:
-        init_val = (
-            self.row_sum[0] * row_scale if cutlass.const_expr(not is_first) else None
-        )
+        init_val = self.row_sum[0] * row_scale if cutlass.const_expr(not is_first) else None
         # self.row_sum[0] = self._compute_row_sum(acc_S_row_exp, init_val=self.row_sum[0] * row_scale)
         self.row_sum[0] = self._compute_row_sum(acc_S_row_exp, init_val=init_val)
         # tmp = self._compute_row_sum(acc_S_row_exp)
         # self.row_sum[0] = self.row_sum[0] * row_scale + tmp
+
+    @cute.jit
+    def update_row_sum_quantized_streaming(
+        self,
+        p_packed: cute.Tensor,
+        p_dtype: cutlass.Constexpr,
+        row_scale: Float32,
+        is_first: int = False,
+    ) -> None:
+        """Row sum of the quantized P that PV consumes, after apply_exp2_convert reduced the FP32 P.
+
+        p_packed holds P in its 32-bit storage registers. Sums of E4M3 P (multiples of 2^-9 below
+        2^15) are exact in FP32 in any order; the previous row sum is added once at the end.
+        """
+        sums = [Float32(0.0)] * 4
+        for i in cutlass.range_constexpr(cute.size(p_packed)):
+            if cutlass.const_expr(p_dtype.width == 8):
+                sums = list(utils.add_packed_p_to_f32x4(p_packed[i], sums, p_dtype))
+            else:
+                k = 2 * (i % 2)
+                sums[k], sums[k + 1] = utils.add_packed_p_to_f32x4(
+                    p_packed[i], sums[k : k + 2], p_dtype
+                )
+        row_sum = (sums[0] + sums[1]) + (sums[2] + sums[3])
+        if cutlass.const_expr(not is_first):
+            row_sum = self.row_sum[0] * row_scale + row_sum
+        self.row_sum[0] = row_sum
 
     @cute.jit
     def scale_subtract_rowmax(
@@ -365,9 +436,7 @@ class SoftmaxSm100(Softmax):
         acc_S_row: cute.Tensor,
         row_max: Float32,
     ):
-        assert (
-            cute.size(acc_S_row.shape) % 2 == 0
-        ), "acc_S_row must have an even number of elements"
+        assert cute.size(acc_S_row.shape) % 2 == 0, "acc_S_row must have an even number of elements"
         row_max_scaled = row_max * self.scale_log2
         max_offset = Float32(self.max_offset)
         bias = max_offset - row_max_scaled
@@ -386,10 +455,15 @@ class SoftmaxSm100(Softmax):
         ex2_emu_freq: cutlass.Constexpr[int] = 0,
         ex2_emu_res: cutlass.Constexpr[int] = 4,
         ex2_emu_start_frg: cutlass.Constexpr[int] = 0,
+        unquantized_sum_init: Float32 | None = None,
     ):
-        assert (
-            cute.size(acc_S_row.shape) % 2 == 0
-        ), "acc_S_row must have an even number of elements"
+        """With unquantized_sum_init, accumulate row_sum_unquantized per fragment
+        during conversion, so FP32 P need not stay live until the row-sum update.
+        """
+        assert cute.size(acc_S_row.shape) % 2 == 0, "acc_S_row must have an even number of elements"
+        track_sum = cutlass.const_expr(unquantized_sum_init is not None)
+        if cutlass.const_expr(track_sum):
+            sums = [(unquantized_sum_init, Float32(0.0))] + [(Float32(0.0), Float32(0.0))] * 3
         frg_tile = 32
         assert frg_tile % 2 == 0
         frg_cnt = cute.size(acc_S_row) // frg_tile
@@ -403,34 +477,37 @@ class SoftmaxSm100(Softmax):
                 # acc_S_row_frg[k, j] = cute.math.exp2(acc_S_row_frg[k, j], fastmath=True)
                 # acc_S_row_frg[k + 1, j] = cute.math.exp2(acc_S_row_frg[k + 1, j], fastmath=True)
                 if cutlass.const_expr(ex2_emu_freq == 0):
-                    acc_S_row_frg[k, j] = cute.math.exp2(
-                        acc_S_row_frg[k, j], fastmath=True
-                    )
-                    acc_S_row_frg[k + 1, j] = cute.math.exp2(
-                        acc_S_row_frg[k + 1, j], fastmath=True
-                    )
+                    acc_S_row_frg[k, j] = cute.math.exp2(acc_S_row_frg[k, j], fastmath=True)
+                    acc_S_row_frg[k + 1, j] = cute.math.exp2(acc_S_row_frg[k + 1, j], fastmath=True)
                 else:
                     if cutlass.const_expr(
                         k % ex2_emu_freq < ex2_emu_freq - ex2_emu_res
                         or j >= frg_cnt - 1
                         or j < ex2_emu_start_frg
                     ):
-                        acc_S_row_frg[k, j] = cute.math.exp2(
-                            acc_S_row_frg[k, j], fastmath=True
-                        )
+                        acc_S_row_frg[k, j] = cute.math.exp2(acc_S_row_frg[k, j], fastmath=True)
                         acc_S_row_frg[k + 1, j] = cute.math.exp2(
                             acc_S_row_frg[k + 1, j], fastmath=True
                         )
                     else:
                         # acc_S_row_frg[k, j], acc_S_row_frg[k + 1, j] = utils.e2e_asm2(acc_S_row_frg[k, j], acc_S_row_frg[k + 1, j])
-                        acc_S_row_frg[k, j], acc_S_row_frg[k + 1, j] = (
-                            utils.ex2_emulation_2(
-                                acc_S_row_frg[k, j], acc_S_row_frg[k + 1, j]
-                            )
+                        acc_S_row_frg[k, j], acc_S_row_frg[k + 1, j] = utils.ex2_emulation_2(
+                            acc_S_row_frg[k, j], acc_S_row_frg[k + 1, j]
                         )
             acc_S_row_converted_frg[None, j].store(
                 acc_S_row_frg[None, j].load().to(acc_S_row_converted.element_type)
             )
+            if cutlass.const_expr(track_sum):
+                for k in cutlass.range_constexpr(0, frg_tile, 8):
+                    for i in cutlass.range_constexpr(4):
+                        sums[i] = cute.arch.add_packed_f32x2(
+                            sums[i], (acc_S_row_frg[k + 2 * i, j], acc_S_row_frg[k + 2 * i + 1, j])
+                        )
+        if cutlass.const_expr(track_sum):
+            sums[0] = cute.arch.add_packed_f32x2(sums[0], sums[1])
+            sums[2] = cute.arch.add_packed_f32x2(sums[2], sums[3])
+            sums[0] = cute.arch.add_packed_f32x2(sums[0], sums[2])
+            self.row_sum_unquantized[0] = sums[0][0] + sums[0][1]
 
     @cute.jit
     def scale_apply_exp2_convert(
@@ -439,9 +516,7 @@ class SoftmaxSm100(Softmax):
         row_max: Float32,
         acc_S_row_converted: cute.Tensor,
     ):
-        assert (
-            cute.size(acc_S_row.shape) % 2 == 0
-        ), "acc_S_row must have an even number of elements"
+        assert cute.size(acc_S_row.shape) % 2 == 0, "acc_S_row must have an even number of elements"
         minus_row_max_scaled = -row_max * self.scale_log2
         for i in cutlass.range_constexpr(0, cute.size(acc_S_row.shape), 2):
             acc_S_row[i], acc_S_row[i + 1] = cute.arch.fma_packed_f32x2(
@@ -479,9 +554,7 @@ class SoftmaxSm100(Softmax):
                 # acc_S_row_frg[k, j] = cute.math.exp2(acc_S_row_frg[k, j], fastmath=True)
                 # acc_S_row_frg[k + 1, j] = cute.math.exp2(acc_S_row_frg[k + 1, j], fastmath=True)
                 acc_S_row_frg[k, j] = cute.math.exp2(acc_S_row_frg[k, j], fastmath=True)
-                acc_S_row_frg[k + 1, j] = cute.math.exp2(
-                    acc_S_row_frg[k + 1, j], fastmath=True
-                )
+                acc_S_row_frg[k + 1, j] = cute.math.exp2(acc_S_row_frg[k + 1, j], fastmath=True)
             acc_S_row_converted_frg[None, j].store(
                 acc_S_row_frg[None, j].load().to(acc_S_row_converted.element_type)
             )
@@ -509,11 +582,12 @@ def apply_score_mod_inner(
     vec_size: cutlass.Constexpr,
     qk_acc_dtype: cutlass.Constexpr,
     aux_data: AuxData,
-    fastdiv_mods,
     seqlen_info: SeqlenInfoQK,
     constant_q_idx: cutlass.Constexpr,
     qhead_per_kvhead: cutlass.Constexpr[int] = 1,
     transpose_indices: cutlass.Constexpr[bool] = False,
+    clamp_indices: cutlass.Constexpr[bool] = True,
+    valid=True,
 ):
     """Shared implementation for applying score modification.
 
@@ -528,7 +602,7 @@ def apply_score_mod_inner(
         qk_acc_dtype: Data type for accumulator
         aux_tensors: Optional aux_tensors for FlexAttention
         aux_scalars: Optional runtime scalar captures for FlexAttention
-        fastdiv_mods: Tuple of (seqlen_q_divmod, seqlen_k_divmod) for wrapping
+        clamp_indices: Bound auxiliary indices to the logical sequence unless the caller already guards them.
         seqlen_info: Sequence length info
         constant_q_idx: If provided, use this constant for all q_idx values
                         If None, compute q_idx per-element
@@ -551,12 +625,15 @@ def apply_score_mod_inner(
     kv_idx_vec = cute.make_rmem_tensor(vec_size, cutlass.Int32)
 
     # SSA values for batch (constant across all elements)
-    batch_idx_ssa = utils.scalar_to_ssa(batch_idx, cutlass.Int32).broadcast_to(
-        (vec_size,)
-    )
+    batch_idx_ssa = utils.scalar_to_ssa(batch_idx, cutlass.Int32).broadcast_to((vec_size,))
 
     # Handle q_idx based on whether it's constant
     q_idx_vec = cute.make_rmem_tensor(vec_size, cutlass.Int32)
+
+    if cutlass.const_expr(
+        constant_q_idx is not None and aux_data.tensors is not None and clamp_indices
+    ):
+        constant_q_idx = utils.clamp_index(constant_q_idx, seqlen_info.seqlen_q)
 
     # For Pack-GQA with non-constant q_idx, we need per-element head indices
     # since a thread may process multiple query head indices
@@ -575,30 +652,21 @@ def apply_score_mod_inner(
                 head_offset = q_idx_packed - q_idx_logical * qhead_per_kvhead
                 head_idx_vec[j] = head_idx * qhead_per_kvhead + head_offset
 
-            # If we will do loads we mod, in order to not read OOB
-            if cutlass.const_expr(
-                aux_data.tensors is not None and fastdiv_mods is not None
-            ):
+            # If we will do loads we clamp, in order to not read OOB
+            if cutlass.const_expr(aux_data.tensors is not None and clamp_indices):
                 if cutlass.const_expr(constant_q_idx is None):
-                    seqlen_q_divmod, seqlen_k_divmod = fastdiv_mods
                     q_idx_floored = floor_if_packed(
                         index_tensor[i + j][q_idx_pos], qhead_per_kvhead
                     )
-                    _, q_idx_wrapped = divmod(q_idx_floored, seqlen_q_divmod)
-                    q_idx_vec[j] = q_idx_wrapped
-                else:
-                    _, seqlen_k_divmod = fastdiv_mods
+                    q_idx_vec[j] = utils.clamp_index(q_idx_floored, seqlen_info.seqlen_q)
 
-                _, kv_idx_wrapped = divmod(
-                    index_tensor[i + j][kv_idx_pos], seqlen_k_divmod
+                kv_idx_vec[j] = utils.clamp_index(
+                    index_tensor[i + j][kv_idx_pos], seqlen_info.seqlen_k
                 )
-                kv_idx_vec[j] = kv_idx_wrapped
             else:
                 # No bounds checking - direct indexing
                 if constant_q_idx is None:
-                    q_idx_vec[j] = floor_if_packed(
-                        index_tensor[i + j][q_idx_pos], qhead_per_kvhead
-                    )
+                    q_idx_vec[j] = floor_if_packed(index_tensor[i + j][q_idx_pos], qhead_per_kvhead)
                 kv_idx_vec[j] = index_tensor[i + j][kv_idx_pos]
 
         # Convert to SSA for score_mod call
@@ -609,29 +677,26 @@ def apply_score_mod_inner(
         else:
             # NB we do not apply Pack-GQA division here, as constant_q_idx is assumed to already be logical
             q_idx_const = constant_q_idx
-            q_idx_ssa = utils.scalar_to_ssa(q_idx_const, cutlass.Int32).broadcast_to(
-                (vec_size,)
-            )
+            q_idx_ssa = utils.scalar_to_ssa(q_idx_const, cutlass.Int32).broadcast_to((vec_size,))
 
         # Compute head_idx_ssa: per-element for Pack-GQA with non-constant q_idx, constant otherwise
         if cutlass.const_expr(qhead_per_kvhead > 1 and constant_q_idx is None):
             head_idx_ssa = head_idx_vec.load()
         else:
-            head_idx_ssa = utils.scalar_to_ssa(head_idx, cutlass.Int32).broadcast_to(
-                (vec_size,)
+            head_idx_ssa = utils.scalar_to_ssa(head_idx, cutlass.Int32).broadcast_to((vec_size,))
+
+        post_mod_scores = cute.full_like(score_ssa, -Float32.inf)
+        if valid:
+            post_mod_scores = call_score_mod(
+                score_mod,
+                score_ssa,
+                batch_idx_ssa,
+                head_idx_ssa,
+                q_idx_ssa,
+                kv_idx_ssa,
+                seqlen_info,
+                aux_data,
             )
-
-        post_mod_scores = call_score_mod(
-            score_mod,
-            score_ssa,
-            batch_idx_ssa,
-            head_idx_ssa,
-            q_idx_ssa,
-            kv_idx_ssa,
-            seqlen_info,
-            aux_data,
-        )
-
         # Write back modified scores
         score_vec.store(post_mod_scores)
         for j in cutlass.range(vec_size, unroll_full=True):
@@ -670,7 +735,7 @@ def apply_score_mod_bwd_inner(
         qk_acc_dtype: Data type for accumulator
         aux_tensors: Optional aux_tensors for FlexAttention
         aux_scalars: Optional runtime scalar captures for FlexAttention
-        fastdiv_mods: Tuple of (seqlen_q_divmod, seqlen_k_divmod) for wrapping
+        fastdiv_mods: Tuple of (seqlen_q_divmod, seqlen_k_divmod) bounding aux_tensors indices
         seqlen_info: Sequence length info
         constant_q_idx: If provided, use this constant for all q_idx values
         qhead_per_kvhead: Pack-GQA replication factor
@@ -689,9 +754,7 @@ def apply_score_mod_bwd_inner(
     grad_vec = cute.make_rmem_tensor(vec_size, qk_acc_dtype)
     score_vec = cute.make_rmem_tensor(vec_size, qk_acc_dtype)
     kv_idx_vec = cute.make_rmem_tensor(vec_size, cutlass.Int32)
-    batch_idx_ssa = utils.scalar_to_ssa(batch_idx, cutlass.Int32).broadcast_to(
-        (vec_size,)
-    )
+    batch_idx_ssa = utils.scalar_to_ssa(batch_idx, cutlass.Int32).broadcast_to((vec_size,))
     q_idx_vec = cute.make_rmem_tensor(vec_size, cutlass.Int32)
 
     # For Pack-GQA with non-constant q_idx, we need per-element head indices
@@ -710,29 +773,23 @@ def apply_score_mod_bwd_inner(
                 head_offset = q_idx_packed - q_idx_logical * qhead_per_kvhead
                 head_idx_vec[j] = head_idx * qhead_per_kvhead + head_offset
 
-            if cutlass.const_expr(
-                aux_data.tensors is not None and fastdiv_mods is not None
-            ):
+            if cutlass.const_expr(aux_data.tensors is not None and fastdiv_mods is not None):
                 if cutlass.const_expr(constant_q_idx is None):
                     seqlen_q_divmod, seqlen_k_divmod = fastdiv_mods
                     q_idx_floored = floor_if_packed(
                         index_tensor[i + j][q_idx_pos], qhead_per_kvhead
                     )
-                    _, q_idx_wrapped = divmod(q_idx_floored, seqlen_q_divmod)
-                    q_idx_vec[j] = q_idx_wrapped
+                    q_idx_vec[j] = utils.clamp_index(q_idx_floored, seqlen_q_divmod.divisor)
                 else:
                     _, seqlen_k_divmod = fastdiv_mods
 
-                _, kv_idx_wrapped = divmod(
-                    index_tensor[i + j][kv_idx_pos], seqlen_k_divmod
+                kv_idx_vec[j] = utils.clamp_index(
+                    index_tensor[i + j][kv_idx_pos], seqlen_k_divmod.divisor
                 )
-                kv_idx_vec[j] = kv_idx_wrapped
             else:
                 # No bounds checking - direct indexing
                 if constant_q_idx is None:
-                    q_idx_vec[j] = floor_if_packed(
-                        index_tensor[i + j][q_idx_pos], qhead_per_kvhead
-                    )
+                    q_idx_vec[j] = floor_if_packed(index_tensor[i + j][q_idx_pos], qhead_per_kvhead)
                 kv_idx_vec[j] = index_tensor[i + j][kv_idx_pos]
 
         grad_ssa = grad_vec.load()
@@ -742,16 +799,12 @@ def apply_score_mod_bwd_inner(
         if cutlass.const_expr(constant_q_idx is None):
             q_idx_ssa = q_idx_vec.load()
         else:
-            q_idx_ssa = utils.scalar_to_ssa(constant_q_idx, cutlass.Int32).broadcast_to(
-                (vec_size,)
-            )
+            q_idx_ssa = utils.scalar_to_ssa(constant_q_idx, cutlass.Int32).broadcast_to((vec_size,))
 
         if cutlass.const_expr(qhead_per_kvhead > 1 and constant_q_idx is None):
             head_idx_ssa = head_idx_vec.load()
         else:
-            head_idx_ssa = utils.scalar_to_ssa(head_idx, cutlass.Int32).broadcast_to(
-                (vec_size,)
-            )
+            head_idx_ssa = utils.scalar_to_ssa(head_idx, cutlass.Int32).broadcast_to((vec_size,))
 
         grad_out_ssa = call_score_mod_bwd(
             score_mod_bwd,

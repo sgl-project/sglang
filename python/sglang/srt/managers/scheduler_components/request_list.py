@@ -151,16 +151,23 @@ class IndexedReqList(ReqList):
         abort: Optional[Callable[[AbortReq], None]] = None,
         req_of: Callable[[Any], Req] = lambda x: x,
         on_leave: Optional[Callable[[List[Req]], None]] = None,
+        track_predicate: Optional[Callable[[Req], bool]] = None,
     ) -> None:
         self.kind = kind
         self._abort = abort
         self._req_of = req_of
         self._on_leave = on_leave
+        self._track_predicate = track_predicate
+        self._tracked: set[Req] = set()
         # May still hold items whose request left: a leave only clears the
         # owner; the next iteration, index, join or reorder drops them in one
         # pass.
         self._items: List[Any] = []
         self._num_left = 0
+
+    def tracked_items(self) -> Optional[set[Req]]:
+        """Requests matching ``track_predicate``, or None if untracked."""
+        return self._tracked if self._track_predicate is not None else None
 
     def set_on_leave(self, callback: Optional[Callable[[List[Req]], None]]) -> None:
         self._on_leave = callback
@@ -177,7 +184,12 @@ class IndexedReqList(ReqList):
         items = list(items)
         # Before the adopt: a request rejoining would keep its old item.
         self._compact()
-        self._adopt([self._req_of(item) for item in items])
+        adopted = [self._req_of(item) for item in items]
+        self._adopt(adopted)
+        if self._track_predicate is not None:
+            for req in adopted:
+                if self._track_predicate(req):
+                    self._tracked.add(req)
         if at is None:
             self._items.extend(items)
         else:
@@ -202,6 +214,8 @@ class IndexedReqList(ReqList):
             if req.owner_list is self:
                 req.owner_list = None
                 self._num_left += 1
+                if self._tracked:
+                    self._tracked.discard(req)
 
     def abort(self, recv_req: AbortReq) -> None:
         if self._abort is not None:

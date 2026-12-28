@@ -58,7 +58,7 @@ while [[ $# -gt 0 ]]; do
       echo ""
       echo "Environment:"
       echo "  ENABLE_CACHE_HOST=1|0"
-      echo "      Mount the host cache (AMD_CI_CACHE_HOST) to /sgl-data. Defaults to 1 when AMD_CI_CACHE_HOST is set or RUNNER_NAME contains 300 or 35x, otherwise 0. Missing host cache falls back to container-local /sgl-data."
+      echo "      Mount the host cache (AMD_CI_CACHE_HOST) to /sgl-data. Defaults to 1 when AMD_CI_CACHE_HOST is set or RUNNER_NAME contains 300, 325 or 35x, otherwise 0. Missing host cache falls back to container-local /sgl-data."
       echo "  AMD_CI_CACHE_HOST=PATH"
       echo "      Host directory for the persistent cache. Default: /home/runner/sglang-data."
       echo "  AMD_CI_GPU_ARCH=mi35x|mi30x"
@@ -282,7 +282,7 @@ fi
 if [[ -z "${ENABLE_CACHE_HOST:-}" ]]; then
   RUNNER_NAME_LOWER="${RUNNER_NAME:-}"
   RUNNER_NAME_LOWER="${RUNNER_NAME_LOWER,,}"
-  if [[ "${RUNNER_NAME_LOWER}" == *300* || "${RUNNER_NAME_LOWER}" == *35x* ]]; then
+  if [[ "${RUNNER_NAME_LOWER}" == *300* || "${RUNNER_NAME_LOWER}" == *325* || "${RUNNER_NAME_LOWER}" == *35x* ]]; then
     ENABLE_CACHE_HOST="1"
   else
     ENABLE_CACHE_HOST="0"
