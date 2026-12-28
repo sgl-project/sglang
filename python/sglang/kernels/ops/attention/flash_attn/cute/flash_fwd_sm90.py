@@ -1892,9 +1892,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                             sink_val.fill(-Float32.inf)
 
             if const_expr(self.fp8_kv_mma):
-                # Merge the per-lane sums before finalize reduces each quad
-                # and accounts for the sink once.
-                self._exchange_stats(mma_fp8, softmax_tile.row_sum, is_max=False)
+                # Empty splits already have zero row sums in both warpgroups.
+                if q_loaded:
+                    self._exchange_stats(mma_fp8, softmax_tile.row_sum, is_max=False)
             # normalize acc_O by row_sum and calculate the lse
             row_scale = softmax_tile.finalize(final_scale=v_descale, sink_val=sink_val)
             softmax_tile.rescale_O(acc_O, row_scale)
