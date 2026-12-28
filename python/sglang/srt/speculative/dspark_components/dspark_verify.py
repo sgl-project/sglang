@@ -1241,7 +1241,9 @@ class DsparkVerifyEpilogue:
                 ),
                 gate=self.inject_gate_buf,
             )
-        if committed_engram and capturing:
+        if committed_engram and (
+            capturing or (_is_npu and torch.npu.is_current_stream_capturing())
+        ):
             self.folds_engram_commit = True
         if fold:
             with SKIPPABLE.region(_SAMPLED_FOLD) as sampled_skippable:
@@ -1338,7 +1340,8 @@ class DsparkVerifyEpilogue:
             return
         if self.future_relay is None:
             assert not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+                (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+                or (_is_npu and torch.npu.is_current_stream_capturing())
             ), "the future relay is built at a warmup, before capture"
             self.future_relay = FutureRelayBuffers(
                 req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
