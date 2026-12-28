@@ -8,7 +8,8 @@ capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
-import { Qwen35Deployment } from '/src/snippets/autoregressive/qwen35-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/Qwen/qwen35.jsx";
 
 ## 1. Model Introduction
 
@@ -125,7 +126,7 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform and capabilities.
 
-<Qwen35Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -137,12 +138,12 @@ This section provides deployment configurations optimized for different hardware
 - **Watchdog timeout:** Increase `--watchdog-timeout` to `1200` or higher for this large model, as weight loading can take significant time.
 - **Mamba Radix Cache**: Qwen3.5's hybrid Gated Delta Networks architecture supports two mamba scheduling strategies via `--mamba-radix-cache-strategy`:
   - **V1 (`no_buffer`)**: Default. No overlap scheduler, lower memory usage. Required for AMD MI GPUs.
-  - **V2 (`extra_buffer`)**: Enables overlap scheduling and branching point caching with `--mamba-radix-cache-strategy extra_buffer --page-size 64`. Requires FLA kernel backend (NVIDIA GPUs only). Trades higher mamba state memory for better throughput. Strictly superior in non-KV-cache-bound scenarios; in KV-cache-bound cases, weigh the overlap scheduling benefit against reduced max concurrency. `--page-size` must satisfy `FLA_CHUNK_SIZE % page_size == 0` or `page_size % FLA_CHUNK_SIZE == 0` (`FLA_CHUNK_SIZE` is currently 64).
+  - **V2 (`extra_buffer`)**: Enables overlap scheduling and branching point caching with `--mamba-radix-cache-strategy extra_buffer --page-size 64`. Requires FLA kernel backend (NVIDIA GPUs) or, on Intel Arc Pro B-Series GPUs (BMG), the `intel_xpu` GDN kernels selected per phase (`--linear-attn-decode-backend intel_xpu --linear-attn-prefill-backend intel_xpu`). Trades higher mamba state memory for better throughput. Strictly superior in non-KV-cache-bound scenarios; in KV-cache-bound cases, weigh the overlap scheduling benefit against reduced max concurrency. `--page-size` must satisfy `FLA_CHUNK_SIZE % page_size == 0` or `page_size % FLA_CHUNK_SIZE == 0` (`FLA_CHUNK_SIZE` is currently 64).
 - The `--mem-fraction-static` flag is recommended for optimal memory utilization, adjust it based on your hardware and workload.
 - Context length defaults to 262,144 tokens. If you encounter OOM errors, consider reducing it, but maintain at least 128K to preserve thinking capabilities.
 - To speed up weight loading for this large model, add `--model-loader-extra-config='{"enable_multithread_load": "true","num_threads": 64}'` to the launch command.
 - **CUDA IPC Transport**: Pass `--mm-feature-transport cuda_ipc` to use CUDA IPC for transferring multimodal features, significantly improving TTFT (Time To First Token). Note: this consumes additional memory proportional to image size, so you may need to lower `--mem-fraction-static` or `--max-running-requests`.
-- **Multimodal Attention Backend**: Use `--mm-attention-backend fa3` on H100/H200 for better vision performance, or `--mm-attention-backend fa4` on B200/B300.
+- **Multimodal Attention Backend**: Use `--mm-attention-backend fa3` on H100/H200 for better vision performance, or `--mm-attention-backend fa4` on B200/B300. On SM120 GPUs (RTX PRO 6000, RTX 5090), use `--mm-attention-backend auto`: during the startup warmup it times the available kernels on representative image and video shapes and keeps the fastest per shape. On a 130-frame video it runs the vision tower 1.9x faster than the default on an RTX PRO 6000 and 1.6x faster on an RTX 5090. On an RTX PRO 6000 the first start adds about 62 s while it measures if the kernels' own compile caches are empty too, as in a new container, and about 26 s if they are not; later starts read the cached choices and add under 1 s. Both caches are under `~/.cache` by default, so mount it into the container to keep them across restarts.
 - **B200 (FP8)**: Add `--flashinfer-allreduce-fusion-backend auto` for optimized throughput on Blackwell.
 - **B200 / B300 (FP8 MoE)**: Add `--moe-runner-backend flashinfer_trtllm` to route the fused MoE through the trtllm-gen kernels on Blackwell. This is not picked up automatically — SGLang's auto-selection of `flashinfer_trtllm` is limited to the DeepSeek architecture family, so an FP8 Qwen3.5 MoE run otherwise falls back to the Triton MoE runner. It applies to the MoE sizes (397B-A17B / 122B-A10B / 35B-A3B); the dense sizes have no MoE layers. The NVFP4 recipes already set it.
 - **B200 / B300 (FP8)**: Add `--linear-attn-prefill-backend flashinfer` to run GDN (linear attention) prefill on the FlashInfer CuTe-DSL kernel. SGLang auto-selects it only inside a narrow validated domain (a chunked prefill size of at most 8192 and a bfloat16 mamba state pool, among other conditions), which these FP8 recipes fall outside of, so the override has to be explicit. Requires CUDA 13+ and flashinfer >= 0.6.14 — SGLang raises at startup on SM100 with an older CUDA. Applies to every Qwen3.5 size, since all of them are hybrid GDN models.
@@ -432,7 +433,7 @@ SGLANG_USE_AITER=1 \
 SGLANG_USE_AITER_UNIFIED_ATTN=1 \
 AITER_FLYDSL_FORCE=1 \
 SGLANG_MAMBA_SSM_DTYPE=bfloat16 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3.5-397B-A17B \
   --tp 8 \
   --reasoning-parser qwen3 \
@@ -1069,7 +1070,7 @@ Overall accuracy: 0.978
 
 Server Launch Command:
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --mm-feature-transport cuda_ipc \
   --model Qwen/Qwen3.5-397B-A17B \
   --tp 8 \
@@ -1247,7 +1248,7 @@ TODO
 Use this recipe for text-only serving on two 141 GB H200 GPUs (TP2), with speculative decoding disabled. It was tested at 128 concurrent requests with 8192 input tokens before chat templating and 1024 output tokens per request. Set `MODEL_PATH` to your local checkpoint.
 
 ```bash
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path "$MODEL_PATH" --served-model-name Qwen/Qwen3.5-122B-A10B-FP8 --tp-size 2 \
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder --tokenizer-worker-num 6 \
   --flashinfer-allreduce-fusion-backend auto --attention-backend flashinfer \

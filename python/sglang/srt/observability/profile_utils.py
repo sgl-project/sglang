@@ -15,7 +15,9 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.step_span_utils import (
     build_detailed_annotation_suffix,
     detailed_annotations_enabled,
+    emit_staged_seq_lens,
     set_detailed_annotations_enabled,
+    stage_generation_seq_lens,
 )
 from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
 from sglang.srt.observability.roctx_profiler import (
@@ -172,6 +174,7 @@ class ProfileManager:
 
     def _do_stop(self):
         logger.info("Stop profiling...")
+        emit_staged_seq_lens(wait=True)
         try:
             self.profiler.stop()
         finally:
@@ -548,9 +551,13 @@ def build_step_span_name(
         base = f"step[{stage} bs={bs}"
 
     if detailed_annotations:
+        emit_staged_seq_lens()
         suffix = build_detailed_annotation_suffix(forward_batch)
         if suffix:
             base = f"{base} {suffix}"
+        elif forward_id is not None:
+            # No host length mirror: a later step_lens span carries the sums.
+            stage_generation_seq_lens(forward_batch, stage, forward_id)
         if forward_id is not None:
             base = f"{base} forward_id={forward_id}"
     return f"{base}]"

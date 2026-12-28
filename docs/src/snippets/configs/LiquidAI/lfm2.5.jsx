@@ -61,7 +61,7 @@ export const config = {
 -H 'Content-Type: application/json' \\
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
-  // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
+  // Reproduce commands for the Benchmark card's "Reproduce" modal.
   benchmarkCommands: {
     speed:
 `python3 -m sglang.benchmark.server_traffic \\
@@ -107,7 +107,7 @@ sgl-eval run aime25 \\
     numPromptsByConc: { 1: 10, 16: 32, 64: 128, 100: 1000, 256: 512 },
   },
 
-  // The eval set rendered in the benchmark card + "⚡ Reproduce" (the engine
+  // The eval set rendered in the benchmark card + "Reproduce" (the engine
   // ships no default — every config declares its own).
   accuracyLabels: [
     ["gpqa_pct",   "GPQA Diamond",   "%"],
@@ -137,9 +137,9 @@ sgl-eval run aime25 \\
   // LFM2.5 support (model classes + the `lfm2` tool-call parser) ships in the
   // SGLang dev image; not yet in a tagged release.
   dockerImages: {
-    h100: "lmsysorg/sglang:dev-cu13",
-    h200: "lmsysorg/sglang:dev-cu13",
-    b200: "lmsysorg/sglang:dev-cu13",
+    h100: "lmsysorg/sglang-nightly:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang-nightly:dev",
   },
 
   // Pre-selects the issue template's `model` dropdown on "Submit verified cell".
