@@ -6,7 +6,7 @@ about ten small copies per step, each a CUDA-graph memcpy node. ``fused_sibling_
 writes the same bytes to the same places with one ``fused_metadata_copy_multi`` launch
 per three steps plus one ``try_small_copy`` launch for all the derived copies.
 
-Opt-in with ``SGLANG_DSA_DRAFT_SIBLING_METADATA_FUSED_COPY``; any precondition that
+Opt-in with ``SGLANG_OPT_DSA_DRAFT_SIBLING_METADATA_FUSED_COPY``; any precondition that
 does not hold leaves the original per-step path in charge.
 """
 
@@ -91,7 +91,7 @@ def fused_sibling_copy(
     path or of the fused kernels does not hold; the caller then runs the original
     per-sibling path.
     """
-    if not envs.SGLANG_DSA_DRAFT_SIBLING_METADATA_FUSED_COPY.get() or not siblings:
+    if not envs.SGLANG_OPT_DSA_DRAFT_SIBLING_METADATA_FUSED_COPY.get() or not siblings:
         return False
     from sglang.srt.utils import is_cuda, is_hip
 

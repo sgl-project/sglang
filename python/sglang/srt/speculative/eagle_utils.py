@@ -1457,7 +1457,7 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
     # barrier has chained to the prev forward -> host stalls a full forward.
     if (
-        envs.SGLANG_SPEC_HOST_INTS_AS_KERNEL_ARGS.get()
+        envs.SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS.get()
         and torch.device(batch.device).type == "cuda"
     ):
         # One launch carrying both lists as kernel arguments, no copy engine.

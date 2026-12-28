@@ -73,7 +73,7 @@ def resolve_track_slots(
 ) -> torch.Tensor:
     """Translate saved positions before an overlapping step can reuse a slot."""
     mapping = pool.req_index_to_mamba_ping_pong_track_buffer_mapping
-    if envs.SGLANG_SPEC_HOST_INTS_AS_KERNEL_ARGS.get() and mapping.is_cuda:
+    if envs.SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS.get() and mapping.is_cuda:
         # The positions as kernel arguments and the gather in one launch.
         from sglang.kernels.ops.memory.small_copy import gather_at_host_positions
 
