@@ -23,12 +23,12 @@ import torch
 
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.quantization import ONLINE_QUANTIZATIONS
-from sglang.multimodal_gen.runtime.loader.fsdp_load import maybe_load_fsdp_model
-from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.minimax_h3 import (
     comfy_quant_key_filter,
     inspect_minimax_h3_safetensors,
     resolve_minimax_h3_checkpoint_quantization,
 )
+from sglang.multimodal_gen.runtime.loader.fsdp_load import maybe_load_fsdp_model
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
@@ -150,12 +150,12 @@ def _load_comfyui_gguf_transformer(
     spec,
 ):
     from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
+    from sglang.multimodal_gen.runtime.loader.checkpoints.minimax_h3 import (
+        validate_minimax_h3_checkpoint_variant,
+    )
     from sglang.multimodal_gen.runtime.loader.gguf_weights import (
         build_gguf_runtime_layout,
         gguf_runtime_weights,
-    )
-    from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
-        validate_minimax_h3_checkpoint_variant,
     )
     from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
         _validate_gguf_runtime_support,

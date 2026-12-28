@@ -138,6 +138,8 @@ The examples below spell out the current SGLang sampling defaults for reproducib
 | `Lightricks/LTX-2.3` | 768x512 | 121 | 30 |
 | `Lightricks/LTX-2.3` with `LTX2TwoStageHQPipeline` | 1920x1088 | 121 | 15 |
 
+Choose `8k + 1` frames to get the requested duration. For example, `--num-frames 128` rounds down to 121 frames. Both video and audio use the adjusted count.
+
 #### 4.1.1 LTX-2 one-stage text-to-video
 
 ```bash
@@ -280,4 +282,4 @@ same seed.
 
 import { ComfyUISupport } from '/src/snippets/diffusion/comfyui-support.jsx';
 
-<ComfyUISupport model="video" />
+<ComfyUISupport model="ltxav" note="Integrated mode supports the LTX-2.3 checkpoint only. For LTX-2, use server mode." />

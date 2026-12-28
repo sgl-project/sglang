@@ -198,6 +198,18 @@ class MooncakeTransferEngine(KVTransferEngine):
                 "see the Mooncake log above for the cause"
             )
 
+    def try_register(self, ptr: int, length: int) -> bool:
+        """Register one region; False if it overlaps a registered one, so the
+        caller can retry with another allocation. Any other failure raises."""
+        ret_value = self.engine.batch_register_memory([ptr], [length])
+        if ret_value == _ERR_ADDRESS_OVERLAPPED:
+            return False
+        if ret_value != 0:
+            raise RuntimeError(
+                f"Mooncake failed to register [{ptr:#x}, +{length}) (ret={ret_value})"
+            )
+        return True
+
     def batch_deregister(self, ptrs: List[int]) -> int:
         """Batch deregister multiple memory regions."""
         try:
