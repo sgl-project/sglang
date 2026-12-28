@@ -18,6 +18,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+from sglang.srt.runtime_context import get_buffer
 from sglang.srt.utils import get_device_sm
 
 if TYPE_CHECKING:
@@ -30,7 +31,6 @@ class _WorkspaceKey(NamedTuple):
 
 
 _device_sm = get_device_sm()
-_MEGA_MOE_SYMM_BUFFER: dict[_WorkspaceKey, SymmBuffer] = {}
 _MEGA_HIT_LOGGER = logging.getLogger("mega_moe")
 
 # Require only the entry points for the selected precision.
@@ -42,9 +42,12 @@ _PPU_MEGA_MOE_DEEP_GEMM_APIS = (
 
 # One-shot feature marker, owned by the runtime context rather than the model.
 def _mega_moe_hit_state():
-    from sglang.srt.runtime_context import get_buffer
-
     return get_buffer("mega_moe.hit_marker", lambda: {"logged": False})
+
+
+def _workspaces() -> dict[_WorkspaceKey, SymmBuffer]:
+    """Keep writable scratch in its owning runtime, including embedded models."""
+    return get_buffer("sail.mega_moe.workspaces", dict)
 
 
 def _log_mega_moe_hit(moe) -> None:
@@ -158,7 +161,8 @@ def _get_mega_moe_symm_buffer(
         quantization,
     )
     key = _WorkspaceKey(layout, torch.cuda.current_stream() if quantization else None)
-    buf = _MEGA_MOE_SYMM_BUFFER.get(key)
+    workspaces = _workspaces()
+    buf = workspaces.get(key)
     if buf is None:
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm, budget):
             buf = deep_gemm.get_symm_buffer_for_mega_moe(
@@ -173,7 +177,7 @@ def _get_mega_moe_symm_buffer(
                 activation=activation,
                 **({"quantization": quantization} if quantization else {}),
             )
-        _MEGA_MOE_SYMM_BUFFER[key] = buf
+        workspaces[key] = buf
     return buf
 
 
@@ -194,7 +198,7 @@ def mega_moe_allocation_stream(forward_stream):
 
 def pp_warmup_stream(forward_stream):
     """Reuse channelwise FP8 workspaces already charged to the pre-KV budget."""
-    if any(key.stream == forward_stream for key in _MEGA_MOE_SYMM_BUFFER):
+    if any(key.stream == forward_stream for key in _workspaces()):
         return mega_moe_allocation_stream(forward_stream)
     return nullcontext()
 
@@ -216,6 +220,35 @@ def require_packed_experts(experts) -> None:
         raise RuntimeError(
             "PPU MegaMoE requires packed routed experts on this device. "
             "Check the expert quantization and any per-layer exclusions."
+        )
+
+
+def reserve_expert_workspace(block):
+    """Catch unpacked EP banks and size the Qwen2/3 family from its forward layout."""
+    if callable(getattr(block, "mega_moe_buffer", None)):
+        # The collector skipped this block because it has no packed weights.
+        _check_local_fallback(block.experts)
+    if not getattr(block, "_use_mega_moe", False) or not hasattr(
+        block, "_mega_hidden_size"
+    ):
+        return None
+    from sglang.srt.layers.moe.mega_moe import mega_moe_symm_buffer
+
+    require_packed_experts(block.experts)
+    return mega_moe_symm_buffer(
+        block.experts,
+        hidden_size=block._mega_hidden_size,
+        intermediate_size=block._mega_intermediate_size,
+        top_k=block._mega_top_k,
+    )
+
+
+def _check_local_fallback(experts):
+    # StandardDispatcher drops remote ids and does not combine EP partials.
+    if experts.moe_ep_size > 1:
+        raise RuntimeError(
+            "PPU MegaMoE with expert parallelism requires packed routed experts "
+            "on every sparse layer. Check target and draft quantization exclusions."
         )
 
 
@@ -531,6 +564,7 @@ def should_use_mega_moe(moe, hidden_states: torch.Tensor) -> bool:
         return False
     validate_execution(moe.experts, capturing=get_is_capture_mode())
     if not is_mega_moe_experts_ready(moe.experts):
+        _check_local_fallback(moe.experts)
         return False
     if get_is_capture_mode():
         return True

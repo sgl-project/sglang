@@ -118,6 +118,7 @@ from sglang.srt.model_loader.auto_loader import LLAMA_STACKED_MAPPING, WeightsMa
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
+    resolve_expert_param_name,
 )
 from sglang.srt.models.minimax_common.minimax_weight_loader import (
     mxfp8_linear_scale_alias,
@@ -2684,6 +2685,8 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
                     is_expert_weight = True
 
                     name = name.replace(weight_name, param_name)
+                    if get_platform().is_sail and get_moe_a2a_backend().is_megamoe():
+                        name = resolve_expert_param_name(name, params_dict) or name
                     if name not in params_dict:
                         continue
 

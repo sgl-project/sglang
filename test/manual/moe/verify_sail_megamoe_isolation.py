@@ -900,10 +900,13 @@ def check_migration(base):
         "layers/moe/utils.py",
         "model_executor/forward_batch_info.py",
         "model_executor/model_runner.py",
+        "model_loader/loader.py",
         "models/deepseek_v4.py",
         "models/glm4_moe.py",
+        "models/glm5_next.py",
         "models/kimi_k3.py",
         "models/minimax_m3.py",
+        "models/minimax_m3_vl.py",
         "models/qwen2_moe.py",
         "models/step5.py",
     ):

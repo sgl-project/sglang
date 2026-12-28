@@ -67,7 +67,7 @@ class TestFP8MegaMoEPPU(CustomTestCase):
         x = torch.randn((3, hidden), device="cuda", dtype=torch.bfloat16, generator=rng)
         ids = torch.tensor([[0, 1], [1, 7], [-1, -1]], device="cuda")
         weights = (ids >= 0).float() / 2
-        cache = mega_moe._MEGA_MOE_SYMM_BUFFER
+        cache = mega_moe._workspaces()
         previous = set(cache)
         try:
             with (

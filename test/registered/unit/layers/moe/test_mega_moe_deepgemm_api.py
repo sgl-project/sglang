@@ -69,7 +69,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         ):
             stack.enter_context(var.override(False))
         mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
-        sail_mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
+        sail_mega_moe._workspaces().clear()
         self.original_max_num_sms = mega_moe._mega_moe_max_num_sms
         self.original_sail_max_num_sms = sail_mega_moe._mega_moe_max_num_sms
         self.deep_gemm = ModuleType("deep_gemm")
@@ -93,7 +93,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
 
     def tearDown(self):
         mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
-        sail_mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
+        sail_mega_moe._workspaces().clear()
         super().tearDown()
 
     def test_fp4_scale_override_preserves_non_sail_lora(self):
@@ -483,6 +483,28 @@ return self.runner.run(dispatch_output, quant_info)
         self.assertEqual(
             self.deep_gemm.set_num_sms.call_args_list, [call(130), call(132)] * 3
         )
+
+    def test_sail_workspace_is_owned_by_the_active_context(self):
+        """Serving contexts may share a process group but not its writable scratch."""
+        from sglang.srt.runtime_context import RuntimeContext, use_context
+
+        self.deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(
+            side_effect=lambda *args, **kwargs: object()
+        )
+        group = object()
+
+        def allocate():
+            return sail_mega_moe._get_mega_moe_symm_buffer(
+                group, 8, 64, 2, 128, 256, mma_type="mxf4xmxf4"
+            )
+
+        with patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}):
+            outer = allocate()
+            with use_context(RuntimeContext(parallel=get_parallel())):
+                inner = allocate()
+                self.assertIsNot(inner, outer)
+                self.assertIs(allocate(), inner)
+            self.assertIs(allocate(), outer)
 
     def test_sail_workspace_respects_the_outer_sm_budget(self):
         group = object()
@@ -1063,6 +1085,7 @@ return self.runner.run(dispatch_output, quant_info)
                     self.assertEqual(layer._mega_moe_mma_type, "fp8xmxfp4")
                     self.assertEqual(layer.mega_l1_weights[2], 2.0)
                     self.assertEqual(layer.mega_l2_weights[2], 4.0)
+                    self.assertIn("inverse scales", layer._weight_export_error)
                 else:
                     self.assertEqual(layer._mega_moe_mma_type, "bf16xmxfp4")
                     self.assertEqual(layer.mega_l1_weights[1].dtype, torch.uint16)

@@ -174,6 +174,11 @@ def process_mega_moe_weights(
         (layer.w13_weight.data.view(torch.uint8), _raw_mxfp4_scales(w13_scale.data)),
         (layer.w2_weight.data.view(torch.uint8), _raw_mxfp4_scales(w2_scale.data)),
     )
+    if mma_type == "fp8xmxfp4":
+        # The two floats in slot 2 are not part of the tensor state dict.
+        layer._weight_export_error = (
+            "PPU W4A8 MegaMoE inverse scales cannot be exported as tensor shards."
+        )
     layer.mega_l1_weights = l1_pair
     layer.mega_l2_weights = l2_pair
     layer.w13_weight.data = l1_pair[0]

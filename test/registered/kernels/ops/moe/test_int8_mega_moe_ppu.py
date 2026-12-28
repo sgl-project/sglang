@@ -146,7 +146,7 @@ class TestSm80Int8MegaMoeKernel(CustomTestCase):
         )
         rng = torch.Generator(device="cuda").manual_seed(1234 + rank)
         x = torch.randn((9, hidden), device="cuda", dtype=torch.bfloat16, generator=rng)
-        cache = mega_moe._MEGA_MOE_SYMM_BUFFER
+        cache = mega_moe._workspaces()
         existing = set(cache)
         try:
             with (

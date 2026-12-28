@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
+    GLM5_NEXTN_ARCH,
     MINIMAX_ARCHS,
     configure_weights,
     is_channelwise_fp8,
@@ -31,6 +32,16 @@ class SailMegaMoEQuantConfig(CompressedTensorsConfig):
 
         arch = model_config.hf_config.architectures[0]
         text = model_config.hf_text_config
+        if arch == GLM5_NEXTN_ARCH:
+            from sglang.srt.models.glm5_next_nextn import (
+                Glm5NextForConditionalGenerationNextN,
+            )
+
+            mapper = Glm5NextForConditionalGenerationNextN.get_hf_to_sglang_mapper(text)
+            self.apply_weight_name_mapper(mapper)
+            yield "model.decoder.mlp.experts", text.n_routed_experts
+            return
+
         prefix = "model"
         if arch in MINIMAX_ARCHS:
             # MiniMaxM3DecoderLayer._is_layer_sparse uses a per-layer mask.
@@ -97,7 +108,7 @@ class SailFp8MegaMoEScheme(CompressedTensorsW8A8Fp8MoE):
     use_ppu_mega_moe = True
 
     def __init__(self, weight_quant, input_quant):
-        validate_quantization(weight_quant, input_quant)
+        self.arch = validate_quantization(weight_quant, input_quant)
         super().__init__(weight_quant, input_quant)
 
     def create_weights(
@@ -131,7 +142,7 @@ class SailFp8MegaMoEScheme(CompressedTensorsW8A8Fp8MoE):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
-        validate_runner(moe_runner_config)
+        validate_runner(moe_runner_config, self.arch)
         self.runner = None
 
     def apply_weights(self, layer, dispatch_output):

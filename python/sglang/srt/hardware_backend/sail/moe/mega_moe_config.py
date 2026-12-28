@@ -6,6 +6,7 @@ from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
     CHANNELWISE_FP8_ARCHS,
+    GLM5_NEXTN_ARCH,
     MINIMAX_ARCHS,
 )
 from sglang.srt.utils.common import ceil_align, parse_connector_type
@@ -18,7 +19,7 @@ SM80_INT8_ARCHS = frozenset(
         "GlmMoeDsaForCausalLM",
         "GlmMoeDsaForCausalLMNextN",
         "Glm5NextForConditionalGeneration",
-        "Glm5NextForConditionalGenerationNextN",
+        GLM5_NEXTN_ARCH,
         *MINIMAX_ARCHS,
     }
 )
@@ -49,6 +50,32 @@ def channelwise_fp8_routed_experts(model_config) -> bool:
     return config.channelwise_fp8_routed_experts(model_config)
 
 
+def _bf16_nextn(model) -> bool:
+    # Mirror the NextN decoder's explicit BF16 override both at admission and
+    # when identifying the packed layout for a single-rank draft.
+    if model.hf_config.architectures[0] != GLM5_NEXTN_ARCH:
+        return False
+    text = model.hf_text_config
+    quant = getattr(text, "quantization_config", None) or {}
+    if hasattr(quant, "to_dict"):
+        quant = quant.to_dict()
+    return isinstance(quant, dict) and f"model.layers.{text.num_hidden_layers}.*" in (
+        quant.get("ignore") or ()
+    )
+
+
+def presharded_layout(model_config) -> str:
+    """The pre-pack parameter signature does not encode the DeepGEMM layout."""
+    from sglang.srt.hardware_backend.sail.quantization.mxfp4 import mega_moe_precision
+
+    if _bf16_nextn(model_config):
+        return "bf16"
+    arch = model_config.hf_config.architectures[0]
+    if arch in CHANNELWISE_FP8_ARCHS and channelwise_fp8_routed_experts(model_config):
+        return "fp8xfp8"
+    return mega_moe_precision()
+
+
 def validate_config(server_args, draft_runner=None):
     """Use the resolved role's backend and checkpoint before any weight transfer."""
     if draft_runner is not None:
@@ -56,11 +83,7 @@ def validate_config(server_args, draft_runner=None):
     cfg = hook.resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe" or cfg.encoder_only:
         return
-    remote = parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
-    validate_remote_loading(cfg, remote)
-    if remote:
-        validate_lora(cfg, None)
-        return
+    _validate_loading(cfg.load_format, cfg.model_path)
     model = hook.model_config_of(server_args)
     validate_lora(cfg, model.hf_config)
     resolve_token_budget(cfg, model, server_args)
@@ -78,22 +101,22 @@ def validate_lora(cfg, hf_config):
         raise ValueError("Packed PPU MegaMoE does not support routed-expert LoRA.")
 
 
-def validate_remote_loading(cfg, remote_instance):
+def _validate_loading(load_format, model_path):
     from sglang.srt.runtime_context import get_platform
 
-    if get_platform().device_sm == 80:
-        _validate_int8_loading(cfg.load_format, remote_instance)
-
-
-def _validate_int8_loading(load_format, remote_instance):
-    if load_format in ("presharded", "sharded_state"):
+    # Remote receivers copy named parameters without running the expert packer.
+    if (
+        load_format == "remote_instance"
+        or parse_connector_type(model_path) == ConnectorType.INSTANCE
+    ):
+        raise ValueError("PPU MegaMoE does not support remote instance loading.")
+    if get_platform().device_sm == 80 and load_format in (
+        "presharded",
+        "sharded_state",
+    ):
         raise ValueError(
             "PPU SM80 INT8 MegaMoE does not support postprocessed sharded checkpoints. "
             "Use the original INT8 checkpoint."
-        )
-    if remote_instance or load_format == "remote_instance":
-        raise ValueError(
-            "PPU SM80 INT8 MegaMoE does not support remote instance loading."
         )
 
 
@@ -104,7 +127,7 @@ def validate_draft_mega_moe(runner):
         build_moe_backends,
         model_execution_config,
     )
-    from sglang.srt.runtime_context import get_platform
+    from sglang.srt.runtime_context import get_parallel
 
     entry = model_execution_config(runner.model_role)
     backends = (
@@ -136,12 +159,18 @@ def validate_draft_mega_moe(runner):
         raise ValueError(
             "PPU draft MegaMoE does not support two-batch or single-batch overlap."
         )
-    if get_platform().device_sm == 80:
-        _validate_int8_loading(
-            runner.draft_load_format or cfg.load_format,
-            parse_connector_type(model.model_path) == ConnectorType.INSTANCE,
-        )
-    resolve_token_budget(cfg, model, runner.server_args)
+    # A draft-only MegaMoE backend need not inherit the target's EP=TP override.
+    if get_parallel().moe_tp_size != 1:
+        raise ValueError("PPU draft MegaMoE requires unsharded expert matrices.")
+    load_format = runner.draft_load_format or cfg.load_format
+    _validate_loading(load_format, model.model_path)
+    if _bf16_nextn(model):
+        if get_parallel().moe_ep_size > 1:
+            raise ValueError(
+                "PPU MegaMoE cannot distribute an unquantized GLM5 NextN layer."
+            )
+        return
+    resolve_token_budget(cfg, model, runner.server_args, load_format=load_format)
 
 
 def validate_eager(cfg):
@@ -198,7 +227,7 @@ def validate_resolved_model(cfg, model_config) -> tuple[bool, bool]:
     return False, fp8
 
 
-def resolve_token_budget(cfg, model_config, server_args) -> None:
+def resolve_token_budget(cfg, model_config, server_args, *, load_format=None) -> None:
     arch = model_config.hf_config.architectures[0]
     if arch in ("Step5ForCausalLM", "Step5ForConditionalGeneration"):
         from sglang.srt.hardware_backend.sail.moe.mega_moe import require_precision_apis
@@ -211,6 +240,19 @@ def resolve_token_budget(cfg, model_config, server_args) -> None:
         require_precision_apis("mxf4xmxf4")
         return
     sm80_int8, channelwise_fp8 = validate_resolved_model(cfg, model_config)
+    if not (sm80_int8 or channelwise_fp8) and (load_format or cfg.load_format) in (
+        "presharded",
+        "sharded_state",
+    ):
+        from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+            mega_moe_precision,
+        )
+
+        if mega_moe_precision() == "fp8xmxfp4":
+            raise ValueError(
+                "PPU W4A8 MegaMoE cannot restore bank-local inverse scales from "
+                "postprocessed shards. Use the original checkpoint."
+            )
     # Native and mixed MXFP4 both replace the ordinary weights during packing.
     if not (
         sm80_int8
@@ -293,8 +335,11 @@ def _validate_prefill(cfg, arch, capacity, cover_prefill):
         if kimi or cfg.cp_strategy == "interleave":
             rows = ceil_align(rows, cp)
     elif sp or (kimi and cfg.attn_dp_size == 1):
-        # The sparse boundary shards the worker's rows across attention TP.
-        rows = -(-rows // tp)
+        # Without the gather, a non-divisible batch bypasses the TP row split.
+        if kimi and tp > 1 and cfg.attn_dp_size == 1 and cfg.disable_attn_tp_gather:
+            rows -= int(rows % tp == 0)
+        else:
+            rows = -(-rows // tp)
     else:
         rows = ceil_align(rows, tp)
     if rows > capacity:

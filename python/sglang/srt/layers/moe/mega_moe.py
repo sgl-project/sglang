@@ -481,6 +481,14 @@ def _collect_mega_moe_buffers(model):
             buf = module.allocate_mega_moe_buffer()
             if buf is not None:
                 buffers[id(buf)] = buf
+        elif get_platform().is_sail and hasattr(module, "experts"):
+            from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+                reserve_expert_workspace,
+            )
+
+            buf = reserve_expert_workspace(module)
+            if buf is not None:
+                buffers[id(buf)] = buf
     return buffers
 
 

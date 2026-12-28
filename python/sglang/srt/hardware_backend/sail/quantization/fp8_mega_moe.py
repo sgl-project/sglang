@@ -2,17 +2,35 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.runtime_context import get_exec, get_platform, process_model_config
 
+GLM5_NEXTN_ARCH = "Glm5NextForConditionalGenerationNextN"
+GLM5_ARCHS = frozenset({"Glm5NextForConditionalGeneration", GLM5_NEXTN_ARCH})
 CHANNELWISE_FP8_ARCHS = frozenset(
     {
-        "Glm5NextForConditionalGeneration",
+        *GLM5_ARCHS,
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
     }
 )
-MINIMAX_ARCHS = CHANNELWISE_FP8_ARCHS - {"Glm5NextForConditionalGeneration"}
+MINIMAX_ARCHS = CHANNELWISE_FP8_ARCHS - GLM5_ARCHS
+
+
+_building_arch = ContextVar("sail_fp8_building_arch", default=None)
+
+
+@contextmanager
+def building_model(model_config):
+    """Bind the loader's actual architecture, including independent drafts."""
+    token = _building_arch.set(model_config.hf_config.architectures[0])
+    try:
+        yield
+    finally:
+        _building_arch.reset(token)
 
 
 def check_shapes(hidden: int, intermediate: int) -> None:
@@ -31,7 +49,7 @@ def is_channelwise_fp8(weight_quant, input_quant) -> bool:
     )
 
 
-def validate_quantization(weight_quant, input_quant) -> None:
+def validate_quantization(weight_quant, input_quant) -> str:
     if get_platform().device_sm != 89:
         raise ValueError("PPU FP8 MegaMoE requires SM89.")
     if not is_channelwise_fp8(weight_quant, input_quant):
@@ -39,7 +57,8 @@ def validate_quantization(weight_quant, input_quant) -> None:
             "PPU FP8 MegaMoE requires channelwise weights and dynamic "
             "per-token activation quantization."
         )
-    if process_model_config().hf_config.architectures[0] not in CHANNELWISE_FP8_ARCHS:
+    arch = _building_arch.get() or process_model_config().hf_config.architectures[0]
+    if arch not in CHANNELWISE_FP8_ARCHS:
         raise ValueError(
             "PPU compressed-tensors FP8 MegaMoE supports only GLM-5.3-Flash "
             "and MiniMax M3 architectures with no ordinary-runner fallback."
@@ -59,6 +78,7 @@ def validate_quantization(weight_quant, input_quant) -> None:
     from sglang.srt.hardware_backend.sail.moe.mega_moe import require_precision_apis
 
     require_precision_apis("fp8xfp8")
+    return arch
 
 
 def configure_weights(layer, hidden_size, intermediate_size, extra_weight_attrs):
@@ -102,16 +122,12 @@ def restore_weights_before_loading(layer):
         raise RuntimeError("In-place reload is not supported for packed FP8 MegaMoE.")
 
 
-def validate_runner(config):
+def validate_runner(config, arch):
     if (
         not config.is_gated
         or config.apply_router_weight_on_input
         or config.no_combine
-        or (
-            process_model_config().hf_config.architectures[0]
-            == "Glm5NextForConditionalGeneration"
-            and config.activation != "silu"
-        )
+        or (arch in GLM5_ARCHS and config.activation != "silu")
     ):
         raise ValueError(
             "PPU FP8 MegaMoE requires gated experts and router weights applied "
