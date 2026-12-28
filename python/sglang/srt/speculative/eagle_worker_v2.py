@@ -80,6 +80,11 @@ from sglang.srt.speculative.draft_parallel import (
     resolve_draft_parallel_layout,
 )
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
+from sglang.srt.speculative.draft_worker_common import (
+    alloc_draft_runner_memory_pool,
+    build_draft_model_runner,
+    collect_cuda_graph_runners,
+)
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
@@ -291,24 +296,14 @@ class EagleDraftWorker:
         # Only the last target PP stage loads the draft. Capture its TP group
         # before draft_pp_context hides the target's pipeline topology.
         load_group = get_pp_stage_load_group()
-        with (
-            draft_tp_context(self.parallel_layout),
-            draft_pp_context(),
-            draft_model_scope(),
-        ):
-            self.draft_worker = TpModelWorker(
+        with draft_tp_context(self.parallel_layout), draft_pp_context():
+            self.draft_runner = build_draft_model_runner(
                 server_args=server_args,
                 gpu_id=gpu_id,
                 nccl_port=nccl_port,
-                is_draft_worker=True,
-                # The draft runs at absolute target positions.
-                context_length=target_worker.model_runner.model_config.context_len,
-                random_seed=target_worker.random_seed,
+                target_model_config=target_worker.model_runner.model_config,
                 load_group=load_group,
             )
-
-        # Alias for better readability
-        self.draft_runner = self.draft_worker.model_runner
         self._bf16_draft_logits_processor = resolve_bf16_draft_logits_processor(
             self.draft_runner.model,
             hidden_size=self.draft_runner.model_config.hidden_size,
@@ -348,7 +343,8 @@ class EagleDraftWorker:
         """Allocate draft KV cache pools (called by scheduler)."""
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        self.draft_worker.alloc_memory_pool(
+        alloc_draft_runner_memory_pool(
+            self.draft_runner,
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -415,7 +411,7 @@ class EagleDraftWorker:
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
-            self.draft_worker.init_attention_backends()
+            self.draft_runner.init_attention_backends()
             self.init_attention_backend()
         # the pools and both attention backends exist, no graph is captured yet
         self.draft_runtime = eagle_megakernel.init_eagle_draft_runtime(
@@ -428,7 +424,7 @@ class EagleDraftWorker:
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
-            self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
+            self.draft_runner.init_cuda_graphs(capture_decode_cuda_graph=False)
             if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
                 self.draft_runner.init_prefill_cuda_graph(force_for_draft_worker=True)
             self._capture_cuda_graphs()
@@ -438,7 +434,7 @@ class EagleDraftWorker:
 
     def cuda_graph_runners(self) -> list:
         return [
-            *self.draft_worker.cuda_graph_runners(),
+            *collect_cuda_graph_runners(self.draft_runner),
             self.cuda_graph_runner,
             self.cuda_graph_runner_for_draft_extend,
         ]
