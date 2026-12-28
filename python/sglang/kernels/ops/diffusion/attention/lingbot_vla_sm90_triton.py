@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""LingBot Base SM90 attention and routing with the release's FP32 reductions."""
+"""LingBot Base SM90 GQA with FP32 score and value products and BF16 output.
+
+Masked softmax follows ATen's warp reduction order for 32 to 512 keys.
+Checked against eager BF16 output for prefix lengths 131 and 286 and for
+51 action tokens with cached prefixes of length 155 and 286.
+"""
 
 import torch
 import triton
@@ -7,6 +12,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 from sglang.kernels.jit.utils import device_guard
+from sglang.kernels.ops.diffusion.common.lingbot_vla_cuda import require_sm90
 
 
 @triton.jit
@@ -56,20 +62,11 @@ def _attend(q, k, v, mask):
     return torch.bmm(scores, v)
 
 
-def _require_sm90(x: torch.Tensor) -> None:
-    if (
-        not x.is_cuda
-        or torch.version.cuda is None
-        or torch.cuda.get_device_capability(x.device) != (9, 0)
-    ):
-        raise ValueError("LingBot Hopper kernels require SM90")
-
-
 def lingbot_vla_sm90_prefix_attention(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor
 ) -> torch.Tensor:
     """FP32 [B, S, 32/8, 128] GQA with a boolean [B, S, S] mask."""
-    _require_sm90(q)
+    require_sm90(q)
     b, n, h, d = q.shape
     if (
         (h, d) != (32, 128)
@@ -139,7 +136,7 @@ def lingbot_vla_sm90_action_attention(
     sin: torch.Tensor,
 ) -> torch.Tensor:
     """Overwrite the final N slots of FP32 [B*8, T, 128] K/V on every step."""
-    _require_sm90(qkv)
+    require_sm90(qkv)
     b, n, width = qkv.shape
     t = k.shape[1]
     if (
@@ -173,68 +170,3 @@ def lingbot_vla_sm90_action_attention(
         out = qkv.new_empty(b, n, 4096)
         _merge_heads[(b * 8 * n,)](y, out, n, num_warps=4)
         return out
-
-
-@triton.jit
-def _select_four(Logits, Bias, Ids, Weights, scale):
-    row = tl.program_id(0)
-    lane = tl.arange(0, 32)
-    logits = tl.load(Logits + row * 32 + lane)
-    p = tl.div_rn(tl.full((32,), 1.0, tl.float32), 1.0 + libdevice.exp(-logits))
-    key = p + tl.load(Bias + lane).to(tl.float32)
-    # ATen CUDA topk gathers strictly larger values first, then ties in input order.
-    sorted_keys = tl.sort(key, descending=True)
-    cutoff = tl.max(tl.where(lane == 3, sorted_keys, -float("inf")), 0)
-    above = (key > cutoff).to(tl.int32)
-    same = (key == cutoff).to(tl.int32)
-    rank = tl.where(
-        above != 0, tl.cumsum(above, 0), tl.sum(above, 0) + tl.cumsum(same, 0)
-    )
-    ids = tl.full((32,), 0, tl.int32)
-    for j in tl.static_range(4):
-        ix = tl.sum(tl.where((rank == j + 1) & (key >= cutoff), lane, 0), 0)
-        ids = tl.where(lane == j, ix, ids)
-    # The final four entries are sorted by a padded warp network, including ties.
-    value = tl.where(lane < 4, tl.gather(key, ids, 0), -float("inf"))
-    for stage in tl.static_range(1, 6):
-        for step in tl.static_range(stage):
-            stride = 1 << (stage - step - 1)
-            peer = tl.gather(value, lane ^ stride, 0)
-            other = tl.gather(ids, lane ^ stride, 0)
-            cmp = tl.where((lane & stride) != 0, peer > value, value > peer)
-            swap = cmp != ((lane & (1 << stage)) == 0)
-            value = tl.where(swap, peer, value)
-            ids = tl.where(swap, other, ids)
-    score = tl.gather(p, ids, 0)
-    pair = score + tl.gather(score, lane ^ 1, 0)
-    total = pair + tl.gather(pair, lane ^ 2, 0)
-    tl.store(Ids + row * 4 + lane, ids, lane < 4)
-    tl.store(
-        Weights + row * 4 + lane, tl.div_rn(score, total + 1.0e-20) * scale, lane < 4
-    )
-
-
-def lingbot_vla_sm90_router(
-    logits: torch.Tensor, bias: torch.Tensor, scale: float
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select four experts from contiguous [tokens,32] FP32 gate logits."""
-    _require_sm90(logits)
-    if (
-        logits.ndim != 2
-        or logits.shape[1] != 32
-        or logits.dtype != torch.float32
-        or not logits.is_contiguous()
-        or bias.shape != (32,)
-        or bias.dtype not in (torch.float32, torch.bfloat16)
-        or bias.device != logits.device
-        or not bias.is_contiguous()
-    ):
-        raise ValueError("Expected contiguous FP32 logits and 32 correction biases")
-    ids = logits.new_empty((len(logits), 4), dtype=torch.int32)
-    weights = torch.empty_like(ids, dtype=torch.bfloat16)
-    if len(logits):
-        with device_guard(logits):
-            _select_four[(len(logits),)](
-                logits, bias, ids, weights, float(scale), num_warps=1
-            )
-    return ids, weights

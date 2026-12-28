@@ -251,7 +251,10 @@ _EXPORTS: dict[str, str] = {
     "get_block_map": "attention.sparse_linear_attn_triton",
     "can_use_vsa_block_sparse_sm100": "attention.vsa_block_sparse_sm100_jit",
     "vsa_block_sparse_sm100": "attention.vsa_block_sparse_sm100_jit",
+    "lingbot_vla_sm90_prefix_attention": "attention.lingbot_vla_sm90_triton",
+    "lingbot_vla_sm90_action_attention": "attention.lingbot_vla_sm90_triton",
     # MoE routing
+    "lingbot_vla_sm90_router": "routing.lingbot_vla_sm90_triton",
     "can_use_group_limited_topk": "routing.group_limited_topk_triton",
     "group_limited_topk": "routing.group_limited_topk_triton",
     "magi2_route_tokens": "routing.magi2_route_triton",
@@ -269,9 +272,6 @@ _EXPORTS: dict[str, str] = {
     "flux3_nvfp4_qkv_qknorm_rope": "gemm.flux3_nvfp4_prims_ts",
     "quantize_flux3_nvfp4_activation": "gemm.flux3_nvfp4_prims_ts",
     "lingbot_vla_routed_experts": "gemm.lingbot_vla_moe_triton",
-    "lingbot_vla_sm90_prefix_attention": "lingbot_vla.lingbot_vla_v2_sm90",
-    "lingbot_vla_sm90_action_attention": "lingbot_vla.lingbot_vla_v2_sm90",
-    "lingbot_vla_sm90_router": "lingbot_vla.lingbot_vla_v2_sm90",
     "lingbot_vla_qkv_qknorm_rope": "lingbot_vla.lingbot_vla_v2_triton",
     "lingbot_vla_prefix_causal_gqa": "lingbot_vla.lingbot_vla_v2_triton",
     "lingbot_vla_add_rmsnorm": "lingbot_vla.lingbot_vla_v2_triton",
@@ -682,13 +682,12 @@ for _symbol in (
     "lingbot_vla_routed_experts_sm100",
 ):
     _register(_symbol, KernelBackend.TRITON)
-_register(
-    "lingbot_vla_sm90_prefix_attention", KernelBackend.TRITON, spec.CUDA_SM90_ONLY
-)
-_register(
-    "lingbot_vla_sm90_action_attention", KernelBackend.TRITON, spec.CUDA_SM90_ONLY
-)
-_register("lingbot_vla_sm90_router", KernelBackend.TRITON, spec.CUDA_SM90_ONLY)
+for _symbol in (
+    "lingbot_vla_sm90_prefix_attention",
+    "lingbot_vla_sm90_action_attention",
+    "lingbot_vla_sm90_router",
+):
+    _register(_symbol, KernelBackend.TRITON, spec.CUDA_SM90_ONLY)
 _register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
 
 
