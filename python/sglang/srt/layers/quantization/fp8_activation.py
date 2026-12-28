@@ -1,5 +1,5 @@
-"""Dense activation/quantization fusion: the block-FP8 DeepGEMM path on CUDA, and
-on gfx95 the aiter bpreshuffle block-FP8 path and per-tensor FP8 down projections."""
+"""Dense activation/quantization fusion: block-FP8 DeepGEMM and MXFP8 paths on CUDA,
+and on gfx95 the aiter bpreshuffle block-FP8 and per-tensor FP8 down projections."""
 
 from __future__ import annotations
 
@@ -230,7 +230,7 @@ def fp8_group_quant_fusion_allowed() -> bool:
 
 
 class DenseSiluAndMulQuant:
-    """Keep the normal activation unless down_proj can consume our FP8 tuple."""
+    """Keep the normal activation unless down_proj can consume our FP8/MXFP8 input."""
 
     def __init__(self, down_proj: RowParallelLinear) -> None:
         self.enabled = False
@@ -242,15 +242,16 @@ class DenseSiluAndMulQuant:
         # ROCm: whether down_proj's weights turned out per-tensor, without a
         # static input scale; known only once they have loaded.
         self._per_tensor = None
+        self._cuda_mode: str | None = None
         if _is_hip:
             self.enabled = self._rocm_candidate(down_proj)
             return
-        if not (is_cuda() and get_platform().is_sm100):
+        if not is_cuda():
             return
 
         from sglang.srt.layers import deep_gemm_wrapper
         from sglang.srt.layers.linear import RowParallelLinear
-        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
         from sglang.srt.layers.quantization.fp8_utils import (
             _deepgemm_block_fp8_supported,
             deepgemm_w8a8_block_fp8_linear_with_fallback,
@@ -260,11 +261,48 @@ class DenseSiluAndMulQuant:
         if not (
             type(down_proj) is RowParallelLinear
             and type(method) is Fp8LinearMethod
-            and method.weight_block_size == [128, 128]
+            and isinstance(method.quant_config, Fp8Config)
             and method.quant_config.activation_scheme == "dynamic"
-            and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
-            and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            and not method.use_marlin
             and down_proj.input_is_parallel
+        ):
+            return
+
+        # The supported loader preserves matrix geometry, not tensor identity/device.
+        self.weight_shape = (down_proj.output_size, down_proj.input_size_per_partition)
+        n, k = self.weight_shape
+
+        mxfp8_backend = method.mxfp8_dense_backend
+        if (
+            (method.use_mxfp8 or method.block_fp8_as_mxfp8)
+            and mxfp8_backend is not None
+            and get_platform().is_blackwell
+        ):
+            if (
+                mxfp8_backend.is_flashinfer_cutlass()
+                or mxfp8_backend.is_flashinfer_cutedsl()
+            ) and k % 32 == 0:
+                self._cuda_mode = "mxfp8_swizzled"
+                self.enabled = True
+                return
+            if (
+                method.use_mxfp8
+                and get_platform().is_sm100
+                and mxfp8_backend.is_deep_gemm()
+                and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+                and n % 64 == 0
+                and k % 128 == 0
+            ):
+                self._cuda_mode = "mxfp8_deepgemm"
+                self.enabled = True
+                return
+            return
+
+        if not (
+            get_platform().is_sm100
+            and method.weight_block_size == [128, 128]
+            and not (method.use_mxfp8 or method.block_fp8_as_mxfp8)
+            and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
         ):
             return
         backend = method.w8a8_block_fp8_linear
@@ -272,14 +310,13 @@ class DenseSiluAndMulQuant:
             if backend.args or set(backend.keywords) - {"act_scale_ue8m0"}:
                 return
             backend = backend.func
-        # The supported loader preserves matrix geometry, not tensor identity/device.
-        self.weight_shape = (down_proj.output_size, down_proj.input_size_per_partition)
-        self.enabled = (
-            backend is deepgemm_w8a8_block_fp8_linear_with_fallback
-            and _deepgemm_block_fp8_supported(
+        if backend is deepgemm_w8a8_block_fp8_linear_with_fallback and (
+            _deepgemm_block_fp8_supported(
                 self.weight_shape, method.weight_block_size, torch.bfloat16
             )
-        )
+        ):
+            self._cuda_mode = "block_fp8"
+            self.enabled = True
 
     def _rocm_candidate(self, down_proj: RowParallelLinear) -> bool:
         from sglang.srt.layers.linear import RowParallelLinear
@@ -345,6 +382,38 @@ class DenseSiluAndMulQuant:
         q, scale = silu_and_mul_fp8_per_tensor(x)
         return q, scale, x.dtype
 
+    def _forward_mxfp8(
+        self,
+        x: torch.Tensor,
+        act_fn: SiluAndMul,
+        down_proj: RowParallelLinear,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
+            can_use_silu_mul_mxfp8,
+            silu_mul_mxfp8,
+            silu_mul_mxfp8_deepgemm,
+        )
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            Mxfp8SwizzledInput,
+            accepts_mxfp8_deepgemm_input,
+            accepts_mxfp8_swizzled_input,
+        )
+
+        if down_proj.weight.dtype != torch.float8_e4m3fn or not can_use_silu_mul_mxfp8(
+            x
+        ):
+            return act_fn(x)
+        if self._cuda_mode == "mxfp8_swizzled":
+            # block_fp8_as_mxfp8 sets block_fp8_mxfp8_ready only after weight load.
+            if not accepts_mxfp8_swizzled_input(down_proj, self.quant_method):
+                return act_fn(x)
+            return Mxfp8SwizzledInput(*silu_mul_mxfp8(x))
+        if self._cuda_mode == "mxfp8_deepgemm":
+            if not accepts_mxfp8_deepgemm_input(down_proj, self.quant_method):
+                return act_fn(x)
+            return silu_mul_mxfp8_deepgemm(x)
+        return act_fn(x)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -374,8 +443,10 @@ class DenseSiluAndMulQuant:
                 return act_fn(x)
             return self._forward_decode_rocm(x, act_fn, down_proj)
 
-        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
         from sglang.srt.layers.activation import SiluAndMul
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            batch_invariant_or_deterministic,
+        )
 
         deterministic = get_exec().deterministic
         if (
@@ -389,14 +460,23 @@ class DenseSiluAndMulQuant:
             or get_fused_op_backend() is not None
             or deterministic.enable_deterministic_inference
             or deterministic.rl_on_policy_target is not None
-            or is_batch_invariant_mode_enabled()
+            or batch_invariant_or_deterministic()
             or get_lora().enable_lora
             or get_forward().sp_active
             or x.dtype != torch.bfloat16
             or not x.is_cuda
             or x.ndim != 2
             or x.shape[0] == 0
-            or (
+            or x.device != down_proj.weight.device
+            or x.shape[1] != 2 * self.weight_shape[1]
+        ):
+            return act_fn(x)
+
+        if self._cuda_mode != "block_fp8":
+            return self._forward_mxfp8(x, act_fn, down_proj)
+
+        if (
+            (
                 getattr(down_proj, "small_m_w8a16", False)
                 and down_proj.bias is None
                 and x.shape[0] <= 16
@@ -404,8 +484,6 @@ class DenseSiluAndMulQuant:
             or not x.is_contiguous()
             or x.data_ptr() % 32 != 0
             or x.stride(0) % 16 != 0
-            or x.device != down_proj.weight.device
-            or x.shape[1] != 2 * self.weight_shape[1]
         ):
             return act_fn(x)
 

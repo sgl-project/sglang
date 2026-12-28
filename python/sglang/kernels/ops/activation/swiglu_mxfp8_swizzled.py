@@ -151,6 +151,13 @@ def silu_mul_mxfp8(hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return _swiglu_mxfp8(hidden, None, None)
 
 
+def silu_mul_mxfp8_deepgemm(
+    hidden: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Same values as ``silu_mul_mxfp8``; scales in DeepGEMM's packed UE8M0 layout."""
+    return _swiglu_mxfp8(hidden, None, None, deepgemm=True)
+
+
 def swiglu_oai_mxfp8(
     hidden: torch.Tensor, alpha: float, limit: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -172,6 +179,7 @@ def swiglu_oai_mxfp8_deepgemm(
 __all__ = [
     "can_use_silu_mul_mxfp8",
     "silu_mul_mxfp8",
+    "silu_mul_mxfp8_deepgemm",
     "swiglu_oai_mxfp8",
     "swiglu_oai_mxfp8_deepgemm",
 ]

@@ -233,7 +233,7 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
             (None, "deep_gemm"),
             ({}, "deep_gemm"),
             ({"weight_block_size": [128, 128]}, "triton"),
-            ({"use_mxfp8": True}, "auto"),
+            ({"use_mxfp8": True}, "flashinfer_trtllm"),
             ({"weight_block_size": [32, 32], "scale_fmt": "ue8m0"}, "auto"),
         ]
         act = SiluAndMul()

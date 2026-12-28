@@ -217,12 +217,14 @@ register_op(
 )
 
 # MXFP8-quantizing SwiGLU producers; registered for inventory.
-register_op(
-    "activation.silu_mul_mxfp8",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    module="swiglu_mxfp8_swizzled",
-)
+for _fn in ("silu_mul_mxfp8", "silu_mul_mxfp8_deepgemm"):
+    register_op(
+        f"activation.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        module="swiglu_mxfp8_swizzled",
+    )
+del _fn
 for _fn in ("swiglu_oai_mxfp8", "swiglu_oai_mxfp8_deepgemm"):
     register_op(
         f"activation.{_fn}", KernelBackend.TRITON, module="swiglu_mxfp8_swizzled"

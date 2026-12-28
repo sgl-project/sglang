@@ -150,6 +150,7 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.fp8_activation import DenseSiluAndMulQuant
 from sglang.srt.layers.quantization.fp8_utils import (
     deepgemm_w8a8_block_fp8_linear_with_fallback,
     emit_transposed_bpreshuffle_scale,
@@ -382,6 +383,7 @@ class DeepseekV2MLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        self.activation_quant = DenseSiluAndMulQuant(self.down_proj)
         self.use_fused_clamp_act_mul = _is_hip
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
@@ -596,7 +598,19 @@ class DeepseekV2MLP(nn.Module):
                 x = gate_up.new_empty((M, N // 2))
                 silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
         else:
-            x = self.act_fn(gate_up)
+            if forward_batch is None or (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_extend()
+            ):
+                x = self.activation_quant.forward(
+                    gate_up,
+                    self.act_fn,
+                    self.down_proj,
+                    is_decode=forward_batch is not None
+                    and forward_batch.forward_mode.is_decode(),
+                )
+            else:
+                x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
