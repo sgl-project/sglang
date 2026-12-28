@@ -32,7 +32,8 @@ class BeamSearchSequence(msgspec.Struct, omit_defaults=True):
 
     finish_reason: Optional[object] = None
     text: Optional[str] = None
-    beam_score: Optional[float] = None  # length-normalized; the sort key
+    beam_score: Optional[float] = None  # GR uses the cumulative log-probability.
+    catalog_result: Optional[Dict[str, Any]] = None
 
 
 # Wire dtypes for PackedBeamOutput buffers:

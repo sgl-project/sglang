@@ -61,7 +61,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
-from sglang.srt.mem_cache.kv.alloc.demand import PrefillCost, PrefillWrite
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand, PrefillCost, PrefillWrite
 from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
 from sglang.srt.mem_cache.prefill_match import MatchScope
 from sglang.srt.mem_cache.prefill_plan import PrefillCuts
@@ -1127,6 +1127,41 @@ class PrefillAdder:
         if self.tree_cache.buffer_pipeline is not None:
             self.tree_cache.buffer_pipeline.defer_staged_admission(req, pool)
 
+    def _add_gr_paged_req(self, req: Req) -> PrefillOutcome:
+        state = req.beam_group.gr_paged_kv
+        for other in self.can_run_list + self._running_reqs():
+            group = other.beam_group
+            if (
+                group is None
+                or group.gr_paged_kv is None
+                or group.gr_paged_kv.beam_width != state.beam_width
+            ):
+                return _REJECTED[AddReqResult.OTHER]
+
+        extend_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if extend_len > self.rem_input_tokens:
+            return _REJECTED[AddReqResult.OTHER]
+        # Full attention only. Prefill takes every context and beam page now,
+        # with no extra decode allocation or chunk boundary to estimate.
+        demand = KVDemand(
+            full_tokens=self.ceil_paged_tokens(extend_len) + state.arena_slots,
+            request_rows=self.memory_budget.request_rows(req),
+        )
+        cost = PrefillCost(step=demand, committed=demand, required=demand)
+        with self._lock_node(req.last_node):
+            if not self.memory_budget.can_allocate_prefill(cost):
+                return _REJECTED[AddReqResult.NO_TOKEN]
+            admission = _PrefillAdmission(
+                cost=cost,
+                prefix_len=req.prefix_len,
+                extend_len=extend_len,
+                max_new_tokens=state.arena_slots,
+                is_chunked=False,
+                replay_len=0,
+            )
+            self._commit_prefill_admission(req, admission)
+        return _ADMITTED[self.budget_state()]
+
     @capacity_decision
     def add_one_req(
         self,
@@ -1150,6 +1185,12 @@ class PrefillAdder:
 
         if self.chunked_req_waits:
             return _REJECTED[AddReqResult.NO_TOKEN]
+
+        if req.beam_group is not None and req.beam_group.gr_paged_kv is not None:
+            outcome = self._add_gr_paged_req(req)
+            if outcome.admitted and match is not None:
+                match.keep()
+            return outcome
 
         input_tokens, max_new = self._prefill_lengths(req, block)
         total_tokens, state_slots = self._prefill_charge(

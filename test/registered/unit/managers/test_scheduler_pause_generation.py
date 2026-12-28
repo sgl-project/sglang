@@ -588,6 +588,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         plain, leader = self._make_req("plain"), self._make_req("leader")
         member_rows = torch.tensor([10, 11])
         group = SimpleNamespace(
+            gr_paged_kv=None,
             leader=leader,
             prompt_len=3,
             member_rows=member_rows,
