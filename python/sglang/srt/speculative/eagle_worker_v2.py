@@ -1,7 +1,9 @@
+from __future__ import annotations
+
 import contextlib
 import logging
 import time
-from typing import Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 
@@ -43,6 +45,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.model_executor.runner import (
     BaseRunner,
     DecodeCudaGraphRunner,
@@ -68,7 +71,7 @@ from sglang.srt.speculative.adaptive_runtime_state import (
     SpecRuntimeState,
 )
 from sglang.srt.speculative.adaptive_spec_params import AdaptiveSpeculativeParams
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
 )
@@ -77,6 +80,11 @@ from sglang.srt.speculative.draft_parallel import (
     resolve_draft_parallel_layout,
 )
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
+from sglang.srt.speculative.draft_worker_common import (
+    alloc_draft_runner_memory_pool,
+    build_draft_model_runner,
+    collect_cuda_graph_runners,
+)
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
@@ -103,6 +111,7 @@ from sglang.srt.speculative.eagle_utils import (
 from sglang.srt.speculative.eagle_worker_common import (
     bind_eagle_runtime_hooks,
     build_eagle_verify_input,
+    build_topk1_chain_buffers,
     check_draft_branch_tail_copy,
     prepare_for_draft,
     prepare_for_draft_extend,
@@ -155,6 +164,9 @@ _is_xpu = is_xpu()
 
 logger = logging.getLogger(__name__)
 
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.model_runner import ModelRunner
+
 
 def _select_spec_graph_runner_cls(
     *,
@@ -190,9 +202,13 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
     return 0
 
 
-class EagleDraftWorker(EagleDraftWorkerBase):
+class EagleDraftWorker:
     # A class default: StandaloneDraftWorker skips this __init__.
     draft_lm_head_nvfp4: bool = False
+    _topk1_parents_prealloc: Optional[torch.Tensor] = None
+    _topk1_score_indices_prealloc: Optional[torch.Tensor] = None
+    cuda_graph_runner: Optional[BaseRunner] = None
+    cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
 
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
@@ -207,8 +223,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         nccl_port: int,
         target_worker: TpModelWorker,
     ):
-        super().__init__()
-
         # copy args
         self.server_args = server_args
         self.gpu_id = gpu_id
@@ -239,24 +253,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Only the last target PP stage loads the draft. Capture its TP group
         # before draft_pp_context hides the target's pipeline topology.
         load_group = get_pp_stage_load_group()
-        with (
-            draft_tp_context(self.parallel_layout),
-            draft_pp_context(),
-            draft_model_scope(),
-        ):
-            self.draft_worker = TpModelWorker(
+        with draft_tp_context(self.parallel_layout), draft_pp_context():
+            self.draft_runner = build_draft_model_runner(
                 server_args=server_args,
                 gpu_id=gpu_id,
                 nccl_port=nccl_port,
-                is_draft_worker=True,
-                # The draft runs at absolute target positions.
-                context_length=target_worker.model_runner.model_config.context_len,
-                random_seed=target_worker.random_seed,
+                target_model_config=target_worker.model_runner.model_config,
                 load_group=load_group,
             )
-
-        # Alias for better readability
-        self.draft_runner = self.draft_worker.model_runner
         self._init_dsa_index_share_state()
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
@@ -290,7 +294,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         """Allocate draft KV cache pools (called by scheduler)."""
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        self.draft_worker.alloc_memory_pool(
+        alloc_draft_runner_memory_pool(
+            self.draft_runner,
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -374,26 +379,43 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
-            self.draft_worker.init_attention_backends()
+            self.draft_runner.init_attention_backends()
             self.init_attention_backend()
         # the pools and both attention backends exist, no graph is captured yet
         self.draft_runtime = eagle_megakernel.init_eagle_draft_runtime(
             draft_worker=self
         )
 
-    def init_cuda_graphs(self):
+    def init_cuda_graphs(self) -> None:
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
-            self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
+            self.draft_runner.init_cuda_graphs(capture_decode_cuda_graph=False)
             if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
                 self.draft_runner.init_prefill_cuda_graph(force_for_draft_worker=True)
             self._capture_cuda_graphs()
 
         if (c := self.draft_runner.canary_manager) is not None:
             c.mark_init_finished()
+
+    def cuda_graph_runners(self) -> list:
+        return [
+            *collect_cuda_graph_runners(self.draft_runner),
+            self.cuda_graph_runner,
+            self.cuda_graph_runner_for_draft_extend,
+        ]
+
+    def _rebuild_topk1_chain_buffers(self) -> None:
+        self._topk1_parents_prealloc, self._topk1_score_indices_prealloc = (
+            build_topk1_chain_buffers(
+                topk=self.topk,
+                num_steps=self.speculative_num_steps,
+                num_draft_tokens=self.speculative_num_draft_tokens,
+                device=self.device,
+            )
+        )
 
     def _init_dsa_index_share_state(self) -> None:
         # Populate DSA index-share fields from the draft runner's hf_config.
@@ -614,7 +636,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             f"draft-extend selection for layers {layer_ids}"
         )
 
-    def _capture_cuda_graphs(self):
+    def _capture_cuda_graphs(self) -> None:
         """Capture the draft worker's own cuda graphs (decode + draft-extend)."""
         self.cuda_graph_runner = None
         self.cuda_graph_runner_for_draft_extend = None
@@ -650,32 +672,23 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             else None
         )
         if draft_runner_cls is not None:
-            tic = time.perf_counter()
-            before_mem = get_available_gpu_memory(self.device, self.gpu_id)
-            log_info_on_rank0(
-                logger,
-                f"Capture draft decode CUDA graph begin. backend={decode_backend}, "
-                f"num_tokens_per_req={self.topk}, bs={capture_bs}, "
-                f"avail mem={before_mem:.2f} GB",
-            )
-            self.cuda_graph_runner = draft_runner_cls(self)
-            after_mem = get_available_gpu_memory(self.device, self.gpu_id)
-            capture_time = time.perf_counter() - tic
-            self._specialized_graph_memory_usage["draft_decode"] = (
-                self._specialized_graph_memory_usage.get("draft_decode", 0.0)
-                + before_mem
-                - after_mem
-            )
-            self._specialized_graph_time_usage["draft_decode"] = (
-                self._specialized_graph_time_usage.get("draft_decode", 0.0)
-                + capture_time
-            )
+            with measure_graph_capture(
+                "draft_decode", self.device, self.gpu_id
+            ) as capture:
+                log_info_on_rank0(
+                    logger,
+                    f"Capture draft decode CUDA graph begin. backend={decode_backend}, "
+                    f"num_tokens_per_req={self.topk}, bs={capture_bs}, "
+                    f"avail mem={capture.before_mem_gb:.2f} GB",
+                )
+                self.cuda_graph_runner = draft_runner_cls(self)
+            self.cuda_graph_runner.capture_usage = capture.usage
             log_info_on_rank0(
                 logger,
                 "Capture draft decode CUDA graph end. "
-                f"elapsed={capture_time:.2f} s, "
-                f"mem usage={(before_mem - after_mem):.2f} GB, "
-                f"avail mem={after_mem:.2f} GB.",
+                f"elapsed={capture.usage.time_s:.2f} s, "
+                f"mem usage={capture.usage.memory_gb:.2f} GB, "
+                f"avail mem={capture.after_mem_gb:.2f} GB.",
             )
 
         Device2ExtendCudaGraphRunner = {
@@ -762,8 +775,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # FlashMLA is CUDA-only; import lazily so CPU builds don't pull
             # FlashMLA at import time.
             from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
+            from sglang.srt.layers.attention.sparse_mqa_backend import (
+                SparseMqaAttnBackend,
+            )
 
-            graph_supported_backend_types.append(FlashMLABackend)
+            graph_supported_backend_types.extend(
+                (FlashMLABackend, SparseMqaAttnBackend)
+            )
 
         graph_supported_backend = isinstance(
             self.draft_extend_attn_backend,
@@ -794,34 +812,25 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and not envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get()
             and extend_runner_cls is not None
         ):
-            tic = time.perf_counter()
-            before_mem = get_available_gpu_memory(self.device, self.gpu_id)
-            log_info_on_rank0(
-                logger,
-                f"Capture draft extend CUDA graph begin. backend={decode_backend}, "
-                f"num_tokens_per_req={self.speculative_num_draft_tokens}, "
-                f"bs={capture_bs}, avail mem={before_mem:.2f} GB",
-            )
-            self.cuda_graph_runner_for_draft_extend = extend_runner_cls(self)
-            # draft_extend is the step's last shared-buffer-reading phase; its
-            # read-done event is what the scheduler's WAR barrier waits on.
-            after_mem = get_available_gpu_memory(self.device, self.gpu_id)
-            capture_time = time.perf_counter() - tic
-            self._specialized_graph_memory_usage["draft_extend"] = (
-                self._specialized_graph_memory_usage.get("draft_extend", 0.0)
-                + before_mem
-                - after_mem
-            )
-            self._specialized_graph_time_usage["draft_extend"] = (
-                self._specialized_graph_time_usage.get("draft_extend", 0.0)
-                + capture_time
-            )
+            with measure_graph_capture(
+                "draft_extend", self.device, self.gpu_id
+            ) as capture:
+                log_info_on_rank0(
+                    logger,
+                    f"Capture draft extend CUDA graph begin. backend={decode_backend}, "
+                    f"num_tokens_per_req={self.speculative_num_draft_tokens}, "
+                    f"bs={capture_bs}, avail mem={capture.before_mem_gb:.2f} GB",
+                )
+                self.cuda_graph_runner_for_draft_extend = extend_runner_cls(self)
+                # draft_extend is the step's last shared-buffer-reading phase; its
+                # read-done event is what the scheduler's WAR barrier waits on.
+            self.cuda_graph_runner_for_draft_extend.capture_usage = capture.usage
             log_info_on_rank0(
                 logger,
                 "Capture draft extend CUDA graph end. "
-                f"elapsed={capture_time:.2f} s, "
-                f"mem usage={(before_mem - after_mem):.2f} GB, "
-                f"avail mem={after_mem:.2f} GB.",
+                f"elapsed={capture.usage.time_s:.2f} s, "
+                f"mem usage={capture.usage.memory_gb:.2f} GB, "
+                f"avail mem={capture.after_mem_gb:.2f} GB.",
             )
 
     def draft(self, batch: ScheduleBatch, *, with_topology: bool = False):
@@ -1193,9 +1202,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 self.draft_runner.forward(forward_batch)
 
         return None, None, None, None
-
-    def draft_extend(self):
-        pass
 
     def _draft_extend_for_prefill(
         self,
@@ -1808,6 +1814,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
             or self._draft_worker.draft_runner.attn_backend,
         )
 
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
+        if self._draft_worker is None:
+            return ()
+        return (self._draft_worker.draft_runner,)
+
     def refresh_weight_copies(self) -> None:
         if self._draft_worker is not None:
             self._draft_worker.refresh_weight_copies()
@@ -1880,8 +1891,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
         runners = super().cuda_graph_runners()
         if self.adaptive_controller is not None:
             # Every step state keeps its own draft, verify and draft-extend
-            # runners; the workers hold only the active state's.
-            runners += self.adaptive_controller.cuda_graph_runners()
+            # runners; exclude whichever target verify runner is currently
+            # held by target_worker so target and draft stay disjoint.
+            target_ids = {
+                id(r) for r in self._target_worker.cuda_graph_runners() if r is not None
+            }
+            runners += [
+                r
+                for r in self.adaptive_controller.cuda_graph_runners()
+                if r is not None and id(r) not in target_ids
+            ]
         return runners
 
     def forward_batch_generation(
@@ -2291,29 +2310,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     oot_runner_cls=current_platform.get_graph_runner_cls,
                 )
             if TargetGraphRunnerCls is not None:
-                target_graph_before_mem = get_available_gpu_memory(
-                    self.device, self.gpu_id
-                )
-                target_graph_tic = time.perf_counter()
-                target_graph_runner = TargetGraphRunnerCls(
-                    target_model_runner,
-                    attn_backend=target_attn_backend,
-                    speculative_num_steps=speculative_num_steps,
-                    speculative_num_draft_tokens=speculative_num_draft_tokens,
-                )
-                target_graph_after_mem = get_available_gpu_memory(
-                    self.device, self.gpu_id
-                )
-                target_graph_time = time.perf_counter() - target_graph_tic
-                self._additional_graph_memory_usage["target_verify"] = (
-                    self._additional_graph_memory_usage.get("target_verify", 0.0)
-                    + target_graph_before_mem
-                    - target_graph_after_mem
-                )
-                self._additional_graph_time_usage["target_verify"] = (
-                    self._additional_graph_time_usage.get("target_verify", 0.0)
-                    + target_graph_time
-                )
+                with measure_graph_capture(
+                    "target_verify", self.device, self.gpu_id
+                ) as capture:
+                    target_graph_runner = TargetGraphRunnerCls(
+                        target_model_runner,
+                        attn_backend=target_attn_backend,
+                        speculative_num_steps=speculative_num_steps,
+                        speculative_num_draft_tokens=speculative_num_draft_tokens,
+                    )
+                target_graph_runner.capture_usage = capture.usage
 
             state = SpecRuntimeState(
                 speculative_num_steps=speculative_num_steps,

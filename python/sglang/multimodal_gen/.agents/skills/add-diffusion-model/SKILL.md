@@ -1,6 +1,6 @@
 ---
 name: add-diffusion-model
-description: Use when adding a new diffusion model or pipeline variant to SGLang Diffusion (sglang.multimodal_gen).
+description: Add a new diffusion model or pipeline variant to SGLang Diffusion (sglang.multimodal_gen).
 ---
 
 # Add a Diffusion Model to SGLang
@@ -264,7 +264,7 @@ branches through the DiT.
 - A site fails closed on an unsupported dtype, shape, layout, backend, BCG
   state, or compile state.
 - A fusion registered at `lossless` passes the admission checks in
-  `test/quality_tier_admission.py`.
+  `python/sglang/multimodal_gen/test/quality_tier_admission.py`.
 - Each family has site-level guard and parity tests and one model wiring test.
 
 ## 9. Tests and performance data
