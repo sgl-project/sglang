@@ -12,12 +12,19 @@ from sglang.srt.hardware_backend.sail.attention import msa
 from sglang.srt.hardware_backend.sail.attention.msa_jit import (
     install_msa_jit_cross_process_lock,
 )
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.minimax_sparse.bf16_backend import (
     MiniMaxBF16SparseAttnBackend,
+)
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
 )
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
@@ -34,13 +41,14 @@ class SailMiniMaxSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
             )
         self.num_kv_heads = self.kv_pool.main_pool.head_num
         index_pool = self.kv_pool.index_k_pool or self.kv_pool.index_kv_pool
-        self._fp8_index = index_pool is not None and index_pool.dtype in (
+        self._has_sparse_layers = index_pool is not None
+        self._fp8_index = self._has_sparse_layers and index_pool.dtype in (
             torch.float8_e4m3fn,
             torch.float8_e5m2,
         )
         self.use_msa_ppu = False
         self._verify_meta = None
-        if index_pool is None:
+        if not self._has_sparse_layers:
             # Pipeline stages containing only dense layers never run MSA.
             return
         reason = msa.configure_msa(self, runner)
@@ -64,8 +72,18 @@ class SailMiniMaxSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
 
     @property
     def requires_eager_prefill(self) -> bool:
-        # Captured prefill falls back to Triton, which cannot read FP8 index K.
-        return self._fp8_index
+        # Triton cannot read FP8 index K. Full graphs also freeze the BF16
+        # score width before the cached prefix length is known.
+        return self._fp8_index or (
+            self._has_sparse_layers
+            and check_cuda_graph_backend(Phase.PREFILL, Backend.FULL)
+        )
+
+    def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        # Both MSA and the Triton fallback read req_to_token inside the layers.
+        if self._has_sparse_layers and (fm.is_decode() or fm.is_target_verify()):
+            return SharedReadEnds.POST_REPLAY
+        return super().shared_read_ends(fm)
 
     def _check_triton_fallback(self, reason: str):
         if self._fp8_index:

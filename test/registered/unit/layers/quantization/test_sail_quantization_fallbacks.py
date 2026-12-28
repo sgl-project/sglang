@@ -188,6 +188,27 @@ class TestSailQuantizationFallbacks(CustomTestCase):
             )
             self.assertIsInstance(layer.quant_method, unquant.UnquantizedLinearMethod)
 
+    def test_int8_maps_ignored_fused_moe(self):
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.quantization.w8a8_int8 import (
+            W8A8Int8Config,
+            W8A8Int8MoEMethod,
+        )
+        from sglang.srt.model_loader.auto_loader import WeightsMapper
+
+        config = W8A8Int8Config({"ignore": ["model.block_sparse_moe.experts"]})
+        config.apply_weight_name_mapper(
+            WeightsMapper(orig_to_new_substr={".block_sparse_moe.": ".mlp."})
+        )
+        layer = Mock(spec=FusedMoE)
+        self.assertIsInstance(
+            config.get_quant_method(layer, "model.mlp.experts"),
+            unquant.UnquantizedFusedMoEMethod,
+        )
+        self.assertIsInstance(
+            config.get_quant_method(layer, "other.mlp.experts"), W8A8Int8MoEMethod
+        )
+
     def test_mxfp4_ignored_draft_moe_preserves_bf16_on_sail_only(self):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 

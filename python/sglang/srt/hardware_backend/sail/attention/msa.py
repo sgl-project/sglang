@@ -890,7 +890,7 @@ def _msa_ppu_config_reason(
         get_minimax_sparse_layer_ids,
         get_minimax_sparse_score_type,
     )
-    from sglang.srt.runtime_context import get_memory, get_spec
+    from sglang.srt.runtime_context import get_memory
     from sglang.srt.utils.device import get_device_sm
 
     if get_memory().enable_hisparse:
@@ -935,13 +935,6 @@ def _msa_ppu_config_reason(
         return "SAIL MSA requires bf16 model Q"
     if _aligned_max_k_tiles(max_context_len) >= _MAX_TOPK_SELECT_K_TILES:
         return "aligned max_k_tiles >= 12288 (context too long)"
-    speculative_algorithm = get_spec().speculative_algorithm
-    if speculative_algorithm is not None and _ragged_verify_compact(
-        speculative_algorithm
-    ):
-        # Compact ragged verify mixes per-request draft widths; the MSA verify
-        # plan needs one static width for every request.
-        return "compact ragged verify (SGLANG_RAGGED_VERIFY_MODE=compact)"
     return None
 
 
@@ -960,6 +953,13 @@ def _validate_msa_layout():
         raise ValueError("SAIL MiniMax sparse attention does not support DCP")
 
     spec = get_spec()
+    if spec.speculative_algorithm is not None and _ragged_verify_compact(
+        spec.speculative_algorithm
+    ):
+        raise ValueError(
+            "SAIL MiniMax sparse attention does not support compact ragged verify. "
+            "Use SGLANG_RAGGED_VERIFY_MODE=static."
+        )
     # NGRAM can merge multiple draft sources even with topk=1.
     if spec.speculative_algorithm is not None and (
         spec.speculative_algorithm.upper() == "NGRAM"

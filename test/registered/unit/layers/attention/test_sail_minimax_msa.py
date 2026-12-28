@@ -382,13 +382,15 @@ class TestSailMsaIndexerFp8Allocation(_MsaGateFixture):
         self.assertEqual(dtype, torch.bfloat16)
         self.assertIsNone(reason)
 
-    def test_compact_ragged_verify_blocks_fp8_indexer(self):
+    def test_reject_compact_ragged_verify(self):
         self.assertIsNone(self._evaluate(speculative="DSPARK")[2])
         with envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"):
-            dtype, _, reason = self._evaluate(speculative="DSPARK")
-        self.assertIsNotNone(reason)
-        self.assertEqual(dtype, torch.bfloat16)
-        self.assertIn("compact ragged verify", reason)
+            for algo in ("DSPARK", "DFLASH"):
+                with (
+                    self.subTest(algo=algo),
+                    self.assertRaisesRegex(ValueError, "compact"),
+                ):
+                    self._evaluate(speculative=algo)
 
     def test_estimate_matches_constructed_pool(self):
         for options in (
@@ -597,6 +599,27 @@ class TestSailMiniMaxBackend(CustomTestCase):
                 backend = HybridAttnBackend(runner, hybrid, decode)
                 wrapped = TboAttnBackend(backend, [])
                 self.assertEqual(wrapped.requires_eager_prefill, prefill is fp8)
+
+    def test_bf16_full_prefill_requires_eager(self):
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+        from sglang.srt.runtime_context import get_context
+
+        backend = make_sail_msa_backend()
+        for mode in (Backend.FULL, Backend.BREAKABLE):
+            config = SimpleNamespace(prefill=SimpleNamespace(backend=mode))
+            with get_context().override_server_args(cuda_graph_config=config):
+                self.assertEqual(backend.requires_eager_prefill, mode == Backend.FULL)
+
+    def test_shared_reads_end_after_replay(self):
+        from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        backend = make_sail_msa_backend()
+        for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+            self.assertIs(backend.shared_read_ends(mode), SharedReadEnds.POST_REPLAY)
+        self.assertIs(
+            backend.shared_read_ends(ForwardMode.EXTEND), SharedReadEnds.UNKNOWN
+        )
 
     def test_padded_prefill_keeps_only_real_output_rows(self):
         from sglang.srt.hardware_backend.sail.attention import msa

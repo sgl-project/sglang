@@ -23,7 +23,10 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.compressed_tensors.utils import should_ignore_layer
-from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedFusedMoEMethod,
+    UnquantizedLinearMethod,
+)
 from sglang.srt.layers.quantization.utils import register_w8a8_moe_weights
 from sglang.srt.utils import (
     cpu_has_amx_support,
@@ -123,6 +126,8 @@ class W8A8Int8Config(QuantizationConfig):
         if should_ignore_layer(
             prefix, ignore=self.ignore, fused_mapping=self.packed_modules_mapping
         ):
+            if isinstance(layer, FusedMoE):
+                return UnquantizedFusedMoEMethod()
             return UnquantizedLinearMethod()
         if isinstance(layer, LinearBase):
             return W8A8Int8LinearMethod(self)
