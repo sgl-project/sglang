@@ -284,8 +284,10 @@ def plan_hisparse_swap_in(
     """Plan single-step KV refill without accessing KV data or changing live state.
 
     top_k contains request-relative row IDs or block IDs for sparse_block_size
-    greater than one. seq_lens counts rows in the same logical space. Use distinct
-    request slots and non-overlapping outputs. Padded rows have zero misses.
+    greater than one. seq_lens counts rows in the same logical space. Repeated
+    rows share one physical location. Misses follow first occurrence order.
+    Use distinct request slots and keep outputs disjoint from each other and
+    all inputs. Padded requests have zero misses.
     """
     module = _jit_hisparse_plan_module(
         block_size=block_size,

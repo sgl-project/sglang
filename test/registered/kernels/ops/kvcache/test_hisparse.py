@@ -485,13 +485,13 @@ def test_logical_swap_plan_matches_host_refill(block_tokens: int) -> None:
     state = _make_state(
         device_buffer_locs_rows=[[9, 7, 8, 6, 5], [14, 13, 12, 11, 10]],
         device_buffer_tokens_rows=[[0, 1, 2, 3, -1], [1, 0, 3, 2, -1]],
-        newest_tokens=[7, 4],
+        newest_tokens=[7, 5],
     )
     tokens = state["device_buffer_tokens"].clone()
     lru = state["lru_slots"].clone()
     buffer = state["device_buffer"].clone()
     indices = torch.tensor([1, 0], dtype=torch.int64, device=DEVICE)
-    lengths = torch.tensor([5, 8], dtype=torch.int32, device=DEVICE)
+    lengths = torch.tensor([6, 8], dtype=torch.int32, device=DEVICE)
     rows = torch.tensor([[0, 1, 4, 5], [0, 1, 4, 5]], dtype=torch.int32, device=DEVICE)
     blocks = torch.tensor([[0, 2], [0, 2]], dtype=torch.int32, device=DEVICE)
     real = torch.tensor([2], dtype=torch.int32, device=DEVICE)
@@ -512,21 +512,28 @@ def test_logical_swap_plan_matches_host_refill(block_tokens: int) -> None:
     )
     assert torch.equal(tokens, state["device_buffer_tokens"])
     assert torch.equal(lru, state["lru_slots"])
-    assert plan.miss_count.tolist() == [0, 2]
+    assert plan.miss_count.tolist() == [1, 2]
+    assert plan.miss_rows[0, 0].item() == 4
+    assert plan.miss_dst[0, 0].item() == 12
     assert plan.miss_rows[1, :2].tolist() == [4, 5]
     assert plan.miss_slots[1, :2].tolist() == [2, 3]
     assert plan.miss_dst[1, :2].tolist() == [8, 6]
 
-    # A GPU-resident backing store consumes the same plan for either selection.
-    backing = state["host_cache"].to(DEVICE)
+    # Both requests miss row 4, but have distinct KV bytes and reversed batch order.
+    backing = state["host_cache"].to(DEVICE).view(2, 8, 1, KV_DIM)
     valid = torch.arange(4, device=DEVICE) < plan.miss_count[:, None]
-    buffer[plan.miss_dst[valid]] = backing[plan.miss_rows[valid]]
+    requests = indices[:, None].expand_as(valid)
+    buffer[plan.miss_dst[valid]] = backing[requests[valid], plan.miss_rows[valid]]
     commit_hisparse_swap_in(
         success=torch.ones(2, dtype=torch.bool, device=DEVICE), **args
     )
     # Give the host reference a different physical row for every logical ID.
     state["host_cache"].copy_(state["host_cache"].flip(0))
-    state["host_cache_locs"] = state["host_cache_locs"].flip(1)
+    state["host_cache_locs"] = (
+        torch.arange(HOST_CACHE_SIZE, dtype=torch.int64, device=DEVICE)
+        .flip(0)
+        .view(2, 8)
+    )
     expected = _run_kernel(
         top_k_tokens=rows, req_pool_indices=indices, seq_lens=lengths, **state
     )
@@ -534,6 +541,58 @@ def test_logical_swap_plan_matches_host_refill(block_tokens: int) -> None:
     assert torch.equal(tokens, state["device_buffer_tokens"])
     assert torch.equal(lru, state["lru_slots"])
     assert torch.equal(buffer, state["device_buffer"])
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Logical plans require CUDA.")
+@pytest.mark.parametrize(
+    "selection,block_tokens,misses,locations",
+    [
+        ([4, 4, 5, 6], 1, [4, 5, 6], [0, 0, 1, 2]),
+        ([4, 5, 4, 6], 1, [4, 5, 6], [0, 1, 0, 2]),
+        ([0, 0, 4, 5], 1, [4, 5], [0, 0, 1, 2]),
+        ([2, 2], 2, [4, 5], [0, 1, 0, 1]),
+        ([7, -1, 7, -1], 1, [], [4, -1, 4, -1]),
+    ],
+    ids=["miss", "nonadjacent", "hit", "block", "newest"],
+)
+def test_logical_swap_repeated_selection(
+    selection, block_tokens, misses, locations
+) -> None:
+    tokens = torch.tensor([[0, 1, 2, 3, -1]], dtype=torch.int32, device=DEVICE)
+    lru = torch.arange(4, dtype=torch.int16, device=DEVICE).view(1, 4)
+    guard = torch.full((8,), -123, dtype=torch.int16, device=DEVICE)
+    plan = _swap_plan(1, 4)._replace(next_lru=guard[2:6].view(1, 4))
+    args = dict(
+        req_pool_indices=torch.zeros(1, dtype=torch.int64, device=DEVICE),
+        num_real_reqs=torch.ones(1, dtype=torch.int32, device=DEVICE),
+        device_buffer_tokens=tokens,
+        lru_slots=lru,
+        plan=plan,
+    )
+    followup = [2, 0] if block_tokens == 2 else [4, 0, 1, 2]
+    for step, selected in enumerate((selection, followup)):
+        plan_hisparse_swap_in(
+            top_k=torch.tensor([selected], dtype=torch.int32, device=DEVICE),
+            sparse_block_size=block_tokens,
+            device_buffer_locs=torch.arange(5, dtype=torch.int32, device=DEVICE).view(
+                1, 5
+            ),
+            seq_lens=torch.tensor([8 + step], dtype=torch.int32, device=DEVICE),
+            **args,
+        )
+        guards = guard.tolist()
+        assert guards[:2] == guards[-2:] == [-123, -123]
+        if step == 0:
+            assert plan.miss_count.item() == len(misses)
+            assert plan.miss_rows[0, : len(misses)].tolist() == misses
+            assert plan.top_k_device_locs.tolist() == [locations]
+        commit_hisparse_swap_in(
+            success=torch.ones(1, dtype=torch.bool, device=DEVICE), **args
+        )
+        assert sorted(lru[0].tolist()) == [0, 1, 2, 3]
+        assert len(set(tokens[0, :4].tolist())) == 4
+    expected = [4, 5, 0, 1] if block_tokens == 2 else followup
+    assert tokens.gather(1, plan.top_k_device_locs.long()).tolist() == [expected]
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Logical plans require CUDA.")
@@ -561,14 +620,37 @@ def test_logical_swap_validates_workspace() -> None:
     success = torch.zeros(2, dtype=torch.bool, device=DEVICE)
     for offset in (0, 1):
         aliased = plan._replace(next_lru=storage[offset : offset + 8].view(2, 4))
-        with pytest.raises(Exception, match="proposed LRU"):
+        with pytest.raises(Exception, match="overlap"):
             plan_hisparse_swap_in(plan=aliased, **selection, **args)
-        with pytest.raises(Exception, match="proposed LRU"):
+        with pytest.raises(Exception, match="overlap"):
             commit_hisparse_swap_in(plan=aliased, success=success, **args)
+
+    for aliased in (
+        plan._replace(miss_dst=args["device_buffer_tokens"].view(-1)[:4].view(2, 2)),
+        plan._replace(miss_slots=lru.view(-1)[1:5].view(2, 2)),
+        plan._replace(miss_slots=plan.next_lru.view(-1)[:4].view(2, 2)),
+        plan._replace(miss_count=args["req_pool_indices"]),
+        plan._replace(
+            miss_slots=plan.miss_rows.view(torch.int16).view(-1)[12:].view(2, 2)
+        ),
+    ):
+        with pytest.raises(Exception, match="overlap"):
+            plan_hisparse_swap_in(plan=aliased, **selection, **args)
+    with pytest.raises(Exception, match="overlap"):
+        commit_hisparse_swap_in(
+            plan=plan._replace(miss_slots=lru.view(-1)[:4].view(2, 2)),
+            success=success,
+            **args,
+        )
 
     outputs = torch.empty(12, dtype=torch.int32, device=DEVICE)
     plan = plan._replace(top_k_device_locs=outputs.view(2, 6)[:, :2])
-    with pytest.raises(Exception, match="output locations overlap"):
+    strided = dict(selection, top_k=outputs.view(2, 6)[:, 1:3])
+    with pytest.raises(Exception, match="overlap"):
+        plan_hisparse_swap_in(plan=plan, **strided, **args)
+    strided["top_k"] = outputs.view(2, 6)[:, 4:6].copy_(selection["top_k"])
+    plan_hisparse_swap_in(plan=plan, **strided, **args)
+    with pytest.raises(Exception, match="overlap"):
         plan_hisparse_swap_in(
             plan=plan._replace(miss_dst=outputs[3:7].view(2, 2)), **selection, **args
         )
@@ -633,6 +715,15 @@ def test_logical_swap_replay_skips_failed_and_padded_requests() -> None:
     graph.replay()
     assert plan.miss_count.tolist() == [0, 0]
     assert plan.top_k_device_locs.tolist() == [[5, 9], [1, -1]]
+
+    # Replay the same graph with a duplicate miss and a repeated short-sequence hit.
+    rows[0].fill_(6)
+    rows[1].zero_()
+    lengths[1] = 1
+    graph.replay()
+    assert plan.miss_count.tolist() == [1, 0]
+    assert plan.top_k_device_locs.tolist() == [[6, 6], [0, 0]]
+    assert tokens[1].tolist() == [4, 6, 2, 3, -1]
 
 
 def test_load_cache_to_device_buffer_miss_uses_updated_lru_slot() -> None:
