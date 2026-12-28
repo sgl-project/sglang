@@ -75,7 +75,7 @@ def encode_preview(pixels: torch.Tensor, fps: int) -> tuple[bytes, str]:
         )
         return buffer.getvalue(), "image/jpeg"
 
-    from sglang.multimodal_gen.runtime.postprocess.ffmpeg_video_encoder import (
+    from sglang.multimodal_gen.runtime.postprocess.video.ffmpeg import (
         save_video_ffmpeg,
     )
 
