@@ -468,6 +468,13 @@ async def benchmark(
     # Compute metrics and print results
     benchmark_duration = time.perf_counter() - benchmark_start_time
     metric_requests = None if is_multi_turn else benchmark_requests
+    if args.backend in EMBEDDING_BACKENDS and metric_requests is not None:
+        # Full-run and steady-state metrics both read lengths from the dataset rows.
+        for i, (row, output) in enumerate(zip(metric_requests, outputs, strict=True)):
+            if not row.vision_prompt_len and row.prompt_len != output.prompt_len:
+                metric_requests[i] = replace(
+                    row, prompt_len=output.prompt_len, text_prompt_len=output.prompt_len
+                )
     metrics, output_lens = calculate_metrics(
         input_requests=metric_requests,
         outputs=outputs,

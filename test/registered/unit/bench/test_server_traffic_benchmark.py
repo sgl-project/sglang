@@ -37,11 +37,17 @@ class _ServerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.server.arrivals.append((body["messages"][0]["content"], arrival))
-        message = {"role": "assistant", "content": "hi"}
-        choice = {"index": 0, "message": message, "finish_reason": "length"}
-        usage = {"completion_tokens": 1, "prompt_tokens": 1}
-        payload = json.dumps({"choices": [choice], "usage": usage}).encode()
+        if self.path == "/v1/embeddings":
+            response = {"data": [{"embedding": [0.5], "index": 0}]}
+            if body["input"] == "with usage":
+                response["usage"] = {"prompt_tokens": 7, "total_tokens": 7}
+            payload = json.dumps(response).encode()
+        else:
+            self.server.arrivals.append((body["messages"][0]["content"], arrival))
+            message = {"role": "assistant", "content": "hi"}
+            choice = {"index": 0, "message": message, "finish_reason": "length"}
+            usage = {"completion_tokens": 1, "prompt_tokens": 1}
+            payload = json.dumps({"choices": [choice], "usage": usage}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -84,13 +90,13 @@ class _BenchmarkRunTestCase(CustomTestCase):
             output_file=os.path.join(self.output_dir.name, "result.jsonl"),
             **extra_args,
         )
-        return self._benchmark(rows, args)
+        return self._benchmark(rows, args, traffic_requests.BACKEND_API_PATHS[backend])
 
-    def _benchmark(self, rows, args):
+    def _benchmark(self, rows, args, path="/v1/chat/completions"):
         base_url = f"http://127.0.0.1:{self.server.server_port}"
         return asyncio.run(
             benchmark(
-                api_url=base_url + "/v1/chat/completions",
+                api_url=base_url + path,
                 base_url=base_url,
                 model_id="dummy-model",
                 tokenizer=_Tokenizer(),
@@ -99,6 +105,19 @@ class _BenchmarkRunTestCase(CustomTestCase):
                 args=args,
             )
         )
+
+
+class TestEmbeddingUsage(_BenchmarkRunTestCase):
+    def test_embedding_prompt_lengths(self):
+        """Use server counts for both per-request and aggregate embedding metrics."""
+        rows = [
+            DatasetRow(prompt="with usage", prompt_len=1, output_len=0),
+            DatasetRow(prompt="without usage", prompt_len=3, output_len=0),
+        ]
+        result = self._run(rows, backend="vllm-embedding")
+        self.assertEqual(result["input_lens"], [7, 3])
+        self.assertEqual(result["total_input_tokens"], 10)
+        self.assertEqual(result["total_input_text_tokens"], 10)
 
 
 class TestServerTrafficTraceTimestamps(_BenchmarkRunTestCase):
