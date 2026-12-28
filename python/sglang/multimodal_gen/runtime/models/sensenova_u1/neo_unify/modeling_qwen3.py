@@ -350,11 +350,34 @@ def make_qwen3_rms_norm(hidden_size: int, eps: float) -> RMSNorm:
 
 
 def _generation_projection(proj, x, paired_cfg):
-    # Changing the row count can change the split-K reduction. Keep the
-    # attention and down projections at their original per-branch shapes.
-    if paired_cfg:
+    if not paired_cfg:
+        return proj(x)
+
+    # Keep hooks and wrapped projections on the module path.
+    if (
+        type(proj) is not nn.Linear
+        or proj.bias is not None
+        or proj._compiled_call_impl is not None
+        or "forward" in vars(proj)
+        or proj._forward_hooks
+        or proj._forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or not x.is_cuda
+        or x.ndim != 3
+        or x.dtype != torch.bfloat16
+        or proj.weight.dtype != x.dtype
+        or torch.is_grad_enabled()
+        or torch.is_autocast_enabled("cuda")
+    ):
         return torch.cat([proj(branch) for branch in x.chunk(2)])
-    return proj(x)
+
+    # Changing the row count can change the split-K reduction. Keep each
+    # branch's GEMM shape and write into its own slice instead of concatenating.
+    output = x.new_empty((*x.shape[:-1], proj.out_features))
+    for branch, dst in zip(x.chunk(2), output.chunk(2)):
+        torch.mm(branch.flatten(0, 1), proj.weight.t(), out=dst.flatten(0, 1))
+    return output
 
 
 class Qwen3MLP(nn.Module):

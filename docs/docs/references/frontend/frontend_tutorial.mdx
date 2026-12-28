@@ -20,7 +20,7 @@ from sglang.test.doc_patch import launch_server_cmd
 from sglang.utils import print_highlight, terminate_process, wait_for_server
 
 server_process, port = launch_server_cmd(
-    "python -m sglang.launch_server --model-path Qwen/Qwen2.5-7B-Instruct --host 0.0.0.0 --log-level warning"
+    "sglang serve --model-path Qwen/Qwen2.5-7B-Instruct --host 0.0.0.0 --log-level warning"
 )
 
 wait_for_server(f"http://localhost:{port}", process=server_process)
@@ -256,7 +256,7 @@ See [here](../../supported-models/multimodal_language_models) for supported mode
 
 ```python Example
 server_process, port = launch_server_cmd(
-    "python -m sglang.launch_server --model-path Qwen/Qwen2.5-VL-7B-Instruct --host 0.0.0.0 --log-level warning"
+    "sglang serve --model-path Qwen/Qwen2.5-VL-7B-Instruct --host 0.0.0.0 --log-level warning"
 )
 
 wait_for_server(f"http://localhost:{port}", process=server_process)

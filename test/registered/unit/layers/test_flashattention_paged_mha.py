@@ -112,6 +112,27 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
         key_cache, _ = backend.get_paged_mha_kv_cache(layer)
         self.assertEqual(key_cache.shape, (slots, 1, H, D))
 
+    def test_fp8_query_dtype_is_decode_only(self):
+        # A prefill graph captured on text is replayed for image batches, which
+        # run FA4 on an unquantized q, so only decode takes fp8 q from RoPE.
+        backend = _backend()
+        backend.kv_cache_dtype = torch.float8_e4m3fn
+        backend.use_mla = False
+        swa = SimpleNamespace(head_dim=256, v_head_dim=256, is_cross_attention=False)
+        full = SimpleNamespace(head_dim=512, v_head_dim=512, is_cross_attention=False)
+        decode = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        extend = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        spec = SimpleNamespace(speculative_algorithm=None)
+        with patch.object(flashattention_backend, "get_spec", return_value=spec):
+            self.assertEqual(backend.fp8_query_dtype(swa, decode), torch.float8_e4m3fn)
+            self.assertIsNone(backend.fp8_query_dtype(swa, extend))
+            self.assertIsNone(backend.fp8_query_dtype(full, decode))
+            backend.kv_cache_dtype = torch.float8_e5m2
+            self.assertIsNone(backend.fp8_query_dtype(swa, decode))
+            backend.kv_cache_dtype = torch.float8_e4m3fn
+            spec.speculative_algorithm = "EAGLE"
+            self.assertIsNone(backend.fp8_query_dtype(swa, decode))
+
     def test_an_auto_draft_over_an_fp8_target_passes_no_descales(self):
         """BUG REGRESSION. A draft whose own `auto` KV cache dtype resolves to
         its compute dtype under an FP8 target holds a BF16 cache, and its layers
@@ -138,27 +159,6 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
         self.assertIs(q_out, q)
         self.assertIsNone(k_descale)
         self.assertIsNone(v_descale)
-
-
-def _load_fa4_kernels(*, deterministic):
-    batch_invariance = MagicMock()
-    modules = {
-        "sglang.kernels.ops.attention.flash_attention_v4": MagicMock(),
-        "sglang.kernels.ops.attention.flash_attn": MagicMock(),
-        "sglang.kernels.ops.attention.flash_attn.cute": MagicMock(),
-        "sglang.kernels.ops.attention.flash_attn.cute.batch_invariance": (
-            batch_invariance
-        ),
-    }
-    exec_config = SimpleNamespace(
-        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic)
-    )
-    with (
-        patch.dict(sys.modules, modules),
-        patch.object(flashattention_backend, "get_exec", return_value=exec_config),
-    ):
-        flashattention_backend._load_fa4_kernels((9, 0))
-    return batch_invariance.set_batch_invariant
 
 
 if __name__ == "__main__":

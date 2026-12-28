@@ -10,7 +10,7 @@ missing its packed weight loader), unlike the sibling W4A8/NVFP4 configs.
 import unittest
 from unittest import mock
 
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_int8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.int8 import (
     ComfyInt8EmbeddingMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a4_config import (
