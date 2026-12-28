@@ -233,5 +233,120 @@ class TestSWAWindowUnderBigramKey(SWAWindowUnderBigramKeyFixtures, CustomTestCas
         cache.sanity_check()
 
 
+class TestEagleSwaRetainWindowsOnly(CustomTestCase):
+    def test_eagle_retained_windows_consume_up_to_actual_protected_len(self):
+        """On a bigram (EAGLE) tree, an interior insert at ``position`` lands
+        one key short and page-aligns below ``position``; consuming covers up
+        to the reached ``cache_protected_len`` keeps adopted tree pages bound
+        and frees only the unadopted tail."""
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
+        from sglang.srt.mem_cache.kv.decl import (
+            MHAGeometry,
+            WindowLayers,
+            kv_layer_decls,
+        )
+        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+        from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.test.unified_allocator_fixtures import setup_allocator_context
+
+        prompt = list(range(100, 172))
+        dense = MHAGeometry(
+            head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        )
+        decls = kv_layer_decls(
+            full_layer_ids=(0,),
+            full_geometry=dense,
+            windows=(WindowLayers(layer_ids=(1,), geometry=dense, window=16),),
+        )
+        for backend in ("python", "rust"):
+            for concurrent_publisher in (False, True):
+                with self.subTest(
+                    backend=backend, concurrent_publisher=concurrent_publisher
+                ):
+                    setup_allocator_context()
+                    plan = plan_kv_storage(decls, page_size=4)
+                    sized = size_plan(
+                        plan,
+                        KVSizingInputs(
+                            full_tokens=256,
+                            window_tokens=256,
+                            state_slots=0,
+                            max_running_requests=4,
+                            context_len=128,
+                            req_to_token_row_width=128,
+                            alignment=1,
+                        ),
+                    )
+                    ctx = UnifiedBuildContext(
+                        device="cpu",
+                        start_layer=0,
+                        end_layer=2,
+                        max_num_reqs=4,
+                        lazy_compaction=True,
+                        enable_memory_saver=False,
+                        need_sort=False,
+                    )
+                    storage = build_kv_storage(plan, sized, ctx)
+                    cache = UnifiedRadixCache(
+                        CacheInitParams(
+                            disable=False,
+                            req_to_token_pool=storage.requests,
+                            token_to_kv_pool_allocator=storage.allocator,
+                            page_size=4,
+                            sliding_window_size=16,
+                            tree_slots=storage.tree_slots(),
+                            is_eagle=True,
+                            tree_core_backend=backend,
+                        )
+                    )
+
+                    def make_alloc_req(rid: str) -> Req:
+                        r = Req(
+                            rid=rid,
+                            origin_input_text="",
+                            origin_input_ids=list(prompt),
+                            sampling_params=None,
+                        )
+                        storage.requests.alloc([r])
+                        r.fill_ids = array("q", prompt)
+                        r.full_untruncated_fill_ids = array("q", prompt)
+                        r.output_ids = array("q")
+                        r.kv.kv_committed_len = len(prompt)
+                        r.kv.kv_allocated_len = len(prompt)
+                        ids = storage.allocator.alloc(len(prompt))
+                        storage.requests.write(
+                            (r.kv.req_pool_idx, slice(0, len(prompt))), ids
+                        )
+                        return r
+
+                    with (
+                        envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(
+                            True
+                        ),
+                        envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
+                        envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(32),
+                    ):
+                        r_pub = make_alloc_req("pub") if concurrent_publisher else None
+                        r = make_alloc_req("eagle")
+                        r.extend_end = len(prompt)
+                        cache.advance_unpublished_req(r)
+                        if r_pub is not None:
+                            r_pub.extend_end = len(prompt)
+                            cache.checkpoint(r_pub, up_to=len(prompt))
+                        cache.checkpoint(r, up_to=len(prompt))
+                        self.assertEqual(r.kv.retained_window_ranges("window_16"), [])
+                        self.assertEqual(storage.accounting_violations(), [])
+                        if r_pub is not None:
+                            r_pub.finished_reason = FINISH_LENGTH(length=1)
+                            release_kv_cache(r_pub, cache, checkpoint=True)
+                        r.finished_reason = FINISH_LENGTH(length=1)
+                        release_kv_cache(r, cache, checkpoint=True)
+                    cache.evict(EvictParams(num_tokens=1000))
+                    self.assertEqual(storage.accounting_violations(), [])
+                    cache.sanity_check()
+
+
 if __name__ == "__main__":
     unittest.main()

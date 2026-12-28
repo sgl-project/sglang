@@ -200,6 +200,20 @@ pub(crate) fn builtin_template(name: &str) -> Option<LegacySpec> {
             ])),
             ..Default::default()
         },
+        "minicpmv-4.5" => LegacySpec {
+            name: name.into(),
+            system_template: "<|im_start|>system\n{system_message}".into(),
+            roles: ("<|im_start|>user".into(), "<|im_start|>assistant".into()),
+            style: "ADD_NEW_LINE_SINGLE".into(),
+            sep: "<|im_end|>\n".into(),
+            stop_str: Some(OneOrMany::Many(vec![
+                "<|im_end|>".into(),
+                "<|endoftext|>".into(),
+            ])),
+            image_token: "(<image>./</image>)".into(),
+            has_enable_thinking_suffix: true,
+            ..Default::default()
+        },
         "janus-pro" => LegacySpec {
             name: name.into(),
             system_template: "{system_message}.".into(),
