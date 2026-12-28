@@ -685,6 +685,16 @@ def _check_mooncake_xpu_scope(cfg: Any) -> None:
         unsupported.append("speculative decoding (--speculative-algorithm)")
     if cfg.disable_attn_tp_gather:
         unsupported.append("--disable-attn-tp-gather")
+    # These too break the batch cap's assumption of batch / tp_size tokens per rank.
+    if cfg.attn_cp_size > 1:
+        unsupported.append("attention context parallelism (--attn-cp-size)")
+    if cfg.enable_dynamic_chunking:
+        unsupported.append("--enable-dynamic-chunking")
+    if cfg.model_impl == "transformers":
+        unsupported.append("--model-impl transformers")
+    # Expert LoRA runs its own MoE runner, which cannot read the masked layout.
+    if cfg.enable_lora or (cfg.enable_lora is None and cfg.lora_paths):
+        unsupported.append("LoRA (--enable-lora, --lora-paths)")
     if unsupported:
         raise ValueError(
             "moe_a2a_backend='mooncake' on XPU supports expert parallelism over "

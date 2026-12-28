@@ -515,9 +515,10 @@ class _MooncakeEPDispatcherImpl:
         self.timeout_us = 10000000
         # The XPU receive hook reads the all-ranks-active tensor after dispatch returns,
         # and the kernels zero the entry of a rank that times out.
-        self._active_ranks_ring = (
-            _ActiveRanksRing(num_ranks=group.size(), device="xpu") if is_xpu() else None
-        )
+        self._uses_active_ranks_ring = is_xpu()
+        # Built on the first dispatch: the memory saver pauses tensors made while
+        # the model loads, and nothing restores this one on resume.
+        self._active_ranks_ring: Optional[_ActiveRanksRing] = None
         # The Intel XPU expert path is a BF16 GEMM (no FP8 masked GEMM).
         self.dispatch_use_fp8 = not is_xpu()
         # On XPU, given the top-k weights at dispatch, the combine sums each
@@ -689,7 +690,11 @@ class _MooncakeEPDispatcherImpl:
         elastic_state = ElasticEPStateManager.instance()
         if elastic_state is not None:
             return elastic_state.active_ranks
-        if self._active_ranks_ring is not None:
+        if self._uses_active_ranks_ring:
+            if self._active_ranks_ring is None:
+                self._active_ranks_ring = _ActiveRanksRing(
+                    num_ranks=self.group.size(), device="xpu"
+                )
             return self._active_ranks_ring.take()
         return torch.ones(self.group.size(), dtype=torch.int32, device="cuda")
 

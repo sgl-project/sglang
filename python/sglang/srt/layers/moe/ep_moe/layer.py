@@ -168,6 +168,7 @@ class DeepEPMoE(FusedMoE):
         if _is_xpu and self.deepep_mode.enable_low_latency():
             _check_xpu_masked_moe_layer(
                 quant_config=quant_config,
+                weight_dtype=self.w13_weight.dtype,
                 with_bias=self.with_bias,
                 runner_config=self.moe_runner_config,
             )
@@ -179,6 +180,9 @@ class DeepEPMoE(FusedMoE):
             self.xpu_masked_activation = _xpu_masked_activation(
                 self.moe_runner_config.activation, self.moe_runner_config.is_gated
             )
+            # The masked runners bypass the MoE runner that applies routed scaling,
+            # so top-k folds it into the weights the Mooncake combine applies.
+            self.should_fuse_routed_scaling_factor_in_topk = True
         elif (
             self.deepep_mode.enable_low_latency()
             and not _is_npu
@@ -361,6 +365,7 @@ class DeepEPMoE(FusedMoE):
 def _check_xpu_masked_moe_layer(
     *,
     quant_config: Optional[QuantizationConfig],
+    weight_dtype: torch.dtype,
     with_bias: bool,
     runner_config: MoeRunnerConfig,
 ) -> None:
@@ -369,6 +374,12 @@ def _check_xpu_masked_moe_layer(
         "Low-latency expert parallelism on Intel XPU supports "
         "unquantized MoE weights only"
     )
+    # Mooncake's XPU dispatch and combine move expert rows as BF16.
+    if weight_dtype != torch.bfloat16:
+        raise NotImplementedError(
+            "Low-latency expert parallelism on Intel XPU supports BF16 MoE weights "
+            f"only, not {weight_dtype}"
+        )
     unapplied = [
         name
         for name, used in (
@@ -394,10 +405,11 @@ def _xpu_grouped_activation_type(
     *, activation: str, is_gated: bool, num_local_experts: int
 ) -> Optional[int]:
     """sgl-kernel grouped-GEMM activation id, or None where that GEMM does not
-    apply: it fuses gated silu/gelu only, over a multiple of 8 experts."""
+    apply: it fuses gated silu and tanh-approximated gelu only, over a multiple
+    of 8 experts."""
     if not is_gated or num_local_experts % 8 != 0:
         return None
-    return {"silu": 0, "gelu": 1}.get(activation)
+    return {"silu": 0, "gelu_tanh": 1}.get(activation)
 
 
 def _xpu_masked_grouped_experts(
@@ -467,10 +479,14 @@ def _xpu_masked_activation(
     activation: str, is_gated: bool
 ) -> Callable[[torch.Tensor], torch.Tensor]:
     """Gated activation over a [num_experts, m, width] gate-up output."""
-    if is_gated and activation in ("silu", "gelu"):
+    if is_gated and activation in ("silu", "gelu", "gelu_tanh"):
         from sglang.srt.layers.activation import GeluAndMul, SiluAndMul
 
-        op = SiluAndMul() if activation == "silu" else GeluAndMul()
+        op = (
+            SiluAndMul()
+            if activation == "silu"
+            else GeluAndMul(approximate="tanh" if activation == "gelu_tanh" else "none")
+        )
 
         def act_and_mul(gate_up: torch.Tensor) -> torch.Tensor:
             num_experts, m, width = gate_up.shape

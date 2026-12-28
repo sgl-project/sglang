@@ -2957,6 +2957,10 @@ class TestMooncakeA2aArgs(CustomTestCase):
             {"elastic_ep_backend": "mooncake"},
             {"speculative_algorithm": "NGRAM"},
             {"disable_attn_tp_gather": True},
+            {"attn_cp_size": 2},
+            {"enable_dynamic_chunking": True},
+            {"model_impl": "transformers"},
+            {"enable_lora": True},
         ):
             with self.subTest(**kwargs):
                 with self.assertRaisesRegex(ValueError, "on XPU supports"):
