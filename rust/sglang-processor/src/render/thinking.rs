@@ -279,7 +279,8 @@ fn detect_reasoning_mode(template: &str) -> ThinkingPolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::{ThinkingPolicy, detect_reasoning_mode};
+    use super::{ThinkingPolicy, detect_reasoning, detect_reasoning_mode};
+    use crate::render::models::ModelEffort;
 
     #[test]
     fn thinking_toggle_detection_matches_template_defaults() {
@@ -590,24 +591,27 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                detect_reasoning_mode(&template),
-                ThinkingPolicy::Unknown,
+                detect_reasoning(&template),
+                (ThinkingPolicy::Unknown, ModelEffort::Hunyuan),
                 "{template}"
             );
         }
         // Rule 5 (mistral) precedes Rule 6 (hunyuan).
         assert_eq!(
-            detect_reasoning_mode(&format!("[THINK]{hunyuan}")),
-            ThinkingPolicy::ReasoningEffort
+            detect_reasoning(&format!("[THINK]{hunyuan}")),
+            (ThinkingPolicy::ReasoningEffort, ModelEffort::Default)
         );
         assert_eq!(
-            detect_reasoning_mode(
+            detect_reasoning(
                 "{{ reasoning_effort }}{{ reasoning_mode_token }}{{ enable_thinking | default(true) }}"
             ),
-            ThinkingPolicy::TemplateToggle {
-                key: "enable_thinking",
-                default_enabled: true,
-            }
+            (
+                ThinkingPolicy::TemplateToggle {
+                    key: "enable_thinking",
+                    default_enabled: true,
+                },
+                ModelEffort::Default,
+            )
         );
     }
 
@@ -622,18 +626,21 @@ mod tests {
             key: "enable_thinking",
             default_enabled: false,
         };
-        assert_eq!(detect_reasoning_mode(nemotron), enable_true);
+        assert_eq!(
+            detect_reasoning(nemotron),
+            (enable_true, ModelEffort::Nemotron)
+        );
         // Rule 8 (`explicit_enable_thinking_default_false`) precedes Rule 9.
         assert_eq!(
-            detect_reasoning_mode(&format!(
+            detect_reasoning(&format!(
                 "{nemotron}{{{{ enable_thinking | default(false) }}}}"
             )),
-            enable_false
+            (enable_false, ModelEffort::Default)
         );
         // Rule 9 precedes Rule 11 (`explicit_thinking_default_false`).
         assert_eq!(
-            detect_reasoning_mode(&format!("{nemotron}{{{{ thinking | default(false) }}}}")),
-            enable_true
+            detect_reasoning(&format!("{nemotron}{{{{ thinking | default(false) }}}}")),
+            (enable_true, ModelEffort::Nemotron)
         );
     }
 
