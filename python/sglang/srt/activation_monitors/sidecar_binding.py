@@ -95,7 +95,7 @@ def validate_configuration(config):
             and envs.SGLANG_RAGGED_VERIFY_MODE.get() not in ("static", "cap-accept")
         ),
         "execution": not config.enable_two_batch_overlap
-        and not config.enable_nvidia_megakernel
+        and not config.enable_megakernel
         and not config.enable_amd_monokernel,
         "KV sizing": not envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.get(),
         "PD role": config.disaggregation_mode in ("null", "prefill", "decode")

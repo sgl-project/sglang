@@ -16,7 +16,7 @@ def validate_configuration(config):
         "layernorm sequence parallelism": config.enable_layernorm_sp,
         "RL on-policy precision": config.rl_on_policy_target not in (None, "fsdp"),
         "two-batch overlap": config.enable_two_batch_overlap,
-        "NVIDIA megakernels": config.enable_nvidia_megakernel,
+        "megakernels": config.enable_megakernel,
         "AMD monokernels": config.enable_amd_monokernel,
         "this speculative decoding algorithm": config.speculative_algorithm
         not in (None, "EAGLE", "EAGLE3", "STANDALONE", "DFLASH"),
