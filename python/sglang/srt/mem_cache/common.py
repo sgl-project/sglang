@@ -31,7 +31,7 @@ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_match import MatchScope, PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.runtime_context import get_disagg, get_serving, get_spec
+from sglang.srt.runtime_context import get_disagg, get_memory, get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
@@ -385,6 +385,35 @@ def retraction_needs_rebootstrap(
     return isinstance(pool, DeepSeekV4TokenToKVPool) or (
         isinstance(pool, NPUMLATokenToKVPool) and pool.pd_host_pool is not None
     )
+
+
+def decode_retraction_max_tokens(req_to_token_pool, kv_cache) -> int:
+    return ceil_align(
+        min(req_to_token_pool.row_width - 1, kv_cache.size), kv_cache.page_size
+    )
+
+
+def register_cpu_retraction_draft_pools(
+    *, allocator, draft_runners, exclude_pools: tuple[object, ...] = ()
+) -> None:
+    disagg = get_disagg()
+    # Only PD decode with cpu_tensor backup copies KV to CPU; a rebootstrap
+    # pool recomputes it instead.
+    if not (
+        disagg.disaggregation_mode == "decode"
+        and disagg.disaggregation_decode_retraction_backup == "cpu_tensor"
+        and not get_memory().enable_unified_memory
+        and not retraction_needs_rebootstrap(allocator)
+    ):
+        return
+    excluded = {id(pool) for pool in exclude_pools}
+    draft_pools = tuple(
+        runner.token_to_kv_pool
+        for runner in draft_runners
+        if runner.owns_kv_pool and id(runner.token_to_kv_pool) not in excluded
+    )
+    if draft_pools:
+        allocator.register_cpu_retraction_draft_pools(draft_pools)
 
 
 def decode_retraction_strategy(
