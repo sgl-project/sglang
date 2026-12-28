@@ -102,6 +102,7 @@ from sglang.srt.distributed import (
 )
 from sglang.srt.layers.layer_boundary.stage import check_stage_producers
 from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.modelopt_utils import QUANT_CFG_CHOICES
 from sglang.srt.layers.moe.utils import (
     resolve_shared_experts_config,
@@ -411,9 +412,15 @@ def _initialize_model(
     # built with, not the one passed in: a model may drop it (LongCat NextN with
     # `mtp` unquantized) or build from a copy (Hunyuan V4 NextN).
     for module in model.modules():
-        # Not every module has a quant method, nor every method a config.
+        # A linear layer in `ignored_layers` has an unquantized method without a
+        # config, so read the layer's own: a dense pipeline stage may have no
+        # other kind. Not every other module has a method, nor every method a config.
         layer_config = getattr(
-            getattr(module, "quant_method", None), "quant_config", None
+            module
+            if isinstance(module, LinearBase)
+            else getattr(module, "quant_method", None),
+            "quant_config",
+            None,
         )
         if (
             isinstance(layer_config, QuantizationConfig)

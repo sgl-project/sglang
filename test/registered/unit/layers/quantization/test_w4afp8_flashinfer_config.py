@@ -12,10 +12,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.quantization import w4afp8
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     _unsupported_derived_weight_cache_error,
@@ -176,6 +178,41 @@ def test_weight_updates_rejected_per_model():
     assert "FlashInfer W4AFP8" in _unsupported_derived_weight_cache_error(copied_draft)
     unquantized_draft = build(MoeRunnerBackend.FLASHINFER_CUTLASS, lambda _: None)
     assert _unsupported_derived_weight_cache_error(unquantized_draft) is None
+
+
+@pytest.mark.parametrize(
+    "backend, rejects",
+    [(MoeRunnerBackend.FLASHINFER_CUTLASS, True), (MoeRunnerBackend.CUTLASS, False)],
+)
+def test_weight_updates_rejected_when_stage_is_ignored(backend, rejects):
+    # Every projection of a dense pipeline stage may be in `ignored_layers`; the
+    # stage must still reject along with the MoE stages.
+    class DenseStage(torch.nn.Module):
+        def __init__(self, config, quant_config):
+            super().__init__()
+            self.proj = ReplicatedLinear(
+                128,
+                128,
+                quant_config=quant_config,
+                prefix="model.layers.0.mlp.down_proj",
+            )
+
+    config = W4AFp8Config.from_config(
+        {"quant_method": "w4afp8", "ignored_layers": ["model.layers.0"]}
+    )
+    with (
+        patch.object(loader, "get_model_architecture", return_value=(DenseStage, "")),
+        patch(
+            "sglang.srt.layers.moe.utils.get_moe_runner_backend", return_value=backend
+        ),
+    ):
+        stage = loader._initialize_model(
+            SimpleNamespace(hf_config=SimpleNamespace()),
+            SimpleNamespace(draft_model_idx=None),
+            config,
+        )
+    assert isinstance(stage.proj.quant_method, UnquantizedLinearMethod)
+    assert (_unsupported_derived_weight_cache_error(stage) is not None) == rejects
 
 
 if __name__ == "__main__":

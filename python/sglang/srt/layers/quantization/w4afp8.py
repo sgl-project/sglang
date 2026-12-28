@@ -424,7 +424,7 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
                 "FlashInfer W4AFP8 supports only --moe-a2a-backend none. "
                 "For DeepEP, use --moe-runner-backend cutlass."
             )
-        # The model code scales the combined CPU + GPU output for KTransformers.
+        # Not tested with KTransformers' split of experts between CPU and GPU.
         if get_exec().moe.kt_weight_path is not None:
             raise ValueError(
                 "FlashInfer W4AFP8 does not support KTransformers CPU experts."
