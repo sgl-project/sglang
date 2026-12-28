@@ -21,12 +21,12 @@ from sglang.multimodal_gen.configs.pipeline_configs.wan import Wan2_2_I2V_A14B_C
 from sglang.multimodal_gen.configs.post_training.denoising_env import (
     register_denoising_env_args,
 )
-from sglang.multimodal_gen.runtime.realtime.session import (
-    BaseRealtimeState,
-)
-from sglang.multimodal_gen.runtime.utils.camera_geometry import (
+from sglang.multimodal_gen.runtime.geometry.camera import (
     camera_poses_to_plucker,
     compute_relative_poses,
+)
+from sglang.multimodal_gen.runtime.realtime.session import (
+    BaseRealtimeState,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 

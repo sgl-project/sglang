@@ -40,13 +40,16 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.utils import (
     _quantize_video_uint8,
     msgpack_encode_spliced,
 )
-from sglang.multimodal_gen.runtime.entrypoints.utils import (
-    prepare_request,
-    select_output_audio,
+from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
     SKIP_DECODE_UNSUPPORTED_ERROR,
+)
+from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
+    select_output_audio,
 )
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutDenoisingEnv,
@@ -54,7 +57,6 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutStreamData,
     map_per_sample_tensors,
 )
-from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
