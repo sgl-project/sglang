@@ -27,13 +27,11 @@ export const PopularModels = ({
   interval = variant === "hero" ? 9000 : 6000,
   label = "Popular models",
 }) => {
-  const [index, setIndex] = useState(0);
+  const [{ index, instant: instantTrack }, setSlide] = useState({ index: 0, instant: false });
   const [paused, setPaused] = useState(false);
   const [reduceMotion, setReduceMotion] = useState(false);
-  const [instantTrack, setInstantTrack] = useState(false);
   const trackRef = useRef(null);
   const swipeRef = useRef(null);
-  const prevActiveRef = useRef(0);
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
@@ -50,11 +48,10 @@ export const PopularModels = ({
   // Functional update so the timer never closes over a stale index.
   const goTo = (nextFn, pauseAfter = false) => {
     if (pauseAfter) setPaused(true);
-    setIndex((cur) => {
+    setSlide(({ index: cur }) => {
       const next = typeof nextFn === "function" ? nextFn(cur) : nextFn;
       const clamped = count ? Math.max(0, Math.min(count - 1, next)) : 0;
-      setInstantTrack(Math.abs(clamped - cur) > 1);
-      return clamped;
+      return { index: clamped, instant: Math.abs(clamped - cur) > 1 };
     });
   };
 
@@ -69,9 +66,6 @@ export const PopularModels = ({
 
   // A shortened list must not leave the track parked past its last slide.
   const active = count ? Math.min(index, count - 1) : 0;
-  useEffect(() => {
-    prevActiveRef.current = active;
-  }, [active]);
 
   if (!count) return null;
 
@@ -105,7 +99,6 @@ export const PopularModels = ({
     const dy = e.touches[0].clientY - swipe.y;
     if (!swipe.axis && Math.max(Math.abs(dx), Math.abs(dy)) > 8) {
       swipe.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
-      if (swipe.axis === "x") setPaused(true);
     }
     if (swipe.axis !== "x") return;
     swipe.dx = dx;

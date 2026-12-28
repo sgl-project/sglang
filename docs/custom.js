@@ -195,6 +195,18 @@
     });
   };
 
+  const warmOnCookbookIntent = (event) => {
+    const target = event.target && event.target.closest
+      ? event.target.closest('a[href*="/cookbook/"], a[href*="/docs/sglang-diffusion"], #navbar button, #sidebar button, #mobile-nav button')
+      : null;
+    if (target) prebufferProviderMarks(true);
+  };
+  const detachWarmListeners = () => {
+    document.removeEventListener("pointerover", warmOnCookbookIntent, true);
+    document.removeEventListener("touchstart", warmOnCookbookIntent, true);
+    document.removeEventListener("focusin", warmOnCookbookIntent, true);
+  };
+
   const prebufferProviderMarks = (urgent = false) => {
     if (markPreloadStarted || !PROVIDER_MARKS.length) return;
     const conn = navigator.connection;
@@ -202,6 +214,7 @@
       return;
     }
     markPreloadStarted = true;
+    detachWarmListeners();
     preconnectRawOrigin();
     const root = document.documentElement;
     const dark = root.classList.contains("dark") || root.getAttribute("data-theme") === "dark";
@@ -230,12 +243,6 @@
   if (document.readyState === "complete") scheduleMarkPrebuffer();
   else window.addEventListener("load", scheduleMarkPrebuffer, { once: true });
 
-  const warmOnCookbookIntent = (event) => {
-    const target = event.target && event.target.closest
-      ? event.target.closest('a[href*="/cookbook/"], a[href*="/docs/sglang-diffusion"], #navbar button, #sidebar button, #mobile-nav button')
-      : null;
-    if (target) prebufferProviderMarks(true);
-  };
   document.addEventListener("pointerover", warmOnCookbookIntent, { passive: true, capture: true });
   document.addEventListener("touchstart", warmOnCookbookIntent, { passive: true, capture: true });
   document.addEventListener("focusin", warmOnCookbookIntent, { passive: true, capture: true });

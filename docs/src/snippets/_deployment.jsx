@@ -508,6 +508,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       maxWidth: "720px", width: "92%", maxHeight: "min(85dvh, calc(100% - 24px))", overflowY: "auto",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       boxShadow: "0 10px 25px rgba(0,0,0,0.25)",
+      outline: "none",
     },
     modalHeader: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", marginBottom: "14px" },
     modalTitle: { fontSize: "15px", fontWeight: 600, lineHeight: "1.3" },
@@ -1997,6 +1998,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }
     setModal(next);
   };
+  const isCoarsePointer = () =>
+    typeof window !== "undefined" && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
   useEffect(() => {
     if (modal === null) {
       const trigger = modalTriggerRef.current;
@@ -2007,10 +2010,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       return;
     }
     if (modalBoxRef.current && !modalBoxRef.current.contains(document.activeElement)) {
-      const initialTarget = modalBoxRef.current.querySelector(
-        "input.sg-command-input, .sg-modal-close-btn, button:not(:disabled)"
-      );
-      if (initialTarget) initialTarget.focus();
+      const initialTarget = isCoarsePointer() || modal !== "env"
+        ? modalBoxRef.current
+        : (modalBoxRef.current.querySelector(
+            "input.sg-command-input, .sg-modal-close-btn, button:not(:disabled)"
+          ) || modalBoxRef.current);
+      if (initialTarget) initialTarget.focus({ preventScroll: true });
     }
     const onKey = (e) => {
       if (e.key === "Escape") {
@@ -2195,8 +2200,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   useEffect(() => {
     setBlockedNote(null);
   }, [sel]);
-  const isCoarsePointer = () =>
-    typeof window !== "undefined" && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
   useEffect(() => {
     if (builderNodeRank >= Number(sel.nodes || 1)) setBuilderNodeRank(0);
   }, [sel.nodes, builderNodeRank]);
@@ -4354,7 +4357,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         {/* cURL modal (AR design + interactive diffusion request options) */}
         {modal === "curl" && (
           <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
-            <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+            <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
               <div className="sg-modal-head" style={s.modalHeader}>
                 <div>
                   <div style={s.modalTitle}>cURL example</div>
@@ -4446,7 +4449,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         {/* Env modal (unified AR design) */}
         {modal === "env" && (
           <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
-            <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+            <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
               <div className="sg-modal-head" style={s.modalHeader}>
                 <div style={s.modalTitle}>Env / placeholder values</div>
                 <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
@@ -4999,7 +5002,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       {/* cURL modal */}
       {modal === "curl" && (
         <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
-          <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+          <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
             <div className="sg-modal-head" style={s.modalHeader}>
               <div>
                 <div style={s.modalTitle}>cURL example</div>
@@ -5049,7 +5052,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       {/* Env modal */}
       {modal === "env" && (
         <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
-          <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+          <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
             <div className="sg-modal-head" style={s.modalHeader}>
               <div style={s.modalTitle}>Env / placeholder values</div>
               <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
@@ -5161,7 +5164,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         }
         return (
           <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
-            <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Benchmark commands" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
+            <div ref={modalBoxRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Benchmark commands" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
               <div className="sg-modal-head" style={s.modalHeader}>
                 <div style={s.modalTitle}>Benchmark commands</div>
                 <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">

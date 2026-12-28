@@ -343,7 +343,8 @@ test("Deployment and Playground parse cURL endpoints and port sources accurately
   }
   assert.equal((deploymentSource.match(/htmlFor=\{inputId\}/g) || []).length, 5);
   assert.equal((playgroundSource.match(/htmlFor=\{\x60sg-pg-env-/g) || []).length, 2);
-  assert.match(deploymentSource, /initialTarget\.focus\(\)/);
+  assert.match(deploymentSource, /initialTarget\.focus\(\{ preventScroll: true \}\)/);
+  assert.match(deploymentSource, /const initialTarget = isCoarsePointer\(\) \|\| modal !== "env"/);
   assert.match(deploymentSource, /\.sg-modal-close-btn/);
   assert.match(deploymentSource, /className="sg-sel-choices"[\s\S]{0,160}role=\{isSingle \? undefined : "radiogroup"\}[\s\S]{0,160}data-stacked=\{stackRow && !isSingle \? "true" : undefined\}/);
   assert.match(deploymentSource, /className="sg-bench-head"/);
@@ -1333,7 +1334,7 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /\.sg-dep-blocked-note\s*\{\s*grid-column:\s*1 \/ -1\b/);
   assert.match(cssSource, /\.sg-bench-table tbody td\s*\{\s*text-align:\s*left !important\b/);
   assert.match(cssSource, /body\[style\*="position: fixed"\]\[style\*="overflow: hidden"\]\s*\{\s*overflow:\s*visible !important\b/);
-  assert.match(cssSource, /#mobile-nav\s*\{\s*width:\s*calc\(min\(22rem, 100vw - 4rem\) \+ var\(--bleed\)\) !important\b/);
+  assert.match(cssSource, /#mobile-nav\s*\{\s*width:\s*calc\(min\(22rem, 100vw - 4rem\) \+ var\(--bleed, 0px\)\) !important\b/);
   assert.match(cssSource, /@media \(max-width: 639\.98px\), \(max-height: 480px\) and \(pointer: coarse\)\s*\{\s*html:has\(#assistant-entry-mobile\) \[data-assistant-bar\]\s*\{\s*display:\s*none !important\b/);
   assert.match(cssSource, /#assistant-entry-mobile > svg\s*\{\s*color:\s*var\(--sgm-tint\)/);
   assert.match(cssSource, /@starting-style\s*\{\s*#chat-assistant-sheet\[role="dialog"\]\s*\{\s*opacity:\s*0 !important\b/);

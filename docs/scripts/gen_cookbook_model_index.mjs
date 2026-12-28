@@ -619,12 +619,10 @@ const buildProviderEyebrowCss = (models, docsDir) => {
     const hrefs = [...new Set(pathsByVendor.get(vendor))].sort();
     const width = Math.min(16 * (mark.ratio || 1), 36).toFixed(1).replace(/\.0$/, "");
     const sel = hrefs.map((h) => `[data-current-path="${h}"]`).join(", ");
-    lines.push(`html:is(${sel}) .eyebrow::before { content: "" }`);
-    lines.push(`html:is(${sel}) { --sg-eyebrow-w: ${width}px }`);
-    lines.push(`html:is(${sel}) { --sg-eyebrow-img: url(${mark.light}) }`);
+    lines.push(`html:is(${sel}) { --sg-eyebrow-c: ""; --sg-eyebrow-w: ${width}px; --sg-eyebrow-img: url(${mark.light}) }`);
     if (mark.dark) {
       lines.push(
-        `html.dark:is(${sel}), html[data-theme="dark"]:is(${sel}) { --sg-eyebrow-img: url(${mark.dark}) }`,
+        `html:is(.dark, [data-theme="dark"]):is(${sel}) { --sg-eyebrow-img: url(${mark.dark}) }`,
       );
     }
   }
