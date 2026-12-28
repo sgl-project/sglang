@@ -253,6 +253,16 @@ class TestXing4_0DetectorStreaming(CustomTestCase):
             [(call.tool_index, call.name, call.parameters) for call in plain_calls],
         )
 
+    def test_finish_preserves_text_after_call(self):
+        """A partial opener after a complete call is literal text at stream end."""
+        detector = Xing4_0Detector()
+        text = _json_call("get_time", {"timezone": "UTC"}) + "x <"
+        result = detector.parse_streaming_increment(text, self.tools)
+        self.assertEqual([call.name for call in result.calls], ["get_time"])
+        self.assertEqual(result.normal_text, "x ")
+        self.assertEqual(detector.finish(self.tools).normal_text, "<")
+        self.assertEqual(detector.finish(self.tools).normal_text, "")
+
     def test_partial_start_token_is_buffered(self):
         detector = Xing4_0Detector()
 

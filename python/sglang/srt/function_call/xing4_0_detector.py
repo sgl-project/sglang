@@ -254,6 +254,13 @@ class Xing4_0Detector(BaseFormatDetector):
 
             self._buffer = self._buffer[end_pos:]
 
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        if not self._buffer or self.bot_token in self._buffer:
+            return StreamingParseResult()
+        text = self._buffer
+        self._buffer = ""
+        return StreamingParseResult(normal_text=text)
+
     def structure_info(self) -> _GetInfoFunc:
         """Return function that creates StructureInfo for guided generation."""
 
