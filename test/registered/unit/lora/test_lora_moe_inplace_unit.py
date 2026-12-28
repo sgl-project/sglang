@@ -7,7 +7,7 @@ the real LoRA wrapper must disable it on the shared runner config object.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import types
 import unittest
@@ -60,6 +60,40 @@ class FusedMoEWithLoRAInplaceTest(CustomTestCase):
         self.assertIs(layer.moe_runner_config, base_layer.moe_runner_config)
         self.assertFalse(layer.moe_runner_config.inplace)
 
+    def test_marlin_hook_runners_refuse_padded_gated_layers(self):
+        """The marlin and experimental_sgl_marlin LoRA runners add the up delta at
+        the unpadded offset, so wrapping a gated layer whose halves Marlin prep
+        padded (96 to 128) stops at startup instead of serving wrong outputs."""
+        from sglang.srt.layers.moe import MoeRunnerBackend
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptNvFp4FusedMoEMethod,
+        )
+        from sglang.srt.lora.layers import FusedMoEWithLoRA
+
+        base_layer = _make_base_layer()
+        base_layer.intermediate_size_per_partition = 96
+        base_layer.quant_method = mock.create_autospec(
+            ModelOptNvFp4FusedMoEMethod, instance=True
+        )
+        # Marlin packs w2 as [experts, padded intermediate / 16, ...].
+        base_layer.quant_method.get_marlin_quant_info.return_value = (
+            types.SimpleNamespace(w2_qweight=torch.empty(8, 128 // 16, 4))
+        )
+        for backend in (
+            MoeRunnerBackend.MARLIN,
+            MoeRunnerBackend.EXPERIMENTAL_SGL_MARLIN,
+        ):
+            with (
+                self.subTest(backend=backend.value),
+                mock.patch(
+                    "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+                    return_value=backend,
+                ),
+                mock.patch("sglang.srt.layers.moe.moe_runner.runner.MoeRunner"),
+            ):
+                with self.assertRaisesRegex(ValueError, "padded from .* of 96"):
+                    FusedMoEWithLoRA(base_layer, types.SimpleNamespace(name="triton"))
+
     def test_online_weight_updates_follow_the_provider_cache(self):
         from sglang.srt.layers.moe.utils import MoeRunnerBackend
         from sglang.srt.lora.layers import FusedMoEWithLoRA
@@ -71,6 +105,7 @@ class FusedMoEWithLoRAInplaceTest(CustomTestCase):
 
         for family, vendor, backend, has_cache in (
             ("nvfp4", "cutedsl", MoeRunnerBackend.LORA_CUTEDSL, True),
+            ("nvfp4", "cutedsl_w4a16", MoeRunnerBackend.LORA_CUTEDSL, True),
             ("fp8", "marlin", MoeRunnerBackend.LORA_MARLIN, True),
             ("fp8", "cutedsl", MoeRunnerBackend.LORA_CUTEDSL, False),
             ("bf16", "triton", MoeRunnerBackend.LORA_TRITON, False),

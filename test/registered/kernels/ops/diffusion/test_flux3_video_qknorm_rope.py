@@ -1,6 +1,7 @@
 """Bit-exact FLUX 3 video VAE QKV RMSNorm + rotate-half RoPE."""
 
 import sys
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -21,6 +22,14 @@ register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-s
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 _EPS = 1e-5
+
+
+def _worker_rms_norm():
+    try:
+        from torch.backends import python_native
+    except ImportError:
+        return nullcontext()
+    return python_native.operations_disabled("_fused_rms_norm")
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -69,27 +78,36 @@ def test_flux3_video_qknorm_rope_matches_eager(shape):
     cos, sin = _tables(t, h, w, qkv.device)
     assert can_use_flux3_video_qknorm_rope(qkv, cos, sin)
     got = flux3_video_qknorm_rope(qkv, cos, sin, eps=_EPS)
-    ref = _reference(qkv, cos, sin)
+    # The kernel implements ATen's reduction order, not PyTorch's optional
+    # Quack replacement. Change only the oracle, not the kernel under test.
+    with _worker_rms_norm():
+        ref = _reference(qkv, cos, sin)
     for name, actual, expected in zip(("q", "k", "v"), got, ref):
         assert torch.equal(actual, expected), name
 
 
-def test_natten_prepare_qkv_matches_eager_and_reuses_rope_cache():
-    _VIDEO_QKV_GATE.disabled = False
-    _VIDEO_QKV_GATE.verified = False
+@pytest.mark.parametrize("worker_policy", [True, False])
+def test_natten_prepare_qkv_matches_eager_and_reuses_rope_cache(
+    worker_policy, monkeypatch
+):
+    monkeypatch.setattr(_VIDEO_QKV_GATE, "disabled", False)
+    monkeypatch.setattr(_VIDEO_QKV_GATE, "verified", False)
     torch.manual_seed(1)
-    block = (
-        Natten3D(256, [5, 5, 5], num_heads=4, causal=True, qk_norm=True)
-        .cuda()
-        .bfloat16()
-        .eval()
-    )
     x = torch.randn(1, 1, 8, 8, 256, device="cuda", dtype=torch.bfloat16)
-    with torch.inference_mode():
+    with _worker_rms_norm() if worker_policy else nullcontext(), torch.inference_mode():
+        block = (
+            Natten3D(256, [5, 5, 5], num_heads=4, causal=True, qk_norm=True)
+            .cuda()
+            .bfloat16()
+            .eval()
+        )
         qkv = block.qkv(x).reshape(1, 1, 8, 8, 3, 4, 64)
         eager = block._eager_qkv(qkv, 0)
         fused = block._prepare_qkv(x)
-    assert _VIDEO_QKV_GATE.verified
+    if worker_policy:
+        assert _VIDEO_QKV_GATE.verified
+    else:
+        assert bool(_VIDEO_QKV_GATE.verified) == block._fuse_qkv
     for actual, expected in zip(fused, eager):
         assert torch.equal(actual, expected)
     cos, sin = block.rope.cos_sin(1, 8, 8, x.dtype, x.device)

@@ -26,7 +26,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 CP = BatchVariant.CONTEXT_PARALLEL
 ORDINARY = BatchVariant.ORDINARY
@@ -48,7 +48,10 @@ def _residual_ops():
 def _build_layers(parallel):
     """A linear-attention layer, then a sparse-attention layer."""
     config = SimpleNamespace(
-        model_type="qwen4_exp_text", num_hidden_layers=2, ple_layer_ids=[]
+        model_type="qwen4_exp_text",
+        num_experts=8,
+        num_hidden_layers=2,
+        ple_layer_ids=[],
     )
     with (
         fixture.planning(parallel),
