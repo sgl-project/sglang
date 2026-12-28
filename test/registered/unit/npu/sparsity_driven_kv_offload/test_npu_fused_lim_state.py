@@ -170,7 +170,7 @@ class TestLIMState(CustomTestCase):
         )
 
     def test_pool_sizing_reserves_token_capacity_before_workspace(self):
-        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+        from sglang.srt.mem_cache.kv_cache_configurator import DefaultPoolConfigurator
 
         for cap, min_pool_tokens, fits in (
             (65536, 32768, True),
@@ -199,7 +199,7 @@ class TestLIMState(CustomTestCase):
             )
             with (
                 patch(
-                    "sglang.srt.model_executor.pool_configurator.get_schedule",
+                    "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing.get_schedule",
                     return_value=SimpleNamespace(max_total_tokens=cap),
                 ),
                 patch(

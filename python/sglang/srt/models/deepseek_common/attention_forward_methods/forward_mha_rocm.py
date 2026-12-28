@@ -226,10 +226,11 @@ class DeepseekMHARocmForwardMixin:
         q[..., self.qk_nope_head_dim :] = q_pe
 
         self._set_mla_kv_buffer_rocm(latent_cache, kv_a, k_pe, forward_batch)
-        if (
+        kv_refetched = (
             forward_batch.mha_one_shot
             and sum(forward_batch.extend_prefix_lens_cpu) != 0
-        ):
+        )
+        if kv_refetched:
             # The fused quantization above only covers the new tokens. After
             # restoring a prefix, project the full, already normalized KV below.
             kv_a_quanted = None
