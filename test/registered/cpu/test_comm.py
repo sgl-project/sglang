@@ -49,13 +49,48 @@ def run_distributed_test(
 def all_reduce_fn(rank, world_size):
     op = dist.ReduceOp.SUM
     for dtype in [torch.float32, torch.bfloat16, torch.float16]:
-        tensor = torch.randn(2, 10, dtype=dtype)
-        tensor_shm = copy.deepcopy(tensor)
+        for shape in [(2, 10), (600000,), (17000000,)]:
+            tensor = torch.randn(shape, dtype=dtype)
+            tensor_shm = copy.deepcopy(tensor)
 
-        dist.all_reduce(tensor, op=op)
-        torch.ops.sgl_kernel.shm_allreduce(tensor_shm, op)
+            dist.all_reduce(tensor, op=op)
+            torch.ops.sgl_kernel.shm_allreduce(tensor_shm, op)
 
-        torch.testing.assert_close(tensor, tensor_shm)
+            torch.testing.assert_close(tensor, tensor_shm)
+
+
+def all_reduce_gemma_norm_fn(rank, world_size):
+    """Mixed fused/unfused calls must share collective state and BF16 rounding."""
+    torch.manual_seed(42 + rank)
+    shapes = [
+        (0, 32),
+        (3, 17),
+        (3, 32),
+        (3, 64),
+        (3, 128),
+        (3, 256),
+        (3, 512),
+        (4097, 4096),
+    ]
+    for rows, hidden in shapes:
+        value = torch.randn(rows, hidden, dtype=torch.bfloat16)
+        residual = torch.randn_like(value)
+        post_weight = torch.randn(hidden, dtype=torch.bfloat16)
+        pre_weight = torch.randn_like(post_weight)
+        expected = value.clone()
+        expected_residual = residual.clone()
+        torch.ops.sgl_kernel.shm_allreduce(expected, dist.ReduceOp.SUM)
+        expected = torch.ops.sgl_kernel.rmsnorm_cpu(expected, post_weight, 1e-5)
+        torch.ops.sgl_kernel.fused_add_rmsnorm_cpu(
+            expected, expected_residual, pre_weight, 1e-6
+        )
+
+        torch.ops.sgl_kernel.shm_allreduce_gemma_norm_cpu(
+            value, residual, post_weight, pre_weight, 1e-5, 1e-6
+        )
+
+        torch.testing.assert_close(value, expected, rtol=0, atol=0)
+        torch.testing.assert_close(residual, expected_residual, rtol=0, atol=0)
 
 
 def shared_memory_cleanup_fn(rank, world_size):
@@ -251,6 +286,15 @@ class TestComm(CustomTestCase):
 
     def test_all_reduce(self):
         self._spawn_and_check(all_reduce_fn, init_legacy_shm=True)
+
+    def test_all_reduce_gemma_norm(self):
+        for world_size in (1, 2, 4):
+            with self.subTest(world_size=world_size):
+                self._spawn_and_check(
+                    all_reduce_gemma_norm_fn,
+                    world_size=world_size,
+                    init_legacy_shm=True,
+                )
 
     def test_shared_memory_cleanup(self):
         """Initialized CPU collectives must not leave named shared memory."""
