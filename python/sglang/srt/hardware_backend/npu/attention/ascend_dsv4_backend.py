@@ -1387,6 +1387,7 @@ class LowRatioCompressAscendBackendMixin:
     # default keeps sources at an eager break.  ``_low_ratio_sources_break``
     # reads it only inside a breakable graph scope.
     low_ratio_prefill_graph = False
+    use_dsv41_flashmla_prefill = False
     # write_tail_source_kv populates both caches before the tail starts.
     tail_source_kv_layer_id: Optional[int] = None
     request_window_controller = None
@@ -3078,7 +3079,7 @@ class LowRatioCompressAscendBackendMixin:
         attn_sink: Optional[torch.Tensor],
         compress_ratio: int,
         fused_flashmla_cfg: Optional[_FusedFlashMLAPrefillConfig] = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """The V4.1 attention body: window side always, compressed side when
         ``compress_ratio > 0``.
         """
@@ -6361,7 +6362,7 @@ class DeepseekV4AscendAttnBackend(
         attn_sink: Optional[torch.Tensor] = None,
         save_kv_cache: bool = True,
         fused_flashmla_cfg: Optional[_FusedFlashMLAPrefillConfig] = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # Generation-exclusive: V4.1 declares compress_ratios in (0, 1, 2),
         # V4 in (0, 4, 128); mixing them would route a ratio to an operator
         # that has no metadata for it.
