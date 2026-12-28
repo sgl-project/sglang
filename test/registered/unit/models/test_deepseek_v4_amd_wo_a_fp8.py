@@ -123,6 +123,34 @@ class TestWoAFp8Gfx950(CustomTestCase):
             ref = self.m.apply_wo_a_fp8_mxscale(rotated.view(t, g, D), wq, e).float()
             self.assertLess(((fused - ref).norm() / ref.norm()).item(), 2e-2, t)
 
+    def test_block32_fused_quant(self):
+        """The BMM that quantizes its own output for wo_b gives the bytes of the bf16 BMM
+        followed by wo_b's group-32 mxfp8 quant; the 128x128 weight is refused."""
+        from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import mxfp8_e4m3_quantize
+
+        g = 8
+        w, s = _block_fp8(g, 32, seed=21)
+        wq, e = self.m.wo_a_weight_scale_to_e8m0(w, s, g, R)
+        if not self.m.wo_a_fused_quant_supported(wq, e):
+            self.skipTest(
+                "aiter lacks batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant"
+            )
+        for t in (1, 24, 108, 512):
+            o = (torch.randn(t, g, D, device="cuda") * 1.5).bfloat16()
+            o8, os_ = self.m.quant_wo_a_act_mxfp8(o, 32)
+            q, scale = self.m.wo_a_bmm_fused_quant(o8, wq, os_, e)
+            ref = self.m._wo_a_bmm(o8, wq, os_, e).reshape(t, g * R)
+            ref_q, ref_scale = mxfp8_e4m3_quantize(ref)
+            self.assertTrue(
+                torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8)), t
+            )
+            self.assertTrue(
+                torch.equal(scale.reshape(t, -1), ref_scale.view(torch.uint8)), t
+            )
+        w, s = _block_fp8(2, 128, seed=22)
+        wq, e = self.m.wo_a_weight_scale_to_e8m0(w, s, 2, R)
+        self.assertFalse(self.m.wo_a_fused_quant_supported(wq, e))
+
     def test_block128_weight_stays_row_major(self):
         """DeepSeek-V4's 128x128 weight passes through untouched to the row-major BMM."""
         g = 2
