@@ -652,8 +652,8 @@ class SchedulerPPMixin:
         ready_event, local_outputs = self._pp_local_outputs.pop(mb_id)
         with self.copy_stream_ctx:
             # Not the schedule stream: a last stage that sends before it receives has
-            # already made it wait for the forward just launched. Sends that copy their
-            # indices late queue behind that forward: an earlier result only delays them.
+            # already made it wait for the forward just launched. Where sends copy their
+            # indices late, an earlier result can delay those copies under load.
             if self._pp_pd_sends_copy_indices_late:
                 self.copy_stream.wait_stream(self.schedule_stream)
             self.copy_stream.wait_event(ready_event)
