@@ -87,6 +87,7 @@ def missing_mtp_weights(
 
 class Step5MTP(nn.Module):
     mtp_layer_id_is_depth = True
+    consumes_mm_input_embeds = True
     own_quant_config = staticmethod(keeps_no_quant_config)
 
     def __init__(
@@ -149,6 +150,9 @@ class Step5MTP(nn.Module):
         self.logits_processor = LogitsProcessor(config)
         self._checkpoint_loaded = False
 
+    def get_input_embeddings(self) -> VocabParallelEmbedding:
+        return self.embed_tokens
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
@@ -168,6 +172,16 @@ class Step5MTP(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor | None = None,
     ):
+        if input_embeds is None and forward_batch.mm_input_embeds is not None:
+            input_embeds = forward_batch.mm_input_embeds
+            if (
+                forward_batch.forward_mode.is_extend()
+                and not forward_batch.forward_mode.is_draft_extend_v2()
+            ):
+                last_indices = (
+                    forward_batch.extend_start_loc + forward_batch.extend_seq_lens - 1
+                ).long()
+                input_embeds[last_indices] = self.embed_tokens(input_ids[last_indices])
         embedded = (
             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )

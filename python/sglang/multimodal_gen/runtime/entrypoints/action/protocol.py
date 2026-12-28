@@ -25,8 +25,10 @@ from sglang.multimodal_gen.runtime.entrypoints.action.cosmos3 import (
     cosmos3_action_metadata,
 )
 from sglang.multimodal_gen.runtime.entrypoints.local_media import admit_media
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
-from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.srt.multimodal.media_budget import (
     charge_base64,
