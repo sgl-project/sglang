@@ -241,6 +241,52 @@ class TestVerifySharedKV(CustomTestCase):
                     sliding_window_size=window,
                 )
 
+    def test_windowed_verify_compiles_with_kv_buffers_past_2_gib(self):
+        """Triton addresses a buffer past 2 GiB differently from a small one; the M3.1
+        draft's kernel must compile for it (LLVM aborted) and give the same result."""
+        q, k, v, k_buffer, v_buffer, qo_indptr, kv_indptr, kv_indices = _build_inputs(
+            prefix_lens=[300, 4095], l_ext=7, h_q=16, head_dim=128, v_head_dim=128
+        )
+        # the index dtypes the server passes
+        qo_indptr, kv_indices = qo_indptr.long(), kv_indices.long()
+        rows = 2**31 // (128 * k_buffer.element_size()) + 128
+
+        def run(k_buffer, v_buffer):
+            out = torch.empty_like(q)
+            self.assertTrue(
+                verify_shared_kv_fwd(
+                    q,
+                    k,
+                    v,
+                    out,
+                    k_buffer,
+                    v_buffer,
+                    qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    None,
+                    False,
+                    None,
+                    7,
+                    1.0,
+                    1.0,
+                    sm_scale=128**-0.5,
+                    sliding_window_size=4095,
+                    max_bs=2,
+                    allow_sliding_window=True,
+                )
+            )
+            return out
+
+        def grown(buffer):
+            large = buffer.new_zeros(rows, 1, 128)
+            large[: buffer.shape[0]] = buffer
+            return large
+
+        small = run(k_buffer, v_buffer)
+        large = run(grown(k_buffer), grown(v_buffer))
+        torch.testing.assert_close(large, small, atol=BF16_ATOL, rtol=BF16_RTOL)
+
     def test_strided_draft_rows_match_contiguous_rows(self):
         """K/V rows split out of a packed qkv projection (the attention hands them
         over uncopied) give the bits contiguous rows give."""
