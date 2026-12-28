@@ -482,8 +482,11 @@ class DecodePreallocator:
         retractable_tokens: int,
         clip: int,
     ) -> int:
+        remaining_output = max(
+            req.sampling_params.max_new_tokens - len(req.output_ids), 0
+        )
         return max(
-            allocated_tokens + self.reserve,
+            allocated_tokens + min(self.reserve, remaining_output),
             pre_alloc_fill_len(req)
             - prefix_len
             + min(req.sampling_params.max_new_tokens, clip)
