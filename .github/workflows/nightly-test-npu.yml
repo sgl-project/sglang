@@ -114,7 +114,7 @@ jobs:
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
           # Reject unknown job ids so a typo cannot skip every job while the gate
           # still reports success.
-          NIGHTLY_JOBS="nightly-test-1-npu-a3 nightly-test-2-npu-a3 nightly-test-4-npu-a3 nightly-test-8-npu-a3 nightly-test-16-npu-a3 nightly-perf-test-2-npu-a3 nightly-perf-test-4-npu-a3 nightly-perf-test-16-npu-a3 nightly-acc-test-2-npu-a3 nightly-acc-test-16-npu-a3 nightly-acc-test-4-npu-a5 nightly-poc-multi-node-tests nightly-poc-multi-node-accuracy-odd-day nightly-poc-multi-node-accuracy-even-day nightly-poc-multi-node-mix-tests nightly-poc-multi-node-hicache-tests"
+          NIGHTLY_JOBS="nightly-test-1-npu-a3 nightly-test-2-npu-a3 nightly-test-4-npu-a3 nightly-test-8-npu-a3 nightly-test-16-npu-a3 nightly-perf-test-2-npu-a3 nightly-perf-test-4-npu-a3 nightly-perf-test-16-npu-a3 nightly-acc-test-2-npu-a3 nightly-acc-test-16-npu-a3 nightly-acc-test-4-npu-a5 nightly-poc-multi-node-tests nightly-poc-multi-node-specified-tests nightly-poc-multi-node-accuracy-odd-day nightly-poc-multi-node-accuracy-even-day nightly-poc-multi-node-mix-tests nightly-poc-multi-node-hicache-tests"
           if [ -n "${JOB_FILTER}" ] && [ "${JOB_FILTER}" != "all" ]; then
             IFS=',' read -ra FILTER_IDS <<< "${JOB_FILTER}"
             for job_id in "${FILTER_IDS[@]}"; do
