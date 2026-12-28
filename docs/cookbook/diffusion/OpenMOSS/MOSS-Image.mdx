@@ -3,13 +3,14 @@ title: MOSS-Image
 description: "Serve MOSS-Image with native Qwen3.5 conditioning, FLUX.2 decoding, and request-level guidance."
 modalities: [image]
 use_cases: [image-generation]
+capabilities: [t2i]
+highlights: ["Qwen3.5 conditioning", "FLUX.2 decoder"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>Qwen3.5 conditioning</span><span>FLUX.2 decoder</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/OpenMOSS/moss-image.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "Qwen3.5 conditioning", "FLUX.2 decoder"]} />
 
 ## 1. Quick start
 
@@ -27,7 +28,7 @@ image decoder. Its native pipeline accepts natural-language prompts and structur
 layout descriptions through the same Images API. Structured prompts are passed
 to the text encoder as text, not interpreted as a separate rendering language.
 
-Choose Base for reproducing the reference comparison. The SFT identifier resolves
+Choose Base for reproducing the reference comparison. `OpenMOSS-Team/MOSS-Image-SFT` resolves
 to the same pipeline family, but its checkpoint has not been validated here.
 Generation is supported; image editing is not implemented. Keep the scheduler,
 guidance recipe, attention backend, and precision fixed when comparing outputs.

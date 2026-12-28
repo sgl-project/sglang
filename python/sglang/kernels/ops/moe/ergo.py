@@ -5,6 +5,80 @@ import triton.language as tl
 
 
 @triton.jit
+def _ergo_finalize_local_kernel(
+    rows,
+    ids,
+    weights,
+    scales,
+    out,
+    first_expert,
+    eps,
+    H: tl.constexpr,
+    TOP_K: tl.constexpr,
+    LOCAL_EXPERTS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    for slot in tl.static_range(TOP_K):
+        route = token * TOP_K + slot
+        expert = tl.load(ids + route).to(tl.int32) - first_expert
+        weight = tl.load(weights + route).to(tl.float32)
+        # Uniform across the workgroup: skip even the row loads for remote
+        # experts. A token may have no local routes, in which case we store 0.
+        if (expert >= 0) & (expert < LOCAL_EXPERTS):
+            row = rows + route * H
+            # Split only the output columns. Each workgroup computes the same
+            # full-row RMS as the unsplit kernel, with no cross-CTA reduction.
+            x = tl.load(row + tl.arange(0, H)).to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
+            if BLOCK_C < H:
+                x = tl.load(row + cols).to(tl.float32)
+            scale = tl.load(scales + expert * H + cols).to(tl.float32)
+            # Match the BF16 store between norm and the ordered FP32 sum.
+            value = (x * rstd * scale).to(tl.bfloat16).to(tl.float32)
+            acc += value * weight
+    tl.store(out + token * H + cols, acc)
+
+
+def finalize_local_routes(
+    rows: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    scales: torch.Tensor,
+    first_expert: int,
+    eps: float,
+) -> torch.Tensor:
+    """Combine token-major BF16 routes. Use first_expert=0 for local IDs."""
+    tokens, top_k, hidden = rows.shape
+    assert hidden == 8192 and top_k == 8 and rows.dtype == torch.bfloat16
+    assert ids.shape == weights.shape == (tokens, top_k)
+    assert scales.ndim == 2 and scales.shape[1] == hidden
+    assert rows.is_contiguous() and scales.is_contiguous()
+    out = rows.new_empty((tokens, hidden))
+    if tokens:
+        # Target one workgroup per gfx950 CU, keeping at least one output
+        # element per lane (16 waves x 64 lanes). Large prefills read rows once.
+        splits = min(8, triton.next_power_of_2(triton.cdiv(256, tokens)))
+        _ergo_finalize_local_kernel[(tokens, splits)](
+            rows,
+            ids.contiguous(),
+            weights.contiguous(),
+            scales,
+            out,
+            first_expert,
+            eps,
+            hidden,
+            top_k,
+            scales.shape[0],
+            hidden // splits,
+            num_warps=16,
+        )
+    return out
+
+
+@triton.jit
 def _pack_shared_routed_kernel(
     output_ptr,
     shared_ptr,

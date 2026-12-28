@@ -76,6 +76,7 @@ class MockTokenizerManager:
         self.max_req_input_len = 4090
         self.generate_request = Mock()
         self.create_abort_task = Mock()
+        self.request_logger = Mock(log_requests=False, log_requests_level=0)
 
     def config_value(self, name: str):
         """The value in effect for one config field."""
