@@ -334,6 +334,8 @@ class SchedulerDllmMixin:
         admission = DllmAdmission(self.dllm_config, adder)
         prefill_reqs = self.dllm_manager.get_prefill_requests()
         if prefill_reqs:
+            if self.dllm_config.requires_separate_context_encoding:
+                adder.remaining_mm_patches = get_schedule().max_prefill_mm_patch_tokens
             self._process_batch_by_phase(
                 admission,
                 prefill_reqs,
@@ -353,6 +355,7 @@ class SchedulerDllmMixin:
                 for req in self.dllm_manager.get_decode_requests()
                 if req.dllm_phase == DllmReqPhase.STAGING_DECODE and req.kv.holds_kv
             ]
+            adder.remaining_mm_patches = None  # Decode runs without the vision encoder.
             admission.add_staged_reqs(holders)
         else:
             self._process_batch_by_phase(
@@ -461,6 +464,7 @@ class SchedulerDllmMixin:
             self.model_config,
             self.spec_algorithm,
             dllm_config=self.dllm_config,
+            device=self.device,
         )
         new_batch.prepare_for_extend()
         self.sampling_params_pool.write(new_batch.reqs)

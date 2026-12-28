@@ -7,10 +7,8 @@ diffusion decoder stay resident by default.
 
 import unittest
 
-from sglang.multimodal_gen.runtime.loader.component_loaders.adapter_loader import (
+from sglang.multimodal_gen.runtime.loader.component_loaders.plain_state_dict_loaders import (
     AdapterLoader,
-)
-from sglang.multimodal_gen.runtime.loader.component_loaders.diffusion_decoder_loader import (
     DiffusionDecoderLoader,
 )
 from sglang.multimodal_gen.runtime.server_args.server_args import ServerArgs
