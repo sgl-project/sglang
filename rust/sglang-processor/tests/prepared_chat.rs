@@ -131,6 +131,9 @@ fn compat_fallback_and_explicit_format_boundaries() {
     for result in [
         downgraded.prepare_chat_format(&req, &empty, false, false, Default::default()),
         downgraded.prepare_chat_format_compat(&typed, &req, &empty, false, false),
+        downgraded
+            .validate_chat_format(&req, &empty, false, Default::default())
+            .map(|()| unreachable!()),
     ] {
         assert!(matches!(
             result,
@@ -143,16 +146,21 @@ fn compat_fallback_and_explicit_format_boundaries() {
         "chat_template": "[THINK]{{ reasoning_effort | default('') }}{{ messages[0].content }}{% if add_generation_prompt %}<A>{% endif %}"
     }))
     .unwrap();
+    // `validate_chat_format` accepts valid compat-Jinja templates (including boolean effort coercion).
+    let bool_effort = json!({"model": "m", "messages": [{"role": "user", "content": "red"}], "reasoning_effort": false});
+    unported
+        .validate_chat_format(&bool_effort, &empty, false, Default::default())
+        .unwrap();
     assert!(matches!(
         unported.prepare_chat_format(&req, &empty, false, false, Default::default()),
         Err(TemplateError::NeedsRenderFallback { ref message }) if message.contains("explicit formatting")
     ));
     let tok = RecordingTokenizer::default();
     let no_gen = unported
-        .prepare_chat_format_compat(&typed, &req, &empty, false, true)
+        .prepare_chat_format_compat(&typed, &bool_effort, &empty, false, true)
         .unwrap();
     assert_eq!(no_gen.encode(&tok).unwrap(), vec![1, 17]);
-    assert_eq!(no_gen.into_text(), "[THINK]red");
+    assert_eq!(no_gen.into_text(), "[THINK]0.0red");
     let with_gen = unported
         .prepare_chat_format_compat(&typed, &req, &empty, true, false)
         .unwrap();
@@ -183,10 +191,15 @@ fn pretokenized_validation_tokenize_effort_and_legacy_multimodal() {
         Err(TemplateError::Renderer { ref message })
             if message.contains("only a system or developer message can declare tools")
     ));
-    assert!(matches!(
-        ChatFormatter::validate_pretokenized_chat(Some(&ChatFormatter::KimiK3), &bad_thinking, None, &empty),
-        Err(TemplateError::Renderer { ref message }) if message.contains("invalid thinking")
-    ));
+    for (fmt, mt) in [
+        (Some(&ChatFormatter::KimiK3), None),
+        (None, Some("kimi_k3")),
+    ] {
+        assert!(matches!(
+            ChatFormatter::validate_pretokenized_chat(fmt, &bad_thinking, mt, &empty),
+            Err(TemplateError::Renderer { ref message }) if message.contains("invalid thinking")
+        ));
+    }
     assert!(matches!(
         ChatFormatter::validate_pretokenized_chat(None, &bad_thinking, Some("minimax_m3_vl"), &empty),
         Err(TemplateError::Renderer { ref message }) if message.contains("thinking.type")
@@ -257,17 +270,45 @@ fn pretokenized_validation_tokenize_effort_and_legacy_multimodal() {
 
 #[test]
 fn kimi_k3_tool_call_id_allows_repeated_tool_results() {
-    let req = json!({
-        "messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"id": "call_1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}
-            ]},
-            {"role": "tool", "tool_call_id": "call_1", "content": "first"},
-            {"role": "tool", "tool_call_id": "call_1", "content": "retry"}
-        ]
-    });
-    ChatFormatter::KimiK3
-        .prepare_chat(&req, &HashMap::new())
-        .unwrap();
+    let empty = HashMap::new();
+    for id in ["call_1", ""] {
+        let req = json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": id, "type": "function", "function": {"name": "ping", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": id, "content": "first"},
+                {"role": "tool", "tool_call_id": id, "content": "retry"}
+            ]
+        });
+        let text = ChatFormatter::KimiK3
+            .prepare_chat(&req, &empty)
+            .unwrap()
+            .into_text();
+        assert!(
+            text.contains("tool=\"ping\"") && text.contains("first") && text.contains("retry"),
+            "{text}"
+        );
+    }
+    // Partial-match tool run and empty `name: ""` fail as Renderer (400), not Declined.
+    for invalid in [
+        json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "unknown", "content": "a"},
+                {"role": "tool", "tool_call_id": "c1", "content": "b"}
+            ]
+        }),
+        json!({"messages": [{"role": "user", "content": "hi"}, {"role": "tool", "name": "", "content": "x"}]}),
+    ] {
+        assert!(matches!(
+            ChatFormatter::KimiK3.prepare_chat(&invalid, &empty),
+            Err(TemplateError::Renderer { ref message })
+                if message.contains("Kimi K3 tool messages need a tool/name")
+        ));
+    }
 }
