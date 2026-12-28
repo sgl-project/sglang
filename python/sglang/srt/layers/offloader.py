@@ -369,6 +369,13 @@ class OffloaderV2(BaseOffloader):
         for module_index, module in enumerate(all_modules_generator):
             all_modules.append(module)
             if module_index % self.group_size >= self.group_size - self.num_in_group:
+                if submodule_accessor is None or whitelist_param_names_creator is None:
+                    raise ValueError(
+                        "--offload-group-size requires a model that declares its "
+                        "offload submodules (offloader_kwargs in make_layers), "
+                        f"but {type(module).__name__} declares none. Use "
+                        "--cpu-offload-gb instead, or unset --offload-group-size."
+                    )
                 submodule = submodule_accessor(module)
                 whitelist_param_names = whitelist_param_names_creator(submodule)
                 logger.info(
