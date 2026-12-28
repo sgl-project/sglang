@@ -3,6 +3,7 @@ import multiprocessing
 import os
 import traceback
 import unittest
+from collections.abc import Callable
 from multiprocessing import Process
 from pathlib import Path
 
@@ -229,7 +230,12 @@ def group_all_to_all_fn(rank, world_size):
 
 
 class TestComm(CustomTestCase):
-    def _spawn_and_check(self, fn, world_size=2, init_legacy_shm=True):
+    def _spawn_and_check(
+        self,
+        fn: Callable[[int, int], None],
+        world_size: int = 2,
+        init_legacy_shm: bool = True,
+    ) -> None:
         mp.set_start_method("spawn", force=True)
         master_port = find_available_port(23456)
 
@@ -260,7 +266,7 @@ class TestComm(CustomTestCase):
     def test_all_reduce(self):
         self._spawn_and_check(all_reduce_fn, init_legacy_shm=True)
 
-    def test_shared_memory_cleanup(self):
+    def test_shared_memory_cleanup(self) -> None:
         """CPU collectives must release SHM names and descriptors after mapping."""
         self._spawn_and_check(shared_memory_cleanup_fn, init_legacy_shm=True)
 
