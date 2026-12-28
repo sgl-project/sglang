@@ -1098,7 +1098,7 @@ def _run_fp8_per_tensor_scale_moe(
         ),
         tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
         activation_type=quant_info.activation_type,
-        workspace_buffer=get_resources().buffers.get(_TRTLLM_MOE_WORKSPACE),
+        workspace_buffer=get_trtllm_moe_workspace(a_q.device),
     )
     if use_routed_topk:
         routing = _get_routing_for_flashinfer_routed(
@@ -1327,7 +1327,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                     output=symm_output,
                     fp8_quantization_type=int(fp8_quantization_type),
                     activation_type=quant_info.activation_type,
-                    workspace_buffer=get_resources().buffers.get(_TRTLLM_MOE_WORKSPACE),
+                    workspace_buffer=get_trtllm_moe_workspace(hidden_states.device),
                 )
                 output = cast(torch.Tensor, symm_output)
         else:
@@ -1385,7 +1385,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                     output=cast(torch.Tensor, symm_output),
                     fp8_quantization_type=int(fp8_quantization_type),
                     activation_type=quant_info.activation_type,
-                    workspace_buffer=get_resources().buffers.get(_TRTLLM_MOE_WORKSPACE),
+                    workspace_buffer=get_trtllm_moe_workspace(hidden_states.device),
                 )
                 output = cast(torch.Tensor, symm_output)
     else:
@@ -1530,7 +1530,7 @@ def tune_situ_routed_moe(
         enable_pdl=trtllm_moe_enable_pdl(num_tokens),
         # Profile every tactic from the workspace the prefill worker reserves for the
         # runtime call instead of per-call scratch; FlashInfer allocates any overflow.
-        workspace_buffer=get_resources().buffers.get(_TRTLLM_MOE_WORKSPACE),
+        workspace_buffer=get_trtllm_moe_workspace(hidden_states.device),
         **_situ_routed_moe_kwargs(quant_info),
     )
     return True
@@ -1569,6 +1569,10 @@ def _run_cuda_mxfp4_moe(
 _TRTLLM_MOE_WORKSPACE = "trtllm_gen_moe_workspace"
 
 
+def get_trtllm_moe_workspace(device: torch.device) -> torch.Tensor | None:
+    return get_resources().buffers.get((_TRTLLM_MOE_WORKSPACE, device.index))
+
+
 def reserve_trtllm_moe_workspace(
     *,
     layer: Module,
@@ -1580,7 +1584,6 @@ def reserve_trtllm_moe_workspace(
     use_per_token_scale: bool = False,
     weight_scale_1: torch.Tensor | None = None,
     weight_scale_2: torch.Tensor | None = None,
-    valid_hidden_size: int | None = None,
 ) -> None:
     if getattr(layer, "use_cuda_mxfp4_prefill_moe", False):
         return
@@ -1595,6 +1598,9 @@ def reserve_trtllm_moe_workspace(
     if layer.moe_runner_config.no_combine:
         return
     from flashinfer.fused_moe import trtllm_fused_moe_workspace_size
+
+    from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
     prefill_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
     max_num_tokens = next_power_of_2(prefill_tokens * deployment_attn_dp_size())
@@ -1614,19 +1620,24 @@ def reserve_trtllm_moe_workspace(
         use_shuffled_weight=use_shuffled_weight,
         weight_layout=weight_layout,
         use_per_token_scale=use_per_token_scale,
-        valid_hidden_size=valid_hidden_size,
         gemm1_weights=layer.w13_weight,
         gemm1_weights_scale=weight_scale_1,
         gemm2_weights=layer.w2_weight,
         gemm2_weights_scale=weight_scale_2,
     )
+    if num_bytes <= 0:
+        return
+    device = layer.w13_weight.device
+    key = (_TRTLLM_MOE_WORKSPACE, device.index)
     buffers = get_resources().buffers
-    current = buffers.get(_TRTLLM_MOE_WORKSPACE)
+    current = buffers.get(key)
     if current is not None and current.numel() >= num_bytes:
         return
-    buffers[_TRTLLM_MOE_WORKSPACE] = torch.empty(
-        num_bytes, dtype=torch.uint8, device=layer.w13_weight.device
+    saver = TorchMemorySaverAdapter.create(
+        enable=get_exec().features.enable_memory_saver
     )
+    with saver.region(GPU_MEMORY_TYPE_KV_CACHE, enable_cpu_backup=False):
+        buffers[key] = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     print_info_once(
         f"trtllm-gen MoE workspace reserved: {num_bytes / (1 << 30):.2f} GiB "
         f"({quant_mode}, {max_num_tokens} tokens)"
@@ -1702,7 +1713,7 @@ def _run_trtllm_mxfp4_relu2(
         enable_pdl=trtllm_moe_enable_pdl(num_tokens),
         # flashinfer rejects workspace_buffer with do_finalize=False.
         workspace_buffer=(
-            None if deferred else get_resources().buffers.get(_TRTLLM_MOE_WORKSPACE)
+            None if deferred else get_trtllm_moe_workspace(x_quant.device)
         ),
     )
     if not deferred:
@@ -1914,9 +1925,7 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
             enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
             # flashinfer rejects workspace_buffer with do_finalize=False.
             workspace_buffer=(
-                None
-                if defer_finalize
-                else get_resources().buffers.get(_TRTLLM_MOE_WORKSPACE)
+                None if defer_finalize else get_trtllm_moe_workspace(x_quant.device)
             ),
             **_situ_routed_moe_kwargs(quant_info),
         )
@@ -1968,7 +1977,7 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
         output=symm_output,
         enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
-        workspace_buffer=get_resources().buffers.get(_TRTLLM_MOE_WORKSPACE),
+        workspace_buffer=get_trtllm_moe_workspace(x_quant.device),
     )[0]
     return StandardCombineInput(hidden_states=trtllm_gen_output)
 
@@ -2309,9 +2318,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             tune_max_num_tokens=next_power_of_2(hs_fp4.shape[0]),
             enable_pdl=trtllm_moe_enable_pdl(hs_fp4.shape[0]),
             workspace_buffer=(
-                get_resources().buffers.get(_TRTLLM_MOE_WORKSPACE)
-                if flashinfer_finalize
-                else None
+                get_trtllm_moe_workspace(hs_fp4.device) if flashinfer_finalize else None
             ),
         )
         moe_kwargs["output"] = symm_output
@@ -2382,9 +2389,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             tune_max_num_tokens=next_power_of_2(hs_fp4.shape[0]),
             enable_pdl=trtllm_moe_enable_pdl(hs_fp4.shape[0]),
             workspace_buffer=(
-                None
-                if defer_finalize
-                else get_resources().buffers.get(_TRTLLM_MOE_WORKSPACE)
+                None if defer_finalize else get_trtllm_moe_workspace(hs_fp4.device)
             ),
         )
         moe_kwargs["output"] = symm_output
@@ -2529,7 +2534,7 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
                 workspace_buffer=(
                     None
                     if defer_finalize
-                    else get_resources().buffers.get(_TRTLLM_MOE_WORKSPACE)
+                    else get_trtllm_moe_workspace(hidden_states.device)
                 ),
             )
             if defer_finalize:
@@ -2564,7 +2569,7 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
                 workspace_buffer=(
                     None
                     if defer_finalize
-                    else get_resources().buffers.get(_TRTLLM_MOE_WORKSPACE)
+                    else get_trtllm_moe_workspace(hidden_states.device)
                 ),
             )
             if defer_finalize:

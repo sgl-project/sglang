@@ -277,7 +277,7 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
             reserve_trtllm_moe_workspace(
                 layer=layer,
                 hidden_size=layer.w2_weight.size(-2),
-                intermediate_size=layer.w13_weight.size(-2) // 2,
+                intermediate_size=layer.w2_weight.size(-1) * 2,
                 quant_mode="nvfp4",
                 weight_scale_1=layer.w13_weight_scale.view(torch.float8_e4m3fn),
                 weight_scale_2=layer.w2_weight_scale.view(torch.float8_e4m3fn),

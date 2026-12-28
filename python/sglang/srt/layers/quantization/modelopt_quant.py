@@ -3447,7 +3447,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             reserve_trtllm_moe_workspace(
                 layer=layer,
                 hidden_size=layer.w2_weight.size(-2),
-                intermediate_size=layer.moe_runner_config.intermediate_size_per_partition,
+                intermediate_size=layer.w2_weight.size(-1) * 2,
                 quant_mode="nvfp4",
                 use_per_token_scale=bool(self.quant_config.use_per_token_activation),
                 weight_scale_1=layer.w13_weight_scale.view(torch.float8_e4m3fn),

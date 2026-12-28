@@ -4400,11 +4400,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 intermediate_size=layer.w2_weight.shape[2],
                 routing_method_type=int(layer.routing_method_type),
                 block_quant=self.block_quant,
-                use_mxfp8=getattr(self.quant_config, "use_mxfp8", False),
+                use_mxfp8=self.use_mxfp8,
                 weight_block_k=(
                     None
-                    if self.quant_config.weight_block_size is None
-                    else self.quant_config.weight_block_size[1]
+                    if self.weight_block_size is None
+                    else self.weight_block_size[1]
                 ),
                 w13_weight_scale_inv=(
                     layer.w13_weight_scale_inv if self.block_quant else None
