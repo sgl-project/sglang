@@ -26,6 +26,7 @@ from sglang.srt.hardware_backend.npu.quantization.online_weight_loader import (
     NPUOnlineMoEWeightLoader,
 )
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
+from sglang.srt.layers.quantization.npu_mxfp4_utils import MXFP4_BLOCK_SIZE
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 
 if TYPE_CHECKING:
@@ -162,3 +163,70 @@ class NPUW4A4MXFP4OnlineMoEMethod(_NPUOnlineMXFP4MoEMethodBase):
 
     def _make_kernel(self, weight_prefix: str):
         return NPUW4A4MXFP4MoEMethod(weight_prefix, use_fused_gmm1=True)
+
+
+class NPUW4A4MXFP4OfflineMoEMethod(NPUW4A4MXFP4OnlineMoEMethod):
+    """Load already-packed W4A4 MXFP4 expert tensors without online conversion."""
+
+    def _make_kernel(self, weight_prefix: str):
+        return NPUW4A4MXFP4MoEMethod(weight_prefix, use_fused_gmm1=False)
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        with_bias: bool = False,
+        **extra_weight_attrs,
+    ):
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
+        from sglang.srt.layers.utils.common import set_weight_attrs
+
+        if with_bias:
+            raise ValueError("Offline MXFP4 MoE checkpoints do not support bias.")
+        block_attrs = {
+            **extra_weight_attrs,
+            "quant_method": FusedMoeWeightScaleSupported.BLOCK.value,
+        }
+        shapes = {
+            "w13": (2 * intermediate_size_per_partition, hidden_size),
+            "w2": (hidden_size, intermediate_size_per_partition),
+        }
+        for prefix, (output_size, input_size) in shapes.items():
+            if input_size % MXFP4_BLOCK_SIZE != 0:
+                raise ValueError(
+                    f"{prefix} input size {input_size} must be divisible by "
+                    f"MXFP4_BLOCK_SIZE={MXFP4_BLOCK_SIZE}"
+                )
+            weight = torch.nn.Parameter(
+                torch.empty(
+                    num_experts, output_size, input_size // 2, dtype=torch.uint8
+                ),
+                requires_grad=False,
+            )
+            scale = torch.nn.Parameter(
+                torch.empty(
+                    num_experts,
+                    output_size,
+                    input_size // MXFP4_BLOCK_SIZE,
+                    dtype=torch.uint8,
+                ),
+                requires_grad=False,
+            )
+            layer.register_parameter(f"{prefix}_weight", weight)
+            layer.register_parameter(f"{prefix}_weight_scale", scale)
+            set_weight_attrs(weight, block_attrs)
+            set_weight_attrs(scale, block_attrs)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        for prefix in ("w13", "w2"):
+            weight = getattr(layer, f"{prefix}_weight")
+            scale = getattr(layer, f"{prefix}_weight_scale")
+            if weight.dtype != torch.uint8 or scale.dtype != torch.uint8:
+                raise TypeError(
+                    "Offline MXFP4 MoE requires packed uint8 weight and group-32 "
+                    f"uint8 scale; got {weight.dtype} and {scale.dtype}."
+                )
+            self._make_kernel(prefix).process_weights_after_loading(layer, prefix)

@@ -262,7 +262,15 @@ class NPUSwigluOAI(BaseActivation):
         from sgl_kernel_npu.operators.activation import swiglu_oai
 
         self._kernel = swiglu_oai
+        self._split_kernel = None
         self._moe_runner_config = moe_runner_config
+        if (
+            moe_runner_config is not None
+            and not moe_runner_config.gate_up_interleaved
+        ):
+            from sgl_kernel_npu.operators.activation import swiglu_oai_quant
+
+            self._split_kernel = swiglu_oai_quant
 
     def _apply_activation(self, hidden_states: torch.Tensor):
         # hidden_states is the output of the grouped matmul with shape
@@ -275,6 +283,17 @@ class NPUSwigluOAI(BaseActivation):
         if self._moe_runner_config is not None:
             alpha = getattr(self._moe_runner_config, "gemm1_alpha", 1.0)
             clamp = getattr(self._moe_runner_config, "gemm1_clamp_limit", None)
+
+        # MiniMax stores gate/up in contiguous halves; interleaved users,
+        # including GPT-OSS, must keep the original kernel.
+        if (
+            self._moe_runner_config is not None
+            and not self._moe_runner_config.gate_up_interleaved
+        ):
+            output, _unused_scale = self._split_kernel(
+                hidden_states, alpha, clamp, need_quant=False
+            )
+            return output, None
 
         output = self._kernel(
             hidden_states,

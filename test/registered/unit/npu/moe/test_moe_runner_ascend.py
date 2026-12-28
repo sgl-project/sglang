@@ -1,7 +1,7 @@
 """Unit tests for sglang.srt.layers.moe.moe_runner.ascend."""
 
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -69,6 +69,133 @@ class TestGroupedSitu(CustomTestCase):
             config.gemm1_clamp_limit = None
             with self.assertRaisesRegex(ValueError, "gemm1_clamp_limit"):
                 ma.AscendRunnerCore(config)
+
+
+class _UnfusedW4A4Kernel(ma.NPUW4A4MXFP4MoEMethod):
+    def __init__(self):
+        self.use_fused_gmm1 = False
+
+
+def _oai_operator_modules():
+    root = ModuleType("sgl_kernel_npu")
+    root.__path__ = []
+    operators = ModuleType("sgl_kernel_npu.operators")
+    operators.__path__ = []
+    activation = ModuleType("sgl_kernel_npu.operators.activation")
+
+    def reference(hidden_states, alpha, limit, *, interleaved):
+        if interleaved:
+            gate, up = hidden_states[..., 0::2], hidden_states[..., 1::2]
+        else:
+            gate, up = hidden_states.chunk(2, dim=-1)
+        gate = gate.clamp(max=limit)
+        up = up.clamp(min=-limit, max=limit)
+        return gate * torch.sigmoid(alpha * gate) * (up + 1.0)
+
+    def swiglu_oai(hidden_states, gate_up_dim, alpha, clamp):
+        return reference(hidden_states, alpha, clamp, interleaved=True)
+
+    def swiglu_oai_quant(hidden_states, alpha, limit, *, need_quant, **kwargs):
+        output = reference(hidden_states, alpha, limit, interleaved=False)
+        scale = torch.full((hidden_states.shape[0],), float("nan"))
+        return output, scale
+
+    activation.swiglu_oai = swiglu_oai
+    activation.swiglu_oai_quant = swiglu_oai_quant
+    root.operators = operators
+    operators.activation = activation
+    return {
+        "sgl_kernel_npu": root,
+        "sgl_kernel_npu.operators": operators,
+        "sgl_kernel_npu.operators.activation": activation,
+    }
+
+
+def _minimax_runner_config(kernel, *, interleaved=False):
+    return ma.MoeRunnerConfig(
+        activation="silu",
+        gemm1_alpha=1.702,
+        gemm1_beta=1.0,
+        gemm1_clamp_limit=7.0,
+        swiglu_limit=None,
+        gate_up_interleaved=interleaved,
+        layer=_ns(w13_kernel=kernel, w2_kernel=kernel),
+    )
+
+
+def _no_a2a_backend():
+    return _ns(
+        is_none=lambda: True,
+        is_deepep=lambda: False,
+        is_ascend_ops=lambda: False,
+    )
+
+
+class TestMiniMaxOAIActivation(CustomTestCase):
+    """MiniMax split OAI must retain BF16 and offline W4A4 kernel contracts."""
+
+    def test_offline_w4a4_uses_split_oai_without_forwarding_scale(self):
+        kernel = _UnfusedW4A4Kernel()
+        config = _minimax_runner_config(kernel)
+        hidden = torch.linspace(-12.0, 10.0, 64).reshape(1, 64)
+        with (
+            patch.dict("sys.modules", _oai_operator_modules()),
+            patch.object(
+                ma, "get_moe_a2a_backend", return_value=_no_a2a_backend()
+            ),
+            patch.object(ma, "is_npu_arch35", return_value=True),
+        ):
+            core = ma.AscendRunnerCore(config)
+            output, scale = core.activation._apply_activation(hidden)
+
+        gate, up = hidden.chunk(2, dim=-1)
+        expected = (
+            gate.clamp(max=7.0)
+            * torch.sigmoid(1.702 * gate.clamp(max=7.0))
+            * (up.clamp(min=-7.0, max=7.0) + 1.0)
+        )
+        self.assertIsInstance(core.activation, ma.NPUSwigluOAI)
+        self.assertIsNone(scale)
+        self.assertTrue(torch.equal(output, expected))
+
+    def test_unquantized_minimax_keeps_grouped_deepep_oai(self):
+        kernel = ma.NPUUnquantMoEMethod()
+        config = _minimax_runner_config(kernel)
+        hidden = torch.linspace(-12.0, 10.0, 64).reshape(1, 64)
+        with (
+            patch.dict("sys.modules", _oai_operator_modules()),
+            patch.object(
+                ma, "get_moe_a2a_backend", return_value=_no_a2a_backend()
+            ),
+            patch.object(ma, "is_npu_arch35", return_value=True),
+        ):
+            core = ma.AscendRunnerCore(config)
+            output, scale = core.activation._apply_activation(
+                hidden, torch.tensor([1]), 0
+            )
+
+        gate, up = hidden.chunk(2, dim=-1)
+        expected = (
+            gate.clamp(max=7.0)
+            * torch.sigmoid(1.702 * gate.clamp(max=7.0))
+            * (up.clamp(min=-7.0, max=7.0) + 1.0)
+        )
+        self.assertIsInstance(core.activation, ma.NPUSwigluDeepEPKernel)
+        self.assertFalse(core.activation.need_quant)
+        self.assertIsNone(scale)
+        self.assertTrue(torch.equal(output, expected))
+
+    def test_interleaved_oai_keeps_original_operator(self):
+        config = _minimax_runner_config(_UnfusedW4A4Kernel(), interleaved=True)
+        hidden = torch.tensor([[2.0, -1.0, -3.0, 4.0]])
+        with patch.dict("sys.modules", _oai_operator_modules()):
+            activation = ma.NPUSwigluOAI(moe_runner_config=config)
+            output, scale = activation._apply_activation(hidden)
+
+        gate, up = hidden[..., 0::2], hidden[..., 1::2]
+        expected = gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
+        self.assertIsNone(scale)
+        self.assertTrue(torch.equal(output, expected))
 
 
 class TestReshapeReceivedScale(CustomTestCase):
