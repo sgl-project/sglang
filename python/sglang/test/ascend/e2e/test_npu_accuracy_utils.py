@@ -49,6 +49,10 @@ MAX_SERVER_KEEP_ALIVE_TIME = 3600
 # so keep the evalscope dataset cache under /tmp.
 DEFAULT_EVALSCOPE_DATASET_DIR = "/tmp/evalscope_datasets"
 
+# Same for the modelscope hub itself: it writes download lock files under
+# MODELSCOPE_CACHE (<root>/hub/datasets) even when evalscope's dataset_dir moves.
+DEFAULT_MODELSCOPE_CACHE = "/tmp/modelscope"
+
 ACCURACY_TOLERANCE = 0.99
 
 # Dataset total question counts and allowed fluctuation (in questions)
@@ -250,6 +254,11 @@ def run_evalscope(
 
     logger.info(f"Command: {cmd}")
 
+    env = os.environ.copy()
+    # evalscope's dataset_dir only covers its own cache; the modelscope hub still
+    # writes download lock files under /root/.cache, which is read-only here.
+    env["MODELSCOPE_CACHE"] = DEFAULT_MODELSCOPE_CACHE
+
     process = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -258,6 +267,7 @@ def run_evalscope(
         bufsize=1,
         shell=True,
         start_new_session=True,
+        env=env,
     )
 
     logger.info(
