@@ -5,7 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.numerics import cuda_rsqrtf
+from sglang.kernels.numerics import cuda_rsqrtf, mul_rn_f32
 from sglang.srt.utils.custom_op import register_custom_op
 
 
@@ -115,7 +115,8 @@ def _rmsnorm_modulate_finish_kernel(
         base = batch * (3 * WIDTH) + column
         scale = tl.load(Modulation + base, valid, other=0).to(tl.float32)
         shift = tl.load(Modulation + base + WIDTH, valid, other=0).to(tl.float32)
-        normalized = normalized * (1.0 + scale) + shift
+        # Match eager's FP32 rounding before shift even when ptxas contracts FMA.
+        normalized = mul_rn_f32(normalized, 1.0 + scale) + shift
         gate = tl.load(Modulation + base + 2 * WIDTH, valid, other=0)
         tl.store(Gate + batch * WIDTH + column, gate, valid & (row % TOKENS == 0))
     elif WEIGHTED:

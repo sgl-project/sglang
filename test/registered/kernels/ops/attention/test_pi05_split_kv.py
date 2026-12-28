@@ -18,6 +18,7 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-l
     "batch,queries,prefix,kv_heads,width,dtype,mask_kind,num_splits",
     [
         (1, 50, 968, 1, 256, torch.bfloat16, "none", None),
+        (8, 50, 563, 1, 256, torch.bfloat16, "none", None),
         (2, 50, 800, 4, 256, torch.float16, "padding", None),
         (1, 7, 0, 1, 64, torch.bfloat16, "all", None),
         (1, 64, 968, 1, 128, torch.bfloat16, "padding", None),

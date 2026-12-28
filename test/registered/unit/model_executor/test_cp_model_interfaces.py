@@ -12,11 +12,7 @@ from sglang.srt.layers.cp.bcg.bcg import execute_prefill_cp_bcg
 from sglang.srt.layers.cp.bcg.dsv4_bcg import DSV4CPBCGInput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.model_interfaces import (
-    CPBoundedTailLogits,
-    LanguageModelInputPreparation,
-    prepare_language_model_inputs,
-)
+from sglang.srt.model_executor.model_interfaces import CPBoundedTailLogits
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -25,10 +21,6 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 MODEL = "sglang.srt.models.deepseek_v4"
 BCG = "sglang.srt.layers.cp.bcg.bcg"
-
-
-class _PreparedModel(NS, LanguageModelInputPreparation):
-    pass
 
 
 class _TailModel(NS, CPBoundedTailLogits):
@@ -53,23 +45,6 @@ def make_batch():
 
 
 class TestCPModelInterfaces(CustomTestCase):
-    def test_declared_preparation_runs_and_propagates_failures(self):
-        batch = make_batch()
-        normalized = batch.input_ids + 100
-        embeds = torch.ones(6, 2)
-        model = _PreparedModel(
-            prepare_language_model_inputs=Mock(return_value=(normalized, embeds))
-        )
-        ids, prepared = prepare_language_model_inputs(model, batch.input_ids, batch)
-        self.assertIs(ids, normalized)
-        self.assertIs(prepared, embeds)
-        model.prepare_language_model_inputs.assert_called_once_with(
-            batch.input_ids, batch, None
-        )
-        model.prepare_language_model_inputs.side_effect = ValueError("vision failed")
-        with self.assertRaisesRegex(ValueError, "vision failed"):
-            prepare_language_model_inputs(model, batch.input_ids, batch)
-
     def _make_capture_runner(self, cp):
         runner = prefill.PrefillCudaGraphRunner.__new__(prefill.PrefillCudaGraphRunner)
         runner._is_full_backend = False

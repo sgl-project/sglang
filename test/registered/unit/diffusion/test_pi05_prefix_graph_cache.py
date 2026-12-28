@@ -145,10 +145,11 @@ def test_denoise_syncs_prefix_once_per_observation(monkeypatch):
     runner = VLADenoiseGraphRunner(max_entries=1)
     signature = VLADenoiseGraphSignature(1, 3, False, 3, 4, "float32", "test")
     original_copy = graphs._copy_prefix_context_
-    copies = []
+    copies = 0
 
     def copy(dst, src):
-        copies.append(getattr(src, "revision", 0))
+        nonlocal copies
+        copies += 1
         return original_copy(dst, src)
 
     monkeypatch.setattr(graphs, "_copy_prefix_context_", copy)
@@ -169,7 +170,7 @@ def test_denoise_syncs_prefix_once_per_observation(monkeypatch):
                     torch.testing.assert_close(
                         actual, step(context, x, t), rtol=0, atol=0
                     )
-                assert len(copies) == index
+                assert copies == index
     finally:
         runner.clear()
         prefix_model.runner.clear()

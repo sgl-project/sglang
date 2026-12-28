@@ -38,7 +38,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.platforms import (
@@ -46,7 +46,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.vla.pi05_ragged import VLARaggedPrefixCache
+from sglang.multimodal_gen.runtime.vla.pi05.ragged import VLARaggedPrefixCache
 from sglang.multimodal_gen.runtime.vla.prefix_cache import VLADensePrefixCache
 from sglang.srt.layers.activation import GeluAndMul
 from sglang.srt.layers.rotary_embedding import (
@@ -365,6 +365,7 @@ class PiGemmaAttention(nn.Module):
             self.k_proj = None
             self.v_proj = None
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
+        self.use_split_kv = False
         self._use_native_masked_gqa = (
             getattr(config, "use_adarms", False) and current_platform.is_cuda()
         )
@@ -486,7 +487,7 @@ class PiGemmaAttention(nn.Module):
 
         if past_key_values is not None:
             if (
-                getattr(self, "use_split_kv", False)
+                self.use_split_kv
                 and self.sp_attn is None
                 and past_key_values.read_only
                 and query_states.device.type == "cuda"

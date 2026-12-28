@@ -37,12 +37,12 @@ from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
 )
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.runtime.models.vlas.pi05_core import (
     Pi05CoreModel,
     Pi05DenoiseCondition,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import set_mixed_precision_policy
 from sglang.multimodal_gen.runtime.vla.cuda_graph import (
@@ -60,11 +60,16 @@ from sglang.multimodal_gen.runtime.vla.parallel import (
     broadcast_tensor_from_rank,
     get_vla_split_group,
 )
-from sglang.multimodal_gen.runtime.vla.pi05_ragged import (
+from sglang.multimodal_gen.runtime.vla.pi05.prompt_bucketing import (
+    bucket_prompt_tokens,
+    effective_token_length,
+    select_prompt_token_bucket,
+)
+from sglang.multimodal_gen.runtime.vla.pi05.ragged import (
     VLARaggedDenoiseRunner,
     ragged_attention_available,
 )
-from sglang.multimodal_gen.runtime.vla.pi05_rtc import (
+from sglang.multimodal_gen.runtime.vla.pi05.rtc import (
     Pi05RTCGuidance,
     rtc_guidance_weight,
     rtc_guided_velocity,
@@ -73,11 +78,6 @@ from sglang.multimodal_gen.runtime.vla.prefix_cache import (
     PrefixContext,
     VLADensePrefixCache,
     VLAPrefixCacheManager,
-)
-from sglang.multimodal_gen.runtime.vla.prompt_bucketing import (
-    bucket_prompt_tokens,
-    effective_token_length,
-    select_prompt_token_bucket,
 )
 
 logger = init_logger(__name__)
@@ -171,7 +171,7 @@ class Pi05PolicyModel(nn.Module):
             )
         self._fp8_projection_names = []
         if quantization_config is not None:
-            from sglang.multimodal_gen.runtime.vla.pi05_quantization import (
+            from sglang.multimodal_gen.runtime.vla.pi05.quantization import (
                 replace_projections,
                 validate_quantization_config,
             )
@@ -191,6 +191,7 @@ class Pi05PolicyModel(nn.Module):
                 self.core_model, components, quantized=True
             )
         self.core_model.eval()
+        self._init_graph_runners()
         if device.type == "cuda":
             if self._use_componentwise_empty_init():
                 self._componentwise_empty_init()
@@ -207,7 +208,7 @@ class Pi05PolicyModel(nn.Module):
             self.core_model.to(device)
             self._set_prefix_output_device()
         if self._fp8_projection_names:
-            from sglang.multimodal_gen.runtime.vla.pi05_quantization import (
+            from sglang.multimodal_gen.runtime.vla.pi05.quantization import (
                 finalize_fp8_weights,
             )
 
@@ -221,6 +222,9 @@ class Pi05PolicyModel(nn.Module):
         if self.runtime_role != "all":
             logger.info("Pi05 split runtime role on rank: %s", self.runtime_role)
         self.action_expert = Pi05ActionExpert(config, self.core_model)
+
+    def _init_graph_runners(self) -> None:
+        config = self.config
         evict_graphs_on_miss = self._prompt_token_bucketing_enabled()
         self.prefix_graph_runner = VLAPrefixGraphRunner(
             enabled=self._prefix_cuda_graph_enabled(),
@@ -245,15 +249,13 @@ class Pi05PolicyModel(nn.Module):
         )
         self._action_loop_schedule_key = None
         self._action_loop_schedule = None
-
         self._ragged_runner: VLARaggedDenoiseRunner | None = None
 
     def clear_inference_caches(self) -> None:
         """Invalidate captured addresses and timestep conditioning before refit."""
-        for name in ("prefix_graph_runner", "graph_runner", "loop_graph_runner"):
-            runner = getattr(self, name, None)
-            if runner is not None:
-                runner.clear()
+        self.prefix_graph_runner.clear()
+        self.graph_runner.clear()
+        self.loop_graph_runner.clear()
         self._action_loop_schedule_key = None
         self._action_loop_schedule = None
         self._ragged_runner = None
@@ -327,7 +329,7 @@ class Pi05PolicyModel(nn.Module):
                 f"Pi0.5 online {label} requires single-GPU resident BF16 inference "
                 f"on sm{min_capability[0]}{min_capability[1]}+"
             )
-        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+        from sglang.multimodal_gen.runtime.vla.pi05.int8 import (
             quantize_projections_fp8,
             quantize_projections_int8,
         )

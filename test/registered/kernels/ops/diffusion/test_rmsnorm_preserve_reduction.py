@@ -85,6 +85,7 @@ def modulate_reference(x, affine, adaptive):
     "shape,dtype,affine_dtype,adaptive",
     [
         ((1, 50, 1024), torch.bfloat16, torch.bfloat16, True),
+        ((8, 50, 1024), torch.bfloat16, torch.bfloat16, True),
         ((1, 819, 2048), torch.bfloat16, torch.bfloat16, False),
         ((2, 7, 1024), torch.float16, torch.float32, True),
         ((2, 7, 1024), torch.float16, torch.float32, False),
@@ -101,6 +102,11 @@ def test_pointwise_fusion_preserves_torch_rounding(
     x[:, 0] *= 1e-4
     affine_shape = (shape[0], shape[2] * 3) if adaptive else (shape[2],)
     affine = torch.randn(affine_shape, device=device, dtype=affine_dtype)
+    if adaptive and dtype == torch.bfloat16:
+        # Cancellation makes the FP32 rounding difference visible after the BF16 cast.
+        x[0, 1] = 1
+        affine[0, 0] = 1 / 128
+        affine[0, shape[-1]] = -(1 + 1 / 128)
     with torch.cuda.device(0), torch.inference_mode():
         expected, expected_gate = modulate_reference(x, affine, adaptive)
         actual, gate = rmsnorm_modulate_preserve_reduction(
