@@ -85,6 +85,39 @@ def _fill(pool, slots):
 
 
 class TestFP4KVScales(CustomTestCase):
+    def test_mla_fp4_sharded_write_keeps_scales_with_payload(self):
+        """Only owned rows and their scales may change on a sharded MLA write."""
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPoolFP4
+        from sglang.srt.runtime_context import get_parallel
+
+        pool = MLATokenToKVPoolFP4(
+            size=8,
+            page_size=1,
+            dtype=torch.float4_e2m1fn_x2,
+            kv_lora_rank=16,
+            qk_rope_head_dim=16,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        loc = torch.tensor([0, 4, 5, 6, 7])
+        values = torch.tensor([6, 12, 24, 48, 96], dtype=torch.bfloat16)
+        nope = values[:, None, None].expand(-1, 1, 16).contiguous()
+        rope = -2 * nope
+        with (
+            get_parallel().override(attn_dcp_size=2, attn_dcp_rank=1),
+            torch.compiler.set_stance("force_eager"),
+        ):
+            pool.set_mla_kv_buffer(SimpleNamespace(layer_id=0), loc, nope, rope)
+            rows = pool.get_key_buffer(0)
+
+        # Rank 1 owns ids 5 and 7, which map to local rows 2 and 3.
+        expected = torch.zeros_like(rows)
+        expected[2:4] = torch.cat((nope[2::2], rope[2::2]), dim=-1)
+        torch.testing.assert_close(rows, expected, rtol=0, atol=0)
+        scales = pool.kv_scale_buffer[0]
+        self.assertEqual(torch.count_nonzero(scales).item(), scales[2:4].numel())
+
     def test_pd_registers_block_scales_in_k_then_v_layer_order(self):
         pool = _pool()
         kv_args = KVArgs()

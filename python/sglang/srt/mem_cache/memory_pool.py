@@ -6434,9 +6434,7 @@ class MLATokenToKVPoolFP4(MLATokenToKVPool):
         layer_id_override: Optional[int] = None,
     ):
         loc, _, _ = unwrap_write_loc(loc_info)
-        maybe_detect_oob(
-            loc, 0, self.size + self.page_size, "set_mla_kv_buffer (MLA-FP4)"
-        )
+        self.detect_mla_write_oob(loc, "set_mla_kv_buffer (MLA-FP4)")
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
@@ -6476,7 +6474,13 @@ class MLATokenToKVPoolFP4(MLATokenToKVPool):
                 cache_k_nope_fp4,
                 cache_k_rope_fp4,
             )
-            set_mla_kv_scale_buffer_triton(
+            # A widened DCP id must select the same owner and local row for both.
+            scatter_scales = (
+                self._scatter_mla_rows
+                if self._write_loc_dcp_span > 1
+                else set_mla_kv_scale_buffer_triton
+            )
+            scatter_scales(
                 self.kv_scale_buffer[layer_id - self.start_layer],
                 loc,
                 cache_k_nope_fp4_sf,
