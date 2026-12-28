@@ -9,7 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
+from sglang.kernels.ops.communication.dspark_sharded_accept import (
     _ACCEPT_STEP,
     _BONUS_STEP,
     _block_weights,

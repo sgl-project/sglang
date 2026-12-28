@@ -148,8 +148,18 @@ class MiniMaxH3ImageVAE(MiniMaxH3VideoVAE):
                 if parallel_decode:
                     owners = tile_owners(len(tiles), tile_world_size)
                     tile_indices = self._local_tile_indices(owners, tile_rank)
-                # Stack up to 128 samples of tiles per decoder forward.
+                # The 4K image decoder fits in one pass on SM103. Keep the
+                # smaller batches for memory mode and distributed decode.
                 chunk_size = max(1, 128 // tiles[0].shape[0])
+                if (
+                    tile_world_size == 1
+                    and self.decoder_tile_batch == 64
+                    and len(tile_indices) == 441
+                    and tiles[0].shape == (1, 24, 1, 16, 16)
+                    and current_platform.is_cuda()
+                    and torch.cuda.get_device_capability(tiles[0].device) == (10, 3)
+                ):
+                    chunk_size = len(tile_indices)
                 outputs = super()._run_tile_tasks(
                     tiles, tile_indices, forward_fn, cls_agg, tile_batch=chunk_size
                 )
