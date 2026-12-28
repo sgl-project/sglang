@@ -1,7 +1,9 @@
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <cuda_fp8.h>
 
 #include <cmath>
+#include <cstdint>
 #include <flashinfer/vec_dtypes.cuh>
 
 #include "utils.h"
@@ -130,6 +132,13 @@ void sgl_per_token_group_quant_8bit(
   CHECK_EQ(input.numel() % group_size, 0);
   CHECK_EQ(output_s.dim(), 2);
 
+  if (num_groups == 0) {
+    return;
+  }
+  TORCH_CHECK(
+      reinterpret_cast<std::uintptr_t>(input.data_ptr()) % 16 == 0,
+      "input must be 16-byte aligned for vectorized 8-bit group quantization");
+
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   constexpr int THREADS_PER_GROUP = 16;
@@ -212,6 +221,7 @@ void sgl_per_token_group_quant_8bit(
     }
     return false;
   });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 
 #undef LAUNCH_KERNEL
 }
