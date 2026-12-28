@@ -73,6 +73,7 @@ class ReasoningToggleConfig:
     default_effort: Optional[str] = None
     # Whether the template also applies default_effort to an explicit None.
     default_effort_covers_null: bool = False
+    supports_low_effort: bool = True
 
     @property
     def always_on(self) -> bool:
@@ -101,6 +102,27 @@ def _parse_template(template: str) -> Optional[jinja2.nodes.Template]:
     except Exception:
         # Malformed or pathologically nested templates must not abort startup.
         return None
+
+
+def _hunyuan_supports_low_effort(template: str) -> bool:
+    # Preserve Hy3 behavior unless the template explicitly restricts effort.
+    tree = _parse_template(template)
+    if tree is None:
+        return True
+    for test in tree.find_all(jinja2.nodes.Compare):
+        if (
+            isinstance(test.expr, jinja2.nodes.Name)
+            and test.expr.name == "reasoning_effort"
+            and len(test.ops) == 1
+            and test.ops[0].op == "notin"
+            and isinstance(test.ops[0].expr, jinja2.nodes.List)
+        ):
+            items = test.ops[0].expr.items
+            if all(isinstance(item, jinja2.nodes.Const) for item in items):
+                allowed = [item.value for item in items]
+                if "high" in allowed and "no_think" in allowed:
+                    return "low" in allowed
+    return True
 
 
 def _unset_guard_covers_none(test: jinja2.nodes.Node, param: str) -> Optional[bool]:
@@ -337,7 +359,7 @@ REASONING_MODE_RULES = (
         ),
         predicate=lambda ctx: (
             ctx.has_pattern(
-                r"set\s+enable_thinking\s*=\s*enable_thinking\s+if\s+enable_thinking\s+is\s+defined\s+else\s+(?:true|True)"
+                r"set\s+enable_thinking\s*=\s*enable_thinking\s+if\s+enable_thinking\s+is\s+defined\s+else\s+(?:true|True|['\"]hybrid['\"])"
             )
             or ctx.has_pattern(
                 r"enable_thinking\s+is\s+defined\s+and\s+(?:enable_thinking\s+is\s+false|not\s+enable_thinking)"
@@ -518,8 +540,8 @@ def _is_hunyuan(ctx):
         (tc and sep)
         or (
             tc
-            and ctx.reasoning_config
-            == ReasoningToggleConfig(special_case="hunyuan_effort")
+            and ctx.reasoning_config is not None
+            and ctx.reasoning_config.special_case == "hunyuan_effort"
             and ctx.has_vocab_pattern(r"^<arg_key(?::[^>]+)?>$")
             and ctx.has_vocab_pattern(r"^<arg_value(?::[^>]+)?>$")
         )
@@ -596,6 +618,10 @@ def _is_step3(ctx):
     return ctx.has_text("<steptml:invoke") or (
         ctx.has_text("<｜tool_calls_begin｜>") and ctx.has_text("<｜tool_sep｜>")
     )
+
+
+def _is_zyphra_xml(ctx):
+    return ctx.has_text("<zyphra_tool_call>") and ctx.has_text("<function=")
 
 
 def _is_qwen3_coder(ctx):
@@ -740,6 +766,7 @@ TOOL_CALL_PARSER_RULES = (
         value="granite_toolcall_parser",
         predicate=lambda ctx: _is_granite_thinking_parser(ctx) and _is_qwen3_coder(ctx),
     ),
+    DetectionRule(name="zyphra_xml", value="zyphra_xml", predicate=_is_zyphra_xml),
     DetectionRule(name="qwen3_coder", value="qwen3_coder", predicate=_is_qwen3_coder),
     DetectionRule(name="qwen", value="qwen", predicate=_is_qwen3),
     DetectionRule(name="deepseek_v3", value="deepseekv3", predicate=_is_deepseek_v3),
@@ -814,7 +841,11 @@ def detect_reasoning_pattern(
     for rule in REASONING_MODE_RULES:
         if rule.predicate(ctx):
             config = rule.value
-            if config.special_case == "mistral":
+            if config.special_case == "hunyuan_effort":
+                config = replace(
+                    config, supports_low_effort=_hunyuan_supports_low_effort(template)
+                )
+            elif config.special_case == "mistral":
                 omission = _template_omission_default(template, "reasoning_effort")
                 if omission is not None:
                     config = replace(

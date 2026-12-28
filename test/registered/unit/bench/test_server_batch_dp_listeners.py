@@ -226,7 +226,6 @@ class TestDpListenerSplit(CustomTestCase):
         """run_benchmark_internal against `base`; prompt g's tokens are g + 1."""
         # A retried test method runs again without setUp.
         self.recorders = []
-        self.dataset_args = []
         prompts = [
             SimpleNamespace(prompt=[g + 1] * INPUT_LEN) for g in range(BATCH_SIZE)
         ]
@@ -246,11 +245,7 @@ class TestDpListenerSplit(CustomTestCase):
                 lambda *args: BenchEndpoint(base_url=base.url),
             ),
             patch.object(server_batch, "get_tokenizer", lambda path: SimpleNamespace()),
-            patch.object(
-                server_batch,
-                "get_dataset",
-                lambda args, *a, **k: self.dataset_args.append(args) or prompts,
-            ),
+            patch.object(server_batch, "_load_dataset_rows", lambda *a, **k: prompts),
             patch.object(server_batch, "BatchStreamRecorder", self._make_recorder),
         ):
             results, _ = server_batch.run_benchmark_internal(
@@ -282,19 +277,7 @@ class TestDpListenerSplit(CustomTestCase):
         proxy_env = {"http_proxy": "http://127.0.0.1:9", "no_proxy": "localhost"}
         proxy_env.update({k.upper(): v for k, v in proxy_env.items()})
 
-        snapshots = []
-        original_metrics = server_batch.get_cache_tokens_from_metrics
-
-        def metrics_snapshot(url):
-            snapshots.append(original_metrics(url))
-            return snapshots[-1]
-
-        with (
-            patch.object(
-                server_batch, "get_cache_tokens_from_metrics", metrics_snapshot
-            ),
-            patch.dict(os.environ, proxy_env),
-        ):
+        with patch.dict(os.environ, proxy_env):
             (result,) = self._run(rank0, cache_hit_rate=0.5)
 
         # Prompt i goes to listener i % 2, its cache prefix warmed there first.
@@ -315,10 +298,8 @@ class TestDpListenerSplit(CustomTestCase):
         self.assertAlmostEqual(
             result.input_throughput, BATCH_SIZE * INPUT_LEN / result.last_ttft
         )
-        # The before/after /metrics delta brackets exactly the batch, and a
-        # wrapper of the metrics read sees just those two snapshots.
+        # The before/after /metrics delta brackets exactly the batch.
         self.assertEqual(result.cache_hit_rate, 0.5)
-        self.assertEqual(len(snapshots), 2)
 
     def test_single_listener_sends_one_request(self):
         base = self._listener(serves_metrics=True)
@@ -335,12 +316,21 @@ class TestDpListenerSplit(CustomTestCase):
         self.assertEqual(result.cache_hit_rate, 0.5)
 
     def test_dataset_uses_the_parsed_seed(self):
-        base = self._listener(serves_metrics=True)
-        base.server_info = _server_info([])
+        made = []
 
-        self._run(base, seed=7)
+        def fake_dataset(**kwargs):
+            made.append(kwargs)
+            return SimpleNamespace(load=lambda **_: [])
 
-        self.assertEqual(self.dataset_args[-1].seed, 7)
+        bench_args = server_batch.ServerBatchArgs(
+            dataset_name="generated-shared-prefix", seed=7
+        )
+        with patch.object(server_batch, "GeneratedSharedPrefixDataset", fake_dataset):
+            server_batch._load_dataset_rows(
+                bench_args, BATCH_SIZE, INPUT_LEN, 4, tokenizer=None, model_id=None
+            )
+
+        self.assertEqual(made[-1]["seed"], 7)
 
     def test_failed_sub_batch_fails_the_batch(self):
         # Rank 0 alone would stream for about 30 s.
@@ -388,7 +378,7 @@ class TestConnectWithBaseUrl(CustomTestCase):
         with (
             patch.object(sys, "argv", argv),
             patch.object(server_batch, "get_tokenizer", lambda path: SimpleNamespace()),
-            patch.object(server_batch, "get_dataset", lambda *a, **k: prompts),
+            patch.object(server_batch, "_load_dataset_rows", lambda *a, **k: prompts),
             patch.object(
                 server_batch,
                 "save_results_as_pydantic_models",

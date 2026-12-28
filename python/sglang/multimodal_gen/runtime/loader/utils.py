@@ -8,15 +8,19 @@ import contextlib
 import glob
 import json
 import os
+import posixpath
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
 from typing import Any, Dict, Type
 
 import torch
 from huggingface_hub import (
+    constants,
     hf_hub_download,
+    model_info,
     parse_local_safetensors_file_metadata,
     parse_safetensors_file_metadata,
     snapshot_download,
@@ -26,13 +30,14 @@ from safetensors.torch import load_file as safetensors_load_file
 from torch import nn
 from torch.nn.utils import parametrize
 
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    filter_duplicate_precision_variant_safetensors,
+    is_metadata_only_component,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
     weight_snapshot,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.weights.source import (
-    filter_duplicate_precision_variant_safetensors,
-)
 from sglang.srt.environ import envs
 
 logger = init_logger(__name__)
@@ -222,6 +227,8 @@ def _fuse_tensors(
     outlives anonymous memory) and says whether an earlier run already filled
     it -- then the pieces are not even read.
     """
+    if any(t.ndim == 0 for t in tensors):
+        tensors = [t.reshape(1) if t.ndim == 0 else t for t in tensors]
     if fused_tensor_factory is None or any(t.device.type != "cpu" for t in tensors):
         return torch.cat(tensors, dim=0)
     if (
@@ -262,11 +269,37 @@ def hf_to_custom_state_dict(
         reverse_param_names_mapping (Dict[str, Tuple[str, Any, Any]]): Maps back from custom to hf
     """
     custom_param_sd = {}
-    to_merge_params = defaultdict(dict)  # type: ignore
     reverse_param_names_mapping = {}
+    for target_param_name, full_tensor, reverse_entry in iter_hf_to_custom_state_dict(
+        hf_param_sd,
+        param_names_mapping,
+        valid_target_names=valid_target_names,
+        fused_tensor_factory=fused_tensor_factory,
+        strict=strict,
+    ):
+        custom_param_sd[target_param_name] = full_tensor
+        reverse_param_names_mapping[target_param_name] = reverse_entry
+    return custom_param_sd, reverse_param_names_mapping
+
+
+def iter_hf_to_custom_state_dict(
+    hf_param_sd: dict[str, torch.Tensor] | Iterable[tuple[str, torch.Tensor]],
+    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
+    valid_target_names: set[str] | None = None,
+    fused_tensor_factory: (
+        Callable[[str, torch.Size, torch.dtype], tuple[torch.Tensor, bool] | None]
+        | None
+    ) = None,
+    *,
+    strict: bool = False,
+    streaming: bool = False,
+) -> Iterator[tuple[str, torch.Tensor, tuple[str, Any, Any]]]:
+    """Stream Hugging Face checkpoint entries, fusing split shards as each target completes."""
+    to_merge_params: dict[str, dict[int, torch.Tensor]] = defaultdict(dict)
+    seen_dtypes: dict[str, torch.dtype] = {}
     if isinstance(hf_param_sd, dict):
-        hf_param_sd = hf_param_sd.items()  # type: ignore
-    for source_param_name, full_tensor in hf_param_sd:  # type: ignore
+        hf_param_sd = hf_param_sd.items()
+    for source_param_name, full_tensor in hf_param_sd:
         target_param_name, merge_index, num_params_to_merge = param_names_mapping(
             source_param_name
         )
@@ -281,13 +314,24 @@ def hf_to_custom_state_dict(
             num_params_to_merge = None
         if target_param_name == "" or target_param_name is None:  # type: ignore[comparison-overlap]
             continue
-        reverse_param_names_mapping[target_param_name] = (
+        # Streaming assigns each target immediately. A second write could
+        # overwrite an already quantized weight without updating its scales.
+        known_target = (
+            valid_target_names is None or target_param_name in valid_target_names
+        )
+        if streaming and not strict and not known_target and merge_index is not None:
+            # Extra adapter slices have no destination and may never complete.
+            continue
+        reject_duplicates = strict or (streaming and known_target)
+        if reject_duplicates and target_param_name in seen_dtypes:
+            raise ValueError(f"Duplicate checkpoint mapping for {target_param_name!r}")
+        reverse_entry = (
             source_param_name,
             merge_index,
             num_params_to_merge,
         )
         if merge_index is not None:
-            if strict and merge_index in to_merge_params[target_param_name]:
+            if reject_duplicates and merge_index in to_merge_params[target_param_name]:
                 raise ValueError(
                     f"Duplicate checkpoint slice for {target_param_name!r}"
                 )
@@ -298,23 +342,22 @@ def hf_to_custom_state_dict(
                     to_merge_params[target_param_name][i]
                     for i in range(num_params_to_merge)
                 ]
+                del to_merge_params[target_param_name]
                 full_tensor = _fuse_tensors(
                     target_param_name, sorted_tensors, fused_tensor_factory
                 )
-                del to_merge_params[target_param_name]
+                del sorted_tensors
             else:
                 continue
-        existing_tensor = custom_param_sd.get(target_param_name)
-        if strict and existing_tensor is not None:
-            raise ValueError(f"Duplicate checkpoint mapping for {target_param_name!r}")
-        if existing_tensor is not None and existing_tensor.dtype != full_tensor.dtype:
-            existing_is_quantized = existing_tensor.dtype in _QUANTIZED_DTYPES
+        existing_dtype = seen_dtypes.get(target_param_name)
+        if existing_dtype is not None and existing_dtype != full_tensor.dtype:
+            existing_is_quantized = existing_dtype in _QUANTIZED_DTYPES
             current_is_quantized = full_tensor.dtype in _QUANTIZED_DTYPES
             if existing_is_quantized and not current_is_quantized:
                 logger.debug(
                     "Keeping quantized duplicate for %s: existing=%s new=%s",
                     target_param_name,
-                    existing_tensor.dtype,
+                    existing_dtype,
                     full_tensor.dtype,
                 )
                 continue
@@ -322,13 +365,15 @@ def hf_to_custom_state_dict(
                 logger.debug(
                     "Replacing non-quantized duplicate for %s: existing=%s new=%s",
                     target_param_name,
-                    existing_tensor.dtype,
+                    existing_dtype,
                     full_tensor.dtype,
                 )
-        custom_param_sd[target_param_name] = full_tensor
-    if strict and to_merge_params:
+        seen_dtypes[target_param_name] = full_tensor.dtype
+        yield target_param_name, full_tensor, reverse_entry
+    # Unmatched streaming slices were filtered above. Never synthesize a
+    # missing parameter in place of a partially supplied model weight.
+    if (strict or streaming) and to_merge_params:
         raise ValueError(f"Incomplete checkpoint slices for {sorted(to_merge_params)}")
-    return custom_param_sd, reverse_param_names_mapping
 
 
 class skip_init_modules:
@@ -421,15 +466,52 @@ _DIT_SUBFOLDER = "transformer"
 _DIT_SINGLE_FILE = "diffusion_pytorch_model.safetensors"
 _FLOAT_DTYPE_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
 _FLOAT_DTYPES = frozenset(_FLOAT_DTYPE_BYTES)
+# FP8 tensors are stored 1 byte per element in safetensors and remain 1 byte
+# per element on FP8-capable accelerators (unlike packed int4/fp4/uint8 formats
+# whose unpacked device footprint cannot be inferred from headers alone).
+_FP8_DTYPE_BYTES = {"F8_E4M3": 1, "F8_E5M2": 1}
+_FP8_DTYPES = frozenset(_FP8_DTYPE_BYTES)
+_SIZED_DTYPE_BYTES = {**_FLOAT_DTYPE_BYTES, **_FP8_DTYPE_BYTES}
+_SIZED_DTYPES = frozenset(_SIZED_DTYPE_BYTES)
+
+
+class ComponentWeightSize(tuple):
+    """(num_params, stored_bytes) tuple with exact FP8 parameter count.
+
+    Subclasses tuple so callers and mocks expecting plain 2-tuples remain
+    compatible while memory planners can keep native 1-byte FP8 weights at 1
+    byte instead of scaling them by the module's float compute dtype.
+    """
+
+    def __new__(
+        cls,
+        num_params: int,
+        stored_bytes: int,
+        fp8_params: int = 0,
+    ) -> "ComponentWeightSize":
+        obj = super().__new__(cls, (num_params, stored_bytes))
+        obj.fp8_params = fp8_params
+        return obj
+
+
 # BatchNorm's int64 step counter (the FLUX.2 VAE has one) is not a weight;
 # counting its dtype would make the checkpoint look quantized and unsized.
 _NON_WEIGHT_BUFFER_SUFFIXES = (".num_batches_tracked",)
 _UNSIZED_WEIGHT_SUFFIXES = (".bin", ".pt", ".pth", ".ckpt", ".gguf")
+VAE_COMPONENT_TYPES = ("vae", "audio_vae", "video_vae")
 
 
 def _index_shard_names(index_path: str) -> list[str]:
     with open(index_path) as f:
         return sorted(set(json.load(f)["weight_map"].values()))
+
+
+def _header_parameter_counts(metadata) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for name, info in metadata.tensors.items():
+        if not name.endswith(_NON_WEIGHT_BUFFER_SUFFIXES):
+            counts[info.dtype] += info.parameter_count
+    return counts
 
 
 def _local_dit_parameter_counts(folder: str) -> Counter[str] | None:
@@ -445,10 +527,9 @@ def _local_dit_parameter_counts(folder: str) -> Counter[str] | None:
         return None
     counts: Counter[str] = Counter()
     for shard in shards:
-        tensors = parse_local_safetensors_file_metadata(shard).tensors
-        for name, info in tensors.items():
-            if not name.endswith(_NON_WEIGHT_BUFFER_SUFFIXES):
-                counts[info.dtype] += info.parameter_count
+        counts.update(
+            _header_parameter_counts(parse_local_safetensors_file_metadata(shard))
+        )
     return counts
 
 
@@ -474,7 +555,6 @@ def _hub_dit_parameter_counts(
         return Counter(shard_counts(shards[0]))
 
     # Overlap independent Hub range requests, not the checkpoint downloads.
-    from concurrent.futures import ThreadPoolExecutor
 
     counts: Counter[str] = Counter()
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -525,68 +605,160 @@ def dit_parameter_count(
     return sum(counts.values())
 
 
-def checkpoint_component_sizes(
-    model_path: str, *, subfolder: str | None, revision: str | None
-) -> dict[str, tuple[int, int]] | None:
-    """(parameter count, stored bytes) of each model_index.json component of a
-    locally cached Diffusers checkpoint, from safetensors headers.
+def _component_shards(index, list_files, read_index, select_vae_weight_files):
+    """Select each component's serving shards; a partial snapshot is not a size estimate."""
+    shards = {}
+    for name, spec in index.items():
+        if not (
+            isinstance(spec, list)
+            and len(spec) >= 2
+            and isinstance(spec[0], str)
+            and isinstance(spec[1], str)
+        ):
+            continue
+        files = list_files(name)
+        selected = filter_duplicate_precision_variant_safetensors(
+            sorted(f for f in files if f.endswith(".safetensors"))
+        )
+        index_name = (
+            _DEFAULT_SAFETENSORS_INDEX
+            if _DEFAULT_SAFETENSORS_INDEX in files
+            else _unique_safetensors_index(
+                f for f in files if f.endswith(".safetensors.index.json")
+            )
+        )
+        if index_name:
+            selected = read_index(f"{name}/{index_name}")
+            if not selected or not set(selected).issubset(files):
+                raise FileNotFoundError(f"Incomplete shards for {name}")
+        else:
+            # An interrupted download may contain numbered shards but no index yet.
+            families = Counter(
+                match.groups()
+                for f in selected
+                if (match := re.fullmatch(r"(.+)-\d{5}-of-(\d{5})\.safetensors", f))
+            )
+            if any(count != int(total) for (_, total), count in families.items()):
+                raise FileNotFoundError(f"Incomplete shards for {name}")
+        paths = [f"{name}/{f}" for f in selected]
+        if _normalize_component_type(name) in VAE_COMPONENT_TYPES:
+            # as the VAE loader does; its selector may pick files below the component
+            paths = select_vae_weight_files(name, paths)
+        if not paths:
+            if any(f.endswith(_UNSIZED_WEIGHT_SUFFIXES) for f in files):
+                raise ValueError(f"Cannot size non-safetensors weights for {name}")
+            if not is_metadata_only_component(name):
+                raise FileNotFoundError(f"No weights available for {name}")
+            continue
+        shards[name] = paths
+    return shards
 
-    Weightless components (tokenizers, schedulers) are left out. None when any
-    component cannot be sized from local float safetensors (not cached, missing
-    shards, other formats, quantized weights).
+
+def _component_sizes(shards, read_headers):
+    sizes = {}
+    for name, paths in shards.items():
+        counts = Counter()
+        for header in read_headers(paths):
+            counts.update(_header_parameter_counts(header))
+        if not counts or not counts.keys() <= _SIZED_DTYPES:
+            return None
+        num_params = sum(counts.values())
+        stored_bytes = sum(n * _SIZED_DTYPE_BYTES[dtype] for dtype, n in counts.items())
+        fp8_params = sum(n for dtype, n in counts.items() if dtype in _FP8_DTYPES)
+        sizes[name] = (
+            ComponentWeightSize(num_params, stored_bytes, fp8_params)
+            if fp8_params
+            else (num_params, stored_bytes)
+        )
+    return sizes or None
+
+
+def _cached_component_sizes(root, select_vae_weight_files):
+    with open(os.path.join(root, "model_index.json")) as f:
+        shards = _component_shards(
+            json.load(f),
+            lambda name: os.listdir(os.path.join(root, name)),
+            lambda path: _index_shard_names(os.path.join(root, path)),
+            select_vae_weight_files,
+        )
+    return _component_sizes(
+        shards,
+        lambda paths: (
+            parse_local_safetensors_file_metadata(os.path.join(root, p)) for p in paths
+        ),
+    )
+
+
+def _hub_component_sizes(repo_id, subfolder, revision, select_vae_weight_files):
+    # Pin the listing, indexes and header range requests to the same commit;
+    # model_info waits forever by default, unlike the downloads and header reads.
+    info = model_info(repo_id, revision=revision, timeout=constants.HF_HUB_ETAG_TIMEOUT)
+    prefix = f"{subfolder}/" if subfolder else ""
+    files = defaultdict(set)
+    for sibling in info.siblings:
+        if sibling.rfilename.startswith(prefix):
+            folder, _, name = sibling.rfilename[len(prefix) :].rpartition("/")
+            files[folder].add(name)
+    if not info.sha or "model_index.json" not in files[""]:
+        return None
+
+    def local_json(path):
+        return hf_hub_download(repo_id, f"{prefix}{path}", revision=info.sha)
+
+    def header(path):
+        return parse_safetensors_file_metadata(
+            repo_id=repo_id, filename=f"{prefix}{path}", revision=info.sha
+        )
+
+    with open(local_json("model_index.json")) as f:
+        shards = _component_shards(
+            json.load(f),
+            files.__getitem__,
+            lambda path: _index_shard_names(local_json(path)),
+            select_vae_weight_files,
+        )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return _component_sizes(shards, lambda paths: pool.map(header, paths))
+
+
+def checkpoint_component_sizes(
+    model_path: str,
+    *,
+    subfolder: str | None,
+    revision: str | None,
+    select_vae_weight_files: Callable[[str, list[str]], list[str]] = (
+        lambda component, paths: paths
+    ),
+) -> dict[str, tuple[int, int]] | None:
+    """Count parameters and stored bytes per component without loading weights.
+
+    ``select_vae_weight_files(component, paths)`` is the VAE loader's file
+    selection, on paths relative to the partition root.
     """
     try:
         model_path = os.path.expanduser(model_path)
         if os.path.isdir(model_path):
-            root = model_path
-        elif os.path.exists(model_path) or envs.SGLANG_USE_MODELSCOPE.get():
+            return _cached_component_sizes(
+                os.path.join(model_path, subfolder or ""), select_vae_weight_files
+            )
+        if os.path.exists(model_path) or envs.SGLANG_USE_MODELSCOPE.get():
             return None
-        else:
-            # only the deployed partition's index: a wider pattern also matches
-            # partitions never downloaded (MiniMax-H3 Ref2VA beside FL2VA), and
-            # a cached snapshot missing any matched file raises
-            index = f"{subfolder}/model_index.json" if subfolder else "model_index.json"
+        try:
+            # only this partition's index: a cached snapshot that lists other
+            # partitions (MiniMax-H3 Ref2VA beside FL2VA) but lacks them would raise
             root = snapshot_download(
                 repo_id=model_path,
                 revision=revision,
-                allow_patterns=[index],
+                allow_patterns=[posixpath.join(subfolder or "", "model_index.json")],
                 local_files_only=True,
             )
-        if subfolder:
-            root = os.path.join(root, subfolder)
-        with open(os.path.join(root, "model_index.json")) as f:
-            # a component is a [library, class] pair; other lists, such as
-            # Qwen-Image-2.1-Turbo's sample_sigmas, are pipeline settings
-            components = [
-                name
-                for name, spec in json.load(f).items()
-                if isinstance(spec, list)
-                and len(spec) >= 2
-                and isinstance(spec[0], str)
-                and isinstance(spec[1], str)
-            ]
-        sizes = {}
-        for name in components:
-            folder = os.path.join(root, name)
-            # a component folder not yet downloaded raises here
-            files = os.listdir(folder)
-            if not any(file.endswith(".safetensors") for file in files):
-                if any(file.endswith(_UNSIZED_WEIGHT_SUFFIXES) for file in files):
-                    return None
-                # a shard index without its shards is a partial download, not a
-                # weightless tokenizer or scheduler
-                if any(file.endswith(".safetensors.index.json") for file in files):
-                    return None
-                continue
-            counts = _local_dit_parameter_counts(folder)
-            if not counts or not counts.keys() <= _FLOAT_DTYPES:
-                return None
-            sizes[name] = (
-                sum(counts.values()),
-                sum(n * _FLOAT_DTYPE_BYTES[dtype] for dtype, n in counts.items()),
+            return _cached_component_sizes(
+                os.path.join(root, subfolder or ""), select_vae_weight_files
             )
-        # no sized component means the weights are elsewhere, not that there are none
-        return sizes or None
+        except (LocalEntryNotFoundError, FileNotFoundError):
+            return _hub_component_sizes(
+                model_path, subfolder, revision, select_vae_weight_files
+            )
     except Exception as exc:
         logger.debug("Could not size the checkpoint of %s: %s", model_path, exc)
         return None
@@ -601,7 +773,7 @@ def keep_checkpoint_mapped(*, weight_bytes: int, component: str) -> bool:
     stepped components loses. On a host with room, the copy is the faster
     choice -- its pages are resident, where a mapping's first use pays a fault.
     """
-    from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
         host_copies_are_redundant,
         host_copies_would_not_fit,
         host_memory_available_bytes,
@@ -627,15 +799,18 @@ def keep_checkpoint_mapped(*, weight_bytes: int, component: str) -> bool:
     return True
 
 
+def _unique_safetensors_index(paths: Iterable[str]) -> str | None:
+    candidates = filter_duplicate_precision_variant_safetensors(sorted(paths))
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _select_safetensors_index_file(model_path: str, preferred_name: str) -> str | None:
     preferred_path = os.path.join(str(model_path), preferred_name)
     if os.path.exists(preferred_path):
         return preferred_path
-
-    candidates = filter_duplicate_precision_variant_safetensors(
-        sorted(glob.glob(os.path.join(str(model_path), "*.safetensors.index.json")))
+    return _unique_safetensors_index(
+        glob.iglob(os.path.join(str(model_path), "*.safetensors.index.json"))
     )
-    return candidates[0] if len(candidates) == 1 else None
 
 
 def _list_safetensors_files(
@@ -702,7 +877,7 @@ def _load_safetensors_file(path: str) -> dict[str, torch.Tensor]:
     touches into anonymous memory (the driver pins with write intent). A
     read-only mapping copies at full speed and stays page cache.
     """
-    from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
         host_copies_are_redundant,
     )
 

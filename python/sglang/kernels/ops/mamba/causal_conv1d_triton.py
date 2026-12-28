@@ -16,6 +16,7 @@ from torch.fx.experimental.symbolic_shapes import guard_or_false
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +130,34 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         conv_state_batch_coord = idx_seq
     if USE_PAD_SLOT:  # noqa
         if conv_state_batch_coord == pad_slot_id:
-            # not processing as this is not the actual sequence
+            # not processing as this is not the actual sequence, but its output
+            # rows belong to the caller's `out` buffer and must not stay
+            # uninitialized: zero them instead.
+            for idx_token in tl.static_range(BLOCK_M):
+                if idx_token < segment_len:
+                    output_token = (sequence_start_index + token_offset + idx_token).to(
+                        tl.int64
+                    )
+                    if OUTPUT_SPLIT_SIZE:
+                        o_ptrs = (
+                            o_ptr
+                            + (idx_feats // OUTPUT_SPLIT_SIZE).to(tl.int64)
+                            * total_tokens
+                            * OUTPUT_SPLIT_SIZE
+                            + output_token * OUTPUT_SPLIT_SIZE
+                            + (idx_feats % OUTPUT_SPLIT_SIZE).to(tl.int64)
+                        )
+                    else:
+                        o_ptrs = (
+                            o_ptr
+                            + output_token * stride_o_token
+                            + idx_feats.to(tl.int64) * stride_o_dim
+                        )
+                    tl.store(
+                        o_ptrs,
+                        tl.zeros((BLOCK_N,), dtype=o_ptr.dtype.element_ty),
+                        mask=idx_feats < dim,
+                    )
             return
     conv_states_base = (
         conv_states_ptr
@@ -834,12 +862,15 @@ class CausalConv1dOp(BaseFusedOp):
         if flydsl_conv is None:
             raise NotImplementedError(f"{self._op_label()}: FlyDSL is unavailable")
         # Block-table and split-output launches are Triton-only;
-        # strided conv-state pools were not validated with FlyDSL.
+        # strided conv-state pools were not validated with FlyDSL. The FlyDSL switch
+        # depends on the whole batch's size, so batch-invariant mode keeps Triton:
+        # otherwise a request's prefill would run either kernel depending on its batchmates.
         if (
             block_table is None
             and not output_split_size
             and (conv_states is None or conv_states.is_contiguous())
             and _flydsl_beats_triton(x)
+            and not is_batch_invariant_mode_enabled()
         ):
             try:
                 return flydsl_conv(
@@ -1018,7 +1049,35 @@ def _causal_conv1d_update_kernel(
         conv_state_batch_coord = idx_seq
     if USE_PAD_SLOT:  # noqa
         if conv_state_batch_coord == pad_slot_id:
-            # not processing as this is not the actual sequence
+            # not processing as this is not the actual sequence, but its output
+            # rows belong to the caller's `out` buffer and must not stay
+            # uninitialized: zero them instead. conv_state/conv_window stay
+            # untouched for padded slots.
+            zeros = tl.zeros((BLOCK_N,), dtype=o_ptr.dtype.element_ty)
+            for idx_token in tl.static_range(seqlen):
+                o_ptrs = (
+                    o_ptr
+                    + idx_seq.to(tl.int64) * stride_o_seq
+                    + idx_token * stride_o_token
+                    + idx_feats.to(tl.int64) * stride_o_dim
+                )
+                tl.store(o_ptrs, zeros, mask=idx_feats < dim)
+            if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK:
+                if tl.program_id(1) == 0:
+                    idx_tokens = tl.arange(0, NP2_SEQLEN)
+                    retrieve_parent_token_ptrs = (
+                        retrieve_parent_token_ptr
+                        + idx_seq.to(tl.int64) * stride_retrieve_parent_token_seq
+                        + idx_tokens.to(tl.int64) * stride_retrieve_parent_token_token
+                    )
+                    tl.store(
+                        retrieve_parent_token_ptrs,
+                        tl.zeros(
+                            (NP2_SEQLEN,),
+                            dtype=retrieve_parent_token_ptr.dtype.element_ty,
+                        ),
+                        mask=idx_tokens < seqlen,
+                    )
             return
 
     if IS_SPEC_DECODING:

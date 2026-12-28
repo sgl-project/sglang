@@ -19,11 +19,6 @@ from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.disaggregation.scheduler_mixin import (
     SchedulerDisaggMixin,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
-    materialize_cuda_refs,
-    release_retained_producer_tensors,
-    spill_cuda_tensors,
-)
 from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     GetDisaggStatsReq,
@@ -44,18 +39,17 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
     UpdateWeightFromTensorCheckerReqInput,
     UpdateWeightFromTensorReqInput,
 )
-from sglang.multimodal_gen.runtime.ipc_array import (
+from sglang.multimodal_gen.runtime.ipc.array import (
     is_local_endpoint,
     spill_large_arrays_to_file_refs,
 )
+from sglang.multimodal_gen.runtime.ipc.cuda import (
+    materialize_cuda_refs,
+    release_retained_producer_tensors,
+    spill_cuda_tensors,
+)
 from sglang.multimodal_gen.runtime.managers.cpu_worker import CPUWorker
-from sglang.multimodal_gen.runtime.managers.dynamic_batch_admission import (
-    BatchAdmissionController,
-)
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
-from sglang.multimodal_gen.runtime.managers.pi05_segment_scheduler import (
-    Pi05SegmentSchedulerMixin,
-)
 from sglang.multimodal_gen.runtime.managers.progress_reporter import (
     get_progress_reporter,
     init_progress_reporter,
@@ -64,12 +58,25 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import (
     init_request_cancel,
     poll_cancellations,
 )
-from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.scheduler_components.dynamic_batch_admission import (
+    BatchAdmissionController,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.pi05_segment_scheduler import (
+    Pi05SegmentSchedulerMixin,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+    request_gc,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     init_execution_reporter,
     install_stack_dump_handler,
 )
 from sglang.multimodal_gen.runtime.observability.metrics import DiffusionMetrics
+from sglang.multimodal_gen.runtime.observability.profiler import maybe_record_function
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    DiffStage,
+    trace_slice,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     normalize_output_seeds,
@@ -90,16 +97,14 @@ from sglang.multimodal_gen.runtime.server_args import (
     configure_media_url_policy,
     set_global_server_args,
 )
-from sglang.multimodal_gen.runtime.server_warmup import (
+from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.warmup.server import (
     SchedulerWarmupMixin,
     get_first_generation_req,
     is_warmup_req,
     should_return_warmup_result,
 )
-from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.profiler import maybe_record_function
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import DiffStage, trace_slice
 
 logger = init_logger(__name__)
 
@@ -1259,7 +1264,18 @@ class Scheduler(
         output_items = self._count_first_dim(output_batch.output)
         output_path_items = self._count_first_dim(output_batch.output_file_paths)
 
-        if output_items is None and output_path_items is None:
+        # Non-output ranks neither keep tensor outputs nor save files, so an
+        # empty result is expected there; only metadata needs to be split.
+        is_empty_non_output_rank = (
+            output_batch.output is None
+            and output_batch.output_file_paths is None
+            and not self.worker.is_output_rank
+        )
+        if (
+            output_items is None
+            and output_path_items is None
+            and not is_empty_non_output_rank
+        ):
             logger.warning(
                 "Batched output has neither tensor outputs nor output_file_paths; cannot split safely."
             )

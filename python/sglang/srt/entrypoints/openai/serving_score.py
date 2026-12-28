@@ -3,7 +3,6 @@ from typing import Union
 
 import torch
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
 
 from sglang.srt.entrypoints.openai.protocol import (
     ErrorResponse,
@@ -12,6 +11,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     UsageInfo,
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+from sglang.srt.utils.json_response import ORJSONResponse
 
 logger = logging.getLogger(__name__)
 

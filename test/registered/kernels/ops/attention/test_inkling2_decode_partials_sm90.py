@@ -174,29 +174,43 @@ def test_decode_partials_matches_reference(heads_q, heads_k, qlen, window, page)
 
 @sm90
 @pytest.mark.parametrize("splits", [1, 7, 64])
-def test_mxfp8_verify_matches_reference(monkeypatch, splits):
-    """A global layer's verify (64 rows, 2 KV heads) on an MXFP8 cache dequantizes every
-    key with its own slot's scale byte for its 32 channels, K's for K and V's for V, on
-    each KV head, in wide (at 1 and 7 splits), 64-key and masked tiles alike; any split
-    count partitions them, with sequences of each kind in one batch, and no slot past a
-    sequence is read."""
+@pytest.mark.parametrize(
+    "heads_q,heads_k,qlen",
+    [
+        (12, 2, 8),  # 64 rows: wide, 64-key and masked tiles
+        (6, 1, 5),  # 32 rows: masked tiles only, the bias gathered ahead
+    ],
+)
+def test_mxfp8_verify_matches_reference(monkeypatch, splits, heads_q, heads_k, qlen):
+    """A global layer's verify on an MXFP8 cache dequantizes every key with its own
+    slot's scale byte for its 32 channels, K's for K and V's for V, on each KV head. At
+    64 rows that holds in wide (at 1 and 7 splits), 64-key and masked tiles alike, with
+    sequences of each kind in one batch; at 32 rows in the masked tiles of main's split
+    with the bias gathered a tile ahead. Any split count partitions the keys, and no
+    slot past a sequence is read."""
     from sglang.kernels.ops.attention import inkling2_decode_attention_sm90 as attn
 
     # Enough SMs for any batch, so MAX_SPLITS alone sets the split count.
     arch = types.SimpleNamespace(num_sms=1 << 16, is_sm=attn.current_arch().is_sm)
     monkeypatch.setattr(attn, "current_arch", lambda: arch)
     monkeypatch.setattr(attn, "MAX_SPLITS", splits)
-    qlen = 8
-    q, kc, vc, page_table, seqused, rel = _attention_inputs(12, 2, qlen, None, 128)
-    tile, wide_tile, _ = attn._verify_path(qlen, 6, None, True)
-    inner = seqused - qlen - EXTENT + 1
-    wide = inner // wide_tile >= 2 * splits
-    assert wide.any() or splits == 64  # 64 splits would need 16K interior keys
-    assert (~wide & (inner >= tile)).any() and (inner < tile).any()
+    q, kc, vc, page_table, seqused, rel = _attention_inputs(
+        heads_q, heads_k, qlen, None, 128
+    )
+    group = heads_q // heads_k
+    tile, wide_tile, prefetch = attn._verify_path(qlen, group, None, True)
+    if qlen * group > 32:
+        inner = seqused - qlen - EXTENT + 1
+        wide = inner // wide_tile >= 2 * splits
+        assert wide.any() or splits == 64  # 64 splits would need 16K interior keys
+        assert (~wide & (inner >= tile)).any() and (inner < tile).any()
+    else:
+        assert (tile, wide_tile, prefetch) == (0, 0, True)
     (k8, v8), (k_scale, v_scale), (k_exact, v_exact) = _mxfp8_cache(kc, vc)
     partials = attn.decode_partials(
         q, k8, v8, page_table, seqused, rel, SCALE, k_scale=k_scale, v_scale=v_scale
     )
+    assert partials[0].shape[0] == splits
     _check_partials(partials, (q, k_exact, v_exact, page_table, seqused, rel), None)
 
 

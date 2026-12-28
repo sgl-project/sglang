@@ -51,12 +51,16 @@ void cutlass_gemm_caller(
   GemmOp gemm_op;
   CUTLASS_CHECK(gemm_op.can_implement(args));
 
-  size_t workspace_size = gemm_op.get_workspace_size(args);
-  auto const workspace_options = torch::TensorOptions().dtype(torch::kUInt8).device(device);
-  auto workspace = torch::empty(workspace_size, workspace_options);
+  const auto workspace_size = gemm_op.get_workspace_size(args);
+  torch::Tensor workspace;
+  void* workspace_ptr = nullptr;
+  if (workspace_size != 0) {
+    workspace = torch::empty(workspace_size, torch::TensorOptions().dtype(torch::kUInt8).device(device));
+    workspace_ptr = workspace.data_ptr();
+  }
 
   auto stream = at::cuda::getCurrentCUDAStream(device.index());
 
-  cutlass::Status status = gemm_op.run(args, workspace.data_ptr(), stream);
+  cutlass::Status status = gemm_op.run(args, workspace_ptr, stream);
   CUTLASS_CHECK(status);
 }
