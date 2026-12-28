@@ -382,16 +382,25 @@ class _Lifecycle:
     The prefill sweep is recorded, and the pool conv runs for real on a fake kernel that marks the slots it writes.
     """
 
-    def __init__(self, model, caches, *, disagg_mode="null", pool_is_mamba2=True):
+    def __init__(
+        self,
+        model,
+        caches,
+        *,
+        disagg_mode="null",
+        pool_is_mamba2=True,
+        page_major=False,
+    ):
         self.model = model
         self.caches = caches
         self.disagg_mode = disagg_mode
         self.pool_is_mamba2 = pool_is_mamba2
+        self.page_major = page_major
         self.events = []
         self.conv_caches = []
 
     def _sweep_prefill(self, *, dims, params, use_triton_causal_conv, max_tokens):
-        self.events.append("prefill")
+        self.events.append("prefill" if use_triton_causal_conv else "prefill-wrapper")
         return 1
 
     def _conv_kernel(self, x, weight, bias, *, conv_states, cache_indices, **kwargs):
@@ -451,7 +460,9 @@ class _Lifecycle:
             ),
             patch(
                 "sglang.srt.runtime_context.get_memory",
-                return_value=SimpleNamespace(enable_page_major_kv_layout=False),
+                return_value=SimpleNamespace(
+                    enable_page_major_kv_layout=self.page_major
+                ),
             ),
             patch.object(load_model_utils, "current_platform", MagicMock()),
             patch.object(
@@ -505,6 +516,17 @@ class TestStartupPrecompile(CustomTestCase):
         self.assertEqual(
             run.events, ["warmup", "prefill"] + ["conv"] * self._num_conv_runs()
         )
+
+    def test_page_major_layout_sweeps_the_triton_conv(self):
+        # Falcon H1 serves the wrapper unless the page-major layout forces Triton.
+        for page_major, sweep in ((False, "prefill-wrapper"), (True, "prefill")):
+            with self.subTest(page_major=page_major):
+                layers = nn.ModuleList([_Layer("mamba", layer_id=0)])
+                model = _model(FalconH1ForCausalLM, layers)
+                run = _Lifecycle(
+                    model, {0: _dense_cache()}, page_major=page_major
+                ).run()
+                self.assertEqual(run.events, ["warmup", sweep])
 
     def test_rerun_warmup_does_not_sweep_again(self):
         caches = {0: _strided_cache()}
