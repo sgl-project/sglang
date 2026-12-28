@@ -2,6 +2,8 @@ from typing import Any, Optional
 
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
+
 
 class Step3p5Config(PretrainedConfig):
     model_type = "step3p5"
@@ -106,3 +108,6 @@ class Step3p5Config(PretrainedConfig):
             self.num_hidden_layers = len(layer_types)
         super().__init__(**kwargs)
         self.num_hidden_layers = real_num_hidden_layers
+
+
+register_draft_model_arch("Step3p5ForCausalLM", "Step3p5MTP")
