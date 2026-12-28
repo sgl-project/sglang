@@ -1,7 +1,6 @@
 export const config = {
   modelName: "Motubrain 2.0",
   supportedHardware: ["b200", "h200", "h100"],
-  groupHardware: false,
   runModes: () => ["python"],
   showPlaygroundLink: false,
   github: { cookbookModel: "GensPI/Motubrain2.0-Distill" },
