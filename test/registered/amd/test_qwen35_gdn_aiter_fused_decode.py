@@ -35,7 +35,7 @@ from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import qwen3_5
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
@@ -138,12 +138,14 @@ def _load_fake_aiter(keywords, predicate_keywords=None):
         return adapter._load.__wrapped__(), calls
 
 
-def _arm(conv1d, norm, conv_activation="silu"):
+def _arm(conv1d, norm, conv_activation="silu", **server_args):
     """``_arm_aiter_fused_decode`` on a module holding a GDN layer's Conv1D,
-    gated norm and Conv1D activation. Returns the module and whether it armed."""
+    gated norm and Conv1D activation, in a server launched with ``server_args``.
+    Returns the module and whether it armed."""
     layer = nn.Module()
     layer.conv1d, layer.norm, layer.activation = conv1d, norm, conv_activation
-    return layer, qwen3_5._arm_aiter_fused_decode(layer)
+    with published_topology(**server_args):
+        return layer, qwen3_5._arm_aiter_fused_decode(layer)
 
 
 def _gated_norm(gate, width=8):
@@ -421,7 +423,15 @@ class TestAiterFusedDecodeArming(CustomTestCase):
     AITER build takes gate_activation. AITER's per-call predicate cannot see
     either activation."""
 
-    def _arm_layer(self, aiter, *, enabled=True, conv_activation="silu", gate="swish"):
+    def _arm_layer(
+        self,
+        aiter,
+        *,
+        enabled=True,
+        conv_activation="silu",
+        gate="swish",
+        **server_args,
+    ):
         conv1d = types.SimpleNamespace(
             weight=torch.zeros(24, 1, 4, dtype=torch.bfloat16), bias=None
         )
@@ -431,7 +441,9 @@ class TestAiterFusedDecodeArming(CustomTestCase):
             mock.patch.object(adapter, "is_hip", return_value=True),
             mock.patch.object(adapter, "_load", return_value=loaded),
         ):
-            layer, arms = _arm(conv1d, _gated_norm(gate), conv_activation)
+            layer, arms = _arm(
+                conv1d, _gated_norm(gate), conv_activation, **server_args
+            )
         self.assertEqual(calls, [])
         return layer, arms
 
@@ -552,6 +564,17 @@ class TestAiterFusedDecodeArming(CustomTestCase):
                     self.assertNotIn(
                         "aiter_fused_decode_conv_bias", dict(layer.named_buffers())
                     )
+
+    def test_explicit_kernel_choices_do_not_arm(self):
+        """An armed layer would bypass the decode kernel that deterministic
+        inference or --linear-attn-decode-backend selects."""
+        for server_args in (
+            {"enable_deterministic_inference": True},
+            {"linear_attn_decode_backend": "triton"},
+        ):
+            with self.subTest(**server_args):
+                _, armed = self._arm_layer(_AITER_EPILOGUE, **server_args)
+                self.assertIs(armed, False)
 
     def test_aiter_without_the_flat_layout_does_not_arm(self):
         """An AITER before ROCm/aiter#6488 ships the op for Qwen3-Next's

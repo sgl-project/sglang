@@ -1423,7 +1423,8 @@ class Envs:
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
     # On gfx950, run a Qwen3.5-family GDN decode step (QKVZ/BA unpack, Conv1D
     # update, gated delta rule and gated RMSNorm) as AITER's one fused Gluon
-    # launch. Layers and calls the kernel does not cover keep the unfused chain.
+    # launch. Layers and calls the kernel does not cover keep the unfused chain,
+    # as do deterministic inference and an explicit --linear-attn-decode-backend.
     SGLANG_ENABLE_AITER_GDN_FUSED_DECODE = EnvBool(False)
     # User policy: off keeps the FLA Triton GDN chunk prefill. Set 1 when serving a GDN model
     # with 128-dim heads (Qwen3.8-Flash-Next) on gfx950 and you accept outputs and prefix-cache

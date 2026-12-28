@@ -79,6 +79,11 @@ class RadixLinearAttention(nn.Module):
         self.dt_bias = dt_bias
         self.lower_bound = lower_bound
 
+        # Set by Qwen3_5GatedDeltaNet for one call: its offer of a decode step to
+        # AITER's fused kernel, and whether the backend ran it.
+        self._gdn_aiter_fused_decode = None
+        self._gdn_aiter_fused_decode_consumed = False
+
     def refresh_conv_weights(self, weight: torch.Tensor) -> None:
         """Rebuild the cached convolution view after replacing its parameter."""
         if weight.dim() == 3 and weight.size(1) == 1:

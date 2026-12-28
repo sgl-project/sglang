@@ -145,6 +145,7 @@ from sglang.srt.models.qwen2_moe import (
 # Models
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
+    get_exec,
     get_forward,
     get_lora,
     get_model,
@@ -362,9 +363,16 @@ def _arm_aiter_fused_decode(layer: nn.Module) -> bool:
     """
     if not envs.SGLANG_ENABLE_AITER_GDN_FUSED_DECODE.get():
         return False
-    reason = gdn_fused_decode_aiter_hip.unsupported_reason(
-        conv_activation=layer.activation, gate_activation=layer.norm.activation
-    )
+    # An armed layer's decode does not reach the kernel dispatcher.
+    decode_backend = get_exec().mamba.linear_attn_decode_backend
+    if get_exec().deterministic.enable_deterministic_inference:
+        reason = "--enable-deterministic-inference is set"
+    elif decode_backend is not None:
+        reason = f"--linear-attn-decode-backend is set ({decode_backend})"
+    else:
+        reason = gdn_fused_decode_aiter_hip.unsupported_reason(
+            conv_activation=layer.activation, gate_activation=layer.norm.activation
+        )
     if reason is not None:
         print_warning_once(f"AITER fused GDN decode is off: {reason}")
         return False

@@ -1376,7 +1376,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replayssm_k = layer_cache.replayssm_k
         replayssm_g = layer_cache.replayssm_g
 
-        if getattr(layer, "_gdn_aiter_fused_decode", None) is not None:
+        if layer._gdn_aiter_fused_decode is not None:
             # A Qwen3.5-family layer offering its packed projections to AITER's
             # fused decode: consumed whole, or handed back before any state write.
             projected_qkvz, projected_ba = mixed_qkv
