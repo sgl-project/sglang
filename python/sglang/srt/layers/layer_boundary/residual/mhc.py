@@ -236,7 +236,7 @@ class _FfnUpdate:
 
     def update(self, hidden_states, residual):
         if self.state.is_last_layer and getattr(self.state, "h145_norm", None) is not None:
-            # H145 SGLANG_OPT_H145_TERM: post + contract + final norm in one launch (bitwise; off by default)
+            # H145 SGLANG_OPT_MHC_TERMINAL_FUSED_NORM: post + contract + final norm in one launch (bitwise; off by default)
             from sglang.srt.layers.layer_boundary.residual import h145_term
 
             fused = h145_term.try_fused(self.state, hidden_states, residual)

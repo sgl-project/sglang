@@ -21,7 +21,7 @@ namespace iq89 {
 constexpr int K = 1536, KG = 4096, H = 32, D = 128, MAXM = 16;
 constexpr int ROW = K * 2 + 16;                    // 3088 B padded smem row (ldmatrix rows on distinct banks)
 constexpr int RPC = 32;                            // query rows per CTA
-// H130 (SGLANG_OPT_H130_IQ_MR): the SMEM layout is sized for MR token rows (16, or 8 when M <= 8: 146 KB instead of
+// H130 (SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_SMALL_M_ROWS): the SMEM layout is sized for MR token rows (16, or 8 when M <= 8: 146 KB instead of
 // 182 KB, so the kernel fits beside a 74 KB FlashInfer split-K CTA on one SM). Only offsets move: same math, same bits.
 template <int MR> struct Lay {
   static constexpr int SM_W = 0;                            // [32][ROW]

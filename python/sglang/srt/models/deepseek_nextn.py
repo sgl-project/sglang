@@ -54,22 +54,22 @@ from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils import BumpAllocator, is_cuda, is_npu
 
 logger = logging.getLogger(__name__)
-_H143_XMETA = os.environ.get("SGLANG_OPT_H143_XMETA", "0").strip() not in ("", "0")
+_H143_XMETA = os.environ.get("SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA", "0").strip() not in ("", "0")
 
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 _H86_EMBED_EH_NORM = (
-    os.environ.get("SGLANG_OPT_H86_EMBED_EH_NORM", "0") == "1"
+    os.environ.get("SGLANG_OPT_NEXTN_EMBED_EH_NORM_FUSED", "0") == "1"
     and os.environ.get("SGLANG_OPT_EH_NORM_SM103", "0") == "1"
 )
 _H86_LOGGED = [False]
-# SGLANG_OPT_H86_LAZY_ZERO=1: the draft forward's 2-float zero buffer is created at its first allocate() (the fp8
+# SGLANG_OPT_NEXTN_LAZY_ZERO_BUFFER=1: the draft forward's 2-float zero buffer is created at its first allocate() (the fp8
 # gate_up path only), so the BF16 draft step does not launch a fill kernel ahead of the embedding. Same zeros, same
 # consumers: bit-exact.
-_H86_LAZY_ZERO = os.environ.get("SGLANG_OPT_H86_LAZY_ZERO", "0") == "1"
-# H98: SGLANG_OPT_H98_HOP=1 runs the draft step boundary (top-1 + embed + eh_norm + eh_proj) in one kernel
-_H98_HOP = os.environ.get("SGLANG_OPT_H98_HOP", "0") == "1"
+_H86_LAZY_ZERO = os.environ.get("SGLANG_OPT_NEXTN_LAZY_ZERO_BUFFER", "0") == "1"
+# H98: SGLANG_OPT_NEXTN_DRAFT_HOP=1 runs the draft step boundary (top-1 + embed + eh_norm + eh_proj) in one kernel
+_H98_HOP = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_HOP", "0") == "1"
 
 
 class _H86LazyZeroAllocator(BumpAllocator):
@@ -217,7 +217,7 @@ class DeepseekModelNextN(nn.Module):
                 prepare_eh_norm_sm103()
 
     def _h86_install_draft_ar_fusion(self):
-        """SGLANG_OPT_H86_DRAFT_AR_FUSION: register the push plane and let the draft layer's deferred MoE finalize
+        """SGLANG_OPT_NEXTN_DRAFT_AR_FUSION: register the push plane and let the draft layer's deferred MoE finalize
         fold into the final norm's fused all-reduce; returns the final-norm adapter or None."""
         from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
             DraftAllReduceFusion,
@@ -426,7 +426,7 @@ class DeepseekModelNextN(nn.Module):
     def _h86_embed_eh_norm(
         self, input_ids: torch.Tensor, forward_batch: ForwardBatch
     ) -> Optional[torch.Tensor]:
-        """SGLANG_OPT_H86_EMBED_EH_NORM: ``eh_norm(embed_tokens(input_ids), prev_hidden)`` in one launch when the
+        """SGLANG_OPT_NEXTN_EMBED_EH_NORM_FUSED: ``eh_norm(embed_tokens(input_ids), prev_hidden)`` in one launch when the
         embedding is a replicated, unquantized BF16 table (SGLANG_ENABLE_EMBED_REPLICATION=1) and no
         multimodal embeddings are carried; else None (the stock gather + eh_norm path)."""
         if not _H86_EMBED_EH_NORM or not _is_cuda or self.rot_weight is not None:

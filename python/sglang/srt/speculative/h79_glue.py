@@ -5,21 +5,21 @@ FutureMap seq-lens gather (on the schedule stream, behind the publish event), th
 gather, the step graph's input copy and the simulated-length write. Each is a 1-3 us kernel with a
 2-3 us eager launch gap, and the schedule-stream hop adds two event waits.
 
-* ``SGLANG_OPT_H79_SEQ_ORDERED``: the spec-v2 seq-lens gather runs stream-ordered on the forward
+* ``SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS``: the spec-v2 seq-lens gather runs stream-ordered on the forward
   stream (the path SGLang already takes on HIP) when no backend needs the CPU seq lens: the publish
   that produced the rows is earlier on the same stream, so no event wait or schedule-stream hop.
-* ``SGLANG_OPT_H79_PRELUDE`` (with the step graph's H44 prelude): the mamba-track slot gather is
+* ``SGLANG_OPT_SPEC_STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER`` (with the step graph's H44 prelude): the mamba-track slot gather is
   deferred and done by the step graph's prelude launch, straight into the graph's static input
   (same formula as ``h27_glue._mamba_track_kernel``). If the step does not replay, the deferred
   gather runs as the stock kernel into the live tensor before anything reads it.
-* ``SGLANG_OPT_H79_DRAFT_COPY``: the draft-decode replay prep copies the hidden state and the DSA
+* ``SGLANG_OPT_SPEC_DRAFT_DECODE_GROUPED_COPY``: the draft-decode replay prep copies the hidden state and the DSA
   seed rows in its grouped small-copy launch at small batch (two fewer copy nodes per step).
-* ``SGLANG_OPT_H79_AB_FILE``: a runtime A/B switch for same-server pairs (measurement only). The
+* ``SGLANG_OPT_SPEC_AB_SWITCH_FILE``: a runtime A/B switch for same-server pairs (measurement only). The
   step-graph runner polls the file once per decode step; "1" turns the H44 prelude, the H44 graph
   publish and the two H79 items on, "0" off, and drops the captured step graphs so they are
   recaptured with the new setting. Flip it only while the server is idle (every TP rank then sees
   the same value at the same step; the capture runs a TP barrier).
-* ``SGLANG_OPT_H79_CHECK``: the replay also runs the stock gather into the live tensor and compares
+* ``SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS_CHECK``: the replay also runs the stock gather into the live tensor and compares
   it with the static input (host sync; diagnostic).
 """
 
@@ -35,17 +35,17 @@ import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
-SEQ_ORDERED_ENV = "SGLANG_OPT_H79_SEQ_ORDERED"
-PRELUDE_ENV = "SGLANG_OPT_H79_PRELUDE"
-AB_FILE_ENV = "SGLANG_OPT_H79_AB_FILE"
+SEQ_ORDERED_ENV = "SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS"
+PRELUDE_ENV = "SGLANG_OPT_SPEC_STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER"
+AB_FILE_ENV = "SGLANG_OPT_SPEC_AB_SWITCH_FILE"
 # The envs the A/B switch flips (read per call by their users).
 AB_ENVS = (
-    "SGLANG_OPT_H44_PRELUDE",
-    "SGLANG_OPT_H44_GRAPH_PUBLISH",
+    "SGLANG_OPT_SPEC_STEP_GRAPH_FUSED_PRELUDE",
+    "SGLANG_OPT_SPEC_STEP_GRAPH_PUBLISH_IN_GRAPH",
     SEQ_ORDERED_ENV,
     PRELUDE_ENV,
-    "SGLANG_OPT_H79_DRAFT_COPY",
-    "SGLANG_OPT_H79_RING",
+    "SGLANG_OPT_SPEC_DRAFT_DECODE_GROUPED_COPY",
+    "SGLANG_OPT_SPEC_STEP_GRAPH_RING_COMMIT_ONE_LAUNCH",
 )
 
 
@@ -53,7 +53,7 @@ def _on(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-CHECK = _on("SGLANG_OPT_H79_CHECK")
+CHECK = _on("SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS_CHECK")
 check_stats = {"checked": 0, "mismatch": 0}
 _logged = set()
 
@@ -101,9 +101,9 @@ def poll_ab() -> Optional[bool]:
         return None
     first = _ab_state["value"] is None
     _ab_state["value"] = value
-    # H88: SGLANG_OPT_H79_AB_ENVS (comma list) replaces the flipped set, e.g. to A/B the H88
+    # H88: SGLANG_OPT_SPEC_AB_SWITCH_ENVS (comma list) replaces the flipped set, e.g. to A/B the H88
     # items on top of an H79 bundle that stays on in both arms.
-    names = [n.strip() for n in os.environ.get("SGLANG_OPT_H79_AB_ENVS", "").split(",") if n.strip()]
+    names = [n.strip() for n in os.environ.get("SGLANG_OPT_SPEC_AB_SWITCH_ENVS", "").split(",") if n.strip()]
     for name in names or AB_ENVS:
         os.environ[name] = "1" if value else "0"
     logger.info("H79 A/B switch: %s (%s)", "on" if value else "off", "initial" if first else "changed")
@@ -381,10 +381,10 @@ def record_check(ok: bool) -> None:
 
 
 # --------------------------------------------------------------------------------------------
-# Step-graph output ring commit in one launch (SGLANG_OPT_H79_RING)
+# Step-graph output ring commit in one launch (SGLANG_OPT_SPEC_STEP_GRAPH_RING_COMMIT_ONE_LAUNCH)
 # --------------------------------------------------------------------------------------------
 
-RING_ENV = "SGLANG_OPT_H79_RING"
+RING_ENV = "SGLANG_OPT_SPEC_STEP_GRAPH_RING_COMMIT_ONE_LAUNCH"
 
 
 def ring_on() -> bool:

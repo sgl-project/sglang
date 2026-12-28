@@ -603,11 +603,11 @@ _DSA_NOPE_PT_FUSED = os.environ.get("SGLANG_OPT_DSA_NOPE_PT_FUSED", "0").strip()
 
 _H26_PT_LOGGED = [False]
 
-# H124 (SGLANG_OPT_H124_PAD_REUSE=1): inside one MTP draft-decode round (IndexTopKShareState.mtp_iteration) every step
+# H124 (SGLANG_OPT_DSA_DRAFT_PAD_PAGE_TABLE_REUSE=1): inside one MTP draft-decode round (IndexTopKShareState.mtp_iteration) every step
 # reads the same seeded top-k tensor, so pad_trtllm_nope_sparse_page_table's output (a pure function of that tensor) is
 # the same at every step: the first step's (table, lengths) are reused by the later steps. Keyed by the input's storage,
 # version, shape and strides and by the round, so any change (another tensor, an in-place write) recomputes.
-_H124_PAD_REUSE = os.environ.get("SGLANG_OPT_H124_PAD_REUSE", "0").strip() not in ("", "0")
+_H124_PAD_REUSE = os.environ.get("SGLANG_OPT_DSA_DRAFT_PAD_PAGE_TABLE_REUSE", "0").strip() not in ("", "0")
 _H124_PAD = {"round": None, "key": None, "val": None, "hits": 0, "logged": False}
 
 
@@ -641,7 +641,7 @@ def _h124_padded_page_table(page_table_1: torch.Tensor, sparse_mla_top_k: int, f
     _H124_PAD["key"] = key
     _H124_PAD["val"] = val
     return val
-_H26_FMHA_ONE_ROW_SMS = int(os.environ.get("SGLANG_OPT_H26_FMHA_ONE_ROW_SMS", "0") or 0)
+_H26_FMHA_ONE_ROW_SMS = int(os.environ.get("SGLANG_OPT_DSA_FMHA_ONE_ROW_SMS", "0") or 0)
 
 
 def _padded_sparse_top_k(top_k: int) -> int:
@@ -938,7 +938,7 @@ class DeepseekSparseAttnBackend(
         self.dsa_fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
-        # H77 (SGLANG_OPT_H77_DSA_CHAIN_TREE, from #57324's DSA_CHAIN_VERIFY_TREE).
+        # H77 (SGLANG_OPT_DSA_CHAIN_VERIFY_TREE, from #57324's DSA_CHAIN_VERIFY_TREE).
         self._h77_is_draft = model_runner.is_draft_worker
         self._h77_skip_prefill = skip_prefill
         self._h77_context_len = model_runner.model_config.context_len
@@ -2382,12 +2382,12 @@ class DeepseekSparseAttnBackend(
         self._h77_verify_mask = self._h77_unread_verify_mask(max_bs)
 
     def _h77_unread_verify_mask(self, max_bs: int):
-        """H77 (SGLANG_OPT_H77_DSA_CHAIN_TREE, port of #57324 DSA_CHAIN_VERIFY_TREE): a
+        """H77 (SGLANG_OPT_DSA_CHAIN_VERIFY_TREE, port of #57324 DSA_CHAIN_VERIFY_TREE): a
         QLEN_ONLY verify mask the DSA verify never reads (sparse MLA and the indexer mask
         the verify rows by position; KDA is causal per row), so a topk-1 chain builds its
         verify inputs with the one-launch build_chain_tree instead of the FULL_MASK
         cat + fills + build_tree_kernel_efficient over a bs x context mask."""
-        if not envs.SGLANG_OPT_H77_DSA_CHAIN_TREE.get():
+        if not envs.SGLANG_OPT_DSA_CHAIN_VERIFY_TREE.get():
             return None
         if (get_spec().speculative_eagle_topk or 0) > 1:
             return None
@@ -5225,7 +5225,7 @@ class DeepseekSparseAttnBackend(
             and h26_pt[0].shape[0] == page_table_1.shape[0]
             and h26_pt[0].shape[1] == _padded_sparse_top_k(page_table_1.shape[1])
         ):
-            # SGLANG_OPT_H26_TOPK_PAD: the top-k already wrote this padded table and its lengths.
+            # SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE: the top-k already wrote this padded table and its lengths.
             sparse_mla_top_k = h26_pt[0].shape[1]
             page_table_1, sparse_mla_top_k_lens = h26_pt
             if not _H26_PT_LOGGED[0]:
@@ -5366,13 +5366,13 @@ class DeepseekSparseAttnBackend(
             kernel_heads,
             self.qk_rope_head_dim,
         ):
-            # SGLANG_OPT_H67_SMLA: H67 sparse MLA core (trtllm-gen's FP8 P reproduced; dsa/h67_smla.py).
+            # SGLANG_OPT_DSA_FUSED_SPARSE_MLA: H67 sparse MLA core (trtllm-gen's FP8 P reproduced; dsa/h67_smla.py).
             out = _h67_smla.forward(
                 q_all, kv, page_table_1, sparse_mla_top_k_lens, bmm1_scale
             )
             return _restore_live_rows(out, row_plan)
         if _H26_FMHA_ONE_ROW_SMS > 0 and batch_size == 1:
-            # SGLANG_OPT_H26_FMHA_ONE_ROW_SMS: a one-row sparse decode (the draft's decode steps at B=1) is
+            # SGLANG_OPT_DSA_FMHA_ONE_ROW_SMS: a one-row sparse decode (the draft's decode steps at B=1) is
             # launched as if the GPU had this many SMs; at 16 heads 120 runs 1.4 us faster than 152 with a
             # bit-identical output (kb-h26 bench_fmha); the launcher reads the count at call time.
             import flashinfer.mla._core as _fi_mla_core

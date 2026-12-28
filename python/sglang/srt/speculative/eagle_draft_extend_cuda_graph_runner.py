@@ -418,13 +418,13 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         return is_bs_supported
 
     def captures_argmax_partials(self) -> bool:
-        """H77 (SGLANG_OPT_H77_EXTEND_ARGMAX): capture the draft extend under the
+        """H77 (SGLANG_OPT_DRAFT_EXTEND_GRAPH_TOP1_PROPOSAL): capture the draft extend under the
         worker's draft_argmax_only, as its eager path already runs, so the graph
         returns all-reduced vocab-shard argmax partials (the draft decode steps'
         exchange) instead of all-gathering the full logits; the worker's
         stock_extend_tokens finalizes them. Same decision on every rank."""
         return bool(
-            envs.SGLANG_OPT_H77_EXTEND_ARGMAX.get()
+            envs.SGLANG_OPT_DRAFT_EXTEND_GRAPH_TOP1_PROPOSAL.get()
             and getattr(self.eagle_worker, "draft_extend_argmax_only", False)
         )
 

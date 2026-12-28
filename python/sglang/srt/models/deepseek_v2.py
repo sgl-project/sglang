@@ -297,11 +297,11 @@ _enable_pcg_dsv2_dual_stream = (
 )
 
 
-_H147_DENSE = os.environ.get("SGLANG_OPT_H147_DENSE", "0") == "1"
+_H147_DENSE = os.environ.get("SGLANG_OPT_NVFP4_DENSE_MLP_ONE_LAUNCH", "0") == "1"
 
 
 def _h147_get(mlp, x):
-    """SGLANG_OPT_H147_DENSE=1: the NVFP4 dense MLP (TP shard I = 1536, H = 4096, swiglu_limit 10) at M <= 6 as one
+    """SGLANG_OPT_NVFP4_DENSE_MLP_ONE_LAUNCH=1: the NVFP4 dense MLP (TP shard I = 1536, H = 4096, swiglu_limit 10) at M <= 6 as one
     launch (sglang.kernels.ops.gemm.h147_dense_mlp). Built on the first eager call (never under capture); None ->
     the stock path (prefill, other shapes, other quantizations)."""
     st = getattr(mlp, "_h147", False)
@@ -689,7 +689,7 @@ class MoEGate(nn.Module):
 
 
 def _h117_skip_gate(moe, hidden_states) -> bool:
-    """SGLANG_OPT_H117_DRAFT_MOE (router fused): skip the gate GEMM of the BF16 draft MoE (TP8 shard) at M = 1."""
+    """SGLANG_OPT_NEXTN_DRAFT_MOE_ONE_LAUNCH (router fused): skip the gate GEMM of the BF16 draft MoE (TP8 shard) at M = 1."""
     from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm as _fi
 
     if hidden_states.shape[0] != 1 or not _fi.h117_router_fused():
@@ -2906,11 +2906,11 @@ class DeepseekV2AttentionMLA(
 
 
 def _use_h86_draft_ar_fusion() -> bool:
-    """SGLANG_OPT_H86_DRAFT_AR_FUSION=1: the NextN draft layer's TP boundaries on the push-plane fusion
+    """SGLANG_OPT_NEXTN_DRAFT_AR_FUSION=1: the NextN draft layer's TP boundaries on the push-plane fusion
     (plain TP, no attention DP/CP, no A2A MoE, no FlashInfer fusion backend selected)."""
     import os
 
-    if os.environ.get("SGLANG_OPT_H86_DRAFT_AR_FUSION", "0") != "1" or not _is_cuda:
+    if os.environ.get("SGLANG_OPT_NEXTN_DRAFT_AR_FUSION", "0") != "1" or not _is_cuda:
         return False
     parallel = get_parallel()
     return bool(

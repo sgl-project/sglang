@@ -1,11 +1,11 @@
 """H124: B1 graph-seam trims (opt-in, bitwise identical; every switch defaults off).
 
-* ``SGLANG_OPT_H124_GRAPH_COPY``: while a CUDA graph is being captured, a same-dtype, same-shape,
+* ``SGLANG_OPT_GRAPH_CAPTURE_SMALL_COPY``: while a CUDA graph is being captured, a same-dtype, same-shape,
   contiguous device-to-device ``Tensor.copy_`` of at most 64K elements is captured as one Triton
   bit-copy kernel node instead of a memcpy node (the copy-engine node costs a 2-4 us transition at
   the B1 seams). Byte-for-byte the same result; overlapping or non-contiguous copies, dtype casts,
   broadcasts and host copies keep the stock path. Eager code is untouched.
-* ``SGLANG_OPT_H124_EMBED``: a replicated (tp 1) embedding lookup of at most 64 rows is one Triton
+* ``SGLANG_OPT_SMALL_EMBEDDING_GATHER``: a replicated (tp 1) embedding lookup of at most 64 rows is one Triton
   row gather that reads the int32/int64 ids directly (stock: an int64 cast + torch's
   indexSelectSmallIndex at <<<32, 128>>>, ~7 us for 6 rows at 6K hidden). Rows are copied bitwise.
 """
@@ -26,8 +26,8 @@ def _on(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-GRAPH_COPY = _on("SGLANG_OPT_H124_GRAPH_COPY")
-EMBED = _on("SGLANG_OPT_H124_EMBED")
+GRAPH_COPY = _on("SGLANG_OPT_GRAPH_CAPTURE_SMALL_COPY")
+EMBED = _on("SGLANG_OPT_SMALL_EMBEDDING_GATHER")
 _MAX_COPY = 65536
 _MAX_EMBED_ROWS = 64
 _logged = set()

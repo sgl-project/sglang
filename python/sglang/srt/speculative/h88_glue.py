@@ -1,15 +1,15 @@
 """H88: B1 step-graph launch-boundary trims (opt-in, bitwise identical; every switch defaults off).
 
-* ``SGLANG_OPT_H88_META_FOLD``: the verify replay's out-of-graph metadata prep defers its tiny
+* ``SGLANG_OPT_SPEC_VERIFY_META_FOLD``: the verify replay's out-of-graph metadata prep defers its tiny
   device copies (the checkpoint ids, the mamba track slots, the verify query_start_loc and the
   replayssm ring indices with their int64->int32 cast) and issues them as one grouped small-copy
   launch at the end of the prep, before the forward reads them. At B1 that is 4 memcpy nodes and
   a cast kernel replaced by one kernel. A deferred copy keeps its source alive until the flush.
   A copy whose source or destination overlaps a deferred destination flushes the queue first, so
   every read sees the same bytes as in program order.
-* ``SGLANG_OPT_H88_DE_COPY``: the draft-extend replay copies the hidden-state rows in the same
+* ``SGLANG_OPT_SPEC_DRAFT_EXTEND_FUSED_ROW_COPY``: the draft-extend replay copies the hidden-state rows in the same
   grouped small-copy launch as its small per-field copies (one memcpy node fewer).
-* ``SGLANG_OPT_H88_PDL``: the accept-path Triton glue between the verify sampling and the draft
+* ``SGLANG_OPT_SPEC_ACCEPT_GLUE_PDL``: the accept-path Triton glue between the verify sampling and the draft
   extend (chain accept, verify commit, KDA replayssm fold, conv window scatter, draft-extend
   lengths, the grouped small copy) launches with programmatic dependent launch. Each kernel runs
   ``griddepcontrol.wait`` as its very first instruction (before any global load or store, on
@@ -17,7 +17,7 @@
   prologue overlap it while every memory access stays in stream order (a kernel's wait returns
   only once its predecessor grid has completed and flushed, and that predecessor completed only
   after its own wait).
-* ``SGLANG_OPT_H88_EVFORK`` (startup only: it changes the per-stage verify graph): the in-graph
+* ``SGLANG_OPT_SPEC_VERIFY_EVENT_FORK`` (startup only: it changes the per-stage verify graph): the in-graph
   shared-read-done marker (an external event record node, the verify graph's root) is recorded
   on a forked side branch that joins at the end of the forward, so the forward's first kernel
   does not wait behind the event-record node.
@@ -33,10 +33,10 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-META_FOLD_ENV = "SGLANG_OPT_H88_META_FOLD"
-DE_COPY_ENV = "SGLANG_OPT_H88_DE_COPY"
-PDL_ENV = "SGLANG_OPT_H88_PDL"
-EVFORK_ENV = "SGLANG_OPT_H88_EVFORK"
+META_FOLD_ENV = "SGLANG_OPT_SPEC_VERIFY_META_FOLD"
+DE_COPY_ENV = "SGLANG_OPT_SPEC_DRAFT_EXTEND_FUSED_ROW_COPY"
+PDL_ENV = "SGLANG_OPT_SPEC_ACCEPT_GLUE_PDL"
+EVFORK_ENV = "SGLANG_OPT_SPEC_VERIFY_EVENT_FORK"
 
 
 def _on(name: str) -> bool:
@@ -244,14 +244,14 @@ def abort() -> None:
 
 
 # --------------------------------------------------------------------------------------------
-# SGLANG_OPT_H88_STAMP (diagnostic, startup only): %globaltimer stamps around the step graph
+# SGLANG_OPT_SPEC_STEP_GRAPH_STAMPS (diagnostic, startup only): %globaltimer stamps around the step graph
 # --------------------------------------------------------------------------------------------
 # E0 = first eager op of the step's prelude, E1 = last eager op before the graph launch,
 # G0 = the graph's first node, G1 = its last node (advances the ring). Device-side ring of 64
 # cycles, so nothing but the stamp kernels themselves (~1 us each) perturbs the timeline; the
 # host reads the ring every STAMP_EVERY replays (one host sync).
 
-STAMP_ENV = "SGLANG_OPT_H88_STAMP"
+STAMP_ENV = "SGLANG_OPT_SPEC_STEP_GRAPH_STAMPS"
 STAMP_EVERY = 512
 _RING = 64
 _stamp_state = {"buf": None, "cnt": None, "n": 0, "rows": []}

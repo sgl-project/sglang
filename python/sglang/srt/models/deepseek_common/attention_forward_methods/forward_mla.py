@@ -83,29 +83,29 @@ _DSA_QFP8_ON_ALT = os.environ.get("SGLANG_OPT_DSA_QFP8_ON_ALT", "0").strip() not
     "0",
 )
 
-# SGLANG_OPT_H26_ABSORB_STREAM=1 (H26): in the draft's decode steps (absorb-under-indexer path, no indexer run),
+# SGLANG_OPT_DSA_DECODE_ABSORB_SPLIT_STREAMS=1 (H26): in the draft's decode steps (absorb-under-indexer path, no indexer run),
 # the q chain (q_b, w_kc bmm, FP8 cast) and the no-RoPE KV write run on two streams forked from the q/kv norms
 # instead of one after the other on alt_stream. Same kernels, same inputs: bit-exact.
-_H26_ABSORB_STREAM = os.environ.get("SGLANG_OPT_H26_ABSORB_STREAM", "0").strip() not in (
+_H26_ABSORB_STREAM = os.environ.get("SGLANG_OPT_DSA_DECODE_ABSORB_SPLIT_STREAMS", "0").strip() not in (
     "",
     "0",
 )
 _H26_STREAMS = None
-# SGLANG_OPT_H143_DQSTREAM=1 (H143): on the H26 ABSORB_STREAM decode path, when this layer runs no indexer (the
+# SGLANG_OPT_DSA_DRAFT_DECODE_Q_CHAIN_INLINE=1 (H143): on the H26 ABSORB_STREAM decode path, when this layer runs no indexer (the
 # draft's decode steps reuse the extend's top-k), capture the q chain (q_b, w_kc bmm, FP8 cast) on the current
 # stream instead of forking it onto abs_s and joining back: there is nothing to overlap it with, and the fork/join
 # costs a non-PDL launch hop at q_b and a join hop at the attention. The KV write stays on kv_s. Same kernels,
 # same inputs, same order on each tensor: bitwise.
-_H143_DQSTREAM = os.environ.get("SGLANG_OPT_H143_DQSTREAM", "0").strip() not in ("", "0")
-# SGLANG_OPT_H146_ABS6=1 (H146): target-verify absorb chain (q_b, w_kc bmm, E4M3 q, E4M3 KV write) in one launch
-_H146_ABS6 = os.environ.get("SGLANG_OPT_H146_ABS6", "0").strip() not in ("", "0")
-_H26_PRELAUNCH = os.environ.get("SGLANG_OPT_H26_PRELAUNCH", "0").strip() not in ("", "0") and os.environ.get(
-    "SGLANG_OPT_H26_DSA_SCHED", "0"
+_H143_DQSTREAM = os.environ.get("SGLANG_OPT_DSA_DRAFT_DECODE_Q_CHAIN_INLINE", "0").strip() not in ("", "0")
+# SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH=1 (H146): target-verify absorb chain (q_b, w_kc bmm, E4M3 q, E4M3 KV write) in one launch
+_H146_ABS6 = os.environ.get("SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH", "0").strip() not in ("", "0")
+_H26_PRELAUNCH = os.environ.get("SGLANG_OPT_DSA_INDEXER_PRELAUNCH", "0").strip() not in ("", "0") and os.environ.get(
+    "SGLANG_OPT_DSA_INDEXER_STREAM_SCHED", "0"
 ).strip() not in ("", "0")
 
 
 def _h89_kvn_defer() -> bool:
-    return os.environ.get("SGLANG_OPT_H89_KVN_DEFER", "0").strip() not in ("", "0")
+    return os.environ.get("SGLANG_OPT_DSA_DEFER_KV_NORM_JOIN", "0").strip() not in ("", "0")
 
 
 def _h26_streams():
@@ -547,11 +547,11 @@ class DeepseekMLAForwardMixin:
             and self.should_run_indexer(prev_topk_indices)
             and hasattr(self.indexer, "h26_prelaunch")
         ):
-            # SGLANG_OPT_H26_PRELAUNCH: x-only indexer ops forked from the layer input, before fused_a
+            # SGLANG_OPT_DSA_INDEXER_PRELAUNCH: x-only indexer ops forked from the layer input, before fused_a
             h26_pre_idx = self.indexer
             h26_pre_idx.h26_prelaunch(hidden_states)
         if getattr(self, "_h143_on", False):
-            # SGLANG_OPT_H143_DFRONT: the draft decode front (q/kv norms, q_b, w_kc absorb, E4M3 q cast and KV
+            # SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT: the draft decode front (q/kv norms, q_b, w_kc absorb, E4M3 q cast and KV
             # write) in one PDL launch after FA; the same outputs as the H26 absorb-stream branch below.
             from sglang.srt.models.deepseek_common import h143_dfront as _h143
 
@@ -592,7 +592,7 @@ class DeepseekMLAForwardMixin:
                     and _h89_iq.usable(self.indexer, hidden_states, q)
                 )
                 if iqn:
-                    # SGLANG_OPT_H89_IQ_NORM: the indexer's IQ kernel norms the raw q_a itself; the q norm (for
+                    # SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_NORM: the indexer's IQ kernel norms the raw q_a itself; the q norm (for
                     # q_b) runs on alt_stream. Every main-stream consumer of q waits on h89_qn_ev.
                     q_raw = q
                     with torch.cuda.stream(self.alt_stream):
@@ -610,7 +610,7 @@ class DeepseekMLAForwardMixin:
                 with torch.cuda.stream(self.alt_stream):
                     k_nope = self.kv_a_layernorm(k_nope)
                 if _h89_kvn_defer() or iqn:
-                    # SGLANG_OPT_H89_KVN_DEFER: do not join the kv norm into the main stream here: the
+                    # SGLANG_OPT_DSA_DEFER_KV_NORM_JOIN: do not join the kv norm into the main stream here: the
                     # q chain (wq_b -> q path -> logits, or q_b) only needs q. Every k_nope consumer
                     # below runs on alt_stream (stream-ordered after the norm), or waits on this event.
                     h89_kvn_ev = torch.cuda.Event()
@@ -744,7 +744,7 @@ class DeepseekMLAForwardMixin:
                             and get_attn_backend().kv_cache_dtype
                             == torch.float8_e4m3fn
                         ):
-                            # SGLANG_OPT_H146_ABS6: q_b + w_kc absorb + E4M3 q cast + E4M3 KV write in one
+                            # SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH: q_b + w_kc absorb + E4M3 q cast + E4M3 KV write in one
                             # clustered launch on this stream (target verify, M <= 8); None: stock below.
                             from sglang.srt.models.deepseek_common import h146_abs6 as _h146
 
@@ -1201,7 +1201,7 @@ class DeepseekMLAForwardMixin:
                     ),
                 )
             else:
-                # SGLANG_OPT_H67_MVC: the DSA backend may leave its split merge to the W_UV projection below
+                # SGLANG_OPT_DSA_FUSED_SPARSE_MLA_W_UV: the DSA backend may leave its split merge to the W_UV projection below
                 # (dsa/h67_smla.py), only when that projection is the plain BF16 bmm.
                 _h67_smla.DEFER[0] = _h67_smla.MVC and self._h67_mvc_ok()
                 if _h67_smla.PREFETCH:

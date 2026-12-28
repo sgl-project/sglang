@@ -26,10 +26,10 @@ if TYPE_CHECKING:
 
 # kCluster of the kernel; tokens per row = CLUSTER * threads * items.
 CLUSTER = 8
-# H77: SGLANG_OPT_H77_TOPP_THREADS=512 (items 38 at GLM's 154880 vocab) measured 14.1 vs 20.0 us
+# H77: SGLANG_OPT_SPEC_CHAIN_TOPP_THREADS=512 (items 38 at GLM's 154880 vocab) measured 14.1 vs 20.0 us
 # at 6 rows on GB300 (kb-h77 tb3); same law, a different (CTA, thread, item) order, so
 # not bitwise equal to 1024. Read once; every TP rank has the same env.
-THREADS = int(os.environ.get("SGLANG_OPT_H77_TOPP_THREADS", "1024"))
+THREADS = int(os.environ.get("SGLANG_OPT_SPEC_CHAIN_TOPP_THREADS", "1024"))
 assert THREADS in (256, 384, 512, 768, 1024), THREADS
 MAX_ITEMS = 32
 # The served bound (at 1024 threads), independent of the H77 thread override.

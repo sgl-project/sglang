@@ -4,7 +4,7 @@ The EAGLE topk-1 spec step refreshes the DSA attention metadata of three stages 
 steps (one backend per step, siblings of the first), the target verify and the draft extend. The stock replay path
 does it in ~12-25 graph nodes per stage (fused kpool metadata kernel with a mostly-empty 1+bs*8192/bs grid,
 precompute + full-width page-table copies, DeepGEMM paged-MQA schedules + their copies, pooled tables, the KPool write
-plan, the 2D context lengths). ``SGLANG_OPT_H53_STAGE_META=1`` writes all of them with one kernel per stage
+plan, the 2D context lengths). ``SGLANG_OPT_DSA_STAGE_METADATA_KERNEL=1`` writes all of them with one kernel per stage
 (``kernels/jit/csrc/speculative/h53_stage_meta.cuh``).
 
 Exactness: integer formulas copied from the stock kernels (C division where the stock op is triton, floor where it is
@@ -13,7 +13,7 @@ first eager call (and the whole schedule compared on a random sweep; any mismatc
 written over each row's live prefix only (the stock path also writes uninitialised precompute tails, which no consumer
 reads: they bound reads by the seqlens).
 
-``SGLANG_OPT_H53_CHECK=1``: every call also runs the stock path into the real buffers and H53 into shadow buffers, and
+``SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_CHECK=1``: every call also runs the stock path into the real buffers and H53 into shadow buffers, and
 compares every element H53 writes (page tables over the live prefix) on the device, captured into the graphs; counts
 are logged by ``check_report()`` (spec-step stats). The served values are the stock ones in this mode.
 """
@@ -34,11 +34,11 @@ def _on(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-ENABLED = _on("SGLANG_OPT_H53_STAGE_META")
-CHECK = _on("SGLANG_OPT_H53_CHECK")
-DIAG = _on("SGLANG_OPT_H53_DIAG")
-STAGES = os.environ.get("SGLANG_OPT_H53_STAGES", "decode,verify,extend").split(",")
-PAGE_CTAS = int(os.environ.get("SGLANG_OPT_H53_PAGE_CTAS", "592"))
+ENABLED = _on("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL")
+CHECK = _on("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_CHECK")
+DIAG = _on("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_DIAG")
+STAGES = os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_STAGES", "decode,verify,extend").split(",")
+PAGE_CTAS = int(os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_PAGE_CTAS", "592"))
 
 MODE_DECODE, MODE_VERIFY, MODE_EXTEND = 0, 1, 2
 _MODE_NAME = {MODE_DECODE: "decode", MODE_VERIFY: "verify", MODE_EXTEND: "extend"}

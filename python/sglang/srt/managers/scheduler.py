@@ -460,11 +460,11 @@ else:
 logger = logging.getLogger(__name__)
 
 
-_H137_TRACE = int(os.environ.get("SGLANG_OPT_H137_TRACE", "0") or 0) > 0
-_H137_FOLD = os.environ.get("SGLANG_OPT_H137_PRELUDE_FOLD", "").strip().lower() in ("1", "true", "yes", "on")
+_H137_TRACE = int(os.environ.get("SGLANG_OPT_SPEC_DECODE_TRACE", "0") or 0) > 0
+_H137_FOLD = os.environ.get("SGLANG_OPT_SPEC_STEP_GRAPH_PRELUDE_FOLD", "").strip().lower() in ("1", "true", "yes", "on")
 
 def _h79_seq_ordered() -> bool:
-    # H79 (SGLANG_OPT_H79_SEQ_ORDERED): the stream-ordered spec-v2 seq-lens gather on CUDA too.
+    # H79 (SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS): the stream-ordered spec-v2 seq-lens gather on CUDA too.
     from sglang.srt.speculative import h79_glue
 
     return h79_glue.seq_ordered()
@@ -7688,9 +7688,9 @@ def run_scheduler_process(
     display_moe_ep_rank: Optional[int] = None,
 ):
     # H151: the CUDA Sanitizer can only report kernel code addresses for contexts created after it subscribed, so
-    # the mega top-k code prefetch (SGLANG_NVIDIA_MEGA_H151_CODEPF=1) subscribes here, before this rank's CUDA
+    # the mega top-k code prefetch (SGLANG_NVIDIA_MEGA_TOPK_CODE_L2_PREFETCH=1) subscribes here, before this rank's CUDA
     # init. Mega reads the range at its first eager DSA layer and unsubscribes before any decode graph capture.
-    if os.environ.get("SGLANG_NVIDIA_MEGA_H151_CODEPF", "0").strip() not in ("", "0"):
+    if os.environ.get("SGLANG_NVIDIA_MEGA_TOPK_CODE_L2_PREFETCH", "0").strip() not in ("", "0"):
         try:
             from sgl_nvidia_mega.common import codepf as _h151_codepf
 

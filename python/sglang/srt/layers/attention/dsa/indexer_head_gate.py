@@ -64,11 +64,11 @@ def _head_gate_kernel(
         tl.store(out_ptr + offs_m * stride_om + h, s * scale, mask=mask_m)
 
 
-# SGLANG_OPT_H26_HEAD_GATE_UNROLL=1: the same kernel with K a constexpr and the K loop fully unrolled, so
+# SGLANG_OPT_INDEXER_HEAD_GATE_UNROLL=1: the same kernel with K a constexpr and the K loop fully unrolled, so
 # every weight / activation load of a program is issued up front instead of one dependent load per
 # iteration (the rolled loop is load-latency bound: ~6.5 us for 32 programs x 8 iterations). The
 # arithmetic (acc += x * w in the same k0 order, then tl.sum) is unchanged: bit-exact with the rolled kernel.
-H26_UNROLL = os.environ.get("SGLANG_OPT_H26_HEAD_GATE_UNROLL", "0").strip() not in ("", "0")
+H26_UNROLL = os.environ.get("SGLANG_OPT_INDEXER_HEAD_GATE_UNROLL", "0").strip() not in ("", "0")
 
 
 @triton.jit

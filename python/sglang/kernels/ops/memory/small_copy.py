@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-_H137_TRACE = int(os.environ.get("SGLANG_OPT_H137_TRACE", "0") or 0) > 0
+_H137_TRACE = int(os.environ.get("SGLANG_OPT_SPEC_DECODE_TRACE", "0") or 0) > 0
 
 
 @triton.jit(
@@ -196,11 +196,11 @@ def write_host_ints(dsts, values):
 
 
 def h88_pdl_kwargs():
-    """H88 (SGLANG_OPT_H88_PDL, default off): launch kwargs that make an accept-path glue kernel
+    """H88 (SGLANG_OPT_SPEC_ACCEPT_GLUE_PDL, default off): launch kwargs that make an accept-path glue kernel
     wait on its predecessor at entry and then trigger its dependents (programmatic dependent
     launch). Read per call, so a captured graph follows the switch at capture time."""
     import os
 
-    if os.environ.get("SGLANG_OPT_H88_PDL", "").strip().lower() in ("1", "true", "yes", "on"):
+    if os.environ.get("SGLANG_OPT_SPEC_ACCEPT_GLUE_PDL", "").strip().lower() in ("1", "true", "yes", "on"):
         return {"H88_PDL": True, "launch_pdl": True}
     return {}

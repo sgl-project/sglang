@@ -1921,10 +1921,10 @@ class Envs:
     # CUDA graph runs under draft_argmax_only (vocab-shard partials + one-shot AR
     # instead of the full-logits all-gather), and the DSA seed rows are gathered
     # with index_select.
-    SGLANG_OPT_H77_EXTEND_ARGMAX = EnvBool(False)
-    SGLANG_OPT_H77_SEED_INDEX_SELECT = EnvBool(False)
+    SGLANG_OPT_DRAFT_EXTEND_GRAPH_TOP1_PROPOSAL = EnvBool(False)
+    SGLANG_OPT_DSA_SEED_ROWS_INDEX_SELECT = EnvBool(False)
     # H77: DSA target backend owns a QLEN_ONLY (unread) verify mask -> build_chain_tree.
-    SGLANG_OPT_H77_DSA_CHAIN_TREE = EnvBool(False)
+    SGLANG_OPT_DSA_CHAIN_VERIFY_TREE = EnvBool(False)
     SGLANG_OPT_MULTIMEM_AG_MNNVL = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints

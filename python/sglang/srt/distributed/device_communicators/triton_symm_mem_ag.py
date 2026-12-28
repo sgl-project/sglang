@@ -31,10 +31,10 @@ logger = logging.getLogger(__name__)
 _BLOCK_THREADS = 1024
 _NUMEL_PER_THREAD = 8
 _MIN_BLOCKS = 4
-# H124: SGLANG_OPT_H124_AG_MIN_BLOCKS raises the floor (the B1 verify-logits gather, 6 x V/8 bf16 per rank,
+# H124: SGLANG_OPT_SYMM_MEM_ALL_GATHER_MIN_BLOCKS raises the floor (the B1 verify-logits gather, 6 x V/8 bf16 per rank,
 # runs ~4 serial 16 KB multimem.st rounds per CTA at the stock 4 CTAs). Same bytes, same barriers per block.
 try:
-    _MIN_BLOCKS = max(_MIN_BLOCKS, min(32, int(__import__("os").environ.get("SGLANG_OPT_H124_AG_MIN_BLOCKS", "0") or 0)))
+    _MIN_BLOCKS = max(_MIN_BLOCKS, min(32, int(__import__("os").environ.get("SGLANG_OPT_SYMM_MEM_ALL_GATHER_MIN_BLOCKS", "0") or 0)))
 except ValueError:
     pass
 _MAX_BLOCKS = 32
@@ -302,7 +302,7 @@ def _all_gather_kernel_inner(
 
 
 # ------------------------------------------------------------------------------
-# H145 (SGLANG_OPT_H145_AGP=1): push all-gather with per-(block, rank) epoch flags
+# H145 (SGLANG_OPT_SYMM_MEM_ALL_GATHER_PUSH=1): push all-gather with per-(block, rank) epoch flags
 # ------------------------------------------------------------------------------
 # The stock kernel ends with a blockwise barrier: every block CASes a slot on every rank (a remote atomic round trip)
 # and then CAS-spins on its own slots. The push variant keeps the same data stores (multimem.st of this rank's shard
@@ -314,9 +314,9 @@ def _all_gather_kernel_inner(
 # skips the entry barrier (the logits gatherer: the TP all-reduces of the next forward separate two calls).
 import os as _h145_os
 
-_H145_AGP = _h145_os.environ.get("SGLANG_OPT_H145_AGP", "0").strip() not in ("", "0")
+_H145_AGP = _h145_os.environ.get("SGLANG_OPT_SYMM_MEM_ALL_GATHER_PUSH", "0").strip() not in ("", "0")
 try:
-    _H145_AGP_BLOCKS = max(1, min(32, int(_h145_os.environ.get("SGLANG_OPT_H145_AGP_BLOCKS", "16") or 16)))
+    _H145_AGP_BLOCKS = max(1, min(32, int(_h145_os.environ.get("SGLANG_OPT_SYMM_MEM_ALL_GATHER_PUSH_BLOCKS", "16") or 16)))
 except ValueError:
     _H145_AGP_BLOCKS = 16
 

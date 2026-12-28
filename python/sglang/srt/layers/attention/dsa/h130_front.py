@@ -1,11 +1,11 @@
 """H130: the DSA verify-layer front chain (boundary end -> logits start), bit-exact schedule changes.
 
-SGLANG_OPT_H130_KPOOL=1  the k-pool tail write + compress (Triton _kpool_write_tail_and_maybe_compress_par_kernel) as one
+SGLANG_OPT_DSA_KPOOL_WRITE_ONE_LAUNCH=1  the k-pool tail write + compress (Triton _kpool_write_tail_and_maybe_compress_par_kernel) as one
                          CUDA launch with PDL behind the k LayerNorm (h130_kpool.cu). Bit-identical to the Triton kernel:
                          a self-check against it runs at the first eager call; on any mismatch the Triton kernel stays.
-SGLANG_OPT_H130_META=1   the q-independent top-k / paged-MQA metadata (_h26_topk_meta) is built once per forward (first DSA
+SGLANG_OPT_DSA_TOPK_METADATA_ONCE_PER_FORWARD=1   the q-independent top-k / paged-MQA metadata (_h26_topk_meta) is built once per forward (first DSA
                          layer) and reused by the later layers: its inputs are the forward's shared metadata only.
-SGLANG_OPT_H130_KAFTER=1 the prelaunched k chain (H89 KG GEMM -> k LayerNorm -> k-pool write) is forked after fused_a and
+SGLANG_OPT_DSA_INDEXER_K_CHAIN_AFTER_FUSED_A=1 the prelaunched k chain (H89 KG GEMM -> k LayerNorm -> k-pool write) is forked after fused_a and
                          captured after the IQ kernel, so its 256-CTA GEMM no longer shares the SMs with fused_a.
 """
 
@@ -21,14 +21,14 @@ def _on(name: str) -> bool:
     return os.environ.get(name, "0").strip() not in ("", "0")
 
 
-KPOOL = _on("SGLANG_OPT_H130_KPOOL")
-META = _on("SGLANG_OPT_H130_META")
-KAFTER = _on("SGLANG_OPT_H130_KAFTER")
+KPOOL = _on("SGLANG_OPT_DSA_KPOOL_WRITE_ONE_LAUNCH")
+META = _on("SGLANG_OPT_DSA_TOPK_METADATA_ONCE_PER_FORWARD")
+KAFTER = _on("SGLANG_OPT_DSA_INDEXER_K_CHAIN_AFTER_FUSED_A")
 # KAFTER=2: the KG GEMM after fused_a runs on FlashInfer warp split-K with KG_STAGES ring stages (16 CTAs, small SMEM)
 # so it co-runs with the IQ kernel instead of waiting for its SMs (accumulation order differs from the direct GEMM: Q2)
-KAFTER_MODE = int(os.environ.get("SGLANG_OPT_H130_KAFTER", "0") or 0) if KAFTER else 0
-KG_STAGES = int(os.environ.get("SGLANG_OPT_H130_KG_STAGES", "3") or 3)
-_PDL = os.environ.get("SGLANG_OPT_H130_KPOOL_PDL", "1").strip() not in ("", "0")
+KAFTER_MODE = int(os.environ.get("SGLANG_OPT_DSA_INDEXER_K_CHAIN_AFTER_FUSED_A", "0") or 0) if KAFTER else 0
+KG_STAGES = int(os.environ.get("SGLANG_OPT_DSA_INDEXER_FUSED_K_GATE_GEMM_STAGES", "3") or 3)
+_PDL = os.environ.get("SGLANG_OPT_DSA_KPOOL_WRITE_ONE_LAUNCH_PDL", "1").strip() not in ("", "0")
 _EXT = {}
 _STATE = {"checked": None}
 
@@ -41,7 +41,7 @@ def _ext(v: int):
         from torch.utils.cpp_extension import load
 
         src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "h130_kpool.cu")
-        bdir = os.path.join(os.environ.get("SGLANG_OPT_H89_BUILD_DIR", "/tmp/sglang_h89_iq"), f"h130kp{v}")
+        bdir = os.path.join(os.environ.get("SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_BUILD_DIR", "/tmp/sglang_h89_iq"), f"h130kp{v}")
         os.makedirs(bdir, exist_ok=True)
         _EXT[v] = load(
             name=f"h130_kpool_{v}",
@@ -159,11 +159,11 @@ def kpool_run(triton_fn, a) -> bool:
 # Keyed on the forward's shared attention metadata object (DSAIndexerMetadata is rebuilt per layer, its attn_metadata
 # is the backend's forward_metadata) and the forward batch; an entry is reused only by a later (higher) layer id, so
 # the first DSA layer of every forward / capture rebuilds it.
-# H143 XMETA (SGLANG_OPT_H143_XMETA=1): the draft model's forward builds this metadata on the meta stream at its
+# H143 XMETA (SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA=1): the draft model's forward builds this metadata on the meta stream at its
 # start (before eh_proj and the attention front) in draft extend; the indexer takes it in place of building it at the
 # indexer start. Same calls, same inputs (the forward's shared metadata): bitwise; only the schedule moves.
-XMETA = _on("SGLANG_OPT_H143_XMETA")
-XMETA_MODE = int(os.environ.get("SGLANG_OPT_H143_XMETA", "0") or 0) if XMETA else 0
+XMETA = _on("SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA")
+XMETA_MODE = int(os.environ.get("SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA", "0") or 0) if XMETA else 0
 
 
 def xmeta_record_stream(x, stream) -> None:
@@ -178,7 +178,7 @@ def xmeta_record_stream(x, stream) -> None:
             xmeta_record_stream(v, stream)
 
 
-XMETA_CHECK = _on("SGLANG_OPT_H143_XMETA_CHECK")
+XMETA_CHECK = _on("SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA_CHECK")
 _XCHK = {"n": 0, "bad": 0}
 
 

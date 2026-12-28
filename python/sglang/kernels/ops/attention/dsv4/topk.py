@@ -440,7 +440,7 @@ def topk_transform_kpool_lens_v2(
     page_size: int = 1,
     out_offsets: Optional[torch.Tensor] = None,
 ) -> None:
-    """H26 (SGLANG_OPT_H26_TOPK_PAD): :func:`topk_transform_kpool_v2` that also writes the per-row active
+    """H26 (SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE): :func:`topk_transform_kpool_v2` that also writes the per-row active
     lengths of pad_trtllm_nope_sparse_page_table into ``lens`` (entries >= 0, at least 1; an empty row's
     entry 0 becomes token 0) and -1 into columns ``[out.size(1), pad_cols)``, which must lie inside
     ``out``'s row stride. Same selection kernel, same values."""

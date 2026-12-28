@@ -2423,8 +2423,8 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
     return StandardCombineInput(hidden_states=final_hidden_states)
 
 
-H117_DRAFT_MOE = os.environ.get("SGLANG_OPT_H117_DRAFT_MOE", "0") == "1"
-# H117 with SGLANG_OPT_H117_DEFS=ROUTER=1: the kernel computes the router logits itself (bit-identical to tiny_gemm_bf16); the
+H117_DRAFT_MOE = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_MOE_ONE_LAUNCH", "0") == "1"
+# H117 with SGLANG_OPT_NEXTN_DRAFT_MOE_BUILD_OPTIONS=ROUTER=1: the kernel computes the router logits itself (bit-identical to tiny_gemm_bf16); the
 # MoE block then skips its gate GEMM at M = 1 and registers the gate weight here.
 H117_GATE_WEIGHT: dict = {}
 
@@ -2438,7 +2438,7 @@ def h117_router_fused() -> bool:
 
 
 def _h117_draft_moe_args(hidden_states, topk_output, quant_info, runner_config):
-    """SGLANG_OPT_H117_DRAFT_MOE: the GLM-5.3 MTP draft BF16 MoE at M = 1, TP8 shard (IL 256), else None."""
+    """SGLANG_OPT_NEXTN_DRAFT_MOE_ONE_LAUNCH: the GLM-5.3 MTP draft BF16 MoE at M = 1, TP8 shard (IL 256), else None."""
     if not H117_DRAFT_MOE:
         return None
     from sglang.srt.layers.moe.utils import RoutingMethodType

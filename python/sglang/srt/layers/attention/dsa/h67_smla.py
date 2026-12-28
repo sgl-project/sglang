@@ -1,7 +1,7 @@
 """H67: GLM-5.3-Flash sparse MLA decode core (TP4: 16 heads, nope-only 512, FP8 Q/KV) in place of trtllm-gen's
-sparse MLA decode on the DSA trtllm route (SGLANG_OPT_H67_SMLA=1), with trtllm-gen's FP8 P: per 128-token tile,
+sparse MLA decode on the DSA trtllm route (SGLANG_OPT_DSA_FUSED_SPARSE_MLA=1), with trtllm-gen's FP8 P: per 128-token tile,
 P = e4m3(ex2(s * scale_log2 - running max) * 448), FP32 accumulation (h67_smla.cuh). The split merge either runs as
-its own kernel (BF16 [rows, 16, 512] like trtllm-gen's output) or, with SGLANG_OPT_H67_MVC=1, inside the W_UV
+its own kernel (BF16 [rows, 16, 512] like trtllm-gen's output) or, with SGLANG_OPT_DSA_FUSED_SPARSE_MLA_W_UV=1, inside the W_UV
 projection (h67_mvc: merge + w_vc in one clustered kernel writing the o_proj input; the merged latent is rounded to
 BF16 first, as the stock bmm reads it).
 
@@ -17,41 +17,46 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-ENABLED = os.environ.get("SGLANG_OPT_H67_SMLA", "0").strip() not in ("", "0")
-MVC = ENABLED and os.environ.get("SGLANG_OPT_H67_MVC", "0").strip() not in ("", "0")
+ENABLED = os.environ.get("SGLANG_OPT_DSA_FUSED_SPARSE_MLA", "0").strip() not in ("", "0")
+# SGLANG_OPT_DSA_FUSED_SPARSE_MLA_W_UV: 1 = the split merge runs inside the W_UV projection (h67_mvc; v1 H67_MVC=1),
+# 2 = 1 + h67_muv with 64-wide v slices (v1 H67_MVC=1 + H138_UV=4).
+_W_UV_ENV = os.environ.get("SGLANG_OPT_DSA_FUSED_SPARSE_MLA_W_UV", "0").strip()
+_W_UV = int(_W_UV_ENV) if _W_UV_ENV.isdigit() else 0
+MVC = ENABLED and _W_UV != 0
 # flags: 1 fma-form exponent, 2 l from quantized P, 4 running max, 8 BF16 normalized partials, 16 FP16 P (no FP8),
 # 32 own 128-token tile max, 64 log2(p_scale) folded into the bias, 128 two CTAs per SM (T 128). Default 65 at T 128 =
 # trtllm-gen P quantization: P = e4m3(ex2(fma(s, scale, log2(448) - m*scale))), m = the 128-token tile max.
-FLAGS = int(os.environ.get("SGLANG_OPT_H67_FLAGS", "97"))
-P_SCALE = float(os.environ.get("SGLANG_OPT_H67_P_SCALE", "448"))
+# Fixed at the v1 default 97 (1 | 32 | 64); SGLANG_OPT_DSA_FUSED_SPARSE_MLA_BULK_KV_GATHER=1 adds 512 (H121 bulk KV row
+# gather; v1 H67_FLAGS=609).
+FLAGS = 97 | (512 if os.environ.get("SGLANG_OPT_DSA_FUSED_SPARSE_MLA_BULK_KV_GATHER", "0").strip() not in ("", "0") else 0)
+P_SCALE = float(os.environ.get("SGLANG_OPT_DSA_FUSED_SPARSE_MLA_P_SCALE", "448"))
 # H138 flag 1024 (CM): the row's KV splits run as one thread-block cluster (T 256, <= 16 splits, rows <= 16) and merge
-# in DSMEM inside the core, which writes the merged BF16 latent (= h67_merge, bit-identical); with SGLANG_OPT_H67_MVC
+# in DSMEM inside the core, which writes the merged BF16 latent (= h67_merge, bit-identical); with SGLANG_OPT_DSA_FUSED_SPARSE_MLA_W_UV
 # the W_UV projection then runs as h67_uv (no merge, no cluster; bit-identical to h67_mvc). Other calls: unchanged.
 CM = ENABLED and bool(FLAGS & 1024) and not (FLAGS & 8)
-# H138 SGLANG_OPT_H138_UV=1 (with SGLANG_OPT_H67_MVC=1): instead of h67_mvc (split merge + split-K W_UV + cluster
+# H138 UV mode 1 (not reachable from env in v2): instead of h67_mvc (split merge + split-K W_UV + cluster
 # DSMEM reduce), run h67_merge (the same merge, its own kernel) and h67_uv (full-K W_UV per (head, 32-wide v slice),
 # no cluster): bit-identical to h67_mvc (kb-h138 K8/K10), ~1.3-2.5 us shorter per call at TP8 6 rows. Rows <= 16.
-_UV_ENV = os.environ.get("SGLANG_OPT_H138_UV", "0").strip()
-_UV_MODE = int(_UV_ENV) if _UV_ENV.isdigit() else 0
+_UV_MODE = 4 if _W_UV == 2 else 0
 # 1: h67_merge + h67_uv; 2: same, the merge kernel at 128 threads x 4 values (merge flag 4096); 3 / 4: h67_muv (merge +
 # W_UV per (v slice 32 / 64, head, row), one kernel, no cluster). All bit-identical to h67_mvc.
 UV = MVC and _UV_MODE in (1, 2) and not (FLAGS & 8)
 UV_MERGE_FLAGS = 4096 if (UV and _UV_MODE == 2) else 0
 MUV_VS = {3: 32, 4: 64}.get(_UV_MODE, 0) if (MVC and not (FLAGS & 8)) else 0
 # Tokens per CTA (KV split): "auto" = 256 (2 tiles, own-tile max) for rows >= the big-rows bound, else 128. Bound:
-# SGLANG_OPT_H67_BIG_ROWS (10) at 16 heads/rank (TP4: T256 faster at 12 rows, T128 at 1-6), _BIG_ROWS8 (4) at 8 heads
+# SGLANG_OPT_DSA_FUSED_SPARSE_MLA_BIG_ROWS (10) at 16 heads/rank (TP4: T256 faster at 12 rows, T128 at 1-6), _BIG_ROWS8 (4) at 8 heads
 # (TP8: T256 faster at 6 and 12 rows, T128 at 1; bench r5).
-_TOK_ENV = os.environ.get("SGLANG_OPT_H67_TOKENS", "auto").strip()
+_TOK_ENV = os.environ.get("SGLANG_OPT_DSA_FUSED_SPARSE_MLA_TOKENS_PER_CTA", "auto").strip()
 TOKENS = 0 if _TOK_ENV == "auto" else int(_TOK_ENV)
-BIG_ROWS = int(os.environ.get("SGLANG_OPT_H67_BIG_ROWS", "10"))
-BIG_ROWS8 = int(os.environ.get("SGLANG_OPT_H67_BIG_ROWS8", "4"))
+BIG_ROWS = int(os.environ.get("SGLANG_OPT_DSA_FUSED_SPARSE_MLA_BIG_ROWS", "10"))
+BIG_ROWS8 = int(os.environ.get("SGLANG_OPT_DSA_FUSED_SPARSE_MLA_BIG_ROWS_8_HEADS", "4"))
 
 
 def _tokens(rows, nh=16):
     return TOKENS if TOKENS else (256 if rows >= (BIG_ROWS8 if nh == 8 else BIG_ROWS) else 128)
-# SGLANG_OPT_H67_PREFETCH=1: the core prefetches the layer's o_proj and W_UV weights into L2 before its PDL wait.
-PREFETCH = ENABLED and os.environ.get("SGLANG_OPT_H67_PREFETCH", "0").strip() not in ("", "0")
-WARPS = int(os.environ.get("SGLANG_OPT_H67_WARPS", "8"))
+# SGLANG_OPT_DSA_FUSED_SPARSE_MLA_L2_PREFETCH=1: the core prefetches the layer's o_proj and W_UV weights into L2 before its PDL wait.
+PREFETCH = ENABLED and os.environ.get("SGLANG_OPT_DSA_FUSED_SPARSE_MLA_L2_PREFETCH", "0").strip() not in ("", "0")
+WARPS = int(os.environ.get("SGLANG_OPT_DSA_FUSED_SPARSE_MLA_WARPS", "8"))
 MAX_ROWS = 32
 HEADS, DIM, VDIM = 16, 512, 256  # HEADS: the most heads per rank (TP4); TP8 runs 8
 _HEADS_OK = (8, 16)

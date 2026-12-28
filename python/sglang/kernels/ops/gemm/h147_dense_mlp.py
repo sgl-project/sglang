@@ -527,8 +527,8 @@ def unswizzle_scale(swz: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
 
 
 def defs_from_env() -> tuple:
-    """SGLANG_OPT_H147_DEFS='K=V,...' compile-time overrides (EVF, TRIG, SPINMAX)."""
-    raw = os.environ.get("SGLANG_OPT_H147_DEFS", "")
+    """SGLANG_OPT_NVFP4_DENSE_MLP_ONE_LAUNCH_BUILD_OPTIONS='K=V,...' compile-time overrides (EVF, TRIG, SPINMAX)."""
+    raw = os.environ.get("SGLANG_OPT_NVFP4_DENSE_MLP_ONE_LAUNCH_BUILD_OPTIONS", "")
     return tuple(sorted((kv.split("=")[0], int(kv.split("=")[1])) for kv in raw.split(",") if kv))
 
 

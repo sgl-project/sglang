@@ -132,9 +132,9 @@ def _sglang_fp4_gemm_fake(
     return input.new_empty((M, N), dtype=out_dtype)
 
 
-# H131: SGLANG_OPT_H131_FP4LL=<max M> (0/unset = off) routes cute-dsl NVFP4 GEMMs with M <= max M to
+# H131: SGLANG_OPT_NVFP4_CUTEDSL_LL_MAX_M=<max M> (0/unset = off) routes cute-dsl NVFP4 GEMMs with M <= max M to
 # cutedsl_low_latency (bitwise equal on the measured shapes).
-_H131_FP4LL_MAX_M = int(os.environ.get("SGLANG_OPT_H131_FP4LL", "0") or 0)
+_H131_FP4LL_MAX_M = int(os.environ.get("SGLANG_OPT_NVFP4_CUTEDSL_LL_MAX_M", "0") or 0)
 
 
 @register_custom_op(fake_impl=_sglang_fp4_gemm_fake)

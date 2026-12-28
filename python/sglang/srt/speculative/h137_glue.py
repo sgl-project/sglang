@@ -1,11 +1,11 @@
 """H137: host seams of the B1 speculative decode cycle (opt-in; bitwise identical outputs).
 
-* ``SGLANG_OPT_H137_TRACE=<n>`` (diagnostic, rank 0 only): for two consecutive decode iterations of
+* ``SGLANG_OPT_SPEC_DECODE_TRACE=<n>`` (diagnostic, rank 0 only): for two consecutive decode iterations of
   the PD-decode overlap loop, starting at the n-th decode batch, log every CUDA aten op, every
   ``write_host_ints`` launch and every cross-stream wait/record with its stream and a short Python
   stack. Used to attribute the eager launches in the inter-graph window. Adds host time to the
   two traced iterations only.
-* ``SGLANG_OPT_H137_LAZY_KVLENS=1``: ``eagle_prepare_for_decode`` uploads the per-request KV-length
+* ``SGLANG_OPT_SPEC_LAZY_KV_LENS_UPLOAD=1``: ``eagle_prepare_for_decode`` uploads the per-request KV-length
   pair (H27 host ints) only when the step allocates new KV pages, the only case that reads them
   (``alloc_for_spec_decode`` with ``num_needed_tokens > 0``). In the other steps the upload is a
   dead write on the schedule stream, which sits behind the WAR fence of the previous step and
@@ -29,14 +29,14 @@ def _on(name: str) -> bool:
 
 
 def lazy_kvlens() -> bool:
-    return _on("SGLANG_OPT_H137_LAZY_KVLENS")
+    return _on("SGLANG_OPT_SPEC_LAZY_KV_LENS_UPLOAD")
 
 
 # --------------------------------------------------------------------------------------------
 # Diagnostic trace
 # --------------------------------------------------------------------------------------------
 
-_TRACE_AT = int(os.environ.get("SGLANG_OPT_H137_TRACE", "0") or 0)
+_TRACE_AT = int(os.environ.get("SGLANG_OPT_SPEC_DECODE_TRACE", "0") or 0)
 _state = {"n": 0, "active": False, "seq": 0, "done": False}
 
 
@@ -158,7 +158,7 @@ def trace_tick(is_decode: bool, rank0: bool) -> None:
 
 
 # --------------------------------------------------------------------------------------------
-# SGLANG_OPT_H137_RING_PUBLISH: the step graph's output-ring commit and the FutureMap seq-lens
+# SGLANG_OPT_SPEC_STEP_GRAPH_RING_PUBLISH: the step graph's output-ring commit and the FutureMap seq-lens
 # publish (h44_glue.publish_in_graph) in one launch at the end of the step graph
 # --------------------------------------------------------------------------------------------
 
@@ -167,7 +167,7 @@ import triton.language as tl
 
 
 def ring_publish_on() -> bool:
-    return _on("SGLANG_OPT_H137_RING_PUBLISH")
+    return _on("SGLANG_OPT_SPEC_STEP_GRAPH_RING_PUBLISH")
 
 
 @triton.jit
@@ -232,7 +232,7 @@ _logged_rp = []
 
 
 # --------------------------------------------------------------------------------------------
-# SGLANG_OPT_H137_PRELUDE_FOLD: the B1 step's two eager input ops (the FutureMap seq-lens gather
+# SGLANG_OPT_SPEC_STEP_GRAPH_PRELUDE_FOLD: the B1 step's two eager input ops (the FutureMap seq-lens gather
 # ``new_seq_lens_buf[future_indices]`` and the relayed bonus-token cast ``bonus_tokens.to(int64)``)
 # are deferred and done by the step graph's prelude launch (h79_glue.prelude + these fields),
 # which writes both the live tensor and the graph's static input. Any path that does not replay
@@ -259,7 +259,7 @@ def set_fold_consumer(ready: bool) -> None:
 
 
 def fold_on() -> bool:
-    return _fold["ready"] and _on("SGLANG_OPT_H137_PRELUDE_FOLD")
+    return _fold["ready"] and _on("SGLANG_OPT_SPEC_STEP_GRAPH_PRELUDE_FOLD")
 
 
 def _fold_ok(t: torch.Tensor) -> bool:
@@ -470,7 +470,7 @@ def check_none_pending() -> None:
         _fold["ready"] = False
 
 
-CHECK = _on("SGLANG_OPT_H137_CHECK")
+CHECK = _on("SGLANG_OPT_SPEC_DECODE_PRELUDE_CHECK")
 _check = {"checked": 0, "mismatch": 0}
 
 

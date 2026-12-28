@@ -1,4 +1,4 @@
-// H130 KPOOL: _kpool_write_tail_and_maybe_compress_par_kernel (Triton, SGLANG_OPT_H26_KPOOL_PAR) as one CUDA launch
+// H130 KPOOL: _kpool_write_tail_and_maybe_compress_par_kernel (Triton, SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL) as one CUDA launch
 // with programmatic dependent launch, bit for bit the Triton kernel's outputs.
 // Grid (bs, 1 + MAX_CLOSED_POOLS), 128 threads (one per head dim). Program 0 writes the N new rows into the tail ring;
 // program 1 + p compresses closed pool p (online softmax over POOL_SIZE slots, Hadamard-128, ue8m0/fp32-scale FP8).

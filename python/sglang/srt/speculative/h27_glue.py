@@ -3,13 +3,13 @@
 Each switch replaces a chain of small launches or copy-engine transfers with fewer launches that
 write the same bytes to the same places:
 
-* ``SGLANG_OPT_H27_SIBLING_COPY``: the draft multi-step DSA backend's replay metadata for steps 2..K-1
+* ``SGLANG_OPT_DSA_DRAFT_SIBLING_METADATA_FUSED_COPY``: the draft multi-step DSA backend's replay metadata for steps 2..K-1
   (one fused base copy plus ~10 small copies per sibling, i.e. ~11 CUDA-graph memcpy nodes each) become
   one ``fused_metadata_copy_multi`` launch per three siblings plus one ``try_small_copy`` launch.
-* ``SGLANG_OPT_H27_HOST_INTS``: host-list uploads on the decode prelude (the KV-length pair of
+* ``SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS``: host-list uploads on the decode prelude (the KV-length pair of
   ``eagle_prepare_for_decode``, the mamba track positions) travel as kernel arguments instead of
   copy-engine H2D transfers; the mamba slot gather is one kernel.
-* ``SGLANG_OPT_H27_CHECK``: on eager (non-captured) calls, run the original path too and compare every
+* ``SGLANG_OPT_SPEC_DRAFT_GLUE_CHECK``: on eager (non-captured) calls, run the original path too and compare every
   destination byte (diagnostic; slow).
 """
 
@@ -30,9 +30,9 @@ def _on(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-SIBLING_COPY = _on("SGLANG_OPT_H27_SIBLING_COPY")
-HOST_INTS = _on("SGLANG_OPT_H27_HOST_INTS")
-CHECK = _on("SGLANG_OPT_H27_CHECK")
+SIBLING_COPY = _on("SGLANG_OPT_DSA_DRAFT_SIBLING_METADATA_FUSED_COPY")
+HOST_INTS = _on("SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS")
+CHECK = _on("SGLANG_OPT_SPEC_DRAFT_GLUE_CHECK")
 
 _logged = set()
 _check_stats = {"checked": 0, "mismatch": 0}
@@ -278,7 +278,7 @@ def gather_mamba_track_indices_host(mapping: torch.Tensor, req_pool_indices: tor
 # Row argmax with torch.argmax's semantics (first NaN wins, else first maximum), two launches
 # --------------------------------------------------------------------------------------------
 
-ARGMAX = _on("SGLANG_OPT_H27_ARGMAX")
+ARGMAX = _on("SGLANG_OPT_SPEC_SPLIT_ROW_ARGMAX")
 _ARGMAX_BLOCK = 4096
 
 

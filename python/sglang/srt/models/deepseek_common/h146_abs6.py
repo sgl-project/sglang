@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""H146 ABS6 serving hook (SGLANG_OPT_H146_ABS6=1, default off): the target DSA layers' verify absorb chain in one
+"""H146 ABS6 serving hook (SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH=1, default off): the target DSA layers' verify absorb chain in one
 clustered launch.
 
 Replaces, in forward_mla's absorb-under-indexer branch on alt_stream for a target-verify step with M <= 8 rows:
@@ -11,7 +11,7 @@ The per-layer state (A-fragment weight blob, output buffers, compiled kernel) is
 captured graphs take it. Outputs handed on are the stock branch's: q_nope / q_pe views of a [M, H, 256] bf16 buffer,
 k_pe, and q_nope_out_alt E4M3 [M, H, 512]; the KV rows are written (save_kv_cache off).
 Numerics: GEMMs fp32 in another order (Q2); bf16 roundings at the served points; E4M3 casts bitwise.
-SGLANG_OPT_H146_ABS6_CFG="cph,nst,evf,wkreg,qfirst" (default 4,11,0,0,1). SGLANG_OPT_H146_ABS6=2: also gated after the indexer
+SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH_CONFIG="cph,nst,evf,wkreg,qfirst" (default 4,11,0,0,1). SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH=2: also gated after the indexer
 logits completion on its own stream (layers/h146_gate.py).
 """
 from __future__ import annotations
@@ -23,8 +23,8 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-ENABLED = os.environ.get("SGLANG_OPT_H146_ABS6", "0").strip() not in ("", "0")
-_CFG = os.environ.get("SGLANG_OPT_H146_ABS6_CFG", "")
+ENABLED = os.environ.get("SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH", "0").strip() not in ("", "0")
+_CFG = os.environ.get("SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH_CONFIG", "")
 MAXM = 8
 
 

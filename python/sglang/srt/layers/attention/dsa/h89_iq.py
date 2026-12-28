@@ -1,4 +1,4 @@
-"""SGLANG_OPT_H89_IQ=1: DSA indexer q path in one launch (H89 IQ kernel, h89_iq.cu) for M <= 16 tokens.
+"""SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ=1: DSA indexer q path in one launch (H89 IQ kernel, h89_iq.cu) for M <= 16 tokens.
 
 Replaces, in the H26 captured verify / draft-extend indexer: wq_b GEMV (FlashInfer) + side-stream head gate (Triton)
 + its event join + fused q path (Triton). 32 clusters of 4 CTAs (one per indexer head); the CTA's wq_b rows and its
@@ -13,16 +13,16 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-_ENABLED = os.environ.get("SGLANG_OPT_H89_IQ", "0").strip() not in ("", "0")
-_PDL = os.environ.get("SGLANG_OPT_H89_IQ_PDL", "1").strip() not in ("", "0")
-# SGLANG_OPT_H89_IQ_NORM=1 (with H89_IQ): the kernel reads the RAW q_a and applies q_a_layernorm itself, so the q path
+_ENABLED = os.environ.get("SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ", "0").strip() not in ("", "0")
+_PDL = os.environ.get("SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_PDL", "1").strip() not in ("", "0")
+# SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_NORM=1 (with H89_IQ): the kernel reads the RAW q_a and applies q_a_layernorm itself, so the q path
 # no longer waits for the q norm (which moves to alt_stream for q_b); forward_mla stashes (q_raw, w, eps, event).
-_NORM = os.environ.get("SGLANG_OPT_H89_IQ_NORM", "0").strip() not in ("", "0")
-# SGLANG_OPT_H89_KG=1: indexer wk and the k-pool compress gate as ONE low-M GEMM ([wk; gate], 256 x 4096) on the
+_NORM = os.environ.get("SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_NORM", "0").strip() not in ("", "0")
+# SGLANG_OPT_DSA_INDEXER_FUSED_K_GATE_GEMM=1: indexer wk and the k-pool compress gate as ONE low-M GEMM ([wk; gate], 256 x 4096) on the
 # prelaunched k stream; key = k_norm(y[:, :128]) (strided view), score = y[:, 128:].
-_KG = os.environ.get("SGLANG_OPT_H89_KG", "0").strip() not in ("", "0")
-# SGLANG_OPT_H130_IQ_MR=1: SMEM sized for 8 token rows when M <= 8 (146 KB instead of 182 KB; offsets only, same bits)
-_MR = os.environ.get("SGLANG_OPT_H130_IQ_MR", "0").strip() not in ("", "0")
+_KG = os.environ.get("SGLANG_OPT_DSA_INDEXER_FUSED_K_GATE_GEMM", "0").strip() not in ("", "0")
+# SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_SMALL_M_ROWS=1: SMEM sized for 8 token rows when M <= 8 (146 KB instead of 182 KB; offsets only, same bits)
+_MR = os.environ.get("SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_SMALL_M_ROWS", "0").strip() not in ("", "0")
 MAX_M = 16
 _EXT = None
 _BROKEN = False
@@ -48,7 +48,7 @@ def _ext():
         from torch.utils.cpp_extension import load
 
         src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "h89_iq.cu")
-        bdir = os.environ.get("SGLANG_OPT_H89_BUILD_DIR", "/tmp/sglang_h89_iq")
+        bdir = os.environ.get("SGLANG_OPT_DSA_INDEXER_FUSED_Q_PROJ_BUILD_DIR", "/tmp/sglang_h89_iq")
         os.makedirs(bdir, exist_ok=True)
         _EXT = load(
             name="h89_iq",

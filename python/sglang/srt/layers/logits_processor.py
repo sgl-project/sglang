@@ -95,7 +95,7 @@ if TYPE_CHECKING:
     from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead
 
 import os as _h98_os
-_H98_HOP = _h98_os.environ.get("SGLANG_OPT_H98_HOP", "0") == "1"
+_H98_HOP = _h98_os.environ.get("SGLANG_OPT_NEXTN_DRAFT_HOP", "0") == "1"
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
@@ -656,7 +656,7 @@ class LogitsProcessor(nn.Module):
             ),
             enabled=self.do_tensor_parallel_all_gather and not self.use_attn_tp_group,
             skip_entry_sync=True,
-            allow_push=True,  # H145 SGLANG_OPT_H145_AGP (default off)
+            allow_push=True,  # H145 SGLANG_OPT_SYMM_MEM_ALL_GATHER_PUSH (default off)
         )
 
         chunking_group = None

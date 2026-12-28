@@ -179,7 +179,7 @@ from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
-_H137_TRACE = int(os.environ.get("SGLANG_OPT_H137_TRACE", "0") or 0) > 0
+_H137_TRACE = int(os.environ.get("SGLANG_OPT_SPEC_DECODE_TRACE", "0") or 0) > 0
 
 _is_npu = is_npu()
 

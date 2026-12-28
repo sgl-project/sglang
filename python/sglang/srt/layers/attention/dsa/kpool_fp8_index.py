@@ -1846,7 +1846,7 @@ def _kpool_write_tail_and_maybe_compress_par_kernel(
     ROUND_SCALE: tl.constexpr,
     HAS_EFFECTIVE_N: tl.constexpr,
 ):
-    """SGLANG_OPT_H26_KPOOL_PAR: _kpool_write_tail_and_maybe_compress_kernel with grid (bs, 1 + MAX_CLOSED_POOLS).
+    """SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL: _kpool_write_tail_and_maybe_compress_kernel with grid (bs, 1 + MAX_CLOSED_POOLS).
     Program 0 writes the N new rows into the tail ring; program 1 + p compresses closed pool p. A pool slot
     holding a row written by this launch is read from key/score cast through the tail dtype (the value the
     store-then-load of the serial kernel returns); older slots are read from the tail, which this launch does
@@ -1943,10 +1943,10 @@ def _kpool_write_tail_and_maybe_compress_par_kernel(
             tl.store(buf_fp32_ptr + out_s_offset, scale)
 
 
-_H26_KPOOL_PAR = os.environ.get("SGLANG_OPT_H26_KPOOL_PAR", "0").strip() not in ("", "0")
-# SGLANG_OPT_H26_TOPK_PAD=1: the paged k-pool top-k (verify / draft extend) also emits the padded
+_H26_KPOOL_PAR = os.environ.get("SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL", "0").strip() not in ("", "0")
+# SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE=1: the paged k-pool top-k (verify / draft extend) also emits the padded
 # sparse-MLA page table + lengths, so the backend skips pad_trtllm_nope_sparse_page_table.
-_H26_TOPK_PAD = os.environ.get("SGLANG_OPT_H26_TOPK_PAD", "0").strip() not in ("", "0")
+_H26_TOPK_PAD = os.environ.get("SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE", "0").strip() not in ("", "0")
 
 
 def kpool_write_tail_and_maybe_compress(

@@ -1,6 +1,6 @@
 """H44 per-cycle glue cuts for the EAGLE topk-1 decode step (opt-in, bitwise identical).
 
-* ``SGLANG_OPT_H44_CONV_MULTI``: the KDA verify commit's conv rollback + track snapshot. The stock
+* ``SGLANG_OPT_KDA_CONV_COMMIT_ONE_LAUNCH``: the KDA verify commit's conv rollback + track snapshot. The stock
   loop issues, per conv group, ``fused_conv_window_scatter_with_mask`` for the accept set and again
   for the track set, and each call first launches its own int32 casts and an ``arange`` for the
   source rows (about 7 graph nodes per cycle for GLM-5.3-Flash). This issues the existing
@@ -8,7 +8,7 @@
   copies (source row = request index, as the ``arange`` gives; steps < 0 skipped; same bounds
   checks), for both index sets, in one launch. The accept and track sets write disjoint pool
   slots (the working slot vs the ping-pong track slot), so their order does not matter.
-* ``SGLANG_OPT_H44_CHECK``: on eager (non-captured) calls, run the stock path on cloned
+* ``SGLANG_OPT_SPEC_STEP_GRAPH_GLUE_CHECK``: on eager (non-captured) calls, run the stock path on cloned
   destinations too and compare every byte (diagnostic; slow).
 """
 
@@ -26,9 +26,9 @@ def _on(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-CONV_MULTI = _on("SGLANG_OPT_H44_CONV_MULTI")
-CHECK = _on("SGLANG_OPT_H44_CHECK")
-DIAG = _on("SGLANG_OPT_H44_DIAG")
+CONV_MULTI = _on("SGLANG_OPT_KDA_CONV_COMMIT_ONE_LAUNCH")
+CHECK = _on("SGLANG_OPT_SPEC_STEP_GRAPH_GLUE_CHECK")
+DIAG = _on("SGLANG_OPT_SPEC_STEP_GRAPH_GLUE_DIAG")
 
 _logged = set()
 check_stats = {"checked": 0, "mismatch": 0}
@@ -138,13 +138,13 @@ def kda_conv_commit_multi(
 
 
 # --------------------------------------------------------------------------------------------
-# Step-graph replay prelude: input copy + host ints in one launch (SGLANG_OPT_H44_PRELUDE)
+# Step-graph replay prelude: input copy + host ints in one launch (SGLANG_OPT_SPEC_STEP_GRAPH_FUSED_PRELUDE)
 # --------------------------------------------------------------------------------------------
 
 import triton
 import triton.language as tl
 
-PRELUDE = _on("SGLANG_OPT_H44_PRELUDE")
+PRELUDE = _on("SGLANG_OPT_SPEC_STEP_GRAPH_FUSED_PRELUDE")
 
 
 @triton.jit(
@@ -303,10 +303,10 @@ def small_copy_with_ints(dsts, srcs, int_dsts, int_values) -> bool:
 
 
 # --------------------------------------------------------------------------------------------
-# FutureMap publish inside the step graph (SGLANG_OPT_H44_GRAPH_PUBLISH)
+# FutureMap publish inside the step graph (SGLANG_OPT_SPEC_STEP_GRAPH_PUBLISH_IN_GRAPH)
 # --------------------------------------------------------------------------------------------
 
-GRAPH_PUBLISH = _on("SGLANG_OPT_H44_GRAPH_PUBLISH")
+GRAPH_PUBLISH = _on("SGLANG_OPT_SPEC_STEP_GRAPH_PUBLISH_IN_GRAPH")
 
 
 def graph_publish_target(on_publish):
@@ -363,7 +363,7 @@ _named_checks: dict = {}
 
 
 def record_check(name: str, ok: bool) -> None:
-    """SGLANG_OPT_H44_CHECK bookkeeping for the step-graph checks (mega runner)."""
+    """SGLANG_OPT_SPEC_STEP_GRAPH_GLUE_CHECK bookkeeping for the step-graph checks (mega runner)."""
     st = _named_checks.setdefault(name, [0, 0])
     st[0] += 1
     st[1] += 0 if ok else 1

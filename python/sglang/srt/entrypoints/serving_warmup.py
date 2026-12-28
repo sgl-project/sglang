@@ -1,4 +1,4 @@
-"""Startup serving warmup (SGLANG_SERVING_WARMUP=1): run the serving shapes once
+"""Startup serving warmup (SGLANG_ENABLE_SERVING_WARMUP=1): run the serving shapes once
 before the first client request, so no one-time cost lands on a served request.
 
 What it runs, through the TokenizerManager like any request (default sampling of
@@ -64,7 +64,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def enabled() -> bool:
-    return os.environ.get("SGLANG_SERVING_WARMUP", "").strip() not in ("", "0", "false")
+    return os.environ.get("SGLANG_ENABLE_SERVING_WARMUP", "").strip() not in ("", "0", "false")
 
 
 def _ids(rng: random.Random, n: int, vocab: int) -> List[int]:

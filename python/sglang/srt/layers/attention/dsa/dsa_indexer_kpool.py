@@ -92,27 +92,33 @@ _HEAD_GATE_SIDE = os.environ.get("SGLANG_OPT_INDEXER_HEAD_GATE_SIDE", "0").strip
 )
 
 
-# SGLANG_OPT_H26_DSA_SCHED=1 (H26): captured target-verify / draft-extend indexer with a dependency-minimal
+# SGLANG_OPT_DSA_INDEXER_STREAM_SCHED=1 (H26): captured target-verify / draft-extend indexer with a dependency-minimal
 # schedule. Same kernels on the same inputs (bit-exact), only the graph edges change:
 #   - the head gate runs on its own stream (it no longer sits ahead of the compress-gate GEMM),
 #   - the k chain (wk, k_norm) and the k-pool write run on alt_stream joined only to the compress gate
 #     (not to wq_b on the main stream),
 #   - the paged-MQA / top-k metadata (pooled page table, DeepGEMM schedule) is built on the head-gate
 #     stream, off the q chain (draft extend builds it per call).
-_H26_DSA_SCHED = os.environ.get("SGLANG_OPT_H26_DSA_SCHED", "0").strip() not in ("", "0")
-# SGLANG_OPT_H26_PRELAUNCH=1|2 (with DSA_SCHED): the x-only indexer ops are forked from the layer input,
-# before fused_a, instead of after the q/kv norms: 1 = head gate + compress gate, 2 = also wk -> k_norm.
-_H26_ABSORB_AFTER_WQB = os.environ.get("SGLANG_OPT_H26_ABSORB_AFTER_WQB", "0").strip() not in ("", "0")
-_H26_PRELAUNCH = int(os.environ.get("SGLANG_OPT_H26_PRELAUNCH", "0") or 0) if _H26_DSA_SCHED else 0
-# SGLANG_OPT_H87_NEXTN_LOGITS: score a request's verify / draft-extend rows as one next_n query of deep_gemm's
+_H26_DSA_SCHED = os.environ.get("SGLANG_OPT_DSA_INDEXER_STREAM_SCHED", "0").strip() not in ("", "0")
+# SGLANG_OPT_DSA_INDEXER_PRELAUNCH=1 (with DSA_SCHED): the x-only indexer ops (head gate + compress gate and
+# wk -> k_norm) are forked from the layer input, before fused_a, instead of after the q/kv norms, and the absorb
+# chain is captured after wq_b (v1: H26_PRELAUNCH=2 + H26_ABSORB_AFTER_WQB=1; the head-gate-only level is gone).
+_H26_ABSORB_AFTER_WQB = os.environ.get("SGLANG_OPT_DSA_INDEXER_PRELAUNCH", "0").strip() not in ("", "0")
+_H26_PRELAUNCH = (2 if _H26_ABSORB_AFTER_WQB else 0) if _H26_DSA_SCHED else 0
+# SGLANG_OPT_DSA_VERIFY_LOGITS_NEXT_N_LAYOUT=1 (v1 H87_NEXTN_LOGITS=1): score a request's verify / draft-extend rows as one next_n query of deep_gemm's
 # paged-MQA logits (q [B, n, H, D], 2D context lens = each row's own pooled length, the request's block-table row)
 # instead of n one-row requests: DeepGEMM then streams the pooled index K once per 4-row Q block (2x for n = 6)
 # instead of once per row (6x). Same kernel, same per-logit MMA column and reduction: bit-identical logits
 # (kb-h87 bench_nn, 0 mismatches 32k-576k, B1/B2). Faster from ~100k context (-2.0 us/call at 400k, -4.0 at 576k),
 # +0.6 at 32k (fewer work items).
-# =2: the same layout on sgl-nvidia-mega's paged_logits_q6_fp8 (DeepGEMM's kernel with all n rows in one Q block:
-# the index K streams once per request), when it loads; else =1's DeepGEMM call.
-_H87_NEXTN = int(os.environ.get("SGLANG_OPT_H87_NEXTN_LOGITS", "0").strip() or 0)
+# SGLANG_OPT_DSA_VERIFY_LOGITS_ONE_PASS=1 (v1 H87_NEXTN_LOGITS=2): the same layout on sgl-nvidia-mega's
+# paged_logits_q6_fp8 (DeepGEMM's kernel with all n rows in one Q block: the index K streams once per request), when
+# it loads; else NEXT_N_LAYOUT's DeepGEMM call.
+_H87_NEXTN = (
+    2
+    if os.environ.get("SGLANG_OPT_DSA_VERIFY_LOGITS_ONE_PASS", "0").strip() not in ("", "0")
+    else (1 if os.environ.get("SGLANG_OPT_DSA_VERIFY_LOGITS_NEXT_N_LAYOUT", "0").strip() not in ("", "0") else 0)
+)
 _H87_Q6 = None
 
 
@@ -124,7 +130,7 @@ def _h87_q6_module():
             try:
                 from sgl_nvidia_mega.glm5_next.sm103.attention import paged_logits_q6_fp8
 
-                rows = int(os.environ.get("SGLANG_OPT_H87_Q6_ROWS", "6") or 6)
+                rows = int(os.environ.get("SGLANG_OPT_DSA_VERIFY_LOGITS_ONE_PASS_ROWS", "6") or 6)
                 paged_logits_q6_fp8.load_kernel(torch.cuda.current_device(), rows, 64)
                 _H87_Q6 = paged_logits_q6_fp8
                 logger.info("H87: paged_logits_q6_fp8 loaded (rows %d)", rows)
@@ -133,12 +139,13 @@ def _h87_q6_module():
     return _H87_Q6 or None
 
 
-# SGLANG_OPT_H109_LOGITS=1|2 (with H87_NEXTN_LOGITS>=2, on the H26 DSA_SCHED path): a single request's verify /
+# SGLANG_OPT_DSA_VERIFY_LOGITS_B1_DYNAMIC_TILES=1 (v1 H109_LOGITS=2; with VERIFY_LOGITS_ONE_PASS, on the
+# DSA_INDEXER_STREAM_SCHED path): a single request's verify /
 # draft-extend rows on sgl-nvidia-mega's paged_logits_h109 (no schedule metadata, tiles grabbed from a device
 # counter, double-buffered TMEM drain) instead of paged_logits_q6_fp8. Bit-identical logits (kb-h109 bench, 0
 # mismatches 32k-557k). =2: the kernel reads the context length / block table and starts the index-K loads before
 # griddepcontrol.wait (their writers are joined streams, full graph edges; q / weights are read after the wait).
-_H109_LOGITS = int(os.environ.get("SGLANG_OPT_H109_LOGITS", "0").strip() or 0)
+_H109_LOGITS = 2 if os.environ.get("SGLANG_OPT_DSA_VERIFY_LOGITS_B1_DYNAMIC_TILES", "0").strip() not in ("", "0") else 0
 _H109 = None
 
 
@@ -150,14 +157,14 @@ def _h109_module():
             try:
                 from sgl_nvidia_mega.glm5_next.sm103.attention import paged_logits_h109
 
-                rows = int(os.environ.get("SGLANG_OPT_H87_Q6_ROWS", "6") or 6)
+                rows = int(os.environ.get("SGLANG_OPT_DSA_VERIFY_LOGITS_ONE_PASS_ROWS", "6") or 6)
                 paged_logits_h109.load_kernel(torch.cuda.current_device(), rows, 64)
                 _H109 = paged_logits_h109
                 logger.info("H109: paged_logits_h109 loaded (rows %d, prewait %d)", rows, int(_H109_LOGITS >= 2))
             except Exception as e:  # noqa: BLE001
                 logger.warning("H109: paged_logits_h109 unavailable, using q6: %r", e)
     return _H109 or None
-# SGLANG_OPT_H26_KPOOL_PAR=1 (kpool_fp8_index.py): k-pool tail write + compress, one program per closed pool.
+# SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL=1 (kpool_fp8_index.py): k-pool tail write + compress, one program per closed pool.
 
 
 def _should_fuse_kpool_topk(metadata: BaseIndexerMetadata) -> bool:
@@ -1170,7 +1177,7 @@ class IndexerKPool(MultiPlatformOp):
 
     def _h87_nextn_layout(self, forward_batch: ForwardBatch, metadata: BaseIndexerMetadata, dec) -> Optional[tuple]:
         """(next_n, 2D pooled context lens [B, n], block table [B, n * W] whose row b starts with request b's
-        table, schedule metadata) for SGLANG_OPT_H87_NEXTN_LOGITS, or None when the rows are not B x n."""
+        table, schedule metadata) for SGLANG_OPT_DSA_VERIFY_LOGITS_NEXT_N_LAYOUT / _ONE_PASS, or None when the rows are not B x n."""
         if not (
             forward_batch.forward_mode.is_target_verify()
             or forward_batch.forward_mode.is_draft_extend_v2()
@@ -1197,7 +1204,7 @@ class IndexerKPool(MultiPlatformOp):
         return (next_n, cl2, bt2, md2)
 
     def h143_xmeta_pre(self, forward_batch: ForwardBatch, layer_id: int) -> bool:
-        """SGLANG_OPT_H143_XMETA: post _h26_topk_meta for a draft-extend forward from the start of the draft model's
+        """SGLANG_OPT_DSA_DRAFT_EXTEND_EARLY_TOPK_METADATA: post _h26_topk_meta for a draft-extend forward from the start of the draft model's
         forward (meta stream, forked from the current stream). The indexer's H26 branch takes it (xmeta_take);
         h143_xmeta_join joins it if the branch was not taken. Returns whether it was posted."""
         if not (
@@ -2095,7 +2102,7 @@ class IndexerKPool(MultiPlatformOp):
         return self._get_topk_paged(forward_batch, layer_id, q_fp8, weights, metadata)
 
     def h26_prelaunch(self, x: torch.Tensor) -> None:
-        """SGLANG_OPT_H26_PRELAUNCH: fork the x-only indexer ops from the layer input (before fused_a).
+        """SGLANG_OPT_DSA_INDEXER_PRELAUNCH: fork the x-only indexer ops from the layer input (before fused_a).
         Consumed by _forward_cuda_target_verify_h26; h26_join() joins them if another path ran."""
         if not _H26_PRELAUNCH or self.h26_side_stream is None or self.compress_gate_stream is None:
             return
@@ -2174,7 +2181,7 @@ class IndexerKPool(MultiPlatformOp):
         plan,
         h89_st=None,
     ) -> torch.Tensor:
-        """SGLANG_OPT_H26_DSA_SCHED: the captured verify / draft-extend indexer of
+        """SGLANG_OPT_DSA_INDEXER_STREAM_SCHED: the captured verify / draft-extend indexer of
         _forward_cuda_target_verify (dual stream, fused q path, no rope) with only the true data edges:
 
           main:  wq_b -> [wait head gate] -> fused q path -> [wait k-pool write, meta] -> logits -> top-k

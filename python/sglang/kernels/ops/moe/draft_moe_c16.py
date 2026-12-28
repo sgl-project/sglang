@@ -624,8 +624,8 @@ class DraftMoeC16:
 
 
 def defs_from_env() -> tuple:
-    """SGLANG_OPT_H117_DEFS="ROUTER=1,NS=8,..." overrides (bench / A/B only)."""
-    s = os.environ.get("SGLANG_OPT_H117_DEFS", "").strip()
+    """SGLANG_OPT_NEXTN_DRAFT_MOE_BUILD_OPTIONS="ROUTER=1,NS=8,..." overrides (bench / A/B only)."""
+    s = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_MOE_BUILD_OPTIONS", "").strip()
     out = []
     for kv in filter(None, (x.strip() for x in s.split(","))):
         k, v = kv.split("=")

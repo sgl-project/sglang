@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""H145 (SGLANG_OPT_H145_TERM=1): the terminal mHC layer's tail in one PDL launch.
+"""H145 (SGLANG_OPT_MHC_TERMINAL_FUSED_NORM=1): the terminal mHC layer's tail in one PDL launch.
 
 The target's last layer finishes unfused: ``mhc_post`` (tilelang; the post mix of the reduced FFN output into the 4
 residual streams, rounded to bf16), ``hc_contract`` (torch ``mean`` over the 4 streams, bf16), then the model's final
@@ -26,8 +26,8 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-ENABLED = os.environ.get("SGLANG_OPT_H145_TERM", "0").strip() not in ("", "0")
-_MAX_ROWS = int(os.environ.get("SGLANG_OPT_H145_TERM_MAX_ROWS", "32") or 32)
+ENABLED = os.environ.get("SGLANG_OPT_MHC_TERMINAL_FUSED_NORM", "0").strip() not in ("", "0")
+_MAX_ROWS = int(os.environ.get("SGLANG_OPT_MHC_TERMINAL_FUSED_NORM_MAX_ROWS", "32") or 32)
 HID = 4096
 HC = 4
 

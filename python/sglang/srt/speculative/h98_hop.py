@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """H98: the NextN draft step boundary in one kernel (sglang/kernels/ops/speculative/draft_hop.py).
 
-SGLANG_OPT_H98_HOP=1 (default off): on an EAGLE topk=1 draft-decode chain with the top-1 sink
+SGLANG_OPT_NEXTN_DRAFT_HOP=1 (default off): on an EAGLE topk=1 draft-decode chain with the top-1 sink
 (SGLANG_SPEC_DRAFT_TOPK1_SINK) and the argmax exchange, draft step i (every step but the chain's last) stops after its
 LM-head GEMV: the logits processor parks the bf16 vocab shard and the step's DraftTopk1Sink here and marks the sink
 filled. Step i+1's NextN forward then runs the hop kernel first: top-1 exchange + finalize + sink writes, embedding
 gather, eh_norm, row-parallel eh_proj (this rank's K slice) and its one-shot all-reduce, giving the eh_proj output in
 place of the served partials / all-reduce / finalize / embed+eh_norm / replicated eh_proj chain.
-SGLANG_OPT_H98_HOP_FRONT=1 (default 1 under HOP): the first draft decode step and the draft extend (SGLANG_OPT_H98_HOP_EXTEND, default 1) run the same kernel
+SGLANG_OPT_NEXTN_DRAFT_HOP_FRONT=1 (default 1 under HOP): the first draft decode step and the draft extend (SGLANG_OPT_NEXTN_DRAFT_HOP_EXTEND, default 1) run the same kernel
 in front-only mode (token ids given).
 Numerics: token, sink writes and the eh_proj input are bit-identical; eh_proj's fp32 dot products are summed in another
 order (rank partials) and rounded once to bf16: accumulation order only.
@@ -22,10 +22,10 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-ENABLED = os.environ.get("SGLANG_OPT_H98_HOP", "0") == "1"
-FRONT = ENABLED and os.environ.get("SGLANG_OPT_H98_HOP_FRONT", "1") == "1"
-# the draft extend's front-only hop (rows = draft tokens per request); SGLANG_OPT_H98_HOP_EXTEND=0 keeps it served
-EXTEND = FRONT and os.environ.get("SGLANG_OPT_H98_HOP_EXTEND", "1") == "1"
+ENABLED = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_HOP", "0") == "1"
+FRONT = ENABLED and os.environ.get("SGLANG_OPT_NEXTN_DRAFT_HOP_FRONT", "1") == "1"
+# the draft extend's front-only hop (rows = draft tokens per request); SGLANG_OPT_NEXTN_DRAFT_HOP_EXTEND=0 keeps it served
+EXTEND = FRONT and os.environ.get("SGLANG_OPT_NEXTN_DRAFT_HOP_EXTEND", "1") == "1"
 MAX_ROWS = 12
 
 _STATE = {}

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""H146 ABS6 gate (SGLANG_OPT_H146_ABS6=2): the target-verify absorb launch waits for the indexer logits to complete,
+"""H146 ABS6 gate (SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH=2): the target-verify absorb launch waits for the indexer logits to complete,
 on its own stream forked from alt_stream, so it cannot take the SMs the logits needs; it then runs beside the top-k
 (PDL-pending on the logits, so placed first) and must end before the sparse attention. Scheduling dependency only.
 """
@@ -7,7 +7,7 @@ import os
 
 import torch
 
-MODE = int(os.environ.get("SGLANG_OPT_H146_ABS6", "0").strip() or 0)
+MODE = int(os.environ.get("SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH", "0").strip() or 0)
 _ev = None
 _stream = None
 

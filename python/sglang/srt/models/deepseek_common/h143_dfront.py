@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""H143 DFRONT serving hook: the MTP draft layer's attention front in draft decode at M = 1 (SGLANG_OPT_H143_DFRONT=1).
+"""H143 DFRONT serving hook: the MTP draft layer's attention front in draft decode at M = 1 (SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT=1).
 
 Replaces, for the NextN (draft) DSA layer in a captured draft-decode step with one token:
   input_layernorm -> fused q/kv_a GEMV -> q_a_layernorm / kv_a_layernorm -> q_b -> w_kc bmm -> E4M3 q cast and the
@@ -25,8 +25,8 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-ENABLED = os.environ.get("SGLANG_OPT_H143_DFRONT", "0").strip() not in ("", "0")
-_CFG = os.environ.get("SGLANG_OPT_H143_DFRONT_CFG", "")  # "ncta_a,g,trig_a,trig_b,poll_ns,clu"
+ENABLED = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT", "0").strip() not in ("", "0")
+_CFG = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT_CONFIG", "")  # "ncta_a,g,trig_a,trig_b,poll_ns,clu"
 
 
 def _cfg():

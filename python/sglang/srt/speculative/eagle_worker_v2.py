@@ -1647,7 +1647,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # tensor) in one small-index launch.
             dsa_seed_topk_indices = (
                 dsa_extend_topk_capture.index_select(0, select_index)
-                if envs.SGLANG_OPT_H77_SEED_INDEX_SELECT.get()
+                if envs.SGLANG_OPT_DSA_SEED_ROWS_INDEX_SELECT.get()
                 and select_index.dim() == 1
                 else dsa_extend_topk_capture[select_index]
             )

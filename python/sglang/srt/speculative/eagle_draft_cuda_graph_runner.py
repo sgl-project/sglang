@@ -796,11 +796,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             copy_dsts.append(buffers.bootstrap_room_ids_int[:raw_bs])
             copy_srcs.append(forward_batch.bootstrap_room_ids_int)
-        # H79 (SGLANG_OPT_H79_DRAFT_COPY): at small batch the hidden-state and DSA-seed copies
+        # H79 (SGLANG_OPT_SPEC_DRAFT_DECODE_GROUPED_COPY): at small batch the hidden-state and DSA-seed copies
         # join the grouped copy (one small-copy launch instead of two more copy nodes); same
         # bytes into disjoint buffers.
         h79_hidden = h79_seed = False
-        if os.environ.get("SGLANG_OPT_H79_DRAFT_COPY", "") == "1":
+        if os.environ.get("SGLANG_OPT_SPEC_DRAFT_DECODE_GROUPED_COPY", "") == "1":
             hs = forward_batch.spec_info.hidden_states
             if (
                 buffers.hidden_states is not None

@@ -1236,7 +1236,7 @@ class Glm5NextModel(nn.Module):
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-            # H145 SGLANG_OPT_H145_TERM: the terminal layer's FFN update may fuse post + contract + this norm
+            # H145 SGLANG_OPT_MHC_TERMINAL_FUSED_NORM: the terminal layer's FFN update may fuse post + contract + this norm
             from sglang.srt.layers.layer_boundary.residual import h145_term
 
             if h145_term.ENABLED and self.end_layer > self.start_layer:
@@ -2151,7 +2151,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             DeepseekV2WeightLoaderMixin.post_load_weights(
                 self, is_nextn=is_nextn, weight_names=weight_names
             )
-        # SGLANG_OPT_H146_ABS6: the normal load path ends here (w_kc is set by the mixin above)
+        # SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH: the normal load path ends here (w_kc is set by the mixin above)
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):
             from sglang.srt.models.deepseek_common import h146_abs6 as _h146
 
@@ -2168,7 +2168,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # call only this.
         if not is_nextn:
             self._prepare_fused_decode_layers()
-            # SGLANG_OPT_H146_ABS6: per-layer A-fragment weight blobs + compiled kernel, before graph capture
+            # SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH: per-layer A-fragment weight blobs + compiled kernel, before graph capture
             from sglang.srt.models.deepseek_common import h146_abs6 as _h146
 
             if _h146.ENABLED:
@@ -2190,11 +2190,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
         sharded over the node-local TP ranks (each builds its share, a barrier,
         then every rank loads all of them from the shared on-disk JIT caches).
         A plain startup warmup: nothing persists beyond what the engines' own
-        compile caches already keep. Switch: SGLANG_MHC_PREFILL_PREWARM (default:
-        on when SGLANG_SERVING_WARMUP is on)."""
-        flag = os.environ.get("SGLANG_MHC_PREFILL_PREWARM", "").strip().lower()
+        compile caches already keep. Switch: SGLANG_ENABLE_MHC_PREFILL_PREWARM (default:
+        on when SGLANG_ENABLE_SERVING_WARMUP is on)."""
+        flag = os.environ.get("SGLANG_ENABLE_MHC_PREFILL_PREWARM", "").strip().lower()
         if flag == "":
-            flag = os.environ.get("SGLANG_SERVING_WARMUP", "").strip().lower()
+            flag = os.environ.get("SGLANG_ENABLE_SERVING_WARMUP", "").strip().lower()
         if flag in ("", "0", "false", "no", "off"):
             return
         if getattr(self, "_mhc_prefill_prewarmed", False):

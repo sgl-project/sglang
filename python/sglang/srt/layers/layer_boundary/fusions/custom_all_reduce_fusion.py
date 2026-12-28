@@ -208,22 +208,22 @@ def install_terminal_finalize(
 
 
 class DraftAllReduceFusion(CustomAllReduceFusion):
-    """H86 (SGLANG_OPT_H86_DRAFT_AR_FUSION=1): the push-plane fusion on the single-layer NextN/MTP draft.
+    """H86 (SGLANG_OPT_NEXTN_DRAFT_AR_FUSION=1): the push-plane fusion on the single-layer NextN/MTP draft.
 
     Post-attention boundary: all-reduce + residual add + RMSNorm in one kernel. Final norm: the deferred MoE
     finalize + shared-expert add + all-reduce + residual add + shared_head RMSNorm in one kernel (the model passes
     :meth:`terminal_adapter` as ``final_norm(finalize_norm=...)``). Draft decode and target-verify rows, plus draft
-    extend with SGLANG_OPT_H86_DRAFT_AR_EXTEND=1. BF16 all-reduce, FP32 sums: accumulation order only.
+    extend with SGLANG_OPT_NEXTN_DRAFT_AR_FUSION_EXTEND=1. BF16 all-reduce, FP32 sums: accumulation order only.
     """
 
     def __init__(self, *, hidden_size: int) -> None:
         super().__init__(hidden_size=hidden_size, defers_finalize=False)
         import os
 
-        self.allow_draft_extend = os.environ.get("SGLANG_OPT_H86_DRAFT_AR_EXTEND", "0") == "1"
-        # SGLANG_OPT_H86_DRAFT_AR_POSTATTN=0: keep the stock AR + add_rmsnorm at the post-attention boundary and fuse
+        self.allow_draft_extend = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_AR_FUSION_EXTEND", "0") == "1"
+        # SGLANG_OPT_NEXTN_DRAFT_AR_FUSION_POST_ATTN=0: keep the stock AR + add_rmsnorm at the post-attention boundary and fuse
         # only the final norm (finalize + AR + add + norm); at TP8 the 4-CTA fused push lost ~1.4 us there (t1).
-        self.fuse_post_attn = os.environ.get("SGLANG_OPT_H86_DRAFT_AR_POSTATTN", "1") == "1"
+        self.fuse_post_attn = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_AR_FUSION_POST_ATTN", "1") == "1"
         self.final_norm_weight: Optional[torch.Tensor] = None
 
     def ffn_input_fusions(self, plan) -> tuple:

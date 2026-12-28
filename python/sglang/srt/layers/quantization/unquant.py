@@ -507,12 +507,12 @@ def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     return key in _BF16_SPLITK_TUNED_TACTICS or key in _active_warp_splitk_tactics
 
 
-# H83: SGLANG_OPT_FUSED_A_FI=1 sends the MLA fused q_a/kv_a linear (M <= 16, bias-free BF16) to the
+# H83: SGLANG_OPT_MLA_FUSED_A_FLASHINFER=1 sends the MLA fused q_a/kv_a linear (M <= 16, bias-free BF16) to the
 # regular dispatch instead of the dsv3 fused_a JIT, so under CUDA graph capture it runs FlashInfer's
 # autotuned cute-dsl mm_bf16 like every other low-M BF16 linear (_bf16_low_m_autotune). kb-h83 s1
 # (GB300, cold weights, graph + PDL), 2048x4096: M=1 6.77 -> 3.42 us, M=6 7.03 -> 3.53 us. Same BF16
 # products, FP32 accumulation, BF16 out: accumulation order only. Eager calls keep the stock dispatch.
-_FUSED_A_FI = os.environ.get("SGLANG_OPT_FUSED_A_FI", "0").strip().lower() in ("1", "true", "yes")
+_FUSED_A_FI = os.environ.get("SGLANG_OPT_MLA_FUSED_A_FLASHINFER", "0").strip().lower() in ("1", "true", "yes")
 
 
 def prefer_bf16_splitk_over_fused_a(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -840,12 +840,12 @@ def _glm_tp4_splitk(
     return out.view(*x.shape[:-1], key[1])
 
 
-# H130: SGLANG_OPT_H130_FA_STAGES=S runs the MLA fused q_a/kv_a GEMM (N 2048, K 4096, 2 <= M <= 8) on FlashInfer's warp
+# H130: SGLANG_OPT_MLA_FUSED_A_SPLITK_STAGES=S runs the MLA fused q_a/kv_a GEMM (N 2048, K 4096, 2 <= M <= 8) on FlashInfer's warp
 # split-K with the autotuner's tactic shape (16, 8, 256, *, 2) but an S-stage ring (default tactic: 16 stages, 194 KB
 # SMEM, the whole K in flight). Same MMAs, same per-warp K order: bit-identical output (the ring depth only bounds the
 # loads in flight). At S=6 (74 KB) the H89 IQ kernel (M-sized SMEM, 146 KB) fits beside it on one SM, so its PDL
 # early launch streams the wq_b weights while fused_a runs.
-_H130_FA_STAGES = int(os.environ.get("SGLANG_OPT_H130_FA_STAGES", "0") or 0)
+_H130_FA_STAGES = int(os.environ.get("SGLANG_OPT_MLA_FUSED_A_SPLITK_STAGES", "0") or 0)
 _h130_fa_compiled: set = set()
 
 

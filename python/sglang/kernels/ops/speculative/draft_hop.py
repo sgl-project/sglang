@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""H98: the NextN draft step boundary ("hop") in one launch (SGLANG_OPT_H98_HOP).
+"""H98: the NextN draft step boundary ("hop") in one launch (SGLANG_OPT_NEXTN_DRAFT_HOP).
 
 Served TP8 chain between draft step i's LM head and step i+1's decoder layer:
   _draft_topk1_shard_partials -> CA-v2 1-shot push all-reduce -> _draft_topk1_partials_finalize
@@ -34,8 +34,8 @@ import torch
 
 # H143: early PDL trigger in the hop (after its griddepcontrol.wait) at rows == 1, so the H143 DFRONT front launches
 # under the hop and preloads its weights. Only with DFRONT on (its kernels wait on the hop before any read).
-_H143_HOP_TRIG = (os.environ.get("SGLANG_OPT_H143_DFRONT", "0") == "1"
-                  and os.environ.get("SGLANG_OPT_H143_HOP_TRIG", "1") == "1")
+_H143_HOP_TRIG = (os.environ.get("SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT", "0") == "1"
+                  and os.environ.get("SGLANG_OPT_NEXTN_DRAFT_HOP_EARLY_TRIGGER", "1") == "1")
 
 logger = logging.getLogger(__name__)
 
@@ -378,10 +378,10 @@ def _kernel(world: int, h143_trig: int = 0):
 
     ks = 2 * HID // world
     major, minor = torch.cuda.get_device_capability()
-    cubin = jit.compile_source(SOURCE, f"h98_draft_hop_w{world}_s{os.environ.get('SGLANG_OPT_H98_SPINMAX', '0')}"
+    cubin = jit.compile_source(SOURCE, f"h98_draft_hop_w{world}_s{os.environ.get('SGLANG_OPT_NEXTN_DRAFT_HOP_SPINMAX', '0')}"
                                + (f"_h143t" if h143_trig else ""), f"sm_{major}{minor}a",
                                ("-std=c++17", f"-DKS={ks}", f"-DW={world}", f"-DH143_TRIG={int(h143_trig)}",
-                                f"-DSPINMAX={int(os.environ.get('SGLANG_OPT_H98_SPINMAX', '0'))}"))
+                                f"-DSPINMAX={int(os.environ.get('SGLANG_OPT_NEXTN_DRAFT_HOP_SPINMAX', '0'))}"))
     smem = (RPC * ks + MAXR * ks) * 2
     return jit.load(cubin, "draft_hop", (NT, 1, 1), smem)
 

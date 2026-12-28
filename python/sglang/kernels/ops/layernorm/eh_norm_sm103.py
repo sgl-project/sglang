@@ -134,9 +134,9 @@ def fused_eh_norm_sm103(
 
 
 def is_embed_eh_norm_fused_enabled() -> bool:
-    """SGLANG_OPT_H86_EMBED_EH_NORM=1 (needs SGLANG_OPT_EH_NORM_SM103=1): the NextN draft's embedding gather
+    """SGLANG_OPT_NEXTN_EMBED_EH_NORM_FUSED=1 (needs SGLANG_OPT_EH_NORM_SM103=1): the NextN draft's embedding gather
     (and its id cast) runs inside the eh_norm kernel. Bit-exact (same table rows, same kernel math)."""
-    return is_eh_norm_sm103_enabled() and os.environ.get("SGLANG_OPT_H86_EMBED_EH_NORM", "0") == "1"
+    return is_eh_norm_sm103_enabled() and os.environ.get("SGLANG_OPT_NEXTN_EMBED_EH_NORM_FUSED", "0") == "1"
 
 
 def embed_eh_norm_sm103_supported(
