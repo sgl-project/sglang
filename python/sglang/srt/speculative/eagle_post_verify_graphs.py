@@ -45,6 +45,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_LOGGED_MASK_GRAPH_FALLBACK = False
+
 # Eager rounds per post-verify key before its graphs are captured.
 _NUM_WARMUP = 2
 # Bound on post-verify graph sets (key x verify logits buffer); a batch past it runs
@@ -240,6 +242,19 @@ class EaglePostVerifyGraphs:
         info = batch.sampling_info
         logits_layout = logits_output.next_token_logits_layout
         is_vocab_sharded = logits_layout is not None and logits_layout.kind == "vocab"
+        need_mask_probs = (
+            not info.facts.all_greedy
+            and getattr(info, "sampling_mask_batch_indices", None) is not None
+        )
+        if need_mask_probs:
+            global _LOGGED_MASK_GRAPH_FALLBACK
+            if not _LOGGED_MASK_GRAPH_FALLBACK:
+                logger.info(
+                    "Disabling EAGLE post-verify CUDA graphs for non-greedy "
+                    "return_sampling_mask batches; using eager verification."
+                )
+                _LOGGED_MASK_GRAPH_FALLBACK = True
+            return None
         if (
             not can_run_cuda_graph
             or batch.forward_mode.is_idle()
@@ -250,11 +265,8 @@ class EaglePostVerifyGraphs:
             # the replayed sampling info carries no seeds and no min-p
             or info.facts.seeded
             or info.facts.need_min_p
-            # compute_spec_logprobs and sampling mask capture read the gathered logits off logits_output
-            or (
-                (batch.return_logprob or info.sampling_mask_batch_indices is not None)
-                and is_vocab_sharded
-            )
+            # compute_spec_logprobs reads the gathered logits off logits_output
+            or (is_vocab_sharded and batch.return_logprob)
         ):
             return None
         return (
@@ -383,6 +395,7 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         logit_bias=None,
         sampling_seeds=None,
         watermark=None,
+        sampling_mask_batch_indices=None,
         facts=slot.facts,
         temperatures=staged.get("temperatures", unused),
         top_ks=staged.get("top_ks", unused),
