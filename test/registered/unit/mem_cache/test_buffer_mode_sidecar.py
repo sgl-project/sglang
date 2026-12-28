@@ -644,7 +644,7 @@ class TestBufferModeSidecar(unittest.TestCase):
                 pipeline.write_staged_tokens_ = 0
                 pipeline._kv_shard_host_pool = lambda: None
                 pipeline.host_allocation_units = lambda host_indices, transfers: 2
-                pipeline._release_queued_span = lambda intent: None
+                pipeline._release_queued_span = lambda intent, *, staged: None
                 intent = SimpleNamespace(snapshot=snapshot, pool=pool)
 
                 self.assertTrue(
@@ -707,9 +707,8 @@ class TestBufferModeSidecar(unittest.TestCase):
 
         pipeline = BufferModePipeline.__new__(BufferModePipeline)
         pipeline._cache = cache
-        pipeline._prefetch_prefix_ctx = {}
+        pipeline.reset()
         pipeline.set_prefix_ctx(req_id, [])
-        pipeline.staged_prefetches = {}
 
         self.assertTrue(
             pipeline.stage_completed_prefetch(

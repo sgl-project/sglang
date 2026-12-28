@@ -158,6 +158,25 @@ def resolve_runtime_config(
     )
 
 
+def normalize_dspark_draft_hf_config(draft_hf_config: Any) -> Any:
+    """The draft's own config, from the config its checkpoint path loads; a
+    draft bundled in the target checkpoint takes its config from the target's."""
+    if _cfg_get(draft_hf_config, "architectures", []) == ["DSparkMiniMaxDraftModel"]:
+        from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
+
+        return configure_minimax_m3_dspark(draft_hf_config)
+    text_config = _get_text_config(draft_hf_config)
+    if _cfg_get(
+        text_config, "model_type"
+    ) == "mistral_large_4" and checkpoint_bundles_dspark_draft(text_config):
+        from sglang.srt.hf_transformers.mistral_utils import (
+            mistral_large_4_dspark_draft_config,
+        )
+
+        return mistral_large_4_dspark_draft_config(text_config)
+    return draft_hf_config
+
+
 def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfig:
     """Load and normalize the DSpark draft checkpoint configuration.
 
@@ -178,11 +197,9 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
         target_model_path=getattr(resolving, "model_path", None),
         target_revision=getattr(resolving, "revision", None),
     )
-    if _cfg_get(draft_hf_config, "architectures", []) == ["DSparkMiniMaxDraftModel"]:
-        from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
-
-        draft_hf_config = configure_minimax_m3_dspark(draft_hf_config)
-    return parse_dspark_draft_config(draft_hf_config=draft_hf_config)
+    return parse_dspark_draft_config(
+        draft_hf_config=normalize_dspark_draft_hf_config(draft_hf_config)
+    )
 
 
 def checkpoint_bundles_dspark_draft(hf_config: Any) -> bool:
@@ -322,9 +339,20 @@ def resolve_namespaced_dspark_draft_config(config: Any) -> Optional[Any]:
     if draft_fields.get("attention_type") == "mla" and draft_fields[
         "architectures"
     ] == ["LingV3ForCausalLMDSparkMLA"]:
-        # Native MLA drafts do not inherit the target's hybrid layer schedule.
+        # Only the target owns a sparse indexer and hybrid state. This copy
+        # still carries the target's fields when the draft comes from a sidecar.
+        text.swa_window_size = draft_fields.get("swa_window_size")
+        text.index_compress_ratio = 1
+        text.index_weighted_pooling = False
+        text.index_topk = None
+        text.use_attention_residual = False
+        text.attention_residual_block_size = 0
+        text.attn_res_split_attn_mlp = False
         text.layer_group_size = 1
         text.use_kda = False
+        text.short_conv_kernel_size = None
+        if "linear_layer_ids" in vars(text):
+            text.linear_layer_ids = []
     text.dspark_bundle_format = isolated.dspark_bundle_format
     text.dspark_bundle_version = isolated.dspark_bundle_version
     text.dspark_config = draft_fields

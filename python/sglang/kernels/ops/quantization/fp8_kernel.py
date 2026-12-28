@@ -1212,7 +1212,7 @@ if _is_hip:
         M, N = input.shape
         eps = 1e-12
         # Compute per-token scale
-        absmax = input.abs().max(dim=1, keepdim=True).values
+        absmax = input.abs().amax(dim=1, keepdim=True)
         absmax = torch.clamp(absmax, min=eps)
         scale_val = absmax / fp8_max
         scale.copy_(scale_val)

@@ -2,7 +2,50 @@
 
 use parking_lot::Mutex;
 use rand::seq::SliceRandom;
+use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
 use tracing::{debug, info};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReplicaPosition {
+    pub ordinal: usize,
+    pub count: usize,
+}
+
+impl ReplicaPosition {
+    fn from_peers(peers: &[String], mut me: SocketAddr, is_static: bool) -> Option<Self> {
+        // A wildcard HTTP listener owns its loopback port on a colocated deployment.
+        if is_static && me.ip().is_unspecified() && me.is_ipv4() {
+            me.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+        }
+        // A lone static address could front every replica. EndpointSlices list actual pods.
+        if me.port() == 0
+            || me.ip().is_unspecified()
+            || (is_static && peers.len() < 2 && !me.ip().is_loopback())
+        {
+            return None;
+        }
+        let mut members = BTreeSet::new();
+        for url in peers {
+            let endpoint = url.strip_prefix("http://")?.trim_end_matches('/');
+            let addr: SocketAddr = endpoint.parse().ok()?;
+            if addr.port() == 0
+                || addr.ip().is_unspecified()
+                || addr.ip().is_loopback() != me.ip().is_loopback()
+                || !members.insert((addr.ip().to_string(), addr.port()))
+            {
+                return None;
+            }
+        }
+        let key = (me.ip().to_string(), me.port());
+        if !members.insert(key.clone()) && !is_static {
+            return None;
+        }
+        let count = members.len();
+        let ordinal = members.range(..key).count();
+        (count > 1).then_some(Self { ordinal, count })
+    }
+}
 
 /// Sibling replicas a snapshot may be pulled from. An empty set is conclusive
 /// only after a sync and only if siblings were never seen: before the first
@@ -17,10 +60,13 @@ pub struct PeerRegistry {
 #[derive(Debug, Default)]
 struct PeerState {
     peers: Vec<String>,
+    position: Option<ReplicaPosition>,
     /// Whether a peer set has been delivered at least once, even an empty one.
     synced: bool,
     /// Whether a non-empty peer set has ever been delivered.
     ever_had_peers: bool,
+    /// Whether the set came from a static seed that nothing will update.
+    is_static: bool,
 }
 
 impl PeerRegistry {
@@ -30,8 +76,18 @@ impl PeerRegistry {
 
     /// Replace the peer set wholesale, as a relist or a slice event produces.
     pub fn replace(&self, peers: Vec<String>) {
+        self.publish(peers, None);
+    }
+
+    pub(crate) fn position(&self) -> Option<ReplicaPosition> {
+        self.state.lock().position
+    }
+
+    pub(crate) fn publish(&self, peers: Vec<String>, me: Option<SocketAddr>) {
         let changed = {
             let mut state = self.state.lock();
+            state.position =
+                me.and_then(|addr| ReplicaPosition::from_peers(&peers, addr, state.is_static));
             state.synced = true;
             state.ever_had_peers |= !peers.is_empty();
             let changed = (state.peers != peers).then(|| peers.clone());
@@ -45,6 +101,18 @@ impl PeerRegistry {
             info!(count = peers.len(), "kv-bootstrap: peer set updated");
             debug!(peers = ?peers, "kv-bootstrap: peer set contents");
         }
+    }
+
+    /// Seed the set from a static list that nothing will update, positioned at
+    /// this router's own address. Marks the registry synced like any delivery,
+    /// so an empty-set verdict never waits on a watch that does not exist.
+    pub fn seed_static_at(&self, peers: Vec<String>, host: &str, port: u16) {
+        let me = host
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| SocketAddr::new(ip, port));
+        self.state.lock().is_static = true;
+        self.publish(peers, me);
     }
 
     pub fn len(&self) -> usize {
@@ -86,6 +154,29 @@ impl PeerRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_peers_require_distinct_endpoints() {
+        let r = PeerRegistry::new();
+        let urls = |ports: &[u16]| {
+            ports
+                .iter()
+                .map(|p| format!("http://127.0.0.1:{p}"))
+                .collect()
+        };
+        for host in ["127.0.0.1", "0.0.0.0"] {
+            r.seed_static_at(urls(&[9002, 9000]), host, 9001);
+            assert_eq!(r.position().map(|p| (p.ordinal, p.count)), Some((1, 3)));
+        }
+        r.seed_static_at(urls(&[9001]), "127.0.0.1", 9001);
+        assert_eq!(r.position(), None);
+        r.seed_static_at(urls(&[9002, 9002]), "127.0.0.1", 9001);
+        assert_eq!(r.position(), None);
+        for url in ["http://shared:9000", "http://10.0.0.1:9000"] {
+            r.seed_static_at(vec![url.into()], "10.0.0.2", 9000);
+            assert_eq!(r.position(), None);
+        }
+    }
 
     /// An empty peer set is only conclusive if siblings were never seen.
     #[test]
