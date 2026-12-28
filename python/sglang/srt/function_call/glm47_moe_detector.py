@@ -16,7 +16,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import safe_literal_eval
+from sglang.srt.function_call.utils import _convert_to_number, safe_literal_eval
 
 logger = logging.getLogger(__name__)
 
@@ -208,24 +208,6 @@ def _needs_argument_context(schema: Any) -> bool:
         if types is None or len(types) > 1 and types != {"number", "integer"}:
             return True
     return False
-
-
-def _convert_to_number(value: str) -> Any:
-    """Convert string to appropriate number type (int or float).
-
-    Args:
-        value: String value to convert
-
-    Returns:
-        Converted number or original string if conversion fails
-    """
-    try:
-        if "." in value or "e" in value.lower():
-            return float(value)
-        else:
-            return int(value)
-    except (ValueError, AttributeError):
-        return value
 
 
 def _convert_to_integer(value: str) -> Any:

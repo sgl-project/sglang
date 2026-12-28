@@ -16,6 +16,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import (
+    _convert_to_number,
     get_schema_properties,
     infer_type_from_json_schema,
     safe_literal_eval,
@@ -208,24 +209,6 @@ def get_argument_type(
 
     # Use new type inference function for complex JSON Schema support
     return infer_type_from_json_schema(properties[arg_key])
-
-
-def _convert_to_number(value: str) -> Any:
-    """Convert string to appropriate number type (int or float).
-
-    Args:
-        value: String value to convert
-
-    Returns:
-        Converted number or original string if conversion fails
-    """
-    try:
-        if "." in value or "e" in value.lower():
-            return float(value)
-        else:
-            return int(value)
-    except (ValueError, AttributeError):
-        return value
 
 
 def parse_arguments(
