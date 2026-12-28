@@ -457,7 +457,11 @@ class LatePlacementBroker:
             actions.append(
                 PlacementAction(
                     rank=rank,
-                    obj=AbortReq(rid=rid, abort_message=pending.failure_reason),
+                    obj=AbortReq(
+                        rid=rid,
+                        abort_message=pending.failure_reason,
+                        exact_match=True,
+                    ),
                 )
             )
             self._pending.pop(rid, None)
@@ -490,6 +494,8 @@ class LatePlacementBroker:
         return [
             PlacementAction(
                 rank=pending.placed_rank,
-                obj=AbortReq(rid=msg.rid, abort_message=msg.failure_reason),
+                obj=AbortReq(
+                    rid=msg.rid, abort_message=msg.failure_reason, exact_match=True
+                ),
             )
         ]

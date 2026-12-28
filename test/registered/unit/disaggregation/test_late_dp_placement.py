@@ -158,6 +158,32 @@ class TestLatePlacementBroker(CustomTestCase):
         # Handled once; the rid is no longer tracked.
         self.assertEqual(broker.on_placement_msg(failed, [0, 1]), [])
 
+    def test_abort_of_one_rid_spares_a_rid_it_prefixes(self):
+        """An abort matches by rid prefix unless told otherwise, so aborting "a-1"
+        on the rank that also holds "a-10" must name "a-1" alone."""
+        for failed_after_placement in (True, False):
+            with self.subTest(failed_after_placement=failed_after_placement):
+                broker = LatePlacementBroker(1)
+                for rid in ("a-1", "a-10"):
+                    broker.remember(_gen_req(rid=rid))
+                if failed_after_placement:
+                    broker.on_placement_msg(_ready("a-1"), [0])
+                    failed = DecodePlacementReq(
+                        rid="a-1", bootstrap_room=7, home_dp_rank=0, failure_reason="x"
+                    )
+                    actions = broker.on_placement_msg(failed, [0])
+                else:
+                    broker.note_abort(AbortReq(rid="a-1", exact_match=True))
+                    actions = broker.on_placement_msg(_ready("a-1"), [0])
+                actions += broker.on_placement_msg(_ready("a-10"), [0])
+                aborts = [a.obj for a in actions if isinstance(a.obj, AbortReq)]
+                aborted = [
+                    rid
+                    for rid in ("a-1", "a-10")
+                    if any(m.matches(rid) for m in aborts)
+                ]
+                self.assertEqual(aborted, ["a-1"])
+
     def test_multimodal_request_stays_on_its_home_rank(self):
         """Its features can sit in shared memory the home rank already unlinked, so
         the controller keeps no copy to send elsewhere."""
