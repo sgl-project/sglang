@@ -1,7 +1,7 @@
 import functools
 import sys
 import unittest
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -709,7 +709,9 @@ class _StubIndexerKPool(torch.nn.Module):
 
 class TestGlmDsaDefaultsTheSplitOnGfx942(CustomTestCase):
     def setUp(self):
-        self.enterContext(published_topology(device="cpu"))
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(published_topology(device="cpu"))
 
     def _indexer_of(self, arch, gfx942=True, is_nextn=False, kpool=1):
         config = SimpleNamespace(

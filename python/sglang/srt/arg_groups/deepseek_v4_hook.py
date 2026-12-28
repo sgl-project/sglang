@@ -466,6 +466,29 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "both servers use the same block size and target/draft KV layout."
             )
 
+    if cfg.enable_decoder_swa_bounded_replay and is_npu() and not _is_npu_arch35():
+        if (
+            cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+            or cfg.enable_prefill_cp
+            or cfg.attn_cp_size != 1
+            or cfg.dcp_size != 1
+            or cfg.enable_mixed_chunk
+            or lora
+            or cfg.disaggregation_mode == "decode"
+        ):
+            raise ValueError(
+                "Ascend decoder SWA bounded replay requires eager prefill without "
+                "CP, mixed chunks or LoRA. Enable it on the prefill server only."
+            )
+        if attn_dp_enabled_of(cfg) and cfg.moe_a2a_backend not in (
+            "none",
+            "ascend_ops",
+        ):
+            raise ValueError(
+                "Ascend decoder SWA replay with DP requires none or ascend_ops"
+            )
+        return
+
     incompatible = (
         (
             "LoRA without --lora-backend triton_v2",
