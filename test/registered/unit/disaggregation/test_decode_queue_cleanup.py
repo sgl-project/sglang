@@ -1265,7 +1265,7 @@ class TestPdDecodeSwaAdmission(CustomTestCase):
         from sglang.srt.mem_cache.kv import advance as kva
         from sglang.srt.mem_cache.kv import storage as kvs
         from sglang.srt.mem_cache.kv.alloc import demand as kvd
-        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+        from sglang.srt.mem_cache.kv_cache_configurator import compute_swa_request_cap
         from sglang.srt.utils.common import ceil_align
 
         req, queue, admit, _, _, nop = _swa_env()
