@@ -206,6 +206,8 @@ class QuantizationConfig(ABC):
     # None means the global default applies; a config sets it to decide for
     # itself whether its MXFP8 weights are converted to block-FP8 at load.
     convert_mxfp8_to_block_fp8: Optional[bool] = None
+    # Whether a tied embedding module can also serve as a quantized lm_head.
+    supports_tied_lm_head: bool = False
 
     def __init__(self):
         super().__init__()
