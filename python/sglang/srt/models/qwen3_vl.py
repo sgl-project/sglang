@@ -30,7 +30,6 @@ from transformers.activations import ACT2FN
 
 from sglang.media_input.vision_grid import (
     merge_block_positions,
-    vision_interpolation_grid,
 )
 from sglang.srt.configs.qwen3_vl import Qwen3VLConfig, Qwen3VLVisionConfig
 from sglang.srt.environ import envs
@@ -60,6 +59,7 @@ from sglang.srt.layers.parameter import BasevLLMParameter
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.quantization.vision import (
     VISION_ATTN_QKV_MAPPER,
     resolve_vision_quant_config,
@@ -109,7 +109,13 @@ from sglang.srt.runtime_context import (
     get_parallel,
     should_skip_vision_tower,
 )
-from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
+from sglang.srt.utils import (
+    cpu_has_amx_support,
+    is_cpu,
+    is_npu,
+    is_sm100_supported,
+    round_up,
+)
 
 _is_npu = is_npu()
 graph_runners_dict = defaultdict(lambda: ViTCudaGraphRunner)
@@ -333,6 +339,22 @@ class Qwen3_VisionMLP(nn.Module):
         )
         self.act = ACT2FN[hidden_act]
 
+        self.can_chunk = (
+            (in_features, hidden_features) == (1152, 4304)
+            and hidden_act == "gelu_pytorch_tanh"
+            and quant_config is None
+            and tp_size == 1
+            and is_sm100_supported()
+        )
+
+    def add_chunk(self, x: torch.Tensor, norm: nn.Module) -> None:
+        # Reuse the projection for the tanh GELU. Keep the normalized input
+        # and FC2 result local to a single chunk.
+        hidden, _ = self.linear_fc1(norm(x))
+        nn.functional.gelu(hidden, approximate="tanh", out=hidden)
+        output, _ = self.linear_fc2(hidden)
+        x.add_(output)
+
     def forward(self, x: torch.Tensor):
         x_fc1, _ = self.linear_fc1(x)
         mlp_output, _ = self.linear_fc2(self.act(x_fc1))
@@ -441,6 +463,24 @@ class Qwen3_VisionBlock(nn.Module):
         )
         attn = rearrange(attn, "b s ... -> s b ...")
         x += attn
+        return self._apply_mlp(x)
+
+    def _apply_mlp(self, x: torch.Tensor) -> torch.Tensor:
+        # Short tails can change the GEMM reduction order. Use the full MLP there.
+        chunk_size = 12288
+        if (
+            self.mlp.can_chunk
+            and x.shape[0] >= 32_000
+            and not 0 < x.shape[0] % chunk_size < 4096
+            and x.shape[1] == 1
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and not torch.is_grad_enabled()
+        ):
+            for chunk in x.split(chunk_size):
+                self.mlp.add_chunk(chunk, self.norm2)
+            return x
+
         norm2 = self.norm2(x)
         mlp = self.mlp(norm2)
         x += mlp
@@ -520,6 +560,44 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
             x_parallel = self.act_fn(x_parallel)
             x, _ = self.linear_fc2(x_parallel)
         return x
+
+
+def _can_fuse_position_embedding(embedding, indices, weights):
+    # Sharded embeddings need the collective in VocabParallelEmbedding.forward.
+    return (
+        indices.shape[1] >= 8192
+        and indices.is_cuda
+        and torch.version.cuda is not None
+        and isinstance(embedding, VocabParallelEmbedding)
+        and embedding.tp_size == 1
+        and isinstance(embedding.quant_method, UnquantizedEmbeddingMethod)
+        and embedding.output_dtype in (None, torch.bfloat16)
+        and embedding.weight.dtype == weights.dtype == torch.bfloat16
+        and embedding.weight.is_contiguous()
+        and not torch.is_grad_enabled()
+    )
+
+
+def _fused_position_embedding(embedding, indices, weights, grids, merge_size):
+    if not _can_fuse_position_embedding(embedding, indices, weights):
+        return None
+
+    from sglang.kernels.ops.embeddings.weighted_position_embedding import (
+        weighted_position_embedding,
+    )
+
+    # Reorder patch numbers instead of 1152-wide vectors.
+    rows = torch.arange(indices.shape[1], device=indices.device)
+    parts = []
+    offset = 0
+    for t, h, w in grids:
+        frame = rows[offset : offset + h * w].view(
+            h // merge_size, merge_size, w // merge_size, merge_size
+        )
+        parts.append(frame.transpose(1, 2).reshape(-1).expand(t, -1).reshape(-1))
+        offset += h * w
+    order = parts[0] if len(parts) == 1 else torch.cat(parts)
+    return weighted_position_embedding(embedding.weight, indices, weights, order)
 
 
 class Qwen3VLMoeVisionModel(nn.Module):
@@ -804,6 +882,15 @@ class Qwen3VLMoeVisionModel(nn.Module):
             weights = torch.stack([w00, w01, w10, w11], dim=0).reshape(4, -1, 1)
             weights = weights.to(dtype=self.dtype)
 
+            fused = _fused_position_embedding(
+                self.pos_embed, indices, weights, [(t, h, w)], m_size
+            )
+            if fused is not None:
+                if len(grid_thw) == 1:
+                    return fused
+                outputs.append(fused)
+                continue
+
             embeds = self.pos_embed(indices)
             embeds *= weights
             combined = embeds.sum(dim=0)
@@ -826,13 +913,67 @@ class Qwen3VLMoeVisionModel(nn.Module):
         return num_images >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
 
     def fast_pos_embed_interpolate_vectorized(self, grid_thw):
+        """Vectorized fast_pos_embed_interpolate_from_list (no per-image loop).
+
+        Same result as the loop version; the cost no longer scales with the number
+        of images.
+        """
         num_grid_per_side = self.num_grid_per_side
+        m = self.spatial_merge_size
         dtype = self.dtype
         device = self.device
 
-        h_idxs, w_idxs, frame_indices = vision_interpolation_grid(
-            grid_thw, self.spatial_merge_size, num_grid_per_side, device
+        grid_list = grid_thw if isinstance(grid_thw, list) else grid_thw.tolist()
+        ts = [int(g[0]) for g in grid_list]
+        hs = [int(g[1]) for g in grid_list]
+        ws = [int(g[2]) for g in grid_list]
+        num_images = len(grid_list)
+
+        hw_list = [h * w for h, w in zip(hs, ws)]  # base tokens / frame / image
+        thw_list = [t * s for t, s in zip(ts, hw_list)]  # output tokens / image
+        total_hw = sum(hw_list)
+        total_out = sum(thw_list)
+
+        def _exclusive_prefix(sizes):
+            out, acc = [], 0
+            for s in sizes:
+                out.append(acc)
+                acc += s
+            return torch.tensor(out, device=device, dtype=torch.long)
+
+        hw_off = _exclusive_prefix(hw_list)  # image offset in the base layout
+        thw_off = _exclusive_prefix(thw_list)  # image offset in the output layout
+        image_arange = torch.arange(num_images, device=device)
+
+        # --- 1. per base-token image id + local (row, col) (single frame) ---
+        base_image_id = torch.repeat_interleave(
+            image_arange, torch.tensor(hw_list, device=device)
         )
+        base_local = torch.arange(total_hw, device=device) - hw_off[base_image_id]
+        w_of = torch.tensor(ws, device=device)[base_image_id]
+        row = base_local // w_of
+        col = base_local % w_of
+
+        # per-size linspace LUT (one entry per unique h/w), so images of the same
+        # size share coords without the per-image loop
+        uniq_h, inv_h = torch.unique(
+            torch.tensor(hs, device=device), return_inverse=True
+        )
+        uniq_w, inv_w = torch.unique(
+            torch.tensor(ws, device=device), return_inverse=True
+        )
+        h_luts = [
+            torch.linspace(0, num_grid_per_side - 1, int(h), device=device)
+            for h in uniq_h.tolist()
+        ]
+        w_luts = [
+            torch.linspace(0, num_grid_per_side - 1, int(w), device=device)
+            for w in uniq_w.tolist()
+        ]
+        h_lut_off = _exclusive_prefix([len(x) for x in h_luts])
+        w_lut_off = _exclusive_prefix([len(x) for x in w_luts])
+        h_idxs = torch.cat(h_luts)[h_lut_off[inv_h[base_image_id]] + row]
+        w_idxs = torch.cat(w_luts)[w_lut_off[inv_w[base_image_id]] + col]
 
         h_floor = h_idxs.to(torch.long)
         w_floor = w_idxs.to(torch.long)
@@ -858,9 +999,44 @@ class Qwen3VLMoeVisionModel(nn.Module):
             dim=0,
         )
         weights = torch.stack([w00, w01, w10, w11], dim=0).to(dtype=dtype)
+
+        # --- 2. temporal repeat (gather) ---
+        out_image_id = torch.repeat_interleave(
+            image_arange, torch.tensor(thw_list, device=device)
+        )
+        pos_in_image = torch.arange(total_out, device=device) - thw_off[out_image_id]
+        hw_of_out = torch.tensor(hw_list, device=device)[out_image_id]
+        frame_idx = pos_in_image // hw_of_out
+        local_idx = pos_in_image % hw_of_out
+        src = hw_off[out_image_id] + local_idx
+
+        # --- 3. spatial-merge reorder (scatter) ---
+        all_w = torch.tensor(ws, device=device)[out_image_id]
+        rows = local_idx // all_w
+        cols = local_idx % all_w
+        out_within = (
+            frame_idx * hw_of_out
+            + ((rows // m) * (all_w // m) + (cols // m)) * m * m
+            + (rows % m) * m
+            + (cols % m)
+        )
+        dst = out_within + thw_off[out_image_id]
+        if _can_fuse_position_embedding(self.pos_embed, indices, weights):
+            from sglang.kernels.ops.embeddings.weighted_position_embedding import (
+                weighted_position_embedding,
+            )
+
+            order = torch.empty_like(src)
+            order[dst] = src
+            return weighted_position_embedding(
+                self.pos_embed.weight, indices, weights, order
+            )
+
         embeds = self.pos_embed(indices) * weights[:, :, None]
-        base_embeds = embeds.sum(dim=0)  # [total_hw, C]
-        return base_embeds if frame_indices is None else base_embeds[frame_indices]
+        patch = embeds.sum(dim=0)[src]
+        merged = torch.empty_like(patch)
+        merged[dst] = patch
+        return merged
 
     def bucket_flashinfer_max_seqlen(self, real_max_seqlen: int) -> int:
         if real_max_seqlen <= 0:
@@ -923,6 +1099,15 @@ class Qwen3VLMoeVisionModel(nn.Module):
         )
 
         # calculate interpolation
+        fused = _fused_position_embedding(
+            self.pos_embed,
+            idx_tensor,
+            weight_tensor,
+            zip(temporal_dims, height_dims, width_dims),
+            self.spatial_merge_size,
+        )
+        if fused is not None:
+            return fused
         pos_embeds = self.pos_embed(idx_tensor.view(-1))
         pos_embeds = pos_embeds.view(4, total_patches, -1)
         patch_pos_embeds = (pos_embeds * weight_tensor.unsqueeze(-1)).sum(dim=0)

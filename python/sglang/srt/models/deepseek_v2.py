@@ -123,7 +123,6 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.hash_topk import HashTopK
-from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
 from sglang.srt.layers.moe.token_dispatcher.base import (
     BaseDispatcher,
     CombineInput,
@@ -213,6 +212,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_gfx95_supported,
     _is_hip,
+    _is_mlu,
     _is_musa,
     _is_npu,
     _is_xpu,
@@ -244,12 +244,14 @@ from sglang.srt.utils.aiter import (
     use_aiter,
     use_aiter_bpreshuffle_gfx95,
     use_aiter_gfx95,
+    use_aiter_gfx942,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
 _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _use_aiter_gfx95 = use_aiter_gfx95()
+_use_aiter_gfx942 = use_aiter_gfx942()
 if _use_aiter:
     from sglang.srt.layers.rocm_linear_utils import aiter_dsv3_router_gemm
 
@@ -1020,6 +1022,7 @@ class DeepseekV2MoE(nn.Module):
                 or get_moe_a2a_backend().is_deepep_v2()
                 or get_moe_a2a_backend().is_ascend_ops()
                 or get_moe_a2a_backend().is_mscclpp()
+                or get_moe_a2a_backend().is_mlu()
                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
                 or envs.SGLANG_SHARED_EXPERT_TP1.get()
             )
@@ -1147,6 +1150,7 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_flashinfer()
             or get_moe_a2a_backend().is_deepep_v2()
             or get_moe_a2a_backend().is_ascend_ops()
+            or get_moe_a2a_backend().is_mlu()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
@@ -1501,7 +1505,6 @@ class DeepseekV2MoE(nn.Module):
             not _is_cuda
             and not _is_musa
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
-            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
         ):
             final_hidden_states *= self.routed_scaling_factor
 
@@ -1716,8 +1719,8 @@ class DeepseekV2MoE(nn.Module):
             not _is_cuda
             and not _is_musa
             and not _is_xpu
+            and not _is_mlu
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
-            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
         ):
             final_hidden_states *= self.routed_scaling_factor
 
@@ -2588,6 +2591,14 @@ class DeepseekV2AttentionMLA(
                 if enable_flashindexer:
                     indexer_kwargs["enable_flashindexer"] = True
                 self.indexer = indexer_cls(**indexer_kwargs)
+                if (
+                    _use_aiter_gfx942
+                    and is_glm_moe_dsa(config)
+                    and indexer_cls is not IndexerKPool
+                ):
+                    # MI300X, GLM-5.3 TP8, 100k keys: level at 250 rows, 3.6x at 6,000;
+                    # 64 is Kimi-K3's gfx950 value, not tuned below 250 rows
+                    self.indexer.tp_split_min_rows = 64
 
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,
@@ -2696,6 +2707,9 @@ class DeepseekV2AttentionMLA(
         self.w_kc = None
         self.w_vc = None
         self.w_scale = 1.0
+        # w_vc dequantized to bf16 for the gfx942 torch.bmm V absorb, kept by
+        # post_load_weights for a per-tensor FP8 w_vc there; None otherwise.
+        self.w_vc_bf16 = None
 
         # Full-head Q/absorb weights for --dcp-replicate-q-proj, gathered once
         # pre-CUDA-graph-capture by the model runner; None unless replicate is on.
@@ -2747,6 +2761,7 @@ class DeepseekV2AttentionMLA(
         tensor_attrs = [
             (self, "w_kc", 0),
             (self, "w_vc", 0),
+            (self, "w_vc_bf16", 0),
             (self, "w_scale_k", 0),
             (self, "w_scale_v", 0),
         ]
