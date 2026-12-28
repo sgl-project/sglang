@@ -1380,10 +1380,9 @@ class MambaComponent(TreeComponent):
             hit_policy=PoolHitPolicy.TRAILING_PAGES,
         )
         if phase == LinkerTransferPhase.LOAD:
-            slot = self._try_alloc_mamba_slot()
-            if slot is None:
+            transfer.device_indices = self._try_alloc_mamba_slot()
+            if transfer.device_indices is None:
                 return None
-            transfer.device_indices = slot
         return transfer
 
     def update_external_linker_load(

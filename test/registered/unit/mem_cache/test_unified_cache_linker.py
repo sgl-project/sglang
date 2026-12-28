@@ -227,7 +227,6 @@ def _cache_for_wrapper(**kwargs):
         "pp_group": None,
         "metrics_collector": None,
         "token_to_kv_pool_allocator": None,
-        "prefetch_rejected_tokens_by_reqid": {},
         "_all_reduce_attn_groups": lambda tensor, op: None,
     }
     defaults.update(kwargs)
@@ -1140,6 +1139,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 available = allocator.available_size()
                 with patch.object(backend, "prefetch", return_value=None):
                     self._enqueue(cache, req)
+                rejected = cache.pop_prefetch_rejected_tokens(req.cache_request_handle)
+                assert rejected == (6 if unavailable == "capacity" else 0)
                 assert cache.check_prefetch_progress(req.cache_request_handle)
                 assert not cache.linker.prefetches
                 assert not backend.prefetch.called
@@ -1206,24 +1207,14 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         allocator.free(held_tokens)
         self._assert_balanced(cache, allocator)
 
-    def test_non_capacity_failures_do_not_request_retry(self):
-        for failure in ("lease", "builder", "backend"):
-            with self.subTest(failure=failure):
-                cache, backend, req, allocator = self._fixture()
-                self._enqueue(cache, req, complete_lookup=False)
-                if failure == "lease":
-                    cache.linker._lease_agreed_prefix = MagicMock(
-                        side_effect=RuntimeError
-                    )
-                elif failure == "builder":
-                    full = cache.components[ComponentType.FULL]
-                    full.build_external_linker_transfer = MagicMock(
-                        side_effect=RuntimeError
-                    )
-                else:
-                    backend.prefetch = lambda transfers: None
-                backend.lookup_futures[-1].set_result(backend.restorable)
-                cache.linker.check_prefetch_events()
+    def test_prefetch_errors_do_not_request_capacity_retry(self):
+        cache, backend, req, allocator = self._fixture()
+        for method in ("_lease_agreed_prefix", "_allocate_load_transfers"):
+            with (
+                self.subTest(method=method),
+                patch.object(cache.linker, method, side_effect=RuntimeError),
+            ):
+                self._enqueue(cache, req)
                 assert not cache.linker.prefetches
                 assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 0
                 self._assert_balanced(cache, allocator)
@@ -1261,46 +1252,27 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         page_hash = cache.tree_core.get_last_hash_value(first_node)
         checkpoint = node_device_value(cache, first_node, ComponentType.MAMBA).item()
         pinned_slot = (PoolName.MAMBA, checkpoint)
-        guard.publish([(PoolName.MAMBA, page_hash, checkpoint, pinned_slot)])
-        guard.pin("reader", 10.0, {PoolName.MAMBA: [page_hash]})
-        held_states = slots.alloc(slots.available_size())
+        entries = [(PoolName.MAMBA, page_hash, checkpoint, pinned_slot)]
         if locked:
-            lock = cache.inc_lock_ref(first_node).to_dec_params()
-            # Leave one KV token and one checkpoint to reclaim from the second node.
-            held_tokens = allocator.alloc(25)
             kv_slot = node_device_value(cache, first_node, ComponentType.FULL).item()
-            guard.publish([(PoolName.KV, page_hash, kv_slot, (PoolName.KV, kv_slot))])
-            guard.pin("kv-reader", 10.0, {PoolName.KV: [page_hash]})
+            entries.append((PoolName.KV, page_hash, kv_slot, (PoolName.KV, kv_slot)))
+        guard.publish(entries)
+        guard.pin("reader", 10.0, {pool: [page_hash] for pool, *_ in entries})
 
+        lock = cache.lock(first_node) if locked else None
+        held_states = slots.alloc(slots.available_size())
+        held_tokens = allocator.alloc(25 if locked else 0)
         self._enqueue(cache, req)
         assert len(backend.prefetch_futures) == 1
         assert (pinned_slot in guard.deferred_releases) == (not locked)
         guard.unpin("reader", 10.0)
-        if locked:
-            guard.unpin("kv-reader", 10.0)
-            cache.dec_lock_ref(first_node, lock)
-            allocator.free(held_tokens)
+        cache.unlock(lock)
+        allocator.free(held_tokens)
         slots.free(held_states)
         self._assert_balanced(cache, allocator)
 
-    def _check_layer_wise_allocation_failure(self, rank):
-        cache, backend, req, allocator = self._fixture(
-            mamba=True, load_mode="layer_wise"
-        )
-        cache.attn_tp_group = torch.distributed.group.WORLD
-        slots = allocator.state_slots
-        if rank == 1:
-            held_states = slots.alloc(slots.available_size())
-        cache.linker.hit_markers[req.rid] = ExternalCacheHitMarker(["page"], 0)
-        assert cache.linker.load_back(req) == (0, req.last_node)
-        assert not backend.queued_loads
-        assert not cache.linker.inflight_load_rids
-        if rank == 1:
-            slots.free(held_states)
-        self._assert_balanced(cache, allocator)
-
     def test_linker_capacity_across_ranks(self):
-        """One rank can veto a layer-wise load or set the prefetch eviction target."""
+        """A single rank can veto a load or set the eviction target for both ranks."""
 
         def run_rank(rank, store_path):
             torch.distributed.init_process_group(
@@ -1311,35 +1283,9 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 timeout=timedelta(seconds=15),
             )
             try:
-                self._check_layer_wise_allocation_failure(rank)
-                cache, backend, req, allocator = self._fixture(swa=True)
-                cache.attn_tp_group = torch.distributed.group.WORLD
-                # An unavailable window on rank 1 vetoes submission on rank 0.
-                if rank == 1:
-                    window = allocator.swa_attn_allocator
-                    held_window = window.alloc(window.available_size())
-                self._enqueue(cache, req)
-                assert not backend.prefetch_futures
-                assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
-                if rank == 1:
-                    window.free(held_window)
-
-                # Both ranks cache two tokens. Only rank 1 needs eviction.
-                backend.restorable = [1]
-                self._enqueue(cache, self._request("resident", start=11))
-                backend.prefetch_futures.pop().set_result(True)
-                cache.linker.check_prefetch_events()
-                backend.restorable = [1, 2, 3]
-                if rank == 1:
-                    held_kv = allocator.full_attn_allocator.alloc(28)
-                self._enqueue(cache, req)
-                assert cache.evictable_size() == 2
-                assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
-                if rank == 1:
-                    allocator.full_attn_allocator.free(held_kv[:2])
-                self._enqueue(cache, req)
-                assert cache.evictable_size() == 0
-                assert len(backend.prefetch_futures) == 1
+                self._check_layer_wise_rollback(rank)
+                self._check_prefetch_capacity(rank)
+                self._check_partial_rejection(rank)
             finally:
                 self.doCleanups()
                 torch.distributed.destroy_process_group()
@@ -1347,25 +1293,65 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         with TemporaryDirectory() as directory:
             fork_ranks(run_rank, args=(f"{directory}/store",), nprocs=2)
 
-    def test_partial_rejection_publishes_once_while_draining(self):
+    def _check_layer_wise_rollback(self, rank):
+        cache, backend, req, allocator = self._fixture(
+            mamba=True, load_mode="layer_wise"
+        )
+        cache.attn_tp_group = torch.distributed.group.WORLD
+        slots = allocator.state_slots
+        held_states = slots.alloc(slots.available_size() if rank == 1 else 0)
+        cache.linker.hit_markers[req.rid] = ExternalCacheHitMarker(["page"], 0)
+        assert cache.linker.load_back(req) == (0, req.last_node)
+        assert not backend.queued_loads
+        assert not cache.linker.inflight_load_rids
+        slots.free(held_states)
+        self._assert_balanced(cache, allocator)
+
+    def _check_prefetch_capacity(self, rank):
+        cache, backend, req, allocator = self._fixture(swa=True)
+        cache.attn_tp_group = torch.distributed.group.WORLD
+        window = allocator.swa_attn_allocator
+        held_window = window.alloc(window.available_size() if rank == 1 else 0)
+        self._enqueue(cache, req)
+        assert not backend.prefetch_futures
+        assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
+        window.free(held_window)
+
+        # Both ranks cache a page. Only rank 1 needs to evict it.
+        backend.restorable = [1]
+        self._enqueue(cache, self._request("resident", start=11))
+        backend.prefetch_futures.pop().set_result(True)
+        cache.linker.check_prefetch_events()
+        backend.restorable = [1, 2, 3]
+        full = allocator.full_attn_allocator
+        held_kv = full.alloc(28 if rank == 1 else 0)
+        self._enqueue(cache, req)
+        assert cache.evictable_size() == 2
+        assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
+        full.free(held_kv[:2])
+        self._enqueue(cache, req)
+        assert cache.evictable_size() == 0
+        assert len(backend.prefetch_futures) == 1
+        full.free(held_kv[2:])
+        self._assert_balanced(cache, allocator)
+
+    def _check_partial_rejection(self, rank):
         cache, backend, req, allocator = self._fixture()
+        cache.attn_tp_group = torch.distributed.group.WORLD
         handle = req.cache_request_handle
-        submit = backend.prefetch
-
-        def running_prefetch(transfers):
-            future = submit(transfers)
-            assert future.set_running_or_notify_cancel()
-            cache._all_reduce_attn_groups = lambda verdict, op: verdict.zero_()
-            return future
-
-        backend.prefetch = running_prefetch
+        # Rank 0 has started writing when rank 1 fails to allocate.
+        write = Future()
+        write.set_running_or_notify_cancel()
+        backend.prefetch = lambda transfers: write
+        if rank == 1:
+            allocator.alloc = lambda count: None
         self._enqueue(cache, req)
         assert handle in cache.linker.prefetches
         assert cache.pop_prefetch_rejected_tokens(handle) == 6
         cache.linker.release_request(handle)
-        backend.prefetch_futures[-1].set_result(True)
-        cache._all_reduce_attn_groups = lambda tensor, op: None
+        write.set_result(True)
         cache.linker.check_prefetch_events()
+        assert handle not in cache.linker.prefetches
         assert cache.pop_prefetch_rejected_tokens(handle) == 0
         self._assert_balanced(cache, allocator)
 

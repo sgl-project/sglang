@@ -6676,25 +6676,20 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         component: ComponentType,
         slots_by_key: &HashMap<String, usize>,
     ) -> usize {
-        let mut locked_slots = HashSet::new();
-        let mut stack = vec![self.arena.root()];
-        while let Some(id) = stack.pop() {
-            let node = self.arena.node(id);
-            stack.extend(node.children.values().copied());
+        let mut locked_slots = HashSet::<usize>::new();
+        for node_id in self.arena.live_ids() {
+            let node = self.arena.node(node_id);
             if node.device_lock_ref(component) == 0 || !node.has_device_value(component) {
                 continue;
             }
-            let Some(keys) = &node.hash_value else {
-                continue;
+            let keys = node.hash_value.as_deref().unwrap_or_default();
+            // Mamba stores one checkpoint at the node's last page.
+            let keys = if component == MAMBA {
+                &keys[keys.len().saturating_sub(1)..]
+            } else {
+                keys
             };
-            // A checkpoint covers just the last page of its node.
-            let page_count = if component == MAMBA { 1 } else { keys.len() };
-            locked_slots.extend(
-                keys.iter()
-                    .rev()
-                    .take(page_count)
-                    .filter_map(|key| slots_by_key.get(key).copied()),
-            );
+            locked_slots.extend(keys.iter().filter_map(|key| slots_by_key.get(key)));
         }
         locked_slots.len()
     }
