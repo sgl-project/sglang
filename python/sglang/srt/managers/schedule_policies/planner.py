@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import itertools
+
 import logging
 import math
 import os
@@ -399,10 +401,13 @@ class SchedulePlanner:
         if not refresh:
             return
         # Bootstrap-queued requests run after the waiting queue, so touch them first.
-        for r in reversed(list(bootstrap_queue)[:bootstrap_max]):
-            touch_waiting_prefix(r, self.tree_cache)
-        for r in reversed(waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
-            touch_waiting_prefix(r, self.tree_cache)
+        if bootstrap_max > 0 and bootstrap_queue:
+            bootstrap_slice = list(itertools.islice(bootstrap_queue, bootstrap_max))
+            for r in reversed(bootstrap_slice):
+                touch_waiting_prefix(r, self.tree_cache)
+        limit = min(len(waiting_queue), WAITING_QUEUE_PREFIX_MATCH_MAX)
+        for i in range(limit - 1, -1, -1):
+            touch_waiting_prefix(waiting_queue[i], self.tree_cache)
 
     def _active_ranker(self, waiting_queue: List[Req]) -> BaseRanker:
         if (

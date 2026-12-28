@@ -937,7 +937,8 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.disable:
             return
         result = self.tree_core.match_prefix(MatchPrefixParams(key=key))
-        self._apply_cache_actions(result.cache_actions)
+        if result.cache_actions:
+            self._apply_cache_actions(result.cache_actions)
 
     def supports_prefix_sharing(self) -> bool:
         return not self.disable
