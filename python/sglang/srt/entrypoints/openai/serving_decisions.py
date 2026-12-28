@@ -11,6 +11,7 @@ import msgspec
 from fastapi import Request
 from transformers import PreTrainedTokenizerBase
 
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageContentImageURL,
     DecisionAnswer,
@@ -148,7 +149,9 @@ class OpenAIServingDecisions(OpenAIServingBase):
         return "decision-"
 
     def _validate_request(self, request: DecisionRequest) -> Optional[str]:
-        error = self._validate_read_kwargs(request.read_kwargs)
+        error = self._validate_rid(request.rid) or self._validate_read_kwargs(
+            request.read_kwargs
+        )
         if error is not None:
             return error
         error = self._validate_server(request.model) or self._validate_images(
@@ -180,6 +183,18 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 f"uses version {self.prompt_format_version}"
             )
         return self._validate_reasoning(request.chat_template_kwargs)
+
+    def _validate_rid(self, rid: Optional[str]) -> Optional[str]:
+        if rid is None:
+            return None
+        if not rid:
+            return "The rid should be a non-empty string."
+        if rid.startswith(HEALTH_CHECK_RID_PREFIX):
+            return (
+                "The rid must not start with the reserved prefix "
+                f"{HEALTH_CHECK_RID_PREFIX!r}."
+            )
+        return None
 
     def _validate_read_kwargs(self, read_kwargs) -> Optional[str]:
         if self.question_encoder is None:
@@ -453,8 +468,11 @@ class OpenAIServingDecisions(OpenAIServingBase):
         temperature: float = 1.0,
         lora_path: Optional[str] = None,
         read_kwargs: Optional[Dict[str, Any]] = None,
+        rid: Optional[str] = None,
     ):
-        prompts, label_token_ids, image_data = await _encode_all(adapted_request)
+        prompts, label_token_ids, image_data = await _encode_all(
+            adapted_request, raw_request
+        )
         if self.question_encoder is None:
             result = await self.tokenizer_manager.score_prompts(
                 prompts=prompts,
@@ -464,6 +482,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 temperature=temperature,
                 return_token_logprobs=True,
                 image_data=image_data if any(image_data) else None,
+                rid=rid,
             )
         else:
             result = await self.question_encoder.score(
@@ -474,6 +493,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 read_kwargs=read_kwargs,
                 temperature=temperature,
                 lora_path=lora_path,
+                rid=rid,
             )
         return prompts, label_token_ids, result
 
@@ -495,6 +515,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
             read_kwargs=request.read_kwargs,
             temperature=request.temperature if self.question_encoder is None else 1.0,
             lora_path=adapter,
+            rid=request.rid,
         )
         answers = {}
         for i, question in enumerate(request.questions):
@@ -538,15 +559,20 @@ def render_text(value: Optional[DecisionText]) -> str:
 
 async def _encode_all(
     encoded: Iterator[EncodedQuestion],
+    raw_request: Optional[Request] = None,
 ) -> Tuple[List[List[int]], List[List[int]], List[List[ImageData]]]:
     """Collect prompt and label ids, letting other requests run between questions."""
     prompts, label_token_ids, image_data = [], [], []
     for prompt_ids, label_ids, images in encoded:
+        if raw_request is not None and await raw_request.is_disconnected():
+            raise ValueError("Request is disconnected from the client side.")
         prompts.append(prompt_ids)
         label_token_ids.append(label_ids)
         image_data.append(images)
         # Yield between questions to keep other requests moving.
         await asyncio.sleep(0)
+    if raw_request is not None and await raw_request.is_disconnected():
+        raise ValueError("Request is disconnected from the client side.")
     return prompts, label_token_ids, image_data
 
 

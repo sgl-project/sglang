@@ -109,6 +109,8 @@ class SystemOneRequest(BaseModel):
     read_kwargs: Optional[Dict[str, Any]] = Field(
         default=None, description="Model-specific options for decision reads."
     )
+    # SGLang extension: caller-supplied request id so proxies can call /abort_request.
+    rid: Optional[str] = None
 
     # /v1/decisions fields, which would change the answers if honored or ignored.
     # Declared only to refuse them by name, and hidden from the schema.

@@ -1912,6 +1912,7 @@ class DecisionRequest(BaseModel):
     read_kwargs: Optional[Dict[str, Any]] = Field(
         default=None, description="Model-specific options for decision reads."
     )
+    rid: Optional[str] = None
     model: str = DEFAULT_MODEL_NAME
 
     @field_validator("questions")

@@ -117,6 +117,7 @@ class NemotronDecisionEncoder:
         read_kwargs=None,
         temperature=1.0,
         lora_path=None,
+        rid=None,
     ):
         if self.resolve_attention_layout(read_kwargs) == PACKED_ATTENTION_LAYOUT:
             return await score_packed_decisions(
@@ -127,6 +128,7 @@ class NemotronDecisionEncoder:
                 request,
                 self.packing_prefix(prompts[0]),
                 lora_path=lora_path,
+                rid=rid,
             )
         adapter = {"lora_path": lora_path} if lora_path is not None else {}
         return await manager.score_prompts(
@@ -136,6 +138,7 @@ class NemotronDecisionEncoder:
             request=request,
             temperature=temperature,
             return_token_logprobs=True,
+            rid=rid,
             **adapter,
         )
 

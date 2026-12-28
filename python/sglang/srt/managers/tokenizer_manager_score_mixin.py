@@ -52,6 +52,7 @@ class TokenizerManagerScoreMixin:
         temperature: float = 1.0,
         return_token_logprobs: bool = False,
         image_data: Optional[List[List[ImageData]]] = None,
+        rid: Optional[str] = None,
         lora_path: Optional[str] = None,
     ) -> ScoreResult:
         """
@@ -74,6 +75,7 @@ class TokenizerManagerScoreMixin:
                 temperature=temperature,
                 return_token_logprobs=return_token_logprobs,
                 image_data=image_data,
+                rid=rid,
                 lora_path=lora_path,
             )
 
@@ -89,6 +91,7 @@ class TokenizerManagerScoreMixin:
                 temperature=temperature,
                 return_token_logprobs=return_token_logprobs,
                 image_data=image_data,
+                rid=rid,
                 lora_path=lora_path,
             )
 

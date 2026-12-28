@@ -53,6 +53,7 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.runtime_context import get_schedule
 from sglang.srt.utils.json_response import ORJSONResponse
+from sglang.srt.utils.rid_utils import expand_base_rid
 
 # Beyond A to Z, every option gets a two-letter label, in this fixed order.
 _PAIR_LABELS = [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
@@ -81,7 +82,9 @@ class SystemOneServing(OpenAIServingDecisions):
         return "systemone-"
 
     def _validate_request(self, request: SystemOneRequest) -> Optional[str]:
-        error = self._validate_read_kwargs(request.read_kwargs)
+        error = self._validate_rid(request.rid) or self._validate_read_kwargs(
+            request.read_kwargs
+        )
         if error is not None:
             return error
         if self.joint_head_config is not None or self.pointer_head is not None:
@@ -164,6 +167,7 @@ class SystemOneServing(OpenAIServingDecisions):
                 for image in request.images
             ]
             or None,
+            rid=request.rid,
         )
 
     def _pointer_request(
@@ -185,6 +189,11 @@ class SystemOneServing(OpenAIServingDecisions):
         return EmbeddingReqInput(
             input_ids=[input_ids for input_ids, _ in rows],
             decision_layout=[layout for _, layout in rows],
+            rid=(
+                expand_base_rid(request.rid, len(rows))
+                if request.rid is not None
+                else None
+            ),
         )
 
     async def _answer_pointer(
@@ -194,6 +203,8 @@ class SystemOneServing(OpenAIServingDecisions):
         views: List[QuestionView],
         raw_request: Request,
     ) -> ORJSONResponse:
+        if raw_request is not None and await raw_request.is_disconnected():
+            raise ValueError("Request is disconnected from the client side.")
         rets = await self.tokenizer_manager.generate_request(
             adapted_request, raw_request
         ).__anext__()
@@ -278,6 +289,8 @@ class SystemOneServing(OpenAIServingDecisions):
         raw_request: Request,
     ) -> ORJSONResponse:
         await self._encode_joint_schema_prompt(adapted_request, request)
+        if raw_request is not None and await raw_request.is_disconnected():
+            raise ValueError("Request is disconnected from the client side.")
         ret = await self.tokenizer_manager.generate_request(
             adapted_request, raw_request
         ).__anext__()
@@ -462,6 +475,7 @@ class SystemOneServing(OpenAIServingDecisions):
                 else self.decision_config["temperature"]
             ),
             lora_path=adapter,
+            rid=request.rid,
         )
         answers = {}
         for i, question_id in enumerate(request.questions):
