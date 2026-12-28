@@ -388,7 +388,7 @@ def resolve_draft_attention_backend(
 
     ``None`` for a target runner. For a draft: the backend the algorithm that
     built it resolved (the supported-backend fallback in
-    ``build_draft_tp_worker``), else ``--speculative-draft-attention-backend``.
+    ``build_draft_model_runner``), else ``--speculative-draft-attention-backend``.
     It belongs to the runner, not the process: target and draft coexist.
     """
     if not is_draft_worker:
