@@ -1674,17 +1674,46 @@ class FlashInferAttnBackend(AttentionBackend):
                 not layer.is_cross_attention
                 and layer.attn_type != AttentionType.ENCODER_ONLY
             )
-            o = prefill_wrapper_paged.forward(
-                q.view(-1, layer.tp_q_head_num, layer.head_dim),
-                kv_cache,
-                causal=causal,
-                sm_scale=layer.scaling,
-                window_left=paged_window_left,
-                logits_soft_cap=logits_soft_cap,
-                # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
-                k_scale=layer.k_scale_float,
-                v_scale=layer.v_scale_float,
-            )
+            q_3d = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+            out = getattr(forward_batch, "_attn_output", None)
+            if (
+                out is not None
+                and out.is_contiguous()
+                and out.data_ptr() % 16 == 0
+                and out.shape == (q_3d.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+                and out.dtype == q.dtype
+                and out.device == q.device
+                and out.untyped_storage().data_ptr() != q.untyped_storage().data_ptr()
+            ):
+                # Mirror BatchPrefillWithPagedKVCacheWrapper.forward()'s attributes
+                # and write directly into forward_batch._attn_output via .run(out=...).
+                prefill_wrapper_paged._causal = causal
+                prefill_wrapper_paged._pos_encoding_mode = "NONE"
+                prefill_wrapper_paged._use_fp16_qk_reduction = False
+                prefill_wrapper_paged._window_left = paged_window_left
+                prefill_wrapper_paged._logits_soft_cap = logits_soft_cap
+                prefill_wrapper_paged._sm_scale = layer.scaling
+                prefill_wrapper_paged._rope_scale = None
+                prefill_wrapper_paged._rope_theta = None
+                o = prefill_wrapper_paged.run(
+                    q_3d,
+                    kv_cache,
+                    k_scale=layer.k_scale_float,
+                    v_scale=layer.v_scale_float,
+                    out=out.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+                )
+            else:
+                o = prefill_wrapper_paged.forward(
+                    q_3d,
+                    kv_cache,
+                    causal=causal,
+                    sm_scale=layer.scaling,
+                    window_left=paged_window_left,
+                    logits_soft_cap=logits_soft_cap,
+                    # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
+                    k_scale=layer.k_scale_float,
+                    v_scale=layer.v_scale_float,
+                )
         else:
             # If `k`/`v` are not explicitly provided, fall back to the KV cache stored in
             # `self.token_to_kv_pool` for this layer. This enables attention over

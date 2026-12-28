@@ -85,6 +85,58 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
                 disable_cuda_graph=not decode_graphs,
             )
 
+    def test_forward_extend_uses_attn_output_inplace(self):
+        fixture = self._flashinfer_fixture(is_dllm=False, decode_graphs=False)
+        backend = fixture.backend
+        backend.use_paged = True
+        batch = fixture.forward_batch
+        layer = fixture.actual_module.attn
+
+        torch.manual_seed(123)
+        q = torch.randn(128, 4 * 128, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(128, 2, 128, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn_like(k)
+        backend.init_forward_metadata(batch)
+        self.assertFalse(backend.forward_metadata.use_ragged)
+
+        batch._attn_output = None
+        ref = backend.forward_extend(q, k, v, layer, batch)
+
+        out_buf = torch.full_like(ref, -9.0)
+        batch._attn_output = out_buf
+        got = backend.forward_extend(q, k, v, layer, batch)
+        self.assertEqual(got.data_ptr(), out_buf.data_ptr())
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+        # Mismatched shape, non-contiguous, misaligned, or aliased buffers fall back safely.
+        bad_shape = torch.empty((64, 4 * 128), device="cuda", dtype=torch.bfloat16)
+        batch._attn_output = bad_shape
+        got_shape = backend.forward_extend(q, k, v, layer, batch)
+        self.assertNotEqual(got_shape.data_ptr(), bad_shape.data_ptr())
+        torch.testing.assert_close(got_shape, ref, rtol=0, atol=0)
+
+        non_contig = torch.empty((128, 8 * 128), device="cuda", dtype=torch.bfloat16)[
+            :, : 4 * 128
+        ]
+        batch._attn_output = non_contig
+        got_nc = backend.forward_extend(q, k, v, layer, batch)
+        self.assertNotEqual(got_nc.data_ptr(), non_contig.data_ptr())
+        torch.testing.assert_close(got_nc, ref, rtol=0, atol=0)
+
+        misaligned = torch.empty(
+            128 * 4 * 128 + 1, device="cuda", dtype=torch.bfloat16
+        )[1:].view(128, 4 * 128)
+        batch._attn_output = misaligned
+        got_ma = backend.forward_extend(q, k, v, layer, batch)
+        self.assertNotEqual(got_ma.data_ptr(), misaligned.data_ptr())
+        torch.testing.assert_close(got_ma, ref, rtol=0, atol=0)
+
+        batch._attn_output = q
+        got_alias = backend.forward_extend(q, k, v, layer, batch)
+        self.assertNotEqual(got_alias.data_ptr(), q.data_ptr())
+        torch.testing.assert_close(got_alias, ref, rtol=0, atol=0)
+        batch._attn_output = None
+
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
         "Blackwell ragged prefill backend selection",
