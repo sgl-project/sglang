@@ -20,7 +20,7 @@ constexpr uint32_t kLowBits = 16 - kHistBits;
 constexpr uint32_t kLowBins = 1u << kLowBits;
 constexpr uint32_t kCap = 4096;
 
-// Sample geometry for >= 65,536-column rows: exact head/tail + 512 strided 16-key lines.
+// Sample geometry: exact head/tail + 512 strided 16-key lines.
 constexpr uint32_t kSampleHead = 1024;
 constexpr uint32_t kSampleTail = 4096;
 constexpr uint32_t kSampleMidBlocks = 512;
@@ -32,21 +32,12 @@ constexpr uint32_t kSampleMinLen = kSampleHead + kSampleTail + 1024;
 // Cap weighted sample sums below 2^31 (max total weight = row_len * kSampleWeight).
 constexpr uint32_t kSampleMaxLen = (1u << 31) / kSampleWeight;
 
-struct OutMap {
-  const int32_t* __restrict__ page_table;
-  const int32_t* __restrict__ cu_seqlens_q;
-  const int32_t* __restrict__ row_to_batch;
-  const int32_t* __restrict__ offsets;
-  int64_t pt_stride;
-  uint32_t prefill_bs;
-};
-
 struct Params {
   const float* __restrict__ input;
   int32_t* __restrict__ out_idx;
   const int32_t* __restrict__ row_starts;
   const int32_t* __restrict__ lengths;
-  OutMap map;
+  const int32_t* __restrict__ offsets;
   int64_t stride;
 };
 
@@ -170,35 +161,6 @@ SGL_DEVICE void find_threshold_small(
   }
 }
 
-SGL_DEVICE int32_t out_base_of(const OutMap& m, uint32_t row) {
-  if (m.page_table != nullptr || m.offsets == nullptr) {
-    return 0;
-  }
-  return m.offsets[row];
-}
-
-SGL_DEVICE uint32_t pt_row_of(const OutMap& m, uint32_t row, uint32_t* s_row) {
-  if (m.row_to_batch != nullptr) {
-    return static_cast<uint32_t>(m.row_to_batch[row]);
-  }
-  if (m.cu_seqlens_q == nullptr) {
-    return row;
-  }
-  if (threadIdx.x == 0) {
-    *s_row = 0;
-  }
-  __syncthreads();
-  for (uint32_t i = threadIdx.x; i < m.prefill_bs; i += kBlockSize) {
-    const uint32_t lo = static_cast<uint32_t>(m.cu_seqlens_q[i]);
-    const uint32_t hi = static_cast<uint32_t>(m.cu_seqlens_q[i + 1]);
-    if (row >= lo && row < hi) {
-      *s_row = i;
-    }
-  }
-  __syncthreads();
-  return *s_row;
-}
-
 template <typename Op>
 SGL_DEVICE void for_each_elem(const float* __restrict__ row_ptr, uint32_t row_len, Op&& op) {
   const uintptr_t addr = reinterpret_cast<uintptr_t>(row_ptr);
@@ -236,7 +198,6 @@ struct Smem {
   uint32_t bin_count;
   uint32_t out_cnt;
   uint32_t tie_taken;
-  uint32_t pt_row;
 };
 
 SGL_DEVICE void wave_append_candidate(bool pass, uint32_t key, uint32_t pos, Smem& s) {
@@ -777,7 +738,7 @@ __global__ __launch_bounds__(kBlockSize, 8) void dsa_sampled_topk_kernel(Params 
   const int32_t raw_len = params.lengths[row];
   const uint32_t row_len = raw_len > 0 ? static_cast<uint32_t>(raw_len) : 0u;
   int32_t* __restrict__ out_row = params.out_idx + static_cast<size_t>(row) * kTopK;
-  const int32_t out_base = out_base_of(params.map, row);
+  const int32_t out_base = params.offsets[row];
 
   if (row_len <= kTopK) {
     for (uint32_t i = tid; i < kTopK; i += kBlockSize) {
@@ -901,16 +862,6 @@ __global__ __launch_bounds__(kBlockSize, 8) void dsa_sampled_topk_kernel(Params 
       fallback_exact_whole_row(row_ptr, row_len, out_row, out_base, s);
     }
   }
-
-  if (params.map.page_table != nullptr) {
-    const uint32_t pt_row = pt_row_of(params.map, row, &s.pt_row);
-    __syncthreads();
-    const int32_t* __restrict__ pt = params.map.page_table + static_cast<int64_t>(pt_row) * params.map.pt_stride;
-    for (uint32_t i = tid; i < kTopK; i += kBlockSize) {
-      const int32_t pos = out_row[i];
-      out_row[i] = pos < 0 ? -1 : pt[pos];
-    }
-  }
 }
 
 }  // namespace dsa_sampled_topk_detail
@@ -949,98 +900,6 @@ struct DSASampledTopK {
     return {static_cast<uint32_t>(batch_size.unwrap()), rs_ptr};
   }
 
-  static void run_v2(
-      const tvm::ffi::TensorView score,
-      const tvm::ffi::TensorView lengths,
-      const tvm::ffi::TensorView out,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts) {
-    using namespace host;
-    auto batch_size = SymbolicSize{"batch"};
-    auto device = SymbolicDevice{};
-    const auto [batch, rs_ptr] = verify_common(score, lengths, out, row_starts, batch_size, device);
-    if (batch == 0) {
-      return;
-    }
-    dsa_sampled_topk_detail::Params p{
-        static_cast<const float*>(score.data_ptr()),
-        static_cast<int32_t*>(out.data_ptr()),
-        rs_ptr,
-        static_cast<const int32_t*>(lengths.data_ptr()),
-        {nullptr, nullptr, nullptr, nullptr, 0, 0},
-        score.stride(0),
-    };
-    LaunchKernel(batch, dsa_sampled_topk_detail::kBlockSize, device.unwrap())(
-        dsa_sampled_topk_detail::dsa_sampled_topk_kernel, p);
-  }
-
-  static void run_paged(
-      const tvm::ffi::TensorView score,
-      const tvm::ffi::TensorView lengths,
-      const tvm::ffi::TensorView out,
-      const tvm::ffi::TensorView src_page_table,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> cu_seqlens_q,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> row_to_batch,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts) {
-    using namespace host;
-    auto batch_size = SymbolicSize{"batch"};
-    auto device = SymbolicDevice{};
-    const auto [batch, rs_ptr] = verify_common(score, lengths, out, row_starts, batch_size, device);
-    TensorMatcher({-1, -1})  // src_page_table
-        .with_strides({-1, 1})
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .verify(src_page_table);
-    const int32_t* cu_ptr = nullptr;
-    const int32_t* r2b_ptr = nullptr;
-    uint32_t prefill_bs = 0;
-    if (row_to_batch.has_value()) {
-      TensorMatcher({batch_size})  // row_to_batch
-          .with_dtype<int32_t>()
-          .with_device(device)
-          .verify(row_to_batch.value());
-      r2b_ptr = static_cast<const int32_t*>(row_to_batch.value().data_ptr());
-      CHECK_HOST(batch == 0 || src_page_table.size(0) > 0) << "src_page_table must be non-empty";
-    } else {
-      CHECK_HOST(cu_seqlens_q.has_value()) << "run_paged requires cu_seqlens_q or row_to_batch";
-      TensorMatcher({-1})  // cu_seqlens_q
-          .with_dtype<int32_t>()
-          .with_device(device)
-          .verify(cu_seqlens_q.value());
-      const int64_t q_len = cu_seqlens_q.value().size(0);
-      CHECK_HOST(q_len >= 1) << "cu_seqlens_q must be non-empty";
-      const int64_t pbs = q_len - 1;
-      CHECK_HOST(src_page_table.size(0) == pbs)
-          << "src_page_table rows (" << src_page_table.size(0) << ") must match prefill_bs (" << pbs << ")";
-      CHECK_HOST(pbs <= static_cast<int64_t>(batch))
-          << "prefill_bs (" << pbs << ") exceeds score batch (" << batch << ")";
-      if (batch > 0) {
-        CHECK_HOST(pbs > 0) << "cu_seqlens_q must describe at least one request for nonempty batch";
-      }
-      cu_ptr = static_cast<const int32_t*>(cu_seqlens_q.value().data_ptr());
-      prefill_bs = static_cast<uint32_t>(pbs);
-    }
-    if (batch == 0) {
-      return;
-    }
-    dsa_sampled_topk_detail::Params p{
-        static_cast<const float*>(score.data_ptr()),
-        static_cast<int32_t*>(out.data_ptr()),
-        rs_ptr,
-        static_cast<const int32_t*>(lengths.data_ptr()),
-        {
-            static_cast<const int32_t*>(src_page_table.data_ptr()),
-            cu_ptr,
-            r2b_ptr,
-            nullptr,
-            src_page_table.stride(0),
-            prefill_bs,
-        },
-        score.stride(0),
-    };
-    LaunchKernel(batch, dsa_sampled_topk_detail::kBlockSize, device.unwrap())(
-        dsa_sampled_topk_detail::dsa_sampled_topk_kernel, p);
-  }
-
   static void run_ragged(
       const tvm::ffi::TensorView score,
       const tvm::ffi::TensorView lengths,
@@ -1063,7 +922,7 @@ struct DSASampledTopK {
         static_cast<int32_t*>(out.data_ptr()),
         rs_ptr,
         static_cast<const int32_t*>(lengths.data_ptr()),
-        {nullptr, nullptr, nullptr, static_cast<const int32_t*>(topk_indices_offset.data_ptr()), 0, 0},
+        static_cast<const int32_t*>(topk_indices_offset.data_ptr()),
         score.stride(0),
     };
     LaunchKernel(batch, dsa_sampled_topk_detail::kBlockSize, device.unwrap())(

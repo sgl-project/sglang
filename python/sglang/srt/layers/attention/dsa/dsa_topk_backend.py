@@ -14,7 +14,6 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 _is_hip = is_hip()
-_IS_GFX95 = is_gfx95_supported()
 
 _FLASHINFER_TIE_BREAK_VALUES = {
     "small": 1,
@@ -73,16 +72,6 @@ class DSATopKBackend(Enum):
         if self.should_use_topk_v2():
             return topk_unfused_v2(score, lengths, topk, row_starts)
         if self.is_sgl_kernel():
-            if _IS_GFX95:
-                from sglang.kernels.ops.attention.dsa.sampled_topk_hip import (
-                    try_dsa_sampled_topk_v2,
-                )
-
-                sampled = try_dsa_sampled_topk_v2(
-                    score, lengths, topk, row_starts=row_starts
-                )
-                if sampled is not None:
-                    return sampled
             from sgl_kernel import fast_topk_v2
 
             return fast_topk_v2(score, lengths, topk, row_starts=row_starts)
@@ -246,27 +235,6 @@ class DSATopKBackend(Enum):
         assert attn_metadata.page_table_1 is not None
 
         if self.is_sgl_kernel():
-            if _IS_GFX95 and topk_transform_method in (
-                TopkTransformMethod.PAGED,
-                TopkTransformMethod.RAGGED,
-            ):
-                from sglang.kernels.ops.attention.dsa.sampled_topk_hip import (
-                    try_dsa_sampled_topk_transform,
-                )
-
-                sampled = try_dsa_sampled_topk_transform(
-                    logits=logits,
-                    lengths=lengths,
-                    topk=topk,
-                    is_paged=topk_transform_method == TopkTransformMethod.PAGED,
-                    page_table_1=attn_metadata.page_table_1,
-                    cu_seqlens_q=cu_seqlens_q_topk,
-                    topk_indices_offset=topk_indices_offset,
-                    row_starts=row_starts,
-                    batch_idx_list=batch_idx_list,
-                )
-                if sampled is not None:
-                    return sampled
             from sgl_kernel import (
                 fast_topk_transform_fused,
                 fast_topk_transform_ragged_fused,
