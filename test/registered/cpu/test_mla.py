@@ -161,5 +161,272 @@ class TestMLA(CustomTestCase):
             self._test_grouped_decode_attention_once(B, H_Q, H_KV, D, D_V, seqlen)
 
 
+def _pack_dsa_fp8_kv(
+    kv_bf16: torch.Tensor, d_nope: int, d_rope: int, group_size: int = 128
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack [S, 1, d_nope + d_rope] BF16 KV into DSA packed FP8 layout and return (packed_fp8, dequant_bf16)."""
+    S = kv_bf16.shape[0]
+    kv_2d = kv_bf16.reshape(S, d_nope + d_rope)
+    num_tiles = d_nope // group_size
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+
+    nope_f32 = kv_2d[:, :d_nope].float().view(S, num_tiles, group_size)
+    amax = nope_f32.abs().amax(dim=-1).clamp(min=1e-12)
+    scales = amax / fp8_max  # [S, num_tiles], fp32
+    nope_q = (
+        (nope_f32 / scales.unsqueeze(-1))
+        .clamp(-fp8_max, fp8_max)
+        .to(torch.float8_e4m3fn)
+    )
+    nope_q_flat = nope_q.view(S, d_nope)
+
+    # Exact dequantized BF16 reference matching online dequant
+    dequant_nope = (
+        (nope_q.float() * scales.unsqueeze(-1)).view(S, d_nope).to(torch.bfloat16)
+    )
+
+    dim_quant = d_nope + num_tiles * 4 + d_rope * 2
+    packed_u8 = torch.empty((S, dim_quant), dtype=torch.uint8)
+    packed_u8[:, :d_nope] = nope_q_flat.view(torch.uint8)
+    packed_u8[:, d_nope : d_nope + num_tiles * 4] = scales.contiguous().view(
+        torch.uint8
+    )
+    if d_rope > 0:
+        rope_bf16 = kv_2d[:, d_nope:].contiguous()
+        packed_u8[:, d_nope + num_tiles * 4 :] = rope_bf16.view(torch.uint8)
+        dequant_bf16 = torch.cat([dequant_nope, rope_bf16], dim=-1)
+    else:
+        dequant_bf16 = dequant_nope
+
+    return packed_u8.view(torch.float8_e4m3fn).unsqueeze(1), dequant_bf16.unsqueeze(1)
+
+
+def _flash_mla_sparse_ref(
+    q: torch.Tensor,
+    kv_bf16: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int,
+    attn_sink: torch.Tensor | None = None,
+    topk_length: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    T, H, d_qk = q.shape
+    idx = indices[:, 0, :] if indices.dim() == 3 else indices
+    topk = idx.shape[-1]
+    if T == 0 or topk == 0:
+        out = torch.zeros((T, H, d_v), dtype=q.dtype)
+        max_logits = torch.full((T, H), float("-inf"), dtype=torch.float32)
+        if attn_sink is not None:
+            lse = attn_sink.float().unsqueeze(0).expand(T, H).clone()
+        else:
+            lse = torch.full((T, H), float("-inf"), dtype=torch.float32)
+        return out, max_logits, lse
+    kv_flat = kv_bf16.reshape(-1, d_qk)
+
+    valid = idx >= 0
+    if topk_length is not None:
+        pos = torch.arange(topk)[None, :]
+        valid = valid & (pos < topk_length[:, None])
+
+    safe_idx = idx.clamp(min=0).long()
+    k_sel = kv_flat[safe_idx]  # [T, topk, d_qk]
+    v_sel = k_sel[..., :d_v]  # [T, topk, d_v]
+
+    scores = torch.einsum("thd,tkd->thk", q.float(), k_sel.float()) * sm_scale
+    scores = scores.masked_fill(~valid[:, None, :], float("-inf"))
+
+    max_logits = scores.max(dim=-1).values  # [T, H]
+    has_valid = valid.any(dim=-1)[:, None]  # [T, 1]
+
+    if attn_sink is not None:
+        sink_f32 = attn_sink.float()[None, :]  # [1, H]
+        m = torch.maximum(max_logits, sink_f32)
+    else:
+        m = max_logits
+
+    m_safe = torch.where(torch.isinf(m), torch.zeros_like(m), m)
+    exp_scores = torch.exp(scores - m_safe[..., None])
+    exp_scores = torch.where(
+        valid[:, None, :], exp_scores, torch.zeros_like(exp_scores)
+    )
+    sum_exp = exp_scores.sum(dim=-1)
+    if attn_sink is not None:
+        sum_exp = sum_exp + torch.exp(sink_f32 - m_safe)
+
+    lse = torch.where(
+        has_valid | (attn_sink is not None),
+        m_safe + torch.log(sum_exp.clamp(min=1e-30)),
+        torch.full_like(m_safe, float("-inf")),
+    )
+    probs = torch.where(
+        has_valid[..., None],
+        exp_scores / sum_exp.clamp(min=1e-30)[..., None],
+        torch.zeros_like(exp_scores),
+    )
+    out = torch.einsum("thk,tkd->thd", probs, v_sel.float()).to(q.dtype)
+    return out, max_logits, lse
+
+
+class TestFlashMLASparseFwd(CustomTestCase):
+    def _run_case(
+        self,
+        T: int,
+        H: int,
+        d_qk: int,
+        d_v: int,
+        S: int,
+        topk: int,
+        use_fp8: bool = False,
+        with_sink: bool = False,
+        sink_dtype: torch.dtype = torch.float32,
+        with_topk_length: bool = False,
+        invalid_frac: float = 0.0,
+        all_invalid_row: bool = False,
+        indices_2d: bool = False,
+        paged_4d_block_size: int | None = None,
+        strided_q: bool = False,
+    ):
+        torch.manual_seed(42)
+        sm_scale = 1.0 / (d_qk**0.5)
+        q_full = torch.randn(T, H + (4 if strided_q else 0), d_qk, dtype=torch.bfloat16)
+        q = q_full[:, :H, :] if strided_q else q_full
+        kv_bf16 = torch.randn(S, 1, d_qk, dtype=torch.bfloat16)
+
+        if topk > 0 and T > 0:
+            idx = torch.randint(0, S, (T, topk), dtype=torch.int32)
+            if invalid_frac > 0.0:
+                mask = torch.rand(T, topk) < invalid_frac
+                idx = idx.masked_fill(mask, -1)
+            if all_invalid_row and T > 0:
+                idx[0, :] = -1
+        else:
+            idx = torch.empty((T, topk), dtype=torch.int32)
+
+        indices = idx if indices_2d else idx.unsqueeze(1)
+
+        attn_sink = torch.randn(H, dtype=sink_dtype) * 0.5 if with_sink else None
+        topk_length = None
+        if with_topk_length and T > 0:
+            topk_length = torch.randint(0, topk + 1, (T,), dtype=torch.int32)
+            if T >= 2:
+                topk_length[0] = 0
+                topk_length[1] = min(13, topk)
+
+        if use_fp8:
+            kv_in, kv_ref = _pack_dsa_fp8_kv(kv_bf16, d_v, d_qk - d_v)
+        else:
+            kv_in = kv_bf16
+            kv_ref = kv_bf16
+
+        if paged_4d_block_size is not None:
+            assert S % paged_4d_block_size == 0
+            kv_in = kv_in.view(
+                S // paged_4d_block_size, paged_4d_block_size, 1, kv_in.shape[-1]
+            )
+
+        out, max_logits, lse = torch.ops.sgl_kernel.flash_mla_sparse_fwd_cpu(
+            q, kv_in, indices, sm_scale, d_v, attn_sink, topk_length
+        )
+        ref_out, ref_max, ref_lse = _flash_mla_sparse_ref(
+            q, kv_ref, indices, sm_scale, d_v, attn_sink, topk_length
+        )
+
+        atol = rtol = precision[torch.bfloat16]
+        torch.testing.assert_close(out, ref_out, atol=atol, rtol=rtol)
+        torch.testing.assert_close(
+            max_logits, ref_max, atol=1e-2, rtol=1e-2, equal_nan=True
+        )
+        torch.testing.assert_close(lse, ref_lse, atol=1e-2, rtol=1e-2, equal_nan=True)
+
+    def test_glm5_next_nope_mla(self):
+        # GLM-5-Next: NoPE MLA (d_qk=256, d_v=256, d_rope=0), TP1..TP8, KPool non-aligned topk
+        cases = [
+            # (T, H, S, topk, use_fp8, invalid_frac)
+            (1, 64, 4096, 2048, False, 0.0),  # decode TP1 BF16
+            (4, 32, 4096, 2051, False, 0.05),  # decode TP2 KPool tail
+            (16, 16, 4096, 131, True, 0.1),  # decode TP4 packed FP8 (264B)
+            (1, 8, 2048, 256, True, 0.0),  # decode TP8 H=8 packed FP8
+            (64, 64, 4096, 512, False, 0.05),  # prefill TP1 BF16
+            (64, 32, 4096, 515, True, 0.0),  # prefill TP2 packed FP8 KPool tail
+        ]
+        for T, H, S, topk, use_fp8, invalid_frac in cases:
+            with self.subTest(T=T, H=H, topk=topk, use_fp8=use_fp8):
+                self._run_case(
+                    T=T,
+                    H=H,
+                    d_qk=256,
+                    d_v=256,
+                    S=S,
+                    topk=topk,
+                    use_fp8=use_fp8,
+                    invalid_frac=invalid_frac,
+                )
+
+    def test_deepseek_v32_mla(self):
+        # DeepSeek-V3.2: d_qk=576 (512 nope + 64 rope), d_v=512, H=16..128
+        cases = [
+            (1, 128, 4096, 1024, False, 0.0),  # decode TP1 BF16
+            (4, 64, 4096, 512, True, 0.05),  # decode TP2 packed FP8 (656B)
+            (8, 16, 2048, 195, True, 0.1),  # decode TP8 packed FP8 non-aligned
+            (64, 32, 4096, 256, False, 0.0),  # prefill TP4 BF16
+            (48, 64, 4096, 256, True, 0.05),  # prefill TP2 packed FP8
+        ]
+        for T, H, S, topk, use_fp8, invalid_frac in cases:
+            with self.subTest(T=T, H=H, topk=topk, use_fp8=use_fp8):
+                self._run_case(
+                    T=T,
+                    H=H,
+                    d_qk=576,
+                    d_v=512,
+                    S=S,
+                    topk=topk,
+                    use_fp8=use_fp8,
+                    invalid_frac=invalid_frac,
+                )
+
+    def test_deepseek_v41_mla_sink_and_topk_length(self):
+        # DeepSeek-V4.1: d_qk=512, d_v=512, H=64, topk=512, attn_sink + topk_length
+        for T, sink_dtype in [(4, torch.float32), (48, torch.bfloat16)]:
+            with self.subTest(T=T, sink_dtype=sink_dtype):
+                self._run_case(
+                    T=T,
+                    H=64,
+                    d_qk=512,
+                    d_v=512,
+                    S=2048,
+                    topk=512,
+                    use_fp8=False,
+                    with_sink=True,
+                    sink_dtype=sink_dtype,
+                    with_topk_length=True,
+                    invalid_frac=0.05,
+                    all_invalid_row=True,
+                )
+
+    def test_edge_cases_and_layouts(self):
+        # Empty tokens
+        self._run_case(T=0, H=64, d_qk=256, d_v=256, S=64, topk=32)
+        # Zero topk with and without sink
+        self._run_case(T=4, H=32, d_qk=256, d_v=256, S=64, topk=0, with_sink=False)
+        self._run_case(T=4, H=32, d_qk=256, d_v=256, S=64, topk=0, with_sink=True)
+        # All-invalid row without sink
+        self._run_case(
+            T=4, H=16, d_qk=256, d_v=256, S=128, topk=64, all_invalid_row=True
+        )
+        # 2D indices + 4D paged KV + strided Q
+        self._run_case(
+            T=8,
+            H=32,
+            d_qk=256,
+            d_v=256,
+            S=512,
+            topk=96,
+            use_fp8=True,
+            indices_2d=True,
+            paged_4d_block_size=64,
+            strided_q=True,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
