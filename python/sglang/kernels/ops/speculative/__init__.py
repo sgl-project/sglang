@@ -91,6 +91,12 @@ register_op(
     target="sglang.kernels.ops.speculative.dspark.markov_walk:markov_walk",
 )
 register_op(
+    "speculative.dspark_fp8_markov_walk",
+    KernelBackend.JIT,
+    spec.CUDA_SM89_PLUS,
+    target="sglang.kernels.ops.speculative.dspark.fp8_markov_walk:fp8_markov_walk",
+)
+register_op(
     "speculative.markov_fold_step",
     KernelBackend.TRITON,
     spec.CUDA_SM12X,

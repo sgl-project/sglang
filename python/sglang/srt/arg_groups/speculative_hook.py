@@ -872,9 +872,6 @@ def _target_checkpoint_dspark_subfolder(
     return os.path.join(snapshot, _DSPARK_DRAFT_SUBFOLDER)
 
 
-_DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {"fp8": "is_gfx95", "mxfp8": "is_blackwell"}
-
-
 def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
     dtype = resolving_view(server_args).speculative_dspark_lm_head_dtype
     if dtype is None:
@@ -896,11 +893,18 @@ def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
             speculative_dspark_lm_head_dtype=None,
         )
         return
-    probe = _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES[dtype]
-    if not getattr(get_platform(), probe):
+    plat = get_platform()
+    ok, req = {
+        "fp8": (
+            plat.is_gfx95 or (plat.is_cuda and plat.device_sm >= 89),
+            "gfx95 or cuda sm89+",
+        ),
+        "mxfp8": (plat.is_blackwell, "blackwell"),
+    }[dtype]
+    if not ok:
         raise ValueError(
             f"--speculative-dspark-lm-head-dtype {dtype} is not supported on this "
-            f"device (requires {probe.removeprefix('is_')})."
+            f"device (requires {req})."
         )
 
 

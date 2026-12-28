@@ -24,7 +24,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
@@ -511,13 +511,15 @@ class MiniCPM5Model(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
-        aux_hidden_states = AuxHiddenStateList()
+        max_cap = self.end_layer if self.pp_group.is_last_rank else self.end_layer - 1
+        local_cap = {
+            lid for lid in self.layers_to_capture if self.start_layer <= lid <= max_cap
+        }
+        aux_hidden_states = AuxHiddenStatePacker.for_batch(
+            forward_batch, len(local_cap)
+        )
         for layer_id in range(self.start_layer, self.end_layer):
-            capture = (
-                aux_hidden_states.capture
-                if layer_id in self.layers_to_capture
-                else None
-            )
+            capture = aux_hidden_states.capture if layer_id in local_cap else None
             hidden_states = self.layers[layer_id](
                 positions, hidden_states, forward_batch, capture_output=capture
             )
@@ -530,14 +532,12 @@ class MiniCPM5Model(nn.Module):
             forward_batch,
             self.norm,
             capture=(
-                aux_hidden_states.capture
-                if self.end_layer in self.layers_to_capture
-                else None
+                aux_hidden_states.capture if self.end_layer in local_cap else None
             ),
             skip_empty=True,
         )
         if len(aux_hidden_states):
-            return hidden_states, aux_hidden_states
+            return hidden_states, aux_hidden_states.finalize()
         return hidden_states
 
 
@@ -700,6 +700,12 @@ class MiniCPM5ForCausalLM(nn.Module):
             num_layers = self.config.num_hidden_layers
             layer_ids = [1, num_layers // 2 - 1, num_layers - 4]
         self.set_dflash_layers_to_capture(layer_ids)
+
+    def get_aux_hidden_states_width(self) -> int:
+        m = self.model
+        max_cap = m.end_layer if self.pp_group.is_last_rank else m.end_layer - 1
+        n = len({lid for lid in m.layers_to_capture if m.start_layer <= lid <= max_cap})
+        return n * self.config.hidden_size
 
     def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
         if self.pp_group.world_size > 1:

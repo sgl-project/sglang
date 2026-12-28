@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
-from sglang.kernels.ops.speculative.dspark.markov_walk import MAX_BS, MarkovWalker
+from sglang.kernels.ops.speculative.dspark.fp8_markov_walk import Fp8MarkovWalker
+from sglang.kernels.ops.speculative.dspark.markov_walk import (
+    MARKOV_RANK,
+    MAX_BS,
+    MAX_STEPS,
+    MarkovWalker,
+)
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
@@ -18,6 +24,7 @@ from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
 from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     block_accept_estimate_enabled,
 )
@@ -216,11 +223,16 @@ class DsparkDraftSampler:
             ):
                 # The verify graph may already have captured the adopted storage.
                 raise ValueError("Incompatible step logits for INT8 Markov walk")
-        self.markov_head._derived_weight_cache_error = (
-            "Online weight updates are not supported with "
-            "SGLANG_DSPARK_OPT_INT8_MARKOV_WALK: the draft walks an int8 copy of the "
-            "markov head made at startup."
-        )
+        if isinstance(walker, Fp8MarkovWalker):
+            self.markov_head._derived_weight_cache_error = (
+                "Online weight updates are not supported with FP8 Markov walk."
+            )
+        else:
+            self.markov_head._derived_weight_cache_error = (
+                "Online weight updates are not supported with "
+                "SGLANG_DSPARK_OPT_INT8_MARKOV_WALK: the draft walks an int8 copy of the "
+                "markov head made at startup."
+            )
 
     def _step_logits(self, base_logits: torch.Tensor) -> torch.Tensor:
         if self.step_logits is None:
@@ -441,6 +453,19 @@ def maybe_build_draft_sampler(
             online_estimator=acceptance_estimator is not None,
             tp_rank=tp_rank,
         )
+    else:
+        markov_walker = _maybe_build_fp8_markov_walker(
+            draft_model=draft_model,
+            gamma=gamma,
+            max_bs=min(max_bs, MAX_BS),
+            device=device,
+            seed=noise.key,
+            megakernel=megakernel_draft_sampler(draft_model) is not None,
+            online_estimator=acceptance_estimator is not None,
+            greedy_draft=greedy_draft,
+            sharded_accept=sharded_accept,
+            tp_rank=tp_rank,
+        )
     sampler = DsparkDraftSampler(
         model=draft_model,
         gamma=gamma,
@@ -469,7 +494,11 @@ def maybe_build_draft_sampler(
 
 
 def _int8_markov_walk_unsupported_reason(
-    *, draft_model, megakernel: bool, online_estimator: bool
+    *,
+    draft_model,
+    megakernel: bool,
+    online_estimator: bool,
+    allow_padded_vocab: bool = False,
 ) -> Optional[str]:
     """None when the int8 kernel computes this drafter's default walk, up to the
     int8 weights and bf16 rounding; MarkovWalker checks the GPU, rank and gamma."""
@@ -493,7 +522,7 @@ def _int8_markov_walk_unsupported_reason(
     vocab = int(lm_head.org_vocab_size)
     if head.vocab_size != vocab:
         return f"markov vocab {head.vocab_size} != lm_head vocab {vocab}"
-    if lm_head.num_embeddings_padded != vocab:
+    if not allow_padded_vocab and lm_head.num_embeddings_padded != vocab:
         # The kernel reads base logits with row stride V, not a cropped slice.
         return f"lm_head vocab is padded to {lm_head.num_embeddings_padded}"
     if lm_head.weight.dtype != torch.bfloat16:
@@ -529,12 +558,87 @@ def _build_int8_markov_walker(
         gamma=gamma,
         max_bs=max_bs,
         device=device,
-        seed=seed,
+        seed=int(seed) ^ 0x517CC1B727220A95,
     )
     walker.warmup()
     if tp_rank == 0:
         logger.info(
             "Build DSpark int8 markov walk end. max_bs=%d, elapsed=%.2f s, "
+            "mem usage=%.2f GB.",
+            walker.max_bs,
+            time.perf_counter() - tic,
+            walker.memory_bytes() / (1 << 30),
+        )
+    return walker
+
+
+def _maybe_build_fp8_markov_walker(
+    *,
+    draft_model,
+    gamma: int,
+    max_bs: int,
+    device,
+    seed: int,
+    megakernel: bool,
+    online_estimator: bool,
+    greedy_draft: bool,
+    sharded_accept: bool,
+    tp_rank: int,
+) -> Optional[Fp8MarkovWalker]:
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.models.dspark import Qwen3DSparkModel
+
+    plat = get_platform()
+    if not (
+        plat.is_cuda
+        and plat.device_sm >= 89
+        and isinstance(draft_model, Qwen3DSparkModel)
+        and any(
+            isinstance(getattr(m, "quant_method", None), Fp8LinearMethod)
+            for m in draft_model.modules()
+        )
+    ):
+        return None
+    if (
+        _int8_markov_walk_unsupported_reason(
+            draft_model=draft_model,
+            megakernel=megakernel,
+            online_estimator=online_estimator,
+            allow_padded_vocab=True,
+        )
+        is not None
+    ):
+        return None
+    head = draft_model.markov_head
+    vocab = int(draft_model.lm_head.org_vocab_size)
+    w1_mod, w2 = getattr(head, "markov_w1", None), head.greedy_w2_weight()
+    if (
+        w1_mod is None
+        or not (1 <= gamma <= MAX_STEPS and vocab >= 8 and vocab % 8 == 0)
+        or w1_mod.weight.shape != (vocab, MARKOV_RANK)
+        or w2.shape != (vocab, MARKOV_RANK)
+        or (
+            not greedy_draft
+            and (
+                _step_logits_width(draft_model, sharded_accept) != vocab
+                or head.step_logits_dtype(torch.bfloat16) != torch.bfloat16
+            )
+        )
+    ):
+        return None
+    tic = time.perf_counter()
+    walker = Fp8MarkovWalker(
+        w1=w1_mod.weight.detach(),
+        w2=w2.detach(),
+        gamma=gamma,
+        max_bs=max_bs,
+        device=device,
+        seed=int(seed) ^ 0x517CC1B727220A95,
+    )
+    walker.warmup()
+    if tp_rank == 0:
+        logger.info(
+            "Build DSpark fp8 markov walk end. max_bs=%d, elapsed=%.2f s, "
             "mem usage=%.2f GB.",
             walker.max_bs,
             time.perf_counter() - tic,
