@@ -659,7 +659,7 @@ impl ChatFormatter {
         }
         let (prompt, prefix, images) = match self.processor.as_ref() {
             Some(formatter)
-                if has_image_parts(request)
+                if sglang_processor::has_image_parts(&request["messages"])
                     && formatter.media_placeholders().image.is_some_and(|tok| {
                         super::MEDIA_TOKENS.contains(&tok)
                             && tokenizer.token_to_id(tok).ok().flatten().is_some()
@@ -720,18 +720,6 @@ impl ChatFormatter {
         let (prompt, prefix) = self.render_parts(request, false)?;
         Ok(prompt.into_text() + &prefix)
     }
-}
-
-fn has_image_parts(request: &JsonValue) -> bool {
-    request["messages"].as_array().is_some_and(|messages| {
-        messages.iter().any(|message| {
-            message["content"].as_array().is_some_and(|parts| {
-                parts
-                    .iter()
-                    .any(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")))
-            })
-        })
-    })
 }
 
 /// Whether every message's content is a string or `text` parts only.
