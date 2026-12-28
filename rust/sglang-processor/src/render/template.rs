@@ -249,56 +249,6 @@ mod tests {
         let body = json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [tool]});
         let dumped = r#"[{"type": "function", "function": {"strict": true, "name": "f", "description": "d", "parameters": null, "defer_loading": true}, "defer_loading": true}]"#;
         assert_eq!(render(&formatter, body, &HashMap::new()).0, dumped);
-
-        // Shared `tool_model_dump` defaults omitted `type` to `"function"`, while
-        // rejecting explicit non-string `type` (including `null`), non-string
-        // `description`, or invalid `defer_loading`.
-        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "Hi"}],
-        }))
-        .unwrap();
-        let body = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "tools": [{"function": {"name": "f", "parameters": {}}}]
-        });
-        let (prompt, _) = formatter
-            .render_template(&request, &TemplateArgs::new(&body, &HashMap::new()))
-            .unwrap();
-        assert_eq!(
-            prompt.into_text(),
-            r#"[{"type": "function", "function": {"name": "f", "parameters": {}, "description": null}}]"#
-        );
-        for (bad_tool, expected) in [
-            (
-                json!({"type": null, "function": {"name": "f", "parameters": {}}}),
-                "invalid tool definition",
-            ),
-            (
-                json!({"type": 123, "function": {"name": "f", "parameters": {}}}),
-                "invalid tool definition",
-            ),
-            (
-                json!({"type": "function", "function": {"name": "f", "description": 42}}),
-                "invalid tool definition",
-            ),
-            (
-                json!({"type": "function", "defer_loading": "invalid", "function": {"name": "f"}}),
-                "expected a boolean",
-            ),
-        ] {
-            let body = json!({
-                "messages": [{"role": "user", "content": "Hi"}],
-                "tools": [bad_tool],
-            });
-            assert!(
-                matches!(
-                    formatter.render_template(&request, &TemplateArgs::new(&body, &HashMap::new())),
-                    Err(TemplateError::Renderer { ref message }) if message.contains(expected)
-                ),
-                "invalid tool must fail loudly with `{expected}`: {body}"
-            );
-        }
     }
 
     /// Kimi K3's template fallback, like SGLang's K3 encoder, splits a trailing

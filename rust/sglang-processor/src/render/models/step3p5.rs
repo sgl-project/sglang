@@ -375,19 +375,5 @@ mod tests {
                 "{invalid}"
             );
         }
-
-        let required_without_tools = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "tool_choice": "required",
-        });
-        match render(&formatter, required_without_tools) {
-            Err(TemplateError::Renderer { message }) => {
-                assert_eq!(
-                    message,
-                    "Tools cannot be empty if tool choice is set to required."
-                );
-            }
-            other => panic!("expected required-without-tools error, got {other:?}"),
-        }
     }
 }

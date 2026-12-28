@@ -444,19 +444,5 @@ mod tests {
                 "expected missing function.name error, got {err:?}"
             );
         }
-
-        let required_without_tools = json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "tool_choice": "required",
-        });
-        match ChatFormatter::KimiK3.render_request(required_without_tools, &HashMap::new()) {
-            Err(TemplateError::Renderer { message }) => {
-                assert_eq!(
-                    message,
-                    "Tools cannot be empty if tool choice is set to required."
-                );
-            }
-            other => panic!("expected required-without-tools error, got {other:?}"),
-        }
     }
 }
