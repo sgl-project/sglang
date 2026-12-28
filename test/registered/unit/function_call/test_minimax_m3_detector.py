@@ -738,6 +738,36 @@ class TestMinimaxM3NestedSameNameTags(CustomTestCase):
                     self._stream_chunks((wire[:split], wire[split:])), expected
                 )
 
+    def test_three_levels_of_same_name_tags(self):
+        """Both inner items must close before the outer item's next field."""
+        inner = {"type": "object", "properties": {"item": {"type": "string"}}}
+        outer = {
+            "type": "object",
+            "properties": {"item": inner, "tag": {"type": "string"}},
+        }
+        self.tools.append(
+            function_tool(
+                name="nested_deep",
+                parameters={"type": "object", "properties": {"item": outer}},
+            )
+        )
+        wire = _wire(
+            "<tool_call>",
+            '<invoke name="nested_deep">',
+            "<item>",
+            "<item>",
+            "<item>leaf",
+            "</item>",
+            "</item>",
+            "<tag>after",
+            "</tag>",
+            "</item>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        args = {"item": {"item": {"item": "leaf"}, "tag": "after"}}
+        self._assert_matches_non_stream(wire, [{"name": "nested_deep", "args": args}])
+
     def test_prefix_collision_whitespace_and_plain_xml_text(self):
         cases = {
             "prefix_collision": (
