@@ -110,15 +110,14 @@ class NpuDwdpManager:
                 NpuWeightTransport, self.device, self.dwdp_rank
             )
             self._transport = transport
-            identity = self._setup_stage(transport.identity)
-            identities = self._group.all_gather_object(identity)
+            identities = self._group.all_gather_object(transport.identity)
             peer_pids = [
                 pid for r, (_, _, pid) in enumerate(identities) if r != self.dwdp_rank
             ]
-            tensors = self._setup_stage(self._publish_weights, layers, specs, peer_pids)
+            self._setup_stage(self._publish_weights, layers, specs, peer_pids)
             metadata = self._group.all_gather_object(transport.exports)
             self._imports_started = True
-            self._setup_stage(transport.import_peers, metadata, identities, tensors)
+            self._setup_stage(transport.import_peers, metadata, identities, layers)
             self._allgather_small_params(layers)
             self._copy_streams = [
                 torch.npu.Stream(device=self.device) for _ in range(self.dwdp_size - 1)
@@ -146,13 +145,12 @@ class NpuDwdpManager:
             self.cleanup()
             raise
 
-    def _publish_weights(self, layers, specs, peer_pids):
+    def _publish_weights(self, layers, specs, peer_pids) -> None:
         from sglang.srt.hardware_backend.npu.dwdp.buffer import bind_expert_weights
 
         for li, experts in layers.items():
             for name in _WEIGHTS:
-                weight = getattr(experts, name)
-                data = weight.data
+                data = getattr(experts, name).data
                 if data.dtype == torch.float8_e4m3fn:
                     data = data.transpose(1, 2)
                 data = data.contiguous()
@@ -166,7 +164,7 @@ class NpuDwdpManager:
             del data
             torch.npu.empty_cache()
 
-        return bind_expert_weights(layers, specs, self._transport)
+        bind_expert_weights(layers, specs, self._transport)
 
     def _allgather_small_params(self, layers) -> None:
         for experts in layers.values():

@@ -44,11 +44,10 @@ def tensor_from_pointer(pointer, nbytes, shape, dtype, device, fmt):
     return tensor.view(torch.int32) if packed else tensor
 
 
-def bind_expert_weights(layers, specs, transport):
+def bind_expert_weights(layers, specs, transport) -> None:
     """Grow each slot to its largest layer, reusing pages in mapping order."""
     page_size = 8 * transport.granularity
     pools = ([], [])
-    tensors = {}
     for i, (layer, experts) in enumerate(layers.items()):
         pool = pools[i % 2]
         used = 0
@@ -88,5 +87,3 @@ def bind_expert_weights(layers, specs, transport):
             if spec.dtype == torch.float8_e4m3fn:
                 weights[name] = weights[name].transpose(1, 2)
         experts.bind_full_expert_weights(weights)
-        tensors[layer] = weights
-    return tensors
