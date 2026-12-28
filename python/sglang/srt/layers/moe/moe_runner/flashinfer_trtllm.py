@@ -1584,8 +1584,8 @@ def reserve_trtllm_moe_workspace(
 ) -> None:
     if getattr(layer, "use_cuda_mxfp4_prefill_moe", False):
         return
-    from flashinfer.fused_moe import trtllm_fused_moe_workspace_size
-
+    if not layer.w13_weight.is_cuda:
+        return
     # Kernel tests load weights without a published server config.
     if not get_context().is_config_namespace_published("disagg"):
         return
@@ -1594,6 +1594,8 @@ def reserve_trtllm_moe_workspace(
     # No-combine experts skip FlashInfer's finalize, which rejects workspace_buffer.
     if layer.moe_runner_config.no_combine:
         return
+    from flashinfer.fused_moe import trtllm_fused_moe_workspace_size
+
     prefill_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
     max_num_tokens = next_power_of_2(prefill_tokens * deployment_attn_dp_size())
     activation_type = get_activation_type(
