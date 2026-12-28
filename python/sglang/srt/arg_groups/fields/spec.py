@@ -84,10 +84,19 @@ class Spec(msgspec.Struct):
         Optional[int],
         "The number of tokens sampled from the draft model in Speculative Decoding.",
     ] = None
+    speculative_dflash_tree_budget: A[
+        Optional[int],
+        Arg(
+            help="Ascend DFlash2 MegaTree non-root verification nodes per request "
+            "(1-128). Omit for linear DFlash."
+        ),
+    ] = None
     speculative_dflash_block_size: A[
         Optional[int],
         "DFLASH draft input block size. Equal to --speculative-num-draft-tokens "
-        "except for DMTP checkpoints whose verify window includes an extra proposal.",
+        "except for DMTP checkpoints whose verify window includes an extra proposal. "
+        "MegaTree accepts 8, 12 or 16 rows on a 16-row checkpoint. The target "
+        "verifies the tree budget plus one root.",
     ] = None
     speculative_domino_candidate_pool_size: A[
         int,

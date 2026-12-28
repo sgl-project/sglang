@@ -295,12 +295,13 @@ def test_compact_is_refused_on_a_target_backend_without_ragged_verify(monkeypatc
     )
     monkeypatch.setattr(worker_mod, "mambaish_config", lambda _: None)
 
-    def init_backends(supports_ragged_verify_graph):
+    def init_backends(supports_ragged_verify_graph, *, tree_budget=None):
         worker = types.SimpleNamespace(
             draft_model_runner=types.SimpleNamespace(
                 init_attention_backends=lambda: None
             ),
             _hosts_draft=True,
+            tree_budget=tree_budget,
             draft_parallel_layout=None,
             draft_kv_ring=None,
             model_runner=types.SimpleNamespace(
@@ -311,6 +312,9 @@ def test_compact_is_refused_on_a_target_backend_without_ragged_verify(monkeypatc
             ),
         )
         worker_mod.DFlashWorkerV2.init_attention_backends(worker)
+
+    with pytest.raises(ValueError, match="GDN state commit"):
+        init_backends(True, tree_budget=7)
 
     with envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"):
         init_backends(True)

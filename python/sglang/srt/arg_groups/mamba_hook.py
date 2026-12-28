@@ -135,7 +135,11 @@ def validate_mamba_extra_buffer(view, hf_config: Any, *, mamba_cache_chunk_size_
         # prepare_mamba_track_for_verify (lazy plan wired); dflash gained
         # the hook in DFlashVerifyInput.prepare_for_verify.
     if view.speculative_num_draft_tokens is not None:
-        assert view.mamba_track_interval >= view.speculative_num_draft_tokens
+        # A MegaTree round commits at most one path through the draft block.
+        max_commit = view.speculative_num_draft_tokens
+        if getattr(view, "speculative_dflash_tree_budget", None) is not None:
+            max_commit = min(max_commit, view.speculative_dflash_block_size or 16)
+        assert view.mamba_track_interval >= max_commit
     if view.page_size is not None:
         assert view.mamba_track_interval % view.page_size == 0
         # Called here and not passed in: `mamba_cache_chunk_size` derives from

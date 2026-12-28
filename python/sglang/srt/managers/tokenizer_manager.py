@@ -2798,7 +2798,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             custom_params = dict(sampling_kwargs.get("custom_params") or {})
             custom_params["thinking_budget"] = obj.max_thinking_tokens
             sampling_kwargs["custom_params"] = custom_params
+        tree_request = isinstance(obj, GenerateReqInput) and (
+            get_spec().speculative_dflash_tree_budget is not None
+        )
+        if tree_request and sampling_kwargs.get("top_k") == 0:
+            sampling_kwargs["top_k"] = -1
         sampling_params = self.sampling_params_class(**sampling_kwargs)
+        if tree_request:
+            from sglang.srt.speculative.dflash_tree_validation import (
+                validate_tree_request,
+            )
+
+            validate_tree_request(obj, sampling_params)
         sampling_params.normalize(self.tokenizer)
         sampling_params.verify(self.model_config.token_id_vocab_size)
         _validate_watermark_request(sampling_params)

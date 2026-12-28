@@ -302,7 +302,8 @@ def test_common_replay_builds_host_payload_but_dsa_skips_host_update():
     assert len(received) == 1
 
 
-def test_dflash_preparation_refreshes_lengths_and_cache_slots():
+@pytest.mark.parametrize("tree", [False, True])
+def test_dflash_preparation_refreshes_lengths_and_cache_slots(tree):
     backend, runner, attention = make_backend(dflash=True)
     runner.require_mlp_tp_gather = False
     runner.require_attn_tp_gather = False
@@ -336,6 +337,15 @@ def test_dflash_preparation_refreshes_lengths_and_cache_slots():
         input_embeds=None,
         mrope_positions=None,
     )
+    if tree:
+        from sglang.srt.speculative.dflash_tree_layout import DFlashTree
+
+        runner._mega_tree = DFlashTree.allocate(4, 1, "cpu")
+        live = DFlashTree.allocate(2, 1, "cpu")
+        live.parents.zero_()
+        live.num_nodes.fill_(1)
+        batch.spec_info = SimpleNamespace(mega_tree=live)
+        batch.seq_lens = torch.tensor([8, 9], dtype=torch.int32)
     with (
         mock.patch(
             "sglang.srt.model_executor.forward_batch_info.enable_num_token_non_padded",
@@ -347,9 +357,13 @@ def test_dflash_preparation_refreshes_lengths_and_cache_slots():
         ),
     ):
         assert backend.prepare_replay(batch)
+    if tree:
+        assert runner._mega_tree.num_nodes.tolist() == [1, 1, 0, 0]
+    expected = [8, 9, 0, 0] if tree else [10, 11, 0, 0]
     torch.testing.assert_close(
-        seen_lengths[0], torch.tensor([10, 11, 0, 0], dtype=torch.int32)
+        seen_lengths[0], torch.tensor(expected, dtype=torch.int32)
     )
+    assert runner.buffers.seq_lens_cpu.tolist() == [10, 11, 0, 0]
     torch.testing.assert_close(
         runner.buffers.out_cache_loc,
         torch.tensor([20, 21, 0, 0], dtype=torch.int32),

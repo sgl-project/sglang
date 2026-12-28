@@ -222,7 +222,12 @@ def draft_kv_ring_rows_per_req_from_config(draft_hf_config) -> int:
     )
 
     window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
-    block_size = int(get_spec().speculative_num_draft_tokens)
+    spec = get_spec()
+    block_size = (
+        spec.speculative_dflash_block_size
+        if getattr(spec, "speculative_dflash_tree_budget", None) is not None
+        else int(spec.speculative_num_draft_tokens)
+    )
     if draft_kv_ring_is_paged(draft_hf_config):
         return draft_kv_ring_paged_rows_per_req(
             window_left=window_left,

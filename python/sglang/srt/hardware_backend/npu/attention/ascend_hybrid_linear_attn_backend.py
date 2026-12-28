@@ -8,6 +8,11 @@ from sgl_kernel_npu.operators.mamba import (
     move_intermediate_cache,
 )
 
+from sglang.srt.hardware_backend.npu.attention.ascend_gdn_tree import (
+    commit_sparse_tree,
+    commit_tree_windows,
+    use_sparse_tree,
+)
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
@@ -20,6 +25,7 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.speculative.dflash_tree_layout import accept_state_indices
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
 
@@ -270,6 +276,7 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
         model,
         req_pool_indices: Optional[torch.Tensor] = None,
         state_slots=None,
+        tree_commit=None,
     ):
         """
         Update mamba states after MTP verify using fully fused Triton kernel.
@@ -291,6 +298,37 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
             mamba_track_indices = state_slots.track[:request_number]
 
         mamba_caches = self.linear_attn_backend.state_pool.get_speculative_mamba2_params_all_layers()
+
+        if tree_commit is not None:
+            # Resolve slots once, using the exact metadata from the verify forward.
+            path = tree_commit.path
+            if use_sparse_tree(mamba_caches.intermediate_ssm, mamba_caches.temporal):
+                tree_commit.compact()
+                commit_sparse_tree(
+                    mamba_caches,
+                    state_indices_tensor,
+                    mamba_track_indices,
+                    path,
+                    tree_commit.children,
+                    last_correct_step_indices,
+                    mamba_steps_to_track,
+                )
+                return
+            if tree_commit.compact(
+                state=(
+                    mamba_caches,
+                    state_indices_tensor,
+                    mamba_track_indices,
+                    mamba_steps_to_track,
+                )
+            ):
+                return
+            # The fallback compacted only KV and hidden rows. SSM snapshots
+            # use node IDs while the raw convolution history uses path offsets.
+            last_window, track_window = last_correct_step_indices, mamba_steps_to_track
+            last_correct_step_indices = accept_state_indices(path, last_window)
+            if track_window is not None:
+                mamba_steps_to_track = accept_state_indices(path, track_window)
 
         conv_states = mamba_caches.conv[0]
         ssm_states = mamba_caches.temporal
@@ -329,6 +367,24 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 h_block_size=h_block_size,
             )
 
+        if tree_commit is not None:
+            # Take the checkpoint before overwriting the working prefix.
+            windows = mamba_caches.intermediate_conv_window[0]
+            raw_path = (path, dst_indices_tensor)
+            if mamba_track_indices is not None:
+                commit_tree_windows(
+                    conv_states,
+                    windows,
+                    mamba_track_indices,
+                    track_window,
+                    raw_path=raw_path,
+                )
+            commit_tree_windows(
+                conv_states, windows, dst_indices_tensor, last_window, raw_path=raw_path
+            )
+            return
+
+        if mamba_track_indices is not None:
             track_mask = mamba_steps_to_track >= 0
             # Track conv state from the verify-time window before rolling back
             # the working slot; NPU does not keep per-step conv intermediates.

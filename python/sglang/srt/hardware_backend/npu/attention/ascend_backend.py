@@ -131,6 +131,30 @@ def _is_ngram_verify(spec_info: Optional[SpecInput]) -> bool:
     )
 
 
+def _fill_dflash_tree_mask(
+    mask: torch.Tensor, roots: torch.Tensor, visibility: torch.Tensor
+) -> None:
+    """Fill FIA's [batch, query, paged KV] exclusion mask in place.
+
+    Each root position is also the first flat verify slot. The host KV bound
+    can include allocation slack, so it cannot locate the root. Only scatter
+    the small candidate square to avoid materializing a full KV index tensor.
+    """
+    bs, budget, _ = visibility.shape
+    if visibility.shape != (bs, mask.shape[1] - 1, mask.shape[1] - 1):
+        raise ValueError("DFlash visibility must exclude exactly the verify root")
+    mask[bs:].fill_(True)
+    if not bs:
+        return
+    roots = roots[:bs].long().view(bs, 1)
+    columns = torch.arange(mask.shape[-1], device=mask.device)
+    mask[:bs].copy_((columns > roots).unsqueeze(1))
+    draft_columns = roots + columns[1 : budget + 1]
+    mask[:bs, 1:].scatter_(
+        2, draft_columns[:, None, :].expand(-1, budget, -1), ~visibility
+    )
+
+
 def _expand_dsa_sparse_indices(topk_indices: torch.Tensor) -> torch.Tensor:
     """Expand [T, K] to [T, 1, K] for NPU sparse attention."""
     if topk_indices.dim() == 2:
@@ -182,6 +206,7 @@ class ForwardMetadata:
     seqused_q: Optional[torch.Tensor] = None  # Valid query counts; padding is 0.
     flash_mla_metadata: Optional[torch.Tensor] = None
     dcp_mtp_attn_mask: Optional[torch.Tensor] = None
+    dflash_tree_mask: torch.Tensor | None = None
 
     # Per-request Q length for uniform batches; None for variable-length prefill.
     uniform_query_len: Optional[int] = None
@@ -792,6 +817,44 @@ class AscendAttnBackend(AttentionBackend):
     ):
         pass
 
+    def _prepare_dflash_tree_mask(self, forward_batch, metadata, *, graph):
+        if not forward_batch.forward_mode.is_target_verify():
+            return
+        tree = getattr(forward_batch.spec_info, "mega_tree", None)
+        if tree is None:
+            if graph and metadata.dflash_tree_mask is not None:
+                # An idle DP rank can replay a padded verify graph.
+                if getattr(forward_batch, "num_padding", 0) != forward_batch.batch_size:
+                    raise ValueError("DFlash tree replay requires live visibility")
+                metadata.dflash_tree_mask.fill_(True)
+            return
+        if self.use_mla or self.use_quant_flash_attn or self.is_hybrid_swa:
+            raise NotImplementedError(
+                "Ascend DFlash tree verification requires full MHA/GQA with "
+                "unquantized KV"
+            )
+        width = self.speculative_num_draft_tokens
+        # FIA validates the mask against the entire paged table. Share one
+        # capture-stable allocation across batch buckets and all full layers.
+        tables = self.graph_metadata["block_tables"] if graph else metadata.block_tables
+        capacity = tables.shape[1] * self.page_size
+        kv_width = ((capacity + 127) // 128) * 128
+        mask = self.graph_metadata.get("dflash_tree_mask") if graph else None
+        if mask is None:
+            mask = torch.empty(
+                (tables.shape[0], width, kv_width), device=self.device, dtype=torch.bool
+            )
+            if graph:
+                self.graph_metadata["dflash_tree_mask"] = mask
+        metadata.dflash_tree_mask = mask[: forward_batch.batch_size]
+        padding = getattr(forward_batch, "num_padding", 0) or 0
+        live_bs = forward_batch.batch_size - padding
+        _fill_dflash_tree_mask(
+            metadata.dflash_tree_mask,
+            forward_batch.positions[::width],
+            tree.visibility[:live_bs],
+        )
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -827,6 +890,16 @@ class AscendAttnBackend(AttentionBackend):
             )
         else:
             seq_lens_cpu = None
+        metadata = self.graph_metadata[bs]
+        self._prepare_dflash_tree_mask(forward_batch, metadata, graph=True)
+        if in_capture and metadata.dflash_tree_mask is not None:
+            # Keep device KV lengths private. The normal graph metadata aliases
+            # the input lengths, which other hybrid layers still need as prefixes.
+            metadata.seq_lens = torch.empty_like(forward_batch.seq_lens)
+            # Capture a complete dummy block even when the graph's prefix
+            # fill value is zero. Replay rebinds these host lengths.
+            if seq_lens_cpu is not None:
+                seq_lens_cpu = seq_lens_cpu + self.speculative_num_draft_tokens
         self._apply_cuda_graph_metadata(
             bs=bs,
             req_pool_indices=forward_batch.req_pool_indices,
@@ -1047,6 +1120,9 @@ class AscendAttnBackend(AttentionBackend):
                 ]
                 // self.page_size
             )
+        self._prepare_dflash_tree_mask(
+            forward_batch, self.forward_metadata, graph=False
+        )
         if self.use_quant_flash_attn:
             metadata = self.forward_metadata
             # Match QFA's query extent before DP padding; skip FIA's host metadata.
@@ -3998,6 +4074,8 @@ class AscendAttnBackend(AttentionBackend):
                 block_table = block_table[:real_bs]
 
             input_layout = "TND"
+            window_kwargs = {}
+            tree_mask = self.forward_metadata.dflash_tree_mask
             if is_ngram:
                 # The paged MHA TND split-fuse path only accepts causal masks.
                 input_layout = "BSH"
@@ -4008,6 +4086,28 @@ class AscendAttnBackend(AttentionBackend):
                 )
                 mask = self.forward_metadata.ngram_attn_mask
                 sparse_mode = 0
+            elif tree_mask is not None:
+                input_layout = "BSND"
+                if is_swa_layer or sinks is not None:
+                    raise NotImplementedError(
+                        "DFlash tree verification requires full attention without sinks"
+                    )
+                # BSND takes per-request query lengths and a dense exclusion
+                # mask. Keep the V1 KV list for NPUGraph.update on replay.
+                width = self.speculative_num_draft_tokens
+                bs = query.shape[0] // width
+                if not bs:
+                    return query.new_zeros(
+                        (q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+                    )
+                query = query.view(bs, width, layer.tp_q_head_num, layer.qk_head_dim)
+                actual_seq_lengths = [width] * bs
+                mask = tree_mask[:bs]
+                sparse_mode = 0
+                window_kwargs = {
+                    "pre_tokens": FULL_ATTENTION_WINDOW,
+                    "next_tokens": FULL_ATTENTION_WINDOW,
+                }
             elif layer.attn_type == AttentionType.ENCODER_ONLY:
                 mask = None
                 sparse_mode = 0
@@ -4053,6 +4153,7 @@ class AscendAttnBackend(AttentionBackend):
                     actual_seq_lengths=actual_seq_lengths,
                     actual_seq_lengths_kv=actual_seq_lengths_kv,
                     sparse_mode=sparse_mode,
+                    **window_kwargs,
                 )
             attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             if (

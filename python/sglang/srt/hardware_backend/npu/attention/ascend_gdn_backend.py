@@ -11,6 +11,11 @@ from sgl_kernel_npu.operators.attention.gdn.gdn_utils import prepare_chunk_indic
 from sgl_kernel_npu.operators.mamba import causal_conv1d
 from sgl_kernel_npu.operators.norm import l2norm_fwd
 
+from sglang.srt.hardware_backend.npu.attention.ascend_gdn_tree import (
+    tree_conv,
+    tree_recurrent,
+    use_sparse_tree,
+)
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
@@ -170,6 +175,51 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         )
         return core_attn_out
 
+    def _forward_tree(self, layer, tree, mixed_qkv, a, b, cache, slots):
+        parents = tree.parents
+        counts = tree.num_nodes
+        tokens = parents.shape[0] * (parents.shape[1] + 1)
+        if not tokens:
+            return mixed_qkv.new_zeros(
+                (mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim)
+            )
+        assert parents.is_contiguous() and counts.is_contiguous()
+        assert slots.numel() >= parents.shape[0]
+        query, key, value = tree_conv(
+            mixed_qkv,
+            self._get_conv_weights_t(layer),
+            layer.bias,
+            cache.conv[0],
+            cache.intermediate_conv_window[0],
+            slots,
+            parents,
+            counts,
+            raw=True,
+            split=(layer.q_dim, layer.k_dim, layer.v_dim),
+        )
+        query = query.reshape(tokens, layer.num_q_heads, layer.head_q_dim)
+        key = key.reshape(tokens, layer.num_k_heads, layer.head_k_dim)
+        value = value.reshape(tokens, layer.num_v_heads, layer.head_v_dim)
+        g, beta = fused_gdn_gating(layer.A_log, a[:tokens], b[:tokens], layer.dt_bias)
+        return tree_recurrent(
+            l2norm_fwd(query.contiguous()),
+            l2norm_fwd(key.contiguous()),
+            value,
+            g,
+            beta,
+            cache.temporal,
+            cache.intermediate_ssm,
+            slots,
+            parents,
+            counts,
+            mixed_qkv.shape[0],
+            first_child=(
+                tree.first_child
+                if use_sparse_tree(cache.intermediate_ssm, cache.temporal)
+                else None
+            ),
+        )
+
     def forward_extend(
         self,
         layer: RadixLinearAttention,
@@ -192,10 +242,12 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         ssm_states = mamba_cache_params.temporal
         if is_target_verify:
             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
+            tree = getattr(forward_batch.spec_info, "mega_tree", None)
+            if tree is not None:
+                return self._forward_tree(
+                    layer, tree, mixed_qkv, a, b, mamba_cache_params, cache_indices
+                )
             intermediate_state_cache = mamba_cache_params.intermediate_ssm
-            intermediate_conv_window_cache = (
-                mamba_cache_params.intermediate_conv_window[0]
-            )
             has_initial_states = torch.ones(
                 seq_len // forward_batch.spec_info.draft_token_num,
                 dtype=torch.bool,

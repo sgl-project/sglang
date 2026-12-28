@@ -163,6 +163,11 @@ def _resolve_speculative_algorithm_alias(
 def handle_speculative_decoding(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if (
+        getattr(cfg, "speculative_dflash_tree_budget", None) is not None
+        and (cfg.speculative_algorithm or "").upper() != "DFLASH"
+    ):
+        raise ValueError("--speculative-dflash-tree-budget requires DFLASH")
+    if (
         cfg.speculative_draft_model_path is not None
         and cfg.speculative_draft_model_revision is None
     ):
@@ -498,14 +503,42 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             speculative_num_draft_tokens=inferred_block_size,
         )
 
+    draft_tokens = int(cfg.speculative_num_draft_tokens)
     if cfg.speculative_draft_window_size is not None:
-        draft_tokens = int(cfg.speculative_num_draft_tokens)
         if cfg.speculative_draft_window_size < draft_tokens:
             raise ValueError(
                 "--speculative-draft-window-size must be >= "
                 "--speculative-num-draft-tokens (block_size). "
                 f"window_size={cfg.speculative_draft_window_size}, block_size={draft_tokens}."
             )
+
+    budget = getattr(cfg, "speculative_dflash_tree_budget", None)
+    if budget is not None:
+        if type(budget) is not int or not 1 <= budget <= 128:
+            raise ValueError("--speculative-dflash-tree-budget must be in [1, 128]")
+        if (
+            cfg.device != "npu"
+            or cfg.pp_size != 1
+            or cfg.attn_cp_size != 1
+            or cfg.dcp_size != 1
+        ):
+            raise ValueError("MegaTree requires Ascend NPU and PP=CP=DCP=1")
+        if cfg.speculative_use_block_verification:
+            raise ValueError("MegaTree cannot be combined with block verification")
+        if cfg.enable_linear_replayssm_spec:
+            raise ValueError(
+                "MegaTree needs per-node GDN snapshots. Disable ReplaySSM spec."
+            )
+        if draft_tokens not in (8, 12, 16):
+            raise ValueError("MegaTree supports draft blocks of 8, 12 or 16 rows")
+        # Scheduler output stride, target graph buckets and intermediate GDN
+        # state slots follow the verification width. The draft has its own width.
+        declare_resolution(
+            server_args,
+            "_handle_dflash",
+            speculative_dflash_block_size=draft_tokens,
+            speculative_num_draft_tokens=budget + 1,
+        )
 
     _resolve_dflash_draft_attention_backend(server_args)
     _resolve_dflash_mla_draft_window(server_args)

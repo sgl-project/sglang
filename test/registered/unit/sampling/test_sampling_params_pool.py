@@ -82,7 +82,9 @@ class _PoolTestCase(CustomTestCase):
     def setUp(self):
         super().setUp()
         self.exec_ns = _exec()
-        self.spec_ns = SimpleNamespace(speculative_algorithm=None)
+        self.spec_ns = SimpleNamespace(
+            speculative_algorithm=None, speculative_dflash_tree_budget=None
+        )
         for module in (POOL, "sglang.srt.sampling.watermarking.runtime"):
             exec_patch = patch(f"{module}.get_exec", lambda: self.exec_ns)
             exec_patch.start()
@@ -226,6 +228,16 @@ class TestSeeds(_PoolTestCase):
         self.assertIsNone(_gather(pool, []).sampling_seeds)
         self.spec_ns.speculative_algorithm = "EAGLE"
         self.assertIsNone(_gather(pool, [1]).sampling_seeds)
+
+    def test_megatree_preserves_explicit_and_filler_seeds(self):
+        self.spec_ns.speculative_algorithm = "DFLASH"
+        self.spec_ns.speculative_dflash_tree_budget = 32
+        pool = SamplingParamsPool(
+            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
+        )
+        pool.write([_req(1, seed=123), _req(2, filler_seed=456)])
+        self.assertEqual(_gather(pool, [2, 1]).sampling_seeds.tolist(), [456, 123])
+        self.assertIsNone(_gather(pool, [2]).sampling_seeds)
 
     def test_unseeded_row_samples_with_its_filler_seed(self):
         """An unseeded request samples with its own filler seed in every seeded

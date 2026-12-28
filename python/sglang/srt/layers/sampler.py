@@ -29,6 +29,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_server_args,
+    get_spec,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
@@ -219,6 +220,22 @@ class Sampler(nn.Module):
                 original_logprobs = logprobs = torch.nn.functional.log_softmax(
                     logits, dim=-1
                 )
+        elif (
+            logits.device.type == "npu"
+            and get_spec().speculative_dflash_tree_budget is not None
+        ):
+            # Use the same position-keyed fp32 draws on prefill and tree rows.
+            # MegaTree admission excludes logprobs, masks and truncation.
+            from sglang.srt.layers.dp_attention import get_dp_tp_group
+            from sglang.srt.speculative.dflash_tree_commit import sample_tree_target
+
+            batch_next_token_ids = sample_tree_target(
+                logits,
+                sampling_info,
+                positions.reshape(-1),
+                width=1,
+                tp_group=get_dp_tp_group(),
+            )
         else:
             simple_sampling_case = not sampling_info.facts.truncates
 

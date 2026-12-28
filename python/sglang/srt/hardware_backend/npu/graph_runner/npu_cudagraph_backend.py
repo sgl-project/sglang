@@ -304,9 +304,14 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
             # The pre-planned path skipped init_forward_metadata_out_graph;
             # refresh attention metadata so replay reads correct KV pages.
-            runner.buffers.seq_lens[: runner.raw_bs].copy_(
-                forward_batch.seq_lens_cpu[: runner.raw_bs]
-            )
+            lengths = forward_batch.seq_lens_cpu
+            if getattr(runner, "_mega_tree", None) is not None:
+                runner.stage_mega_tree(forward_batch, bs)
+                # The host mirror includes the entire verify window. Tree kernels
+                # need the committed prefix before any of those rows are accepted.
+                if raw_bs:
+                    lengths = forward_batch.seq_lens
+            runner.buffers.seq_lens[: runner.raw_bs].copy_(lengths[: runner.raw_bs])
             runner.buffers.seq_lens[runner.raw_bs : runner.bs].fill_(
                 runner.seq_len_fill_value
             )

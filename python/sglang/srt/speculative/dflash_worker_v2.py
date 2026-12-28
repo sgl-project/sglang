@@ -203,6 +203,7 @@ _is_hip = is_hip()
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.dflash_mla_ctx import MlaContextKV
+    from sglang.srt.speculative.dflash_tree_commit import TreeCommit
 
 logger = logging.getLogger(__name__)
 
@@ -395,8 +396,12 @@ def _draft_rows(draft_model, block_hidden):
 
 
 @in_draft_model_scope
-def _selector_lattice(draft_model, block_hidden, anchor_token_ids):
+def _selector_lattice(draft_model, block_hidden, anchor_token_ids, *, tree_budget=None):
     pred_hidden = _draft_rows(draft_model, block_hidden)
+    # A path of depth d needs at least d draft nodes. Keep the full draft
+    # forward, but skip vocabulary projection and scoring for unreachable rows.
+    if tree_budget is not None:
+        pred_hidden = pred_hidden[:, :tree_budget]
     # Flattened to [N, H] and viewed back because the radix top-k kernel is 2D.
     bs, num_pred = pred_hidden.shape[0], pred_hidden.shape[1]
     candidate_ids, unary_logits = draft_model.compute_candidates(
@@ -437,6 +442,34 @@ def _walked_confidence(
         features_out=features_out,
         predictions_out=predictions_out,
     )
+
+
+class _TreeDraftSampler:
+    """Write the topology into persistent buffers at the end of draft capture."""
+
+    def __init__(self, draft_model, budget, max_bs, device, *, block_size):
+        from sglang.srt.speculative.dflash_tree_layout import DFlashTree
+
+        self.draft_model = draft_model
+        self.block_size = block_size
+        self.tree = DFlashTree.allocate(max_bs, budget, device)
+
+    def prepare_step(self, *, bs, sampling_info):
+        # Only target verification consumes sampling parameters.
+        pass
+
+    def __call__(self, hidden_states, input_ids, req_pool_indices):
+        from sglang.srt.speculative.dflash_megatree import build_dflash_tree
+
+        blocks = input_ids.view(-1, self.block_size)
+        bs = blocks.shape[0]
+        ids, scores = _selector_lattice(
+            self.draft_model,
+            hidden_states.view(bs, self.block_size, -1),
+            blocks[:, 0],
+            tree_budget=self.tree.tokens.shape[1],
+        )
+        build_dflash_tree(ids, scores, self.tree.batch(bs), block_size=self.block_size)
 
 
 class _SelectorDraftSampler:
@@ -703,6 +736,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._need_mamba_verify_commit = False
         self.page_size = get_schedule().page_size
         # Normalized in arg_groups.speculative_hook.handle_speculative_decoding.
+        self.tree_budget = get_spec().speculative_dflash_tree_budget
         self.draft_window_size: Optional[int] = get_spec().speculative_draft_window_size
         self.use_compact_draft_cache = self.draft_window_size is not None
         self.device = target_worker.device
@@ -938,7 +972,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                 "draft: it proposes greedy tokens, and block verification only "
                 "differs from token-wise verification for sampled proposals."
             )
-        if get_spec().speculative_num_draft_tokens is None:
+        if self.tree_budget is not None:
+            from sglang.srt.speculative.dflash_tree_validation import (
+                validate_tree_model,
+            )
+
+            self.block_size = get_spec().speculative_dflash_block_size
+            validate_tree_model(draft_config, self.selector, self.model_runner)
+            if SIMULATE_ACC_LEN > 0:
+                raise ValueError("MegaTree requires actual accepted paths")
+        elif get_spec().speculative_num_draft_tokens is None:
             # Should not happen (ServerArgs should have inferred it), but keep a fallback.
             self.block_size = int(draft_config.resolve_block_size(default=16))
         else:
@@ -959,7 +1002,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             self.draft_model.set_block_size(self.draft_block_size)
         if self.xpress is not None and self.draft_block_size <= 1:
             raise ValueError("XPress block size must be greater than 1.")
-        self.speculative_num_draft_tokens = int(self.block_size)
+        self.speculative_num_draft_tokens = (
+            int(get_spec().speculative_num_draft_tokens)
+            if self.tree_budget is not None
+            else int(self.block_size)
+        )
         if self._is_domino and self.block_size <= 1:
             raise ValueError(
                 "DFLASH Domino requires speculative_num_draft_tokens > 1, "
@@ -1125,6 +1172,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         if mode is RaggedVerifyMode.STATIC:
             return
+        if self.tree_budget is not None:
+            raise ValueError("MegaTree requires static verification width")
         if (
             self.selector is None
             or self._is_domino
@@ -1371,6 +1420,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             "update_mamba_state_after_mtp_verify",
         )
         target_attn_backend = self.model_runner.attn_backend
+        if self.tree_budget is not None and not self._need_mamba_verify_commit:
+            raise ValueError("MegaTree requires a hybrid backend with GDN state commit")
         if (
             read_ragged_verify_mode() is RaggedVerifyMode.COMPACT
             and not target_attn_backend.supports_ragged_verify_graph
@@ -1767,6 +1818,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
             self.draft_model.lm_head = lm_head
+            if self.tree_budget is not None:
+                return _TreeDraftSampler(
+                    self.draft_model,
+                    self.tree_budget,
+                    max(get_exec().graph.cuda_graph_config.decode.bs),
+                    self.device,
+                    block_size=self.block_size,
+                )
             if self._megakernel_dflash_runtime is not None:
                 sampler = self._megakernel_dflash_runtime.draft_sampler(lm_head)
                 if sampler is not None:
@@ -3386,6 +3445,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         seq_lens_pre_verify: torch.Tensor,
         seq_lens_post_verify: torch.Tensor,
         commit_lens: torch.Tensor,
+        tree_commit: Optional[TreeCommit] = None,
     ) -> None:
         """Commit Mamba intermediate states for accepted verify steps.
 
@@ -3456,6 +3516,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 state_slots=attn_backend.forward_state_slots(
                     num_requests, batch.mamba_track_indices
                 ),
+                **({"tree_commit": tree_commit} if tree_commit is not None else {}),
             )
 
     def _ensure_accept_bonus_buffers(self, bs: int) -> None:
@@ -3766,6 +3827,20 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
         sampling_info = batch.sampling_info
+        if self.tree_budget is not None:
+            from sglang.srt.speculative.dflash_tree_validation import (
+                validate_tree_sampling,
+            )
+
+            if not batch.forward_mode.is_idle():
+                if batch.hisparse_coordinator is not None:
+                    raise ValueError(
+                        "MegaTree does not support HiSparse chain compaction"
+                    )
+                if batch.return_logprob:
+                    raise ValueError("MegaTree does not support output logprobs")
+                validate_tree_sampling(sampling_info)
+            return
         if sampling_info.facts.all_greedy:
             return
 
@@ -3989,10 +4064,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                 idle_verify_input = DFlashVerifyInput(
                     draft_token=torch.empty((0,), dtype=torch.long, device=self.device),
                     positions=torch.empty((0,), dtype=torch.int64, device=self.device),
-                    draft_token_num=int(self.block_size),
+                    draft_token_num=self.speculative_num_draft_tokens,
                     custom_mask=None,
                     capture_hidden_mode=CaptureHiddenMode.FULL,
                 )
+                if self.tree_budget is not None:
+                    from sglang.srt.speculative.dflash_tree_layout import DFlashTree
+
+                    idle_verify_input.mega_tree = DFlashTree.allocate(
+                        0, self.tree_budget, self.device
+                    )
                 # ModelRunner plans the metadata after DP padding fixes the shapes.
                 idle_verify_forward_batch, idle_can_run_cuda_graph = (
                     idle_verify_input.prepare_for_verify(
@@ -4024,7 +4105,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_lens=empty_lens,
                 next_draft_input=next_draft_input,
                 can_run_cuda_graph=idle_can_run_cuda_graph,
-                speculative_num_draft_tokens=int(self.block_size),
+                speculative_num_draft_tokens=self.speculative_num_draft_tokens,
                 new_seq_lens=next_draft_input.new_seq_lens,
             )
 
@@ -4181,8 +4262,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
-        # The iteration's window -- the draft block, the verify and the
-        # target-hidden KV writes all write it -- planned once.
+        # The draft and append share a linear window. MegaTree plans its
+        # target window separately because siblings have distinct KV slots.
         iteration_ids = self.target_worker.model_runner.runner_ids.plan(
             req_pool_indices=batch.req_pool_indices,
             seq_lens=prefix_lens,
@@ -4294,7 +4375,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_sampler.prepare_step(bs=bs, sampling_info=batch.sampling_info)
 
         self._join_aux()
-        skip_draft_forward = self._should_skip_draft_forward(batch)
+        # MegaTree needs the topology even when only the root will commit.
+        skip_draft_forward = (
+            self.tree_budget is None and self._should_skip_draft_forward(batch)
+        )
         if skip_draft_forward:
             draft_out = None
             draft_logits_output = None
@@ -4306,8 +4390,29 @@ class DFlashWorkerV2(BaseSpecWorker):
                 draft_out = self.draft_model_runner.forward(forward_batch)
             draft_logits_output = draft_out.logits_output
 
+        tree = None
         if skip_draft_forward:
             draft_next = block_ids[:, :1].expand(bs, int(self.block_size) - 1)
+        elif self.tree_budget is not None:
+            if self._draft_sampler is not None and draft_out.can_run_graph:
+                tree = self._draft_sampler.tree.batch(bs)
+            else:
+                if self.draft_model.lm_head is None:
+                    self.draft_model.lm_head = lm_head
+                sampler = _TreeDraftSampler(
+                    self.draft_model,
+                    self.tree_budget,
+                    bs,
+                    device,
+                    block_size=block_size,
+                )
+                with draft_tp_context(self.draft_parallel_layout):
+                    sampler(
+                        draft_logits_output.hidden_states,
+                        block_ids,
+                        batch.req_pool_indices,
+                    )
+                tree = sampler.tree
         elif (
             self.corrector is not None
             and self._draft_sampler is not None
@@ -4497,19 +4602,47 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                 ).view(bs, int(self.block_size) - 1)
 
-        draft_tokens = self._draft_block_tokens_buf[:bs]
-        if not (
-            bs == 1
-            and self._batched_small_copy
-            and try_small_copy(
-                [draft_tokens[:, 0], draft_tokens[:, 1:]], [block_ids[:, 0], draft_next]
+        verify_width = self.speculative_num_draft_tokens
+        verify_ids = iteration_ids
+        if tree is not None:
+            draft_tokens, tree_positions = tree.verify_rows(
+                block_ids[:, 0], prefix_lens
             )
-        ):
-            draft_tokens[:, 0].copy_(block_ids[:, 0])
-            draft_tokens[:, 1:].copy_(draft_next)
+            positions = tree_positions.flatten()
+            verify_out_cache_loc = tree.verify_cache_locs(
+                self.model_runner.req_to_token_pool.req_to_token,
+                batch.req_pool_indices,
+                prefix_lens,
+            )
+            verify_ids = self.model_runner.runner_ids.plan(
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=prefix_lens,
+                seq_lens_cpu=batch.seq_lens_cpu
+                if batch.seq_lens_cpu is not None
+                else draft_input.nxt_kv_lens_cpu,
+                write_virtual=verify_out_cache_loc,
+                read_extent=verify_width,
+            )
+        else:
+            draft_tokens = self._draft_block_tokens_buf[:bs]
+            if not (
+                bs == 1
+                and self._batched_small_copy
+                and try_small_copy(
+                    [draft_tokens[:, 0], draft_tokens[:, 1:]],
+                    [block_ids[:, 0], draft_next],
+                )
+            ):
+                draft_tokens[:, 0].copy_(block_ids[:, 0])
+                draft_tokens[:, 1:].copy_(draft_next)
 
+        rows = (
+            tree.sampling_rows(draft_tokens, positions)
+            if tree is not None
+            else VerifyRows.block(draft_tokens, positions=positions_2d)
+        )
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
-            batch, VerifyRows.block(draft_tokens, positions=positions_2d)
+            batch, rows
         )
         # Must stay ahead of the target verify launch below.
         host_tree = (
@@ -4517,17 +4650,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
         # --- 2) Target verify.
-        # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.
-        custom_mask = None
-
         verify_input_ids = draft_tokens.reshape(-1)
         verify_input = DFlashVerifyInput(
             draft_token=verify_input_ids,
             positions=positions,
-            draft_token_num=int(self.block_size),
-            custom_mask=custom_mask,
+            draft_token_num=verify_width,
+            mega_tree=tree,
             capture_hidden_mode=CaptureHiddenMode.FULL,
-            iteration_ids=iteration_ids,
+            iteration_ids=verify_ids,
         )
 
         batch.out_cache_loc = verify_out_cache_loc
@@ -4561,8 +4691,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             seq_lens_cpu_backup = batch.seq_lens_cpu
             seq_lens_sum_backup = batch.seq_lens_sum
             if seq_lens_cpu_backup is not None:
-                # Verify host bound = committed prefix + one verify block (matches draft).
-                verify_host_seq_lens = seq_lens_cpu_backup + block_size
+                # Host KV bound includes every physical verification row.
+                verify_host_seq_lens = seq_lens_cpu_backup + verify_width
                 batch.seq_lens_cpu = verify_host_seq_lens
                 batch.seq_lens_sum = int(verify_host_seq_lens.sum())
             elif draft_input.nxt_kv_lens_cpu is not None:
@@ -4606,10 +4736,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             and logits_layout is not None
             and logits_layout.kind == "vocab"
         ):
-            argmax_on_shard = self._can_skip_verify_logits(verify)
+            argmax_on_shard = tree is None and self._can_skip_verify_logits(verify)
             # A staged selector sample implies a sampled (not all-greedy) batch.
             sparse_on_shard = (
-                not argmax_on_shard
+                tree is None
+                and not argmax_on_shard
                 and self._sparse_verify is not None
                 and layout is None
                 and self._selector_sample is not None
@@ -4642,21 +4773,43 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_predict = target_lp.deferred_argmax(logits).view(
                     bs, int(self.block_size)
                 )
-        accept = self._accept_block(
-            candidates=draft_tokens,
-            next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
-            sampling_info=info,
-            draft_input=draft_input,
-            prefix_lens=prefix_lens,
-            bs=bs,
-            target_predict=target_predict,
-            cutoff_verify_lens=None if layout is None else layout.verify_lens,
-            sparse_support=sparse_support,
-        )
+        tree_commit = None
+        if tree is not None:
+            from sglang.srt.speculative.dflash_tree_commit import accept_tree
+
+            accept, tree_commit = accept_tree(
+                tree,
+                logits,
+                info,
+                positions,
+                prefix_lens,
+                logits_output.hidden_states,
+                verify_ids.write_ids(self.model_runner.runner_ids),
+                tp_group=get_dp_tp_group(),
+                kv_pool=self.model_runner.token_to_kv_pool,
+                fuse=can_run_cuda_graph,
+            )
+        else:
+            accept = self._accept_block(
+                candidates=draft_tokens,
+                next_token_logits=None
+                if argmax_on_shard or sparse_on_shard
+                else logits,
+                sampling_info=info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                target_predict=target_predict,
+                cutoff_verify_lens=None if layout is None else layout.verify_lens,
+                sparse_support=sparse_support,
+            )
         accept = self._clamp_eviction_verify_accept(
             batch=batch, accept=accept, prefix_lens=prefix_lens
         )
         accept = verify.commit(accept, logits_output=logits_output)
+        if tree_commit is not None:
+            # Streaming eviction can shorten the path after tree selection.
+            tree_commit.lengths = accept.accept_lens
         if argmax_on_shard or sparse_on_shard:
             # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
             # `DFlashSparseVerify.eligible`).
@@ -4677,7 +4830,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             info,
             next_token_logits=logits,
             draft_input=draft_input,
-            draft_token_num=int(self.block_size),
+            draft_token_num=verify_width,
             bs=bs,
         )
         if sampling_mask_capture is not None:
@@ -4693,6 +4846,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 seq_lens_pre_verify=seq_lens_pre_verify,
                 seq_lens_post_verify=accept.new_seq_lens,
                 commit_lens=accept.accept_lens,
+                tree_commit=tree_commit,
             )
 
         if on_publish is not None:
@@ -4720,8 +4874,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             raise RuntimeError(
                 "DFLASH verify requires target hidden states, but got None."
             )
-        hidden = hidden.view(bs, int(self.block_size), -1)
-
         # Consume in this step: every decode graph size shares one aux output,
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         cache_loc = (
@@ -4729,10 +4881,23 @@ class DFlashWorkerV2(BaseSpecWorker):
             if ring_block_locs is not None
             else self._draft_write_ids(iteration_ids)
         )
+        swa_cache_loc = (
+            None
+            if ring_block_locs is not None
+            else self._draft_write_ids(iteration_ids, IdSpaceKind.SLIDING_WINDOW)
+        )
+        if tree is not None:
+            from sglang.srt.speculative.dflash_tree_layout import tree_append_rows
+
+            hidden, positions, cache_loc, swa_cache_loc = tree_append_rows(
+                hidden, positions_2d, cache_loc, swa_cache_loc, verify_width
+            )
+        else:
+            hidden = hidden.view(bs * block_size, -1)
         self._append_target_hidden_decode(
-            target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+            target_hidden=hidden,
             cache_loc=cache_loc,
-            cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
+            cache_loc_2d=cache_loc.view(bs, -1),
             positions=positions,
             commit_lens=accept.accept_lens,
             corrector_locs=(
@@ -4744,11 +4909,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 if self.corrector is not None
                 else None
             ),
-            swa_cache_loc=(
-                None
-                if ring_block_locs is not None
-                else self._draft_write_ids(iteration_ids, IdSpaceKind.SLIDING_WINDOW)
-            ),
+            swa_cache_loc=swa_cache_loc,
         )
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
@@ -4774,7 +4935,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
             side_stream_done=self._aux_done if self._aux_pending else None,
-            speculative_num_draft_tokens=int(self.block_size),
+            speculative_num_draft_tokens=verify_width,
             # The non-overlap (sync) scheduler path advances batch.seq_lens
             # from the result; overlap carries it via next_draft_input instead.
             new_seq_lens=accept.new_seq_lens,

@@ -288,12 +288,17 @@ def _any_row_with_seed(has_seed: np.ndarray, top_ks: np.ndarray) -> bool:
     """Whether some row samples with its request's own seed, when deterministic
     mode is off (it seeds every row).
 
-    False under speculative decoding, whose draft graphs have seed buffers only in
-    deterministic mode. A greedy row never draws, so its seed does not count.
+    Most speculative draft graphs have seed buffers only in deterministic mode.
+    MegaTree samples only the target and reads these rows directly.
+    A greedy row never draws, so its seed does not count.
     """
     if not (has_seed & (top_ks > 1)).any():
         return False
-    if get_spec().speculative_algorithm is not None:
+    spec = get_spec()
+    if (
+        spec.speculative_algorithm is not None
+        and spec.speculative_dflash_tree_budget is None
+    ):
         print_warning_once(
             "sampling_seed is ignored with speculative decoding unless "
             "--enable-deterministic-inference is set."
