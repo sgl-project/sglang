@@ -78,6 +78,7 @@ from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.srt.hardware_backend.npu.attention.qsa import NPUQSAAttentionMetadata
+    from sglang.srt.mem_cache.hisparse_global_lru import HiSparseGlobalLRUBuffer
 
 logger = logging.getLogger(__name__)
 
@@ -476,6 +477,7 @@ class QwenSparseAttnBackend(AttentionBackend):
     # the graphed decode path never reads it, so opting out is safe.
     needs_cpu_seq_lens: bool = False
     _supports_npu_qsa_block_path = False
+    hisparse_buffer: Optional[HiSparseGlobalLRUBuffer] = None
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
 
     def __init__(self, runner=None) -> None:
@@ -550,9 +552,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         # (layer_id, k_full, v_full) of the prefill-CP K/V gather prefetch_cp_kv
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
-        self.hisparse_buffer = None
 
-    def attach_hisparse_buffer(self, hisparse_buffer) -> None:
+    def attach_hisparse_buffer(
+        self, hisparse_buffer: Optional[HiSparseGlobalLRUBuffer]
+    ) -> None:
         self.hisparse_buffer = hisparse_buffer
 
     @property
@@ -1809,6 +1812,17 @@ class QwenSparseAttnBackend(AttentionBackend):
         return self.forward_metadata
 
     @staticmethod
+    def _row_req_pool_indices(
+        metadata: QwenSparseAttnMetadata, forward_batch
+    ) -> torch.Tensor:
+        # Speculative verification can have several query rows per request.
+        if metadata.row_req_pool_indices is not None:
+            return metadata.row_req_pool_indices
+        if forward_batch is None or forward_batch.req_pool_indices is None:
+            raise ValueError("QSA decode requires per-row or batch request indices")
+        return forward_batch.req_pool_indices
+
+    @staticmethod
     def _logical_to_physical(
         logical_indices: torch.Tensor,
         metadata: QwenSparseAttnMetadata,
@@ -2537,9 +2551,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         num_kv_heads = k_buffer.shape[1]
         head_dim = k_buffer.shape[2] * (1 if kv_scales is None else 2)
         native_fp4 = kv_scales is not None and is_sm100_supported()
-        row_requests = metadata.row_req_pool_indices
-        if row_requests is None:
-            row_requests = forward_batch.req_pool_indices
+        row_requests = self._row_req_pool_indices(metadata, forward_batch)
         scratch_rows = max(capacity_rows, batch) * stride
         if native_fp4:
             packed_k, packed_v = self._get_fa2_scratch(
@@ -2729,11 +2741,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer,
             v_buffer,
             self.req_to_token_pool.req_to_token,
-            (
-                metadata.row_req_pool_indices
-                if metadata.row_req_pool_indices is not None
-                else forward_batch.req_pool_indices
-            ),
+            self._row_req_pool_indices(metadata, forward_batch),
             topk_indices,
             metadata.sequence_lengths,
             layer.scaling,
@@ -2841,11 +2849,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 metadata.npu_attention,
             ).flatten(1)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
-        row_req_pool_indices = (
-            metadata.row_req_pool_indices
-            if metadata.row_req_pool_indices is not None
-            else forward_batch.req_pool_indices
-        )
 
         gather_indices = None
         if self.hisparse_buffer is not None:
@@ -2853,7 +2856,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 raise ValueError("QSA HiSparse cannot swap FP4 KV scale buffers")
             topk_indices = topk_indices.to(torch.int32).contiguous()
             gather_indices = self.hisparse_buffer.swap_in_selected_pages(
-                row_req_pool_indices,
+                self._row_req_pool_indices(metadata, forward_batch),
                 metadata.sequence_lengths,
                 topk_indices,
                 layer.layer_id,
@@ -2901,7 +2904,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 None if kv_scales is None else kv_scales[0],
                 None if kv_scales is None else kv_scales[1],
                 self.req_to_token_pool.req_to_token,
-                row_req_pool_indices,
+                self._row_req_pool_indices(metadata, forward_batch),
                 topk_indices,
                 metadata.sequence_lengths,
                 layer.scaling,
@@ -2949,7 +2952,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 k_buffer,
                 v_buffer,
                 self.req_to_token_pool.req_to_token,
-                row_req_pool_indices,
+                self._row_req_pool_indices(metadata, forward_batch),
                 topk_indices,
                 metadata.sequence_lengths,
                 layer.scaling,
@@ -3016,7 +3019,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer,
             v_buffer,
             self.req_to_token_pool.req_to_token,
-            row_req_pool_indices,
+            self._row_req_pool_indices(metadata, forward_batch),
             gather_indices if use_slot_indices else topk_indices,
             sequence_lens,
             cu_seqlens_k,
@@ -3101,11 +3104,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         page_table = self._get_fa3_page_table(rows, topk, q.device)
         qwen_sparse_fa3_page_table_triton(
             req_to_token=self.req_to_token_pool.req_to_token,
-            req_indices=(
-                metadata.row_req_pool_indices
-                if metadata.row_req_pool_indices is not None
-                else forward_batch.req_pool_indices
-            ),
+            req_indices=self._row_req_pool_indices(metadata, forward_batch),
             indices=topk_indices,
             seq_lens=metadata.sequence_lengths,
             page_table=page_table,
