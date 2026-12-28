@@ -1059,7 +1059,8 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 " wrapup_before_idle (no prefill work waits, no forward in flight,"
                 " not idle) and other (a forward in flight outside its device time);"
                 " the categories add up to settled wall time. Attention TP and CP rank"
-                " 0 of each attention-DP shard of a non-PP PD prefill engine reports it."
+                " 0 of each attention-DP shard of a PD prefill engine reports it (with"
+                " PP, only stage 0, on loops that support it)."
             ),
             labelnames=list(labels.keys()) + ["category"],
         )

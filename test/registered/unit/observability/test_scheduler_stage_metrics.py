@@ -201,6 +201,18 @@ class TestEngineBreakdownClock(CustomTestCase):
             settled, _breakdown(idle=40, resume_from_idle=10, wrapup_before_idle=10)
         )
 
+    def test_idle_from_an_earlier_event_takes_the_later_marks_time(self):
+        clock = EngineBreakdownClock(now_ns=0, is_idle=False)
+        clock.mark(BREAKDOWN_OTHER, 10)
+        clock.mark(BREAKDOWN_WRAPUP, 20)
+        clock.mark(BREAKDOWN_RESUME, 25)
+        # The latch can start idle at an earlier event, such as the last forward's end.
+        clock.set_idle(True, 15)
+
+        settled = clock.drain(now_ns=30, pending_record_ns=None)
+
+        self.assertEqual(settled, _breakdown(wrapup_before_idle=10, other=5, idle=15))
+
     def test_a_late_mark_takes_effect_from_the_last_change(self):
         clock = EngineBreakdownClock(now_ns=0, is_idle=False)
         clock.mark(BREAKDOWN_OTHER, 30)

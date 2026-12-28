@@ -1394,7 +1394,7 @@ class SchedulerMetricsReporter:
             self.engine_breakdown.restart(now_wall_ns, True)
 
     def _reports_engine_breakdown(self) -> bool:
-        """Whether this rank reports the engine breakdown: attention TP and CP rank 0 of each attention-DP shard of a non-PP CUDA engine whose loop drives it."""
+        """Whether this rank reports the engine breakdown: attention TP and CP rank 0 of each attention-DP shard of a CUDA engine whose loop drives it."""
         parallel = get_parallel()
         return (
             self.enable_metrics
@@ -1403,7 +1403,6 @@ class SchedulerMetricsReporter:
             and self.scheduler.reports_engine_breakdown()
             and parallel.attn_tp_rank == 0
             and parallel.attn_cp_rank == 0
-            and parallel.pp_size == 1
         )
 
     def _place_breakdown_forward(self, interval, elapsed_s: float) -> None:
