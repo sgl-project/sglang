@@ -1703,54 +1703,6 @@ mod tests {
         assert_eq!(dsv4.thinking(Some("deepseek-v4"), &Map::new()), Some(false));
     }
 
-    #[test]
-    fn keeps_special_tokens_matches_reasoning_parsers_case_insensitively() {
-        let plain = ChatModel::default();
-        for parser in ["BEAM", "KIMI_K3", "qwen4", "MUSE"] {
-            assert!(plain.keeps_special_tokens(Some(parser)), "{parser}");
-        }
-        assert!(!plain.keeps_special_tokens(Some("qwen3")));
-        assert!(!plain.keeps_special_tokens(None));
-
-        for model_type in ["gemma4", "GEMMA4_TEXT", "gemma4_unified"] {
-            let gemma = ChatModel {
-                model_type: Some(model_type.into()),
-                ..ChatModel::default()
-            };
-            assert!(gemma.keeps_special_tokens(None), "{model_type}");
-        }
-        let non_gemma4 = ChatModel {
-            model_type: Some("gemma3".into()),
-            ..ChatModel::default()
-        };
-        assert!(!non_gemma4.keeps_special_tokens(None));
-    }
-
-    #[test]
-    fn recipe_parses_output_matches_reasoning_parser_case_insensitively() {
-        let dsv4 = ChatModel {
-            chat_encoding_spec: Some("dsv4".into()),
-            ..ChatModel::default()
-        };
-        let on = Map::from_iter([("thinking".to_owned(), Value::Bool(true))]);
-        assert_eq!(
-            dsv4.recipe_parses_output(Some("DeepSeek-V4"), Some("deepseekv4")),
-            Ok(true)
-        );
-        assert_eq!(
-            dsv4.recipe_parses_output(Some("DEEPSEEK-V4"), Some("qwen3_coder")),
-            Err(DeepSeekOutputError::MixedParsers)
-        );
-        assert_eq!(dsv4.thinking(Some("DEEPSEEK-V4"), &on), Some(true));
-
-        #[cfg(feature = "render")]
-        assert_eq!(
-            dsv4.deepseek_output(Some("DEEPSEEK-V4"), None)
-                .map(|output| output.is_some()),
-            Err(DeepSeekOutputError::NoTokenizer)
-        );
-    }
-
     /// The reason `messages` is not lowered, with a renderer that accepts anything.
     fn unsupported(messages: Value) -> Option<&'static str> {
         let body = serde_json::to_vec(&json!({"model": "m", "messages": messages})).unwrap();

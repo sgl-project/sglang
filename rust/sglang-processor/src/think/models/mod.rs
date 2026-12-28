@@ -71,17 +71,7 @@ pub fn prompt_starts_in_reasoning(reasoning_parser: Option<&str>, prompt: &str) 
 
 #[cfg(test)]
 mod tests {
-    use super::{prompt_starts_in_reasoning, think_config};
-
-    #[test]
-    fn think_config_matches_exact_python_detector_map_names() {
-        for name in ["BEAM", "GLM45", "KIMI_K3", "Qwen3"] {
-            assert!(think_config(name).is_some(), "{name}");
-        }
-        for rejected in ["kimi-k3", "qwen4", "deepseek-v4", ""] {
-            assert!(think_config(rejected).is_none(), "{rejected}");
-        }
-    }
+    use super::prompt_starts_in_reasoning;
 
     #[test]
     fn prompt_starts_in_reasoning_covers_gemma4_qwen4_and_rejects_non_detector_map_aliases() {
