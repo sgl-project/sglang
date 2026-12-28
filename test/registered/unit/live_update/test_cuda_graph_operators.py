@@ -245,7 +245,7 @@ class TestOperators(CustomTestCase):
         updater = Mock()
         updater.registry.entries.return_value = []
         updater.plan.return_value = GraphPlan(action=action)
-        updater.apply.return_value = SimpleNamespace(_keep=[])
+        updater.apply.return_value = SimpleNamespace(action=action, _keep=[])
         step = GraphStep(updater)
         op = Operator("p.py::stage", stage, 1)
         prepared = update.PreparedOperator(
@@ -298,7 +298,9 @@ class TestOperators(CustomTestCase):
         tx = self.transaction()
         receipt = tx.commit()
         self.assertEqual(receipt._keep, [tx.prepared["p.py::stage"].owners[123]])
-        tx.step.updater.apply.return_value = SimpleNamespace(_keep=[])
+        tx.step.updater.apply.return_value = SimpleNamespace(
+            action=receipt.action, _keep=[]
+        )
         tx.step.rebuild()
         with self.assertRaises(GraphUpdateRefused):
             tx.rollback()

@@ -715,7 +715,10 @@ class SchedulerWeightUpdaterManager:
         from sglang.srt.live_update.cuda_graph import rpc
 
         result = rpc.handle(
-            params, flush_cache=self.flush_cache, is_idle=self.is_fully_idle
+            params,
+            flush_cache=self.flush_cache,
+            is_idle=self.is_fully_idle,
+            model_runner=self.tp_worker.model_runner,
         )
         logger.info("live_update_cuda_graph %s: %s", params.get("op"), result)
 

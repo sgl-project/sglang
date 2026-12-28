@@ -46,6 +46,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_capture_scope,
     graph_pool_replay_scope,
 )
+from sglang.srt.model_executor.runner_utils.recapture_warmup import warmup_iterations
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -214,15 +215,18 @@ class FullCudaGraphBackend(BaseGraphBackend):
             else None
         )
 
-        # Two warmups so kernels are loaded and one-time setup is paid before capture.
+        # Pay one-time setup before capture; only an explicit decode recapture
+        # can reduce warmups for already initialized shapes.
         # post_warmup_hook lets the attention backend reset state that warmup mutated.
         warmup_output = None
-        for warmup_step in range(2):
-            self._device_module.synchronize()
-            self._tp_group.barrier()
+        for last in warmup_iterations(
+            self,
+            shape_key,
+            needs_output=self._reuse_output_buffer and self._output_buffer is None,
+        ):
             with self._precarve.measure():
                 output = forward_fn()
-            if self._reuse_output_buffer and warmup_step == 1:
+            if self._reuse_output_buffer and last:
                 warmup_output = output
             del output
             if profiler is not None:

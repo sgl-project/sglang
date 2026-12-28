@@ -31,7 +31,7 @@ engine, with trusted launchers and no concurrent requests.
 | `KEEP` | No affected launch was found. |
 | `PATCH` | Update compatible nodes in place. |
 | `REINSTANTIATE` | Install a replacement executable from an edited template. |
-| `RECAPTURE` | Do not apply the edit. The development RPC reports this decision; the caller must arrange recapture or restart. |
+| `RECAPTURE` | By default, report `applied=false`. A decode-only activation swap can opt into rebuilding the runner. |
 
 For a kernel sweep, check `applied` before timing or undoing a swap or edit.
 If false, the demo exits with `plan.reasons` and shuts down the engine.
@@ -54,8 +54,70 @@ even when undo restores every node.
 Each swap or edit commits only when all participating ranks succeed. If swap A
 committed and swap B fails during apply, the failing rank rolls back its partial
 work and successful peers undo only B. After a clean rollback you can retry B
-or undo A. If rollback itself fails, stop using the engine and restart it:
-the development RPC cannot recapture the graphs.
+or undo A. If rollback itself fails, stop using the engine and restart it.
+
+### Opt in to decode recapture
+
+On an idle development engine with prefill graphs disabled, add
+`recapture="if_needed"` to a `swap` to run the native forward when any rank
+votes `RECAPTURE`. Compatible swaps still reuse their graphs. Use `"always"`
+to force a full decode recapture for comparison. Neither option applies to
+`edit` or to failures after a patch has started.
+
+```python
+activation = "sglang.kernels.ops.activation.activation:"
+engine.collective_rpc(
+    "live_update_cuda_graph", op="swap",
+    old=activation + "silu_and_mul", new=activation + "gelu_tanh_and_mul",
+    call_site="sglang.srt.layers.activation:silu_and_mul",
+    recapture="always", out="/tmp/recapture.json",
+)
+```
+
+The `swap` RPC only accepts built-in dense activations. The shared rebuild
+requires uncompiled CUDA decode graphs with the `full` backend.
+Do not supply graph-only launch overrides. Pending undo
+records and retired graph edits block recapture: a new forward cannot restore
+their graph handles or reproduce arbitrary edits. All ranks check the layout
+and flush caches before replacing the runner. After capture they check the
+batch sizes and activation node counts. `recaptured=true` means `undo` must
+capture again with the original Python binding; it cannot reuse the old runner.
+If binding installation, destructive capture or verification fails, restart the
+engine. A failure inside a collective may require terminating the workers.
+
+#### Other reproducible changes
+
+Trusted in-process providers can call `recapture_decode(step, model, prepare,
+flush_cache)` from `sglang.srt.live_update.cuda_graph.recapture` on every idle
+rank after agreeing on a `RECAPTURE` plan. `prepare()` must not mutate state.
+Return a `DecodeUpdate` with a stable cross-rank change key, local `activate`
+and `restore` callbacks, and `coverage(entries, updated)`. Verify the expected
+binding and graph contents and return the positive number of logical sites;
+the number of kernel launches per site may change. Do not retain old graph
+objects or perform collectives in these callbacks.
+
+The result is `(receipt, stats)`. After all ranks agree to undo the same latest
+update, call `step.undo(expected=receipt, recapture=True)` on each idle rank.
+This rebuilds with the previous binding and two warmups. The RPC does not
+accept arbitrary callbacks or infer providers from source changes.
+
+#### Reduce warmups on recapture
+
+Set `recapture_warmup` on the same swap to choose how many eager forwards
+precede capture of an already recorded, non-maximum decode size. `2` (default)
+keeps the standard schedule, `1` runs one eager forward, and `0` skips the
+eager forward but retains device synchronization and a TP barrier. Use `0`
+only when all shape-specific kernels and workspaces are ready for capture.
+This does not reduce the number of captured graphs.
+
+Startup, undo, the first and largest buckets, new sizes, graph variants and
+captures that need warmup outputs still run twice. Reduced warmups are
+refused for profiled captures or attention backends with a state-reset hook.
+`capture_shapes` and `warmup_forwards` report actual backend counts on the
+reporting rank. `receipt.apply_ms` times the runner rebuild, not planning,
+cache flush, verification, or end-to-end downtime.
+
+### Activation checks
 
 The dense activation RPC checks distinct captured input sizes in addition to the
 explicit probe shapes. It reads `ActivationParams` from the old launch, not just

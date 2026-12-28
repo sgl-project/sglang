@@ -194,6 +194,7 @@ class GraphStep:
         self.graph_plan: Optional[GraphPlan] = None
         self.rollback_error: Optional[str] = None
         self._receipts: list[GraphReceipt] = []
+        self.has_retired_graph_edits = False
         self._restore_bindings: dict[int, Callable[[], None]] = {}
 
     @property
@@ -263,6 +264,22 @@ class GraphStep:
         self._receipts.append(receipt)
         return receipt
 
+    def record_recapture(
+        self, graphs: int, nodes: int, elapsed_ms: float, restore: Callable[[], None]
+    ) -> GraphReceipt:
+        """Keep the inverse rebuild, not the released runner or its graph handles."""
+        from sglang.srt.live_update.cuda_graph.updater import GraphReceipt
+
+        receipt = GraphReceipt(
+            action=GraphAction.RECAPTURE,
+            graphs=graphs,
+            nodes=nodes,
+            apply_ms=elapsed_ms,
+        )
+        self._restore_bindings[id(receipt)] = restore
+        self._receipts.append(receipt)
+        return receipt
+
     def commit_prepared(
         self,
         decision: GraphPlan,
@@ -306,14 +323,33 @@ class GraphStep:
         """Never compensate an earlier transaction by undoing a later one."""
         return bool(self._receipts) and self._receipts[-1] is receipt
 
-    def undo(self, *, expected: Optional[GraphReceipt] = None) -> GraphReceipt:
+    @property
+    def undo_requires_recapture(self) -> bool:
+        return bool(
+            self._receipts
+            and self._receipts[-1].action is GraphAction.RECAPTURE
+            and self._receipts[-1].graphs
+        )
+
+    def undo(
+        self,
+        *,
+        expected: Optional[GraphReceipt] = None,
+        recapture: bool = False,
+    ) -> GraphReceipt:
         if expected is not None and not self.is_latest(expected):
             raise GraphUpdateRefused("operator undo is not at the top of the stack")
+        # A single-rank compensation must never enter collective forwards.
+        if recapture != self.undo_requires_recapture:
+            raise GraphUpdateRefused("decode recapture undo requires rank agreement")
         receipt = self._receipts[-1]
-        self.updater.undo(receipt)
+        if recapture:
+            self._restore_bindings[id(receipt)]()
+        else:
+            self.updater.undo(receipt)
         self._receipts.pop()
         restore = self._restore_bindings.pop(id(receipt), None)
-        if restore is not None:
+        if restore is not None and not recapture:
             self._restore(restore)
         return receipt
 
@@ -330,6 +366,9 @@ class GraphStep:
         n = max(len(self._receipts) - keep, 0)
         for receipt in self._receipts[:n]:
             self.updater.retire(receipt)
+            if receipt.action in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
+                # The RPC cannot reconstruct arbitrary permanent graph-only edits.
+                self.has_retired_graph_edits = True
             self._restore_bindings.pop(id(receipt), None)
         del self._receipts[:n]
         return n

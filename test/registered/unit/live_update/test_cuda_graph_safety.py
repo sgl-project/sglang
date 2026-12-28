@@ -20,7 +20,7 @@ from sglang.kernels.ops.activation.activation import (  # noqa: E402
     gelu_tanh_and_mul,
     silu_and_mul,
 )
-from sglang.srt.live_update.cuda_graph import driver, rank, rpc  # noqa: E402
+from sglang.srt.live_update.cuda_graph import driver, rank, recapture, rpc  # noqa: E402
 from sglang.srt.live_update.cuda_graph.capture import (  # noqa: E402
     CapturedNode,
     _warmup_key,
@@ -63,6 +63,11 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
 )
 from sglang.srt.live_update.cuda_graph.step import GraphStep  # noqa: E402
 from sglang.srt.live_update.kernels import KernelBuild  # noqa: E402
+from sglang.srt.model_executor.runner.shape_key import ShapeKey  # noqa: E402
+from sglang.srt.model_executor.runner_utils.recapture_warmup import (  # noqa: E402
+    decode_recapture,
+    warmup_iterations,
+)
 from sglang.test.ci.ci_register import register_cuda_ci  # noqa: E402
 from sglang.test.test_utils import CustomTestCase  # noqa: E402
 
@@ -402,6 +407,92 @@ class TestGraphCoordination(CustomTestCase):
         self.assertEqual(replace(meta, stride=(0, 1)).storage_numel(), 3)
         self.assertEqual(replace(meta, shape=(0, 3)).storage_numel(), 0)
         self.assertEqual(replace(meta, shape=(), stride=()).storage_numel(), 1)
+
+    def test_recapture_warmup_is_scoped_and_keeps_barriers(self):
+        runner = SimpleNamespace(max_bs=8, capture_bs=[1, 2, 8])
+        model = runner.model_runner = SimpleNamespace(decode_cuda_graph_runner=runner)
+        backend = Mock(_cuda_graph_runner=runner)
+
+        def runs(size, needs_output=False, **kw):
+            key = ShapeKey(size, **kw)
+            return list(warmup_iterations(backend, key, needs_output=needs_output))
+
+        self.assertEqual(runs(1), [False, True])
+        for steps in (0, 1, 2):
+            with decode_recapture(model, steps) as stats:
+                self.assertEqual(runs(8), [False, True])
+                backend.reset_mock()
+                self.assertEqual(len(runs(2)), steps)
+                self.assertEqual(backend._tp_group.barrier.call_count, max(1, steps))
+                self.assertEqual(
+                    backend._device_module.synchronize.call_count, max(1, steps)
+                )
+                self.assertEqual((stats.shapes, stats.forwards), (2, 2 + steps))
+                self.assertEqual(runs(1, needs_output=True), [False, True])
+                self.assertEqual(runs(1, variant_label="lora"), [False, True])
+                self.assertEqual(runs(4), [False, True])  # not previously captured
+        with self.assertRaises(RuntimeError), decode_recapture(model, 0):
+            runs(8)
+            raise RuntimeError("capture failed")
+        self.assertEqual(runs(1), [False, True])
+
+    def _decode_case(self):
+        step = GraphStep(Mock())
+        step.graph_plan = GraphPlan(action=GraphAction.RECAPTURE)
+        registry = step.updater.registry
+        registry.unpatchable.return_value = ()
+        registry.entries.return_value = [Mock(tag="decode")]
+        model = Mock()
+        model.decode_cuda_graph_runner.capture_bs = [1]
+        update = recapture.DecodeUpdate("scale", Mock(), Mock(), Mock(return_value=1))
+        layout = patch.object(recapture, "_layout", return_value=("full", (1,)))
+        layout.start()
+        self.addCleanup(layout.stop)
+        return step, model, update
+
+    def test_decode_recapture_and_coordinated_undo(self):
+        step, model, update = self._decode_case()
+        receipt, _ = recapture.recapture_decode(
+            step, model, lambda: update, model.flush
+        )
+        with self.assertRaises(GraphUpdateRefused):
+            step.undo()
+        step.undo(expected=receipt, recapture=True)
+        self.assertEqual(model.recapture_decode_cuda_graph.call_count, 2)
+        update.activate.assert_called_once()
+        update.restore.assert_called_once()
+        self.assertEqual(
+            [c.args[1] for c in update.coverage.call_args_list],
+            [False, True, True, False],
+        )
+        self.assertEqual(step.pending, 0)
+
+    def test_decode_preflight_and_destructive_failure(self):
+        step, model, update = self._decode_case()
+        with patch.object(
+            rank, "control_gather", return_value=[(None, "peer refused")]
+        ):
+            with self.assertRaisesRegex(GraphUpdateRefused, "peer refused"):
+                recapture.recapture_decode(step, model, lambda: update, model.flush)
+        model.flush.assert_not_called()
+        update.activate.assert_not_called()
+        model.recapture_decode_cuda_graph.assert_not_called()
+        self.assertIsNone(step.rollback_error)
+        update.coverage.side_effect = [1, 2]
+        with self.assertRaisesRegex(GraphRollbackError, "coverage changed"):
+            recapture.recapture_decode(step, model, lambda: update, model.flush)
+        self.assertIn("restart", step.rollback_error)
+        self.assertEqual(step.pending, 0)
+
+    def test_recapture_refuses_unreproducible_graph_edits(self):
+        step = GraphStep(Mock())
+        step.graph_plan = GraphPlan(action=GraphAction.PATCH)
+        step.updater.apply.return_value.action = GraphAction.PATCH
+        step.rebuild()
+        for reason in ("undo history", "graph edits"):
+            with self.assertRaisesRegex(GraphUpdateRefused, reason):
+                recapture.recapture_decode(step, None, None, None)
+            step.retire()
 
     def test_bench_details_cover_only_sampled_graphs(self):
         step = GraphStep(Mock())
