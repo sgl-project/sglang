@@ -19,7 +19,7 @@ and the async host copy must read the round it was handed."""
 import gc
 import os
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -35,6 +35,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import (
     eagle_post_verify_graphs,
     eagle_utils,
+    eagle_worker_common,
     eagle_worker_v2,
     spec_utils,
 )
@@ -77,7 +78,9 @@ def _worker(*, switch, cuda=True, topk=1, dp_attention=False):
     worker.__dict__.update(
         topk=topk,
         _target_worker=_target_worker(),
-        _draft_worker=SimpleNamespace(init_attention_backends=lambda: None),
+        draft_runner=SimpleNamespace(init_attention_backends=lambda: None, model=None),
+        init_attention_backend=lambda: None,
+        draft_parallel_layout=None,
         # the rest of what verify hands run_eagle_verify
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
@@ -86,11 +89,14 @@ def _worker(*, switch, cuda=True, topk=1, dp_attention=False):
         speculative_num_draft_tokens=7,
         device="cpu",
     )
-    parallel = SimpleNamespace(attn_dp_enabled=dp_attention)
+    parallel = SimpleNamespace(attn_dp_enabled=dp_attention, pp_size=1)
     with (
         envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.override(switch),
-        patch.object(eagle_worker_v2, "_is_cuda", cuda),
-        patch.object(eagle_worker_v2, "get_parallel", return_value=parallel),
+        patch.object(eagle_worker_common, "_is_cuda", cuda),
+        patch.object(eagle_worker_common, "get_parallel", return_value=parallel),
+        patch.object(
+            eagle_worker_v2, "draft_scope", lambda *_args, **_kwargs: nullcontext()
+        ),
     ):
         worker.init_attention_backends()
     return worker
@@ -98,7 +104,7 @@ def _worker(*, switch, cuda=True, topk=1, dp_attention=False):
 
 def _verify_kwargs(worker):
     """What the worker's verify hands run_eagle_verify."""
-    with patch.object(eagle_worker_v2, "run_eagle_verify") as run_eagle_verify:
+    with patch.object(eagle_worker_common, "run_eagle_verify") as run_eagle_verify:
         worker.verify(batch=None)
     return run_eagle_verify.call_args.kwargs
 

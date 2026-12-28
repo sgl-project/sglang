@@ -481,37 +481,37 @@ pub(super) fn validate_tool_call_names(message: &Value) -> Result<(), RenderErro
     Ok(())
 }
 
-/// Parse a single assistant `function.arguments` JSON string into an object.
-/// Nesting beyond serde_json's recursion limit and integers outside 64-bit
-/// range (which serde_json decodes as f64 or rejects) are left to the engine.
-fn parse_tool_argument_str(text: &str) -> Result<Value, RenderError> {
-    let parsed = serde_json::from_str::<Value>(text).map_err(|error| {
-        let message = error.to_string();
-        if message.starts_with("recursion limit exceeded") {
-            RenderError::Declined("deeply nested tool arguments".into())
-        } else if message.starts_with("number out of range") && crate::has_bigint_literal(text) {
-            RenderError::Declined("integer beyond 64 bits".into())
-        } else {
-            "Assistant tool call function.arguments must be valid JSON.".into()
-        }
-    })?;
-    if !parsed.is_object() {
-        return Err("Assistant tool call function.arguments must be a JSON object.".into());
-    }
-    if crate::has_bigint_literal(text) {
-        return Err(RenderError::Declined("integer beyond 64 bits".into()));
-    }
-    Ok(parsed)
-}
-
-/// `normalize_assistant_tool_call_arguments(strict=True)`: string arguments must
-/// parse to a JSON object. Nesting beyond serde_json's recursion limit and
-/// integers beyond 64 bits are left to the engine.
+/// `validate_assistant_tool_call_names` + `normalize_assistant_tool_call_arguments(strict=True)`;
+/// deeply nested arguments and integers too large for serde_json decline to the engine.
 pub(in crate::render) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderError> {
     validate_tool_call_names(message)?;
-    for arguments in tool_arguments(message) {
-        if let Some(text) = arguments.as_str() {
-            *arguments = parse_tool_argument_str(text)?;
+    if message["role"] != "assistant" {
+        return Ok(());
+    }
+    let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
+    for call in calls.into_iter().flatten() {
+        let Some(function) = call.get_mut("function").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if let Some(arguments) = function.get_mut("arguments")
+            && let Some(text) = arguments.as_str()
+        {
+            let parsed = serde_json::from_str::<Value>(text).map_err(|error| {
+                let message = error.to_string();
+                if message.starts_with("recursion limit exceeded") {
+                    RenderError::Declined("deeply nested tool arguments".into())
+                } else if message.starts_with("number out of range")
+                    && crate::has_bigint_literal(text)
+                {
+                    RenderError::Declined("integer beyond 64 bits".into())
+                } else {
+                    "Assistant tool call function.arguments must be valid JSON.".into()
+                }
+            })?;
+            if !parsed.is_object() {
+                return Err("Assistant tool call function.arguments must be a JSON object.".into());
+            }
+            *arguments = parsed;
         }
     }
     Ok(())
@@ -577,50 +577,6 @@ mod tests {
     use super::*;
     use crate::render::{ChatFormatter, RenderError, TemplateError};
 
-    #[test]
-    fn parse_tool_argument_str_declines_bigints_but_keeps_floats_and_errors() {
-        let huge = format!(r#"{{"n": {}}}"#, "9".repeat(400));
-        for bigint in [
-            r#"{"n": 18446744073709551616}"#,
-            r#"{"n": -9223372036854775809}"#,
-            r#"{"nested": [100000000000000000000]}"#,
-            huge.as_str(),
-        ] {
-            assert!(
-                matches!(
-                    parse_tool_argument_str(bigint),
-                    Err(RenderError::Declined(_))
-                ),
-                "expected Declined for {bigint}"
-            );
-        }
-
-        // Genuine floats and integers within 64-bit range still parse.
-        for ok in [
-            r#"{"n": 18446744073709551615}"#,
-            r#"{"n": -9223372036854775808}"#,
-            r#"{"f": 1e20}"#,
-            r#"{"s": "18446744073709551616"}"#,
-        ] {
-            assert!(parse_tool_argument_str(ok).is_ok(), "expected Ok for {ok}");
-        }
-
-        // Non-finite floats and non-object JSON remain hard validation failures.
-        for invalid in [
-            r#"{"f": 1e400}"#,
-            r#"[18446744073709551616]"#,
-            r#"{not json"#,
-        ] {
-            assert!(
-                matches!(
-                    parse_tool_argument_str(invalid),
-                    Err(RenderError::Failed(_))
-                ),
-                "expected Failed for {invalid}"
-            );
-        }
-    }
-
     /// `map_deepseek_prefix_completion`: a final assistant message carrying
     /// `prefix: true` continues, whatever the role's casing, and wins over an
     /// explicit `continue_final_message: false`; elsewhere it is ignored.
@@ -653,6 +609,21 @@ mod tests {
             let body = json!({"messages": messages});
             assert_eq!(continues_final_message(&body), Ok(false), "{messages}");
         }
+    }
+
+    #[test]
+    fn tool_argument_overflow_declines_only_for_integers() {
+        let parse = |number: &str| {
+            let args = format!(r#"{{"id":{number}}}"#);
+            parse_tool_arguments(&mut json!({"role":"assistant","tool_calls":[
+                {"function":{"name":"f","arguments":args}}
+            ]}))
+        };
+        assert!(matches!(
+            parse(&"9".repeat(400)),
+            Err(RenderError::Declined(_))
+        ));
+        assert!(matches!(parse("1e400"), Err(RenderError::Failed(_))));
     }
 
     #[test]

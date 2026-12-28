@@ -255,8 +255,8 @@ impl ChatFormatter {
     /// Validates effective tool declarations, Draft 2020-12 tool `parameters`
     /// schemas (declining schema regexes unless allowed), and `tool_choice` before
     /// dispatching; callers that need full chat-field validation first can use
-    /// [`Self::validate_chat_input`]. Only Beam, DeepSeek-V4, V4.1, GLM-5.3,
-    /// Kimi K3, MiniMax-M3, Qwen3.8 and StepFun render this way; others use
+    /// [`Self::validate_chat_input`]. Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3,
+    /// Legacy, MiniMax-M3, Qwen3.8 and StepFun render this way; others use
     /// [`Self::render_prompt`].
     pub fn render_request(
         &self,
@@ -266,9 +266,7 @@ impl ChatFormatter {
         if let Some(messages) = request["messages"].as_array()
             && !matches!(
                 self,
-                ChatFormatter::HuggingFace { .. }
-                    | ChatFormatter::KimiK25 { .. }
-                    | ChatFormatter::Legacy(_)
+                ChatFormatter::HuggingFace { .. } | ChatFormatter::KimiK25 { .. }
             )
         {
             self::models::validate_tools_only(&request, messages, false).map_err(template_error)?;
@@ -326,9 +324,23 @@ impl ChatFormatter {
                 default_kwargs,
             )
             .map(text),
+            ChatFormatter::Legacy(legacy) => {
+                let continuing = continues_final_message(&request)
+                    .map_err(|message| TemplateError::Renderer { message })?;
+                return legacy
+                    .render_raw_with_continuation(&request, default_kwargs, continuing)
+                    .map(|prompt| (RenderedPrompt::text(prompt), String::new()));
+            }
             _ => Err(RenderError::Declined("this formatter's requests".into())),
         }
         .map_err(template_error)
+    }
+
+    /// Whether prompts from this formatter encode with tokenizer special tokens
+    /// (`add_special_tokens=true` for legacy conversation templates, `false` for
+    /// Jinja and native templates).
+    pub fn adds_special_tokens_on_encode(&self) -> bool {
+        matches!(self, ChatFormatter::Legacy(_))
     }
 
     /// Placeholder tokens this formatter emits in
@@ -527,18 +539,18 @@ impl ChatFormatter {
     pub fn resolve_thinking(
         &self,
         args: &mut Option<HashMap<String, Value>>,
-        tools_enabled: bool,
+        _tools_enabled: bool,
         named_tool_choice: bool,
     ) -> Option<bool> {
         match self {
             ChatFormatter::HuggingFace { thinking, .. }
             | ChatFormatter::KimiK25 { thinking, .. }
             | ChatFormatter::Qwen38 { thinking, .. }
-            | ChatFormatter::Step3p5 { thinking, .. } => thinking
-                .for_request(tools_enabled)
-                .apply(args, named_tool_choice),
+            | ChatFormatter::Step3p5 { thinking, .. } => {
+                thinking.default_policy().apply(args, named_tool_choice)
+            }
             ChatFormatter::KimiK3 => ThinkingTemplates::native(true, true)
-                .for_request(tools_enabled)
+                .default_policy()
                 .apply(args, named_tool_choice),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 let enabled = deepseek_v4_thinking(
@@ -806,6 +818,9 @@ pub enum TemplateError {
 
     #[error("invalid chat template: {message}")]
     Renderer { message: String },
+
+    #[error("invalid chat template: {message}")]
+    NamedTemplate { message: String },
 
     /// A valid request [`ChatFormatter::render_request`] cannot render exactly as
     /// SGLang does; the host should render it another way, not reject it.

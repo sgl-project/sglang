@@ -93,6 +93,32 @@ impl DeepSeekTokenizer {
         })
     }
 
+    /// Match Python `DeepSeekRecipe.from_hf_tokenizer`: verify the checkpoint
+    /// tokenizer defines DeepSeek-V4's required special tokens in its added
+    /// vocabulary so incompatible overrides do not silently encode them as UNK.
+    pub(crate) fn validate_recipe_tokens(&self) -> Result<(), String> {
+        let added: std::collections::HashSet<String> = self
+            .full
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .map(|(_, entry)| entry.content)
+            .collect();
+        for token in [
+            "<｜begin▁of▁sentence｜>",
+            "<｜User｜>",
+            ASSISTANT_TOKEN,
+            THINK_START_TOKEN,
+            THINK_END_TOKEN,
+        ] {
+            if !added.contains(token) {
+                return Err(format!(
+                    "special token \"{token}\" is not in the added vocabulary"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "tokenizer")]
     pub(in crate::render) fn enable_fastokens(&mut self) -> Result<(), String> {
         let FastPlain::Checkpoint(json) = &self.fast_plain else {
