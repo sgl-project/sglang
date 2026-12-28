@@ -29,6 +29,17 @@ pub(crate) fn grpc_listen_addr(
         .transpose()
 }
 
+pub(crate) fn tls_listen_addr(
+    server_args: &ServerArgs,
+    port_offset: Option<u16>,
+) -> Result<Option<SocketAddr>, String> {
+    server_args
+        .tls
+        .as_ref()
+        .map(|tls| listen_addr_for_port(server_args, tls.port, port_offset))
+        .transpose()
+}
+
 fn listen_addr_for_port(
     server_args: &ServerArgs,
     base_port: u16,

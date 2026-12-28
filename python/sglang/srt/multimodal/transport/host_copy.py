@@ -271,6 +271,23 @@ def _pinned_buffers() -> Optional[list[torch.Tensor]]:
     return _device_staging.buffers
 
 
+def clone_host_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Own the CPU storage, parallelizing large copies over the host copy pool."""
+    if (
+        tensor.device.type != "cpu"
+        or not tensor.is_contiguous()
+        or tensor.is_conj()
+        or tensor.is_neg()
+        or tensor.nbytes < 1 << 20
+    ):
+        return tensor.clone()
+    out = torch.empty_like(tensor)
+    _copy_bytes(
+        dst=out.view(-1).view(torch.uint8), src=tensor.view(-1).view(torch.uint8)
+    )
+    return out
+
+
 def _copy_bytes(*, dst: torch.Tensor, src: torch.Tensor) -> None:
     # torch's copy_ would spread this over every intra-op thread, which spin
     # when the process has fewer cores than that pool. memmove releases the GIL.

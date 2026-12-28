@@ -18,6 +18,7 @@ from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
     kill_process_group,
 )
 from sglang.test.ascend.test_ascend_utils import maybe_start_hicache_storage_service
+from sglang.test.ascend.visible_device_utils import parse_visible_device_index
 from sglang.test.test_utils import (
     CustomTestCase,
     dump_metric,
@@ -64,14 +65,19 @@ MAX_RETRY_COUNT = 3
 
 SERVER_INITIALIZATION_DELAY = 120
 
-if os.environ.get("ASCEND_RT_VISIBLE_DEVICES"):
-    DEFAULT_SERVER_PORT_FOR_TEST = (
-        20000 + int(os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0")[0]) * 100
+
+def _visible_device_index() -> int:
+    # ASCEND_RT_VISIBLE_DEVICES is a numeric CSV, but the offline cluster injects
+    # device names (e.g. "Ascend1980-10") into ASCEND_VISIBLE_DEVICES. Keep the
+    # historical first-character behaviour for numeric values and fall back to the
+    # trailing digits of a device name so the import never fails.
+    value = os.environ.get("ASCEND_RT_VISIBLE_DEVICES") or os.environ.get(
+        "ASCEND_VISIBLE_DEVICES", ""
     )
-else:
-    DEFAULT_SERVER_PORT_FOR_TEST = (
-        20000 + int(os.environ.get("ASCEND_VISIBLE_DEVICES", "0")[0]) * 100
-    )
+    return parse_visible_device_index(value, first_char_for_numeric=True)
+
+
+DEFAULT_SERVER_PORT_FOR_TEST = 20000 + _visible_device_index() * 100
 DEFAULT_URL_FOR_TEST = f"http://127.0.0.1:{DEFAULT_SERVER_PORT_FOR_TEST + 66}"
 
 
