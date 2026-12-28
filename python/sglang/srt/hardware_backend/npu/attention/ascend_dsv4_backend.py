@@ -2188,11 +2188,6 @@ class LowRatioCompressAscendBackendMixin:
             lengths = torch.empty((t, 1), dtype=torch.int32, device=positions.device)
             setattr(fm, "dsv41_win_sparse_indices", indices)
             setattr(fm, "dsv41_win_topk_length", lengths)
-        if getattr(fm, "dsv41_draft_glue_filled", False):
-            # The fused draft metadata launch already wrote this bucket's
-            # window buffers from the same positions; only rebuild the
-            # dispatch tables that consume them.
-            return indices, lengths
         # Dead rows (batch padding / idle slots): see _dsv41_live_row_mask; the
         # final-length mirror tells an idle dummy verify window from a live one.
         live_rows = self._dsv41_live_rows_for(fm, forward_batch, t)
@@ -2259,9 +2254,6 @@ class LowRatioCompressAscendBackendMixin:
         if buf is None or buf.shape[0] != t:
             buf = torch.empty((t, 1), dtype=torch.int32, device=positions.device)
             setattr(fm, f"dsv41_cmp_topk_length_c{ratio}", buf)
-        if getattr(fm, "dsv41_draft_glue_filled", False):
-            # Filled by the fused draft metadata launch.
-            return buf
         # Same dead-row rule as _dsv41_window_indices: a row with no live KV
         # has length 0, not (0 + 1)//ratio.
         live_rows = self._dsv41_live_rows_for(fm, forward_batch, t)
@@ -4993,7 +4985,6 @@ class DeepseekV4AscendAttnBackend(
             return
 
         ctx = self._build_dsv4_graph_replay_ctx(forward_batch)
-        ctx.fm.dsv41_draft_glue_filled = False
         if self._draft_metadata_glue_enabled(ctx) and self._refresh_draft_metadata_glue(
             ctx
         ):
@@ -5180,7 +5171,6 @@ class DeepseekV4AscendAttnBackend(
         elif dev_buf is not None:
             fm.seq_lens_cpu_int = dev_buf
 
-        fm.dsv41_draft_glue_filled = win_indices is not None and win_lengths is not None
         if self._dsv4_has_low_ratio:
             self._refresh_graph_dsv41_index_page_tables(fm)
         self._refresh_graph_explicit_state_block_tables(ctx)
