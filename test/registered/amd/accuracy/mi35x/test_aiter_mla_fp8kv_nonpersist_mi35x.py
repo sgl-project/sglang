@@ -115,6 +115,7 @@ class TestAiterMlaFp8KvNonPersistent(CustomTestCase):
                         "stop": ["Question", "\n\n\n"],
                     },
                 },
+                timeout=120,
             )
             resp.raise_for_status()
             text = resp.json()["text"]
