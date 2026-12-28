@@ -69,18 +69,28 @@ class TestRadixAttentionRopeStore(CustomTestCase):
             layer_router=SimpleNamespace(sub_pool=lambda _kind: None),
         )
         batch = SimpleNamespace(dcp_kv_mask=None)
-        for direct_mis_kv, expected in ((False, True), (True, False)):
+        cases = [
+            (False, False, True),
+            (True, False, True),
+            (True, True, False),
+        ]
+        for has_ctx, direct_mis_kv, expected in cases:
             backend = SimpleNamespace(
                 forward_metadata=SimpleNamespace(direct_mis_kv=direct_mis_kv)
             )
             with (
-                self.subTest(direct_mis_kv=direct_mis_kv),
+                self.subTest(has_ctx=has_ctx, direct_mis_kv=direct_mis_kv),
                 patch.object(fused_set_kv_buffer, "_is_cuda", True),
                 patch.object(fused_set_kv_buffer, "_is_hip", False),
                 patch.object(
                     fused_set_kv_buffer,
                     "get_parallel",
                     return_value=SimpleNamespace(dcp_enabled=False),
+                ),
+                patch.object(
+                    fused_set_kv_buffer,
+                    "has_forward_context",
+                    return_value=has_ctx,
                 ),
                 patch.object(
                     fused_set_kv_buffer, "get_attn_backend", return_value=backend

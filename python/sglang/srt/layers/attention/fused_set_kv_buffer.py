@@ -25,6 +25,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_kv_layers,
     get_token_to_kv_pool,
+    has_forward_context,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cuda, is_hip
@@ -39,7 +40,7 @@ def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
     if get_parallel().dcp_enabled:
         return False
     # Direct MIS reads K/V views without writing to the KV pool.
-    if getattr(
+    if has_forward_context() and getattr(
         getattr(get_attn_backend(), "forward_metadata", None),
         "direct_mis_kv",
         False,
