@@ -84,8 +84,9 @@ class Parallel(msgspec.Struct):
             "pipeline rank reaches the others over NVLink, and NCCL otherwise. It "
             "takes a staging buffer the size of the largest prefill chunk's stage "
             "message on every rank, before the KV cache is sized, so the KV cache is "
-            "slightly smaller. It can raise prefill throughput on long prompts and "
-            "lower it on short ones, so measure it on your workload.",
+            "slightly smaller. Stages no longer wait for each other to exchange a "
+            "message, which helps most when their batches take different times, as "
+            "with long prompts.",
             choices=["auto", "nccl", "copy_engine"],
         ),
     ] = "auto"

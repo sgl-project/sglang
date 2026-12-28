@@ -1373,6 +1373,8 @@ class SchedulerPPMixin:
         sizing measures free memory; collective over the PP group."""
         parallel = get_parallel()
         if parallel.pp_size == 1:
+            if parallel.pp_transport_backend == "copy_engine":
+                get_context().override("pp_copy_engine", pp_transport_backend="nccl")
             return
         model_runner = self.tp_worker.model_runner
         refusal = copy_engine_refusal(
