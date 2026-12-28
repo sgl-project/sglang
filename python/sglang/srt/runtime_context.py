@@ -571,7 +571,7 @@ def should_skip_vision_tower(config: Any = None) -> bool:
         return False
     if config is not None and getattr(config, "language_model_only", False):
         return True
-    # shortcut: positional NCCL remote_instance loading assumes symmetric seed/client roles (Decode->Decode and Prefill->Prefill stay aligned; heterogeneous Prefill->Decode NCCL transfer is deferred to a follow-up PR)
+    # shortcut: positional NCCL remote_instance loading requires matching seed/client parameter layouts (mismatched or pre-digest seeds fail fast via /weights_checker nccl_param_names_digest before build_group; use transfer_engine for cross-role seeding)
     return is_pure_pd_decode()
 
 
@@ -780,6 +780,8 @@ class ForwardFlags:
         "attn_inputs": None,
         # Set while PrefillCudaGraphRunner.execute replays a prefill graph.
         "prefill_graph_replay": False,
+        # Only set while capturing the paired DSpark target on Ascend.
+        "npu_dspark_graph_pair": None,
         # Sticky across forwards: every ForwardBatch construction writes it;
         # graph runners force False around capture.
         "is_extend_in_batch": False,

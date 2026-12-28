@@ -2599,14 +2599,14 @@ class DeepseekV2AttentionMLA(
                 if enable_flashindexer:
                     indexer_kwargs["enable_flashindexer"] = True
                 self.indexer = indexer_cls(**indexer_kwargs)
-                if (
-                    _use_aiter_gfx942
-                    and is_glm_moe_dsa(config)
-                    and indexer_cls is not IndexerKPool
-                ):
-                    # MI300X, GLM-5.3 TP8, 100k keys: level at 250 rows, 3.6x at 6,000;
-                    # 64 is Kimi-K3's gfx950 value, not tuned below 250 rows
-                    self.indexer.tp_split_min_rows = 64
+                if is_glm_moe_dsa(config) and indexer_cls is not IndexerKPool:
+                    # Reuse Kimi-K3's gfx950 and CUDA row thresholds.
+                    if _use_aiter_gfx942:
+                        self.indexer.tp_split_min_rows = 64
+                    elif _is_cuda:
+                        self.indexer.tp_split_min_rows = 1024
+                        # Amortize the top-k gather on B300 TP4/TP8.
+                        self.indexer.tp_split_min_scores = 48 * 1024 * 1024
 
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,
