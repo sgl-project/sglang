@@ -85,7 +85,7 @@ def _run_case(case: str) -> dict:
     fa._profile_side_stream_installed = False
     with envs.SGLANG_OPT_FLASHINFER_AUTOTUNE_SIDE_STREAM.override(case != "off"):
         installed = fa.install_flashinfer_profile_side_stream()
-    tuner = object.__new__(AutoTuner)
+    tuner = AutoTuner.get()
     other = torch.cuda.Stream(device=dev)
     result = {"installed": installed}
     graph_cls.default_capture_stream = None
