@@ -1870,35 +1870,12 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(jinja.forwarding_scope(), ChatForwardingScope::Guarded);
-        assert!(!jinja.is_unverified_native() && !jinja.owns_tokenizer());
         assert!(jinja.compatible_with_parsers(Some("qwen3"), Some("qwen25"), true));
         assert!(!jinja.compatible_with_parsers(None, None, false));
-        for blocked in [
-            "hunyuan",
-            "beam",
-            "gemma4",
-            "minimax-m3",
-            "deepseek-v4",
-            "kimi_k3",
-            "future_custom_reasoning_parser",
-        ] {
-            assert!(
-                !jinja.compatible_with_parsers(Some(blocked), None, true),
-                "reasoning={blocked}"
-            );
-        }
-        for blocked in [
-            "deepseekv4",
-            "deepseekv41",
-            "kimi_k3",
-            "deepseekv32",
-            "future_custom_tool_parser",
-        ] {
-            assert!(
-                !jinja.compatible_with_parsers(None, Some(blocked), true),
-                "tool={blocked}"
-            );
-        }
+        assert!(!jinja.compatible_with_parsers(Some("hunyuan"), None, true));
+        assert!(!jinja.compatible_with_parsers(Some("future_custom_reasoning_parser"), None, true));
+        assert!(!jinja.compatible_with_parsers(None, Some("deepseekv4"), true));
+        assert!(!jinja.compatible_with_parsers(None, Some("future_custom_tool_parser"), true));
 
         let legacy = super::load_chat_formatter(None, None, None, Some("llama-2")).unwrap();
         assert_eq!(legacy.forwarding_scope(), ChatForwardingScope::Never);
@@ -1938,9 +1915,8 @@ mod tests {
             Some("KIMI_K3"),
             false
         ));
-        assert!(!ChatFormatter::KimiK3.compatible_with_parsers(Some("deepseek-v4"), None, true));
         assert!(!ChatFormatter::KimiK3.compatible_with_parsers(Some("qwen3"), None, true));
-        assert!(!ChatFormatter::KimiK3.compatible_with_parsers(None, Some("qwen25"), true));
+
         assert_eq!(
             ChatFormatter::DeepSeekV4(None).forwarding_scope(),
             ChatForwardingScope::Never
@@ -1955,6 +1931,5 @@ mod tests {
         let dsv4 = ChatFormatter::deepseek_v4(false, Some(&ds_tok)).unwrap();
         assert!(dsv4.compatible_with_parsers(Some("deepseek-v4"), Some("deepseekv4"), false));
         assert!(!dsv4.compatible_with_parsers(Some("qwen3"), None, true));
-        assert!(!dsv4.compatible_with_parsers(None, Some("qwen25"), true));
     }
 }

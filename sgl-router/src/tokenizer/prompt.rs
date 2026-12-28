@@ -54,7 +54,7 @@ pub(crate) fn request_tokens_for_worker(
 }
 
 /// Tokenize a non-chat prompt for routing.
-pub(crate) fn routing_text_tokens(
+fn routing_text_tokens(
     tokenizers: &TokenizerRegistry,
     model_id: &ModelId,
     value: &serde_json::Value,

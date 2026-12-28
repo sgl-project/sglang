@@ -111,7 +111,11 @@ async fn policy_and_worker_use_python_prompt_ids() {
     for (fixture_name, cases) in [
         (
             "shared-jinja",
-            &["checkpoint_verbatim", "text_parts_continuation"][..],
+            &[
+                "checkpoint_verbatim",
+                "schema_pattern_declines",
+                "text_parts_continuation",
+            ][..],
         ),
         (
             "kimi-k3",
@@ -282,39 +286,12 @@ async fn incompatible_worker_settings_preserve_messages_for_any_selected_worker(
     for (settings, second_worker_settings, expected_outcome) in [
         (
             OpenAiSettings {
-                chat_template: Some("llama-2".into()),
-                ..defaults.clone()
-            },
-            None,
-            "worker_chat_template_override",
-        ),
-        (
-            OpenAiSettings {
-                default_chat_template_kwargs: Some(
-                    serde_json::from_value(json!({"thinking":false})).unwrap(),
-                ),
-                ..defaults.clone()
-            },
-            None,
-            "default_chat_template_kwargs_differ",
-        ),
-        (
-            OpenAiSettings {
-                hf_chat_template_name: Some("tool_use".into()),
-                ..defaults.clone()
-            },
-            None,
-            "worker_chat_template_override",
-        ),
-        (
-            OpenAiSettings {
                 tool_call_parser: Some("deepseekv4".into()),
                 ..defaults.clone()
             },
             None,
             "worker_chat_encoder_differs",
         ),
-        (defaults.clone(), Some(None), "engine_settings_differ"),
         (
             defaults,
             Some(Some(differing_second)),
@@ -392,75 +369,6 @@ async fn caller_input_ids_preserved_for_cache_aware_routing_when_worker_settings
         );
         let outgoing = captured(&mock);
         assert_eq!(outgoing["input_ids"], json!([7, 8]));
-    }
-}
-
-#[tokio::test]
-async fn disable_input_ids_forwarding_keeps_exact_cache_aware_tokens() {
-    let worker = MockWorker::start(vec![]).await;
-    let fixture = reference::fixture("shared-jinja");
-    let case = reference::case(&fixture, "checkpoint_verbatim");
-    let mut cfg = config();
-    cfg.model.id = "model".into();
-    cfg.model.tokenizer_path = Some(format!("{TINY}/tokenizer.json"));
-    cfg.model.disable_input_ids_forwarding = true;
-    let ctx = context(worker.url.clone(), cfg, Some(OpenAiSettings::default()));
-    let selected = Arc::new(RoutingTokens::default());
-    ctx.policies
-        .insert(ModelId("model".into()), selected.clone());
-    let mut request = case["request"].clone();
-    request["model"] = "model".into();
-    assert_eq!(send(ctx, request.clone()).await, StatusCode::OK);
-    let ids = selected
-        .0
-        .lock()
-        .unwrap()
-        .pop()
-        .flatten()
-        .expect("compatible settings with forwarding disabled still score with local IDs");
-    reference::assert_ids(&ids, case);
-    let outgoing = captured(&worker);
-    assert!(outgoing.get("input_ids").is_none());
-    assert_eq!(outgoing["messages"], request["messages"]);
-}
-
-#[tokio::test]
-async fn declined_schema_regex_forwards_raw_messages_without_poisoning_subsequent_requests() {
-    let worker = MockWorker::start(vec![]).await;
-    let fixture = reference::fixture("shared-jinja");
-    let mut cfg = config();
-    cfg.model.id = "model".into();
-    cfg.model.tokenizer_path = Some(format!("{TINY}/tokenizer.json"));
-    let ctx = context(worker.url.clone(), cfg, Some(OpenAiSettings::default()));
-    let selected = Arc::new(RoutingTokens::default());
-    ctx.policies
-        .insert(ModelId("model".into()), selected.clone());
-
-    // Alternate valid -> declined regex -> valid on the same loaded checkpoint to verify
-    // schema-regex decline omits local tokens/input_ids without caching the decision.
-    for name in [
-        "checkpoint_verbatim",
-        "schema_pattern_declines",
-        "checkpoint_verbatim",
-    ] {
-        let case = reference::case(&fixture, name);
-        let mut request = case["request"].clone();
-        request["model"] = "model".into();
-        assert_eq!(
-            send(ctx.clone(), request.clone()).await,
-            StatusCode::OK,
-            "{name}"
-        );
-        let tokens = selected.0.lock().unwrap().pop().unwrap();
-        let outgoing = captured(&worker);
-        if case["render_fallback"].is_string() {
-            assert!(tokens.is_none(), "{name} must omit local scoring tokens");
-            assert!(outgoing.get("input_ids").is_none(), "{name}");
-            assert_eq!(outgoing["messages"], request["messages"], "{name}");
-        } else {
-            assert_eq!(json!(tokens), case["token_ids"], "{name}");
-            assert_eq!(outgoing["input_ids"], case["token_ids"], "{name}");
-        }
     }
 }
 

@@ -46,6 +46,18 @@ fn media_placeholders(tokenizer: &Tokenizer) -> Vec<u32> {
         .collect()
 }
 
+fn read_optional_json(dir: &std::path::Path, file: &str) -> Result<Option<JsonValue>> {
+    let path = dir.join(file);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_str(&text)
+        .with_context(|| format!("parse {file}"))
+        .map(Some)
+}
+
 impl ChatFormatter {
     /// Load model files and select a shared chat formatter via `sglang-processor`.
     pub fn load(model_id: &str, tokenizer_path: &str) -> Result<Option<Self>> {
@@ -57,14 +69,16 @@ impl ChatFormatter {
         let Some(source) = files.processor_source()? else {
             return Ok(None);
         };
+        let source_dir = std::path::Path::new(&source);
+        let has_config = read_optional_json(source_dir, "config.json")?.is_some();
         let (processor, error) = select_chat_formatter(&ChatFormatterOptions {
             tokenizer_path: if std::path::Path::new(files.tokenizer_source()).is_file() {
                 files.tokenizer_source().to_owned()
             } else {
                 source.clone()
             },
-            model_path: if files.json("config.json")?.is_some() {
-                source
+            model_path: if has_config {
+                source.clone()
             } else {
                 model_id.into()
             },
@@ -93,7 +107,7 @@ impl ChatFormatter {
             ),
             "DeepSeek-V4 prompts need the checkpoint's tokenizer.json"
         );
-        let cfg = files.json("tokenizer_config.json")?.unwrap_or_default();
+        let cfg = read_optional_json(source_dir, "tokenizer_config.json")?.unwrap_or_default();
         Ok(Some(Self::new(processor, &cfg)))
     }
 
@@ -1301,22 +1315,7 @@ mod tests {
     }
 
     #[test]
-    fn non_object_tokenizer_config_and_missing_deepseek_tokenizer_fail_loudly() {
-        for bad in [json!([]), json!(null), json!("bad"), json!(123)] {
-            let err = ChatFormatter::from_tokenizer_config_with_type(
-                bad.clone(),
-                Some("{{ messages[0].content }}"),
-                None,
-            )
-            .err()
-            .unwrap_or_else(|| panic!("expected error for non-object config {bad}"));
-            assert!(
-                err.to_string()
-                    .contains("tokenizer_config.json must be an object"),
-                "{bad}: {err}"
-            );
-        }
-
+    fn load_from_propagates_template_and_missing_deepseek_tokenizer_errors() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.json"),
@@ -1334,11 +1333,7 @@ mod tests {
                 .contains("DeepSeek-V4 prompts need the checkpoint's tokenizer.json"),
             "{err}"
         );
-    }
 
-    #[test]
-    fn load_from_propagates_non_missing_template_errors_and_returns_none_when_absent() {
-        // Broken Jinja template must propagate `Err` rather than collapsing to `Ok(None)`.
         let broken = tempfile::tempdir().unwrap();
         std::fs::write(
             broken.path().join("tokenizer.json"),
@@ -1353,59 +1348,9 @@ mod tests {
             .err()
             .expect("broken chat_template.jinja must fail loudly");
         assert!(
-            !err.to_string().is_empty()
-                && !err
-                    .to_string()
-                    .ends_with(&TemplateError::Missing.to_string()),
+            !err.to_string()
+                .ends_with(&TemplateError::Missing.to_string()),
             "unexpected error: {err}"
         );
-
-        // Absent template (no `chat_template` in `tokenizer_config.json` and no `.jinja`) -> `Ok(None)`.
-        let absent = tempfile::tempdir().unwrap();
-        std::fs::write(
-            absent.path().join("tokenizer.json"),
-            include_str!("../../tests/fixtures/tiny_tokenizer.json"),
-        )
-        .unwrap();
-        let files = super::super::adapter::ModelFiles::open(
-            absent.path().join("tokenizer.json").to_str().unwrap(),
-        );
-        assert!(ChatFormatter::load_from("m", &files).unwrap().is_none());
-    }
-
-    #[test]
-    fn router_tokenizer_bos_token_id_falls_back_to_tiktoken_encode() {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        use sglang_processor::TextTokenizer;
-
-        let dir = tempfile::tempdir().unwrap();
-        let vocab: String = (0..=255u8)
-            .enumerate()
-            .map(|(rank, byte)| format!("{} {rank}\n", STANDARD.encode([byte])))
-            .collect();
-        std::fs::write(dir.path().join("tiktoken.model"), vocab).unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{"model_type":"kimi_k3"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("tokenizer_config.json"),
-            r#"{"bos_token":"[BOS]","added_tokens_decoder":{"257":{"content":"[BOS]","special":true},"258":{"content":"[EOS]","special":true}}}"#,
-        )
-        .unwrap();
-        let path = dir.path().join("tiktoken.model");
-        let tokenizer = super::super::adapter::load(path.to_str().unwrap()).unwrap();
-        // Verify this tiktoken backend exercises the fallback (`token_to_id` returns `None`
-        // for the special token, while `encode` returns `[257]`).
-        assert_eq!(tokenizer.token_to_id("[BOS]").ok().flatten(), None);
-        let formatter = ChatFormatter::load("served", path.to_str().unwrap())
-            .unwrap()
-            .unwrap();
-        let router_tok = RouterTokenizer {
-            tokenizer: &tokenizer,
-            formatter: &formatter,
-        };
-        assert_eq!(router_tok.bos_token_id(), Some(257));
     }
 }

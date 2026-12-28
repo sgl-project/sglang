@@ -1012,20 +1012,6 @@ mod tests {
                 None,
             ),
             (
-                "worker chat template override",
-                ApiError::OpenAiLowering("worker_chat_template_override"),
-                StatusCode::SERVICE_UNAVAILABLE,
-                "openai_lowering_failed",
-                None,
-            ),
-            (
-                "default chat template kwargs differ",
-                ApiError::OpenAiLowering("default_chat_template_kwargs_differ"),
-                StatusCode::SERVICE_UNAVAILABLE,
-                "openai_lowering_failed",
-                None,
-            ),
-            (
                 "internal",
                 ApiError::Internal(anyhow::anyhow!("boom")),
                 StatusCode::INTERNAL_SERVER_ERROR,

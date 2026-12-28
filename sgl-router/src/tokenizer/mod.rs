@@ -644,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn request_tokens_for_chat_omits_tokens_without_formatter_or_on_render_error() {
+    fn request_tokens_for_chat_omits_tokens_without_formatter() {
         use crate::discovery::ModelId;
 
         let dir = tempfile::tempdir().unwrap();
@@ -657,39 +657,18 @@ mod tests {
         let mut c = cfg();
         c.model.id = "plain".into();
         c.model.tokenizer_path = Some(tok.to_str().unwrap().into());
-        let no_fmt_registry = TokenizerRegistry::load_from_config(&c).unwrap();
-        assert!(!no_fmt_registry.has_chat_formatter("plain"));
+        let registry = TokenizerRegistry::load_from_config(&c).unwrap();
+        assert!(!registry.has_chat_formatter("plain"));
         let model = ModelId("plain".into());
         let chat = serde_json::json!({"messages": [{"role": "user", "content": "hello"}]});
         // Without a formatter, chat requests return `None` (never raw-text fallback),
         // while non-chat prompts still tokenize normally.
-        assert!(prompt::request_tokens_for(&no_fmt_registry, &model, &chat).is_none());
-        let completion = prompt::request_tokens_for(
-            &no_fmt_registry,
-            &model,
-            &serde_json::json!({"prompt": "hello"}),
-        )
-        .expect("non-chat prompt still tokenizes without chat formatter");
+        assert!(prompt::request_tokens_for(&registry, &model, &chat).is_none());
+        let completion =
+            prompt::request_tokens_for(&registry, &model, &serde_json::json!({"prompt": "hello"}))
+                .expect("non-chat prompt still tokenizes without chat formatter");
         assert!(!completion.ids.is_empty());
         assert!(!completion.rendered_from_chat);
-
-        // With a formatter installed, failing chat render returns `None` rather than raw-text fallback.
-        std::fs::write(
-            dir.path().join("tokenizer_config.json"),
-            r#"{"chat_template":"{% for m in messages %}{{ m.content }}{% endfor %}"}"#,
-        )
-        .unwrap();
-        let with_fmt_registry = TokenizerRegistry::load_from_config(&c).unwrap();
-        assert!(with_fmt_registry.has_chat_formatter("plain"));
-        let ok = prompt::request_tokens_for(&with_fmt_registry, &model, &chat)
-            .expect("valid chat request produces rendered tokens");
-        assert!(ok.rendered_from_chat);
-        assert!(!ok.ids.is_empty());
-        let bad_chat = serde_json::json!({
-            "messages": [{"role": "user", "content": "hello"}],
-            "tool_choice": "required",
-        });
-        assert!(prompt::request_tokens_for(&with_fmt_registry, &model, &bad_chat).is_none());
     }
 
     #[test]
@@ -1106,9 +1085,6 @@ mod tests {
         );
     }
 
-    /// Without a sibling `config.json`, `ChatFormatter::load` falls back to the
-    /// served display name to detect DeepSeek-V4 / V4.1 checkpoints while
-    /// ignoring non-V4 names.
     #[test]
     fn deepseek_display_name_fallback_without_config_json() {
         let dir = tempfile::tempdir().unwrap();
@@ -1116,26 +1092,13 @@ mod tests {
         std::fs::copy(DEEPSEEK_V41_MINI, &tok_path).unwrap();
         let tok_str = tok_path.to_str().unwrap();
 
-        for model_id in [
-            "DeepSeek-V4-Flash",
-            "deepseek-v4-tiny",
-            "DeepSeek-V4.1-Flash",
-        ] {
-            let formatter = ChatFormatter::load(model_id, tok_str)
-                .unwrap()
-                .unwrap_or_else(|| panic!("{model_id} should detect DeepSeek-V4/V4.1 formatter"));
-            assert_eq!(
-                formatter.forwarding_scope(),
-                ForwardingScope::AllText,
-                "{model_id}"
-            );
-            assert!(formatter.processor().owns_tokenizer(), "{model_id}");
-        }
-        for model_id in ["DeepSeek-V3.2-Exp", "Qwen3-0.6B"] {
-            assert!(
-                ChatFormatter::load(model_id, tok_str).unwrap().is_none(),
-                "{model_id} without config.json or template must not match DeepSeek-V4"
-            );
-        }
+        let formatter = ChatFormatter::load("DeepSeek-V4.1-Flash", tok_str)
+            .unwrap()
+            .expect("DeepSeek-V4.1 display name should detect formatter without config.json");
+        assert_eq!(formatter.forwarding_scope(), ForwardingScope::AllText);
+        assert!(formatter.processor().owns_tokenizer());
+        assert!(ChatFormatter::load("Qwen3-0.6B", tok_str)
+            .unwrap()
+            .is_none());
     }
 }

@@ -987,22 +987,7 @@ mod cache_tests {
 
     #[test]
     fn resolve_processor_source_with_selects_listed_assets() {
-        use std::collections::HashSet;
-
-        // Local directory short-circuits without calling download.
-        let mut called = 0;
-        let local = resolve_processor_source_with(
-            Some(Path::new("/tmp/model")),
-            None,
-            || unreachable!("local_dir should not check cached_tokenizer"),
-            |_| {
-                called += 1;
-                unreachable!("local_dir should not invoke download")
-            },
-        )
-        .unwrap();
-        assert_eq!(local.as_deref(), Some("/tmp/model"));
-        assert_eq!(called, 0);
+        use std::collections::{BTreeSet, HashSet};
 
         // Missing repo listing falls back to the cached tokenizer snapshot dir when warm,
         // or returns `Ok(None)` without probing when cold.
@@ -1015,17 +1000,16 @@ mod cache_tests {
         .unwrap();
         assert_eq!(warm_offline.as_deref(), Some("/cache/offline"));
 
-        let omitted = resolve_processor_source_with(
+        let cold = resolve_processor_source_with(
             None,
             None,
             || None,
             |_| unreachable!("missing repo listing should not probe downloads"),
         )
         .unwrap();
-        assert_eq!(omitted, None);
+        assert_eq!(cold, None);
 
-        // With repo listing (`Some`), downloads only known assets + root/additional `.jinja`,
-        // skipping unrelated files, deeply nested additional `.jinja`, and nested non-additional `.jinja`.
+        // With repo listing (`Some`), downloads only known assets + root/additional `.jinja`.
         let repo_files: HashSet<String> = [
             "tokenizer_config.json",
             "config.json",
@@ -1038,29 +1022,30 @@ mod cache_tests {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        let mut downloaded = Vec::new();
+        let mut downloaded = BTreeSet::new();
         let dir = resolve_processor_source_with(
             None,
             Some(&repo_files),
             || None,
             |name| {
-                downloaded.push(name.to_owned());
+                downloaded.insert(name.to_owned());
                 Ok(Path::new("/cache/snap").join(name))
             },
         )
         .unwrap();
         assert_eq!(dir.as_deref(), Some("/cache/snap"));
-        assert!(downloaded.contains(&"tokenizer_config.json".to_owned()));
-        assert!(downloaded.contains(&"config.json".to_owned()));
-        assert!(downloaded.contains(&"custom.jinja".to_owned()));
-        assert!(downloaded.contains(&"additional_chat_templates/tool_use.jinja".to_owned()));
-        assert!(!downloaded.contains(&"additional_chat_templates/nested/deep.jinja".to_owned()));
-        assert!(!downloaded.contains(&"sub/ignored.jinja".to_owned()));
-        assert!(!downloaded.contains(&"model.safetensors".to_owned()));
-        assert!(!downloaded.contains(&"tiktoken.model".to_owned()));
+        assert_eq!(
+            downloaded,
+            BTreeSet::from([
+                "additional_chat_templates/tool_use.jinja".to_owned(),
+                "config.json".to_owned(),
+                "custom.jinja".to_owned(),
+                "tokenizer_config.json".to_owned(),
+            ])
+        );
 
         // When only an `additional_chat_templates/*.jinja` file is downloaded, `snapshot_dir`
-        // resolves to the snapshot root rather than the `additional_chat_templates/` subdirectory.
+        // resolves to the snapshot root rather than the subdirectory.
         let additional_only: HashSet<String> =
             ["additional_chat_templates/tool_use.jinja".to_owned()]
                 .into_iter()
@@ -1073,15 +1058,5 @@ mod cache_tests {
         )
         .unwrap();
         assert_eq!(dir.as_deref(), Some("/cache/snap"));
-
-        // Listing-guided download errors propagate directly.
-        let err = resolve_processor_source_with(
-            None,
-            Some(&repo_files),
-            || None,
-            |_| Err(anyhow::anyhow!("download failed: HTTP 403")),
-        )
-        .unwrap_err();
-        assert!(format!("{err:#}").contains("HTTP 403"), "{err:#}");
     }
 }

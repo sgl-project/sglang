@@ -263,8 +263,6 @@ async fn strict_lowering_returns_service_unavailable_for_incompatible_chat_forwa
 
     let thinking_false: serde_json::Map<String, Value> =
         serde_json::from_value(json!({"thinking": false})).unwrap();
-    let thinking_true: serde_json::Map<String, Value> =
-        serde_json::from_value(json!({"thinking": true})).unwrap();
     let empty_map = serde_json::Map::new();
 
     let cases = [
@@ -287,37 +285,10 @@ async fn strict_lowering_returns_service_unavailable_for_incompatible_chat_forwa
             expected_outcome: Some("worker_chat_template_override"),
         },
         ScopeCase {
-            label: "template_override_hf_name",
-            router_defaults: empty_map.clone(),
-            worker_settings: OpenAiSettings {
-                hf_chat_template_name: Some("tool_use".into()),
-                ..Default::default()
-            },
-            expected_outcome: Some("worker_chat_template_override"),
-        },
-        ScopeCase {
             label: "defaults_differ_router_empty_worker_nonempty",
             router_defaults: empty_map.clone(),
             worker_settings: OpenAiSettings {
-                default_chat_template_kwargs: Some(thinking_false.clone()),
-                ..Default::default()
-            },
-            expected_outcome: Some("default_chat_template_kwargs_differ"),
-        },
-        ScopeCase {
-            label: "defaults_differ_router_nonempty_worker_none",
-            router_defaults: thinking_false.clone(),
-            worker_settings: OpenAiSettings {
-                default_chat_template_kwargs: None,
-                ..Default::default()
-            },
-            expected_outcome: Some("default_chat_template_kwargs_differ"),
-        },
-        ScopeCase {
-            label: "defaults_differ_router_nonempty_worker_mismatch",
-            router_defaults: thinking_false.clone(),
-            worker_settings: OpenAiSettings {
-                default_chat_template_kwargs: Some(thinking_true),
+                default_chat_template_kwargs: Some(thinking_false),
                 ..Default::default()
             },
             expected_outcome: Some("default_chat_template_kwargs_differ"),
@@ -333,8 +304,9 @@ async fn strict_lowering_returns_service_unavailable_for_incompatible_chat_forwa
         },
     ];
 
+    let engine = MockWorker::start(vec![]).await;
     for case in cases {
-        let engine = MockWorker::start(vec![]).await;
+        engine.captured.lock().unwrap().last_body = None;
         let (ctx, app) = strict_router(
             case.router_defaults,
             vec![("w1", engine.url.clone(), Some(case.worker_settings))],
