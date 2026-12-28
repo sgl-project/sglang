@@ -8,6 +8,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import get_device_capability
 
@@ -174,7 +175,8 @@ def configure_kv_cache_dtype(
     elif server_args_kv_cache_dtype in ("bf16", "bfloat16"):
         kv_cache_dtype = torch.bfloat16
     elif server_args_kv_cache_dtype == "int8":
-        # Startup checks and the NPU capability admit it for DSA on A2 only.
+        # Startup and backend checks allow int8 KV caching for DSA on Ascend A2
+        # and for MHA, GQA and MLA on Cambricon MLU.
         kv_cache_dtype = torch.int8
     elif server_args_kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
         if hasattr(torch, "float4_e2m1fn_x2"):
@@ -218,12 +220,13 @@ def configure_kv_cache_dtype(
         # "auto" is the tag for an unquantized pool; backends gate descale on it.
         kv_cache_dtype_str = "auto"
 
-    # INT8 only exists as the packed DSA record. A draft with any other layout
+    # On Ascend, INT8 is the packed DSA record. A draft with any other layout
     # would cast its K/V to INT8 without scales, so it gets its own
     # compute-dtype KV.
     if (
         is_draft_worker
         and kv_cache_dtype == torch.int8
+        and get_platform().is_npu
         and not draft_reads_packed_dsa_kv(
             draft_model_config=model_config,
             draft_attention_backend=speculative_draft_attention_backend,

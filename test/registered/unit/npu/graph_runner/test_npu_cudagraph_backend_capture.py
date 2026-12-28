@@ -13,11 +13,12 @@ from sglang.srt.hardware_backend.npu.graph_runner import npu_cudagraph_backend a
 from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
     NPUCudaGraphBackend,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend.capture_profile import (
     CaptureProfileOptions,
 )
 from sglang.srt.platforms.npu import NPUSRTPlatform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -40,11 +41,15 @@ def _new_backend(*, is_draft_worker=False):
     backend._replayed_graph_keys = set()
     backend._pool = None
     backend._device_module = torch.npu
+    backend._device_id = torch.npu.current_device()
+    backend._replay_order = None
     backend._capture_stream = None
     backend._memory_saver_adapter = None
     backend._tp_group = _Barrier()
     backend._decode_runner = SimpleNamespace(
-        model_runner=SimpleNamespace(is_draft_worker=is_draft_worker)
+        model_runner=SimpleNamespace(is_draft_worker=is_draft_worker),
+        capture_forward_mode=ForwardMode.TARGET_VERIFY,
+        backend=backend,
     )
     return backend
 
@@ -113,6 +118,50 @@ class TestCaptureProfileContext(CustomTestCase):
 
 
 class TestCaptureOne(CustomTestCase):
+    def test_dspark_target_consumes_draft_pool_output_across_buckets(self):
+        target = _new_backend()
+        draft = _new_backend(is_draft_worker=True)
+        stream = torch.npu.Stream()
+        draft._decode_runner.stream = stream
+        draft._decode_runner.model_runner.decode_cuda_graph_runner = (
+            draft._decode_runner
+        )
+        inputs = torch.zeros(12, 6, device="npu")
+
+        def propose(bs):
+            return (inputs[:bs] * 2) + 1
+
+        def verify(bs):
+            return (draft._outputs[(bs,)] * 3) + 2
+
+        with torch.npu.stream(stream), draft.capture_session(stream):
+            for bs in (12, 1):
+                draft.capture_one((bs,), lambda bs=bs: propose(bs))
+        with (
+            get_forward().scoped(
+                npu_dspark_graph_pair=(
+                    draft._decode_runner.model_runner,
+                    target._decode_runner.model_runner,
+                )
+            ),
+            torch.npu.stream(stream),
+            target.capture_session(stream),
+        ):
+            for bs in (12, 1):
+                target.capture_one((bs,), lambda bs=bs: verify(bs))
+        torch.npu.synchronize()
+        self.assertEqual(draft._graphs[(1,)].pool(), target._graphs[(12,)].pool())
+
+        for step, bs in enumerate((1, 12, 1, 12), start=1):
+            inputs.fill_(step)
+            with draft.replay_session():
+                draft._graphs[(bs,)].replay()
+            with target.replay_session():
+                target._graphs[(bs,)].replay()
+            expected = torch.full((bs, 6), float(2 * step + 1))
+            torch.testing.assert_close(draft._outputs[(bs,)].cpu(), expected)
+            torch.testing.assert_close(target._outputs[(bs,)].cpu(), expected * 3 + 2)
+
     def test_captures_and_stores_graph(self):
         backend = _new_backend()
         static_input = torch.tensor([1.0, 2.0], device="npu")

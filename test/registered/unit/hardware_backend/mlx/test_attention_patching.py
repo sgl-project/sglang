@@ -423,7 +423,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
 
         scheduler = object.__new__(Scheduler)
         scheduler.device = "cpu"
-        scheduler.draft_worker = None
+        scheduler.spec_worker = None
         scheduler.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=None)
         )
@@ -1219,12 +1219,12 @@ class TestMlxOverlapScheduler(unittest.TestCase):
             decode_offload_manager=None,
             metrics_collector=None,
             metrics_reporter=None,
-            draft_worker=None,
-            model_worker=SimpleNamespace(
+            tp_worker=SimpleNamespace(
                 prepare_for_kv_cache_release=lambda req: events.append(
                     ("prepare", req.rid)
                 )
             ),
+            spec_worker=None,
             logprob_result_processor=None,
             output_streamer=None,
             beam_coordinator=None,
