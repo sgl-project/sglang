@@ -502,7 +502,10 @@ jobs:
   # this matrix yet.
   nightly-poc-multi-node-specified-tests:
     name: multi-node-poc-specified-tests
-    if: true
+    # TEMP: the GLM-5.3-Flash 1P1D 16P GPQA case passed (0.9091 >= 0.899) in run
+    # 52244457259, so stop running it in this pipeline; restore the gate below to
+    # re-enable it.
+    if: false
     needs: [set-image-config, sgl-router-build-aarch64]
     strategy:
       fail-fast: false

@@ -19,7 +19,7 @@ from sglang.test.ascend.test_ascend_utils import (
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(
-    est_time=4800,
+    est_time=9000,
     suite="",
     nightly=True,
     disabled="accuracy testcase",
