@@ -20,6 +20,18 @@ def _tool(name: str, properties: dict) -> Tool:
 
 
 class TestDotsToolDetector(unittest.TestCase):
+    def test_finish_preserves_partial_opener_in_plain_text(self):
+        """A literal suffix must survive stream end without leaking unfinished calls."""
+        tools = [_tool("search", {})]
+        detector = DotsToolDetector()
+        result = detector.parse_streaming_increment("x <", tools)
+        self.assertEqual(result.normal_text, "x ")
+        self.assertEqual(detector.finish(tools).normal_text, "<")
+        self.assertEqual(detector.finish(tools).normal_text, "")
+
+        detector.parse_streaming_increment("<dots_function_call><invoke", tools)
+        self.assertEqual(detector.finish(tools).normal_text, "")
+
     def test_streaming_buffers_partial_marker_and_emits_all_complete_calls(self):
         tools = [_tool("search", {"query": {"type": "string"}})]
         detector = DotsToolDetector()
