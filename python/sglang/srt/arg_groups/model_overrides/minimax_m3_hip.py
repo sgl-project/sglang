@@ -80,7 +80,9 @@ def rocm_overrides(
         _m31_quark_gfx950_overrides(cfg, overrides)
     keeps_custom_all_reduce = m31_quark or (gfx950 and quantization == "quark_mxfp4")
     if keeps_custom_all_reduce:
-        _require_attention_tp_within_kv_heads(cfg, hf_config)
+        _require_attention_tp_within_kv_heads(
+            cfg, hf_config, allow_kv_replication=m31_quark
+        )
     elif (
         get_platform().is_gfx942
         and quantization == "quark"
@@ -169,18 +171,30 @@ def _m31_gfx950_all_reduce(cfg: Any) -> None:
         os.environ.setdefault("AITER_CUSTOM_AR_MAX_SIZE", "2516582")
 
 
-def _require_attention_tp_within_kv_heads(cfg: Any, hf_config: Any) -> None:
-    # on ROCm, past one KV / index head per rank the server returns NUL bytes
+def _require_attention_tp_within_kv_heads(
+    cfg: Any, hf_config: Any, *, allow_kv_replication: bool
+) -> None:
+    # Past one KV / index head per rank the heads are replicated. With custom
+    # all-reduce that was refused after NUL-byte output of unknown cause; only 2x
+    # replication of the M3.1 Quark export has been validated since.
     kv_heads = getattr(hf_config, "text_config", hf_config).num_key_value_heads
     attn_tp = derive_attn_tp_size(
         tp_size=cfg.tp_size,
         attn_cp_size=cfg.attn_cp_size,
         attn_dp_size=cfg.attn_dp_size,
     )
-    if attn_tp > kv_heads:
-        raise ValueError(
-            f"M3.1 attention TP is {attn_tp} but the model has {kv_heads} KV "
-            "heads, which are not replicated: every request would return "
-            f"garbage. Use --tp-size {kv_heads} or fewer, or divide the attention "
-            f"TP with --attn-dp-size {cfg.tp_size // kv_heads}."
-        )
+    if attn_tp <= kv_heads or (allow_kv_replication and attn_tp == 2 * kv_heads):
+        return
+    if allow_kv_replication:
+        detail = f"KV-head replication is enabled only at attention TP {2 * kv_heads}"
+    else:
+        detail = "KV-head replication is not enabled for this checkpoint"
+    dp_hint = (
+        f", or divide the attention TP with --attn-dp-size {cfg.tp_size // kv_heads}"
+        if cfg.tp_size % kv_heads == 0
+        else ""
+    )
+    raise ValueError(
+        f"M3.1 attention TP is {attn_tp} with {kv_heads} KV heads, but {detail}. "
+        f"Use --tp-size {kv_heads} or fewer{dp_hint}."
+    )
