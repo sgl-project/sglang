@@ -90,15 +90,10 @@ made only of model-specific single-purpose stages.
   or the joint latent state needs it.
 - Offline `generate` and HTTP serving must build the same validated request
   object, and request-contract tests must cover it.
-- Declare custom direct or structured media fields in
-  `SamplingParams.request_media_fields()` (never hardcode model field names in
-  `openai/utils.py`), setting `localize=True` when decoders or `ffmpeg` require
-  local files so HTTP clients can supply `https://` URLs, `data:` URIs, or
-  multipart `upload://` attachments without shared server storage.
-- For single-sample (`B=1`) video pipelines, override
-  `expand_video_request_outputs_for_queue()` to return
-  `expand_request_outputs(req)` so `n` / `num_outputs_per_prompt > 1` works
-  across offline `generate` and `/v1/videos` (`?variant=0..N-1`).
+- Keep HTTP serving declarative and remote-safe (see "Media input admission" in
+  the guide): declare custom/media fields on `SamplingParams`, support remote or
+  multipart inputs without shared server storage, and support multi-output video
+  requests.
 - The root checkpoint plus a variant flag must resolve the partition; users
   must not have to pick internal subdirectories.
 - Reject an invalid task, condition role or order, target canvas or duration,
@@ -304,7 +299,6 @@ Go through "PR Checklist" in the guide, then confirm:
       SSIM and PSNR with the cause of the difference.
 - [ ] Every non-bit-exact fast path is registered at its `quality` level and
       `exact` still runs the reference chain.
-- [ ] For a coupled multimodal model, every output stream is checked, custom
-      media fields are declared in `request_media_fields()` and tested over
-      HTTP without a shared filesystem, and both entry points share one request
-      contract.
+- [ ] For a coupled multimodal model, every output stream is checked, HTTP
+      serving works without a shared filesystem, and both entry points share one
+      request contract.

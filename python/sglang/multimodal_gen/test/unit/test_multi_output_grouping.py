@@ -296,7 +296,7 @@ class TestMultiOutputGrouping(unittest.TestCase):
         a1 = np.ones((2, 16), dtype=np.float32)
         f0 = np.zeros((2, 4, 4, 3), dtype=np.uint8)
         f1 = np.ones((2, 4, 4, 3), dtype=np.uint8)
-        merged = GPUWorker._merge_expanded_outputs(
+        merged = GPUWorker._merge_expanded_output_batches(
             [
                 OutputBatch(output=[(f0, a0)], audio=a0, audio_sample_rate=44100),
                 OutputBatch(output=[(f1, a1)], audio=a1, audio_sample_rate=44100),
