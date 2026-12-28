@@ -256,4 +256,60 @@ mod tests {
         );
         assert_eq!(splitter.finish(), ("".into(), "".into()));
     }
+
+    /// A `<tool_call>` inside reasoning ends it even when `</think>` follows in the
+    /// same chunk, as Python's `test_tool_start_before_think_end_ends_reasoning` pins.
+    #[test]
+    fn tool_start_before_think_end_ends_reasoning() {
+        let text = "<think>thinking<tool_call>{\"x\":1}</tool_call></think>answer";
+        let expected = (
+            "thinking".to_owned(),
+            "<tool_call>{\"x\":1}</tool_call></think>answer".to_owned(),
+        );
+        for force in [true, false] {
+            let options = ReasoningOptions {
+                force_reasoning: Some(force),
+                ..Default::default()
+            };
+            assert_eq!(
+                split_reasoning(Some("qwen3"), &options, text, NO_IDS),
+                expected,
+                "unary force={force}"
+            );
+            assert_eq!(
+                split_reasoning(
+                    Some("qwen3"),
+                    &options,
+                    "<think>thinking</think><tool_call>x",
+                    NO_IDS
+                ),
+                ("thinking".into(), "<tool_call>x".into())
+            );
+            for width in [1, 5, text.len()] {
+                for stream_reasoning in [true, false] {
+                    let mut splitter = ReasoningStreamSplitter::new(
+                        Some("qwen3"),
+                        ReasoningOptions {
+                            stream_reasoning,
+                            ..options.clone()
+                        },
+                    );
+                    let mut got = (String::new(), String::new());
+                    for chunk in text.as_bytes().chunks(width) {
+                        let chunk = std::str::from_utf8(chunk).unwrap();
+                        let (reasoning, normal) = splitter.split(chunk, NO_IDS);
+                        got.0 += &reasoning;
+                        got.1 += &normal;
+                    }
+                    let (reasoning, normal) = splitter.finish();
+                    got.0 += &reasoning;
+                    got.1 += &normal;
+                    assert_eq!(
+                        got, expected,
+                        "stream force={force} stream_reasoning={stream_reasoning} width={width}"
+                    );
+                }
+            }
+        }
+    }
 }
