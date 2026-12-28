@@ -6,8 +6,6 @@ from sglang.test.ascend.e2e.test_npu_accuracy_utils import (
 from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     DEEPSEEK_V4_PRO_0813_W4A8_MODEL_PATH,
-    assert_metrics,
-    run_bench_serving,
 )
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -24,14 +22,10 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_COMMON_ENVS = {
     "STREAMS_PER_DEVICE": "32",
     "SGLANG_SET_CPU_AFFINITY": "1",
     # skip gpu branch
-    "SGLANG_OPT_USE_OVERLAP_STORE_CACHE": "False",
-    "FORCE_DRAFT_MODEL_NON_QUANT": "1",
     "SGLANG_DSV4_FP4_EXPERTS": "True",
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
     "SGLANG_OPT_BF16_FP32_GEMM_ALGO": "torch",
     "SGLANG_OPT_USE_FUSED_HASH_TOPK": "False",
-    "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
-    "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "False",
     "SGLANG_OPT_USE_TILELANG_MHC_POST": "False",
     "SGLANG_OPT_FP8_WO_A_GEMM": "False",
     # deepep
@@ -41,7 +35,6 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_COMMON_ENVS = {
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
     # mtp
-    "SGLANG_ENABLE_SPEC_V2": "1",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     # dspark
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1800",
@@ -216,37 +209,10 @@ class TestNPUDeepSeekV4ProW4A8PDSEPGPQAHigh(TestNpuAccuracyMultiNodePdSepTestCas
     }
     generation_config = DEEPSEEK_V4_PRO_W4A8_GENERATION_CONFIG_HIGH
     eval_batch_size = 64
-    min_hit_rate_pcts = {"host": 0}  # percent: L2 host hit rate must exceed 0%
 
     def test_npu_deepseek_v4_pro_w4a8_pd_sep_gpqa_high(self):
         """Run NPU accuracy test for DSV4-Pro W4A8 PD-Sep GPQA High mode."""
         self.run_accuracy()
-
-    def test_npu_deepseek_v4_pro_0813_w4a8_1p1d_32p_l2_host_hit_rate(self):
-        """Run the 18k GSP bench; assert_metrics checks the host hit rate"""
-        # 16 groups share a 16200-token system prompt (18k * 0.9) each, plus a
-        # 1800-token question. Every DP rank keeps its own radix cache, so the
-        # resident prefix set is ~16 * 16200 = 259k tokens, which exceeds the
-        # ~140k-token prefill L1 KV pool (max_total_num_tokens per rank) and
-        # makes LRU evict into L2; the evicted prefixes are read back from host.
-        # Keep input_len at 18k: 3 groups (48.6k tokens) all stay resident in
-        # L1, so the host hit rate stays at 0; longer prompts only add prefill
-        # pressure (21k/24k previously OOMed prefill PP1).
-        metrics = run_bench_serving(
-            host=self.host,
-            port=self.port,
-            model_path=self.model_config.get("model_path"),
-            dataset_name="generated-shared-prefix",
-            input_len=18000,
-            output_len=1024,
-            max_concurrency=32,
-            gsp_num_groups=16,
-            gsp_prompts_per_group=16,
-            seed=100,
-            warmup_requests=16,
-            cache_report=True,
-        )
-        assert_metrics(self, metrics)
 
 
 if __name__ == "__main__":

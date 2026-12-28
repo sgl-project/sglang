@@ -75,6 +75,8 @@ class FlexKVRadixCache(RadixCache):
     """RadixCache extended with FlexKV host-tier IO."""
 
     supports_media_prefix = False
+    # FlexKV's load copies into newly allocated slots with no event on the forward stream.
+    fences_loads_behind_forward = False
 
     def __init__(
         self,
