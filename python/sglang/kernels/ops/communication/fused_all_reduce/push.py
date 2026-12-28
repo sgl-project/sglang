@@ -544,3 +544,66 @@ def topk_sum_all_reduce_sandwich_norm(
         cluster_size,
         float(routed_scale),
     )
+
+
+# Mistral 5 wide-residual epilogue
+
+
+def all_reduce_wide_residual(
+    comm: Communicator,
+    partial: torch.Tensor,
+    streams: torch.Tensor,
+    write_scale: torch.Tensor,
+    retention: torch.Tensor,
+    read_weight1: torch.Tensor,
+    norm_weight1: torch.Tensor,
+    eps1: float,
+    *,
+    cluster_size: int,
+    two_shot: bool,
+    extra_update: Optional[torch.Tensor] = None,
+    read_weight2: Optional[torch.Tensor] = None,
+    norm_weight2: Optional[torch.Tensor] = None,
+    eps2: float = 1e-6,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Update FP32 residual streams in place and return one or two BF16 RMSNorm reads."""
+    num_tokens, hidden_size = partial.shape
+    num_streams = read_weight1.shape[0]
+    read2 = read_weight2 is not None
+    out1 = torch.empty_like(partial)
+    out2 = torch.empty_like(partial) if read2 else None
+    if num_tokens == 0:
+        return out1, out2
+    kernel = _module(
+        "wide_residual",
+        "all_reduce_wide_residual",
+        comm.world_size,
+        hidden_size,
+        cluster_size,
+        two_shot,
+        num_streams,
+        extra_update is not None,
+        read2,
+    )
+    # The push plane is shared by successive reductions. Slice all row-major
+    # operands together and write directly into the final output buffers.
+    capacity = comm.push.slot_bytes // (hidden_size * partial.element_size())
+    for start in range(0, num_tokens, capacity):
+        rows = slice(start, start + capacity)
+        kernel.run(
+            comm,
+            partial[rows],
+            streams[rows],
+            extra_update[rows] if extra_update is not None else None,
+            write_scale,
+            retention,
+            read_weight1,
+            norm_weight1,
+            float(eps1),
+            out1[rows],
+            read_weight2,
+            norm_weight2,
+            float(eps2),
+            out2[rows] if out2 is not None else None,
+        )
+    return out1, out2

@@ -3,20 +3,24 @@
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
 import sglang.srt.layers.moe.topk as topk_module
+from sglang.srt.batch_overlap.operations import _StateDict
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import TopKOutputFormat
 from sglang.srt.layers.moe.utils import (
+    DeepEPMode,
     MoeA2ABackend,
     MoeRunnerBackend,
     RoutingMethodType,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_flags, get_model, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -86,6 +90,17 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
         if bias:
             block.gate.e_score_correction_bias.data.copy_(self.bias)
         return block
+
+    def _qwen3(self):
+        from sglang.srt.models.qwen3_moe import Qwen3MoeSparseMoeBlock
+
+        config = SimpleNamespace(
+            num_experts=8,
+            num_experts_per_tok=2,
+            hidden_size=4,
+            moe_intermediate_size=128,
+        )
+        return Qwen3MoeSparseMoeBlock(0, config, quant_config=self.quant_config)
 
     def _bailing(self, *, grouped, bias, renormalize=True):
         from sglang.srt.models.bailing_moe import BailingMoESparseMoeBlock
@@ -257,6 +272,56 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
                 quant_info,
                 block.experts.moe_runner_config,
             ).hidden_states
+
+    @torch.no_grad()
+    def test_tbo_dispatch_preserves_padded_idle_rows(self):
+        """Skipping padded idle rows leaves EP dispatch with fewer routes than activations."""
+        ctx = ForwardContext(
+            attn_backend=None,
+            moe_num_token_non_padded=lambda: torch.tensor(0, dtype=torch.int32),
+        )
+        with (
+            get_parallel().override(tp_size=2, attn_dp_size=2, moe_ep_size=2),
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.TRITON,
+                a2a_backend=MoeA2ABackend.DEEPEP,
+                deepep_mode=DeepEPMode.NORMAL,
+            ),
+            patch(
+                "sglang.srt.layers.moe.fused_moe_triton.layer.create_moe_dispatcher",
+                side_effect=lambda *args, **kwargs: Mock(spec=["dispatch_a"]),
+            ),
+            # Use eager Torch selectors so the CPU test needs no compiled kernels.
+            patch.object(
+                topk_module, "fused_topk_native", topk_module.fused_topk_torch_native
+            ),
+            patch.object(
+                topk_module,
+                "biased_grouped_topk",
+                topk_module.biased_grouped_topk_impl.eager,
+            ),
+        ):
+            for block in (self._qwen3(), self._mimo()):
+                with self.subTest(model=type(block).__name__):
+                    block.topk.topk_config.torch_native = True
+                    block.gate.weight.copy_(self.logits.T / 4)
+
+                    state = _StateDict()
+                    state.forward_batch = SimpleNamespace(forward_mode=ForwardMode.IDLE)
+                    state.hidden_states_mlp_input = torch.ones(1, 4)
+                    state.tbo_subbatch_index = 1
+
+                    with forward_context(ctx):
+                        block.op_gate(state)
+                        block.op_select_experts(state)
+                        block.op_dispatch_a(state)
+
+                    args = block.experts.dispatcher.dispatch_a.call_args.kwargs
+                    routes = args["topk_output"]
+                    self.assertEqual(args["hidden_states"].shape, (1, 4))
+                    self.assertEqual(routes.topk_ids.shape, (1, 2))
+                    self.assertEqual(routes.topk_weights.shape, (1, 2))
+                    self.assertTrue((routes.topk_ids == -1).all().item())
 
     def test_unpadded_per_tensor_fp8_keeps_the_logits_policy_and_scale(self):
         """The routed adapter must not alter an admitted logits-only invocation."""

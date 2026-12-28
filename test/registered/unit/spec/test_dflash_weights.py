@@ -4,6 +4,7 @@ Checkpoint: nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16-DFlash-NVFP4.
 """
 
 import unittest
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -11,37 +12,42 @@ from transformers import Qwen3Config
 
 from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestDFlashHeadWeights(CustomTestCase):
+    def setUp(self):
+        self.enterContext(published_topology())
+
     def make_model(self):
-        model = DFlashDraftModel.__new__(DFlashDraftModel)
-        nn.Module.__init__(model)
-        model.projector_type = None
-        model.corrector = None
-        model.layers = nn.ModuleList()
-        model.own_lm_head = nn.Linear(8, 16, bias=False)
-        model._own_lm_head_loaded = False
-        model.norm = nn.Linear(8, 8, bias=False)
-        return model
+        config = Qwen3Config(
+            hidden_size=8,
+            num_hidden_layers=1,
+            vocab_size=64,
+            has_own_lm_head=True,
+            dflash_config={"target_layer_ids": [0]},
+        )
+        with patch.object(DFlashDraftModel, "decoder_layer_cls") as layer_cls:
+            layer_cls.return_value = nn.Module()
+            layer_cls.return_value.self_attn = nn.Identity()
+            return DFlashDraftModel(config)
 
     def test_checkpoint_head_is_loaded_instead_of_silently_discarded(self):
         for prefix in ("", "model."):
             with self.subTest(prefix=prefix):
                 model = self.make_model()
-                weight = torch.arange(128, dtype=torch.float32).reshape(16, 8)
+                weight = torch.arange(512, dtype=torch.float32).reshape(64, 8)
                 model.load_weights([(prefix + "lm_head.weight", weight)])
                 torch.testing.assert_close(model.own_lm_head.weight, weight)
 
     def test_partial_updates_preserve_the_loaded_head(self):
         model = self.make_model()
-        head = torch.arange(128, dtype=torch.float32).reshape(16, 8)
+        head = torch.arange(512, dtype=torch.float32).reshape(64, 8)
         model.load_weights([("lm_head.weight", head)])
 
-        norm = torch.full((8, 8), 0.25)
+        norm = torch.full((8,), 0.25)
         model.load_weights([("norm.weight", norm)])
         torch.testing.assert_close(model.norm.weight, norm)
         torch.testing.assert_close(model.own_lm_head.weight, head)
@@ -53,12 +59,12 @@ class TestDFlashHeadWeights(CustomTestCase):
 
     def test_partial_update_after_a_loader_bypasses_load_weights(self):
         model = self.make_model()
-        head = torch.arange(128, dtype=torch.float32).reshape(16, 8)
+        head = torch.arange(512, dtype=torch.float32).reshape(64, 8)
         with torch.no_grad():
             model.own_lm_head.weight.copy_(head)
         model.post_load_weights()
 
-        norm = torch.full((8, 8), 0.5)
+        norm = torch.full((8,), 0.5)
         model.load_weights([("norm.weight", norm)])
         torch.testing.assert_close(model.norm.weight, norm)
         torch.testing.assert_close(model.own_lm_head.weight, head)

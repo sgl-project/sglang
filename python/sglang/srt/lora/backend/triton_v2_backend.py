@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from typing import ClassVar
 
 import torch
@@ -56,11 +58,11 @@ class TritonV2LoRABackend(BaseLoRABackend):
     supports_prefill_cuda_graph = True
     skip_inactive_dense_lora = True
 
-    def __init__(self, max_loras_per_batch: int, device: torch.device, **kwargs):
-        super().__init__(max_loras_per_batch, device)
+    def __init__(self, max_device_loras: int, device: torch.device, **kwargs):
+        super().__init__(max_device_loras, device)
         self.lora_workspace = LoraWorkspace()
         self.runner = DenseLoraRunner(
-            self.lora_workspace, max_loras=max_loras_per_batch, device=device
+            self.lora_workspace, max_loras=max_device_loras, device=device
         )
         self.lm_head_runner: DenseLoraRunner | None = None
         self.decode_cuda_graph_batch_info: _BatchInfo | None = None
@@ -70,7 +72,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
             # Pruned/chunked logits run outside the model graph on their own rows.
             self.lm_head_runner = DenseLoraRunner(
                 LoraWorkspace(),
-                max_loras=self.max_loras_per_batch,
+                max_loras=self.max_device_loras,
                 device=self.device,
                 architecture=self.runner.architecture,
             )
@@ -86,6 +88,30 @@ class TritonV2LoRABackend(BaseLoRABackend):
         if self.lm_head_runner is not None:
             self.lm_head_runner.reset_routes()
 
+    @contextmanager
+    def use_token_rows(
+        self,
+        rows: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        padding_mask: torch.Tensor | None = None,
+    ):
+        """Follow a temporary selection of hidden-state rows in dense and MoE layers."""
+        full = self.batch_info
+        if full is None:
+            yield
+            return
+        slots = rows(full.token_slots)
+        if padding_mask is not None:
+            slots = slots.masked_fill(padding_mask, -1)
+        full_rows = self.runner.num_tokens
+        self.batch_info = replace(full, token_slots=slots, num_tokens=slots.numel())
+        try:
+            self.runner.bind_token_slots(slots, slots.numel())
+            yield
+        finally:
+            self.batch_info = full
+            self.runner.bind_token_slots(full.token_slots, full_rows)
+
     def init_cuda_graph_moe_buffers(
         self, max_bs, max_loras, compute_dtype, moe_layer, *, prefill=False
     ):
@@ -95,7 +121,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
     def _new_batch(
         self, requests: int, tokens: int, *, graph: bool = False
     ) -> _BatchInfo:
-        slots = self.max_loras_per_batch
+        slots = self.max_device_loras
         head = 2 * slots
         alloc = torch.zeros if graph else torch.empty
         packed = alloc(head + 2 * requests + 1, dtype=torch.int32, device=self.device)
@@ -147,7 +173,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
         scalings: list[float],
         lengths: list[int] | None,
     ) -> None:
-        slots = self.max_loras_per_batch
+        slots = self.max_device_loras
         requests = len(weight_indices)
         if requests > batch.weight_indices.numel():
             raise ValueError("LoRA requests exceed the graph metadata capacity")
@@ -307,6 +333,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
         all_reduce=None,
         kind: DenseLoraKind = DenseLoraKind.LINEAR,
         pruned_batch_info: _LmHeadBatchInfo | None = None,
+        delta_dtype: torch.dtype | None = None,
     ):
         runner = self._runner_for(pruned_batch_info)
         plan = runner.plan_for(
@@ -338,6 +365,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
             offsets=offsets,
             all_reduce=all_reduce,
             a_fn=a_fn,
+            delta_dtype=delta_dtype,
         )
 
     def run_qkv_lora(self, *args, **kwargs):
