@@ -275,6 +275,9 @@ def launch_canary_write_kernel_torch_reference(
         return
 
     base_idx = int(violation_write_index.detach().to("cpu").item())
+    int32_max = (1 << 31) - 1
+    if base_idx < 0 or base_idx >= int32_max:
+        return
     ring_capacity = int(violation_ring.shape[0])
     new_rows = torch.tensor(violation_rows, dtype=torch.int64, device=work_device)
     write_count_in_ring = max(0, min(len(violation_rows), ring_capacity - base_idx))
@@ -285,7 +288,7 @@ def launch_canary_write_kernel_torch_reference(
         ]
         violation_ring.copy_(ring_host.to(violation_ring.device))
 
-    violation_write_index[0] = violation_write_index[0] + len(violation_rows)
+    violation_write_index[0] = min(int32_max, base_idx + len(violation_rows))
 
 
 def _seal_row(

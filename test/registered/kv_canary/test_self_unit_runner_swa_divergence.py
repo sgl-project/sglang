@@ -288,6 +288,12 @@ class TestCanaryManagerSwaDivergenceWiring(CanaryManagerTestCase):
                     req_to_token_pool=_make_req_to_token_pool_stub(rows),
                 )
                 manager._swa_divergence_report = reporter
+                initial = 2**31 - 1
+                reporter.verify_total_count_device.fill_(initial)
+                self.assertEqual(
+                    reporter.verify_total_count_device.nbytes,
+                    reporter.allocation_bytes(),
+                )
                 with self.assertLogs(
                     swa_div_module.logger.name, level=logging.INFO
                 ) as logs:
@@ -312,8 +318,8 @@ class TestCanaryManagerSwaDivergenceWiring(CanaryManagerTestCase):
                     [
                         SwaDivergenceLog(
                             forward_ct=i,
-                            verify_full=10 * i,
-                            verify_swa=3 * i,
+                            verify_full=initial + 10 * i,
+                            verify_swa=initial + 3 * i,
                             swa_full_idx_divergence=i if has_window else 0,
                             swa_out_of_window_tokens=6 - i if has_window else 0,
                         )

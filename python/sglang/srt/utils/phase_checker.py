@@ -50,6 +50,11 @@ def _phase_check_kernel(
 class SimplePhaseChecker:
     """GPU-side state machine for any int-keyed phase sequence."""
 
+    @staticmethod
+    def allocation_bytes() -> int:
+        """The device bytes a checker holds: its phase and its assert flag."""
+        return 2 * torch.int32.itemsize
+
     def __init__(self, *, initial_phase: int | IntEnum, device: torch.device) -> None:
         self._initial_phase = int(initial_phase)
         self._device = device
