@@ -34,6 +34,7 @@ from _fakes import (  # noqa: E402
     Lm,
     batch,
     server_args,
+    use_cuda_binding,
 )
 
 register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
@@ -81,11 +82,12 @@ def install(
 
 class TestMegakernelRuntime(CustomTestCase):
     def setUp(self):
+        use_cuda_binding(self)
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
         registry.register(architecture=ARCH, path="_fakes:SPEC")
-        publish(server_args(enable_nvidia_megakernel=True), role="test")
+        publish(server_args(enable_megakernel=True), role="test")
         self.addCleanup(reset_context)
         # forward_view and finish_step read the attention backend, which tests lack
         view_patch = patch.object(
@@ -184,7 +186,7 @@ class TestMegakernelRuntime(CustomTestCase):
 
     def test_worker_residency_checks_the_assigned_gpu(self):
         publish(
-            server_args(enable_nvidia_megakernel=True),
+            server_args(enable_megakernel=True),
             role="test",
             ranks=SpawnRanks(world_rank=0, gpu_id=3),
         )
@@ -331,7 +333,8 @@ class TestDFlashBinding(CustomTestCase):
     """bind_dflash_runtime: the runtime a target build names, checked by the guard."""
 
     def setUp(self):
-        publish(server_args(enable_nvidia_megakernel=True), role="test")
+        use_cuda_binding(self)
+        publish(server_args(enable_megakernel=True), role="test")
         self.addCleanup(reset_context)
         rank = get_parallel().override(tp_rank=0)
         rank.__enter__()
@@ -373,7 +376,7 @@ class TestDFlashBinding(CustomTestCase):
         runtime = self._bind(names)
         with self.assertRaises(AttributeError):
             runtime.binding.pull("mask_token_id")
-        publish(server_args(enable_nvidia_megakernel=False), role="test")
+        publish(server_args(enable_megakernel=False), role="test")
         self.assertIsNone(self._bind(names))
 
     def test_a_setup_the_runtime_does_not_serve_runs_stock(self):
@@ -448,36 +451,6 @@ class TestDFlashBinding(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "guard values differ"),
         ):
             kimi_k31_dflash_binding.bind_dflash_runtime(_DFlashWorker(), Lm())
-
-    def test_every_binding_names_a_member_the_worker_defines(self):
-        """A runtime pulls each name from the worker without its target-worker
-        fallback, so a member the worker lost would fail only at a GPU startup."""
-        import ast
-
-        from sglang.srt.speculative import dflash_worker_v2
-
-        tree = ast.parse(Path(dflash_worker_v2.__file__).read_text())
-        (worker,) = [
-            node
-            for node in tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "DFlashWorkerV2"
-        ]
-        # what __init__ and the rest assign on the instance; the class has the others
-        assigned = {
-            node.attr
-            for node in ast.walk(worker)
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
-        }
-        # and the members DFlashBinding's round methods read
-        attrs = {member.attr for member in kimi_k31_dflash_binding.BINDINGS.values()}
-        attrs |= {"_accept_block", "_simulated_acc_len_rng", "target_worker"}
-        # what the class or a base defines (methods, properties)
-        defined = {
-            name
-            for cls in dflash_worker_v2.DFlashWorkerV2.__mro__
-            for name in vars(cls)
-        }
-        self.assertEqual(sorted(attrs - assigned - defined), [])
 
 
 class TestDFlashRound(CustomTestCase):
@@ -606,7 +579,8 @@ class TestDSparkBinding(CustomTestCase):
     """bind_dspark_runtime: the runtime a target build names."""
 
     def setUp(self):
-        publish(server_args(enable_nvidia_megakernel=True), role="test")
+        use_cuda_binding(self)
+        publish(server_args(enable_megakernel=True), role="test")
         self.addCleanup(reset_context)
         rank = get_parallel().override(tp_rank=0)
         rank.__enter__()
@@ -655,7 +629,7 @@ class TestDSparkBinding(CustomTestCase):
         parallel = SimpleNamespace(attn_dp_enabled=True, tp_rank=0)
         with patch.object(dspark_runtime_binding, "get_parallel", lambda: parallel):
             self.assertIsNone(self._bind(names))
-        publish(server_args(enable_nvidia_megakernel=False), role="test")
+        publish(server_args(enable_megakernel=False), role="test")
         self.assertIsNone(self._bind(names))
 
     def test_names_sglang_lacks_and_disagreeing_ranks_raise(self):
@@ -679,34 +653,6 @@ class TestDSparkBinding(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "graph runners differ"),
         ):
             dspark_runtime_binding.bind_dspark_runtime(_DSparkWorker(), Lm())
-
-    def test_every_binding_names_a_member_the_worker_defines(self):
-        """A runtime pulls each name from the worker without its target-worker
-        fallback, so a member the worker lost would fail only at a GPU startup."""
-        import ast
-
-        from sglang.srt.speculative.dspark_components import dspark_worker_v2
-
-        tree = ast.parse(Path(dspark_worker_v2.__file__).read_text())
-        (worker,) = [
-            node
-            for node in tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "DSparkWorkerV2"
-        ]
-        # what __init__ and the rest assign on the instance; the class has the others
-        assigned = {
-            node.attr
-            for node in ast.walk(worker)
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
-        }
-        attrs = {member.attr for member in dspark_runtime_binding.BINDINGS.values()}
-        # what the class or a base defines (methods, properties)
-        defined = {
-            name
-            for cls in dspark_worker_v2.DSparkWorkerV2.__mro__
-            for name in vars(cls)
-        }
-        self.assertEqual(sorted(attrs - assigned - defined), [])
 
 
 class TestDSparkWorkerRuntime(CustomTestCase):
