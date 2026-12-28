@@ -695,11 +695,12 @@ class TestPreProfilingVocabShareAndDeferredInit(CustomTestCase):
             self.assertEqual(len(shared_events), 2)
 
         # MultiLayerEagleDraftWorker._share_target_embed_and_head() is also idempotent.
-        ml_worker = object.__new__(MultiLayerEagleDraftWorker)
+        ml_worker = SimpleNamespace(target_embed_and_head_shared=False)
         ml_calls = []
         ml_worker.init_lm_head = lambda: ml_calls.append(1)
-        ml_worker._share_target_embed_and_head()
-        ml_worker._share_target_embed_and_head()
+        MultiLayerEagleDraftWorker._share_target_embed_and_head(ml_worker)
+        MultiLayerEagleDraftWorker._share_target_embed_and_head(ml_worker)
+        self.assertTrue(ml_worker.target_embed_and_head_shared)
         self.assertEqual(len(ml_calls), 1)
 
     def test_deferred_draft_vocab_allocates_zero_rows_and_respects_guards(self):

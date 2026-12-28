@@ -418,9 +418,7 @@ class AscendAttnBackend(AttentionBackend):
         self.model_dtype = model_runner.model_config.dtype
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
-        modelslim_cache_layout = (
-            model_runner.kv_cache_configurator.modelslim_cache_layout
-        )
+        modelslim_cache_layout = model_runner.modelslim_cache_layout
         self.use_quant_flash_attn = (
             modelslim_cache_layout is not None
             and modelslim_cache_layout.layout == "gqa_mxfp8"
