@@ -1559,6 +1559,15 @@ pub fn split_node_hash_value(
 
 // Node arena storage.
 
+/// Observer of a tree's issued access ticks and Full device evictions.
+pub trait AccessEvents: Send {
+    /// A tick range starting at `first_tick` was issued; ticks restart at 1 when the tree resets.
+    fn issued(&mut self, first_tick: i64);
+    /// A node last accessed at tick `last_access` was evicted from the device (demoted or deleted), freeing `tokens`
+    /// Full device tokens (the driver's reclaimable length); replacements, duplicates and reset are not reported.
+    fn full_device_release(&mut self, last_access: i64, tokens: usize);
+}
+
 /// Owns every `Node`; parent/children/LRU hold `NodeIdx_`s into it, with a freelist
 /// and a single root; child edges are keyed by (namespace, page key).
 pub struct NodeArena<K: ChildKeyType> {
@@ -1575,6 +1584,8 @@ pub struct NodeArena<K: ChildKeyType> {
     root: NodeIdx_,
     /// Monotonic counter stamped into `Node::last_access_counter`.
     access_counter: i64,
+    /// Optional observer of issued ticks and Full device evictions; kept across `reset`.
+    pub(crate) access_events: Option<Box<dyn AccessEvents>>,
     /// The component types this tree runs (every root is locked for each).
     component_types: Vec<ComponentType>,
     /// Atoms per radix page; children are keyed by their key's first page.
@@ -1591,6 +1602,7 @@ impl<K: ChildKeyType> NodeArena<K> {
             next_id: 0,
             root: NodeIdx_(0),
             access_counter: 0,
+            access_events: None,
             component_types,
             page_size,
         };
@@ -1606,6 +1618,20 @@ impl<K: ChildKeyType> NodeArena<K> {
         self.id_map.clear();
         self.access_counter = 0;
         self.root = self.alloc_root();
+    }
+
+    /// Attach `events` to an untouched, unobserved tree, reporting the root's tick 1 to it first.
+    pub(crate) fn set_access_events(&mut self, mut events: Box<dyn AccessEvents>) {
+        assert!(
+            self.access_events.is_none(),
+            "set_access_events: an observer is already attached"
+        );
+        assert_eq!(
+            self.access_counter, 1,
+            "set_access_events: the tree must be untouched"
+        );
+        events.issued(1);
+        self.access_events = Some(events);
     }
 
     /// The live slot for an external handle.
@@ -2067,14 +2093,16 @@ impl<K: ChildKeyType> NodeArena<K> {
             delta > 0,
             "get_and_batch_bump_access_counter: delta {delta} must be positive"
         );
+        if let Some(events) = &mut self.access_events {
+            events.issued(self.access_counter + 1);
+        }
         self.access_counter += delta;
         self.access_counter
     }
 
     /// Bump the access counter and return the new tick (for stamping `last_access_counter`).
     pub fn get_and_bump_access_counter(&mut self) -> i64 {
-        self.access_counter += 1;
-        self.access_counter
+        self.get_and_batch_bump_access_counter(1)
     }
 }
 

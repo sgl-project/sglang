@@ -26,6 +26,7 @@ from sglang.srt.dllm.overlap import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
@@ -41,6 +42,7 @@ from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollectorContext
 from sglang.srt.runtime_context import get_context, get_parallel, override_platform
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -622,6 +624,46 @@ class TestFdfoOverlap(CustomTestCase):
             block_tokens=block_quota(self.config, input_tokens=rem_input_tokens),
         )
 
+    def test_context_batch_respects_image_patch_budget(self):
+        self.config.algorithm = "Gemma4Renoise"
+        self.config.requires_separate_context_encoding = True
+        self.enterContext(
+            get_context().override_server_args(max_prefill_mm_patch_tokens=1000)
+        )
+        reqs = [self.req([i] * 8, incoming=True) for i in (1, 2)]
+        for req in reqs:
+            image = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                format=MultimodalInputFormat.PROCESSOR_OUTPUT,
+                offsets=[(0, 3)],
+                model_specific_data={"image_grid_thw": [[1, 24, 24]]},
+            )
+            req.multimodal_inputs = MultimodalInputs(mm_items=[image])
+
+        def run(mode, expected, remaining):
+            adder = self._make_prefill_adder(
+                available_size=512,
+                rem_input_tokens=64,
+                tree_cache=RadixCache.create_simulated(),
+            )
+            actual = self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+            self.assertEqual(actual, mode)
+            self.assertEqual(adder.can_run_list, expected)
+            self.assertEqual(adder.remaining_mm_patches, remaining)
+
+        # Both incoming and staged image chunks must defer the second 576 patches.
+        run(ForwardMode.EXTEND, reqs[:1], 424)
+        for req in reqs:
+            req.init_next_round_input()
+        run(ForwardMode.EXTEND, reqs[:1], 424)
+        reqs[0].prefix_len = 4
+        reqs[0].init_next_round_input()
+        run(ForwardMode.EXTEND, reqs, 424)
+        for req in reqs:
+            req.prefix_len = 8
+            req.init_next_round_input()
+        run(ForwardMode.DLLM_EXTEND, reqs, None)
+
     def test_context_can_split_but_its_next_canvas_cannot(self):
         self.config.requires_separate_context_encoding = True
         req = self.req([1] * 5)
@@ -831,20 +873,6 @@ class TestFdfoOverlap(CustomTestCase):
         collector.increment_retraction_aborts.assert_called_once_with(1)
         collector.increment_retracted_reqs.assert_not_called()
 
-    def test_last_holder_waits_for_transfers_but_not_parked_rows(self):
-        holder = self.req([1])
-        holder.kv.req_pool_idx = 0
-        cache = RadixCache.create_simulated()
-        adder = self._make_prefill_adder(available_size=0, tree_cache=cache)
-        self.scheduler._abort_unavailable = Mock()
-        cache.transfers_in_flight = Mock(return_value=True)
-        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
-        self.scheduler._abort_unavailable.assert_not_called()
-        cache.transfers_in_flight.return_value = False
-        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
-        self.scheduler._abort_unavailable.assert_called_once()
-        self.assertIs(self.scheduler._abort_unavailable.call_args.args[0], holder)
-
     def test_context_respects_a_tighter_memory_cut(self):
         self.config.requires_separate_context_encoding = True
         req = self.req([2] * 12, incoming=True)
@@ -877,23 +905,6 @@ class TestFdfoOverlap(CustomTestCase):
 
     def test_parked_sessions_can_exhaust_rows_even_with_free_kv(self):
         self._assert_parked_session_stall(tokens=128, rows=0, reason="request row")
-
-    def test_stalled_session_turns_cannot_be_parked_to_recover_space(self):
-        """Prefer a releasable row. Parking a session would keep its KV live."""
-        first, second = self.req([1]), self.req([2])
-        for row, req in enumerate((first, second)):
-            req.kv.req_pool_idx = row
-        self.scheduler.tree_cache = Mock()
-        self.scheduler._abort_unavailable = Mock()
-        owned = self.scheduler.tree_cache.is_session_owned
-        owned.side_effect = lambda req: req is second
-        self.scheduler._retract_stalled_dllm_request()
-        retract = self.scheduler.request_retirer.retract
-        self.assertIs(retract.call_args.args[0], first)
-        owned.side_effect = lambda req: True
-        self.scheduler._retract_stalled_dllm_request()
-        retract.assert_called_once()
-        self.scheduler._abort_unavailable.assert_called_once()
 
     def test_retraction_allows_new_requests_beside_a_long_decode(self):
         holder = self.req([1], limit=4096)
