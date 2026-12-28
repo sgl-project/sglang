@@ -299,6 +299,7 @@ def _smallm_takes_only_the_generic_width(
             hidden_states=meta(1, hidden_size, dtype=cfg.params_dtype),
             w13=meta(1, w13_up_dim, hidden_size // 2, dtype=torch.uint8),
             w2=meta(1, hidden_size, w2_down_dim, dtype=torch.uint8),
+            # The models pass top_k with the fused shared expert's slot included.
             topk_ids=meta(1, cfg.top_k, dtype=torch.int32),
             expert_mask=None,
             doweight_stage1=False,

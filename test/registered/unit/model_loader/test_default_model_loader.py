@@ -650,6 +650,22 @@ class TestModelOptFp8ProcessedShards(CustomTestCase):
                             value.float(), state[name].float(), rtol=0, atol=0
                         )
 
+    def test_aiter_moe_shard_of_another_width_is_rejected(self):
+        # A narrower shard would leave part of the padded weight uninitialized.
+        for saved, launched in ((384, 512), (512, 384)):
+            with self.subTest(saved=saved, launched=launched):
+                model = torch.nn.Module()
+                model.experts = torch.nn.Module()
+                model.experts.intermediate_pad = launched - 320
+                model.experts.w2_weight = torch.nn.Parameter(
+                    torch.zeros(2, 16, launched // 2), requires_grad=False
+                )
+                shard = {"experts.w2_weight": torch.ones(2, 16, saved // 2)}
+                with self.assertRaisesRegex(
+                    ValueError, "Save the sharded checkpoint again"
+                ):
+                    self._load(model, shard)
+
     def test_unrelated_w13_keeps_existing_copy_behavior(self):
         # The same names and shapes on a non-ModelOpt layer must not trigger
         # projection-aware copying or change the existing padding contents.

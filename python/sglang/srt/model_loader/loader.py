@@ -2033,6 +2033,13 @@ class ShardedStateLoader(BaseModelLoader):
         skipped_vision_prefixes = _skipped_vision_weight_prefixes(
             model, model_config, state_dict
         )
+        # These MoE layers store shuffled weights at a width the launch chooses, so
+        # a shard of another shape cannot be copied into them.
+        aiter_moe_prefixes = tuple(
+            f"{name}."
+            for name, module in model.named_modules()
+            if getattr(module, "intermediate_pad", None) is not None
+        )
         for path in filepaths:
             with safe_open(path, framework="pt") as f:
                 for key in f.keys():  # noqa: SIM118
@@ -2041,6 +2048,15 @@ class ShardedStateLoader(BaseModelLoader):
                     ):
                         continue
                     tensor = f.get_tensor(key)
+                    if tensor.shape != state_dict[key].shape and key.startswith(
+                        aiter_moe_prefixes
+                    ):
+                        raise ValueError(
+                            f"'{key}' has shape {tuple(tensor.shape)} in the sharded "
+                            f"checkpoint and {tuple(state_dict[key].shape)} in this "
+                            "launch. Save the sharded checkpoint again for this "
+                            "launch."
+                        )
                     if key in padded_weights and tensor.shape != state_dict[key].shape:
                         original_shape, split_dim, num_parts = padded_weights[key]
                         self._copy_padded_shard(
