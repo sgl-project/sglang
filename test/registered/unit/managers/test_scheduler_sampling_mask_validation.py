@@ -21,6 +21,7 @@ from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMo
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -88,7 +89,6 @@ def _handle_request(
     )
     req.exit_via = req.send_via = req.kv.retraction_backup = None
     if isinstance(req, MagicMock):
-        scheduler.init_req_max_new_tokens = MagicMock()
         req.kv.holds_kv = req.kv.holds_mamba = False
     with (
         get_disagg().override(disaggregation_mode=mode.value),
@@ -124,13 +124,12 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 ),
                 get_context().override_server_args(speculative_eagle_topk=topk),
                 patch("sglang.srt.managers.scheduler.is_cuda", return_value=cuda),
+                patch.object(Scheduler, "init_req_max_new_tokens"),
             ):
-                req = MagicMock(
-                    return_sampling_mask=False,
-                    return_logprob=False,
-                    eviction_request=None,
-                    bidir_prefix_len=-1,
-                    origin_input_ids=[1, 2],
+                req = Req(
+                    rid=f"min-p-{name}",
+                    origin_input_text="",
+                    origin_input_ids=array("q", [1, 2]),
                     sampling_params=SamplingParams(min_p=min_p),
                 )
                 abort, add_to_queue, _ = _handle_request(
@@ -142,18 +141,21 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 abort.assert_not_called()
                 add_to_queue.assert_called_once_with(req)
                 if allowed:
-                    self.assertEqual(req.sampling_params.min_p, min_p)
-                    req.set_finish_with_abort.assert_not_called()
+                    self.assertIsNone(req.to_finish)
                 elif name in ("EAGLE", "EAGLE3", "NEXTN"):
                     resolved = "EAGLE" if name == "NEXTN" else name
-                    req.set_finish_with_abort.assert_called_once_with(
+                    self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                    self.assertEqual(
+                        req.to_finish.message,
                         f"min_p with {resolved} speculative decoding requires CUDA "
-                        "and --speculative-eagle-topk 1. Otherwise, disable min_p."
+                        "and --speculative-eagle-topk 1. Otherwise, disable min_p.",
                     )
                 else:
-                    req.set_finish_with_abort.assert_called_once_with(
+                    self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                    self.assertEqual(
+                        req.to_finish.message,
                         f"min_p is not supported with {name} speculative decoding; "
-                        "disable min_p or speculative decoding."
+                        "disable min_p or speculative decoding.",
                     )
 
     def test_eagle_min_p_does_not_enable_sampling_masks(self):
