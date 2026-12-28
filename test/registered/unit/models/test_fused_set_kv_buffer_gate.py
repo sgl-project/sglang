@@ -63,6 +63,37 @@ class TestRadixAttentionRopeStore(CustomTestCase):
             ):
                 self.assertEqual(self._forward(*args), expected)
 
+    def test_enable_fused_set_kv_buffer_disabled_for_direct_mis_kv(self):
+        pool = SimpleNamespace(
+            dtype=torch.bfloat16,
+            layer_router=SimpleNamespace(sub_pool=lambda _kind: None),
+        )
+        batch = SimpleNamespace(dcp_kv_mask=None)
+        for direct_mis_kv, expected in ((False, True), (True, False)):
+            backend = SimpleNamespace(
+                forward_metadata=SimpleNamespace(direct_mis_kv=direct_mis_kv)
+            )
+            with (
+                self.subTest(direct_mis_kv=direct_mis_kv),
+                patch.object(fused_set_kv_buffer, "_is_cuda", True),
+                patch.object(fused_set_kv_buffer, "_is_hip", False),
+                patch.object(
+                    fused_set_kv_buffer,
+                    "get_parallel",
+                    return_value=SimpleNamespace(dcp_enabled=False),
+                ),
+                patch.object(
+                    fused_set_kv_buffer, "get_attn_backend", return_value=backend
+                ),
+                patch.object(
+                    fused_set_kv_buffer, "get_token_to_kv_pool", return_value=pool
+                ),
+                patch.object(fused_set_kv_buffer, "is_cp_active", return_value=False),
+            ):
+                self.assertEqual(
+                    fused_set_kv_buffer.enable_fused_set_kv_buffer(batch), expected
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

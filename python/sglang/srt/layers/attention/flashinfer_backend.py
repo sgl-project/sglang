@@ -677,14 +677,10 @@ class FlashInferAttnBackend(AttentionBackend):
             text_config = getattr(self._model_config, "hf_config", None)
         if text_config is None:
             return False
-        if getattr(text_config, "num_kv_shared_layers", 0) > 0:
-            return True
-        if getattr(text_config, "loop_config", None) is not None:
-            return True
-        if getattr(text_config, "model_type", None) == "ergo":
-            return True
-        dsa_config = getattr(text_config, "dsa_config", None)
-        return getattr(dsa_config, "kv_sharing_config", None) is not None
+        return (
+            getattr(text_config, "num_kv_shared_layers", 0) > 0
+            or getattr(text_config, "loop_config", None) is not None
+        )
 
     def _supports_direct_mis_kv(self, dtype: torch.dtype) -> bool:
         # Only skip writes when no cache consumer can outlive this forward.
@@ -708,10 +704,7 @@ class FlashInferAttnBackend(AttentionBackend):
             and get_schedule().chunked_prefill_size == -1
             and get_disagg().disaggregation_mode == "null"
             and get_observability().kv_canary.strip().lower() == "none"
-            and (
-                check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
-                or check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
-            )
+            and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
         )
 
     def prefill_cp_unsupported_reason(self) -> Optional[str]:
@@ -1708,7 +1701,7 @@ class FlashInferAttnBackend(AttentionBackend):
 
         # We perform dequant for chunk prefill/cache reuse.
         pool = self.token_to_kv_pool
-        if self.forward_metadata.direct_mis_kv:
+        if getattr(self.forward_metadata, "direct_mis_kv", False):
             # FA2 accepts the packed projection's row strides. Only add the
             # singleton page-size dimension; do not retain K/V across layers.
             assert k is not None and v is not None
