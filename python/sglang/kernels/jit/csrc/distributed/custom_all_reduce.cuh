@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 // Kept out of sgl_kernel/utils.cuh: every JIT build's cache key covers that
@@ -358,6 +359,20 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_pull_kernel(const __grid_constant__ AllR
   barrier.arrive_relaxed();
 }
 
+/// Issues all `N` loads before the first store, so that a thread has `N` loads in flight.
+template <uint32_t N, typename V, typename Impl>
+SGL_DEVICE void reduce_batch(const Impl& impl, uint32_t vid, uint32_t stride) {
+  V vecs[N];
+#pragma unroll
+  for (uint32_t i = 0; i < N; ++i) {
+    impl.load_reduce(vecs[i], vid + i * stride);
+  }
+#pragma unroll
+  for (uint32_t i = 0; i < N; ++i) {
+    impl.store_multi(vecs[i], vid + i * stride);
+  }
+}
+
 template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL>
 ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllReducePullParams<kWorldSize> params) {
   using namespace device;
@@ -376,7 +391,17 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
 
   const auto num_threads = blockDim.x * gridDim.x;
   const auto global_tid = blockIdx.x * blockDim.x + threadIdx.x;
-  for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
+  auto vid = global_tid;
+  if constexpr (std::is_same_v<Impl, MultiCastImpl<vec_t, kWorldSize, /*kUseGraph=*/false>>) {
+    for (; vid + 3 * num_threads < num_vecs; vid += 4 * num_threads) {
+      reduce_batch<4, vec_t>(impl, vid, num_threads);
+    }
+    if (vid + num_threads < num_vecs) {
+      reduce_batch<2, vec_t>(impl, vid, num_threads);
+      vid += 2 * num_threads;
+    }
+  }
+  for (; vid < num_vecs; vid += num_threads) {
     vec_t vec;
     impl.load_reduce(vec, vid);
     impl.store_multi(vec, vid);
