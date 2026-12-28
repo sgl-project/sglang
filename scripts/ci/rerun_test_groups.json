@@ -157,7 +157,8 @@
     "registered/unit/server_args/test_page_major_backend_allowlist.py",
     "registered/unit/server_args/test_unified_prefill_cuda_graph_gate.py",
     "registered/unit/server_args/test_unified_tbo_gate.py",
-    "registered/unit/test_model_overrides.py"
+    "registered/unit/test_model_overrides.py",
+    "registered/unit/test_xpu_attention_backend_default.py"
   ],
   "lora": [
     "registered/basic_perf/test_lora_latency.py",
@@ -270,7 +271,6 @@
     "registered/unit/models/test_inkling_per_expert_sync.py",
     "registered/unit/models/test_interns1pro_fope_loader_layout.py",
     "registered/unit/models/test_mimo_fused_qkv_loader_layout.py",
-    "registered/unit/models/test_nano_nemotron_vl.py",
     "registered/unit/models/test_nemotron_h_shared_add.py",
     "registered/unit/server_args/test_server_args.py"
   ],
@@ -307,7 +307,6 @@
     "registered/unit/managers/test_mm_shm_error_consensus.py",
     "registered/unit/models/test_kimi_k25.py",
     "registered/unit/models/test_llava.py",
-    "registered/unit/models/test_llava_processor_pool.py",
     "registered/unit/models/test_moss_vl_processor.py",
     "registered/unit/models/test_nemotron_parse.py",
     "registered/unit/models/test_nemotron_shortcut_model.py",

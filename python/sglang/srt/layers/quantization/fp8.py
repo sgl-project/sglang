@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
@@ -343,6 +344,44 @@ class Fp8Config(QuantizationConfig):
 
     def get_name(self) -> str:
         return "mxfp8" if self.use_mxfp8 else "fp8"
+
+    def can_fuse_shared_expert(self) -> bool:
+        if not self.ignored_layers:
+            return True
+        prefixes = set()
+        max_id = -1
+        for raw in self.ignored_layers:
+            entry = raw.rstrip(".")
+            if entry.startswith("layers."):
+                entry = f"model.{entry}"
+            if m := re.match(r"^(.*?(?:^|\.)(?:mlp|block_sparse_moe))(?:\.|$)", entry):
+                prefixes.add(m.group(1))
+            if lm := re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", entry):
+                max_id = max(max_id, int(lm.group(1)))
+                base = entry[: lm.end()].rstrip(".")
+                prefixes.update((f"{base}.mlp", f"{base}.block_sparse_moe"))
+        prefixes.update(
+            (
+                f"model.layers.{max_id + 1}.mlp",
+                f"model.layers.{max_id + 1}.block_sparse_moe",
+            )
+        )
+        for prefix in prefixes:
+            routed = is_layer_skipped(
+                f"{prefix}.experts", self.ignored_layers, self.packed_modules_mapping
+            )
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                shared = any(
+                    is_layer_skipped(
+                        f"{prefix}.{name}.{proj}",
+                        self.ignored_layers,
+                        self.packed_modules_mapping,
+                    )
+                    for name in ("shared_experts", "shared_expert")
+                )
+                if routed != shared:
+                    return False
+        return True
 
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
@@ -3608,6 +3647,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     "use_mxfp8": self.use_mxfp8,
                 }
             )
+
+        if get_moe_runner_backend().is_gluon():
+            from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
+
+            prepare_gluon_moe_weights(layer)
 
     def _prepare_flashinfer_trtllm_activation_params(self, layer: Module) -> None:
         """Materialize optional TRT-LLM SwiGLU parameters once per expert."""

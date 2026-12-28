@@ -48,10 +48,19 @@ try:
     )
     from sglang.srt.layers.attention.dsa import dsa_npu_indexer
     from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
-    from sglang.srt.mem_cache import kv_cache_configurator
     from sglang.srt.mem_cache.kv_cache_configurator import (
+        DefaultPoolConfigurator,
         KVCacheConfigurator,
         calculate_mla_kv_cache_dim,
+    )
+    from sglang.srt.mem_cache.kv_cache_configurator import (
+        configurator as kv_cache_configurator,
+    )
+    from sglang.srt.mem_cache.kv_cache_configurator import (
+        pool_sizing as pool_configurator,
+    )
+    from sglang.srt.mem_cache.kv_cache_configurator import (
+        sizing_helpers,
     )
     from sglang.srt.mem_cache.kv_cache_dtype import (
         QUANT_MODE_TOKEN_FP8,
@@ -60,9 +69,7 @@ try:
         resolve_indexer_quant_mode,
     )
     from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
-    from sglang.srt.model_executor import pool_configurator
-    from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
-    from sglang.srt.runtime_context import get_context
+    from sglang.srt.runtime_context import get_context, override_platform
 finally:
     _device_utils.is_npu = _real_is_npu
     _utils.is_npu = _real_utils_is_npu
@@ -119,18 +126,18 @@ class TestMlaKvCacheDim(CustomTestCase):
             dsa_prefill_backend="flashmla_kv", dsa_decode_backend="flashmla_kv"
         )
         for p in (
-            patch.object(kv_cache_configurator, "is_deepseek_dsa", return_value=True),
+            patch.object(sizing_helpers, "is_deepseek_dsa", return_value=True),
             patch.object(
-                kv_cache_configurator,
+                sizing_helpers,
                 "get_disagg",
                 return_value=SimpleNamespace(disaggregation_mode="null"),
             ),
             patch.object(
-                kv_cache_configurator,
+                sizing_helpers,
                 "get_exec",
                 return_value=SimpleNamespace(kernel=kernel),
             ),
-            patch.object(kv_cache_configurator, "_is_hip", False),
+            patch.object(sizing_helpers, "_is_hip", False),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -523,16 +530,24 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         )
         with (
             get_context().override_server_args(page_size=4),
-            patch.object(kv_cache_configurator, "_is_npu", True),
-            patch.object(kv_cache_configurator, "_is_hip", False),
+            patch.object(sizing_helpers, "_is_npu", True),
+            patch.object(sizing_helpers, "_is_hip", False),
             patch.object(
                 kv_cache_configurator, "is_deepseek_dsa", return_value=is_dsa_model
             ),
+            patch.object(sizing_helpers, "is_deepseek_dsa", return_value=is_dsa_model),
             patch.object(
-                kv_cache_configurator, "_should_elide_dsa_index_k", return_value=False
+                sizing_helpers, "should_elide_dsa_index_k", return_value=False
             ),
             patch.object(
                 kv_cache_configurator,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    kernel=kernel, features=SimpleNamespace(enable_memory_saver=False)
+                ),
+            ),
+            patch.object(
+                sizing_helpers,
                 "get_exec",
                 return_value=SimpleNamespace(
                     kernel=kernel, features=SimpleNamespace(enable_memory_saver=False)
@@ -544,7 +559,17 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
                 return_value=disagg,
             ),
             patch.object(
+                sizing_helpers,
+                "get_disagg",
+                return_value=disagg,
+            ),
+            patch.object(
                 kv_cache_configurator,
+                "get_parallel",
+                return_value=parallel,
+            ),
+            patch.object(
+                sizing_helpers,
                 "get_parallel",
                 return_value=parallel,
             ),
@@ -775,6 +800,7 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         self.assertTrue(kwargs["kv_capability"].main_kv_packed)
         self.assertEqual(kwargs["kv_cache_dim"], PACKED_KV_CACHE_DIM)
 
+    @override_platform(is_npu=True)
     def test_a_draft_that_cannot_read_the_record_keeps_its_compute_dtype(self):
         """INT8 is the packed DSA record only: a dense draft, a DSA draft on
         another backend or an unknown draft would cast K/V to INT8 without
@@ -845,7 +871,7 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
         )
         with (
             get_context().override_server_args(enable_hisparse=False),
-            patch.object(pool_configurator, "_is_npu", True),
+            patch.object(sizing_helpers, "_is_npu", True),
             patch.object(
                 pool_configurator, "get_dsa_index_head_dim", return_value=INDEX_HEAD_DIM
             ),

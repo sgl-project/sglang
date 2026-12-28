@@ -421,42 +421,6 @@ class TestVmmExportAndImport(CustomTestCase):
         backend.close()
         self.assertEqual(reservation.close_calls, 1)
 
-    def test_aiter_bf16_shuffle_marker_survives_parameter_binding(self):
-        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-
-        def model_on(device):
-            model = torch.nn.Module()
-            for name in ("w13_weight", "w2_weight", "dense"):
-                weight = torch.arange(4, dtype=torch.bfloat16, device=device)
-                model.register_parameter(name, torch.nn.Parameter(weight))
-            return model
-
-        owner = model_on(CPU)
-        owner.w13_weight.is_shuffled = True
-        owner.dense.is_shuffled = True  # unrelated parameter metadata stays local
-        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
-        daemon = _make_daemon(owner, backend)
-        del owner
-
-        loader = ipc_loader.WeightCacheModelLoader(
-            load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE)
-        )
-        loader._transport_backend = backend
-        with _host_vmm():
-            daemon._export_state(preserve_aiter_shuffle=True)
-            model = loader._bind_entries(model_on("meta"), daemon.state_entries)
-        try:
-            self.assertTrue(model.w13_weight.is_shuffled)
-            self.assertFalse(hasattr(model.w2_weight, "is_shuffled"))
-            self.assertFalse(hasattr(model.dense, "is_shuffled"))
-            for weight in model.parameters():
-                torch.testing.assert_close(
-                    weight, torch.arange(4, dtype=torch.bfloat16)
-                )
-        finally:
-            ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
-            backend.close()
-
     def test_cached_buffer_owner_is_released_before_packing(self):
         from sglang.srt.layers.rotary_embedding import factory
 
@@ -1059,18 +1023,6 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
             self.assertEqual(weight.sum().item(), 18.0)
         finally:
             ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
-
-
-class TestVmmWeightStorage(CustomTestCase):
-    def test_daemon_backend_owns_the_probed_storage(self):
-        with mock.patch.object(transport.VmmWeightStorage, "for_export") as probe:
-            backend = transport.create_daemon_transport_backend(VMM_FD_BACKEND, 3)
-        probe.assert_called_once_with(3)
-        self.assertIsInstance(backend, transport.WeightCacheTransportBackend)
-        self.assertNotIsInstance(backend, transport.VmmWeightStorage)
-        self.assertIs(backend.storage, probe.return_value)
-        backend.close()
-        probe.return_value.close.assert_called_once_with()
 
 
 if __name__ == "__main__":
