@@ -396,8 +396,10 @@ class BeamGroup:
         if self.device_history:
             assert self._device_final_tokens is not None
             assert self._device_final_cum_logprobs is not None
-            token_rows = self._device_final_tokens.tolist()
-            cum_logprobs = self._device_final_cum_logprobs.tolist()
+            # Both regular and forced catalog finals are ranked on device.
+            limit = self.num_return if self.catalog is not None else None
+            token_rows = self._device_final_tokens[:limit].tolist()
+            cum_logprobs = self._device_final_cum_logprobs[:limit].tolist()
             results = [
                 BeamResult(
                     tokens=tokens,

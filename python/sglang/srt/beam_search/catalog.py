@@ -14,8 +14,7 @@
 """Immutable, fixed-depth semantic item catalogs for native GR beam search.
 
 CPU validation and item lookup are separate from device selection. Device storage
-is O(edges), with O(live beams * vocabulary) masking workspace; there is no dense
-node-by-vocabulary table or per-step host trie walk.
+is O(edges). Node offsets index the legal tokens without per-logit searches.
 """
 
 from __future__ import annotations
@@ -152,7 +151,14 @@ class DeviceItemCatalog:
         self.children = torch.tensor(
             [e[1] for e in catalog.edges], dtype=torch.int64, device=device
         )
-        self.vocabulary = torch.arange(catalog.vocab_size, device=device)
+
+        counts = [0] * (len(catalog.edges) + 1)
+        for key, _ in catalog.edges:
+            counts[key // catalog.vocab_size] += 1
+        self.offsets = torch.tensor([0, *counts], device=device).cumsum(0)
+        self.tokens = self.keys.remainder(catalog.vocab_size)
+        self.max_children = max(counts)
+        self._columns = torch.arange(self.max_children, device=device)
 
     def initial_nodes(self):
         return self.keys.new_zeros(1)
@@ -160,9 +166,20 @@ class DeviceItemCatalog:
     def allowed(self, nodes):
         import torch
 
-        queries = nodes[:, None] * self.catalog.vocab_size + self.vocabulary
-        positions = torch.searchsorted(self.keys, queries)
-        return self.keys[positions.clamp_max(self.keys.numel() - 1)] == queries
+        # Out-of-range nodes have no outgoing edges, just like leaves.
+        last = self.offsets.numel() - 2
+        safe = torch.where((nodes >= 0) & (nodes <= last), nodes, last)
+        indices = self.offsets[safe, None] + self._columns
+        end = self.offsets[safe + 1, None]
+        vocab = self.catalog.vocab_size
+        ids = self.tokens[indices.clamp_max(self.tokens.numel() - 1)]
+        # Discard padded entries in an extra column. Retain vocabulary order
+        # for the existing topk tie-breaking and FP32 normalization.
+        mask = torch.zeros(
+            (nodes.numel(), vocab + 1), device=nodes.device, dtype=torch.bool
+        )
+        mask.scatter_(1, ids.masked_fill_(indices >= end, vocab), True)
+        return mask[:, :vocab]
 
     def advance(self, nodes, parents, tokens):
         import torch

@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Beam scoring reductions and request-owned selection snapshots."""
+"""Beam scoring, catalog selection and request-owned selection snapshots."""
 
 import torch
 import triton
@@ -56,6 +56,112 @@ def beam_logsumexp(logits: torch.Tensor) -> torch.Tensor:
     )
     output = terms.sum(dim=-1, keepdim=True)
     return output.log_().add_(maxima)
+
+
+@triton.jit
+def _gather_catalog_logits(
+    logits,
+    nodes,
+    offsets,
+    tokens,
+    packed,
+    row_stride,
+    token_stride,
+    columns: tl.constexpr,
+    block: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    node = tl.load(nodes + row)
+    start = tl.load(offsets + node)
+    count = (tl.load(offsets + node + 1) - start).to(tl.int32)
+    for col in range(0, count, block):
+        i = col + tl.arange(0, block)
+        token = tl.load(tokens + start + i, i < count, 0)
+        x = tl.load(logits + row * row_stride + token * token_stride, i < count, 0.0)
+        tl.store(packed + row * columns + i, x.to(tl.float32), i < count)
+
+
+@triton.jit
+def _catalog_terms_and_tokens(
+    packed,
+    nodes,
+    offsets,
+    tokens,
+    scores,
+    indices,
+    terms,
+    selected,
+    columns: tl.constexpr,
+    vocab: tl.constexpr,
+    width: tl.constexpr,
+    block: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    node = tl.load(nodes + row)
+    start = tl.load(offsets + node)
+    count = (tl.load(offsets + node + 1) - start).to(tl.int32)
+    maximum = tl.load(scores + row * width)
+    # Retain the original vocabulary positions for PyTorch's FP32 reduction.
+    for col in range(0, count, block):
+        i = col + tl.arange(0, block)
+        token = tl.load(tokens + start + i, i < count, 0)
+        x = tl.load(packed + row * columns + i, i < count, 0.0)
+        tl.store(terms + row * vocab + token, libdevice.exp(x - maximum), i < count)
+    for col in range(0, width, block):
+        i = col + tl.arange(0, block)
+        index = tl.load(indices + row * width + i, i < width, 0)
+        # Padding has score -inf and no corresponding catalog edge.
+        token = tl.load(tokens + start + index, (i < width) & (index < count), 0)
+        tl.store(selected + row * width + i, token, i < width)
+
+
+def catalog_topk_logprobs(pieces, nodes, offsets, tokens, max_children, width):
+    """Rank legal children of CUDA beam rows from separate leader and tail logits."""
+    rows = nodes.numel()
+    columns = max(width, max_children)
+    vocab = pieces[0].shape[1]
+    packed = torch.full(
+        (rows, columns), -torch.inf, dtype=torch.float32, device=nodes.device
+    )
+    start = 0
+    for logits in pieces:
+        n = logits.shape[0]
+        if n:
+            _gather_catalog_logits[(n,)](
+                logits,
+                nodes[start:],
+                offsets,
+                tokens,
+                packed[start:],
+                logits.stride(0),
+                logits.stride(1),
+                columns,
+                128,
+                num_warps=2,
+            )
+            start += n
+
+    scores, indices = torch.topk(packed, width, dim=-1)
+    terms = torch.zeros((rows, vocab), dtype=torch.float32, device=nodes.device)
+    selected = torch.empty_like(indices)
+    _catalog_terms_and_tokens[(rows,)](
+        packed,
+        nodes,
+        offsets,
+        tokens,
+        scores,
+        indices,
+        terms,
+        selected,
+        columns,
+        vocab,
+        width,
+        128,
+        num_warps=2,
+        enable_fp_fusion=False,
+    )
+    log_norm = terms.sum(dim=-1, keepdim=True).log_().add_(scores[:, :1])
+    return scores - log_norm, selected
 
 
 @triton.jit

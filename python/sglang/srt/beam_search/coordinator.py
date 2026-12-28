@@ -53,7 +53,11 @@ from sglang.srt.beam_search.fork import (
     neutral_member_sampling_params,
     remap_kv_mapping,
 )
-from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
+from sglang.srt.beam_search.joint_select import (
+    FinalSelect,
+    joint_select,
+    select_final_topk,
+)
 from sglang.srt.beam_search.paged_kv import GRPagedKVState
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
@@ -384,9 +388,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             num_return=user_params.n,
             num_candidates=num_candidates,
             device=self.req_to_token_pool.device,
-            # Catalog results carry per-item metadata through the sequence path.
-            device_history=self.trie_constraint is not None
-            or (gr_paged and catalog is None),
+            device_history=self.trie_constraint is not None or gr_paged,
         )
         if self.trie_constraint is not None:
             group.trie_prefix_codes = torch.empty(
@@ -671,6 +673,17 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 group.catalog_nodes, sel.parent_idx[:k], sel.next_tokens[:k]
             )
         group.advance_frontier(sel, tick)
+        if (
+            group.catalog is not None
+            and group.gr_paged_kv is not None
+            and not preserve_prefill_order
+            and group.next_step_is_final()
+            and group.max_new_tokens == group.catalog.catalog.depth
+            and get_parallel().tp_size == 1
+            and self._try_finish_catalog(group, tick)
+        ):
+            # FutureMap still consumes one token per beam on the current tick.
+            return sel.next_tokens[:k], None
         if self.trie_constraint is not None:
             group.trie_prefix_codes = self.trie_constraint.advance_prefixes(
                 group.trie_prefix_codes,
@@ -679,6 +692,27 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 group.num_generated - 1,
             )
         return sel.next_tokens[:k], sel.parent_idx[:k]
+
+    def _try_finish_catalog(self, group: BeamGroup, tick: int) -> bool:
+        n = min(group.num_return, group.beam_width)
+        catalog = group.catalog
+        nodes = group.catalog_nodes[:n]
+        starts = catalog.offsets[nodes]
+        forced = catalog.offsets[nodes + 1] == starts + 1
+        scores = group.frontier_cum_logprobs[: n + 1]
+        # A sole legal child adds zero log probability. Preserve topk's tie order
+        # by falling back on any tie inside or at the edge of the returned set.
+        if not bool(forced.all() & (scores[:-1] > scores[1:]).all()):
+            return False
+        group.advance_final_frontier(
+            FinalSelect(
+                tokens=catalog.tokens[starts],
+                parent_idx=torch.arange(n, device=nodes.device),
+                cum_logprobs=scores[:n],
+            ),
+            tick,
+        )
+        return True
 
     @staticmethod
     def _capture_normalizers(
@@ -702,6 +736,24 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         normalizers=None,
     ):
         if group.catalog is not None:
+            if (
+                group.gr_paged_kv is not None
+                and group.num_generated
+                and pieces[0].is_cuda
+                and torch.version.hip is None
+            ):
+                from sglang.kernels.ops.sampling.beam_selection import (
+                    catalog_topk_logprobs,
+                )
+
+                return catalog_topk_logprobs(
+                    pieces,
+                    group.catalog_nodes,
+                    group.catalog.offsets,
+                    group.catalog.tokens,
+                    group.catalog.max_children,
+                    group.num_candidates,
+                )
             logits = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
             return group.catalog.topk(
                 logits,
@@ -789,8 +841,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if group.catalog is not None and leader.to_finish is not None:
             self._abort_group(group)
             return
-        if group.device_history:
-            # Device-history groups are fixed-length and never end on stop tokens.
+        # Catalog results need the sequence path to attach per-item metadata.
+        if group.device_history and group.catalog is None:
             group.final_results = group.finalize_packed(
                 ranked=(
                     self.trie_constraint is not None
