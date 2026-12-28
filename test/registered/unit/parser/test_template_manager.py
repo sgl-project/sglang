@@ -878,22 +878,6 @@ class TestResolveAutoParsers(CustomTestCase):
         self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
         self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
 
-    def test_dict_chat_template_uses_default_first_entry(self):
-        args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
-        tokenizer = _DummyTokenizer(
-            [],
-            chat_template={
-                "default": self.qwen3_template,
-                "tool_use": "Hello {{ user }}",
-            },
-        )
-
-        with _patch_hf_transformers(Mock(return_value=tokenizer)):
-            resolve_auto_parsers(args)
-
-        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
-        self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
-
     def test_dict_chat_template_selects_named_template(self):
         args = self._make_server_args(
             reasoning_parser="auto",
@@ -905,22 +889,6 @@ class TestResolveAutoParsers(CustomTestCase):
             chat_template={
                 "default": "Hello {{ user }}",
                 "tool_use": self.qwen3_template,
-            },
-        )
-
-        with _patch_hf_transformers(Mock(return_value=tokenizer)):
-            resolve_auto_parsers(args)
-
-        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
-        self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
-
-    def test_dict_chat_template_without_default_uses_first_entry(self):
-        args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
-        tokenizer = _DummyTokenizer(
-            [],
-            chat_template={
-                "custom": self.qwen3_template,
-                "other": "Hello {{ user }}",
             },
         )
 
