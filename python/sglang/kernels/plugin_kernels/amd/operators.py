@@ -5,18 +5,31 @@ from __future__ import annotations
 
 import logging
 from importlib import import_module
-from typing import TYPE_CHECKING, Callable
+from typing import Any, Callable, Protocol
 
 import msgspec
 
 from sglang.kernels.arch import current_arch
 
-if TYPE_CHECKING:
-    from sgl_amd_mono.common.operators import Prepared
-
 logger = logging.getLogger(__name__)
 
 OPERATOR_API_VERSION = (1, 0)
+
+
+class Prepared(Protocol):
+    """One local operator handle returned by a standalone AMD factory."""
+
+    def blocker(self, *args: Any, **kwargs: Any) -> str | None:
+        """Check call metadata without launching or reading device data."""
+        ...
+
+    def warm_up(self) -> None:
+        """Compile the handle's variants before graph capture."""
+        ...
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the operation. Failures after preparation propagate."""
+        ...
 
 
 class _Operator(msgspec.Struct, frozen=True):
@@ -32,9 +45,23 @@ def register(
     *, name: str, path: str, devices: frozenset[str], api_version: tuple[int, int]
 ) -> None:
     """Register a model-qualified operation and its module:factory at plugin load."""
-    module, _, factory = path.partition(":")
-    if not module or not factory.isidentifier():
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"Expected non-empty operator name, got {name!r}")
+    module, sep, factory = path.partition(":")
+    if (
+        not sep
+        or not all(part.isidentifier() for part in module.split("."))
+        or not factory.isidentifier()
+    ):
         raise ValueError(f"Expected module:factory for {name!r}, got {path!r}")
+    if (
+        isinstance(devices, (str, bytes))
+        or not devices
+        or not all(isinstance(d, str) and d for d in devices)
+    ):
+        raise ValueError(
+            f"Expected non-empty device names for {name!r}, got {devices!r}"
+        )
     if not (
         isinstance(api_version, tuple)
         and len(api_version) == 2
@@ -74,6 +101,12 @@ def _resolve(name: str) -> Callable[..., Prepared | str] | str:
     if not callable(prepare_op):
         raise TypeError(f"{op.path} is not a factory")
     return prepare_op
+
+
+def unavailable(name: str) -> str | None:
+    """Return why ``name`` cannot load on this device, or ``None`` if it can."""
+    factory = _resolve(name)
+    return factory if isinstance(factory, str) else None
 
 
 def prepare(name: str, /, *args, **kwargs) -> Prepared | str:

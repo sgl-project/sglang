@@ -115,11 +115,12 @@ else:
 
 A factory returns a `Prepared` handle or a nonempty reason with the original
 weights untouched. Its `blocker(...)` checks call metadata without device
-work. For shared layouts the runtime must check every required operation
-and agree across ranks before packing in place. On refusal keep the
-original layout and backend, such as AITER. Warm accepted handles before
-graph capture and log the active routes. After packing or a partial write,
-propagate errors. Switching layouts requires reloading the checkpoint.
+work. For shared layouts the runtime must check every required operation with
+`operators.unavailable(...)` and agree across ranks before packing in place. On
+refusal keep the original layout and backend, such as AITER. Warm accepted
+handles before graph capture and log the active routes. After packing or a
+partial write, propagate errors. Switching layouts requires reloading the
+checkpoint.
 
 ## Operators
 
