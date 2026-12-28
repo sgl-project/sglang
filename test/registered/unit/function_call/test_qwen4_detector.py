@@ -313,6 +313,14 @@ OUTPUTS = {
         [("get_forecast", {"city": "上海", "days": 2})],
         None,
     ),
+    "misspelled_closing_line_crlf": (
+        "<tool_call>\r\n<function=get_forecast>\r\n<parameter=city>\r\n上海\r\n"
+        "</parameter1>\r\n<parameter=days>\r\n2\r\n</parameter>\r\n</function>\r\n"
+        "</tool_call>",
+        "",
+        [("get_forecast", {"city": "上海", "days": 2})],
+        None,
+    ),
     # A closed call that is not a list of parameters is dropped, not guessed.
     "blank_function_name": (
         "<tool_call>\n<function= >\n</function>\n</tool_call>",

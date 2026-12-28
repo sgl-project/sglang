@@ -328,7 +328,10 @@ def _parse_parameters(
         """Whether the lines from ``index`` on are outside a parameter."""
         while index < len(lines) and not lines[index].strip():
             index += 1
-        return index == len(lines) or _parameter_key(lines[index]) is not None
+        return (
+            index == len(lines)
+            or _parameter_key(lines[index].removesuffix("\r")) is not None
+        )
 
     values: dict[str, str] = {}
     repaired = False
