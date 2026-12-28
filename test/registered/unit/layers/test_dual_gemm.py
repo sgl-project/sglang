@@ -144,6 +144,38 @@ class TestDualGemm(CustomTestCase):
         if not current_arch().is_sm(10):
             raise unittest.SkipTest("NVIDIA SM10x required")
 
+    def setUp(self):
+        # These small layers fill a fraction of one wave; test_wave_efficiency_gate covers it.
+        self._wave_gate = patch(
+            "sglang.kernels.ops.gemm.quack_swiglu_gemm._MIN_PREFILL_WAVE_EFFICIENCY", 0
+        )
+        self._wave_gate.start()
+        self.addCleanup(self._wave_gate.stop)
+
+    def test_wave_efficiency_gate(self):
+        """Above the token gate, QuACK still yields to the unfused path when its cluster
+        tiles leave more than a quarter of the waves they take idle."""
+        from sglang.kernels.ops.gemm.quack_swiglu_gemm import (
+            _prefill_tiling,
+            quack_swiglu_gemm_prefill_fills_waves,
+        )
+
+        self._wave_gate.stop()
+        self.addCleanup(self._wave_gate.start)
+        tile_m, tile_n, clusters = _prefill_tiling(torch.cuda.current_device())
+        # A full wave of tiles, one tile over a wave, and three rows of that (> 3/4).
+        for tile_cols, tile_rows, fills in (
+            (clusters, 1, True),
+            (clusters + 1, 1, False),
+            (clusters + 1, 3, True),
+        ):
+            with self.subTest(tile_cols=tile_cols, tile_rows=tile_rows):
+                x = torch.empty((tile_rows * tile_m, 8), device="cuda")
+                weight = torch.empty((tile_cols * tile_n, 8), device="cuda")
+                self.assertEqual(
+                    quack_swiglu_gemm_prefill_fills_waves(x, weight), fills
+                )
+
     def test_decode_token_gate(self):
         """The integration must fall back outside the kernel's token contract."""
         mlp, _ = _make_llama_mlp()
@@ -323,6 +355,13 @@ class TestDualGemm(CustomTestCase):
                     self.assertEqual(
                         narrow.dual_gemm.select(x, narrow.gate_up_proj), "prefill"
                     )
+
+    def test_zero_width_gate_up_builds_without_fused_paths(self):
+        """A zero-width gate_up (Kimi Linear with num_shared_experts=0) has no outputs
+        to fuse: construction succeeds and neither fused path is taken."""
+        mlp, _ = _make_llama_mlp(intermediate_size=0)
+        self.assertIsNone(mlp.dual_gemm.quack_prefill_min_tokens)
+        self.assertIsNone(mlp.dual_gemm.mode)
 
     def test_quack_swiglu_prefill_skips_non_extend_modes(self):
         """A batch above the token gate takes QuACK only in a mode the prefill CUDA graph

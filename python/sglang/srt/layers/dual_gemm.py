@@ -150,6 +150,8 @@ class DualGemm:
         return (
             isinstance(gate_up_proj.quant_method, UnquantizedLinearMethod)
             and gate_up_proj.params_dtype == torch.bfloat16
+            # Zero width: e.g. Kimi Linear with num_shared_experts=0.
+            and gate_up_proj.output_size_per_partition > 0
             and (current_arch().is_sm(10) or current_arch().is_sm(9, 0))
             and not get_exec().deterministic.enable_deterministic_inference
             and get_exec().deterministic.rl_on_policy_target is None
@@ -249,10 +251,13 @@ class DualGemm:
             return None
         if may_take_prefill and _is_prefill_forward():
             from sglang.kernels.ops.gemm.quack_swiglu_gemm import (
+                quack_swiglu_gemm_prefill_fills_waves,
                 quack_swiglu_gemm_supported,
             )
 
-            if quack_swiglu_gemm_supported(x, gate_up_proj.weight):
+            if quack_swiglu_gemm_supported(
+                x, gate_up_proj.weight
+            ) and quack_swiglu_gemm_prefill_fills_waves(x, gate_up_proj.weight):
                 return "prefill"
         if self.mode is None:
             return None

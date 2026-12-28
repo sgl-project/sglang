@@ -79,6 +79,34 @@ def quack_swiglu_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return out
 
 
+# B200 / B300 sweep, quack's default SM10x config: batches whose cluster tiles fill
+# less than 3/4 of the waves they take lose 8-40 % to cuBLAS + silu_and_mul.
+_MIN_PREFILL_WAVE_EFFICIENCY = 0.75
+
+
+@cache_once
+def _prefill_tiling(device_index: int) -> tuple[int, int, int]:
+    """(tile_m, tile_n, clusters resident per wave) of the prefill op's config."""
+    from quack.gemm_config import default_config
+
+    config = default_config(torch.device("cuda", device_index))
+    clusters = current_arch().num_sms // (config.cluster_m * config.cluster_n)
+    return config.tile_m, config.tile_n, clusters
+
+
+def quack_swiglu_gemm_prefill_fills_waves(
+    x: torch.Tensor, weight: torch.Tensor
+) -> bool:
+    """Whether the prefill op's tiles keep the GPU busy enough to beat the unfused
+    path. Measured on SM10x only; SM90 is not gated."""
+    if not current_arch().is_sm(10):
+        return True
+    tile_m, tile_n, clusters = _prefill_tiling(x.device.index)
+    tiles = ceil_div(x.shape[0], tile_m) * ceil_div(weight.shape[0], tile_n)
+    waves = ceil_div(tiles, clusters)
+    return tiles >= _MIN_PREFILL_WAVE_EFFICIENCY * waves * clusters
+
+
 def quack_swiglu_gemm_prefill(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """SM100 / SM90 prefill path: quack's default config (no runtime autotuning, so it is
     safe under CUDA-graph capture). It only wins at prefill sizes; DualGemm gates
