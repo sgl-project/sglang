@@ -748,9 +748,8 @@ def _head_expert_ranks_hip_kernel(
 
     local_cnt = tl.histogram(expert, E, mask=in_range)
     e = tl.arange(0, E)
-    cta_base = tl.atomic_add(
-        counts_ptr + h * E + e, local_cnt, mask=local_cnt > 0, sem="relaxed"
-    )
+    # Masking zero bins can leave all counts at zero in both HIP kernels on Triton 3.8.
+    cta_base = tl.atomic_add(counts_ptr + h * E + e, local_cnt, sem="relaxed")
     run_start = tl.cumsum(local_cnt, axis=0) - local_cnt
     delta = cta_base - run_start
 
@@ -804,9 +803,7 @@ def _token_expert_ranks_hip_kernel(
 
     local_cnt = tl.histogram(expert, E, mask=in_range)
     e = tl.arange(0, E)
-    cta_base = tl.atomic_add(
-        counts_ptr + h * E + e, local_cnt, mask=local_cnt > 0, sem="relaxed"
-    )
+    cta_base = tl.atomic_add(counts_ptr + h * E + e, local_cnt, sem="relaxed")
     run_start = tl.cumsum(local_cnt, axis=0) - local_cnt
     delta = cta_base - run_start
 

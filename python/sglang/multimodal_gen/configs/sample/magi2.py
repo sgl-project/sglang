@@ -157,6 +157,10 @@ class Magi2SamplingParams(SamplingParams):
         return expand_request_outputs(req)
 
     @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return super().video_request_extra_fields() | {"refiner_num_inference_steps"}
+
+    @classmethod
     def lower_video_request_kwargs(
         cls,
         request: Any,
