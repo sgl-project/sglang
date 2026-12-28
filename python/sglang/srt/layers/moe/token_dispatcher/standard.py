@@ -117,6 +117,7 @@ def _keeps_global_expert_ids(
         or backend.is_hpc_ops()
         or backend.is_flashinfer_megamoe()
         or backend.is_flashinfer_mxfp4()
+        or backend.is_mlu()
         or (backend.is_ascend() and num_fused_shared_experts == 0)
     )
 

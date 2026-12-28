@@ -671,7 +671,7 @@ class TestNpuMoeEpAndDpAttention(CustomTestCase):
             ),
         ):
             dp_attn_mod._dp_gather_via_all_gather(
-                global_buf, dp0_local.clone(), batch, is_partial=False
+                global_buf, dp0_local.clone(), is_partial=False, forward_batch=batch
             )
         self.assertEqual(len(called_all_reduce_gather), 1)
         torch.testing.assert_close(global_buf[:3], dp0_local)
