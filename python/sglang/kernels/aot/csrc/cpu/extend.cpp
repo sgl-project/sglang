@@ -242,8 +242,12 @@ void extend_attention_kernel_impl(
             /* C     */ v_prime);
       }  // loop with seq_len_prefix
       if (!is_cross_attn && !kv_from_cache) {
-        // stage 2: compute the triangle part (or, when !is_causal, the full square)
-        int num_keys = is_causal ? std::min(seq_len_extend, m + BLOCK_M) : seq_len_extend;
+        // The backend includes the query itself in sliding_window_size.
+        int64_t right_window = is_causal ? 0 : seq_len_extend;
+        if (sliding_window_size > 0) {
+          right_window = std::min(right_window, sliding_window_size - 1);
+        }
+        const int num_keys = std::min<int64_t>(seq_len_extend, m + m_size + right_window);
         for (int n = 0; n < num_keys; n += BLOCK_N) {
           int n_size = std::min(BLOCK_N, num_keys - n);
 
@@ -292,28 +296,11 @@ void extend_attention_kernel_impl(
                 }
               }
             }
-          } else if (is_causal && n + n_size - 1 > m) {
-            // apply causal mask
-            // [Note] condition to apply causal mask.
-            // Mask any block whose last key (n + n_size - 1) is strictly after the first query position (m), i.e. n +
-            // n_size - 1 > m. The original condition was `num_keys - n <= BLOCK_N` (last n-block only). That was
-            // correct when BLOCK_M <= BLOCK_N/2 because earlier n-blocks were guaranteed to contain only past keys.
-            // With BLOCK_M=512, BLOCK_N=768:
-            //   BLOCK_M > BLOCK_N/2, so the first n-block can contain future keys.
-            //   Example: m=512 (mb=1), num_keys=1024, first n-block covers keys [0, 768).
-            //   Query row=0 is at position 512, so keys 513..767 are future and must be
-            //   masked — but `num_keys - 0 = 1024 > BLOCK_N` skips masking entirely,
-            //   producing wrong (non-causal) attention for rows 0..254 of this m-block.
+          } else if (n + n_size - 1 > m + right_window) {
+            // A key tile can be entirely outside the window for only some rows.
             for (int row = 0; row < m_size; ++row) {
-              int last_col = m + row - n;
-              // [Note] mask the entire row if last_col < 0.
-              // Clamp to -1: when n > m + row every key in this block is a future
-              // key, so the entire row should be masked.  Without this clamp,
-              // last_col+1 <= 0 and fill_stub would write before row_ptr.
-              last_col = std::max(last_col, -1);
-              // fill [last_col + 1, n_size) to -inf
-              float* row_ptr = s_i + row * BLOCK_N;
-              fill_stub(row_ptr + last_col + 1, -std::numeric_limits<float>::infinity(), n_size - last_col - 1);
+              const int end = std::clamp<int64_t>(m + row - n + right_window + 1, 0, n_size);
+              fill_stub(s_i + row * BLOCK_N + end, -std::numeric_limits<float>::infinity(), n_size - end);
             }
           }
 
