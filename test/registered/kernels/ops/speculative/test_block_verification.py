@@ -540,11 +540,12 @@ def test_ragged_cutoff_preserves_distribution(block):
 )
 @pytest.mark.parametrize("filtered,max_top_k", [(False, None), (True, None), (True, 4)])
 @pytest.mark.parametrize("greedy_draft", [False, True])
-def test_dspark_seeded_verification(filtered, max_top_k, greedy_draft):
-    """Draft randomness must not change a seeded target prefix or bonus."""
-    from sglang.srt.layers.sampler import multinomial_with_seed
+def test_dspark_seeded_verification(filtered, max_top_k, greedy_draft, monkeypatch):
+    """Preserve seeded target draws without priming a tiny shared reduction."""
+    from sglang.srt.layers import sampler
 
-    batch, width, vocab = 8, 4, 128
+    multinomial_with_seed = sampler.multinomial_with_seed
+    batch, width, vocab = 8, 4, 8192 if max_top_k is not None else 128
     rows = torch.arange(batch, device=DEVICE)
     seeds = rows + 731
     prefix = (rows * 17 + 3).int()
@@ -599,6 +600,13 @@ def test_dspark_seeded_verification(filtered, max_top_k, greedy_draft):
     info.top_ks[greedy_mask] = 1
     cap = torch.where(rows < width, width, 2).int()
     expected = torch.minimum(matched, cap - 1)
+    draw_widths = set()
+
+    def record_draw(logprobs, seed, positions):
+        draw_widths.add(logprobs.shape[-1])
+        return multinomial_with_seed(logprobs, seed, positions)
+
+    monkeypatch.setattr(sampler, "multinomial_with_seed", record_draw)
     for _ in range(2):
         torch.rand(batch * width, device=DEVICE)
         lengths, bonus_tokens, trim = accept_draft_tokens(
@@ -617,6 +625,7 @@ def test_dspark_seeded_verification(filtered, max_top_k, greedy_draft):
         assert torch.equal(lengths, expected)
         assert torch.equal(bonus_tokens, draws[rows, expected])
         assert torch.equal(trim, matched - expected)
+    assert draw_widths == {4096 if max_top_k is not None else vocab}
 
 
 if __name__ == "__main__":

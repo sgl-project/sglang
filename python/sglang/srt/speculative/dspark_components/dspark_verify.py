@@ -1545,7 +1545,9 @@ def _seeded_target_predictions(
             top_k_top_p_min_p_filter_sorted_probs_torch(
                 weights, top_ks[span], top_ps[span], min_ps[span], facts.need_min_p
             )
-            support = weights[:, : facts.max_top_k].to(torch.float64)
+            # A tiny first draw can leave the shared compiled sampler with
+            # a small reduction tile for later full-vocabulary draws.
+            support = weights[:, : max(facts.max_top_k, 4096)].to(torch.float64)
             selected = multinomial_with_seed(
                 support.log_(), seeds[span], positions[span]
             )
