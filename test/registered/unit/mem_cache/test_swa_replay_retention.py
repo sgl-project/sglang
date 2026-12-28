@@ -24,6 +24,7 @@ def retire(
     sharing=True,
     retain_floor=None,
     previous=0,
+    retain_ranges=None,
 ):
     """Retire a request at ``length - 1`` and return its new window cursor."""
     kv = SimpleNamespace(
@@ -47,6 +48,7 @@ def retire(
         token_to_kv_pool_allocator=SimpleNamespace(),
         supports_prefix_sharing=sharing,
         retain_floor=retain_floor,
+        retain_ranges=retain_ranges,
         free_segment=Mock(),
         reprefill_tail_tokens=replay,
     )
@@ -102,6 +104,14 @@ class TestReplayRetention(unittest.TestCase):
             ),
         ):
             self.assertEqual(retire(1279, window=64, page=64, replay=128), 768)
+            ranges = [(192, 256), (576, 640)]
+            self.assertEqual(
+                retire(1279, window=64, page=64, retain_ranges=ranges), 512
+            )
+            self.assertEqual(
+                retire(1279, window=64, page=64, retain_ranges=ranges, retain_floor=300),
+                256,
+            )
 
     def test_window_reprefill_tail_tokens_gated_on_prefix_sharing(self):
         cache = object.__new__(UnifiedRadixCache)

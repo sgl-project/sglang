@@ -695,10 +695,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
 
     @requires_hicache
     @requires_swa
-    def test_buffer_only_unpublished_tree_points_defer_their_backup(self):
-        """SGLANG_SWA_UNPUBLISHED_TREE_POINTS: the unpublished chunk's tree
-        insert queues no L3 write; the publishing insert's backup chain stores
-        the interior points' windows, so a cold engine restores a fork there."""
+    def test_buffer_only_unpublished_windows_wait_for_publication(self):
         page = self.cfg.page_size
         sw_pages = (self.cfg.sliding_window_size + page - 1) // page
         wp = sw_pages * page
@@ -714,16 +711,16 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         prompt = self._make_seq(1, prompt_pages)
         with (
             envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
-            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(True),
-            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
-            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
+            envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(interval),
         ):
             req, _ = self._make_inflight_req(
                 cache, allocator, req_to_token_pool, prompt, allocated=True
             )
             req.extend_end = 5 * wp
             cache.advance_unpublished_req(req)
-            self.assertEqual(req.kv.cache_protected_len, 2 * interval)
+            self.assertEqual(req.kv.cache_protected_len, 0)
+            self.assertTrue(any(req.kv.retained_windows.values()))
+            self.assertEqual(match_prefix(cache, prompt).device_prefix_len, 0)
             self.assertFalse(cache.buffer_pipeline.pending_write_queue)
             self.assertFalse(cache.buffer_pipeline.inflight_backup_pools)
             req.extend_end = len(prompt)
@@ -746,10 +743,12 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
     def _l1_only_points_run(
         self,
         *,
-        l1_only: bool,
         unpublished: bool = False,
-        chunked: bool = False,
+        grid: bool = True,
         yield_pages: int = 0,
+        l3_interval: int | None = None,
+        fork_point: int = 1,
+        chunk_steps: int = 0,
     ):
         """Publish a prompt with grid interior points through tail-only L3
         backups; return (SWA keys stored, cold full-prompt hit, cold fork hit,
@@ -762,26 +761,25 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
             self.skipTest("prompt does not fit the device pool")
         interval = 2 * wp
         storage_dir = self._make_storage_dir()
-        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
-            storage_dir
-        )
-        cache.tree_core.write_through_threshold = 1
         prompt = self._make_seq(1, prompt_pages)
         with (
             envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
-            envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.override(l1_only),
-            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(unpublished),
-            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(unpublished),
-            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(0 if chunked else interval),
+            envs.SGLANG_SWA_L3_CHECKPOINT_INTERVAL.override(l3_interval),
+            envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(interval if grid else 0),
         ):
+            cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
+                storage_dir
+            )
+            cache.tree_core.write_through_threshold = 1
             req, _ = self._make_inflight_req(
                 cache, allocator, req_to_token_pool, prompt, allocated=True
             )
             if unpublished:
                 req.extend_end = 5 * wp
                 cache.advance_unpublished_req(req)
-            if chunked:
-                for chunk_end in range(interval, len(prompt), interval):
+            if chunk_steps:
+                stride = chunk_steps * interval
+                for chunk_end in range(stride, len(prompt), stride):
                     req.extend_end = chunk_end
                     checkpoint_kv_cache(req, cache)
             if yield_pages:
@@ -811,27 +809,25 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
                 return match_prefix(cold, seq).device_prefix_len
 
             full = cold_hit(prompt)
-            fork_at = interval + yield_pages * page
-            fork = cold_hit(prompt[: fork_at + wp // 2] + self._make_seq(90_000, 1))
+            fork_at = fork_point * interval + yield_pages * page
+            forked = prompt[: fork_at + wp // 2] + self._make_seq(90_000, 1)
+            self.assertGreaterEqual(
+                match_prefix(cache, forked).device_prefix_len, fork_at
+            )
+            fork = cold_hit(forked)
         return stored, full, fork, interval, len(prompt)
 
     @requires_hicache
     def test_buffer_only_l1_only_interior_points_write_no_swa_window(self):
-        """SGLANG_SWA_INTERIOR_POINTS_L1_ONLY: the interior points' nodes back
-        up Full KV but no SWA window, so a cold engine still restores the
-        prompt end but not a fork at an interior point; without the flag the
-        points' windows are stored and the fork restores from L3."""
         if not self.cfg.has_swa:
             self.skipTest("needs a sliding window")
-        for unpublished, chunked in ((False, False), (True, False), (False, True)):
-            with self.subTest(unpublished=unpublished, chunked=chunked):
+        for unpublished in (False, True):
+            with self.subTest(unpublished=unpublished):
                 base_stored, base_full, base_fork, interval, n = (
-                    self._l1_only_points_run(
-                        l1_only=False, unpublished=unpublished, chunked=chunked
-                    )
+                    self._l1_only_points_run(unpublished=unpublished)
                 )
                 l1_stored, l1_full, l1_fork, _, _ = self._l1_only_points_run(
-                    l1_only=True, unpublished=unpublished, chunked=chunked
+                    l3_interval=0, unpublished=unpublished
                 )
                 self.assertLess(l1_stored, base_stored)
                 self.assertEqual(l1_full, base_full)
@@ -841,7 +837,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         sw_pages = (self.cfg.sliding_window_size + page - 1) // page
         yield_pages = max(1, sw_pages // 2)
         _, kept_full, kept_fork, interval, _ = self._l1_only_points_run(
-            l1_only=True, yield_pages=yield_pages
+            yield_pages=yield_pages, l3_interval=4 * sw_pages * page
         )
         self.assertEqual(kept_full, base_full)
         self.assertGreaterEqual(kept_fork, interval + yield_pages * page)
@@ -869,21 +865,17 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         for prior_backed_up in (False, True):
             with self.subTest(prior_backed_up=prior_backed_up):
                 storage_dir = self._make_storage_dir()
-                cache, allocator, req_to_token_pool = (
-                    self._build_buffer_hicache_fixture(storage_dir)
-                )
-                cache.tree_core.write_through_threshold = 1
                 with (
                     envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
-                    envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.override(True),
-                    envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(
-                        not prior_backed_up
-                    ),
-                    envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(not prior_backed_up),
-                    envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(
+                    envs.SGLANG_SWA_L3_CHECKPOINT_INTERVAL.override(2 * interval),
+                    envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(
                         0 if prior_backed_up else interval
                     ),
                 ):
+                    cache, allocator, req_to_token_pool = (
+                        self._build_buffer_hicache_fixture(storage_dir)
+                    )
+                    cache.tree_core.write_through_threshold = 1
                     req, _ = self._make_inflight_req(
                         cache, allocator, req_to_token_pool, prompt, allocated=True
                     )
@@ -893,7 +885,6 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
                         checkpoint_kv_cache(req, cache)
                         self._drain_buffer_writes(cache)
                     else:
-                        # Unpublished prefill inserted P as L1-only and deferred backup.
                         req.extend_end = interval + page
                         cache.advance_unpublished_req(req)
                     # Yield < 1 sliding window past P under keeping_checkpoint_window().
@@ -940,15 +931,15 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         yield_end = point + page // 2
         prompt = self._make_seq(1, prompt_pages)
         storage_dir = self._make_storage_dir()
-        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
-            storage_dir
-        )
-        cache.tree_core.write_through_threshold = 1
         with (
             envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
-            envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.override(True),
-            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
+            envs.SGLANG_SWA_L3_CHECKPOINT_INTERVAL.override(0),
+            envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(interval),
         ):
+            cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
+                storage_dir
+            )
+            cache.tree_core.write_through_threshold = 1
             # Request A publishes the full prompt, marking interior points L1-only.
             req_a, _ = self._make_inflight_req(
                 cache, allocator, req_to_token_pool, prompt, allocated=True
@@ -982,7 +973,32 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
 
     @requires_hicache
     @requires_swa
-    def test_buffer_only_unpublished_tree_points_unaligned_prompt_reaches_l3(self):
+    def test_buffer_only_swa_l3_checkpoint_interval(self):
+        chunks = dict(grid=False, chunk_steps=1)
+        base, full, fork, step, _ = self._l1_only_points_run(**chunks)
+        self.assertGreaterEqual(fork, step)
+        self.assertEqual(
+            self._l1_only_points_run(l3_interval=0, **chunks)[:3],
+            (base, full, fork),
+        )
+        for options in (chunks, dict(chunk_steps=2), dict(unpublished=True)):
+            with self.subTest(**options):
+                stored, restored, hit, _, _ = self._l1_only_points_run(
+                    **options, l3_interval=2 * step, fork_point=3
+                )
+                self.assertLess(stored, base)
+                self.assertEqual(restored, full)
+                self.assertGreaterEqual(hit, 2 * step)
+                self.assertLess(hit, 3 * step)
+        for invalid in (-1, step + self.cfg.page_size):
+            with self.assertRaisesRegex(
+                ValueError, "SGLANG_SWA_L3_CHECKPOINT_INTERVAL"
+            ):
+                self._l1_only_points_run(l3_interval=invalid)
+
+    @requires_hicache
+    @requires_swa
+    def test_buffer_only_unpublished_windows_unaligned_prompt_reaches_l3(self):
         page = self.cfg.page_size
         if page == 1:
             self.skipTest("needs a partial last page")
@@ -1000,9 +1016,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         prompt = self._make_seq(1, aligned // page) + [90_001]
         with (
             envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
-            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(True),
-            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
-            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
+            envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(interval),
         ):
             req, _ = self._make_inflight_req(
                 cache, allocator, req_to_token_pool, prompt, allocated=True

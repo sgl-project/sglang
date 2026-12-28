@@ -350,15 +350,11 @@ class UnifiedRadixCache(BasePrefixCache):
         # While a checkpoint inserts a pending SWA branch below interior resume
         # points, the lowest such point: the branch cleanup keeps its window.
         self._swa_branch_frontier: Optional[int] = None
-        # Inside `_deferring_backups`: BackupKV actions are dropped (an unpublished
-        # request's tree insert keeps the L3 backup off its bootstrap path).
-        self._defer_backups = False
-        self._deferred_publish_end: Optional[int] = None
         self._checkpoint_keeps_window = False
         self._keep_window_end: Optional[int] = None
         # Inside `_l1_only_insert`: the radix-key length the insert ends at; the
         # BackupKV node ending there is recorded in `_l1_only_nodes`, whose
-        # backups write no SWA window (SGLANG_SWA_INTERIOR_POINTS_L1_ONLY).
+        # backups write no SWA window.
         self._l1_only_end: Optional[int] = None
         self._l1_only_nodes: OrderedDict = OrderedDict()
         self.extra_metric_labels = None
@@ -432,6 +428,9 @@ class UnifiedRadixCache(BasePrefixCache):
             params=tree_params,
             components=self.components,
         )
+        self._swa_l3_interval = envs.SGLANG_SWA_L3_CHECKPOINT_INTERVAL.get()
+        if self.is_swa_enabled:
+            self._validate_swa_checkpoint_intervals()
         # Components execute boundary actions through the tree core.
         for component in self.components.values():
             component.tree_core = self.tree_core
@@ -1926,7 +1925,12 @@ class UnifiedRadixCache(BasePrefixCache):
     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
         if self.session.try_checkpoint(req, up_to=up_to, **kwargs):
             return
-        positions = self._interior_resume_points(req, up_to=up_to)
+        boundary_tokens = int(self.tree_core.is_eagle)
+        effective_up_to = (
+            min(up_to, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else up_to
+        )
+        key_len = max(0, effective_up_to - boundary_tokens)
+        positions = self._interior_resume_points(req, up_to=key_len)
         above_branch: list[int] = []
         if positions:
             branch = req.swa_branching_seqlen
@@ -1934,40 +1938,33 @@ class UnifiedRadixCache(BasePrefixCache):
                 # A pending SWA branch truncates any insert that reaches it: insert
                 # it on its own, so the first point above it keeps its own window,
                 # and keep the branch cleanup off the windows of the points above.
-                branch_end = branch + int(self.tree_core.is_eagle)
-                if req.kv.cache_protected_len < branch_end < up_to:
-                    above_branch = [p for p in positions if p > branch_end]
+                if req.kv.cache_protected_len < branch < key_len:
+                    above_branch = [p for p in positions if p > branch]
                     if above_branch:
-                        positions = sorted(set(positions) | {branch_end})
-        deferred_end = self._deferred_publish_end if self._defer_backups else None
-        l1_only = envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.get() and bool(
-            self.window_slots()
-        )
+                        positions = sorted(set(positions) | {branch})
+        interval = self._swa_l3_interval
         window = (
             max(
                 self.components[slot].sliding_window_size
                 for slot in self.window_slots()
             )
-            if l1_only
+            if interval is not None and self.window_slots()
             else 0
         )
-        effective_up_to = (
-            min(up_to, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else up_to
-        )
-        aligned_end = (
-            max(0, effective_up_to - int(self.tree_core.is_eagle))
-            // self.page_size
-            * self.page_size
-        )
-        if deferred_end is not None:
-            end = deferred_end
-        elif self._checkpoint_keeps_window:
-            end = aligned_end
-        else:
-            end = max(
-                aligned_end,
-                len(req.origin_input_ids) // self.page_size * self.page_size,
-            )
+        aligned_end = key_len // self.page_size * self.page_size
+        end = aligned_end
+        if interval and not self._checkpoint_keeps_window:
+            prompt_end = len(req.origin_input_ids) - boundary_tokens
+            end = max(aligned_end, prompt_end // self.page_size * self.page_size)
+
+        def l1_only(position: int) -> bool:
+            if not window or end - position < window:
+                return False
+            if not interval:
+                return True
+            distance_to_next_checkpoint = (-position) % interval
+            return distance_to_next_checkpoint >= window
+
         with self._keeping_window_end(
             aligned_end if self._checkpoint_keeps_window else None
         ):
@@ -1990,10 +1987,10 @@ class UnifiedRadixCache(BasePrefixCache):
                     prev_protected = req.kv.cache_protected_len
                     self._checkpoint_into_tree(
                         req,
-                        up_to=position,
+                        up_to=position + boundary_tokens,
                         interior=True,
                         window_starts={ct: ws for ct, (_, _, ws) in covers.items()},
-                        l1_only=l1_only and end - position >= window,
+                        l1_only=l1_only(position),
                     )
                     if req.kv.cache_protected_len > prev_protected:
                         self._consume_retained_covers(
@@ -2003,7 +2000,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.metrics_collector.increment_swa_interior_resume_points(
                     len(positions)
                 )
-            if l1_only and end - up_to >= window:
+            if l1_only(aligned_end):
                 kwargs["l1_only"] = True
             self._free_retained_windows(req.kv, below=aligned_end)
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
@@ -2089,16 +2086,6 @@ class UnifiedRadixCache(BasePrefixCache):
             self._checkpoint_keeps_window = saved
 
     @contextmanager
-    def _deferring_backups(self, publish_end: int):
-        """Within this block tree inserts queue no L3 backup."""
-        saved = self._defer_backups, self._deferred_publish_end
-        self._defer_backups, self._deferred_publish_end = True, publish_end
-        try:
-            yield
-        finally:
-            self._defer_backups, self._deferred_publish_end = saved
-
-    @contextmanager
     def _branch_frontier(self, point: Optional[int]):
         """Within this block the SWA branch cleanup does not retire the window
         behind ``point`` (`swa_branch_free_frontier`); nests by minimum."""
@@ -2118,7 +2105,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return forward_key_len
         return min(forward_key_len, self._swa_branch_frontier)
 
-    # ---- Retained windows (SGLANG_SWA_RETAIN_WINDOWS_ONLY) ----
+    # ---- Retained windows ----
 
     def _window_start(self, position: int, window: int) -> int:
         return max(0, position - window) // self.page_size * self.page_size
@@ -2155,8 +2142,6 @@ class UnifiedRadixCache(BasePrefixCache):
     def _window_retained(self, req: Req, position: int) -> bool:
         """Every window behind ``position`` is still the request's: retained
         below its cursor (and live above it)."""
-        if not envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.get():
-            return False
         return len(self._retained_covers(req, position)) == len(self.window_slots())
 
     def _consume_retained_covers(
@@ -2206,6 +2191,21 @@ class UnifiedRadixCache(BasePrefixCache):
                 if cut < end:
                     kv.add_retained_window(pool, cut, end)
 
+    def _validate_swa_checkpoint_intervals(self) -> None:
+        l1 = envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.get()
+        l3 = self._swa_l3_interval
+        if l1 < 0 or l1 % self.page_size:
+            raise ValueError(
+                f"SGLANG_SWA_L1_CHECKPOINT_INTERVAL={l1} must be 0 or a positive "
+                f"multiple of page_size={self.page_size}"
+            )
+        stride = l1 or self.page_size
+        if l3 is not None and (l3 < 0 or l3 % stride):
+            raise ValueError(
+                f"SGLANG_SWA_L3_CHECKPOINT_INTERVAL={l3} must be 0 or a positive "
+                f"multiple of {stride} (L1 interval or page size)"
+            )
+
     def _interior_resume_points(self, req: Req, *, up_to: int) -> list[int]:
         """Positions in ``(cache_protected_len, up_to)`` where a checkpoint keeps
         one sliding window of SWA KV, so a later prompt that diverges inside
@@ -2218,14 +2218,14 @@ class UnifiedRadixCache(BasePrefixCache):
         the points only split the span into grid-sized nodes, so SWA eviction
         tombstones one segment at a time and the other points stay usable.
 
-        A position qualifies when it is on the ``SGLANG_SWA_RESUME_POINT_INTERVAL``
+        A position qualifies when it is on the ``SGLANG_SWA_L1_CHECKPOINT_INTERVAL``
         grid, inside the prompt, and the request still holds live SWA rows for
         the whole window behind it in every window sub-pool. The rows are
         checked against the request's eviction cursor, so a finished request
         whose decode already retired its prompt windows yields none, while a PD
         prefill worker's final chunk (no decode ran) yields them all.
         """
-        interval = envs.SGLANG_SWA_RESUME_POINT_INTERVAL.get()
+        interval = envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.get()
         if (
             interval <= 0
             or self.disable
@@ -2235,13 +2235,9 @@ class UnifiedRadixCache(BasePrefixCache):
             or req.skip_radix_cache_insert
         ):
             return []
-        assert interval % self.page_size == 0, (
-            f"SGLANG_SWA_RESUME_POINT_INTERVAL={interval} must be a multiple of "
-            f"page_size={self.page_size}"
-        )
         # Interior checkpoints are unfinished inserts; past the prompt a finished
         # request's re-checkpoint of a cut-off SWA branch would run as a final one.
-        end = min(up_to, len(req.origin_input_ids))
+        end = min(up_to, len(req.origin_input_ids) - int(self.tree_core.is_eagle))
         start = req.kv.cache_protected_len
         floor = start
         for slot in self.window_slots():
@@ -2251,7 +2247,7 @@ class UnifiedRadixCache(BasePrefixCache):
             floor = max(floor, evicted + comp.sliding_window_size)
         first = (floor + interval - 1) // interval * interval
         live = [p for p in range(max(first, interval), end, interval) if p > start]
-        if not envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.get():
+        if not req.kv.retained_windows:
             return live
         held = [
             p
@@ -2632,29 +2628,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 # retirement below; the branch cleanup must not free them.
                 above = [
                     p
-                    for p in self._interior_resume_points(req, up_to=len(token_ids))
-                    if p > branch_end
+                    for p in self._interior_resume_points(
+                        req, up_to=len(token_ids) - int(self.tree_core.is_eagle)
+                    )
+                    if p > branching_seqlen
                 ]
                 with self._branch_frontier(min(above) if above else None):
                     self.checkpoint(req, up_to=branch_end)
-        if (
-            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.get()
-            and not req.skip_radix_cache_insert
-        ):
-            # The chunk's interior points go into the device tree now, up to the
-            # highest one: the tree owns their windows (evictable, shared with
-            # concurrent requests) instead of the request holding them until it
-            # publishes. Their L3 backup is deferred to keep it off the decode
-            # bootstrap path; the publishing insert's backup chain covers them.
-            publish_end = len(req.origin_input_ids) // self.page_size * self.page_size
-            points = [
-                p
-                for p in self._interior_resume_points(req, up_to=len(token_ids))
-                if p < publish_end
-            ]
-            if points:
-                with self._deferring_backups(publish_end):
-                    self.checkpoint(req, up_to=points[-1])
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
             priority=req.priority or 0,
@@ -2677,23 +2657,11 @@ class UnifiedRadixCache(BasePrefixCache):
             is_bigram=self.tree_core.is_eagle,
         )
         if envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
-            # Unpublished chunks keep the SWA rows from the highest interior
-            # resume point on, so the checkpoint that publishes them (after
-            # bootstrap, or at release) still finds its window live.
-            if envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.get():
-                # Keep only the window behind each interior point: points x
-                # window rows, however long the unpublished span.
-                ranges = self._unpublished_retain_ranges(req, len(radix_key))
-                for comp in self._components_tuple:
-                    comp.free_out_of_window_slots(
-                        req, len(radix_key) - 1, insert_params, retain_ranges=ranges
-                    )
-            else:
-                retain_from = self._unpublished_resume_floor(req, len(radix_key))
-                for comp in self._components_tuple:
-                    comp.free_out_of_window_slots(
-                        req, len(radix_key) - 1, insert_params, retain_from=retain_from
-                    )
+            ranges = self._unpublished_retain_ranges(req, len(radix_key))
+            for comp in self._components_tuple:
+                comp.free_out_of_window_slots(
+                    req, len(radix_key) - 1, insert_params, retain_ranges=ranges
+                )
 
         for comp in self._components_tuple:
             comp.cleanup_after_caching_req(
@@ -2702,15 +2670,13 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _unpublished_retain_ranges(self, req: Req, up_to: int) -> list[tuple[int, int]]:
         """The windows behind the interior points of ``(cache_protected_len,
-        up_to)``, merged where they overlap, for an unpublished request to keep
-        (SGLANG_SWA_RETAIN_WINDOWS_ONLY)."""
-        window_slots = self.window_slots()
-        if not window_slots:
-            return []
+        up_to)``, merged where they overlap, for an unpublished request to keep."""
         points = self._interior_resume_points(req, up_to=up_to)
         if not points:
             return []
-        window = max(self.components[slot].sliding_window_size for slot in window_slots)
+        window = max(
+            self.components[slot].sliding_window_size for slot in self.window_slots()
+        )
         merged: list[tuple[int, int]] = []
         for p in points:
             ws = self._window_start(p, window)
@@ -2719,29 +2685,6 @@ class UnifiedRadixCache(BasePrefixCache):
             else:
                 merged.append((ws, p))
         return merged
-
-    def _unpublished_resume_floor(self, req: Req, up_to: int) -> Optional[int]:
-        """The lowest row an unpublished request keeps so its highest interior
-        resume point in ``(cache_protected_len, up_to)`` stays publishable: the
-        start of the window behind it. ``None`` without points.
-
-        An optimistic prefill does not checkpoint while its decode bootstrap is
-        pending (`advance_unpublished_req`), so the write-through L3 backup stays
-        off the bootstrap path. Its chunks therefore leave no resume point
-        unless their windows survive until the request publishes. Window rows
-        retire as one watermark, so keeping a point keeps every row above it:
-        only the highest point is kept, which bounds the extra rows to one
-        interval plus one window. Keeping the lowest point held the whole
-        unpublished span and could fill the window pool with a request that
-        cannot run.
-        """
-        points = self._interior_resume_points(req, up_to=up_to)
-        if not points:
-            return None
-        window = max(
-            self.components[slot].sliding_window_size for slot in self.window_slots()
-        )
-        return points[-1] - window
 
     # ---- Internal Helpers ----
 
@@ -2804,10 +2747,6 @@ class UnifiedRadixCache(BasePrefixCache):
         elif isinstance(action, BackupKV):
             if self._l1_only_end is not None and action.node_ids:
                 self._mark_l1_only(action.node_ids)
-            if self._defer_backups:
-                # Unpublished insert: the publishing insert's backup chain runs
-                # to the root over these never-backed-up nodes.
-                return
             if (
                 self._keep_window_end is not None
                 and self._l1_only_end is None

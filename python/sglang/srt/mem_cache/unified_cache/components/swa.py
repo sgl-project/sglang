@@ -998,12 +998,9 @@ class SWAComponent(TreeComponent):
         req: Req,
         pre_len: int,
         *,
-        retain_from: Optional[int] = None,
         retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         floor = self.cache.swa_retain_floor(req, window=self.sliding_window_size)
-        if retain_from is not None:
-            floor = retain_from if floor is None else min(floor, retain_from)
         self.cache.kv_storage().advance(
             req,
             pre_len,
@@ -1021,11 +1018,10 @@ class SWAComponent(TreeComponent):
         pre_len: int,
         insert_params: InsertParams,
         *,
-        retain_from: Optional[int] = None,
         retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         self._free_out_of_window_slots(
-            req, pre_len, retain_from=retain_from, retain_ranges=retain_ranges
+            req, pre_len, retain_ranges=retain_ranges
         )
         insert_params.set_evicted_seqlen(
             self.component_type, req.kv.get_evicted_seqlen(self.window_sub_pool)
