@@ -5,6 +5,7 @@ processor only handles the special-token contract and content interleaving.
 """
 
 import asyncio
+import logging
 import re
 from dataclasses import dataclass
 from typing import List, Literal, Union
@@ -12,12 +13,9 @@ from typing import List, Literal, Union
 import numpy as np
 import torch
 
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.mimo_v2_asr import MiMoV2ASRForCausalLM
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
@@ -26,7 +24,8 @@ from sglang.srt.multimodal.processors.mimo_audio import (
     AudioInput,
     MiMoAudioPipeline,
 )
-from sglang.utils import logger
+
+logger = logging.getLogger(__name__)
 
 TextInput = str | list[int]
 
@@ -114,75 +113,49 @@ class MiMoV2ASRProcessor(BaseMultimodalProcessor):
         rope_deltas = torch.zeros((1, 1), dtype=torch.int32)
         return ids, audio_inputs, position_ids, rope_deltas
 
-    def process_mm_data(
-        self, input_text, images=None, videos=None, audios=None, **kwargs
-    ) -> dict:
-        if audios and not self.AUDIO_REGEX.search(input_text or ""):
-            input_text = f"{self.mm_tokens.audio_token}{input_text or ''}"
+    def _split_token_ids_on_audio(self, input_ids: List[int]) -> List[List[int] | None]:
+        """Split token IDs around ``<|sosp|> <|empty|>+ <|eosp|>`` spans.
 
-        processed_audios: List[Union[tuple, torch.Tensor]] = []
-        if audios:
-            for audio in audios:
-                if isinstance(audio, np.ndarray):
-                    audio_tensor = torch.from_numpy(audio).float()
-                elif isinstance(audio, torch.Tensor):
-                    audio_tensor = audio.float()
-                else:
-                    processed_audios.append(audio)
-                    continue
-                if audio_tensor.ndim == 1:
-                    processed_audios.append(
-                        (audio_tensor.cpu().contiguous(), self.audio_sampling_rate)
-                    )
-                else:
-                    processed_audios.append(audio_tensor.cpu().contiguous())
-
-        contents: List[_Content] = []
-        if input_text and processed_audios:
-            multimodal_tokens_pattern = self.mm_tokens.get_combined_regex()
-            text_parts = re.split(multimodal_tokens_pattern, input_text)
-            audio_iter = iter(processed_audios)
-
-            for text_part in text_parts:
-                if multimodal_tokens_pattern.match(text_part):
-                    modality = self.mm_tokens.get_modality_of_token(text_part)
-                    if modality == Modality.AUDIO:
-                        try:
-                            audio = next(audio_iter)
-                            contents.append(
-                                _Content(type="audio", content=AudioInput(audio=audio))
-                            )
-                        except StopIteration:
-                            pass
-                else:
-                    if text_part:
-                        contents.append(_Content(type="text", content=text_part))
-        else:
-            contents.extend(
-                _Content(type="audio", content=AudioInput(audio=audio))
-                for audio in processed_audios
-            )
-
-        if not contents:
-            ids = self.tokenizer(
-                input_text or "",
-                return_tensors="pt",
-                add_special_tokens=True,
-            ).input_ids
-            return {"input_ids": ids}
-
-        input_ids, audio_inputs, position_ids, rope_deltas = self._process_contents(
-            contents
+        Text stays as the caller's original IDs; each audio span becomes ``None``.
+        """
+        start, pad, end = (
+            self.audio_start_token_id,
+            self.audio_token_id,
+            self.audio_end_token_id,
         )
+        parts: List[List[int] | None] = []
+        text: List[int] = []
+        i, n = 0, len(input_ids)
+        while i < n:
+            if input_ids[i] == start:
+                j = i + 1
+                while j < n and input_ids[j] == pad:
+                    j += 1
+                if j > i + 1 and j < n and input_ids[j] == end:
+                    parts.append(text)
+                    parts.append(None)
+                    text = []
+                    i = j + 1
+                    continue
+            text.append(input_ids[i])
+            i += 1
+        parts.append(text)
+        return parts
 
-        ret: dict = {
-            "input_ids": input_ids,
-            "mrope_positions": position_ids,
-            "mrope_position_delta": rope_deltas,
-        }
-        if audio_inputs:
-            ret["audio_features"] = audio_inputs
-        return ret
+    @staticmethod
+    def _audio_content(loaded_audio, raw_audio_item) -> _Content:
+        if isinstance(loaded_audio, np.ndarray):
+            audio_source = loaded_audio
+        elif isinstance(raw_audio_item, dict):
+            audio_source = raw_audio_item.get("url", loaded_audio)
+        elif isinstance(raw_audio_item, (str, bytes, torch.Tensor)):
+            audio_source = raw_audio_item
+        else:
+            raise ValueError(
+                f"unsupported audio item: loaded={type(loaded_audio).__name__}, "
+                f"raw={type(raw_audio_item).__name__}"
+            )
+        return _Content(type="audio", content=AudioInput(audio=audio_source))
 
     async def process_mm_data_async(
         self,
@@ -197,55 +170,59 @@ class MiMoV2ASRProcessor(BaseMultimodalProcessor):
             audio_data = getattr(request_obj, "audio_data", [])
         if not audio_data:
             return None
-        if not self.AUDIO_REGEX.search(input_text):
-            input_text = f"{self.mm_tokens.audio_token}{input_text}"
+        id_parts = None
+        if isinstance(input_text, list):
+            # Token-ID prompt: expand the audio marker in ID space so the
+            # caller's text IDs are preserved (decode + re-encode can alter them).
+            id_parts = self._split_token_ids_on_audio(input_text)
+            if None not in id_parts:
+                id_parts.insert(0, None)
+            prompt = self.mm_tokens.audio_token * id_parts.count(None)
+        else:
+            if not self.AUDIO_REGEX.search(input_text):
+                input_text = f"{self.mm_tokens.audio_token}{input_text}"
+            prompt = input_text
 
         base_output = await self.load_mm_data(
-            prompt=input_text,
+            prompt=prompt,
             image_data=[],
             video_data=[],
             audio_data=audio_data,
             multimodal_tokens=self.mm_tokens,
             audio_sample_rate=self.audio_sampling_rate,
         )
-        multimodal_tokens_pattern = self.mm_tokens.get_combined_regex()
 
         raw_audio_data = audio_data or []
         loaded_audio_iter = iter(base_output.audios)
         raw_audio_iter = iter(raw_audio_data)
 
-        text_parts = re.split(multimodal_tokens_pattern, base_output.input_text)
         contents: List[_Content] = []
 
-        for text_part in text_parts:
-            if multimodal_tokens_pattern.match(text_part):
-                modality = self.mm_tokens.get_modality_of_token(text_part)
-                assert modality is not None
-
-                if modality == Modality.AUDIO:
-                    loaded_audio = next(loaded_audio_iter)
-                    raw_audio_item = next(raw_audio_iter)
-
-                    if isinstance(loaded_audio, np.ndarray):
-                        audio_source = loaded_audio
-                    elif isinstance(raw_audio_item, dict):
-                        audio_source = raw_audio_item.get("url", loaded_audio)
-                    elif isinstance(raw_audio_item, (str, bytes, torch.Tensor)):
-                        audio_source = raw_audio_item
-                    else:
-                        raise ValueError(
-                            f"unsupported audio item: loaded={type(loaded_audio).__name__}, "
-                            f"raw={type(raw_audio_item).__name__}"
-                        )
-
+        if id_parts is not None:
+            for part in id_parts:
+                if part is None:
                     contents.append(
-                        _Content(
-                            type="audio",
-                            content=AudioInput(audio=audio_source),
+                        self._audio_content(
+                            next(loaded_audio_iter), next(raw_audio_iter)
                         )
                     )
-            else:
-                if text_part:
+                elif part:
+                    contents.append(_Content(type="text", content=part))
+        else:
+            multimodal_tokens_pattern = self.mm_tokens.get_combined_regex()
+            text_parts = re.split(multimodal_tokens_pattern, base_output.input_text)
+            for text_part in text_parts:
+                if multimodal_tokens_pattern.match(text_part):
+                    modality = self.mm_tokens.get_modality_of_token(text_part)
+                    assert modality is not None
+
+                    if modality == Modality.AUDIO:
+                        contents.append(
+                            self._audio_content(
+                                next(loaded_audio_iter), next(raw_audio_iter)
+                            )
+                        )
+                elif text_part:
                     contents.append(_Content(type="text", content=text_part))
 
         loop = asyncio.get_running_loop()

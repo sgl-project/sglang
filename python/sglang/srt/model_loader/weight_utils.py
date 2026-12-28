@@ -6,6 +6,7 @@
 
 import collections
 import concurrent.futures
+import contextlib
 import fnmatch
 import glob
 import hashlib
@@ -17,16 +18,16 @@ import re
 import struct
 import tempfile
 import threading
-from collections import defaultdict
 from pathlib import Path
 from typing import (
-    Any,
+    TYPE_CHECKING,
     Callable,
     Dict,
     Generator,
     Iterable,
     List,
     Optional,
+    Set,
     Tuple,
     Union,
 )
@@ -36,36 +37,57 @@ import huggingface_hub.constants
 import numpy as np
 import safetensors.torch
 import torch
-from huggingface_hub import HfFileSystem, hf_hub_download, snapshot_download
+from huggingface_hub import (
+    HfFileSystem,
+    hf_hub_download,
+    snapshot_download,
+    try_to_load_from_cache,
+)
+from huggingface_hub.errors import HfHubHTTPError
 from pydantic import BaseModel, ConfigDict, ValidationInfo, model_validator
 from tqdm.auto import tqdm
 
-from sglang.srt.configs.load_config import LoadConfig
-from sglang.srt.configs.model_config import REQUANTIZATION_METHODS, ModelConfig
-from sglang.srt.distributed import get_world_group
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
+from sglang.srt.configs.load_config import (
+    _DEFAULT_LOAD_GROUP,
+    LoadConfig,
+    LoadFormat,
+    LoadGroup,
+)
+from sglang.srt.configs.model_config import (
+    REQUANTIZATION_METHODS,
+    ModelConfig,
+    is_qwen3_5_mtp_draft,
+)
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import QuantizationConfig, get_quantization_config
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp8Config,
+    ModelOptMixedPrecisionConfig,
 )
 from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
 )
 from sglang.srt.model_loader.ci_weight_validation import (
+    _raise_if_read_only_cache,
     ci_download_with_validation_and_retry,
     ci_validate_and_cleanup_local_snapshot,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.model_loader.utils import _is_moe_model
+from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.utils import (
     BAR_FORMAT,
     find_local_repo_dir,
     is_cpu,
+    is_cuda_alike,
+    is_hip,
+    is_xpu,
     log_info_on_rank0,
     print_warning_once,
 )
-from sglang.srt.utils.common import is_cuda_alike
-from sglang.utils import is_in_ci
 
 try:
     from fastsafetensors import SafeTensorsFileLoader, SingleGroup
@@ -86,48 +108,56 @@ _ROUTED_EXPERT_KEY_RE = re.compile(
 )
 
 
-def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
+def probe_routed_expert_weight_dtype(
+    model_path: str, weights_path: Optional[str] = None
+) -> Optional[str]:
     """Return the safetensors dtype string (e.g. ``F8_E4M3``, ``U8``) of one
-    routed-expert weight tensor, or ``None`` if the checkpoint is remote or has
-    no matching key. Reads only the safetensors header of the relevant shard.
+    routed-expert weight tensor, or ``None`` if no matching key is found.
+    Reads only the safetensors header of the relevant shard(s).
+
+    ``weights_path`` is the RunAI object-storage URI when ``model_path`` is its
+    metadata-only cache; shard headers are then read from object storage.
     """
+    from sglang.srt.utils.runai_utils import (
+        is_runai_obj_uri,
+        list_safetensors,
+        read_safetensors_header,
+    )
+
     if not os.path.isdir(model_path):
         return None
+    remote = weights_path if weights_path and is_runai_obj_uri(weights_path) else None
+
+    def _read_header(shard_path: str) -> dict:
+        if remote:
+            return read_safetensors_header(shard_path)
+        with open(shard_path, "rb") as f:
+            (header_len,) = struct.unpack("<Q", f.read(8))
+            return json.loads(f.read(header_len))
 
     index_file = os.path.join(model_path, "model.safetensors.index.json")
-    target_key = None
-    target_shard_path = None
-
     if os.path.exists(index_file):
         with open(index_file) as f:
-            index = json.load(f)
-        weight_map = index.get("weight_map", {}) or {}
+            weight_map = json.load(f).get("weight_map") or {}
         for k, shard in weight_map.items():
             if _ROUTED_EXPERT_KEY_RE.search(k):
-                target_key = k
-                target_shard_path = os.path.join(model_path, shard)
-                break
-        if target_key is None:
-            return None
-    else:
-        shards = sorted(Path(model_path).glob("*.safetensors"))
-        if not shards:
-            return None
-        target_shard_path = str(shards[0])
+                meta = _read_header(os.path.join(remote or model_path, shard)).get(k)
+                return meta.get("dtype") if meta else None
+        return None
 
-    with open(target_shard_path, "rb") as f:
-        (header_len,) = struct.unpack("<Q", f.read(8))
-        header = json.loads(f.read(header_len))
-
-    if target_key is not None:
-        meta = header.get(target_key)
-        return meta.get("dtype") if meta else None
-
-    for k, meta in header.items():
-        if k == "__metadata__" or not isinstance(meta, dict):
-            continue
-        if _ROUTED_EXPERT_KEY_RE.search(k):
-            return meta.get("dtype")
+    shards = sorted(
+        list_safetensors(remote)
+        if remote
+        else (str(p) for p in Path(model_path).glob("*.safetensors"))
+    )
+    for shard_path in shards:
+        for k, meta in _read_header(shard_path).items():
+            if (
+                k != "__metadata__"
+                and isinstance(meta, dict)
+                and _ROUTED_EXPERT_KEY_RE.search(k)
+            ):
+                return meta.get("dtype")
     return None
 
 
@@ -135,6 +165,8 @@ def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
 _PREFETCH_BLOCK_SIZE = None
 _PREFETCH_STOP_TIMEOUT_SECONDS = 60.0
 CAPTURE_SAFE_WEIGHT_SENTINEL = 1e-3
+# Arbitrary; bounds the float16 buffer of a dummy FP8 fill to 128 MiB.
+_DUMMY_FP8_CHUNK_NUMEL = 1 << 26
 
 
 def _get_prefetch_block_size() -> int:
@@ -156,6 +188,10 @@ temp_dir = tempfile.gettempdir()
 def get_lock(
     model_name_or_path: str, cache_dir: Optional[str] = None, suffix: str = ""
 ):
+    if cache_dir is not None:
+        _raise_if_read_only_cache(
+            "an explicit download directory would place a lock in the model cache"
+        )
     lock_dir = cache_dir or temp_dir
     os.makedirs(os.path.dirname(lock_dir), exist_ok=True)
     model_name = model_name_or_path.replace("/", "-")
@@ -165,57 +201,6 @@ def get_lock(
     # mode 0o666 is required for the filelock to be shared across users
     lock = filelock.FileLock(os.path.join(lock_dir, lock_file_name), mode=0o666)
     return lock
-
-
-def _shared_pointers(tensors):
-    ptrs = defaultdict(list)
-    for k, v in tensors.items():
-        ptrs[v.data_ptr()].append(k)
-    failing = []
-    for _, names in ptrs.items():
-        if len(names) > 1:
-            failing.append(names)
-    return failing
-
-
-def convert_bin_to_safetensor_file(
-    pt_filename: str,
-    sf_filename: str,
-) -> None:
-    loaded = torch.load(pt_filename, map_location="cpu", weights_only=True)
-    if "state_dict" in loaded:
-        loaded = loaded["state_dict"]
-    shared = _shared_pointers(loaded)
-    for shared_weights in shared:
-        for name in shared_weights[1:]:
-            loaded.pop(name)
-
-    # For tensors to be contiguous
-    loaded = {k: v.contiguous() for k, v in loaded.items()}
-
-    dirname = os.path.dirname(sf_filename)
-    os.makedirs(dirname, exist_ok=True)
-
-    from safetensors.torch import save_file
-
-    save_file(loaded, sf_filename, metadata={"format": "pt"})
-
-    # check file size
-    sf_size = os.stat(sf_filename).st_size
-    pt_size = os.stat(pt_filename).st_size
-    if (sf_size - pt_size) / pt_size > 0.01:
-        raise RuntimeError(f"""The file size different is more than 1%:
-         - {sf_filename}: {sf_size}
-         - {pt_filename}: {pt_size}
-         """)
-
-    # check if the tensors are the same
-    reloaded = safetensors.torch.load_file(sf_filename)
-    for k in loaded:
-        pt_tensor = loaded[k]
-        sf_tensor = reloaded[k]
-        if not torch.equal(pt_tensor, sf_tensor):
-            raise RuntimeError(f"The output tensors do not match for key {k}")
 
 
 def replace_prefix(key: str, prefix_mapping: dict[str, str]) -> str:
@@ -256,7 +241,191 @@ def _resolve_explicit_draft_quant_config(
             quant_config.packed_modules_mapping
         )
 
+    # MIXED_PRECISION exports can ship block-FP8 MTP experts; they resolve to
+    # modelopt_mixed, so read the requested draft quantization from the spec args.
+    if (
+        isinstance(quant_config, ModelOptMixedPrecisionConfig)
+        and get_spec().speculative_draft_model_quantization == "modelopt_fp4"
+    ):
+        quant_config.convert_block_fp8_experts_to_nvfp4()
+
     return quant_config
+
+
+def _quark_draft_online_quant_config(
+    model_config: ModelConfig, hf_quant_config: dict
+) -> Optional[QuantizationConfig]:
+    """Explicit ``--speculative-draft-model-quantization quark_mxfp4`` on a Quark
+    checkpoint whose MTP/NextN draft experts were exported in bf16 (listed under
+    ``exclude``): quantize the draft's routed experts online to MXFP4 instead of
+    running them through the bf16 MoE path. Only the draft model is affected; the
+    target model keeps its serialized Quark scheme."""
+    if not (
+        model_config.is_draft_model
+        and model_config.is_draft_quantization_explicit
+        and model_config.quantization == "quark_mxfp4"
+        and hf_quant_config.get("quant_method") == "quark"
+        # ROCm + Qwen3.5 MTP draft only (validated combination); anything else is
+        # left exactly as before.
+        and is_hip()
+        and is_qwen3_5_mtp_draft(model_config.hf_config)
+    ):
+        return None
+    excluded = hf_quant_config.get("exclude") or []
+    if not any(str(name).startswith("mtp.layers.0.mlp.experts") for name in excluded):
+        return None
+    from sglang.srt.layers.quantization.quark.quark import QuarkConfig
+
+    logger.info(
+        "Draft MTP experts are unquantized in the Quark checkpoint; "
+        "quantizing them online to MXFP4 (quark_mxfp4) for the draft model."
+    )
+    return QuarkConfig(online_scheme="quark_mxfp4", hf_config=model_config.hf_config)
+
+
+def _read_safetensors_header_keys(path: str) -> Set[str]:
+    with open(path, "rb") as f:
+        header_len_bytes = f.read(8)
+        if len(header_len_bytes) < 8:
+            return set()
+        (header_len,) = struct.unpack("<Q", header_len_bytes)
+        if header_len <= 0 or header_len > 100 * 1024 * 1024:
+            return set()
+        header = json.loads(f.read(header_len))
+    return {k for k in header if k != "__metadata__"}
+
+
+def inspect_safetensors_tensor_names(
+    model_path: str,
+    revision: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+    local_files_only: bool = False,
+    local_folder: Optional[str] = None,
+) -> Optional[Set[str]]:
+    """Return tensor names listed in a safetensors checkpoint without loading weights."""
+    if not model_path or model_path == "dummy":
+        return None
+
+    try:
+        candidate_dirs = []
+        if os.path.isdir(model_path):
+            candidate_dirs.append(model_path)
+        if (
+            local_folder
+            and os.path.isdir(local_folder)
+            and local_folder not in candidate_dirs
+        ):
+            candidate_dirs.append(local_folder)
+
+        for folder in candidate_dirs:
+            index_path = os.path.join(folder, "model.safetensors.index.json")
+            if not os.path.isfile(index_path):
+                index_files = sorted(
+                    glob.glob(os.path.join(folder, "*.safetensors.index.json"))
+                )
+                index_path = index_files[0] if index_files else ""
+            if index_path and os.path.isfile(index_path):
+                with open(index_path) as f:
+                    weight_map = json.load(f).get("weight_map") or {}
+                if weight_map:
+                    return set(weight_map.keys())
+
+        if os.path.isdir(model_path):
+            shards = sorted(Path(model_path).glob("*.safetensors"))
+            if shards:
+                tensor_names: Set[str] = set()
+                for shard in shards:
+                    tensor_names.update(_read_safetensors_header_keys(str(shard)))
+                return tensor_names or None
+            return None
+
+        cached_index = try_to_load_from_cache(
+            repo_id=model_path,
+            filename="model.safetensors.index.json",
+            revision=revision,
+            cache_dir=cache_dir,
+        )
+        if isinstance(cached_index, str) and os.path.isfile(cached_index):
+            with open(cached_index) as f:
+                weight_map = json.load(f).get("weight_map") or {}
+            if weight_map:
+                return set(weight_map.keys())
+
+        cached_single = try_to_load_from_cache(
+            repo_id=model_path,
+            filename="model.safetensors",
+            revision=revision,
+            cache_dir=cache_dir,
+        )
+        if isinstance(cached_single, str) and os.path.isfile(cached_single):
+            tensor_names = _read_safetensors_header_keys(cached_single)
+            if tensor_names:
+                return tensor_names
+
+        if local_files_only:
+            return None
+
+        try:
+            with get_lock(model_path, cache_dir):
+                index_file = hf_hub_download(
+                    repo_id=model_path,
+                    filename="model.safetensors.index.json",
+                    revision=revision,
+                    cache_dir=cache_dir,
+                )
+            with open(index_file) as f:
+                weight_map = json.load(f).get("weight_map") or {}
+            if weight_map:
+                return set(weight_map.keys())
+        except Exception:
+            pass
+
+        fs = HfFileSystem()
+        remote_path = f"{model_path}/model.safetensors"
+        open_kwargs = {"revision": revision} if revision is not None else {}
+        if fs.exists(remote_path, **open_kwargs):
+            with fs.open(remote_path, "rb", **open_kwargs) as f:
+                header_len_bytes = f.read(8)
+                if len(header_len_bytes) == 8:
+                    (header_len,) = struct.unpack("<Q", header_len_bytes)
+                    if 0 < header_len <= 100 * 1024 * 1024:
+                        header = json.loads(f.read(header_len))
+                        tensor_names = {k for k in header if k != "__metadata__"}
+                        return tensor_names or None
+    except Exception as e:
+        logger.debug(
+            "Failed to inspect safetensors tensor names for %s: %s",
+            model_path,
+            e,
+        )
+    return None
+
+
+def _maybe_attach_checkpoint_tensor_names(
+    quant_config: Optional[QuantizationConfig],
+    model_config: ModelConfig,
+    load_config: LoadConfig,
+    local_folder: Optional[str] = None,
+) -> None:
+    if (
+        quant_config is None
+        or not hasattr(quant_config, "set_checkpoint_tensor_names")
+        or not getattr(quant_config, "uses_checkpoint_tensor_manifest", True)
+    ):
+        return
+    local_files_only = (
+        huggingface_hub.constants.HF_HUB_OFFLINE
+        or load_config.load_format == LoadFormat.DUMMY
+    )
+    tensor_names = inspect_safetensors_tensor_names(
+        model_config.model_path,
+        revision=model_config.revision,
+        cache_dir=load_config.download_dir,
+        local_files_only=local_files_only,
+        local_folder=local_folder,
+    )
+    if tensor_names is not None:
+        quant_config.set_checkpoint_tensor_names(tensor_names)
 
 
 def _modelopt_quant_section(config: dict) -> dict:
@@ -276,8 +445,23 @@ def _modelopt_quant_section(config: dict) -> dict:
     return config
 
 
-# TODO(woosuk): Move this to other place.
 def get_quant_config(
+    model_config: ModelConfig,
+    load_config: LoadConfig,
+    packed_modules_mapping: Dict[str, List[str]],
+    remap_prefix: Dict[str, str] | None = None,
+) -> QuantizationConfig:
+    quant_config = _get_quant_config(
+        model_config, load_config, packed_modules_mapping, remap_prefix
+    )
+    if getattr(quant_config, "is_nvfp4_online", False):
+        quant_config.set_quantize_dense_linears(
+            not _is_moe_model(model_config, model_config.hf_config.architectures)
+        )
+    return quant_config
+
+
+def _get_quant_config(
     model_config: ModelConfig,
     load_config: LoadConfig,
     packed_modules_mapping: Dict[str, List[str]],
@@ -290,12 +474,11 @@ def get_quant_config(
         return quant_cls.from_config({})
 
     checkpoint_quant_spec = resolve_checkpoint_quant_spec(model_config.hf_config)
-    if checkpoint_quant_spec is not None:
-        hf_quant_config = checkpoint_quant_spec.config
-        # For modelopt_mixed, config.json's quantization_config may not
-        # contain all runtime metadata. Fall through to the file-based
-        # hf_quant_config.json path when the per-layer map or KV-cache
-        # quantization metadata is missing.
+    hf_quant_config = (
+        checkpoint_quant_spec.config if checkpoint_quant_spec is not None else None
+    )
+    if hf_quant_config is not None:
+        # ModelOpt can put the layer map or KV-cache settings in the sidecar.
         modelopt_mixed_config_incomplete = (
             model_config.quantization == "modelopt_mixed"
             and (
@@ -306,17 +489,30 @@ def get_quant_config(
                 )
             )
         )
-        if not modelopt_mixed_config_incomplete:
+        # Backend-only ModelSlim metadata has its per-layer descriptions in
+        # quant_model_description.json rather than config.json.
+        modelslim_config_incomplete = model_config.quantization == "modelslim" and not (
+            hf_quant_config.keys() - {"quant_method"}
+        )
+        if not (modelopt_mixed_config_incomplete or modelslim_config_incomplete):
             hf_quant_config["packed_modules_mapping"] = packed_modules_mapping
             hf_quant_config["hf_config"] = model_config.hf_config
 
             # This is only used by quantization methods that support requantization (e.g. from nvfp4/fp8 to mxfp4).
             if model_config.quantization in REQUANTIZATION_METHODS:
                 hf_quant_config["requantization_method"] = model_config.quantization
-
-            return _resolve_explicit_draft_quant_config(
+            draft_online = _quark_draft_online_quant_config(
+                model_config, hf_quant_config
+            )
+            if draft_online is not None:
+                return draft_online
+            quant_config = _resolve_explicit_draft_quant_config(
                 model_config, quant_cls.from_config(hf_quant_config)
             )
+            _maybe_attach_checkpoint_tensor_names(
+                quant_config, model_config, load_config
+            )
+            return quant_config
 
     # In case of bitsandbytes/QLoRA, get quant config from the adapter model.
     if model_config.quantization == "bitsandbytes":
@@ -379,14 +575,26 @@ def get_quant_config(
                 online_scheme=model_config.quantization,
                 hf_config=model_config.hf_config,
             )
+        if model_config.quantization == "nvfp4_online":
+            return quant_cls(packed_modules_mapping=packed_modules_mapping)
         return quant_cls()
 
-    config_files = glob.glob(os.path.join(hf_folder, "*.json"))
+    config_files = glob.glob(os.path.join(glob.escape(hf_folder), "*.json"))
 
     quant_config_files = [
         f for f in config_files if any(f.endswith(x) for x in possible_config_filenames)
     ]
     if len(quant_config_files) == 0:
+        if (
+            model_config.quantization == "modelopt_mixed"
+            and hf_quant_config is not None
+            and hf_quant_config.get("quantized_layers")
+        ):
+            # An inline-only export may leave the KV cache unquantized.
+            hf_quant_config["packed_modules_mapping"] = packed_modules_mapping
+            return _resolve_explicit_draft_quant_config(
+                model_config, quant_cls.from_config(hf_quant_config)
+            )
         if model_config.quantization == "modelopt_fp4":
             # Without serialized metadata, quantize MoE expert weights online;
             # leave dense layers in source precision.
@@ -415,6 +623,8 @@ def get_quant_config(
                     for key in quant_section[exclude_key]
                 ]
         config["packed_modules_mapping"] = packed_modules_mapping
+        if getattr(quant_cls, "needs_hf_config_for_sidecar", False):
+            config["hf_config"] = model_config.hf_config
 
         if model_config.quantization == "bitsandbytes":
             config["adapter_name_or_path"] = model_name_or_path
@@ -440,9 +650,13 @@ def get_quant_config(
                 return _resolve_explicit_draft_quant_config(
                     model_config, quant_cls.from_config(config)
                 )
-        return _resolve_explicit_draft_quant_config(
+        quant_config = _resolve_explicit_draft_quant_config(
             model_config, quant_cls.from_config(config)
         )
+        _maybe_attach_checkpoint_tensor_names(
+            quant_config, model_config, load_config, local_folder=hf_folder
+        )
+        return quant_config
 
 
 def _check_index_files_exist(
@@ -534,11 +748,10 @@ def _find_local_hf_snapshot_dir_unlocked(
                 ),
             )
             rev_to_use = revision
-            if not rev_to_use:
-                ref_main = os.path.join(repo_folder, "refs", "main")
-                if os.path.isfile(ref_main):
-                    with open(ref_main) as f:
-                        rev_to_use = f.read().strip()
+            ref_path = os.path.join(repo_folder, "refs", revision or "main")
+            if os.path.isfile(ref_path):
+                with open(ref_path) as f:
+                    rev_to_use = f.read().strip()
             if rev_to_use:
                 rev_dir = os.path.join(repo_folder, "snapshots", rev_to_use)
                 if os.path.isdir(rev_dir):
@@ -574,8 +787,10 @@ def _find_local_hf_snapshot_dir_unlocked(
         for pattern in allow_patterns:
             matched_files = glob.glob(os.path.join(found_local_snapshot_dir, pattern))
             for f in matched_files:
-                # os.path.exists returns False for broken symlinks.
-                if not os.path.exists(f):
+                # Skip trie metadata and broken symlinks.
+                if os.path.basename(
+                    f
+                ) == TRIE_OUTPUT_HEAD_FILENAME or not os.path.exists(f):
                     continue
                 local_weight_files.append(f)
     except Exception as e:
@@ -603,7 +818,7 @@ def _find_local_hf_snapshot_dir_unlocked(
 
     # Only perform cache validation and cleanup in CI to avoid
     # unnecessary overhead for regular users
-    if is_in_ci() and local_weight_files:
+    if envs.SGLANG_IS_IN_CI.get() and local_weight_files:
         is_valid = ci_validate_and_cleanup_local_snapshot(
             model_name_or_path, found_local_snapshot_dir, local_weight_files
         )
@@ -672,13 +887,33 @@ def download_weights_from_hf(
             # Valid local cache found, skip download
             return path
 
+        _raise_if_read_only_cache(
+            f"no complete validated snapshot for {model_name_or_path}"
+        )
+
         # In CI, skip HF API calls if we're in offline mode or want to avoid rate limits
         # But we already checked for local cache above, so if we're here we need to download
         if not huggingface_hub.constants.HF_HUB_OFFLINE:
             # Before we download we look at what is available:
             fs = HfFileSystem()
-            file_list = fs.ls(model_name_or_path, detail=False, revision=revision)
+            try:
+                file_list = fs.ls(model_name_or_path, detail=False, revision=revision)
+            except HfHubHTTPError as e:
+                # Fail open (e.g. a 429 rate limit): pick the format from the local
+                # snapshot; snapshot_download below re-raises errors it cannot recover.
+                logger.warning(
+                    "Listing %s on the Hub failed, using the local snapshot: %s",
+                    model_name_or_path,
+                    e,
+                )
+                local_dir = find_local_repo_dir(model_name_or_path, revision)
+                file_list = os.listdir(local_dir) if local_dir else []
 
+            file_list = [
+                path
+                for path in file_list
+                if os.path.basename(path) != TRIE_OUTPUT_HEAD_FILENAME
+            ]
             # depending on what is available we download different things
             for pattern in allow_patterns:
                 matching = fnmatch.filter(file_list, pattern)
@@ -688,7 +923,7 @@ def download_weights_from_hf(
 
         log_info_on_rank0(logger, f"Using model weights format {allow_patterns}")
 
-        if not is_in_ci():
+        if not envs.SGLANG_IS_IN_CI.get():
             # Simple download without validation for non-CI environments
             hf_folder = snapshot_download(
                 model_name_or_path,
@@ -736,7 +971,10 @@ def download_safetensors_index_file_from_hf(
                 filename=index_file,
                 cache_dir=cache_dir,
                 revision=revision,
-                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                local_files_only=(
+                    huggingface_hub.constants.HF_HUB_OFFLINE
+                    or envs.SGLANG_HF_CACHE_READ_ONLY.get()
+                ),
             )
         # If file not found on remote or locally, we should not fail since
         # only some models will have index_file.
@@ -744,6 +982,30 @@ def download_safetensors_index_file_from_hf(
             logger.debug("No %s found in remote.", index_file)
         except huggingface_hub.utils.LocalEntryNotFoundError:
             logger.debug("No %s found in local cache.", index_file)
+        # Without a token a gated repo answers 401; the index is optional, so use the cache.
+        except huggingface_hub.utils.GatedRepoError:
+            logger.warning(
+                "Cannot access %s for gated repo %s; skipping.",
+                index_file,
+                model_name_or_path,
+            )
+
+
+def filter_safetensors_files_by_weight_name(
+    hf_weights_files: List[str],
+    is_unused_weight: Optional[Callable[[str], bool]],
+) -> List[str]:
+    """Keep shards containing at least one weight required by the model."""
+    if is_unused_weight is None:
+        return hf_weights_files
+    kept = []
+    for path in hf_weights_files:
+        with safetensors.safe_open(path, framework="pt") as weights:
+            names = weights.keys()
+            if any(not is_unused_weight(name) for name in names):
+                kept.append(path)
+    # Preserve the model's existing missing-weight validation on empty selection.
+    return kept or hf_weights_files
 
 
 # For models like Mistral-7B-v0.3, there are both sharded
@@ -778,9 +1040,10 @@ def filter_duplicate_safetensors_files(
     weight_files_in_index = set()
     for weight_name in weight_map:
         weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
-    # Fail fast if the index references shard files that are not on disk (e.g. an
-    # incomplete or interrupted download). For subfolder-scoped loads, only
-    # validate the indexed shards that match the requested source patterns.
+    # Fail fast if the index references shard files missing from the directory
+    # listing or from disk (e.g. an incomplete download, or stale FUSE/cache
+    # metadata where stat and readdir disagree). For subfolder-scoped loads,
+    # only validate the indexed shards that match the requested source patterns.
     if allow_patterns is None:
         files_to_validate = weight_files_in_index
     else:
@@ -790,15 +1053,35 @@ def filter_duplicate_safetensors_files(
             if any(fnmatch.fnmatch(rel_path, pattern) for pattern in allow_patterns):
                 files_to_validate.add(f)
 
-    missing_files = sorted(f for f in files_to_validate if not os.path.isfile(f))
+    is_uri = "://" in hf_folder
+    norm = (lambda p: p) if is_uri else os.path.abspath
+
+    listed_files = {norm(f) for f in hf_weights_files}
+    sorted_files_to_validate = sorted(files_to_validate)
+    unlisted_files = [
+        f for f in sorted_files_to_validate if norm(f) not in listed_files
+    ]
+    missing_files = (
+        unlisted_files
+        if is_uri
+        else [f for f in sorted_files_to_validate if not os.path.isfile(f)]
+    )
     if missing_files:
         raise RuntimeError(
             f"{index_file} references {len(missing_files)} shard file(s) missing "
             f"from {hf_folder} (incomplete download?): "
             f"{[os.path.basename(f) for f in missing_files]}"
         )
+    if unlisted_files:
+        raise RuntimeError(
+            f"{index_file} references {len(unlisted_files)} shard file(s) that "
+            f"pass os.path.isfile() but are missing from the directory listing of "
+            f"{hf_folder} (stale FUSE or distributed-cache metadata?): "
+            f"{[os.path.basename(f) for f in unlisted_files]}"
+        )
     # Filter out any fields that are not found in the index file.
-    hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
+    indexed_files = {norm(f) for f in weight_files_in_index}
+    hf_weights_files = [f for f in hf_weights_files if norm(f) in indexed_files]
     return hf_weights_files
 
 
@@ -836,7 +1119,16 @@ def maybe_add_mtp_safetensors(
 
     # Check if mtp.safetensors exists and is not already in the file list
     mtp_path = os.path.join(hf_folder, "mtp.safetensors")
-    if not os.path.isfile(mtp_path) or mtp_path in hf_weights_files:
+    if mtp_path in hf_weights_files:
+        return hf_weights_files
+
+    from sglang.srt.utils.runai_utils import is_runai_obj_uri, list_safetensors
+
+    if is_runai_obj_uri(hf_folder):
+        mtp_exists = mtp_path in list_safetensors(hf_folder)
+    else:
+        mtp_exists = os.path.isfile(mtp_path)
+    if not mtp_exists:
         return hf_weights_files
 
     # mtp.safetensors exists but not in index - this is a bug
@@ -916,6 +1208,66 @@ def np_cache_weights_iterator(
         with open(param_path, "rb") as f:
             param = np.load(f)
         yield name, torch.from_numpy(param)
+
+
+_PREFETCH_RAM_THRESHOLD_PCT = 90
+
+
+def should_auto_prefetch_checkpoints(files: List[str]) -> bool:
+    """Enable prefetch on shared storage when the checkpoint fits in available RAM."""
+    if not files:
+        return False
+
+    from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+    from sglang.srt.utils.weight_page_cache_prefetch import (
+        _filesystem_type,
+        _is_shared_filesystem,
+        _mount_table,
+    )
+
+    try:
+        fs_type = _filesystem_type(files[0], _mount_table())
+    except OSError:
+        fs_type = None
+    is_shared_fs = _is_shared_filesystem(fs_type)
+
+    try:
+        total_bytes = sum(os.path.getsize(f) for f in files)
+        avail_bytes = host_memory_headroom_bytes()
+    except (OSError, RuntimeError):
+        logger.debug("Could not size checkpoints or RAM; skipping auto-prefetch.")
+        return False
+
+    fits_in_ram = total_bytes <= (_PREFETCH_RAM_THRESHOLD_PCT / 100.0) * avail_bytes
+    fs_name = fs_type.upper() if fs_type else "unknown"
+
+    if not is_shared_fs:
+        logger.debug(
+            "Auto-prefetch disabled: %s is not a shared filesystem. "
+            "Pass --weight-loader-prefetch-checkpoints to force it.",
+            fs_name,
+        )
+        return False
+
+    if not fits_in_ram:
+        logger.warning(
+            "Shared filesystem (%s) detected, but checkpoint (%.2f GiB) "
+            "exceeds %d%% of available RAM (%.2f GiB); skipping auto-prefetch.",
+            fs_name,
+            total_bytes / 1024**3,
+            _PREFETCH_RAM_THRESHOLD_PCT,
+            avail_bytes / 1024**3,
+        )
+        return False
+
+    logger.info(
+        "Shared filesystem (%s) detected; enabling checkpoint prefetch (%.2f GiB / %.2f GiB available). "
+        "Pass --no-weight-loader-prefetch-checkpoints to disable.",
+        fs_name,
+        total_bytes / 1024**3,
+        avail_bytes / 1024**3,
+    )
+    return True
 
 
 def _prefetch_checkpoint_file(
@@ -1008,9 +1360,13 @@ def _prefetch_all_checkpoints(
     # full checkpoint into its own page cache. Global rank would split files
     # across nodes, but page cache is not shared across nodes.
     if torch.distributed.is_initialized():
-        world_group = get_world_group()
-        local_rank = world_group.local_rank
-        local_world_size = world_group.local_size or world_group.world_size
+        world_group = get_parallel().world_group
+        # Only the CPU backend sets LOCAL_SIZE; otherwise use ranks per node.
+        local_world_size = world_group.local_size or (
+            get_parallel().launch_world_size // get_parallel().nnodes
+        )
+        # Ranks are numbered node by node, so this is the rank's index on its node.
+        local_rank = world_group.rank % local_world_size
     else:
         local_rank = 0
         local_world_size = 1
@@ -1140,8 +1496,9 @@ def safetensors_weights_iterator(
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
 
+    prefetch_handle = None
     if prefetch and not disable_mmap:
-        _prefetch_all_checkpoints(
+        prefetch_handle = _prefetch_all_checkpoints(
             sorted(hf_weights_files), num_threads=prefetch_num_threads
         )
 
@@ -1163,6 +1520,138 @@ def safetensors_weights_iterator(
                     yield name, f.get_tensor(name)
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
+    if prefetch_handle is not None:
+        prefetch_handle.stop()
+
+
+def get_pp_stage_load_group() -> LoadGroup:
+    """Select a group for stage-local loads, not all-rank cold startup.
+
+    Call before draft contexts override the target's parallel topology.
+    """
+    parallel = get_parallel()
+    return parallel.tp_group if parallel.pp_size > 1 else _DEFAULT_LOAD_GROUP
+
+
+def instanttensor_weights_iterator(
+    hf_weights_files: List[str],
+    extra_config: Optional[dict] = None,
+    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    """Iterate over Safetensors weights with InstantTensor."""
+    if current_platform.device_type != "cuda":
+        raise ValueError(
+            "InstantTensor requires a CUDA-compatible device (including CUDA and ROCm); "
+            f"got {current_platform.device_type!r}."
+        )
+
+    unsupported_files = [f for f in hf_weights_files if not f.endswith(".safetensors")]
+    if unsupported_files:
+        raise ValueError(
+            "InstantTensor only supports .safetensors checkpoints; "
+            f"unsupported files: {unsupported_files}"
+        )
+
+    try:
+        import instanttensor
+    except ImportError as e:
+        raise ImportError(
+            'Please install InstantTensor via `pip install "instanttensor>=0.1.9"`.'
+        ) from e
+
+    kwargs = dict(extra_config or {})
+    backend = kwargs.get("backend")
+    if backend is not None:
+        names = [backend] if isinstance(backend, str) else backend
+        if not isinstance(names, list) or not names:
+            raise ValueError(
+                "InstantTensor backend must be a name or a non-empty list of names"
+            )
+        available = {
+            **instanttensor.Backend.__members__,
+            **instanttensor.BackendPolicy.__members__,
+        }
+        if any(not isinstance(name, str) or name not in available for name in names):
+            raise ValueError(
+                f"Invalid InstantTensor backend {backend!r}; expected names from {sorted(available)}"
+            )
+        kwargs["backend"] = [available[name] for name in names]
+
+    distributed = torch.distributed.is_initialized()
+    if load_group is _DEFAULT_LOAD_GROUP:
+        load_group = get_parallel().world_group if distributed else None
+    process_group = (
+        load_group.device_group
+        if load_group is not None and load_group.world_size > 1
+        else None
+    )
+    # InstantTensor all-gathers over the group's NCCL communicator. Nothing else uses
+    # the world device group's communicator, so the first collective would create it
+    # just for loading, and its buffers (0.5-2 GB per GPU; more with NVLS) would stay
+    # resident and shrink the KV cache. Load over a temporary communicator instead and
+    # destroy it afterwards. new_group must be called by every rank, so only do this
+    # when loading over the world group (the default).
+    load_comm_group = None
+    if process_group is not None and load_group is get_parallel().world_group:
+        load_comm_group = torch.distributed.new_group(backend="nccl")
+        process_group = load_comm_group
+
+    try:
+        yield from _instanttensor_tensors(
+            instanttensor, hf_weights_files, kwargs, process_group, distributed
+        )
+    finally:
+        if load_comm_group is not None:
+            torch.cuda.current_stream().synchronize()
+            torch.distributed.destroy_process_group(load_comm_group)
+
+
+def _instanttensor_tensors(
+    instanttensor, hf_weights_files, kwargs, process_group, distributed
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    device = current_platform.get_device(torch.cuda.current_device())
+    enable_tqdm = not distributed or torch.distributed.get_rank() == 0
+    # With copy=True every tensor is cloned, unsharded, out of InstantTensor's ring
+    # buffer. Allocate the clones from a private pool. In the shared allocator cache,
+    # long-lived allocations made while or after loading (e.g. post_load_weights'
+    # w_kc/w_vc) are carved out of the freed clones, pinning segments as large as the
+    # largest tensor (~1.8 GB for GLM-5's embedding) that empty_cache cannot return.
+    pool = (
+        torch.cuda.MemPool()
+        if hasattr(torch.cuda, "use_mem_pool") and torch.cuda.is_available()
+        else None
+    )
+    with instanttensor.safe_open(
+        hf_weights_files,
+        framework="pt",
+        device=device,
+        process_group=process_group,
+        copy=True,
+        **kwargs,
+    ) as f:
+        tensors = iter(
+            tqdm(
+                f.tensors(),
+                total=len(f.keys()),
+                desc="Loading safetensors using InstantTensor",
+                disable=not enable_tqdm,
+                mininterval=1,
+                bar_format=BAR_FORMAT,
+                position=tqdm._get_free_pos(),
+            )
+        )
+        while True:
+            # Route only InstantTensor's allocations to the pool, not the consumer's.
+            with (
+                torch.cuda.use_mem_pool(pool)
+                if pool is not None
+                else contextlib.nullcontext()
+            ):
+                item = next(tensors, None)
+            if item is None:
+                return
+            yield item
+            del item
 
 
 def fastsafetensors_weights_iterator(
@@ -1189,7 +1678,9 @@ def fastsafetensors_weights_iterator(
     except Exception:
         rank = 0
 
-    device = torch.device(f"cuda:{rank}")
+    # The group rank is global; on multi-node TP it exceeds the local GPU count.
+    # ModelRunner has already set this process's device (its gpu_id).
+    device = torch.device("cuda", torch.cuda.current_device())
 
     weight_files_sub_lists = [
         hf_weights_files[i : i + pg.size()]
@@ -1199,6 +1690,17 @@ def fastsafetensors_weights_iterator(
     _BAR_FORMAT = (
         "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
     )
+
+    import importlib.metadata
+
+    from packaging.version import Version
+
+    try:
+        fb_close_safe = Version(
+            importlib.metadata.version("fastsafetensors")
+        ) >= Version("0.5.0")
+    except importlib.metadata.PackageNotFoundError:
+        fb_close_safe = True
 
     for f_list in tqdm(
         weight_files_sub_lists,
@@ -1217,56 +1719,13 @@ def fastsafetensors_weights_iterator(
                     t = fb.get_tensor(k)
                     yield k, t
             finally:
-                pass
+                if fb_close_safe:
+                    fb.close()
         finally:
             loader.close()
         if drop_cache_after_load:
             for loaded_file in rank_file_map.get(rank, []):
                 _drop_file_cache_after_load(loaded_file)
-
-
-def multi_thread_safetensors_weights_iterator(
-    hf_weights_files: List[str],
-    max_workers: int,
-    disable_mmap: bool = False,
-    drop_cache_after_load: bool = False,
-) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    """Multi-Thread iterate over the weights in the model safetensor files."""
-    enable_tqdm = (
-        not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
-    )
-
-    def _load_file(st_file: str):
-        if disable_mmap:
-            with open(st_file, "rb") as f:
-                result = safetensors.torch.load(f.read())
-        else:
-            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                result = {k: f.get_tensor(k) for k in f.keys()}
-
-        return st_file, result
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(_load_file, st_file) for st_file in hf_weights_files]
-
-        if enable_tqdm:
-            futures_iter = tqdm(
-                concurrent.futures.as_completed(futures),
-                total=len(hf_weights_files),
-                desc="Multi-thread loading shards",
-                disable=not enable_tqdm,
-                bar_format=BAR_FORMAT,
-            )
-        else:
-            futures_iter = concurrent.futures.as_completed(futures)
-
-        for future in futures_iter:
-            st_file, state_dict = future.result()
-            for name, param in state_dict.items():
-                yield name, param
-            del state_dict
-            if drop_cache_after_load:
-                _drop_file_cache_after_load(st_file)
 
 
 def buffered_multi_thread_safetensors_weights_iterator(
@@ -1276,15 +1735,22 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    max_inflight_bytes: Optional[int] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
     At most (max_workers + 1) shard files are in-flight at any time:
     max_workers loading concurrently + 1 prefetched and ready to yield.
     Peak CPU RAM ≈ (max_workers + 2) × shard_file_size.
+    ``max_inflight_bytes`` also caps the summed size of the files submitted
+    but not yet handed out; one file is always admitted, even above the cap.
+    Peak RAM is a small multiple of max(cap, largest shard): the shard being
+    yielded is not counted, and with ``disable_mmap`` a shard is held as
+    bytes and then as tensors (measured 2-3x with ``disable_mmap``).
     """
+    prefetch_handle = None
     if prefetch and not disable_mmap:
-        _prefetch_all_checkpoints(
+        prefetch_handle = _prefetch_all_checkpoints(
             sorted(hf_weights_files), num_threads=prefetch_num_threads
         )
     enable_tqdm = (
@@ -1307,9 +1773,26 @@ def buffered_multi_thread_safetensors_weights_iterator(
         file_iter = iter(hf_weights_files)
         pending: collections.deque = collections.deque()
 
-        # Seed the buffer.
-        for st_file in itertools.islice(file_iter, buffer_size):
-            pending.append((st_file, executor.submit(_load_file, st_file)))
+        next_file = next(file_iter, None)
+        inflight_bytes = 0
+
+        def fill_window():
+            nonlocal next_file, inflight_bytes
+            while next_file is not None and len(pending) < buffer_size:
+                size = os.path.getsize(next_file)
+                if (
+                    max_inflight_bytes is not None
+                    and pending
+                    and inflight_bytes + size > max_inflight_bytes
+                ):
+                    break
+                pending.append(
+                    (next_file, size, executor.submit(_load_file, next_file))
+                )
+                inflight_bytes += size
+                next_file = next(file_iter, None)
+
+        fill_window()
 
         with tqdm(
             total=len(hf_weights_files),
@@ -1319,14 +1802,13 @@ def buffered_multi_thread_safetensors_weights_iterator(
             position=tqdm._get_free_pos(),
         ) as pbar:
             while pending:
-                st_file, future = pending.popleft()
+                st_file, size, future = pending.popleft()
                 state_dict = future.result()
                 del future  # let GC reclaim the Future's internal result
 
-                # Replenish: submit the next file to keep the buffer full.
-                next_file = next(file_iter, None)
-                if next_file is not None:
-                    pending.append((next_file, executor.submit(_load_file, next_file)))
+                # Replenish the window.
+                inflight_bytes -= size
+                fill_window()
 
                 for name in sorted(state_dict.keys()):
                     yield name, state_dict[name]
@@ -1336,26 +1818,13 @@ def buffered_multi_thread_safetensors_weights_iterator(
                     # but later mmap-backed tensor access may fault pages again.
                     _drop_file_cache_after_load(st_file)
                 pbar.update(1)
+    if prefetch_handle is not None:
+        prefetch_handle.stop()
 
 
 def _load_pt_file(bin_file: str) -> dict:
-    """Load a PyTorch checkpoint file, handling legacy tar format.
-
-    PyTorch 2.6 changed the default of weights_only from False to True.
-    Legacy tar format files cannot be loaded with weights_only=True.
-    This function tries weights_only=True first, then falls back to False
-    for legacy tar format files from trusted sources (HuggingFace Hub).
-    """
-    try:
-        return torch.load(bin_file, map_location="cpu", weights_only=True)
-    except RuntimeError as e:
-        if "legacy .tar format" in str(e):
-            logger.warning(
-                "Loading %s with weights_only=False (legacy tar format)",
-                os.path.basename(bin_file),
-            )
-            return torch.load(bin_file, map_location="cpu", weights_only=False)
-        raise
+    """Load a PyTorch checkpoint file with weights_only=True (no pickle execution)."""
+    return torch.load(bin_file, map_location="cpu", weights_only=True)
 
 
 def pt_weights_iterator(
@@ -1514,77 +1983,80 @@ def gguf_quant_weights_iterator(
             if weight_type.name != "F32":
                 name = name.replace("weight", "qweight")
             param = torch.tensor(weight)
+            if weight_type == gguf.GGMLQuantizationType.BF16:
+                # gguf-py exposes BF16 data as raw bytes.
+                param = param.view(torch.bfloat16)
             yield name, param
 
 
-def convert_pyslice_to_tensor(x: Any) -> torch.Tensor:
-    """convert PySafeSlice object from safetensors to torch.Tensor
+def supports_quantized_rl_reload(func: Callable) -> Callable:
+    """Allow FlashRL to defer FP8 parameter writes until this method returns.
 
-    PySafeSlice object supports indexing, which is done before loading the
-    actual tensor and can reduce the amount of memory being read into the
-    memory. However, it does not support more advanced functionalities
-    like `.view()` or `.t()`. Therefore, if we need to modify the loaded
-    tensor with these more complicated operators, we need to convert to
-    tensor first.
+    Checkpoint names must use the parameter names or QKV/gate-up aliases supported
+    by QuantizedRLModelLoader. FP8 writes must go through param.weight_loader;
+    the method must not read their values afterward, and source tensors must
+    remain unchanged until return. Non-FP8 parameters are loaded immediately.
     """
-    if not isinstance(x, torch.Tensor):
-        x = x[:]
-    return x
+    func._supports_quantized_rl_reload = func
+    return func
 
 
 def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
     """Default weight loader."""
-    try:
-        if param.numel() == 1 and loaded_weight.numel() == 1:
-            # Sometimes scalar values aren't considered tensors with shapes
-            # so if both param and loaded_weight are a scalar,
-            # "broadcast" instead of copy
-            param.data.fill_(loaded_weight.item())
-        else:
-            assert param.size() == loaded_weight.size(), (
-                f"Attempted to load weight ({loaded_weight.size()}) "
-                f"into parameter ({param.size()})"
-            )
-
-            param.data.copy_(loaded_weight)
-    except Exception:
-        # NOTE: This exception is added for the purpose of setting breakpoint to
-        # debug weight loading issues.
-        raise
+    if param.numel() == 1 and loaded_weight.numel() == 1:
+        # Sometimes scalar values aren't considered tensors with shapes
+        # so if both param and loaded_weight are a scalar,
+        # "broadcast" instead of copy
+        param.data.fill_(loaded_weight.item())
+    else:
+        assert param.size() == loaded_weight.size(), (
+            f"Attempted to load weight ({loaded_weight.size()}) "
+            f"into parameter ({param.size()})"
+        )
+        param.data.copy_(loaded_weight)
 
 
-def row_parallel_weight_loader(
-    param: torch.Tensor, loaded_weight: torch.Tensor
-) -> None:
-    """Load weights that are row-parallelized."""
-    tp_rank = get_parallel().tp_rank
-    shard_dim = 0 if param.dim() != 1 else None
-
-    if shard_dim is not None:
-        shard_size = param.data.shape[shard_dim]
-        start_idx = tp_rank * shard_size
-        loaded_weight = loaded_weight.narrow(shard_dim, start_idx, shard_size)
-
-    return default_weight_loader(param, loaded_weight)
+if TYPE_CHECKING:
+    from sglang.srt.layers.linear import LinearParallelGroup
 
 
 LoaderFunction = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 
-def sharded_weight_loader(shard_axis: int) -> LoaderFunction:
-    """Create a weight loader that shards the weights along the given axis"""
+def sharded_weight_loader(
+    shard_axis: int,
+    tp_rank_getter=None,
+    *,
+    parallel_group: Optional["LinearParallelGroup"] = None,
+) -> LoaderFunction:
+    """Create a weight loader with placement frozen in its construction scope.
+
+    Without a group selection, retain the attention rank and legacy CPU padding
+    width. An explicit rank getter is evaluated once when creating the loader.
+    """
+    if parallel_group is not None:
+        if tp_rank_getter is not None:
+            raise ValueError("parallel_group cannot be combined with tp_rank_getter")
+        from sglang.srt.layers.linear import resolve_linear_parallel_group
+
+        tp_rank, tp_size = resolve_linear_parallel_group(parallel_group)
+    else:
+        tp_rank = (
+            tp_rank_getter()
+            if tp_rank_getter is not None
+            else get_parallel().attn_tp_rank
+        )
+        tp_size = get_parallel().tp_size
 
     def loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        tp_rank = get_parallel().attn_tp_rank
-
         shard_size = param.data.shape[shard_axis]
         start_idx = tp_rank * shard_size
 
         if (
             is_cpu()
             and (
-                loaded_weight.size(0) % get_parallel().tp_size != 0
-                or loaded_weight.size(0) < get_parallel().tp_size * shard_size
+                loaded_weight.size(0) % tp_size != 0
+                or loaded_weight.size(0) < tp_size * shard_size
             )
             and loaded_weight.dim() == 1
         ):
@@ -1619,15 +2091,37 @@ def composed_weight_loader(
 
 
 def runai_safetensors_weights_iterator(
-    hf_weights_files: List[str], is_distributed: bool = False, device: str = "cpu"
+    hf_weights_files: List[str],
+    is_distributed: bool = False,
+    device: str = "cpu",
+    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
     from runai_model_streamer import SafetensorsStreamer
 
+    from sglang.srt.distributed.parallel_state import model_parallel_is_initialized
+
+    # RunAI's distributed mode spans the whole world; a stage-local draft load
+    # must stream independently to avoid waiting for the other PP stages.
+    if load_group is None or (
+        load_group is not _DEFAULT_LOAD_GROUP
+        and torch.distributed.is_initialized()
+        and load_group.world_size != torch.distributed.get_world_size()
+    ):
+        is_distributed = False
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
-    device = device if is_distributed and is_cuda_alike() else "cpu"
+    # Without distributed streaming every rank reads each whole tensor and keeps
+    # one slice of it. Streaming to the GPU would put the whole tensor on every
+    # rank's GPU, so those ranks stream to host memory and copy only the slice.
+    one_rank = model_parallel_is_initialized() and get_parallel().tp_size == 1
+    device = (
+        device
+        if (is_distributed and (is_cuda_alike() or is_xpu()))
+        or (one_rank and is_cuda_alike())
+        else "cpu"
+    )
 
     with SafetensorsStreamer() as streamer:
         streamer.stream_files(
@@ -1651,6 +2145,8 @@ def runai_safetensors_weights_iterator(
 
         for name, tensor in tensor_iter:
             setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
+            # Views and detach() share storage but do not inherit tensor attributes.
+            setattr(tensor.untyped_storage(), RUNAI_STREAMER_TENSOR_ATTR, True)
             yield name, tensor
 
 
@@ -1712,9 +2208,21 @@ def initialize_dummy_weights(
     the parameter's number of elements and its data type.
     """
     for name, param in model.state_dict().items():
+        # UE8M0 MXFP8 block scales (uint8): 127 is 2**0. Left at zero, every
+        # MXFP8 weight scales to 2**-127.
+        if name.endswith("weight_scale_inv") and param.dtype == torch.uint8:
+            param.fill_(127)
+            continue
         if torch.is_floating_point(param):
-            if name.endswith("weight_scale_inv"):
+            # Neutral FP4 global scales keep fused gate/up projections compatible.
+            if name.endswith(
+                ("weight_scale_inv", "weight_scale_2", "weight_global_scale")
+            ):
                 param.fill_(1.0)
+                continue
+            # A unit SSMax factor (s = 0, b = 1); the DSA indexer rejects non-positive ones.
+            if name.endswith(("ssmax_scaling_s", "ssmax_scaling_b")):
+                param.fill_(1.0 if name.endswith("_b") else 0.0)
                 continue
             generator = torch.Generator(device=param.data.device)
             generator.manual_seed(seed)
@@ -1722,11 +2230,14 @@ def initialize_dummy_weights(
             # storage dtype through `.data`, but their wrapper `uniform_` also
             # updates side tensors such as block scales.
             if torch.finfo(param.dtype).bits < 16:
-                # uniform_ doesn't support < 16-bit datatypes (FP8)
-                dtype = param.data.dtype
-                tmp_param = param.data.to(torch.float16)
-                tmp_param = tmp_param.uniform_(low, high, generator=generator).to(dtype)
-                param.data.copy_(tmp_param)
+                # uniform_ doesn't support < 16-bit datatypes (FP8);
+                # a float16 copy of a whole weight may not fit in free memory.
+                for chunk in param.data.view(-1).split(_DUMMY_FP8_CHUNK_NUMEL):
+                    chunk.copy_(
+                        torch.empty_like(chunk, dtype=torch.float16).uniform_(
+                            low, high, generator=generator
+                        )
+                    )
             else:
                 param.uniform_(low, high, generator=generator)
 
@@ -1748,6 +2259,16 @@ def maybe_remap_kv_scale_name(name: str, params_dict: dict) -> Optional[str]:
              if no remapping is needed.
         None: If the remapped name is not found in params_dict.
     """
+    # ModelSlim: map FA parameters to the installed MLA/GQA attention scheme.
+    stem, _, parameter = name.rpartition(".")
+    prefix, _, component = stem.rpartition(".")
+    if parameter in ("scale", "offset") and component in ("fa_q", "fa_k", "fa_v"):
+        for attention in ("attn_mqa", "attn"):
+            remapped_name = f"{prefix}.{attention}.{component}_{parameter}"
+            if remapped_name in params_dict:
+                return remapped_name
+        return None
+
     if name.endswith(".kv_scale"):
         print_warning_once(
             "DEPRECATED. Found kv_scale in the checkpoint. "
@@ -2012,3 +2533,19 @@ def pad_loaded_weight(loaded_weight, output_dim, output_sizes):
         return torch.cat(loaded_weight_pad, dim=output_dim)
     else:
         return loaded_weight
+
+
+def resolve_expert_param_name(
+    name: str, params_dict: Dict[str, torch.nn.Parameter]
+) -> Optional[str]:
+    """The registered parameter an expert checkpoint tensor loads into.
+
+    Mxfp4MoEMethod fuses the experts into `w13_weight` / `w2_weight` while
+    compressed-tensors names the packed tensor `weight_packed`; a scheme that
+    registers the packed name, such as NPU's MXFP4 MoE, matches before the
+    rename. Returns None when no parameter claims the tensor.
+    """
+    if name in params_dict:
+        return name
+    unpacked = name.replace("weight_packed", "weight")
+    return unpacked if unpacked in params_dict else None

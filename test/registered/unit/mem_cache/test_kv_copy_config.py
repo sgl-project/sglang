@@ -59,9 +59,10 @@ def test_kv_copy_warmup_uses_subclass_config():
 
     pool = object.__new__(CustomPool)
     pool.layer_num = 1
-    pool.data_strides = torch.tensor([1024])
-    pool.data_ptrs = torch.tensor([0])
     pool.device = torch.device("cpu")
+    pool.k_buffer = [torch.zeros((2, 4, 128), dtype=torch.float16)]
+    pool.v_buffer = [torch.zeros_like(pool.k_buffer[0])]
+    pool._init_data_ptrs_and_strides()
 
     with patch("sglang.srt.mem_cache.memory_pool.copy_all_layer_kv_cache_func") as copy:
         pool._init_kv_copy_and_warmup()

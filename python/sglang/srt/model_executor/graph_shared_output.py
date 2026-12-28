@@ -14,7 +14,11 @@ if TYPE_CHECKING:
 
 
 class GraphSharedOutput:
-    """``(max_rows, vocab)`` logits buffer, shared by every cuda-graph runner."""
+    """Persistent ``(max_rows, vocab)`` output shared by graph runners.
+
+    The producer need not be captured in a CUDA graph. A runner may capture only
+    the transformer body and reuse this buffer for an eager logits tail.
+    """
 
     _process_shared: Optional[GraphSharedOutput] = None
 
@@ -39,7 +43,7 @@ class GraphSharedOutput:
         max_rows = 0
         decode = cuda_graph_config.decode
         if decode.backend != Backend.DISABLED and decode.bs:
-            max_rows = max(max_rows, model_runner.max_decode_logits_rows())
+            max_rows = max(max_rows, model_runner.max_shared_logits_buffer_rows())
 
         if max_rows <= 0:
             return None
@@ -66,4 +70,13 @@ class GraphSharedOutput:
                 (self.max_rows, vocab_size), dtype=torch.float, device=self.device
             )
             self._logits_buffers[vocab_size] = buffer
+        return buffer[:rows]
+
+    def logits_buffer_if_present(
+        self, vocab_size: int, *, rows: int
+    ) -> Optional[torch.Tensor]:
+        """``get_logits_buffer``'s first ``rows`` rows when that buffer exists and has them; never allocates."""
+        buffer = self._logits_buffers.get(vocab_size)
+        if buffer is None or rows > self.max_rows:
+            return None
         return buffer[:rows]

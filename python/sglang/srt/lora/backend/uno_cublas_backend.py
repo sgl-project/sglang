@@ -49,6 +49,8 @@ class UnoCublasLoRABackend(TritonLoRABackend):
     """
 
     name = "uno_cublas"
+    # UNO's explicit draft-row routing does not participate in DPA collectives.
+    supports_dp_attention = False
     supports_lora_a_overlap = True
     # K2's runners prepare base-only LoRA metadata whenever any internal
     # manager exists. UNO never exposes request-selectable adapters, so those
@@ -57,11 +59,11 @@ class UnoCublasLoRABackend(TritonLoRABackend):
 
     def __init__(
         self,
-        max_loras_per_batch: int,
+        max_device_loras: int,
         device: torch.device,
         **kwargs,
     ):
-        super().__init__(max_loras_per_batch, device, **kwargs)
+        super().__init__(max_device_loras, device, **kwargs)
         # Different CUDA-graph runners may capture and replay on different main
         # streams. Give each main stream its own LoRA-A side stream so concurrently
         # replayed graphs do not serialize or interfere through one shared stream.

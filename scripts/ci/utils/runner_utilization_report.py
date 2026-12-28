@@ -11,6 +11,7 @@ import json
 import os
 import random
 import subprocess
+import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -31,6 +32,97 @@ STATUS_EMOJI = {
 }
 
 
+class QuotaReserveReached(RuntimeError):
+    """The scan stopped early to leave the shared API quota to CI."""
+
+
+def read_core_quota():
+    """Return (limit, remaining, reset_epoch) for the core REST quota.
+
+    The rate_limit endpoint does not count against the quota. Returns None
+    if it can't be read, so a failed read never blocks the report.
+    """
+    try:
+        result = subprocess.run(
+            ["gh", "api", "rate_limit"], capture_output=True, text=True, timeout=30
+        )
+        if result.returncode != 0:
+            return None
+        core = json.loads(result.stdout)["resources"]["core"]
+        return int(core["limit"]), int(core["remaining"]), int(core["reset"])
+    except Exception:
+        return None
+
+
+class QuotaReserve:
+    """Keep the scan from spending the API quota that CI jobs depend on.
+
+    The workflow's GITHUB_TOKEN draws on the same installation quota as the
+    GitHub API calls in CI jobs (e.g. check-pr-test-health). A full scan
+    makes thousands of per-run job requests in a few minutes, and on busy
+    days that has exhausted the quota and failed CI jobs across the repo.
+
+    Every `check_every` requests, read the quota. When it is below
+    `reserve_fraction` of the limit, pause until it resets if the wait fits
+    in what is left of `max_wait_seconds`; otherwise stop, so the rest of
+    the scan's requests fail fast and the report carries its usual
+    completeness warning.
+    """
+
+    def __init__(
+        self,
+        reserve_fraction: float,
+        max_wait_seconds: float,
+        check_every: int = 50,
+    ):
+        self.reserve_fraction = reserve_fraction
+        self.wait_budget = max_wait_seconds
+        self.check_every = check_every
+        self.requests = 0
+        self.stopped = False
+        self.lock = threading.Lock()
+
+    def before_request(self):
+        # Holding the lock while sleeping pauses every worker thread.
+        with self.lock:
+            if self.stopped:
+                raise QuotaReserveReached("scan stopped to leave the API quota to CI")
+            self.requests += 1
+            if (self.requests - 1) % self.check_every:
+                return
+            while True:
+                quota = read_core_quota()
+                if quota is None:
+                    return
+                limit, remaining, reset = quota
+                reserve = int(limit * self.reserve_fraction)
+                if remaining >= reserve:
+                    return
+                wait = max(0.0, reset - time.time()) + 5
+                if wait > self.wait_budget:
+                    self.stopped = True
+                    print(
+                        f"WARNING: API quota at {remaining}/{limit} is below the "
+                        f"{reserve} kept for CI and resets in {wait / 60:.0f} min, "
+                        f"past the remaining wait budget. Stopping the scan early.",
+                        flush=True,
+                    )
+                    raise QuotaReserveReached(
+                        "scan stopped to leave the API quota to CI"
+                    )
+                print(
+                    f"API quota at {remaining}/{limit} is below the {reserve} "
+                    f"kept for CI. Pausing {wait:.0f}s until it resets.",
+                    flush=True,
+                )
+                self.wait_budget -= wait
+                time.sleep(wait)
+
+
+# Set by main(); None (the default, and in unit tests) disables the check.
+_quota_reserve = None
+
+
 def format_status_counts(counts: dict) -> str:
     """Compact per-label outcome summary, e.g. '✅120 ❌3 🔄2 ⏳4'."""
     parts = [f"{STATUS_EMOJI[s]}{counts[s]}" for s in STATUS_ORDER if counts.get(s)]
@@ -47,16 +139,37 @@ def run_gh_command(args: list[str], max_retries: int = 10) -> dict:
     the utilization numerator whenever GH API hiccuped, severely
     undercounting busy time on busy days.
     """
-    last_err = ""
+    # A stalled gh process must not occupy a worker until the workflow's
+    # 55-minute timeout. Bound both each request and the whole retry loop.
+    deadline = time.monotonic() + 120
+    last_err = "retry budget exhausted"
+    attempts = 0
     for attempt in range(max_retries):
-        result = subprocess.run(
-            ["gh", "api"] + args,
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode == 0:
-            return json.loads(result.stdout)
-        last_err = result.stderr or "(no stderr)"
+        if _quota_reserve is not None:
+            # Retries spend quota too, so every attempt is checked. Time
+            # spent paused for the quota to reset is not request time, so
+            # it doesn't use up this call's retry budget.
+            paused_from = time.monotonic()
+            _quota_reserve.before_request()
+            deadline += time.monotonic() - paused_from
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        attempts += 1
+        request_timeout = min(30, remaining)
+        try:
+            result = subprocess.run(
+                ["gh", "api"] + args,
+                capture_output=True,
+                text=True,
+                timeout=request_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            last_err = f"request timeout after {request_timeout:.1f}s"
+        else:
+            if result.returncode == 0:
+                return json.loads(result.stdout)
+            last_err = result.stderr or "(no stderr)"
         # Detect retryable conditions: HTTP 5xx, secondary rate limit, abuse
         # detection, network resets. 4xx other than 429 are non-retryable.
         retryable = any(
@@ -76,12 +189,20 @@ def run_gh_command(args: list[str], max_retries: int = 10) -> dict:
                 "timeout",
             )
         )
-        if not retryable:
+        if not retryable or attempts >= max_retries:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             break
         # Exponential backoff with jitter, capped at 60s.
-        delay = min(60, (2**attempt) + random.uniform(0, 1))
+        delay = min(60, (2**attempt) + random.uniform(0, 1), remaining)
+        print(
+            f"Retrying {args[0]} after attempt {attempts}: "
+            f"{last_err.strip()[:200]} (waiting {delay:.1f}s)",
+            flush=True,
+        )
         time.sleep(delay)
-    raise Exception(f"gh api failed after {max_retries} attempts: {last_err[:300]}")
+    raise RuntimeError(f"gh api failed after {attempts} attempts: {last_err[:300]}")
 
 
 def get_workflow_runs(
@@ -117,18 +238,24 @@ def get_workflow_runs(
     upper_str = None  # walking upper bound (inclusive), None = now
     pages_used = 0
     truncated = False
+    stopped_for_quota = False
     while True:
         created_q = f"{since_str}..{upper_str}" if upper_str else f">={since_str}"
         chunk = []
         chunk_total = None
         page = 1
         while True:
-            data = run_gh_command(
-                [
-                    f"repos/{repo}/actions/runs"
-                    f"?per_page=100&page={page}&created={created_q}",
-                ]
-            )
+            try:
+                data = run_gh_command(
+                    [
+                        f"repos/{repo}/actions/runs"
+                        f"?per_page=100&page={page}&created={created_q}",
+                    ]
+                )
+            except QuotaReserveReached:
+                # Keep the newest part of the window that was listed.
+                stopped_for_quota = True
+                break
             pages_used += 1
             if chunk_total is None:
                 chunk_total = data.get("total_count", 0)
@@ -150,6 +277,9 @@ def get_workflow_runs(
             new_runs.append(r)
         runs.extend(new_runs)
 
+        if stopped_for_quota:
+            truncated = True
+            break
         if chunk_total is not None and len(chunk) >= chunk_total:
             break  # saw everything matching this range -> reached `since`
         if pages_used >= max_pages:
@@ -172,8 +302,9 @@ def get_workflow_runs(
     if truncated:
         print(
             f"WARNING: run listing truncated at {len(runs)} runs "
-            f"(request budget {max_pages} pages exhausted or cursor "
-            f"stalled). The oldest part of the window is missing."
+            f"(request budget {max_pages} pages exhausted, cursor "
+            f"stalled, or API quota reserve reached). The oldest part of "
+            f"the window is missing."
         )
     return runs, truncated
 
@@ -462,8 +593,95 @@ _NON_GPU_WORKFLOW_HINTS = (
     "model inventory",
 )
 
+# These high-volume metadata workflows only run on ubuntu-latest, and not every
+# run ends within the short-run gate below. Match paths, not PR-controlled run
+# titles: a GPU test can mention either workflow name.
+_HOSTED_ONLY_WORKFLOW_PATHS = {
+    ".github/workflows/pr-check-comment.yml",
+    ".github/workflows/pr-title.yml",
+}
 
-def _likely_no_gpu_jobs(workflow_name: str) -> bool:
+
+def percentile(values: list[float], p: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[int(round((len(ordered) - 1) * p))]
+
+
+def queue_timeline(
+    jobs: list[dict],
+    window_start: datetime,
+    window_end: datetime,
+    bucket_minutes: int = 60,
+) -> list[dict]:
+    """Per-bucket queue backlog and wait p90, for the Lark timeline card.
+
+    `backlog` is the sweep-line counter calculate_concurrency_metrics reduces
+    to a single peak, kept per bucket; `p90_wait_min` covers only the jobs
+    picked up inside the bucket, so a bucket can show a deep backlog and no
+    p90 at all.
+    """
+    # Buckets start on the hour so the x-axis labels mean what they say. The
+    # partly-covered hour window_start lands in is dropped rather than reported
+    # short; on a 24h window it would also repeat the last bucket's label.
+    bucket = timedelta(minutes=bucket_minutes)
+    origin = window_start.replace(minute=0, second=0, microsecond=0)
+    if origin < window_start:
+        origin += bucket
+    starts = []
+    t = origin
+    while t < window_end:
+        starts.append(t)
+        t += bucket
+    if not starts:
+        return []
+    peaks = [0] * len(starts)
+
+    def bucket_index(when: datetime) -> int:
+        """Bucket `when` falls in. Callers drop anything before origin."""
+        offset = (when - origin).total_seconds() // (bucket_minutes * 60)
+        return min(len(starts) - 1, int(offset))
+
+    events = []
+    for job in jobs:
+        created_at, queue_end = job.get("created_at"), job.get("queue_end")
+        if not created_at or not queue_end or created_at >= queue_end:
+            continue
+        if queue_end < window_start or created_at > window_end:
+            continue
+        events.append((max(created_at, window_start), 1))
+        events.append((min(queue_end, window_end), -1))
+    # Level between two events applies to every bucket the gap spans, so a
+    # backlog that persists without any event still shows in later buckets.
+    events.sort(key=lambda e: (e[0], e[1] == 1))
+    current, prev_time = 0, window_start
+    for event_time, delta in events + [(window_end, 0)]:
+        if current > 0 and event_time > prev_time and event_time >= origin:
+            first = bucket_index(max(prev_time, origin))
+            for i in range(first, bucket_index(event_time) + 1):
+                peaks[i] = max(peaks[i], current)
+        current += delta
+        prev_time = event_time
+
+    waits: list[list[float]] = [[] for _ in starts]
+    for job in jobs:
+        start = job.get("start")
+        if start is None or start < origin or start > window_end:
+            continue
+        waits[bucket_index(start)].append(job["queue_time"])
+    return [
+        {
+            "start": starts[i].strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "backlog": peaks[i],
+            "started": len(waits[i]),
+            "p90_wait_min": (percentile(waits[i], 0.9) or 0.0) / 60,
+        }
+        for i in range(len(starts))
+    ]
+
+
+def _likely_no_gpu_jobs(workflow_name: str, workflow_path: str = "") -> bool:
     """Heuristic: skip per-run job-fetch for workflows that don't dispatch
     to self-hosted GPU runners. The GH API rate limit is the bottleneck on
     busy 24h windows where ~18k workflow runs fire — but only a fraction
@@ -471,6 +689,8 @@ def _likely_no_gpu_jobs(workflow_name: str) -> bool:
     on GPU runners. Skipping the bookkeeping/docs/lint/release runs cuts
     the API call budget roughly in half.
     """
+    if workflow_path in _HOSTED_ONLY_WORKFLOW_PATHS:
+        return True
     if not workflow_name:
         return False
     n = workflow_name.lower()
@@ -482,6 +702,7 @@ def calculate_utilization(
     hours: float = 24,
     runner_filter: str = None,
     lookback_hours: float = None,
+    job_name_filter: str = None,
 ):
     """Calculate runner utilization metrics.
 
@@ -509,7 +730,21 @@ def calculate_utilization(
     skipped_non_gpu = 0
     skipped_lookback = 0
     for r in all_runs:
-        if _likely_no_gpu_jobs(r.get("name", "")):
+        # Skipped/unapproved runs, and first attempts of any event that finished
+        # within a minute (gate jobs on ubuntu-latest), never touch a
+        # self-hosted runner. Dispatched and scheduled runs (e.g. rerun-test)
+        # go straight to a GPU runner, so they are always fetched.
+        if (
+            _likely_no_gpu_jobs(r.get("name", ""), r.get("path", ""))
+            or r.get("conclusion") in ("skipped", "action_required")
+            or (
+                r.get("event") not in ("workflow_dispatch", "schedule")
+                and r.get("status") == "completed"
+                and r.get("run_attempt") == 1
+                and parse_time(r["updated_at"]) - parse_time(r["run_started_at"])
+                < timedelta(minutes=1)
+            )
+        ):
             skipped_non_gpu += 1
             continue
         created_at = parse_time(r.get("created_at"))
@@ -620,6 +855,18 @@ def calculate_utilization(
                 failed_runs.append((run_id, err))
             elif jobs:
                 all_jobs.extend(jobs)
+
+    if job_name_filter:
+        import re as _re_jnf
+
+        _jnf = _re_jnf.compile(job_name_filter, _re_jnf.IGNORECASE)
+        n_before = len(all_jobs)
+        all_jobs = [j for j in all_jobs if _jnf.search(j.get("name") or "")]
+        print(
+            f"Job-name filter {job_name_filter!r}: kept "
+            f"{len(all_jobs)}/{n_before} jobs — utilization below reads as "
+            f"the share of each pool consumed by the matching jobs."
+        )
 
     print(f"Processing {len(all_jobs)} jobs...")
     if failed_runs:
@@ -781,6 +1028,7 @@ def calculate_utilization(
                 "saturation_pct": conc["saturation_pct"],
                 "peak_queue": conc["peak_queue"],
                 "status_counts": status_counts,
+                "queue_timeline": queue_timeline(jobs, window_start, window_end),
             }
         )
 
@@ -797,6 +1045,7 @@ def format_report(
     longest_waits: list = None,
     top_n: int = 20,
     coverage_hours: float = None,
+    stopped_for_quota: bool = False,
 ) -> str:
     """One compact summary table — original schema, fixed columns.
 
@@ -817,6 +1066,16 @@ def format_report(
         f"**Generated:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         "",
     ]
+    if stopped_for_quota:
+        # Covers the case the other warnings miss: a stop before any run
+        # was listed leaves an empty table with full coverage and no
+        # failed fetches.
+        lines.append(
+            "⚠️ **Quota warning**: the scan stopped early to leave the "
+            "shared GitHub API quota to CI jobs. The numbers below cover "
+            "only what was fetched before then, which may be nothing."
+        )
+        lines.append("")
     if coverage_hours < hours - 0.05:
         lines.append(
             f"⚠️ **Coverage warning**: the run listing hit the API safety "
@@ -956,11 +1215,58 @@ def main():
     parser.add_argument(
         "--filter", type=str, help="Filter runner labels (e.g., '5090', 'h200')"
     )
+    parser.add_argument(
+        "--job-name-filter",
+        type=str,
+        help=(
+            "Regex; only jobs whose NAME matches are counted (e.g. "
+            "'multimodal|diffusion'). Utilization then reads as the share "
+            "of each pool consumed by the matching jobs."
+        ),
+    )
     parser.add_argument("--output", type=str, help="Output file (default: stdout)")
+    parser.add_argument(
+        "--queue-series-out",
+        type=str,
+        help="Write the per-label hourly queue series as JSON (for the Lark card)",
+    )
+    parser.add_argument(
+        "--quota-reserve",
+        type=float,
+        default=0.4,
+        help=(
+            "Share of the API quota to leave for CI jobs, which use the same "
+            "installation token. The scan pauses or stops below it (0 disables)"
+        ),
+    )
+    parser.add_argument(
+        "--quota-max-wait-minutes",
+        type=float,
+        default=120,
+        help=(
+            "Total time the scan may pause for the quota to reset. The quota "
+            "resets hourly, so the default covers two full resets"
+        ),
+    )
     args = parser.parse_args()
 
+    global _quota_reserve
+    if args.quota_reserve > 0:
+        _quota_reserve = QuotaReserve(
+            args.quota_reserve, args.quota_max_wait_minutes * 60
+        )
+
     results, fetch_failure_pct, longest_waits, coverage_hours = calculate_utilization(
-        args.repo, args.hours, args.filter, lookback_hours=args.lookback_hours
+        args.repo,
+        args.hours,
+        args.filter,
+        lookback_hours=args.lookback_hours,
+        job_name_filter=args.job_name_filter,
+    )
+    title_suffix = (
+        f" — jobs matching {args.job_name_filter!r} only"
+        if args.job_name_filter
+        else ""
     )
     report = format_report(
         results,
@@ -968,7 +1274,25 @@ def main():
         fetch_failure_pct,
         longest_waits=longest_waits,
         coverage_hours=coverage_hours,
+        stopped_for_quota=_quota_reserve is not None and _quota_reserve.stopped,
     )
+    if args.job_name_filter:
+        report = report.replace(
+            "# Runner Utilization Report",
+            "# Runner Utilization Report" + title_suffix,
+            1,
+        )
+
+    if args.queue_series_out:
+        # Every bucket carries its own start, so the window needs no separate
+        # field -- and cannot drift from the one calculate_utilization used.
+        series = {
+            "bucket_minutes": 60,
+            "labels": {r["label"]: r["queue_timeline"] for r in results},
+        }
+        with open(args.queue_series_out, "w") as f:
+            json.dump(series, f)
+        print(f"Queue series written to {args.queue_series_out}")
 
     if args.output:
         with open(args.output, "w") as f:

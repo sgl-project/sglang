@@ -15,15 +15,33 @@
 import logging
 from abc import ABC
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
+import msgspec
 import numpy as np
 import torch
 
 from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
 
+if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
+
 logger = logging.getLogger(__name__)
+
+
+class SnapshotGrid(msgspec.Struct, frozen=True):
+    """Prefix-relative state boundaries supplied by the model's prefill kernel."""
+
+    chunk_size: int
+
+    @classmethod
+    def for_model(cls, model_config: "ModelConfig") -> "SnapshotGrid":
+        # Models without a chunk override use the kernel's 64-token default.
+        return cls(getattr(model_config.hf_text_config, "mamba_chunk_size", 64))
+
+    def is_last_complete(self, depth: int, *, prefix: int, end: int) -> bool:
+        return depth == prefix + (end - prefix) // self.chunk_size * self.chunk_size
 
 
 def extra_groups_for_head_shards(ngroups: int, tp_size: int):
@@ -111,6 +129,7 @@ def mamba2_state_dtype(config=None) -> Mamba2StateDType:
 class BaseLinearStateParams(ABC):
     dtype: Mamba2StateDType = field(default_factory=lambda: mamba2_state_dtype(None))
     layers: list[int]
+    is_mamba2_ssd: bool = False
 
     @property
     def mamba_cache_per_req(self) -> int:
@@ -134,7 +153,18 @@ class BaseLinearStateParams(ABC):
         h_k = self.shape.num_k_heads_per_tp
         conv_b = self.dtype.conv.itemsize
         fp32_b = 4
-        if self.is_kda:
+        if self.is_mamba2_ssd:
+            bf16_b = torch.bfloat16.itemsize
+            per_layer = (
+                record_len
+                * (
+                    hv * v_dim * bf16_b
+                    + self.mamba2_local_groups * k_dim * bf16_b
+                    + hv * fp32_b
+                )
+                + fp32_b  # int32 cursor
+            )
+        elif self.is_kda:
             per_layer = (
                 hv * record_len * v_dim * conv_b  # rawv
                 + h_k * record_len * k_dim * conv_b  # rawk
@@ -155,6 +185,11 @@ class BaseLinearStateParams(ABC):
                     + h_k * record_len * k_dim * conv_b  # normalized-k low part
                 )
         return per_layer * len(self.layers)
+
+    @property
+    def mamba2_local_groups(self) -> int:
+        hv, v_dim, k_dim = self.shape.temporal
+        return (self.shape.conv[0][0] - hv * v_dim) // (2 * k_dim)
 
     @property
     def is_kda(self) -> bool:
@@ -240,6 +275,73 @@ class Mamba2StateShape:
             conv_kernel=conv_kernel,
             num_k_heads_per_tp=num_k_heads_per_tp,
             conv_shard_groups=conv_shard_groups,
+        )
+
+    @staticmethod
+    def create_short_conv(hidden_size: int, conv_kernel: int) -> "Mamba2StateShape":
+        """LFM2 short convolutions have no temporal SSM state."""
+        from sglang.srt.runtime_context import get_parallel
+
+        try:
+            tp_size = get_parallel().attn_tp_size
+        except (AssertionError, RuntimeError):
+            tp_size = 1
+
+        return Mamba2StateShape.create(
+            tp_world_size=tp_size,
+            intermediate_size=hidden_size,
+            n_groups=1,
+            num_heads=tp_size,  # One head per rank keeps the empty state divisible.
+            head_dim=hidden_size,
+            state_size=0,
+            conv_kernel=conv_kernel,
+        )
+
+    @staticmethod
+    def create_full_rank(
+        *,
+        tp_world_size: int,
+        intermediate_size: int,
+        state_size: int,
+        conv_kernel: int,
+    ) -> "Mamba2StateShape":
+        """State shape for a full-rank (``head_dim == 1``) selective-scan mixer.
+
+        This is the layout used by Mamba-1 mixers (e.g. Falcon-Mamba,
+        state-spaces Mamba).
+
+        Two things differ from Mamba-2 (:meth:`create`):
+
+        - The causal conv is applied over ``intermediate_size`` ONLY. In Mamba-1
+          the ``B``/``C`` selection matrices are produced by ``x_proj`` *after*
+          the conv, so (unlike Mamba-2) they are not part of the conv input and
+          ``conv_dim == intermediate_size``.
+        - The SSM ``A`` matrix / state is full-rank per channel with shape
+          ``(intermediate_size, state_size)``. We express this on the Mamba-2
+          head layout as ``num_heads = intermediate_size`` and ``head_dim = 1``
+          (``n_groups`` implicitly 1, ``B``/``C`` shared across channels) so the
+          shared Mamba2 attention backend, memory pool, and
+          ``selective_state_update`` kernel drive it unchanged.
+        """
+        assert intermediate_size % tp_world_size == 0, (
+            f"Mamba-1 intermediate_size ({intermediate_size}) must be divisible "
+            f"by tp_world_size ({tp_world_size})"
+        )
+        conv_dim = intermediate_size
+        conv_state_shape = (divide(conv_dim, tp_world_size), conv_kernel - 1)
+        # (num_heads // tp, head_dim, state_size) with head_dim == 1.
+        temporal_state_shape = (divide(intermediate_size, tp_world_size), 1, state_size)
+        return Mamba2StateShape(
+            conv=[conv_state_shape],
+            temporal=temporal_state_shape,
+            intermediate_size=intermediate_size,
+            conv_dim=conv_dim,
+            ssm_state_size=state_size,
+            num_heads=intermediate_size,
+            head_dim=1,
+            state_size=state_size,
+            conv_kernel=conv_kernel,
+            num_k_heads_per_tp=1,
         )
 
 
