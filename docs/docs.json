@@ -916,6 +916,14 @@
     {
       "source": "/diffusion.html",
       "destination": "/docs/sglang-diffusion/index"
+    },
+    {
+      "source": "/cookbook/diffusion/MAGI/MAGI-2",
+      "destination": "/cookbook/diffusion/SandAI/MAGI-2-preview"
+    },
+    {
+      "source": "/cookbook/diffusion/MAGI/MAGI-2-Base",
+      "destination": "/cookbook/diffusion/SandAI/MAGI-2"
     }
   ],
   "colors": {
@@ -924,19 +932,18 @@
     "dark": "#9e3908"
   },
   "background": {
-    "decoration": "grid",
     "color": {
       "dark": "#1d1d1d",
-      "light": "#fffcfb"
+      "light": "#ffffff"
     }
   },
   "fonts": {
     "heading": {
-      "family": "Inter",
+      "family": "Plus Jakarta Sans",
       "weight": 600
     },
     "body": {
-      "family": "Inter",
+      "family": "Hanken Grotesk",
       "weight": 400
     }
   },
@@ -1040,6 +1047,7 @@
               "docs/advanced_features/hybrid_model_memory",
               "docs/advanced_features/sglang_simulator",
               "docs/advanced_features/vlm_query",
+              "docs/advanced_features/vlm_performance_tuning",
               "docs/advanced_features/dp_for_multi_modal_encoder",
               "docs/advanced_features/cuda_graph_for_multi_modal_encoder",
               "docs/advanced_features/breakable_cuda_graph",
@@ -1207,6 +1215,7 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_4",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/hy3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k2_6",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k3",
@@ -1232,6 +1241,7 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v3_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_1_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_pro",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_2",
@@ -1346,6 +1356,7 @@
                   {
                     "group": "Cloudflare",
                     "pages": [
+                      "cookbook/autoregressive/Cloudflare/clef-2",
                       "cookbook/autoregressive/Cloudflare/clef"
                     ]
                   },
@@ -1368,6 +1379,12 @@
                       "cookbook/autoregressive/DeepSeek/DeepSeek-Math-V2",
                       "cookbook/autoregressive/DeepSeek/DeepSeek-OCR",
                       "cookbook/autoregressive/DeepSeek/DeepSeek-OCR-2"
+                    ]
+                  },
+                  {
+                    "group": "DiffuSpace",
+                    "pages": [
+                      "cookbook/autoregressive/DiffuSpace/Clover-35B-A3B-Preview"
                     ]
                   },
                   {
@@ -1428,6 +1445,7 @@
                   {
                     "group": "InclusionAI",
                     "pages": [
+                      "cookbook/autoregressive/InclusionAI/Ling-3.3-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.2-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.2-air",
                       "cookbook/autoregressive/InclusionAI/Ling-3.1-flash",
@@ -1745,13 +1763,6 @@
                     ]
                   },
                   {
-                    "group": "MAGI",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/diffusion/MAGI/MAGI-2"
-                    ]
-                  },
-                  {
                     "group": "Meituan",
                     "pages": [
                       "cookbook/diffusion/LongCat/LongCat-Image"
@@ -1809,6 +1820,14 @@
                     "tag": "NEW",
                     "pages": [
                       "cookbook/diffusion/Runway/Praxis-1"
+                    ]
+                  },
+                  {
+                    "group": "Sand.ai",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/SandAI/MAGI-2",
+                      "cookbook/diffusion/SandAI/MAGI-2-preview"
                     ]
                   },
                   {

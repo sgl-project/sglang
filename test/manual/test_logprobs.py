@@ -241,10 +241,7 @@ class TestLogprobsDense(unittest.TestCase):
         chunk_size = kwargs.pop("chunk_size", None)
         if chunk_size is not None:
             print(f"Setting chunk size to {chunk_size}")
-            os.environ["SGLANG_ENABLE_LOGPROB_CHUNK"] = "True"
-            os.environ["SGLANG_LOGPROB_CHUNK_SIZE"] = str(chunk_size)
-        else:
-            os.environ["SGLANG_ENABLE_LOGPROB_CHUNK"] = "False"
+        os.environ["SGLANG_LOGPROB_CHUNK_SIZE"] = str(chunk_size or 0)
 
         # Create engine with merged configuration
         engine_config = {**DEFAULT_ENGINE_CONFIG, **kwargs}
@@ -506,9 +503,6 @@ def main():
             print(f"   python {__file__} gen")
             print(f"   This will download ShareGPT data and generate a local baseline.")
             return 1
-
-        # Set environment variable for testing
-        os.environ["RETURN_ORIGINAL_LOGPROB"] = "True"
 
         # Create test instance and run
         test_instance = TestLogprobsDense()
