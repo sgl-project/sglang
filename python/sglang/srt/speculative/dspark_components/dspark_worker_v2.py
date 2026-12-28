@@ -1,6 +1,8 @@
+from __future__ import annotations
+
 import logging
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol, runtime_checkable
 
 import torch
 
@@ -19,6 +21,7 @@ from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -37,7 +40,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     build_draft_kv_ring,
@@ -97,17 +100,30 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     draft_folds_static_commit,
     target_model_type,
 )
-from sglang.srt.speculative.online_acceptance_estimator import OnlineAcceptanceEstimator
+from sglang.srt.speculative.online_acceptance_estimator import (
+    OnlineAcceptanceEstimator,
+)
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
     RaggedVerifyMode,
     read_ragged_verify_mode,
 )
-from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
+from sglang.srt.speculative.spec_sampling_mask import (
+    SpeculativeSamplingMaskCapture,
+)
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
-from sglang.srt.speculative.spec_utils import draft_pp_context, draft_tp_context
-from sglang.srt.utils import is_cuda, is_cuda_alike, is_hip, is_npu
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.speculative.spec_utils import (
+    draft_pp_context,
+    draft_tp_context,
+)
+from sglang.srt.utils import (
+    is_cuda,
+    is_cuda_alike,
+    is_gfx942_supported,
+    is_hip,
+    is_npu,
+)
+from sglang.srt.utils.device import async_h2d, empty_device_cache
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -175,6 +191,17 @@ def _validate_dp_deepep_draft(draft_spec: DraftParallelSpec) -> None:
         )
 
 
+def _can_allocate(device: str, num_bytes: int) -> bool:
+    try:
+        probe = torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+    except torch.OutOfMemoryError:
+        return False
+    del probe
+    # The graph pool cannot take blocks the default pool keeps cached.
+    empty_device_cache()
+    return True
+
+
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
@@ -186,8 +213,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_relayed_in_graph_steps = 0
     _runtime = None
 
-    def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
-        return [("draft", self.draft_model_runner)] if self._hosts_draft else []
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
+        return (self.draft_model_runner,) if self._hosts_draft else ()
 
     def refresh_weight_copies(self) -> None:
         if not self._hosts_draft:
@@ -505,16 +532,19 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
         self._target_is_ergo = target_model_type(self.target_worker) == "ergo"
-        static_mode = (
-            self._verify_planner.mode_value == "static"
-            and not get_parallel().attn_dp_enabled
-            and get_parallel().pp_size == 1
+        static_pp1 = (
+            self._verify_planner.mode_value == "static" and parallel.pp_size == 1
         )
-        dsv41_static = static_mode and target_is_dsv41 and self._draft_is_moe
+        # Static verify can accept from target input_ids without a folded proposal.
+        self._standalone_static_accept = static_pp1 and _is_npu
+        static_allowed = self._standalone_static_accept or (
+            static_pp1 and not parallel.attn_dp_enabled
+        )
+        dsv41_static = static_allowed and target_is_dsv41 and self._draft_is_moe
         from sglang.srt.models.dspark_mla import MLADSparkModel
 
         self._enable_ring_static_epilogue = (
-            static_mode
+            static_allowed
             and not dsv41_static
             and is_cuda()
             and get_spec().speculative_dflash_draft_kv_ring
@@ -529,13 +559,14 @@ class DSparkWorkerV2(BaseSpecWorker):
         # The KV pools do not exist yet; alloc_memory_pool checks that the draft
         # really folds once they do.
         self._static_epilogue_needs_draft_fold = (
-            static_mode
+            static_allowed
             and not dsv41_static
             and not self._enable_ring_static_epilogue
             and getattr(self.draft_model, "folds_static_verify_commit", False)
         )
         static_epilogue_supported = (
-            dsv41_static
+            self._standalone_static_accept
+            or dsv41_static
             or self._static_epilogue_needs_draft_fold
             or self._enable_ring_static_epilogue
         )
@@ -836,6 +867,30 @@ class DSparkWorkerV2(BaseSpecWorker):
             "update_mamba_state_after_mtp_verify",
         )
 
+    def _fits_below_memory_gate(self, available_mem: float) -> bool:
+        # gfx942: amdgpu_amdkfd_get_available_memory counts buffers rounded up to 2 MB,
+        # so it reads low after thousands of graphs; a real 1 GB allocation decides.
+        tried = is_gfx942_supported()
+        if tried and self._tp_sync.group_all(
+            SpecTpSyncSite.DSPARK_MEM,
+            flag=_can_allocate(device=self.device, num_bytes=1 << 30),
+            group=self._draft_graph_group,
+        ):
+            logger.info(
+                "Capture DSpark draft cuda graph: %.2f GB GPU memory is reported "
+                "available after target backend initialization, and 1 GB could "
+                "be allocated.",
+                available_mem,
+            )
+            return True
+        logger.warning(
+            "Disable DSpark draft cuda graph because only %.2f GB GPU "
+            "memory is available after target backend initialization%s.",
+            available_mem,
+            ", and 1 GB could not be allocated on every rank" if tried else "",
+        )
+        return False
+
     def init_cuda_graphs(self):
         if not self._hosts_draft:
             return
@@ -846,14 +901,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.gpu_id,
             group=self._draft_graph_group,
         )
-        if is_cuda_alike() and capture_decode_cuda_graph:
-            if available_mem < 1.0:
-                capture_decode_cuda_graph = False
-                logger.warning(
-                    "Disable DSpark draft cuda graph because only %.2f GB GPU "
-                    "memory is available after target backend initialization.",
-                    available_mem,
-                )
+        if is_cuda_alike() and capture_decode_cuda_graph and available_mem < 1.0:
+            capture_decode_cuda_graph = self._fits_below_memory_gate(available_mem)
         with draft_pp_context(), self._draft_context():
             if capture_decode_cuda_graph:
                 # Keep the draft model graph enabled when folded proposal is
@@ -944,17 +993,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
         self._verify_planner.set_forced_budget_frac(frac)
 
-    def dump_info_records(self) -> Optional[dict]:
-        if not self._hosts_draft:
-            return None
-        return self._observers.dump_info_records()
-
     def clear_info_records(self) -> None:
         if not self._hosts_draft:
             return
         self._observers.clear_info_records()
 
-    def block_accept_estimate_log_suffix(self) -> Optional[str]:
+    def extra_internal_state(self) -> dict[str, Any]:
+        if not self._hosts_draft:
+            return {}
+        info_record = self._observers.dump_info_records()
+        if info_record is None:
+            return {}
+        return {"dspark_info_record": info_record}
+
+    def spec_metrics_log_suffix(self) -> Optional[str]:
         if not self._hosts_draft:
             return None
         return self._observers.block_accept_estimate_log_suffix()
@@ -1317,7 +1369,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
-            and proposal.folded
+            and (proposal.folded or self._standalone_static_accept)
             # The epilogue's in-graph accept is greedy (AcceptGreedy);
             # sampling batches must take the eager accept path even when the
             # draft proposal itself folded.
