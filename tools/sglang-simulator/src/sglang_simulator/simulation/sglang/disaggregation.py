@@ -634,11 +634,13 @@ def install_transport_hooks():
         if runtime_context.get_disagg().disaggregation_mode in ("prefill", "decode"):
             return
         get_memory = getattr(runtime_context, "get_memory", None)
-        if (
-            get_memory is not None
-            and get_memory().hicache_storage_backend == "mooncake"
-        ):
-            return
+        if get_memory is not None:
+            memory = get_memory()
+            if (
+                memory.enable_hierarchical_cache
+                and memory.hicache_storage_backend == "mooncake"
+            ):
+                return
         return original_init(gpu_id=gpu_id)
 
     utils.get_kv_class = simulated_kv_class

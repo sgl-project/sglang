@@ -644,7 +644,15 @@ def test_simulator_uses_fake_classes_without_engine(transport_modules):
     engine.maybe_init_shared_mooncake_transfer_engine(gpu_id=0)
     assert calls[-1] == ("engine", 0)
     sys.modules["sglang.srt.runtime_context"].get_memory = lambda: SimpleNamespace(
-        hicache_storage_backend="mooncake"
+        enable_hierarchical_cache=False,
+        hicache_storage_backend="mooncake",
+    )
+    before = len(calls)
+    engine.maybe_init_shared_mooncake_transfer_engine(gpu_id=0)
+    assert len(calls) == before + 1
+    sys.modules["sglang.srt.runtime_context"].get_memory = lambda: SimpleNamespace(
+        enable_hierarchical_cache=True,
+        hicache_storage_backend="mooncake",
     )
     before = len(calls)
     engine.maybe_init_shared_mooncake_transfer_engine(gpu_id=0)
