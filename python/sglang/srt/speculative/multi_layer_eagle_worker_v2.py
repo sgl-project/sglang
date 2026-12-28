@@ -1149,7 +1149,12 @@ class MultiLayerEagleDraftWorker:
 
 
 class MultiLayerEagleWorkerV2(BaseSpecWorker):
+    _draft_worker: Optional[MultiLayerEagleDraftWorker] = None
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
+
+    @property
+    def draft_worker(self) -> Optional[MultiLayerEagleDraftWorker]:
+        return self._draft_worker
 
     def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         return tuple(self.draft_worker.draft_runner_list)
@@ -1193,11 +1198,33 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
+    def alloc_memory_pool(
+        self,
+        memory_pool_config=None,
+        req_to_token_pool=None,
+        token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
+    ):
+        self._draft_worker.alloc_memory_pool(
+            memory_pool_config=memory_pool_config,
+            req_to_token_pool=req_to_token_pool,
+            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            sampling_params_pool=sampling_params_pool,
+        )
+        self.req_to_token_pool = req_to_token_pool
+        self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
+
     def init_attention_backends(self):
-        super().init_attention_backends()
+        self._draft_worker.init_attention_backends()
         self._speculative_runtime_hooks = bind_eagle_runtime_hooks(
             self.target_worker, supports_sharded_verify=self.topk == 1
         )
+
+    def init_cuda_graphs(self):
+        self._draft_worker.init_cuda_graphs()
+
+    def cuda_graph_runners(self) -> list:
+        return self._draft_worker.cuda_graph_runners()
 
     @property
     def last_shared_read_runner(self):

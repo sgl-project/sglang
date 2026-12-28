@@ -17,7 +17,6 @@ use super::template_context::{
 use crate::chat_protocol::is_media_part_type;
 use crate::py::py_truthy;
 use crate::render::RenderError;
-use crate::render::reasoning::{EFFORT_TIERS, requested_effort};
 
 /// StepFun's templates (Step-3.5-Flash, Step-3.7-Flash, Step-5-Preview):
 /// Qwen3-Coder's tool-call format, tool results in a `tool_response` turn, and
@@ -52,7 +51,6 @@ pub(crate) fn render(
         return Err("Messages cannot be empty.".into());
     }
     validate_tool_choice(&request, &messages)?;
-    coerce_effort(&mut request)?;
     let args = prepare_model_jinja_args(&request, defaults, |kwargs| {
         validate_kwargs(&request, kwargs)
     })?;
@@ -154,30 +152,6 @@ fn validate_tool_choice(request: &Value, messages: &[Value]) -> Result<(), Strin
     if (1..names.len()).any(|i| names[..i].contains(&names[i])) {
         return Err("Tool names must be unique across request and message tools.".into());
     }
-    Ok(())
-}
-
-/// pydantic's `ReasoningEffortType` on the request's own effort (`reasoning`'s
-/// first, as `normalize_reasoning_inputs` reads it): a tier, or a float in
-/// [0, 0.99], numeric strings included. The float reaches the template, which
-/// cannot print it unless a kwargs effort replaces it.
-fn coerce_effort(request: &mut Value) -> Result<(), String> {
-    let Some(effort) = requested_effort(request).cloned() else {
-        return Ok(());
-    };
-    let float = match &effort {
-        Value::String(tier) if EFFORT_TIERS.contains(&tier.as_str()) => return Ok(()),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        Value::Number(number) => number.as_f64(),
-        _ => None,
-    }
-    .filter(|f| (0.0..=0.99).contains(f))
-    .ok_or_else(|| format!("invalid reasoning effort: {effort}"))?;
-    if let Some(reasoning) = request.get_mut("reasoning").and_then(Value::as_object_mut) {
-        reasoning.remove("effort");
-        reasoning.remove("reasoning_effort");
-    }
-    request["reasoning_effort"] = float.into();
     Ok(())
 }
 
