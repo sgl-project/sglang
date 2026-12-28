@@ -1,8 +1,7 @@
 """Endpoint-level tests for `/server_info`.
 
 `/server_info` is the introspection surface that external consumers
-(SGLang's own deprecated `/get_server_info` alias, monitoring tools,
-KV-aware routers) scrape to learn about the running server's
+(monitoring tools, KV-aware routers) scrape to learn about the running server's
 configuration. New `/server_info` behaviours should add their test
 classes to this file as the surface grows.
 
@@ -456,8 +455,6 @@ class TestServerInfoExistingFieldsPreserved(CustomTestCase):
     the fields existing consumers depend on may be silently dropped.
 
     Existing `/server_info` consumers in the wild include:
-      * SGLang's own deprecated `/get_server_info` (forwards to the
-        same handler).
       * External monitoring tools that scrape the full ServerArgs.
       * KV-aware routers reading `kv_events_config`, `page_size`,
         `dp_size` directly to derive subscription info (this is the

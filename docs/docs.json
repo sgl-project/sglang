@@ -916,6 +916,14 @@
     {
       "source": "/diffusion.html",
       "destination": "/docs/sglang-diffusion/index"
+    },
+    {
+      "source": "/cookbook/diffusion/MAGI/MAGI-2",
+      "destination": "/cookbook/diffusion/SandAI/MAGI-2-preview"
+    },
+    {
+      "source": "/cookbook/diffusion/MAGI/MAGI-2-Base",
+      "destination": "/cookbook/diffusion/SandAI/MAGI-2"
     }
   ],
   "colors": {
@@ -1207,6 +1215,7 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_4",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/hy3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k2_6",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k3",
@@ -1232,6 +1241,7 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v3_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_1_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_pro",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_2",
@@ -1753,13 +1763,6 @@
                     ]
                   },
                   {
-                    "group": "MAGI",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/diffusion/MAGI/MAGI-2"
-                    ]
-                  },
-                  {
                     "group": "Meituan",
                     "pages": [
                       "cookbook/diffusion/LongCat/LongCat-Image"
@@ -1817,6 +1820,14 @@
                     "tag": "NEW",
                     "pages": [
                       "cookbook/diffusion/Runway/Praxis-1"
+                    ]
+                  },
+                  {
+                    "group": "Sand.ai",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/SandAI/MAGI-2",
+                      "cookbook/diffusion/SandAI/MAGI-2-preview"
                     ]
                   },
                   {

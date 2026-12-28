@@ -84,7 +84,7 @@ class TestPPSpecConsistency(CustomTestCase):
                     num_threads=32,
                 )
             )
-            server_info = requests.get(f"{DEFAULT_URL_FOR_TEST}/get_server_info")
+            server_info = requests.get(f"{DEFAULT_URL_FOR_TEST}/server_info")
             accept_length = server_info.json()["internal_states"][0][
                 "avg_spec_accept_length"
             ]

@@ -109,7 +109,7 @@ def _mamba_text(slots: int, per_request: int, requests: Optional[int]) -> str:
 def _kv_tokens(kv_configurator, budget_bytes: int) -> int:
     """The tokens the KV cache holds in ``budget_bytes``, as SGLang's pool configurator sizes
     it."""
-    from sglang.srt.model_executor.pool_configurator import (
+    from sglang.srt.mem_cache.kv_cache_configurator import (
         create_memory_pool_configurator,
     )
 
