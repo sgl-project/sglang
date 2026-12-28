@@ -1,4 +1,4 @@
-"""Equivalence tests for the EagleDraftWorker topk=1 chain fast path.
+"""Equivalence tests for the EAGLEWorkerV2 topk=1 chain fast path.
 
 For topk=1 the draft tree degenerates to a chain, so `draft_forward` skips the
 cat/topk/sort/gather of the slow path and returns pre-allocated constants. These
@@ -15,7 +15,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
-from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
+from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -62,7 +62,7 @@ def _make_chain_lists(num_steps: int, bs: int):
 
 
 def _make_worker(num_steps: int, num_draft_tokens: int):
-    worker = object.__new__(EagleDraftWorker)
+    worker = object.__new__(EAGLEWorkerV2)
     worker.topk = 1
     worker.device = DEVICE
     worker.speculative_num_steps = num_steps
@@ -154,27 +154,22 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
         self.addCleanup(override.restore)
 
     def _make_adaptive_worker(self, runner_attn_backend):
-        """An EAGLEWorkerV2 with a draft worker whose state-machine fields are
-        filled with sentinels, sufficient to drive _override_worker_state /
-        apply_runtime_state without touching the GPU."""
+        """An EAGLEWorkerV2 whose state-machine fields are filled with sentinels,
+        sufficient to drive _override_worker_state / apply_runtime_state without
+        touching the GPU."""
         draft_runner = SimpleNamespace(
             draft_attn_backend=object(),
             attn_backend=runner_attn_backend,
         )
-        draft_worker = SimpleNamespace(
-            speculative_num_steps=2,
-            speculative_num_draft_tokens=3,
-            draft_attn_backend=object(),
-            draft_extend_attn_backend=object(),
-            cuda_graph_runner=object(),
-            cuda_graph_runner_for_draft_extend=object(),
-            draft_runner=draft_runner,
-            # _override_worker_state / apply_runtime_state call this hook; the
-            # topk=1 buffers are exercised by the fast-path tests above.
-            _rebuild_topk1_chain_buffers=lambda: None,
-        )
         worker = object.__new__(EAGLEWorkerV2)
-        worker._draft_worker = draft_worker
+        worker.draft_runner = draft_runner
+        worker.draft_attn_backend = object()
+        worker.draft_extend_attn_backend = object()
+        worker.cuda_graph_runner = object()
+        worker.cuda_graph_runner_for_draft_extend = object()
+        # _override_worker_state / apply_runtime_state call this hook; the
+        # topk=1 buffers are exercised by the fast-path tests above.
+        worker._rebuild_topk1_chain_buffers = lambda: None
         worker._target_worker = SimpleNamespace(
             model_runner=SimpleNamespace(
                 attn_backend=object(), decode_cuda_graph_runner=object()
@@ -188,7 +183,7 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             cuda_graph_bs_decode=None,
             disable_cuda_graph=False,
         )
-        return worker, draft_worker
+        return worker
 
     def test_override_worker_state_restores_runner_attn_backend(self):
         # build_adaptive_runtime_state runs init_attention_backend inside this
@@ -196,13 +191,13 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
         # not leak into the live worker.
         initial_backend = object()
         candidate_backend = object()
-        worker, dw = self._make_adaptive_worker(initial_backend)
+        worker = self._make_adaptive_worker(initial_backend)
 
         with worker._override_worker_state(3, 4):
-            dw.draft_runner.attn_backend = candidate_backend
-            self.assertIs(dw.draft_runner.attn_backend, candidate_backend)
+            worker.draft_runner.attn_backend = candidate_backend
+            self.assertIs(worker.draft_runner.attn_backend, candidate_backend)
 
-        self.assertIs(dw.draft_runner.attn_backend, initial_backend)
+        self.assertIs(worker.draft_runner.attn_backend, initial_backend)
 
 
 if __name__ == "__main__":

@@ -55,7 +55,7 @@ from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device_timer import device_timer_ctx
 
 if TYPE_CHECKING:
-    from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+    from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 
 _GREEDY_VARIANT = "greedy"
 
@@ -118,7 +118,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
     def __init__(
         self,
-        eagle_worker: EagleDraftWorker,
+        eagle_worker: EAGLEWorkerV2,
         *,
         draft_attn_backend=None,
         speculative_num_steps: Optional[int] = None,
@@ -126,7 +126,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         # Parse args
         self.eagle_worker = eagle_worker
         if not hasattr(eagle_worker, "model_runner"):
-            # V2: EagleDraftWorker
+            # V2: EAGLEWorkerV2
             self.model_runner = model_runner = eagle_worker.draft_runner
         else:
             self.model_runner = model_runner = eagle_worker.model_runner
