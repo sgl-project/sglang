@@ -20,7 +20,7 @@ from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     build_speculative_verify_target_probs,
 )
-from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.utils import is_hip, is_npu, is_sm100_supported
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
@@ -654,16 +654,17 @@ class SoftmaxTemp:
                 rows_per_request=rows_per_request,
             )
         # FlashInfer takes float32 only.
-        if (
-            _flashinfer_softmax is not None
-            and logits.dtype == torch.float32
-            and (is_hip() or not _deterministic_inference_enabled())
-        ):
-            return cls.flashinfer(
-                logits=logits,
-                temperatures=temperatures,
-                rows_per_request=rows_per_request,
-            )
+        if _flashinfer_softmax is not None and logits.dtype == torch.float32:
+            batch_invariant = not is_hip() and _deterministic_inference_enabled()
+            # The default kernels may reduce differently per batch size. FlashInfer's
+            # batch-invariant ones need datacenter Blackwell.
+            if not batch_invariant or is_sm100_supported():
+                return cls.flashinfer(
+                    logits=logits,
+                    temperatures=temperatures,
+                    rows_per_request=rows_per_request,
+                    batch_invariant=batch_invariant,
+                )
         return cls.triton(
             logits=logits,
             temperatures=temperatures,
@@ -705,19 +706,19 @@ class SoftmaxTemp:
         logits: torch.Tensor,
         temperatures: torch.Tensor,
         rows_per_request: int,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
         return softmax_temp_flashinfer(
             logits=logits,
             temperatures=temperatures,
             rows_per_request=rows_per_request,
+            batch_invariant=batch_invariant,
         )
 
 
 def _deterministic_inference_enabled() -> bool:
     from sglang.srt.runtime_context import get_context, get_exec
 
-    # FlashInfer can change its reduction with the batch size. The NVIDIA
-    # Triton path reduces each row independently with fixed tiling.
     return (
         get_context().is_config_namespace_published("exec")
         and get_exec().deterministic.enable_deterministic_inference
@@ -931,6 +932,7 @@ def softmax_temp_flashinfer(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
     rows_per_request: int,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     if _flashinfer_softmax is None:
         raise RuntimeError(
@@ -946,7 +948,11 @@ def softmax_temp_flashinfer(
         temperatures.reshape(bs).to(torch.float32), rows_per_request, dim=0
     ).contiguous()
     logits_2d = logits.to(torch.float32).contiguous()
-    return _flashinfer_softmax(logits=logits_2d, temperature=temp_per_row)
+    if not batch_invariant:
+        return _flashinfer_softmax(logits=logits_2d, temperature=temp_per_row)
+    return _flashinfer_softmax(
+        logits=logits_2d, temperature=temp_per_row, batch_invariant=True
+    )
 
 
 class MixedAcceptSelectResult(msgspec.Struct):
