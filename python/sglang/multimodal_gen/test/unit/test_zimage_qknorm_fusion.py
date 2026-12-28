@@ -11,11 +11,15 @@ from sglang.multimodal_gen.runtime.models.dits.zimage import (
     zimage_native_qk_rmsnorm,
     zimage_native_qk_rmsnorm_rope,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 HEAD_DIM = 128
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+@unittest.skipUnless(
+    torch.cuda.is_available() and current_platform.is_cuda(),
+    "requires NVIDIA CUDA",
+)
 class TestZImageQkNormFusion(unittest.TestCase):
     def _make_norm(self, seed):
         torch.manual_seed(seed)
