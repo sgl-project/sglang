@@ -527,15 +527,16 @@ def _send_page_indices(
     return async_d2h(pages), pages
 
 
-def _prefetch_last_send_indices(scheduler: Scheduler, batch: ScheduleBatch) -> None:
+def _prefetch_last_send_indices(scheduler: Scheduler, reqs: List[Req]) -> None:
     """Queue the host copies of the indices each request's last send takes
-    before the forward that ends its input launches. Queued at the send, after
-    the next forward's launch, they wait behind that forward's work on the
-    shared hardware queues, and the send waits for them. Unified memory may
-    remap ids before the send: not there."""
+    before the forward that ends its input launches, or on a stream that holds
+    no later forward's work. Queued at the send, after the next forward's
+    launch, they wait behind that forward's work on the shared hardware queues,
+    and the send waits for them. Unified memory may remap ids before the send:
+    not there."""
     if scheduler.enable_staging:
         return
-    for req in batch.reqs:
+    for req in reqs:
         sender = getattr(req, "disagg_kv_sender", None)
         if sender is None or not _send_takes_host_indices(sender):
             continue
@@ -1609,7 +1610,7 @@ class SchedulerDisaggregationPrefillMixin:
                 if batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
-                    _prefetch_last_send_indices(self, batch)
+                    _prefetch_last_send_indices(self, batch.reqs)
                     batch_result = self.run_batch(batch)
                     if self._war_barrier_is_coarse():
                         # Defer a whole-forward barrier past result processing: it and

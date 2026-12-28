@@ -13,7 +13,10 @@ import torch.distributed
 from sglang.srt.configs.model_config import dsa_kv_source_layers, is_deepseek_dsa
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
-from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
+from sglang.srt.disaggregation.prefill import (
+    _may_send_last_chunk_early,
+    _prefetch_last_send_indices,
+)
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     all_reduce_flags,
@@ -542,6 +545,25 @@ class SchedulerPPMixin:
             # Processing the result may rewrite the rows these copies read.
             self.schedule_stream.wait_stream(self.copy_stream)
 
+    def _pp_pd_prefetch_result_sends(self: Scheduler, batch: ScheduleBatch) -> None:
+        """Copy the indices of the last sends that this micro-batch's result makes
+        beside the schedule stream, which already holds later forwards' work. The
+        micro-batch's own forward has ended, and with it every earlier row write."""
+        reqs = [
+            req
+            for req in batch.reqs
+            # A chunked request may have its last chunk in flight.
+            if req is not batch.chunked_req
+            and req.rid not in self.disagg_prefill_early_sent_rids
+            and not is_aborted(req)
+        ]
+        if not reqs:
+            return
+        with self.copy_stream_ctx:
+            _prefetch_last_send_indices(self, reqs)
+        # Processing the result may rewrite the rows these copies read.
+        self.schedule_stream.wait_stream(self.copy_stream)
+
     def _pp_pd_send_last_chunk_early(
         self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
     ) -> None:
@@ -794,6 +816,7 @@ class SchedulerPPMixin:
                         # Its early sends must be made first; the queue is in
                         # launch order, so later forwards stay queued on the GPU.
                         self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
+                    self._pp_pd_prefetch_result_sends(self.mbs[next_mb_id])
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],
                         next_batch_result,

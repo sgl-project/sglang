@@ -1255,6 +1255,30 @@ class TestPPPrefillEarlySend(CustomTestCase):
             ],
         )
 
+    def test_result_sends_copy_their_rows_beside_the_schedule_stream(self):
+        # Not of a request with a chunk in flight, whose row that chunk still extends,
+        # nor of one whose send already left or never will.
+        self.enterContext(published_topology(pp_size=4))
+        stage = _PPEarlySendScheduler(is_last_rank=False)
+        ready, more, sent, gone = reqs = [
+            _early_req(rid, room)
+            for room, rid in enumerate(("ready", "more", "sent", "gone"))
+        ]
+        stage.disagg_prefill_early_sent_rids.add(sent.rid)
+        gone.to_finish = FINISH_ABORT("abort")
+        copied = []
+        with patch(
+            "sglang.srt.managers.scheduler_pp_mixin._prefetch_last_send_indices",
+            lambda _, reqs: copied.append(
+                ([req.rid for req in reqs], stage.current_stream)
+            ),
+        ):
+            stage._pp_pd_prefetch_result_sends(_launched(reqs, 5, chunked_req=more))
+            self.assertEqual(copied, [([ready.rid], "copy")])
+            self.assertEqual(stage.stream_ops, [("wait for", "copy")])
+            stage._pp_pd_prefetch_result_sends(_launched([sent], 6))
+        self.assertEqual(len(copied), 1)
+
     def test_last_stage_keeps_auxiliary_output_on_the_result_path(self):
         self.enterContext(published_topology(pp_size=2))
         batch = _launched([_early_req("done", 1)], 5)

@@ -18,7 +18,6 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.prefill import (
     SchedulerDisaggregationPrefillMixin,
-    _drop_send_prefetch,
     _prefetch_last_send_indices,
 )
 from sglang.srt.disaggregation.utils import TransferBackend
@@ -139,6 +138,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         )
         req = SimpleNamespace(
             rid="prefetched",
+            pending_bootstrap=False,
             bootstrap_host="10.0.0.1",
             kv=SimpleNamespace(req_pool_idx=0),
             origin_input_ids=[0] * total,
@@ -150,6 +150,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         events = []
         scheduler = SimpleNamespace(
             enable_staging=False,
+            tree_cache=None,
             token_to_kv_pool_allocator=SimpleNamespace(
                 page_size=page_size,
                 translate_kv_indices_for_transfer=lambda x: x,
@@ -174,7 +175,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         ):
-            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            _prefetch_last_send_indices(scheduler, [req])
         req.start_send_idx = page_size
         SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
         np.testing.assert_array_equal(np.asarray(sender.send.call_args.args[0]), [3, 4])
@@ -188,23 +189,40 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         ):
-            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            _prefetch_last_send_indices(scheduler, [req])
         req.start_send_idx = req.disagg_decode_prefix_len = page_size
         SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
         self.assertEqual(len(events), 3)
         self.assertIs(sender.send.call_args.kwargs["indices_event"], events[2])
         sender.drop_prefetched_send_indices.assert_not_called()
 
-        # The checkpoint's drop forgets them and tells the sender.
+        # So does a checkpoint that points the row at the tree's slots.
+        req.start_send_idx = page_size
         with patch(
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         ):
-            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
-        self.assertIsNotNone(req.disagg_send_prefetch)
-        _drop_send_prefetch(req)
-        self.assertIsNone(req.disagg_send_prefetch)
+            _prefetch_last_send_indices(scheduler, [req])
+
+        def checkpoint(rebound):
+            def rebind(req, cache):
+                if rebound:
+                    scheduler.req_to_token_pool.req_to_token += 10 * page_size
+                req.kv.row_rebound = rebound
+
+            with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache", rebind):
+                SchedulerDisaggregationPrefillMixin.checkpoint_disagg_prefill(
+                    scheduler, req
+                )
+
+        checkpoint(rebound=False)
+        sender.drop_prefetched_send_indices.assert_not_called()
+        checkpoint(rebound=True)
         sender.drop_prefetched_send_indices.assert_called_once_with()
+        SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+        np.testing.assert_array_equal(
+            np.asarray(sender.send.call_args.args[0]), [13, 14]
+        )
 
 
 class TestTryDcpPack(CustomTestCase):
