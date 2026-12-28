@@ -231,6 +231,134 @@ class TestSharedExpert(CustomTestCase):
             ):
                 self._fp8_shared_expert(*params)
 
+    def test_shared_expert_swiglu_limit(self):
+        dtype = torch.bfloat16
+        swiglu_limit = 10.0
+
+        for m in [2, 35]:
+            # BF16 (m=2 exercises tinygemm, m=35 exercises brgemm)
+            n, k = 64, 128
+            hidden_states = torch.randn(m, k, dtype=dtype) * 1.5
+            w1 = torch.randn(2 * n, k, dtype=dtype)
+            w2 = torch.randn(k, n, dtype=dtype) * (0.05 / math.sqrt(n))
+            fused_output = torch.randn(m, k, dtype=dtype) * 0.1
+            routed_scaling_factor = 2.0
+
+            ic0 = hidden_states.float() @ w1.float().t()
+            gate, up = ic0[..., :n], ic0[..., n:]
+            ic1 = (
+                (
+                    torch.nn.functional.silu(gate.clamp(max=swiglu_limit))
+                    * up.clamp(min=-swiglu_limit, max=swiglu_limit)
+                )
+                .to(dtype)
+                .float()
+            )
+            ref = (
+                ic1 @ w2.float().t() + fused_output.float() * routed_scaling_factor
+            ).to(dtype)
+
+            out = torch.ops.sgl_kernel.shared_expert_cpu(
+                hidden_states.clone(),
+                w1,
+                w2,
+                fused_output,
+                routed_scaling_factor,
+                True,
+                False,
+                False,
+                None,
+                None,
+                None,
+                False,
+                swiglu_limit,
+            )
+            atol = rtol = precision[dtype]
+            torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
+
+            # FP8 W8A16
+            n_fp8, k_fp8 = 128, 128
+            hidden_states = torch.randn(m, k_fp8, dtype=dtype) * 1.5
+            w1_fp32 = torch.randn(1, 2 * n_fp8, k_fp8)
+            w1_fp8 = (
+                (w1_fp32 * fp8_max)
+                .clamp(min=fp8_min, max=fp8_max)
+                .to(torch.float8_e4m3fn)
+            )
+            w2_fp32 = torch.randn(1, k_fp8, n_fp8)
+            w2_fp8 = (
+                (w2_fp32 * fp8_max)
+                .clamp(min=fp8_min, max=fp8_max)
+                .to(torch.float8_e4m3fn)
+            )
+            w1s = (
+                torch.rand(1, 2 * n_fp8 // BLOCK_N, k_fp8 // BLOCK_K) + 0.5
+            ) * factor_for_scale
+            w2s = (
+                torch.rand(1, k_fp8 // BLOCK_N, n_fp8 // BLOCK_K)
+                * factor_for_scale
+                * (0.05 / math.sqrt(n_fp8))
+            )
+            w1_scaled = scaled_weight(w1_fp8, w1s).view(2 * n_fp8, k_fp8)
+            w2_scaled = scaled_weight(w2_fp8, w2s).view(k_fp8, n_fp8)
+            w1_fp8, w2_fp8 = w1_fp8.squeeze(0), w2_fp8.squeeze(0)
+            w1s, w2s = w1s.squeeze(0), w2s.squeeze(0)
+            fused_output = torch.randn(m, k_fp8, dtype=dtype) * 0.1
+
+            ic0 = hidden_states.float() @ w1_scaled.float().t()
+            gate, up = ic0[..., :n_fp8], ic0[..., n_fp8:]
+            ic1 = (
+                (
+                    torch.nn.functional.silu(gate.clamp(max=swiglu_limit))
+                    * up.clamp(min=-swiglu_limit, max=swiglu_limit)
+                )
+                .to(dtype)
+                .float()
+            )
+            ref = (
+                ic1 @ w2_scaled.float().t()
+                + fused_output.float() * routed_scaling_factor
+            ).to(dtype)
+
+            out = torch.ops.sgl_kernel.shared_expert_cpu(
+                hidden_states.clone(),
+                torch.ops.sgl_kernel.convert_weight_packed(w1_fp8),
+                torch.ops.sgl_kernel.convert_weight_packed(w2_fp8),
+                fused_output,
+                routed_scaling_factor,
+                True,
+                False,
+                True,
+                w1s,
+                w2s,
+                [BLOCK_N, BLOCK_K],
+                True,
+                swiglu_limit,
+            )
+            torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
+
+        # INT8 W8A8 rejects clamp limit explicitly
+        m, n, k = 2, 64, 64
+        hidden_states = torch.randn(m, k, dtype=dtype)
+        w1_q, w1_s = per_token_quant_int8(torch.randn(2 * n, k, dtype=dtype))
+        w2_q, w2_s = per_token_quant_int8(torch.randn(k, n, dtype=dtype))
+        with self.assertRaises(RuntimeError):
+            torch.ops.sgl_kernel.shared_expert_cpu(
+                hidden_states,
+                w1_q,
+                w2_q,
+                None,
+                None,
+                True,
+                True,
+                False,
+                w1_s,
+                w2_s,
+                None,
+                False,
+                swiglu_limit,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
 )
@@ -86,6 +86,11 @@ class K31VerifyHostBinding:
         self.model = binding.model
         self.aux = None
         self.capture_layers = ()
+        # Set by the runner before install; the verify kernel taps only attn_res.
+        self.aux_hidden_stream = (
+            self.model.language_model.model.dspark_aux_hidden_stream
+        )
+        self.aux_stream_supported = self.aux_hidden_stream == "attn_res"
 
     def weights_view(self, context_length, *, query_width=8):
         # optional plugin: imported only when the megakernel is installed
