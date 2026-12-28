@@ -1391,6 +1391,43 @@ class OutputItemsTestCase(CustomTestCase):
         self.assertEqual(got, ("low", True, "incomplete_tool_call", "failed", lv, q, q))
         self.assertEqual(h, ["second", [{"type": "text", "text": "B"}], "next"])
 
+    def test_explicit_thinking_respects_default_thinking_env(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.environ import envs
+
+        srv = self.serving
+        srv.reasoning_parser = "deepseek-v4"
+        srv.template_manager.force_reasoning = False
+        srv.template_manager.reasoning_config = None
+        srv._reasoning_detector = SimpleNamespace(
+            reasoning_default="explicit_thinking"
+        )
+
+        for env_default, kwargs, reasoning, expected in (
+            (False, None, None, False),
+            (True, None, None, True),
+            (True, {"thinking": False}, None, False),
+            (True, {"thinking": True}, None, True),
+            (True, None, {"effort": "none"}, False),
+            (False, {"thinking": True}, None, True),
+        ):
+            with (
+                self.subTest(
+                    env_default=env_default, kwargs=kwargs, reasoning=reasoning
+                ),
+                envs.SGLANG_DEFAULT_THINKING.override(env_default),
+            ):
+                req = ResponsesRequest(
+                    model="m",
+                    input="hi",
+                    chat_template_kwargs=kwargs,
+                    reasoning=reasoning,
+                )
+                self.assertEqual(
+                    srv._is_thinking_enabled_for_request(req), expected
+                )
+
 
 @pytest.fixture(autouse=True)
 def isolated_response_config():

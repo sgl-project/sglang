@@ -131,6 +131,7 @@ from sglang.srt.entrypoints.search.web_tools import (
     extract_responses_web_tool_config,
     parse_tool_arguments,
 )
+from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
@@ -1644,7 +1645,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             if mode in ("thinking", "enable_thinking"):
                 return effort != "none"
             if mode in ("explicit_thinking", "explicit_enable_thinking"):
-                return False
+                return effort != "none" and bool(
+                    envs.SGLANG_DEFAULT_THINKING.get()
+                )
             return False
         if config.special_case == "always":
             return True
