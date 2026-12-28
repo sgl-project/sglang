@@ -30,6 +30,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -297,7 +298,7 @@ def _run_loop(is_last_rank, kv_writes, hf_config=None):
     stage.running_mbs, stage.last_mbs = [mock.Mock(), mock.Mock()], [None, None]
     stage.last_rank_comm_queue, stage._pp_local_outputs = deque(), {}
     stage.pp_outputs = stage._pp_skip_output_stream = None
-    stage.enable_staging = False
+    stage.enable_staging = stage._pp_prefill_draft_async_d2h = False
     # A receive no send matches, or a send no stage receives, hangs the ring.
     stage._pp_recv_dict_from_prev_stage.side_effect = AssertionError
     stage._pp_send_dict_to_next_stage.side_effect = AssertionError
@@ -382,18 +383,30 @@ class TestLocalResult(CustomTestCase):
 
     def test_last_stage_processes_the_outputs_it_kept(self):
         stage = _local_stage(is_last_rank=True)
+        stage._pp_prefill_draft_async_d2h = True
         prepared = []
+        draft = EagleDraftInput(
+            topk_p=torch.tensor([[0.5]]),
+            topk_index=torch.tensor([[3]]),
+            hidden_states=torch.tensor([[1.0, 2.0]]),
+            bonus_tokens=torch.tensor([7]),
+        )
 
         def prep(batch, meta, outputs):
             prepared.append(outputs)
-            return SimpleNamespace(logits_output=None, next_token_ids=torch.tensor([7]))
+            return SimpleNamespace(
+                logits_output=None,
+                next_token_ids=torch.tensor([7]),
+                next_draft_input=draft,
+                prefill_draft_host=None,
+            )
 
         stage._pp_prep_batch_result = prep
         ready, forward_done = object(), object()
         meta = PPBatchMetadata(
             can_run_cuda_graph=False, forward_done=forward_done, pd_local_result=True
         )
-        batch = _local_batch()
+        batch = _local_batch(chunked_req=None)
         kept = PPProxyTensors({"next_token_ids": torch.tensor([7])})
         # PP2: slot 0's send turn comes at its launch, its result one iteration on.
         _exchange(stage, 1, 0, 1, [batch, None], [meta, None], deque([(ready, kept)]))
@@ -404,6 +417,8 @@ class TestLocalResult(CustomTestCase):
         self.assertIsNone(outputs)
         self.assertEqual(prepared, [kept])
         self.assertEqual(result.next_token_ids.tolist(), [7])
+        # Copied before the completion event, so processing reads no device tensor.
+        self.assertEqual(result.prefill_draft_host.hidden_states.tolist(), [[1.0, 2.0]])
         self.assertEqual(stage._pp_local_outputs, {})
         # Behind the copy out of the forward's buffers and the forward itself.
         self.assertIs(completion.stream, stage.copy_stream)
