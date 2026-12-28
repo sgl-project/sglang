@@ -30,9 +30,19 @@ class TestVerifyCandidateGraph(CustomTestCase):
             verify_extra_tokens=6,
         )
         # A DeepSeek backend adds the verify rows itself.
-        executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
-        executor.verify_num_draft_tokens = 6
-        executor._verify_backend_self_adds_seq_lens_cache = True
+        model_runner = SimpleNamespace(
+            attn_backend=SimpleNamespace(make_forward_metadata_from_raw_verify=None),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type="deepseek_v41")
+            ),
+        )
+        executor = TargetVerifyExecutor(
+            target_worker=SimpleNamespace(model_runner=model_runner),
+            gamma=5,
+            verify_num_draft_tokens=6,
+            model_runner=model_runner,
+            tp_sync=SimpleNamespace(enabled=lambda site: False),
+        )
         batch = SimpleNamespace(seq_lens_cpu=torch.tensor([58, 10]), seq_lens_sum=68)
         layout = RaggedVerifyLayout.from_verify_lens(
             verify_lens_cpu=[6, 3], device="cpu", grid=[6, 12]
