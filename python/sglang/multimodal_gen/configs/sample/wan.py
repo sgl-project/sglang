@@ -271,9 +271,9 @@ class Wan2_2_TI2V_5B_SamplingParam(Wan2_2_Base_SamplingParams):
     )
 
     def resolve_teacache(self, precision: str) -> TeaCacheParams | None:
-        """Resolve a fresh calibration for the supported text-only schedule."""
         if (
             self.image_path
+            or self.progressive_mode != "fullres"
             or (self.height, self.width, self.num_frames) != (704, 1280, 81)
             or self.num_inference_steps != 40
             or self.guidance_scale != 5.0

@@ -1,3 +1,4 @@
+import os
 import unittest
 from types import SimpleNamespace
 from typing import Any, cast
@@ -9,12 +10,13 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import maybe_unpad_late
 from sglang.multimodal_gen.configs.pipeline_configs.wan import Wan2_2_TI2V_5B_Config
 from sglang.multimodal_gen.configs.sample.teacache import TeaCacheParams
 from sglang.multimodal_gen.configs.sample.wan import Wan2_2_TI2V_5B_SamplingParam
+from sglang.multimodal_gen.runtime.layers.linear import LinearBase
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.wan_ti2v import (
     expand_wan_ti2v_timestep,
     prepare_wan_ti2v_latents,
     prepare_wan_ti2v_sp_inputs,
-    prepare_wan_ti2v_teacache,
+    resolve_wan_ti2v_teacache,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
@@ -30,20 +32,75 @@ class TestWanTI2VTeaCache(unittest.TestCase):
             enable_torch_compile=False,
         )
 
-    def prepare(self, quant=None, *, cache_dit=False, sigmas=None, **overrides):
+    def resolve(
+        self,
+        quant=None,
+        *,
+        projection=None,
+        warmup=False,
+        cache_dit=False,
+        sigmas=None,
+        **overrides,
+    ):
         options: dict[str, Any] = dict(
             num_frames=81, num_inference_steps=40, enable_teacache=True
         )
         params = Wan2_2_TI2V_5B_SamplingParam(**(options | overrides))
         batch = Req(sampling_params=params, sigmas=sigmas)
-        model = SimpleNamespace(proj_out=SimpleNamespace(quant_config=quant))
-        prepare_wan_ti2v_teacache(
+        if warmup:
+            batch = batch.copy_as_warmup(4)
+        if projection is None:
+            projection = LinearBase(input_size=2, output_size=2)
+            projection.quant_config = quant
+        return resolve_wan_ti2v_teacache(
             batch=batch,
-            transformer=model,
+            projection=projection,
             server_args=cast(ServerArgs, self.server),
             cache_dit=cache_dit,
         )
-        return batch
+
+    def test_lora_projection_does_not_assume_unwrapped_weights(self):
+        from sglang.multimodal_gen.runtime.layers.lora.linear import (
+            ColumnParallelLinearWithLoRA,
+        )
+
+        projection = ColumnParallelLinearWithLoRA(torch.nn.Linear(2, 2))
+        self.assertIsNone(self.resolve(projection=projection))
+        custom = TeaCacheParams(coefficients=[1.0], teacache_thresh=0.25)
+        self.assertIs(
+            self.resolve(projection=projection, teacache_params=custom),
+            custom,
+        )
+
+    def test_calibration_requires_two_active_branches_and_full_resolution(self):
+        for degree in (1, 2):
+            self.server.cfg_parallel_degree = degree
+            for overrides in (
+                {"true_cfg_scale": 1.0},
+                {"negative_prompt": None},
+                {"progressive_mode": "dct"},
+                {"progressive_mode": "dct_rewind"},
+            ):
+                with self.subTest(degree=degree, overrides=overrides):
+                    self.assertIsNone(self.resolve(**overrides))
+
+    def test_request_gate_overrides_environment(self):
+        with patch.dict(os.environ, {"SGLANG_DIFFUSION_CFG_GATE_STEP": "0.5"}):
+            self.assertIsNone(self.resolve())
+            self.assertIsNotNone(self.resolve(cfg_gate_step=1.0))
+
+    def test_warmup_does_not_mask_incompatible_request_warnings(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.wan_ti2v import (
+            logger,
+        )
+
+        with self.assertNoLogs(logger, level="WARNING"):
+            self.assertIsNone(self.resolve(warmup=True))
+            self.assertIsNotNone(self.resolve())
+        for _ in range(2):
+            with self.assertLogs(logger, level="WARNING") as messages:
+                self.assertIsNone(self.resolve(num_inference_steps=50))
+            self.assertIn("Disabling TeaCache", messages.output[0])
 
     def test_online_weights_share_calibration_but_not_mutable_state(self):
         from sglang.multimodal_gen.runtime.layers.quantization.mxfp4_npu import (
@@ -51,19 +108,19 @@ class TestWanTI2VTeaCache(unittest.TestCase):
         )
         from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
 
-        reference = self.prepare().teacache_params
+        reference = self.resolve()
         self.assertGreater(reference.teacache_thresh, 0)
         self.assertEqual(reference.get_skip_step_range(40), (5, 39))
         for degree in (1, 2):
             self.server.cfg_parallel_degree = degree
             for quant in (None, MXFP8Config(), NPUMXFP4Config()):
                 with self.subTest(degree=degree, quant=quant):
-                    batch = self.prepare(quant)
-                    self.assertTrue(batch.enable_teacache)
-                    self.assertEqual(batch.teacache_params, reference)
-                    batch.teacache_params.coefficients.clear()
+                    fit = self.resolve(quant)
+                    self.assertIsNotNone(fit)
+                    self.assertEqual(fit, reference)
+                    fit.coefficients.clear()
                     self.assertTrue(reference.get_coefficients())
-                    self.assertEqual(self.prepare(quant).teacache_params, reference)
+                    self.assertEqual(self.resolve(quant), reference)
 
     def test_unverified_sources_and_schedules_do_not_inherit_the_fit(self):
         from sglang.multimodal_gen.runtime.layers.quantization.modelslim import (
@@ -86,9 +143,7 @@ class TestWanTI2VTeaCache(unittest.TestCase):
             {"enable_teacache": False},
         ):
             with self.subTest(options=options):
-                batch = self.prepare(**options)
-                self.assertFalse(batch.enable_teacache)
-                self.assertIsNone(batch.teacache_params)
+                self.assertIsNone(self.resolve(**options))
 
     def test_server_overrides_disable_automatic_reuse(self):
         for name, value in (
@@ -99,18 +154,18 @@ class TestWanTI2VTeaCache(unittest.TestCase):
             ("enable_torch_compile", True),
         ):
             with self.subTest(name=name), patch.object(self.server, name, value):
-                self.assertFalse(self.prepare().enable_teacache)
+                self.assertIsNone(self.resolve())
         self.server.pipeline_config.flow_shift = 3.0
-        self.assertFalse(self.prepare().enable_teacache)
+        self.assertIsNone(self.resolve())
 
     def test_custom_fit_takes_precedence_but_cache_dit_excludes_teacache(self):
         custom = TeaCacheParams(coefficients=[1.0, 0.0], teacache_thresh=0.2)
         for steps in (40, 50):
-            batch = self.prepare(num_inference_steps=steps, teacache_params=custom)
-            self.assertIs(batch.teacache_params, custom)
-            self.assertTrue(batch.enable_teacache)
+            self.assertIs(
+                self.resolve(num_inference_steps=steps, teacache_params=custom), custom
+            )
         with self.assertRaisesRegex(ValueError, "Cache-DiT"):
-            self.prepare(cache_dit=True, teacache_params=custom)
+            self.resolve(cache_dit=True, teacache_params=custom)
 
     def test_invalid_explicit_fit_never_falls_back_to_automatic_reuse(self):
         for coefficients, threshold in (
@@ -124,7 +179,7 @@ class TestWanTI2VTeaCache(unittest.TestCase):
                     coefficients=coefficients, teacache_thresh=threshold
                 )
                 with self.assertRaisesRegex(ValueError, "teacache_params"):
-                    self.prepare(teacache_params=params)
+                    self.resolve(teacache_params=params)
 
 
 class TestWanTI2VHelpers(unittest.TestCase):

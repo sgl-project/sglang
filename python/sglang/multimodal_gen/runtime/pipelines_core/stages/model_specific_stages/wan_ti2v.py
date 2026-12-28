@@ -6,10 +6,10 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     Wan2_2_TI2V_5B_Config,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import resolve_cfg_gate_step
 from sglang.multimodal_gen.configs.sample.teacache import TeaCacheParams
 from sglang.multimodal_gen.configs.sample.wan import Wan2_2_TI2V_5B_SamplingParam
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
@@ -18,6 +18,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_sp_parallel_rank,
     get_sp_world_size,
 )
+from sglang.multimodal_gen.runtime.layers.linear import LinearBase
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -25,18 +26,13 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
-def prepare_wan_ti2v_teacache(
-    batch: Req, transformer, server_args: ServerArgs, *, cache_dit: bool = False
-) -> None:
-    """Select a request-local calibration after the loader resolves the checkpoint."""
+def resolve_wan_ti2v_teacache(
+    *, batch: Req, projection: object, server_args: ServerArgs, cache_dit: bool
+) -> TeaCacheParams | None:
     params = batch.sampling_params
     config = server_args.pipeline_config
-    if (
-        type(config) is not Wan2_2_TI2V_5B_Config
-        or not isinstance(params, Wan2_2_TI2V_5B_SamplingParam)
-        or not params.enable_teacache
-    ):
-        return
+    if params is None or not params.enable_teacache:
+        return None
     if cache_dit:
         raise ValueError(
             "Enable only one of TeaCache and Cache-DiT for Wan2.2 TI2V-5B."
@@ -55,43 +51,43 @@ def prepare_wan_ti2v_teacache(
             raise ValueError(
                 "teacache_params requires finite coefficients and a positive finite threshold."
             )
-        return
-    from sglang.multimodal_gen.runtime.layers.quantization.mxfp4_npu import (
-        NPUMXFP4Config,
-    )
-    from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
+        return explicit
 
-    # A missing CLI override can also mean an auto-detected ModelSlim checkpoint.
-    quant = transformer.proj_out.quant_config
-    precision = "unsupported"
-    if quant is None:
-        precision = "bf16"
-    elif isinstance(quant, MXFP8Config) and not quant.is_checkpoint_fp8_serialized:
-        precision = "mxfp8"
-    elif isinstance(quant, NPUMXFP4Config):
-        precision = "mxfp4_npu"
-
-    gate = params.cfg_gate_step
-    if gate is None:
-        gate = envs.SGLANG_DIFFUSION_CFG_GATE_STEP
+    result = None
     if (
-        config.dit_precision == "bf16"
+        isinstance(params, Wan2_2_TI2V_5B_SamplingParam)
+        and isinstance(projection, LinearBase)
+        and config.dit_precision == "bf16"
         and config.flow_shift == 5.0
         and batch.sigmas is None
-        and gate == 1.0
+        and batch.do_classifier_free_guidance
+        and resolve_cfg_gate_step(params.cfg_gate_step) == 1.0
         and server_args.cfg_parallel_degree in (1, 2)
         and server_args.sp_degree == server_args.tp_size == 1
         and not server_args.enable_breakable_cuda_graph
         and not server_args.enable_torch_compile
         and batch.condition_image is None
     ):
-        params.teacache_params = params.resolve_teacache(precision)
-    if params.teacache_params is None:
-        params.enable_teacache = False
-        logger.warning_once(
-            "Disabling TeaCache: no matching Wan2.2 TI2V-5B calibration for this "
-            "request. Supply explicit teacache_params for other configurations."
+        from sglang.multimodal_gen.runtime.layers.quantization.mxfp4_npu import (
+            NPUMXFP4Config,
         )
+        from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
+
+        # The loader can auto-detect offline weights without a CLI override.
+        quant = projection.quant_config
+        if quant is None:
+            result = params.resolve_teacache("bf16")
+        elif isinstance(quant, NPUMXFP4Config) or (
+            isinstance(quant, MXFP8Config) and not quant.is_checkpoint_fp8_serialized
+        ):
+            result = params.resolve_teacache(quant.get_name())
+    if result is None and not batch.is_warmup:
+        logger.warning(
+            "Disabling TeaCache for request %s: no matching Wan2.2 TI2V-5B "
+            "calibration. Supply explicit teacache_params for other configurations.",
+            batch.request_id,
+        )
+    return result
 
 
 def should_apply_wan_ti2v(batch: Req, server_args: ServerArgs) -> bool:

@@ -32,6 +32,10 @@ if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
+def resolve_cfg_gate_step(request_step: float | None) -> float:
+    return envs.SGLANG_DIFFUSION_CFG_GATE_STEP if request_step is None else request_step
+
+
 def generate_request_id() -> str:
     return str(uuid.uuid4())
 

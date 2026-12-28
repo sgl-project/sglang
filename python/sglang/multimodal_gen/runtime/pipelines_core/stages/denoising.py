@@ -53,9 +53,11 @@ from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2PipelineConfig,
     FluxPipelineConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.wan import Wan2_2_TI2V_5B_Config
 from sglang.multimodal_gen.configs.pipeline_configs.zimage import ZImagePipelineConfig
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     quality_allows,
+    resolve_cfg_gate_step,
     resolve_skip_softmax_params,
     resolve_step_precision,
 )
@@ -159,7 +161,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.w
     expand_wan_ti2v_timestep,
     prepare_wan_ti2v_latents,
     prepare_wan_ti2v_sp_inputs,
-    prepare_wan_ti2v_teacache,
+    resolve_wan_ti2v_teacache,
     should_apply_wan_ti2v,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
@@ -1424,13 +1426,18 @@ class DenoisingStage(PipelineStage):
 
         freshly_loaded = load_transformer_if_needed(self, server_args)
 
-        if current_platform.is_npu() and batch.enable_teacache:
-            prepare_wan_ti2v_teacache(
+        if (
+            current_platform.is_npu()
+            and batch.enable_teacache
+            and type(server_args.pipeline_config) is Wan2_2_TI2V_5B_Config
+        ):
+            batch.teacache_params = resolve_wan_ti2v_teacache(
                 batch=batch,
-                transformer=self.transformer,
+                projection=self.transformer.proj_out,
                 server_args=server_args,
                 cache_dit=self._cache_dit_requested_for_batch(batch),
             )
+            batch.enable_teacache = batch.teacache_params is not None
 
         self._maybe_enable_cache_dit_and_torch_compile(
             cache_dit_num_inference_steps, batch
@@ -1652,9 +1659,7 @@ class DenoisingStage(PipelineStage):
         self, ctx: DenoisingContext, batch: Req, server_args: ServerArgs
     ) -> None:
         """Initialize optional CFG residual reuse for the current denoising loop."""
-        fraction = batch.sampling_params.cfg_gate_step
-        if fraction is None:
-            fraction = envs.SGLANG_DIFFUSION_CFG_GATE_STEP
+        fraction = resolve_cfg_gate_step(batch.sampling_params.cfg_gate_step)
         if not 0.0 <= fraction <= 1.0:
             raise ValueError(
                 "cfg_gate_step (SGLANG_DIFFUSION_CFG_GATE_STEP) must be between "

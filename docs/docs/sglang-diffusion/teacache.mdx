@@ -172,7 +172,9 @@ The default 121-frame, 50-step schedule has no built-in calibration.
 
 BF16 and runtime `mxfp8` and `mxfp4_npu` weights share a BF16 calibration
 fitted on six prompts on Ascend 950DT. Keep the standard noise schedule
-and both CFG branches active throughout. Only steps 5 through 38
-(zero-based) may reuse features.
+and both CFG branches active throughout. Automatic selection requires
+full-resolution generation and an unwrapped output projection. For example,
+a LoRA wrapper on that projection disables automatic selection.
+Only steps 5 through 38 (zero-based) may reuse features.
 Validate quality on your own prompts. Offline checkpoints and image inputs
 need their own calibration. Explicit Python `teacache_params` take precedence.
