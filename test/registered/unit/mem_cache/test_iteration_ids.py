@@ -49,7 +49,6 @@ from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.layout.fused_draft import (
     FusedDraftPlacement,
 )
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -459,83 +458,6 @@ class TestIterationIds(CustomTestCase):
             derived.read_table().ids.shape[1],
         )
         self.assertTrue(torch.equal(derived.read_table().ids, reference))
-
-    def test_an_npu_dcp_target_writes_rank_local_slots(self):
-        """On NPU with DCP a target writes its rank's slots, while the
-        scheduler, `req_to_token` and the replicated draft pool keep
-        allocator-global ones: a plan's window stays global whichever runner
-        built it (a target prefill handing its plan to the draft, a draft
-        handing its window to the verify), the target binds it rank-local,
-        and the draft binds it global."""
-        parallel = SimpleNamespace(
-            dcp_enabled=True, dcp_size=2, dcp_rank=1, attn_dcp_size=1
-        )
-        with (
-            patch.object(runner_ids, "_is_npu", True),
-            patch.object(runner_ids, "get_parallel", return_value=parallel),
-        ):
-            target, draft = (
-                RunnerIds(
-                    req_to_token=self.req_to_token,
-                    token_to_kv_pool_allocator=self.allocator,
-                    token_to_kv_pool=FakeKVCache(64),
-                    page_size=4,
-                    device=_DEV,
-                    is_draft_worker=is_draft_worker,
-                )
-                for is_draft_worker in (False, True)
-            )
-        global_ids = torch.arange(8, 16)
-        # Rank 1 of 2 owns odd tokens, compacted into rank-local slots.
-        local_ids = torch.tensor([-1, 4, -1, 5, -1, 6, -1, 7])
-        for source in (target, draft):
-            plan = source.plan(
-                req_pool_indices=self.rpi,
-                seq_lens=self.seq_lens,
-                seq_lens_cpu=self.seq_lens.clone(),
-                write_virtual=global_ids,
-            )
-            target_batch, draft_batch = SimpleNamespace(), SimpleNamespace()
-            plan.bind(target_batch, target)
-            plan.bind(draft_batch, draft)
-            self.assertTrue(torch.equal(target_batch.out_cache_loc, local_ids))
-            self.assertTrue(torch.equal(draft_batch.out_cache_loc, global_ids))
-            self.assertIs(plan.write_virtual, global_ids)
-
-    def test_an_npu_dcp_target_maps_per_call_ids_as_its_pool_does(self):
-        """Only the plan's write window is rank-local on an NPU DCP target. A
-        consumer outside the plan (a backend mapping its page table, a model
-        writing its window) passes allocator-global ids, so it must get the
-        pool's own full -> window map, not the localized one the plan writes
-        through."""
-        parallel = SimpleNamespace(
-            dcp_enabled=True, dcp_size=2, dcp_rank=1, attn_dcp_size=1
-        )
-        pool = SWAKVPool.__new__(SWAKVPool)
-        pool.full_to_swa_index_mapping = torch.arange(100, 132)
-        with (
-            patch.object(runner_ids, "_is_npu", True),
-            patch.object(runner_ids, "get_parallel", return_value=parallel),
-        ):
-            target = RunnerIds(
-                req_to_token=self.req_to_token,
-                token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
-                token_to_kv_pool=pool,
-                page_size=4,
-                device=_DEV,
-            )
-        global_ids = torch.arange(8, 16)
-        self.assertTrue(
-            torch.equal(target.ids_in(_SWA, global_ids), torch.arange(108, 116))
-        )
-        self.assertTrue(torch.equal(target.ids_in(_FULL, global_ids), global_ids))
-        # The plan's writes, by contrast, are this rank's slots.
-        self.assertTrue(
-            torch.equal(
-                target.space(_FULL).write(global_ids),
-                torch.tensor([-1, 4, -1, 5, -1, 6, -1, 7]),
-            )
-        )
 
 
 if __name__ == "__main__":

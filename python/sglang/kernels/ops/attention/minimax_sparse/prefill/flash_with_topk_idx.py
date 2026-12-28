@@ -6,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 
 from ..common.nvfp4 import Nvfp4Cache
 from ..common.tile_ptr import tile_ptrs_2d
@@ -22,6 +22,9 @@ from ..common.utils import (
 
 # gfx950 MI350X: per-page wins at <=2 pages/block, loses at >=8
 _MAX_PER_PAGE_SLOT_UNROLL = 2
+# Measured on gfx942 (MI300X, 304 CUs) over 1-32k query chunks with 0-370k prefixes.
+_SCORE_TARGET_PROGRAMS = 4096
+_SCORE_MIN_BLOCKS_PER_SPLIT = 8
 
 
 @triton.heuristics(
@@ -516,9 +519,11 @@ def _index_block_score_only_kernel(
 
     With PER_PAGE_SLOTS, each token's slot is derived as base_slot + in-page offset
     from one req_to_token load per page, relying on the allocator's contiguous pages.
+    Grid axis 2 splits a query tile's causal context into runs of whole KV blocks,
+    one run per program, so the scores do not depend on the split count.
     """
     sm_scale_log2e = sm_scale * 1.4426950409
-    pid_q, pid_bh = tl.program_id(0), tl.program_id(1)
+    pid_q, pid_bh, pid_s = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     pid_b = pid_bh // num_heads
     pid_h = pid_bh % num_heads
     pid_kh = pid_h // gqa_group_size
@@ -527,6 +532,14 @@ def _index_block_score_only_kernel(
     seq_len = tl.load(seq_lens + pid_b)
     prefix_len = tl.load(prefix_lens + pid_b)
     if BLOCK_SIZE_Q * pid_q >= q_len:
+        return
+    num_splits = tl.num_programs(2)
+    hi = min(seq_len, prefix_len + (pid_q + 1) * BLOCK_SIZE_Q)
+    num_blocks = (hi + block_size - 1) // block_size
+    blocks_per_split = (num_blocks + num_splits - 1) // num_splits
+    lo = pid_s * blocks_per_split * block_size
+    hi = min(hi, lo + blocks_per_split * block_size)
+    if lo >= hi:
         return
     sid = (tl.load(slot_ids + pid_b).to(tl.int64) + max_slots) % max_slots
 
@@ -553,8 +566,7 @@ def _index_block_score_only_kernel(
     page_of = off_k // page_size  # [block_size] which physical page (0..pages-1)
     in_page = off_k % page_size  # [block_size] offset inside that page
 
-    hi = min(seq_len, prefix_len + (pid_q + 1) * BLOCK_SIZE_Q)
-    for i in tl.range(0, hi, block_size):
+    for i in tl.range(lo, hi, block_size):
         blk = i // block_size
         pos = i + off_k
         pos_mask = pos < seq_len
@@ -604,6 +616,26 @@ def _index_block_score_only_kernel(
             + blk * stride_s_k
         )
         tl.store(s_ptrs, score, mask=q_store_mask)
+
+
+def _score_only_splits(
+    *, max_seqlen_q: int, max_seqlen_k: int, programs_per_tile: int, block_size_k: int
+) -> int:
+    if not is_gfx942_supported():
+        # Not measured on gfx950.
+        return 1
+    # 64 queries is the smallest tile the kernel is tuned over.
+    programs = max(1, triton.cdiv(max_seqlen_q, 64) * programs_per_tile)
+    # Sized for the longest request's full context;
+    # shorter requests and earlier tiles get shorter runs.
+    blocks = triton.cdiv(max_seqlen_k, block_size_k)
+    return max(
+        1,
+        min(
+            _SCORE_TARGET_PROGRAMS // programs,
+            blocks // _SCORE_MIN_BLOCKS_PER_SPLIT,
+        ),
+    )
 
 
 def _use_fused_index_topk(
@@ -772,7 +804,7 @@ def flash_prefill_with_topk_index(
         return (triton.cdiv(max_seqlen_q, META["BLOCK_SIZE_Q"]), batch_size * num_heads)
 
     if (
-        is_gfx95_supported()
+        (is_gfx95_supported() or is_gfx942_supported())
         and disable_index_value
         and score_type == "max"
         and sink is None
@@ -784,7 +816,21 @@ def flash_prefill_with_topk_index(
         and block_size_k % page_size == 0
     ):
         # Source layers do not use idx_o, so run the score-only kernel.
-        _index_block_score_only_kernel[grid](
+        num_splits = _score_only_splits(
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            programs_per_tile=batch_size * num_heads,
+            block_size_k=block_size_k,
+        )
+
+        def score_only_grid(META):
+            return (
+                triton.cdiv(max_seqlen_q, META["BLOCK_SIZE_Q"]),
+                batch_size * num_heads,
+                num_splits,
+            )
+
+        _index_block_score_only_kernel[score_only_grid](
             q,
             k_cache,
             score,
