@@ -917,9 +917,9 @@ def load_model_from_full_model_state_dict(
                 actual_param, sharded_tensor
             )
         else:
-            sharded_sd[target_param_name] = nn.Parameter(
-                sharded_tensor, requires_grad=False
-            )
+            buffer = nn.Parameter(sharded_tensor, requires_grad=False)
+            buffer.loaded_from_buffer = True
+            sharded_sd[target_param_name] = buffer
 
     model.reverse_param_names_mapping = reverse_param_names_mapping
 

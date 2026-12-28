@@ -3,7 +3,9 @@
 import gc
 
 import torch
+import torch.distributed as dist
 
+from sglang.multimodal_gen.runtime.distributed import get_replica_group
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     is_layerwise_offloaded_module,
 )
@@ -184,6 +186,26 @@ class MemoryOccupationController:
             for name in unwritten_parameters(module)
         )
 
+    def require_written_weights(self) -> None:
+        """Raise on every rank of the replica while any of them has unwritten weights: a
+        rank that refused alone would leave the others waiting for it in the forward."""
+        unwritten = self.unwritten_weights()
+        replica = get_replica_group()
+        by_rank = [None] * replica.world_size
+        dist.all_gather_object(
+            by_rank, (len(unwritten), unwritten[:3]), group=replica.cpu_group
+        )
+        for rank, (count, examples) in zip(replica.ranks, by_rank):
+            if count:
+                raise RuntimeError(
+                    f"{count} weights dropped at release were not updated since on rank "
+                    f"{rank}, e.g. {examples}. Resume, then send a full weight update."
+                )
+
+    def _allocate_dropped_weights(self) -> None:
+        for module in get_updatable_modules(self.pipeline).values():
+            allocate_dropped(module)
+
     def _drop_weights(self, names: list[str]) -> None:
         modules = get_updatable_modules(self.pipeline)
         unknown = sorted(set(names) - modules.keys())
@@ -244,9 +266,14 @@ class MemoryOccupationController:
                 message="pipeline not initialized",
             )
 
-        if drop_weights:
-            self._drop_weights(drop_weights)
-        self._sleep_restore_map = self._offload_active_modules_to_cpu()
+        try:
+            if drop_weights:
+                self._drop_weights(drop_weights)
+            self._sleep_restore_map = self._offload_active_modules_to_cpu()
+        except Exception:
+            # Still awake, so no resume will do it.
+            self._allocate_dropped_weights()
+            raise
         self._sleeping = True
         return self._memory_occupation_result(
             success=True,
@@ -266,8 +293,7 @@ class MemoryOccupationController:
                 message="pipeline not initialized",
             )
 
-        for module in get_updatable_modules(self.pipeline).values():
-            allocate_dropped(module)
+        self._allocate_dropped_weights()
         if not self._sleep_restore_map:
             self._sleeping = False
             return self._memory_occupation_result(

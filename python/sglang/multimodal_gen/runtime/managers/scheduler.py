@@ -149,6 +149,10 @@ class Scheduler(
 
     metrics: DiffusionMetrics | None = None
 
+    # From a release that drops weights until a generation finds them all rewritten. Every
+    # rank of the replica gets both requests, so they agree on it.
+    _weights_dropped = False
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -449,15 +453,12 @@ class Scheduler(
             while len(self._inflight_finalizes) >= _MAX_INFLIGHT_FINALIZES:
                 self._inflight_finalizes.popleft().result()
             self._reap_finalizes()
+        if self._weights_dropped:
+            self.worker.require_written_weights()
+            self._weights_dropped = False
         if self.worker.is_sleeping():
             raise RuntimeError(
                 "Server is sleeping. Call resume_memory_occupation first."
-            )
-        unwritten = self.worker.unwritten_weights()
-        if unwritten:
-            raise RuntimeError(
-                f"{len(unwritten)} weights dropped at release were not updated since, "
-                f"e.g. {unwritten[:3]}. Send a full weight update first."
             )
         warmup_reqs = [req for req in reqs if req.is_warmup]
         if warmup_reqs:
@@ -1795,9 +1796,10 @@ class Scheduler(
 
     def _handle_release_memory_occupation(self, reqs: List[Any]) -> OutputBatch:
         logger.info(f"[SLEEP] handle_release_memory_occupation on rank={self.gpu_id}")
-        return OutputBatch(
-            output=self.worker.release_memory_occupation(reqs[0].drop_weights)
-        )
+        drop_weights = reqs[0].drop_weights
+        if drop_weights:
+            self._weights_dropped = True
+        return OutputBatch(output=self.worker.release_memory_occupation(drop_weights))
 
     def _handle_resume_memory_occupation(self, _reqs: List[Any]) -> OutputBatch:
         logger.info(f"[WAKE] handle_resume_memory_occupation on rank={self.gpu_id}")

@@ -442,10 +442,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     def is_sleeping(self) -> bool:
         return self.memory_occupation.is_sleeping() if self.memory_occupation else False
 
-    def unwritten_weights(self) -> list[str]:
-        return (
-            self.memory_occupation.unwritten_weights() if self.memory_occupation else []
-        )
+    def require_written_weights(self) -> None:
+        self._get_memory_occupation().require_written_weights()
 
     def _get_memory_occupation(self) -> MemoryOccupationController:
         if self.memory_occupation is None:

@@ -6,7 +6,8 @@
     strike_off_written   update:  strike its parameters off once it went through
     unwritten_parameters generation is refused while any is left
 
-Buffers are not parameters of an update, so they stay with the module.
+Buffers are not weights an update sends, so they move to the host with the module, also the
+ones that loading turned into parameters.
 """
 
 from __future__ import annotations
@@ -17,6 +18,10 @@ from dataclasses import dataclass, field
 from weakref import WeakKeyDictionary
 
 import torch
+
+from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
+    leave_use_dtype,
+)
 
 
 @dataclass
@@ -38,9 +43,10 @@ def drop_parameters(module: torch.nn.Module) -> None:
             f"{type(module).__name__} loads its updates itself: which parameters they "
             "rewrite is not known, so they cannot be dropped"
         )
+    leave_use_dtype(module)  # the layouts to remember are the originals'
     dropped = _DROPPED.setdefault(module, _Dropped())
     for name, param in module.named_parameters():
-        if param.numel() == 0:
+        if param.numel() == 0 or getattr(param, "loaded_from_buffer", False):
             continue
         data = param.data
         dropped.layouts[name] = (data.size(), data.stride(), data.dtype, data.device)
@@ -54,10 +60,13 @@ def allocate_dropped(module: torch.nn.Module) -> None:
     if dropped is None:
         return
     params = dict(module.named_parameters())
-    for name, (size, stride, dtype, device) in dropped.layouts.items():
-        params[name].data = torch.empty_strided(
-            size, stride, dtype=dtype, device=device
-        )
+    # All or none, so that a resume that runs out of memory takes none.
+    tensors = {
+        name: torch.empty_strided(size, stride, dtype=dtype, device=device)
+        for name, (size, stride, dtype, device) in dropped.layouts.items()
+    }
+    for name, tensor in tensors.items():
+        params[name].data = tensor
     dropped.layouts = {}
 
 
