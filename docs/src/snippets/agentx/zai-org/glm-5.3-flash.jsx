@@ -560,7 +560,7 @@ export const agentx = {
         ["--dsa-decode-backend", "trtllm"],
         ["--dsa-prefill-backend", "trtllm"],
         ["--enable-linear-replayssm-spec"],
-        ["--enable-nvidia-megakernel"],
+        ["--enable-megakernel"],
         ["--expert-parallel-size", "1"],
         ["--kv-cache-dtype", "fp8_e4m3"],
         ["--mamba-full-memory-ratio", "0.25"],
@@ -883,7 +883,7 @@ export const agentx = {
         ["--dsa-decode-backend", "trtllm"],
         ["--dsa-prefill-backend", "trtllm"],
         ["--enable-linear-replayssm-spec"],
-        ["--enable-nvidia-megakernel"],
+        ["--enable-megakernel"],
         ["--expert-parallel-size", "1"],
         ["--kv-cache-dtype", "fp8_e4m3"],
         ["--mamba-full-memory-ratio", "0.25"],
@@ -1504,7 +1504,7 @@ export const agentx = {
          "--speculative-moe-runner-backend": ["flashinfer_trtllm"],
          "--speculative-num-draft-tokens": ["5"],
          "--speculative-num-steps": ["4"],
-         "--enable-nvidia-megakernel": null
+         "--enable-megakernel": null
         },
         "env": {
          "SGLANG_EP_K1_FOLD_SHARED": "1",

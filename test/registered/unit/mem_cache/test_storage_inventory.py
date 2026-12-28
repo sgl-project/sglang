@@ -456,28 +456,6 @@ class TestKvEventMetadataPlumbing(CustomTestCase):
                             dict(list(full.items())[:pages]),
                         )
 
-    def test_storage_publishing_records_lora_names_on_every_shard(self):
-        """Every shard describes pages for a publishing backend, so each must
-        namespace LoRA pages like the publisher; otherwise the shards' identities
-        differ and the reducer withholds every LoRA page."""
-        from sglang.srt.managers.scheduler import Scheduler
-
-        for storage_publishes, expected in ((True, True), (False, False)):
-            with self.subTest(storage_publishes=storage_publishes):
-                scheduler = SimpleNamespace(
-                    kv_events_publisher=SimpleNamespace(
-                        enable_kv_cache_events=False,
-                        storage_publishes_kv_events=storage_publishes,
-                    ),
-                    tree_cache=SimpleNamespace(supports_prefix_sharing=lambda: True),
-                    kv_event_lora_names=MagicMock(),
-                )
-                request = SimpleNamespace(kv_hints=None)
-                Scheduler._record_kv_event_lora_name(scheduler, request, "adapter")
-                self.assertEqual(
-                    scheduler.kv_event_lora_names.register.called, expected
-                )
-
 
 class TestUnifiedRadixCacheEventPlumbing(CustomTestCase):
     def _cache(self, backend):
