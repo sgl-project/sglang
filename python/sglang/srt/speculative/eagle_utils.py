@@ -21,7 +21,7 @@ from sglang.kernels.ops.speculative.verify_sampling import (
     chain_speculative_sampling_triton,
     tree_speculative_sampling_target_only,
 )
-from sglang.kernels.plugin_kernels.nvidia.spec import ShardedLogitsView
+from sglang.kernels.plugin_kernels.megakernel.spec import ShardedLogitsView
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_build_dsv4_verify_bundle,
@@ -43,12 +43,15 @@ from sglang.srt.speculative.sharded_verify import (
     sharded_target_tokens,
     spec_allows_vocab_shards,
 )
+from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_npu,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device import is_pin_memory_available
 
@@ -66,9 +69,12 @@ if TYPE_CHECKING:
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_use_aiter = use_aiter()
+_is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
+_COMPACT_VERIFY_SAMPLING_SET = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.is_set()
 _PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
 
 LocalKeysFn = Callable[[Any], Optional[torch.Tensor]]
@@ -682,6 +688,67 @@ def _can_use_sparse_uno_tree_target_sampling(
     )
 
 
+def _can_use_sparse_rejection_target_probs(
+    max_top_k: Optional[int],
+    sampling_info: SamplingBatchInfo,
+) -> bool:
+    # A logit bias or custom logit processor can tie more logits at the k-th value
+    # than the sparse window holds, and min-p or a watermark needs dense renorm
+    # stages the window path does not run.
+    facts = sampling_info.facts
+    return (
+        max_top_k is not None
+        and not facts.need_min_p
+        and not facts.watermark
+        and not facts.logit_bias
+        and not facts.custom_logit_processor
+    )
+
+
+def _sparse_rejection_target_probs(
+    next_token_logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    rows_per_request: int,
+) -> torch.Tensor:
+    """The dense rejection target probs (softmax, then the joint top-p and top-k
+    renorm of _apply_joint_top_k_top_p) built on each row's top-k support, ties
+    kept, without a vocabulary-wide sort. The window holds the top_k limit plus 32
+    more logits; a larger tie group at the k-th value is cut to the window."""
+    from sglang.srt.speculative.dflash_utils import _adjust_top_p_for_top_k
+    from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
+
+    rows, vocab_size = next_token_logits.shape
+
+    def per_row(x):
+        return x.repeat_interleave(rows_per_request, dim=0).view(rows, 1)
+
+    # ties with the k-th logit stay in, as in top_k_renorm_prob; the width is fixed
+    # so that a row's result does not depend on the other rows of a compact batch
+    width = min(vocab_size, _SPARSE_TOP_K_LIMIT + 32)
+    logits, token_ids = torch.topk(next_token_logits, width, dim=-1)
+    temperatures = per_row(sampling_info.temperatures)
+    logits = logits.float() / temperatures
+    top_ks = per_row(sampling_info.top_ks).long()
+    pivots = logits.gather(1, (top_ks - 1).clamp_(0, width - 1))
+    logits.masked_fill_(logits < pivots, float("-inf"))
+    probs = torch.softmax(logits, dim=-1)
+    if sampling_info.facts.need_top_p:
+        # The nucleus is cut on the full distribution, so the top-k mass it must
+        # reach is top_p scaled by the top-k share of the vocabulary's mass.
+        top_ps = _adjust_top_p_for_top_k(
+            logits, next_token_logits, per_row(sampling_info.top_ps), temperatures
+        )
+        ascending = probs.flip(-1)
+        cutoff = torch.searchsorted(ascending.cumsum(-1), 1.0 - top_ps).clamp_(
+            max=width - 1
+        )
+        probs = probs.masked_fill(probs < ascending.gather(1, cutoff), 0.0)
+        probs.div_(probs.sum(-1, keepdim=True))
+    maybe_detect_nan(probs, "verify: sparse target_probs")
+    target_probs = torch.zeros_like(next_token_logits, dtype=torch.float32)
+    return target_probs.scatter_(1, token_ids, probs)
+
+
 def _apply_joint_top_k_top_p(
     probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
@@ -708,10 +775,15 @@ def _apply_joint_top_k_top_p(
 
 
 def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
-    """The support for eagle_sample's compact top-k branch under
-    SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING, or None for the dense branch: every
-    request must sample with a finite top-k within the compact limit."""
-    if not _COMPACT_VERIFY_SAMPLING or batch.forward_mode.is_idle():
+    """The top-k support for eagle_sample's top-k branches, or None for dense. On when
+    SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING is set, or unset with rejection sampling
+    on the AITER path. Every request needs a finite top-k within the compact limit."""
+    enabled = _COMPACT_VERIFY_SAMPLING or (
+        _use_aiter
+        and not _COMPACT_VERIFY_SAMPLING_SET
+        and get_spec().speculative_use_rejection_sampling
+    )
+    if not enabled or batch.forward_mode.is_idle():
         return None
     from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
 
@@ -978,6 +1050,8 @@ def _tree_accept(
                 retrieve_next_token=verify_input.retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
+                is_ngram=_is_npu
+                and verify_input.spec_input_type == SpecInputType.NGRAM_VERIFY,
             )
 
         if _is_hip:
@@ -1072,87 +1146,112 @@ def _tree_accept(
                 tp_group.broadcast(accept_index, src=0)
                 tp_group.broadcast(num_correct_drafts, src=0)
     else:
-        if use_rejection_sampling:
-            sampling_fn = chain_speculative_sampling_triton
-            if get_spec().speculative_use_block_verification:
-                sampling_fn = partial(sampling_fn, block_verification=True)
+        if next_token_logits.device.type == "mlu":
+            from sglang.srt.hardware_backend.mlu.speculative.sampling import (
+                sample_verify,
+            )
+
+            sample_verify(
+                verify_input=verify_input,
+                batch=batch,
+                next_token_logits=next_token_logits,
+                sampling_info=sampling_info,
+                candidates=candidates,
+                predict=predict,
+                accept_index=accept_index,
+                num_correct_drafts=num_correct_drafts,
+            )
         else:
-            sampling_fn = tree_speculative_sampling_target_only
+            if use_rejection_sampling:
+                sampling_fn = chain_speculative_sampling_triton
+                if get_spec().speculative_use_block_verification:
+                    sampling_fn = partial(sampling_fn, block_verification=True)
+            else:
+                sampling_fn = tree_speculative_sampling_target_only
 
-        target_probs = sampling_softmax(
-            next_token_logits,
-            temperatures=sampling_info.temperatures,
-            rows_per_request=verify_input.draft_token_num,
-        )  # (bs * num_draft_tokens, vocab_size)
-        maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
-        target_probs = _apply_joint_top_k_top_p(
-            target_probs,
-            sampling_info,
-            verify_input.draft_token_num,
-            top_k_renorm_prob,
-            top_p_renorm_prob,
-        )
-        if sampling_info.facts.need_min_p:
-            target_probs = min_p_renorm_prob(
+            if use_rejection_sampling and _can_use_sparse_rejection_target_probs(
+                uno_target_max_top_k, sampling_info
+            ):
+                target_probs = _sparse_rejection_target_probs(
+                    next_token_logits,
+                    sampling_info,
+                    verify_input.draft_token_num,
+                )  # (bs * num_draft_tokens, vocab_size)
+            else:
+                target_probs = sampling_softmax(
+                    next_token_logits,
+                    temperatures=sampling_info.temperatures,
+                    rows_per_request=verify_input.draft_token_num,
+                )  # (bs * num_draft_tokens, vocab_size)
+                maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
+                target_probs = _apply_joint_top_k_top_p(
+                    target_probs,
+                    sampling_info,
+                    verify_input.draft_token_num,
+                    top_k_renorm_prob,
+                    top_p_renorm_prob,
+                )
+                if sampling_info.facts.need_min_p:
+                    target_probs = min_p_renorm_prob(
+                        target_probs,
+                        torch.repeat_interleave(
+                            sampling_info.min_ps, verify_input.draft_token_num, dim=0
+                        ),
+                    )
+            target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
+            if not use_rejection_sampling and multi_cta_verify_sampling.applies(
+                target_probs
+            ):
+                # Bitwise to the stock tree sampler.
+                sampling_fn = (
+                    multi_cta_verify_sampling.tree_speculative_sampling_target_only
+                )
+            draft_probs = (
+                verify_input.draft_probs
+                if use_rejection_sampling
+                else torch.zeros_like(target_probs)
+            )
+            # Defense-in-depth behind the spec_hook startup allowlist: validate
+            # the actual kernel inputs before the Triton kernel.
+            if use_rejection_sampling and (
+                draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]
+            ):
+                raise ValueError(
+                    "Rejection sampling requires a target-vocab draft proposal "
+                    "distribution; the current speculative algorithm/draft worker "
+                    "does not produce one (draft_probs missing or vocab-mismatched)."
+                )
+
+            coins, coins_for_final_sampling = _verify_coins(
+                sampling_info=sampling_info,
+                seq_lens=batch.seq_lens,
+                draft_token_num=verify_input.draft_token_num,
+                candidates=candidates,
+                device=device,
+            )
+            sampling_fn(
+                predicts=predict,  # mutable
+                accept_index=accept_index,  # mutable
+                accept_token_num=num_correct_drafts,  # mutable
+                candidates=candidates,
+                # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
+                retrive_index=verify_input.retrieve_index,
+                retrive_next_token=verify_input.retrieve_next_token,
+                retrive_next_sibling=verify_input.retrieve_next_sibling,
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs,
+                draft_probs=draft_probs,
+                threshold_single=get_spec().speculative_accept_threshold_single,
+                threshold_acc=get_spec().speculative_accept_threshold_acc,
+                deterministic=True,
+            )
+            del (
                 target_probs,
-                torch.repeat_interleave(
-                    sampling_info.min_ps, verify_input.draft_token_num, dim=0
-                ),
+                draft_probs,
+                coins,
+                coins_for_final_sampling,
             )
-        target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
-        if not use_rejection_sampling and multi_cta_verify_sampling.applies(
-            target_probs
-        ):
-            # Bitwise to the stock tree sampler.
-            sampling_fn = (
-                multi_cta_verify_sampling.tree_speculative_sampling_target_only
-            )
-        draft_probs = (
-            verify_input.draft_probs
-            if use_rejection_sampling
-            else torch.zeros_like(target_probs)
-        )
-        # Defense-in-depth behind the spec_hook startup allowlist: validate
-        # the actual kernel inputs before the Triton kernel.
-        if use_rejection_sampling and (
-            draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]
-        ):
-            raise ValueError(
-                "Rejection sampling requires a target-vocab draft proposal "
-                "distribution; the current speculative algorithm/draft worker "
-                "does not produce one (draft_probs missing or vocab-mismatched)."
-            )
-
-        coins, coins_for_final_sampling = _verify_coins(
-            sampling_info=sampling_info,
-            seq_lens=batch.seq_lens,
-            draft_token_num=verify_input.draft_token_num,
-            candidates=candidates,
-            device=device,
-        )
-        sampling_fn(
-            predicts=predict,  # mutable
-            accept_index=accept_index,  # mutable
-            accept_token_num=num_correct_drafts,  # mutable
-            candidates=candidates,
-            # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
-            retrive_index=verify_input.retrieve_index,
-            retrive_next_token=verify_input.retrieve_next_token,
-            retrive_next_sibling=verify_input.retrieve_next_sibling,
-            uniform_samples=coins,
-            uniform_samples_for_final_sampling=coins_for_final_sampling,
-            target_probs=target_probs,
-            draft_probs=draft_probs,
-            threshold_single=get_spec().speculative_accept_threshold_single,
-            threshold_acc=get_spec().speculative_accept_threshold_acc,
-            deterministic=True,
-        )
-        del (
-            target_probs,
-            draft_probs,
-            coins,
-            coins_for_final_sampling,
-        )
 
         # Sync sampling results across TP ranks: different GPUs may
         # produce slightly different target_probs due to floating-point

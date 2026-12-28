@@ -70,11 +70,10 @@ class FrozenKVMTPCudaGraphRunner(DecodeCudaGraphRunner):
     Subclasses DecodeCudaGraphRunner to inherit the outer capture loop
     (capture() / _capture_one_stream()), the bucket-padding helper
     (_pad_to_bucket), and the backend-driven capture/replay scaffolding.
-    Frozen-KV-MTP-specific bits — the buffer dataclass, the dummy
+    Frozen-KV-MTP-specific bits -- the buffer dataclass, the dummy
     ForwardBatch + FrozenKVMTPDraftInput built in capture_one_shape, the
-    target-KV-pool swap during capture, the worker's frozen-KV metadata
-    helpers, the topk*topk bucket math, the expanded-bs bookkeeping, and
-    the 3-tuple replay output — are overridden.
+    worker's frozen-KV metadata helpers, the topk*topk bucket math, the
+    expanded-bs bookkeeping, and the 3-tuple replay output -- are overridden.
 
     Like the EAGLE draft runner, it does NOT call
     DecodeCudaGraphRunner.__init__ (that init sets up decode-only state);
@@ -342,40 +341,30 @@ class FrozenKVMTPCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.spec_info.hidden_states = hidden_states_backup
             return ret
 
-        # Swap the draft backend's token_to_kv_pool to the frozen target pool
-        # for the capture; the single backend-attr swap is seen by both
-        # get_token_to_kv_pool() (via get_attn_backend()) and the
-        # backend's own reads.
-        target_pool = self.frozen_kv_mtp_worker.kv_context.target_token_to_kv_pool
-        saved_backend_pool = self.draft_attn_backend.token_to_kv_pool
-        self.draft_attn_backend.token_to_kv_pool = target_pool
-        try:
-            with forward_context(
-                ForwardContext(attn_backend=self.draft_attn_backend),
-                forward_batch=forward_batch,
-            ):
-                self.frozen_kv_mtp_worker._init_frozen_kv_metadata_capture_cuda_graph(
-                    forward_batch
-                )
-                self.deepep_adapter.capture(is_extend_in_batch=False)
-                shape_key = self._make_graph_key(request_bs)
-                post_warmup_hook = getattr(
-                    self.draft_attn_backend, "on_after_cuda_graph_warmup", None
-                )
-                maybe_flashinfer_autotune_speculative_draft(
-                    self,
-                    run_once,
-                    post_warmup_hook=post_warmup_hook,
-                    run_lm_head=True,
-                )
-                self.backend.capture_one(
-                    shape_key,
-                    run_once,
-                    capture_inputs=None,
-                    post_warmup_hook=post_warmup_hook,
-                )
-        finally:
-            self.draft_attn_backend.token_to_kv_pool = saved_backend_pool
+        with forward_context(
+            ForwardContext(attn_backend=self.draft_attn_backend),
+            forward_batch=forward_batch,
+        ):
+            self.frozen_kv_mtp_worker._init_frozen_kv_metadata_capture_cuda_graph(
+                forward_batch
+            )
+            self.deepep_adapter.capture(is_extend_in_batch=False)
+            shape_key = self._make_graph_key(request_bs)
+            post_warmup_hook = getattr(
+                self.draft_attn_backend, "on_after_cuda_graph_warmup", None
+            )
+            maybe_flashinfer_autotune_speculative_draft(
+                self,
+                run_once,
+                post_warmup_hook=post_warmup_hook,
+                run_lm_head=True,
+            )
+            self.backend.capture_one(
+                shape_key,
+                run_once,
+                capture_inputs=None,
+                post_warmup_hook=post_warmup_hook,
+            )
 
     def _postprocess_output_to_raw_bs(self, out, raw_bs):
         parent_list, top_scores_index, draft_tokens = (t[:raw_bs] for t in out)
