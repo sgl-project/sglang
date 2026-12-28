@@ -4798,6 +4798,8 @@ def is_post_capture_kv_active(
             and not get_spec().speculative_dflash_draft_kv_ring
             and token_to_kv_pool_allocator.get_kvcache().post_capture_active
         )
+    if token_to_kv_pool_allocator is not None:
+        return token_to_kv_pool_allocator.get_kvcache().post_capture_active
     return recorded_auto_kv_sizing(server_args).active and current_platform.is_cuda()
 
 
