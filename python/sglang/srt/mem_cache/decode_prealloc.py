@@ -171,6 +171,16 @@ class DecodePreallocator:
         )
         return {name: tails.get(name, max(seq_len, 0)) for name in names}
 
+    def _effective_reserve(self, req: Req) -> int:
+        """Cap per-request decode reserve to the tokens ``req`` can still write."""
+        max_new_tokens = getattr(
+            getattr(req, "sampling_params", None), "max_new_tokens", None
+        )
+        if max_new_tokens is None:
+            return self.reserve
+        remaining = max(max_new_tokens - len(req.output_ids), 0)
+        return min(self.reserve, remaining)
+
     def demand(
         self,
         req: Req,
@@ -188,7 +198,7 @@ class DecodePreallocator:
         if self.bind_window_tails:
             extra = 0
             if reserved and not get_memory().disable_radix_cache:
-                extra = self.reserve
+                extra = self._effective_reserve(req)
             windows = {
                 name: ceil_align(tail, page_size) + extra
                 for name, tail in self.window_tails(pre_alloc_fill_len(req)).items()
@@ -213,11 +223,10 @@ class DecodePreallocator:
             # Match the allocator, which charges whole pages for every pool.
             full_len = ceil_align(full_len, page_size)
             windows = {name: ceil_align(t, page_size) for name, t in windows.items()}
-        window_reserved = self.reserve
-        if get_memory().disable_radix_cache:
-            window_reserved = 0
+        reserve = self._effective_reserve(req)
+        window_reserved = 0 if get_memory().disable_radix_cache else reserve
         return (
-            full_len + self.reserve,
+            full_len + reserve,
             {name: tokens + window_reserved for name, tokens in windows.items()},
         )
 
@@ -483,7 +492,7 @@ class DecodePreallocator:
         clip: int,
     ) -> int:
         return max(
-            allocated_tokens + self.reserve,
+            allocated_tokens + self._effective_reserve(req),
             pre_alloc_fill_len(req)
             - prefix_len
             + min(req.sampling_params.max_new_tokens, clip)
