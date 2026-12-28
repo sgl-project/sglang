@@ -33,6 +33,7 @@ class TestEagleAdaptiveContext(CustomTestCase):
             init_attention_backend=Mock(
                 side_effect=lambda: self.record("draft_backend")
             ),
+            init_cuda_graphs=Mock(),
             _capture_cuda_graphs=Mock(side_effect=lambda: self.record("draft_graph")),
             draft_attn_backend=object(),
             cuda_graph_runner=object(),
@@ -85,7 +86,6 @@ class TestEagleAdaptiveContext(CustomTestCase):
             get_context().override_server_args(
                 cuda_graph_bs_decode=[16, 32, 48, 64], disable_cuda_graph=False
             ),
-            patch.object(eagle.BaseSpecWorker, "init_cuda_graphs"),
             patch.object(
                 eagle,
                 "draft_tp_context",
