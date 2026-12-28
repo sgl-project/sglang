@@ -235,7 +235,8 @@ class TestXPUGraph(CustomTestCase):
                 return prefill_logits_cpu, output_ids, prefill_replays
 
         for case_name, full_inputs, expected_buckets in (
-            ("at_cap", [base_p0[:128], base_p1[:128]], [128, 128]),
+            # TODO(sgl-kernel-xpu>=0.10.0): Re-enable once #641 zero-length slot fix is released.
+            # ("at_cap", [base_p0[:128], base_p1[:128]], [128, 128]),
             ("above_cap", [base_p0[:136], base_p1[:120]], [128]),
         ):
             with self.subTest(case=f"prefix_extend_{case_name}"):
