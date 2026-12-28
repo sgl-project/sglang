@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from sglang_simulator.dataset import GenericRequest, SimpleDataset
@@ -70,10 +72,12 @@ def test_cluster_router_and_recorded_cluster_router_contracts():
 def test_cluster_bench_runner_rejects_non_offline_mode(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    from types import SimpleNamespace
-
     import benchmark.simulator.cluster_bench_runner as cluster_mod
     from benchmark.simulator.cluster_bench_runner import ClusterBenchmarkRunner
+    from benchmark.simulator.pd_bench_runner import (
+        _restore_hicache_l3_keys,
+        _snapshot_hicache_l3_keys,
+    )
     from sglang.srt.server_args import ServerArgs
 
     args = ServerArgs(
@@ -104,6 +108,52 @@ def test_cluster_bench_runner_rejects_non_offline_mode(
             ClusterBenchmarkRunner([args, args])
     assert closed == started and len(closed) == 1
 
+    # Multi-round L3 snapshot/restore clears exploratory Round-0 keys on every
+    # replica while preserving any pre-warmed SQLite WAL keys in-place.
+    l3_db = cluster_mod.SGLANG_SIMULATOR_OUTPUT_DIR + "_l3_round_snap.sqlite"
+    monkeypatch.setenv("SGLANG_SIMULATOR_HICACHE_STORAGE_KEYS_PATH", l3_db)
+    conn = sqlite3.connect(l3_db, isolation_level=None)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS hicache_entries (storage_key TEXT PRIMARY KEY)"
+        )
+        conn.execute(
+            "INSERT INTO hicache_entries (storage_key) VALUES (?)", ("prewarmed_k0",)
+        )
+        cleared_replicas = []
+
+        def _clear(idx: int):
+            cleared_replicas.append(idx)
+            conn.execute("DELETE FROM hicache_entries")
+
+        l3_args = SimpleNamespace(
+            enable_hierarchical_cache=True, hicache_storage_backend="file"
+        )
+        fake_runners = [
+            SimpleNamespace(
+                server_args=l3_args, clear_hicache_storage=lambda i=i: _clear(i)
+            )
+            for i in range(2)
+        ]
+        snap = _snapshot_hicache_l3_keys(fake_runners)
+        conn.execute(
+            "INSERT INTO hicache_entries (storage_key) VALUES (?)",
+            ("round0_exploratory_k1",),
+        )
+        _restore_hicache_l3_keys(snap)
+        remaining = [
+            r[0]
+            for r in conn.execute("SELECT storage_key FROM hicache_entries").fetchall()
+        ]
+        assert cleared_replicas == [0, 1]
+        assert remaining == ["prewarmed_k0"]
+    finally:
+        conn.close()
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.exists(l3_db + suffix):
+                os.unlink(l3_db + suffix)
+
 
 def test_cluster_bench_runner_two_replica_routing_and_load_feedback_e2e(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -124,6 +174,10 @@ def test_cluster_bench_runner_two_replica_routing_and_load_feedback_e2e(
             {
                 "platform": {
                     "accelerator": {"name": "a100_sxm", "hbm_capacity_gb": 80},
+                    "disk_read_bandwidth_gb": 64.0,
+                    "disk_write_bandwidth_gb": 16.0,
+                    "memory_read_bandwidth_gb": 64.0,
+                    "memory_write_bandwidth_gb": 64.0,
                     "num_device_per_node": 8,
                 },
                 "predictor": {
@@ -139,6 +193,10 @@ def test_cluster_bench_runner_two_replica_routing_and_load_feedback_e2e(
     )
     monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
     monkeypatch.setenv("SGLANG_SIMULATOR_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv(
+        "SGLANG_SIMULATOR_HICACHE_STORAGE_KEYS_PATH",
+        str(tmp_path / "cluster_l3_keys.db"),
+    )
     ConfigManager.reset_config_cache()
 
     from benchmark.simulator.cluster_bench_runner import (
@@ -149,12 +207,17 @@ def test_cluster_bench_runner_two_replica_routing_and_load_feedback_e2e(
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.utils.network import get_free_port_below_ephemeral
 
-    def _make_args():
+    def _make_args(*, with_l3: bool = False):
         return ServerArgs(
             model_path=str(ASSETS / "qwen3-8b"),
             port=get_free_port_below_ephemeral(),
             load_format="dummy",
             device="cpu",
+            enable_hierarchical_cache=with_l3,
+            hicache_ratio=2 if with_l3 else 2.0,
+            hicache_storage_backend="file" if with_l3 else None,
+            hicache_write_policy="write_through",
+            hicache_storage_prefetch_policy="wait_complete",
             max_total_tokens=4 * 1024,
             page_size=PAGE_SIZE,
             skip_tokenizer_init=True,
@@ -304,4 +367,33 @@ def test_cluster_bench_runner_two_replica_routing_and_load_feedback_e2e(
                 runner.benchmark(bench_cfg, ds)
     finally:
         runner.shutdown()
+
+    # 4. Multi-round power_of_two with HiCache L3 enabled must roll back
+    # exploratory Round-0 L3 writes so cold prompts never report fake L3 hits.
+    l3_cluster = ClusterBenchmarkRunner(
+        [_make_args(with_l3=True), _make_args(with_l3=True)],
+        output_dir=str(tmp_path / "cluster_l3_out"),
+        router=ClusterRouter(policy="power_of_two"),
+        routing_rounds=2,
+    )
+    try:
+        l3_cluster.clear_hicache_storage()
+        cold_ds = SimpleDataset(
+            reqs=[
+                GenericRequest(
+                    token_ids=[200 + 600 * k + (i % 400) for i in range(4 * PAGE_SIZE)]
+                    + [9500 + k],
+                    input_length=4 * PAGE_SIZE + 1,
+                    output_length=2,
+                    custom_params={"created_time": k * 0.01},
+                )
+                for k in range(3)
+            ]
+        )
+        assert l3_cluster.benchmark(bench_cfg, cold_ds)["completed"] == 3
+        assert [
+            row["final_storage_hit_len"] for row in l3_cluster.get_request_stats()
+        ] == [0, 0, 0]
+    finally:
+        l3_cluster.shutdown()
         ConfigManager.reset_config_cache()

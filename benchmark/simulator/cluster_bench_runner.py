@@ -23,8 +23,10 @@ from benchmark.simulator.pd_bench_runner import (
     _populate_synthetic_arrivals,
     _prepare_workload_requests,
     _rebase_stats_to_origin,
+    _restore_hicache_l3_keys,
     _run_instance_subsets,
     _shutdown_runners,
+    _snapshot_hicache_l3_keys,
     _validate_routing_arrival,
 )
 from sglang.srt.server_args import ServerArgs
@@ -196,6 +198,7 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
             and self.router.policy not in (None, "round_robin")
         )
         rounds = self.routing_rounds if uses_load_feedback else 1
+        l3_snapshot = _snapshot_hicache_l3_keys(self.runners) if rounds > 1 else None
 
         instance_metrics: list[Optional[dict]] = []
         for round_index in range(rounds):
@@ -204,6 +207,7 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
                     rid: stat["last_event_time"] for rid, stat in self.raw_stats.items()
                 }
                 self.flush_cache()
+                _restore_hicache_l3_keys(l3_snapshot)
             previous = self.routes
             self.route_requests(workload, end_times)
             if round_index:

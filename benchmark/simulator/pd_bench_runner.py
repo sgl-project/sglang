@@ -2,8 +2,11 @@
 
 import heapq
 import math
+import os
 import random
-from dataclasses import asdict, replace
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 from itertools import count
 from typing import Iterable, Optional, Sequence, Union
 from urllib.parse import urlsplit
@@ -17,7 +20,7 @@ from sglang_simulator.simulation.benchmark.routing_policy import (
     SelectionContext,
     Worker,
 )
-from sglang_simulator.simulation.manager import ConfigManager
+from sglang_simulator.simulation.manager import ConfigManager, Envs
 from sglang_simulator.simulation.sglang.kv_waves import plan_kv_transfers
 from sglang_simulator.simulation.types import RequestStats
 from sglang_simulator.simulation.utils import calc_metrics
@@ -38,6 +41,137 @@ logger = get_logger("sglang_simulator")
 DEFAULT_BOOTSTRAP_PORT = 30500
 
 _STAT_TIME_KEYS = ("created_time", "queue_start", "queue_end", "last_event_time")
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+@dataclass(frozen=True)
+class _HiCacheL3Snapshot:
+    runners: tuple[SGLangBenchmarkRunner, ...]
+    keys_path: str
+    is_sqlite: bool
+    saved_keys: tuple[str, ...]
+
+
+def _snapshot_hicache_l3_keys(runners: Sequence) -> Optional[_HiCacheL3Snapshot]:
+    l3_runners = tuple(
+        r
+        for r in runners
+        if r.server_args.enable_hierarchical_cache
+        and r.server_args.hicache_storage_backend
+    )
+    if not l3_runners:
+        return None
+    keys_path = os.path.abspath(Envs.hicache_storage_keys_path())
+    if not os.path.exists(keys_path) or os.path.getsize(keys_path) == 0:
+        return _HiCacheL3Snapshot(l3_runners, keys_path, False, ())
+    with open(keys_path, "rb") as f:
+        is_sqlite = f.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
+    if is_sqlite:
+        conn = sqlite3.connect(keys_path, timeout=30.0)
+        try:
+            conn.execute("PRAGMA busy_timeout=30000")
+            rows = conn.execute("SELECT storage_key FROM hicache_entries").fetchall()
+            saved = tuple(row[0] for row in rows)
+        finally:
+            conn.close()
+    else:
+        with open(keys_path, encoding="utf-8", errors="ignore") as f:
+            saved = tuple(dict.fromkeys(s for line in f if (s := line.strip())))
+    return _HiCacheL3Snapshot(l3_runners, keys_path, is_sqlite, saved)
+
+
+def _restore_hicache_l3_keys(snapshot: Optional[_HiCacheL3Snapshot]) -> None:
+    if snapshot is None:
+        return
+    for runner in snapshot.runners:
+        runner.clear_hicache_storage()
+    if not snapshot.saved_keys:
+        return
+    is_sqlite = snapshot.is_sqlite
+    if os.path.exists(snapshot.keys_path) and os.path.getsize(snapshot.keys_path) > 0:
+        with open(snapshot.keys_path, "rb") as f:
+            is_sqlite = f.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
+    if is_sqlite:
+        conn = sqlite3.connect(snapshot.keys_path, timeout=30.0, isolation_level=None)
+        try:
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO hicache_entries (storage_key) VALUES (?)",
+                    ((k,) for k in snapshot.saved_keys),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+    else:
+        with open(snapshot.keys_path, "w", encoding="utf-8") as f:
+            f.writelines(f"{k}\n" for k in snapshot.saved_keys)
+
+
+@contextmanager
+def _offline_l3_clock_barrier(runners: Sequence, jobs: Sequence[tuple[int, list]]):
+    l3_entries = [
+        (
+            os.path.realpath(runners[index].output_dir),
+            min(float(req.custom_params.get("created_time", 0.0)) for req in reqs),
+        )
+        for index, reqs in jobs
+        if runners[index].server_args.enable_hierarchical_cache
+        and runners[index].server_args.hicache_storage_backend
+    ]
+    keys_path = os.path.abspath(Envs.hicache_storage_keys_path())
+    is_sqlite = False
+    if (
+        len(l3_entries) >= 2
+        and os.path.exists(keys_path)
+        and os.path.getsize(keys_path) > 0
+    ):
+        with open(keys_path, "rb") as f:
+            is_sqlite = f.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
+    if not is_sqlite:
+        yield
+        return
+
+    conn = sqlite3.connect(keys_path, timeout=30.0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS hicache_clock_frontier ("
+            "instance_id TEXT PRIMARY KEY, "
+            "clock REAL NOT NULL, "
+            "finished INTEGER NOT NULL DEFAULT 0, "
+            "owner_pid INTEGER NOT NULL DEFAULT 0"
+            ")"
+        )
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM hicache_clock_frontier")
+        conn.executemany(
+            "INSERT INTO hicache_clock_frontier "
+            "(instance_id, clock, finished, owner_pid) VALUES (?, ?, 0, 0)",
+            l3_entries,
+        )
+        conn.execute("COMMIT")
+        yield
+    finally:
+        try:
+            cols = {
+                r[1]
+                for r in conn.execute("PRAGMA table_info(hicache_entries)").fetchall()
+            }
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM hicache_clock_frontier")
+            if "ready_at" in cols:
+                conn.execute(
+                    "UPDATE hicache_entries SET ready_at = 0.0 WHERE ready_at > 0.0"
+                )
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
 
 
 def _prepare_workload_requests(
@@ -144,7 +278,8 @@ def _run_instance_subsets(
         results = [runners[index].benchmark(config, SimpleDataset(reqs=reqs))]
     else:
         # Every engine in this process shares one event loop.
-        results = runners[jobs[0][0]].engine.loop.run_until_complete(run_all())
+        with _offline_l3_clock_barrier(runners, jobs):
+            results = runners[jobs[0][0]].engine.loop.run_until_complete(run_all())
 
     metrics: list[Optional[dict]] = [None] * len(runners)
     stats: dict[str, dict] = {}
@@ -332,6 +467,9 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     and has no completion times, the workload runs ``routing_rounds`` times,
     each round routed with the completion times of the round before.
     """
+
+    prefill_runners: Sequence[SGLangBenchmarkRunner] = ()
+    decode_runners: Sequence[SGLangBenchmarkRunner] = ()
 
     def __init__(
         self,
@@ -537,6 +675,11 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         arrivals = [req.custom_params.get("created_time", 0) for req in dataset]
         end_times = self.router.end_times
         rounds = self.routing_rounds if end_times is None else 1
+        l3_snapshot = (
+            _snapshot_hicache_l3_keys((*self.prefill_runners, *self.decode_runners))
+            if rounds > 1
+            else None
+        )
         for round_index in range(rounds):
             if round_index:
                 end_times = {
@@ -555,6 +698,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                     req.custom_params["created_time"] = arrival
                     req.custom_params.pop("kv_xfer_visible_s", None)
                 self.flush_cache()
+                _restore_hicache_l3_keys(l3_snapshot)
             previous = self.routes
             self.route_requests(dataset, end_times)
             if round_index:
