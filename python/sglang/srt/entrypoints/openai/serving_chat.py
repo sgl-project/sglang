@@ -128,7 +128,7 @@ from sglang.srt.entrypoints.search.web_tools import (
     extract_chat_web_tool_config,
     split_web_tool_calls,
 )
-from sglang.srt.environ import ToolStrictLevel, envs
+from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
@@ -3375,7 +3375,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         # Any strict tool switches GLM away from the full-turn
                         # grammar, even if a different tool is named.
                         cover_reasoning = (
-                            self.tool_call_parser == "glm47"
+                            parser.glm47_reasoning_tag
                             and self.reasoning_parser == "glm45"
                             and thinking_mode
                             and (
@@ -3384,11 +3384,6 @@ class OpenAIServingChat(OpenAIServingBase):
                             )
                             and self.tokenizer_manager.config_value("grammar_backend")
                             == "xgrammar"
-                            and envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
-                            and (
-                                parser.tool_strict_level >= ToolStrictLevel.PARAMETER
-                                or any(tool.function.strict for tool in effective_tools)
-                            )
                             and parser.detector.supports_structural_tag()
                         )
                         constraint_thinking_mode = xgrammar_reasoning or cover_reasoning

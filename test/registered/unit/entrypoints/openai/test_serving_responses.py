@@ -64,6 +64,7 @@ from sglang.srt.runtime_context import (
     publish,
     reset_context,
 )
+from sglang.srt.sampling.sampling_params import get_request_reasoning_in_grammar
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -1891,6 +1892,45 @@ def test_harmony_rejects_unsupported_web_search_options(option, value):
     error = meteorjson.loads(response.body)["error"]
     assert error["param"] == "tools"
     assert option in error["message"]
+
+
+@pytest.mark.parametrize("level,strict", [(2, None), (0, True)])
+def test_glm47_forced_tool_covers_reasoning_in_responses(level, strict):
+    """A forced call needs exactly one reasoning delimiter before its arguments."""
+    serving = make_serving()
+    serving.tool_call_parser = "glm47"
+    serving.reasoning_parser = "glm45"
+    serving.template_manager.reasoning_config = ReasoningToggleConfig(
+        special_case="always"
+    )
+    serving.template_manager.chat_template_name = None
+    tokenizer = serving.tokenizer_manager.tokenizer
+    tokenizer.apply_chat_template.return_value = "prompt"
+    tool = {
+        "type": "function",
+        "name": "weather",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": False,
+        },
+    }
+    if strict is not None:
+        tool["strict"] = strict
+    request = ResponsesRequest(
+        model="x", input="London", tools=[tool], tool_choice="required", store=False
+    )
+    with envs.SGLANG_TOOL_STRICT_LEVEL.override(level):
+        _, _, _, processed = asyncio.run(
+            serving._make_request(request, None, tokenizer)
+        )
+        params = serving._turn_sampling_params(request, processed)
+    grammar = Grammar.from_structural_tag(params["structural_tag"])
+    call = "<tool_call>weather<arg_key>city</arg_key><arg_value>London</arg_value></tool_call>"
+    assert _is_grammar_accept_string(grammar, "plan</think>" + call)
+    assert not _is_grammar_accept_string(grammar, call)
+    assert get_request_reasoning_in_grammar(params.get("custom_params"))
 
 
 def test_responses_auto_tools_with_json_schema_composes_or_tag_and_guards_quoted_markers():

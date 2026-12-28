@@ -144,6 +144,7 @@ from sglang.srt.parser.response_template import (
 from sglang.srt.runtime_context import get_disagg, get_serving
 from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
+    set_request_reasoning_in_grammar,
 )
 from sglang.srt.utils import random_uuid
 from sglang.srt.utils.json_response import ORJSONResponse, dumps_json, loads_json
@@ -1110,6 +1111,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         if processed_messages is not None:
             set_request_reasoning_end_token_ids(
                 sampling_params, processed_messages.reasoning_end_token_ids
+            )
+            set_request_reasoning_in_grammar(
+                sampling_params, processed_messages.tool_constraint_includes_reasoning
             )
         self._set_answer_frame_off(sampling_params)
         # _process_messages set skip_special_tokens on a chat_request we then

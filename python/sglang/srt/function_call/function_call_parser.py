@@ -272,12 +272,9 @@ class FunctionCallParser:
                 message or f"Unsupported tool_call_parser: {tool_call_parser}"
             )
 
+        self.glm47_reasoning_tag = False
         if isinstance(detector, Glm47MoeDetector):
-            detector.use_full_assistant_constraint = (
-                envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
-                and (not tools or self.tool_strict_level < ToolStrictLevel.PARAMETER)
-                and not any(tool.function.strict for tool in tools)
-            )
+            self._configure_glm47_constraint(detector, tool_call_parser)
         if isinstance(tool_choice, dict):
             tool_choice = ToolChoice(function={"name": tool_choice["name"]})
         self._required_tool_parser = detector.get_required_tool_parser(tool_choice)
@@ -591,6 +588,25 @@ class FunctionCallParser:
         return (
             any(tool.function.strict for tool in self.tools)
             or self.tool_strict_level >= ToolStrictLevel.FUNCTION
+        )
+
+    def _configure_glm47_constraint(
+        self, detector: Glm47MoeDetector, tool_call_parser: str
+    ) -> None:
+        if not envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get():
+            return
+        # Flint shares the call syntax but has its own reasoning parser.
+        is_glm47 = tool_call_parser == "glm47"
+        parameter_strict = (
+            is_glm47
+            and bool(self.tools)
+            and self.tool_strict_level >= ToolStrictLevel.PARAMETER
+        )
+        detector.use_full_assistant_constraint = not parameter_strict and not any(
+            tool.function.strict for tool in self.tools
+        )
+        self.glm47_reasoning_tag = (
+            is_glm47 and not detector.use_full_assistant_constraint
         )
 
     def uses_full_assistant_constraint(self) -> bool:

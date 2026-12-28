@@ -2310,6 +2310,19 @@ class ServingChatTestCase(CustomTestCase):
                         if thinking:
                             self.assertFalse(_is_grammar_accept_string(tag, "plan"))
 
+    def test_flint_required_preserves_full_assistant_grammar(self):
+        """Flint's forced calls must stay constrained before reasoning ends."""
+        self.tm._config_overrides.update(
+            {"reasoning_parser": "flint", "tool_call_parser": "flint"}
+        )
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        req = _user_request(
+            "hi", input_ids=[1, 2, 3], tools=[_WEATHER_TOOL], tool_choice="required"
+        )
+        with envs.SGLANG_TOOL_STRICT_LEVEL.override(2):
+            processed = chat._process_messages(req, is_multimodal=False)
+        self.assertEqual(processed.tool_call_constraint[0], "full_assistant_ebnf")
+
     def test_glm47_without_tools_has_no_tool_call_constraint(self):
         """A plain GLM47 chat must not get the full-assistant EBNF: its
         terminal state finishes the request even under ignore_eos."""
