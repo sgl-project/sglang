@@ -406,6 +406,18 @@ class DeepSeekRecipeChatEncodingAdapter:
         ]
         return delta.content, calls
 
+    def _suppresses_calls(
+        self, *, tool_choice: Any, has_tools: bool, parse_json_output: bool
+    ) -> bool:
+        """Whether to consume the DSML the model emits although the request disables
+        its declared tools. A JSON answer can contain those spellings as data."""
+        return (
+            self._tool_parser_enabled
+            and tool_choice == "none"
+            and has_tools
+            and not parse_json_output
+        )
+
     def _new_output_parser(
         self, request: ChatCompletionRequest
     ) -> DeepSeekRecipeOutputParser:
@@ -414,13 +426,10 @@ class DeepSeekRecipeChatEncodingAdapter:
             response_format is not None
             and response_format.type in JSON_RESPONSE_FORMATS
         )
-        # If a request disables its declared tools, consume any DSML the model
-        # still emits. A JSON answer can contain those spellings as data.
-        suppress_calls = (
-            self._tool_parser_enabled
-            and request.tool_choice == "none"
-            and not parse_json_output
-            and bool(self._hooks.effective_tools(request))
+        suppress_calls = self._suppresses_calls(
+            tool_choice=request.tool_choice,
+            has_tools=bool(self._hooks.effective_tools(request)),
+            parse_json_output=parse_json_output,
         )
         continued = (
             _trailing_assistant_turn(
@@ -464,22 +473,29 @@ class DeepSeekRecipeChatEncodingAdapter:
         parse_tool_calls: bool,
     ) -> DeepSeekRecipeOutputParser:
         native = request._tool_state.chat_tools is not None
+        # A JSON answer must be read as JSON, or a call marker spelled in one of
+        # its strings ends it.
+        parse_json_output = request.has_json_schema_constraint()
+        suppress_calls = not native and self._suppresses_calls(
+            tool_choice=request.tool_choice,
+            has_tools=bool(request.tools),
+            parse_json_output=parse_json_output,
+        )
+        callable_names = None
+        if native:
+            callable_names = _native_callable_names(
+                request._tool_state.chat_tools, request.tool_choice
+            )
+        elif suppress_calls:
+            callable_names = frozenset()
         return DeepSeekRecipeOutputParser(
             self.deepseek_recipe,
             thinking_stage=self.deepseek_recipe.parse_start(thinking=require_reasoning),
-            parse_tool_calls=parse_tool_calls,
-            # A JSON answer must be read as JSON, or a call marker spelled in one of
-            # its strings ends it.
-            parse_json_output=request.has_json_schema_constraint(),
+            parse_tool_calls=parse_tool_calls or suppress_calls,
+            parse_json_output=parse_json_output,
             separate_reasoning=separate_reasoning,
             stop=_stop_strings(request.stop),
-            callable_names=(
-                _native_callable_names(
-                    request._tool_state.chat_tools, request.tool_choice
-                )
-                if native
-                else None
-            ),
+            callable_names=callable_names,
         )
 
     def _tool_call_id(self, index: int, name: str, history_tool_calls_cnt: int) -> str:

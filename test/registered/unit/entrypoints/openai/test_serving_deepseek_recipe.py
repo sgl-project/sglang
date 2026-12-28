@@ -893,11 +893,20 @@ class TestNativeToolLoading(CustomTestCase):
         both = _dsml_calls(unloaded, _invoke("get_weather", city="Paris"))
         called = [("function_call", '{"city": "Paris"}')]
         json_answer = {"type": "json_schema", "name": "out", "schema": schema}
+        disabled = {"tools": [WEATHER_TOOL], "input": "hi", "tool_choice": "none"}
         for output, chunk_tokens, fields, expected in (
             (both, None, loaded, called),
             (both, 1, loaded, called),
             (unclosed, 1, {**searched, "tool_choice": "none"}, answer),
             (unclosed, None, {"tools": [DEFERRED_WEATHER], "input": "hi"}, answer),
+            (unclosed, None, disabled, answer),
+            (unclosed, 1, disabled, answer),
+            (
+                spelled,
+                1,
+                {**disabled, "text": {"format": json_answer}},
+                [("message", spelled)],
+            ),
             (
                 spelled,
                 1,
