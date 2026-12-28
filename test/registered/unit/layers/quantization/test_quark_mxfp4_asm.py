@@ -107,6 +107,37 @@ class TestQuarkMxfp4AsmNarrowLayer(CustomTestCase):
         self.assertIs(layer.weight, weight)
 
 
+class TestQuarkMxfp4DequantFallback(CustomTestCase):
+    def test_dense_linear_dequantizes_to_bf16_and_matches_flinear(self):
+        """On arches without an FP4 GEMM (gfx942 / gfx1250) a dense MXFP4 linear
+        dequantizes to bf16 at load, and apply_weights then equals a plain bf16
+        F.linear. CPU-only: exercises the path this gate turns on for gfx942."""
+        n, k = 64, 256
+        g = torch.Generator().manual_seed(0)
+        weight = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, generator=g)
+        # e8m0 scales near bias 127 keep the dequantized values finite.
+        weight_scale = torch.randint(
+            118, 124, (n, k // 32), dtype=torch.uint8, generator=g
+        )
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(weight_scale, requires_grad=False)
+        scheme = quark_w4a4_mxfp4.QuarkW4A4MXFP4({}, {})
+        expected_w = quark_w4a4_mxfp4._dequant_mxfp4_to_bf16(weight, weight_scale)
+
+        with mock.patch.object(quark_w4a4_mxfp4, "_dequant_linear_to_bf16", True):
+            scheme.process_weights_after_loading(layer)
+
+        self.assertTrue(getattr(layer, "dequantized_bf16", False))
+        self.assertIsNone(layer.weight_scale)
+        self.assertEqual(layer.weight.dtype, torch.bfloat16)
+        torch.testing.assert_close(layer.weight, expected_w)
+
+        x = torch.randn(3, k, dtype=torch.bfloat16, generator=g)
+        out = scheme.apply_weights(layer, x)
+        torch.testing.assert_close(out, torch.nn.functional.linear(x, expected_w))
+
+
 @unittest.skipUnless(is_hip(), "needs a ROCm build with aiter")
 class TestQuarkMxfp4DynamicQuantFake(CustomTestCase):
     def test_fake_scale_matches_aiter_column_major_layout(self):
