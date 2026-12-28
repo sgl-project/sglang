@@ -941,7 +941,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
                 layout = logits_output.next_token_logits_layout
-                if layout is not None:
+                # A megakernel's fold already has the step's tokens; it finishes below.
+                if layout is not None and fold is None:
                     # vocab_shard_draft: the pair exchange runs inside this graph.
                     topk_index = distributed_argmax(
                         logits_output.next_token_logits, layout

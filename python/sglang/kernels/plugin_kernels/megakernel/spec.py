@@ -209,7 +209,8 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # sample_indices) -> the speculative.sharded_verify.VocabShard the logits cover,
     # once the slot has taken the tokens itself. logits are this rank's vocabulary
     # shard of every DP rank's rows; scatter maps [those rows, k] to this DP rank's
-    # rows. The output's next_token_logits are then that shard.
+    # rows. The output's next_token_logits are then that shard. In an EAGLE draft the
+    # step's draft_step_fold hands the tokens to the draft loop.
     lm_head_vocab_reduce: Optional[Callable[..., Optional[Any]]] = None
     # The layer boundaries' attention-TP gathers, reduce-scatters and the
     # reduce-scatter + residual add + norm of a stage's entry.
