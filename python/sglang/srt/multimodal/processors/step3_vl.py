@@ -234,7 +234,7 @@ class ImagePatcher:
     ) -> Step3Image:
         if isinstance(img, Image.Image):
             return img.crop((j, i, j + tw, i + th))
-        return img[:, i : i + th, j : j + tw].contiguous()
+        return F.crop(img, i, j, th, tw).contiguous()
 
     def __call__(
         self, img: Step3Image
