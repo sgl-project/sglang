@@ -217,6 +217,37 @@ def test_cluster_bench_runner_two_replica_routing_and_load_feedback_e2e(
         }
         assert p2_stats["cluster-0"]["final_device_hit_len"] == 0
         assert p2_stats["cluster-1"]["final_device_hit_len"] == 0
+
+        # 3. Idle replicas and empty workloads succeed, while missing metrics or
+        # missing request stats on an active replica fail the run even when a
+        # stale request.jsonl from an earlier pass exists on disk.
+        runner.routing_rounds = 1
+        runner.router = RecordedClusterRouter({"c0": 0})
+        idle_metrics = runner.benchmark(bench_cfg, SimpleDataset(reqs=[next(iter(ds))]))
+        assert idle_metrics["completed"] == 1
+        assert idle_metrics["instances"][1] is None
+        assert runner.benchmark(bench_cfg, SimpleDataset(reqs=[]))["completed"] == 0
+
+        runner.router = RecordedClusterRouter({"c0": 0, "c1": 1, "c2": 0})
+
+        async def _missing_metrics(config, dataset):
+            return None
+
+        with monkeypatch.context() as m:
+            m.setattr(runner.runners[1], "async_benchmark", _missing_metrics)
+            with pytest.raises(
+                RuntimeError,
+                match=r"failed replicas=\[1\], missing 1/3 request stats",
+            ):
+                runner.benchmark(bench_cfg, ds)
+
+        with monkeypatch.context() as m:
+            m.setattr(runner.runners[1], "get_request_stats", lambda: [])
+            with pytest.raises(
+                RuntimeError,
+                match=r"failed replicas=\[\], missing 1/3 request stats",
+            ):
+                runner.benchmark(bench_cfg, ds)
     finally:
         runner.shutdown()
         ConfigManager.reset_config_cache()

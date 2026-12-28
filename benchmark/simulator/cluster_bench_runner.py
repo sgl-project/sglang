@@ -218,14 +218,27 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
             instance_metrics, self.raw_stats = _run_instance_subsets(
                 self.runners, subsets, config
             )
+            failed_replicas = [
+                idx
+                for idx, reqs in enumerate(subsets)
+                if reqs and instance_metrics[idx] is None
+            ]
+            missing_rids = [
+                req.extra_args["rid"]
+                for req in workload
+                if req.extra_args["rid"] not in self.raw_stats
+            ]
+            if failed_replicas or missing_rids:
+                raise RuntimeError(
+                    f"Cluster benchmark incomplete: failed replicas={failed_replicas}, "
+                    f"missing {len(missing_rids)}/{len(workload)} request stats "
+                    f"({missing_rids[:5]})"
+                )
 
         self.request_stats = []
         for req in workload:
             rid = req.extra_args["rid"]
-            raw = self.raw_stats.get(rid)
-            if raw is None:
-                continue
-            stat = RequestStats(**raw)
+            stat = RequestStats(**self.raw_stats[rid])
             stat.prefill_instance = stat.decode_instance = self.routes[rid]
             self.request_stats.append(stat)
 

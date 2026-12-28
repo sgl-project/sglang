@@ -153,6 +153,8 @@ def _run_instance_subsets(
     stats: dict[str, dict] = {}
     for (index, reqs), result in zip(jobs, results):
         metrics[index] = result
+        if result is None:
+            continue
         origin = min(req.custom_params.get("created_time", 0) for req in reqs)
         for stat in runners[index].get_request_stats():
             if stat.get("rid") is None:
