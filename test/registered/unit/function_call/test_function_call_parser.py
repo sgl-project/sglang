@@ -628,6 +628,44 @@ class TestPythonicDetector(unittest.TestCase):
             [str(w.message) for w in caught],
         )
 
+    def test_raw_newline_in_string_argument_round_trips(self):
+        """String arguments containing raw newlines must round-trip as calls."""
+        text = '[search(query="line one\nline two")]'
+        content, calls = FunctionCallParser(self.tools, "pythonic").parse_non_stream(
+            text
+        )
+
+        self.assertEqual(content, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            json.loads(calls[0].parameters), {"query": "line one\nline two"}
+        )
+
+    def test_invalid_call_is_returned_as_content(self):
+        """An invalid call block must remain visible as normal text."""
+        texts = [
+            '[search(query="the "best" pizza")]',
+            '[search(query="pizza"), search(query="the "best" pizza")]',
+        ]
+        for text in texts:
+            with self.subTest(text=text):
+                content, calls = FunctionCallParser(
+                    self.tools, "pythonic"
+                ).parse_non_stream(text)
+
+                self.assertEqual(content, text)
+                self.assertEqual(calls, [])
+
+    def test_streaming_invalid_call_is_returned_as_content(self):
+        """Streaming must preserve an invalid call block as normal text."""
+        text = '[search(query="the "best" pizza")]'
+        content, calls = FunctionCallParser(self.tools, "pythonic").parse_stream_chunk(
+            text
+        )
+
+        self.assertEqual(content, text)
+        self.assertEqual(calls, [])
+
     def test_parse_streaming_no_brackets(self):
         """Test parsing text with no brackets (no tool calls)."""
         text = "This is just normal text without any tool calls."

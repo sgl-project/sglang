@@ -12,7 +12,10 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import safe_ast_parse
+from sglang.srt.function_call.utils import (
+    _escape_ctrl_chars_in_strings,
+    safe_ast_parse,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,13 +76,13 @@ class PythonicDetector(BaseFormatDetector):
         normal_text = normal_text_before + normal_text_after
 
         try:
-            module = safe_ast_parse(tool_call_text)
+            module = safe_ast_parse(_escape_ctrl_chars_in_strings(tool_call_text))
             parsed = getattr(module.body[0], "value", None)
             if not (
                 isinstance(parsed, ast.List)
                 and all(isinstance(e, ast.Call) for e in parsed.elts)
             ):
-                return StreamingParseResult(normal_text=normal_text, calls=[])
+                return StreamingParseResult(normal_text=text, calls=[])
 
             calls = []
             tool_indices = self._get_tool_indices(tools)
@@ -124,7 +127,7 @@ class PythonicDetector(BaseFormatDetector):
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception:
             logger.exception("Error in pythonic tool call parsing.")
-            return StreamingParseResult(normal_text=normal_text, calls=[])
+            return StreamingParseResult(normal_text=text, calls=[])
 
     def _find_matching_bracket(self, buffer: str, start: int) -> int:
         """
