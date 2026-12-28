@@ -231,6 +231,7 @@ def compute_pipelined_step_timing(
     load_layers: int,
     *,
     load_start: Optional[float] = None,
+    backup_duration: float = 0.0,
     sync_deadlines_fn=None,
 ) -> tuple[float, float]:
     """Compute (ready_at, visible_load) for a forward with optional L2 load.
@@ -254,19 +255,32 @@ def compute_pipelined_step_timing(
     completion time are reduced in a single unconditional collective call.
     """
     load = max(float(load_duration), 0.0)
+    backup = max(float(backup_duration), 0.0)
+    # Fenced write-back D2H reads prior-forward KV and must complete before
+    # evicted device slots can be overwritten by H2D load-back or forward.
+    backup_ready_at = (
+        max(now, prev_ready_at) + backup if backup > 0 else prev_ready_at
+    )
+    effective_prev_ready_at = max(prev_ready_at, backup_ready_at)
     h2d_start = now if load_start is None else max(float(load_start), now)
-    base_ready_at = max(now, prev_ready_at, upstream_ready_at) + stage_duration
+    if backup > 0:
+        h2d_start = max(h2d_start, backup_ready_at)
+    base_ready_at = (
+        max(now, effective_prev_ready_at, upstream_ready_at) + stage_duration
+    )
     if load > 0 and load_layers > 1:
         first_layer_load = load / load_layers
         compute_start = max(
-            prev_ready_at, h2d_start + first_layer_load, upstream_ready_at
+            effective_prev_ready_at, h2d_start + first_layer_load, upstream_ready_at
         )
         ready_at = max(
             compute_start + stage_duration,
             h2d_start + load + stage_duration / load_layers,
         )
     else:
-        compute_start = max(prev_ready_at, h2d_start + load, upstream_ready_at)
+        compute_start = max(
+            effective_prev_ready_at, h2d_start + load, upstream_ready_at
+        )
         ready_at = compute_start + stage_duration
 
     if sync_deadlines_fn is not None:

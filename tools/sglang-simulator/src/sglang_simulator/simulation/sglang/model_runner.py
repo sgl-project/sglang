@@ -371,6 +371,7 @@ class C_ModelRunnerHook(BaseHook):
             )
             coordinator = self.simulation_coordinator
             load, load_layers, load_fenced = StateManager.pop_hicache_l2_load_timing()
+            write_back_backup = StateManager.pop_hicache_l2_write_back_dur()
             batches = coordinator.gather_batches(local_batch)
             stage_duration, hop_comm, error = None, 0.0, None
             stage_metrics_local: dict = {}
@@ -458,6 +459,7 @@ class C_ModelRunnerHook(BaseHook):
                 load_duration=load,
                 load_layers=effective_load_layers,
                 load_start=load_start,
+                backup_duration=write_back_backup,
                 sync_deadlines_fn=sync_deadlines_fn,
             )
 

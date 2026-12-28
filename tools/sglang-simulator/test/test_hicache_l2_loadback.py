@@ -789,3 +789,66 @@ def test_model_runner_l2_load_pipelining_by_io_backend(
     assert timing.load_duration == pytest.approx(0.014)
     assert timing.visible_load == pytest.approx(expected_visible_load)
     assert timing.ready_at == pytest.approx(10.050 + 0.040 + expected_visible_load)
+
+
+def test_write_back_d2h_fence_delays_compute_and_h2d_without_affecting_write_through():
+    from sglang_simulator.simulation.manager import StateManager
+    from sglang_simulator.simulation.sglang.forward_timing import (
+        compute_pipelined_step_timing,
+    )
+    from sglang_simulator.simulation.sglang.unified_radix_cache import (
+        C_UnifiedRadixCacheHook,
+    )
+
+    StateManager.reset()
+
+    # Async write_through backup does not enter write_back_dur.
+    StateManager.inc_hicache_l2_backup_dur(0.015)
+    assert StateManager.pop_hicache_l2_write_back_dur() == 0.0
+    assert StateManager.pop_hicache_l2_backup_dur() == pytest.approx(0.015)
+
+    class _FakeURC:
+        def check_hicache_events(self):
+            return None
+
+        def _fence_write_back_on_streams(self):
+            StateManager.inc_hicache_l2_backup_dur(0.012)
+
+        def writing_check(self, write_back=False, finish_count=None):
+            StateManager.inc_hicache_l2_backup_dur(0.008)
+
+    C_UnifiedRadixCacheHook.hook(_FakeURC)
+    urc = _FakeURC()
+    urc.writing_check(write_back=False)
+    assert StateManager.pop_hicache_l2_write_back_dur() == 0.0
+    assert StateManager.pop_hicache_l2_backup_dur() == pytest.approx(0.008)
+
+    urc.writing_check(write_back=True)
+    urc._fence_write_back_on_streams()
+    wb_dur = StateManager.pop_hicache_l2_write_back_dur()
+    assert wb_dur == pytest.approx(0.020)
+    assert StateManager.pop_hicache_l2_backup_dur() == pytest.approx(0.020)
+
+    ready_no_wb, _ = compute_pipelined_step_timing(
+        now=10.0,
+        prev_ready_at=10.010,
+        upstream_ready_at=0.0,
+        stage_duration=0.080,
+        load_duration=0.040,
+        load_layers=40,
+        load_start=10.0,
+        backup_duration=0.0,
+    )
+    ready_with_wb, vis_with_wb = compute_pipelined_step_timing(
+        now=10.0,
+        prev_ready_at=10.010,
+        upstream_ready_at=0.0,
+        stage_duration=0.080,
+        load_duration=0.040,
+        load_layers=40,
+        load_start=10.0,
+        backup_duration=0.020,
+    )
+    assert ready_no_wb == pytest.approx(10.090)
+    assert ready_with_wb == pytest.approx(10.111)
+    assert vis_with_wb == pytest.approx(0.001)

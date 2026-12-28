@@ -14,6 +14,8 @@ class StateManager:
     _hicache_l2_outer_loop_pipelined: bool = True
     _hicache_l2_outer_layer_has_load: bool = False
     _hicache_l2_backup_dur: float = 0
+    _hicache_l2_write_back_dur: float = 0
+    _hicache_l2_write_back_depth: int = 0
     _hicache_l2_load_call_count: int = 0
     _hicache_l2_load_segment_count: int = 0
     _hicache_l2_load_units: int = 0
@@ -58,6 +60,8 @@ class StateManager:
         cls._global_clock = 0
         cls._current_inference_dur = 0
         cls._hicache_l2_backup_dur = 0
+        cls._hicache_l2_write_back_dur = 0
+        cls._hicache_l2_write_back_depth = 0
         cls._hicache_l2_load_dur = 0
         cls._hicache_l2_load_layer_ids = set()
         cls._hicache_l2_load_serialized = False
@@ -143,8 +147,22 @@ class StateManager:
         cls._hicache_l2_load_bytes += bytes_
 
     @classmethod
+    @contextmanager
+    def hicache_l2_write_back_scope(cls):
+        """Mark D2H copies issued during write_back eviction as step-fenced."""
+        cls._hicache_l2_write_back_depth += 1
+        try:
+            yield
+        finally:
+            cls._hicache_l2_write_back_depth = max(
+                cls._hicache_l2_write_back_depth - 1, 0
+            )
+
+    @classmethod
     def inc_hicache_l2_backup_dur(cls, dur: float) -> None:
         cls._hicache_l2_backup_dur += dur
+        if cls._hicache_l2_write_back_depth > 0:
+            cls._hicache_l2_write_back_dur += dur
 
     @classmethod
     def pop_hicache_l2_load_dur(cls) -> float:
@@ -189,6 +207,12 @@ class StateManager:
     def pop_hicache_l2_backup_dur(cls) -> float:
         dur = cls._hicache_l2_backup_dur
         cls._hicache_l2_backup_dur = 0
+        return dur
+
+    @classmethod
+    def pop_hicache_l2_write_back_dur(cls) -> float:
+        dur = cls._hicache_l2_write_back_dur
+        cls._hicache_l2_write_back_dur = 0
         return dur
 
     @classmethod
