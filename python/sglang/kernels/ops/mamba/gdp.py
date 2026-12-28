@@ -228,9 +228,7 @@ def _seed_gdp_verify(
             tl.store(Dest + row * STEPS + step, base + step)
 
 
-def seed_gdp_verify(
-    states, scratch, slots, rows, steps, initial=None, dest=None
-):
+def seed_gdp_verify(states, scratch, slots, rows, steps, initial=None, dest=None):
     """Copy live states directly to step zero and optionally build Cake's per-token indices."""
     batch = slots.numel()
     write_indices = initial is None or dest is None
