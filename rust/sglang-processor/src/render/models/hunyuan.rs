@@ -64,6 +64,7 @@ mod tests {
         }
         let empty = HashMap::new();
         let defaults = HashMap::from([("reasoning_effort".into(), json!("none"))]);
+        let high_defaults = HashMap::from([("reasoning_effort".into(), json!("high"))]);
 
         let req = |extra: serde_json::Value| {
             let mut body = json!({"messages": [{"role": "user", "content": "red"}]});
@@ -99,7 +100,7 @@ mod tests {
                 req(
                     json!({"reasoning_effort": "none", "chat_template_kwargs": {"reasoning_effort": null}}),
                 ),
-                &defaults,
+                &high_defaults,
                 "no_think",
             ),
         ] {
