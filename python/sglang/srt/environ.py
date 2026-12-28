@@ -2399,6 +2399,15 @@ class Envs:
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
+    # Guard per_node Engram memfd creation/registration with host+cgroup headroom checks
+    # and coordinated cross-rank error broadcasts to prevent shmem_alloc_page OOM / barrier hangs.
+    SGLANG_ENGRAM_SHMEM_SAFE_REGISTER = EnvBool(True)
+    # Force dropping checkpoint page cache even when host MemAvailable >= 2.5x table size.
+    SGLANG_ENGRAM_FORCE_DROP_CACHE = EnvBool(False)
+    # Control cudaHostRegister concurrency for per_node Engram tables:
+    # "auto" (parallelize when static host/cgroup RAM >= 4x table size, serialize otherwise),
+    # "1"/"true" (always serialize), or "0"/"false" (always parallel).
+    SGLANG_ENGRAM_SERIAL_HOST_REGISTER = EnvStr("auto")
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)

@@ -943,6 +943,180 @@ def _registered_device_ptr(host_ptr: int) -> int:
     return device_ptr.value
 
 
+def _read_cgroup_stat_field(stat_path: str, field_names: Tuple[str, ...]) -> int:
+    """Read the first matching integer field from a cgroup memory.stat file."""
+    try:
+        with open(stat_path, "r", encoding="utf-8") as fh:
+            values = {}
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    values[parts[0]] = int(parts[1])
+            for name in field_names:
+                if name in values:
+                    return values[name]
+    except OSError:
+        pass
+    return 0
+
+
+def _available_host_mem_bytes(
+    meminfo_path: str = "/proc/meminfo",
+    cg2_dir: str = "/sys/fs/cgroup",
+    cg1_dir: str = "/sys/fs/cgroup/memory",
+) -> int:
+    """Return min(host MemAvailable, cgroup remaining + reclaimable file cache) in bytes, or -1."""
+    limits = []
+    try:
+        with open(meminfo_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    limits.append(int(line.split()[1]) * 1024)
+                    break
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(cg2_dir, "memory.max"), "r", encoding="utf-8") as fh:
+            max_s = fh.read().strip()
+        if max_s.isdigit():
+            limit_v2 = int(max_s)
+            with open(
+                os.path.join(cg2_dir, "memory.current"), "r", encoding="utf-8"
+            ) as fh:
+                cur_v2 = int(fh.read().strip())
+            reclaim_v2 = _read_cgroup_stat_field(
+                os.path.join(cg2_dir, "memory.stat"), ("inactive_file",)
+            )
+            limits.append(min(limit_v2, max(0, limit_v2 - cur_v2 + reclaim_v2)))
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(
+            os.path.join(cg1_dir, "memory.limit_in_bytes"), "r", encoding="utf-8"
+        ) as fh:
+            lim_s = fh.read().strip()
+        with open(
+            os.path.join(cg1_dir, "memory.usage_in_bytes"), "r", encoding="utf-8"
+        ) as fh:
+            use_s = fh.read().strip()
+        if lim_s.isdigit() and use_s.isdigit() and int(lim_s) < (1 << 60):
+            limit_v1 = int(lim_s)
+            use_v1 = int(use_s)
+            reclaim_v1 = _read_cgroup_stat_field(
+                os.path.join(cg1_dir, "memory.stat"),
+                ("total_inactive_file", "inactive_file"),
+            )
+            limits.append(min(limit_v1, max(0, limit_v1 - use_v1 + reclaim_v1)))
+    except (OSError, ValueError):
+        pass
+    return min(limits) if limits else -1
+
+
+def _static_host_mem_limit_bytes(
+    meminfo_path: str = "/proc/meminfo",
+    cg2_dir: str = "/sys/fs/cgroup",
+    cg1_dir: str = "/sys/fs/cgroup/memory",
+) -> int:
+    """Return static MemTotal bounded by cgroup v2/v1 hard limit (identical across ranks)."""
+    limits = []
+    try:
+        with open(meminfo_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    limits.append(int(line.split()[1]) * 1024)
+                    break
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(cg2_dir, "memory.max"), "r", encoding="utf-8") as fh:
+            max_s = fh.read().strip()
+        if max_s.isdigit():
+            limits.append(int(max_s))
+    except OSError:
+        pass
+    try:
+        with open(
+            os.path.join(cg1_dir, "memory.limit_in_bytes"), "r", encoding="utf-8"
+        ) as fh:
+            lim_s = fh.read().strip()
+        if lim_s.isdigit() and int(lim_s) < (1 << 60):
+            limits.append(int(lim_s))
+    except OSError:
+        pass
+    return min(limits) if limits else -1
+
+
+def _prefault_mmap_chunks(
+    mm: mmap.mmap, nbytes: int, chunk_bytes: int = 64 * 1024 * 1024
+) -> None:
+    """Touch every page of an mmap in bounded chunks to avoid a single huge fault spike."""
+    buf = np.frombuffer(mm, dtype=np.uint8)
+    step = mmap.PAGESIZE
+    for off in range(0, nbytes, chunk_bytes):
+        end = min(nbytes, off + chunk_bytes)
+        buf[off:end:step] = 0
+
+
+def _broadcast_error_or_raise(err_msg: Optional[str], group, src: int = 0) -> None:
+    """Coordinate a rank-local error check across group so peer ranks never hang in barrier()."""
+    world_size = getattr(group, "world_size", 1) if group is not None else 1
+    if world_size > 1 and group is not None:
+        if hasattr(group, "broadcast_object"):
+            err_msg = group.broadcast_object(err_msg, src=src)
+        elif getattr(group, "cpu_group", None) is not None:
+            box = [err_msg]
+            ranks = getattr(group, "ranks", None)
+            global_src = ranks[src] if ranks else src
+            torch.distributed.broadcast_object_list(
+                box, src=global_src, group=group.cpu_group
+            )
+            err_msg = box[0]
+        elif getattr(group, "device_group", None) is not None:
+            box = [err_msg]
+            ranks = getattr(group, "ranks", None)
+            global_src = ranks[src] if ranks else src
+            torch.distributed.broadcast_object_list(
+                box, src=global_src, group=group.device_group
+            )
+            err_msg = box[0]
+    if err_msg:
+        raise RuntimeError(err_msg)
+
+
+def _register_host_table(data_ptr: int, nbytes: int, group, is_shared: bool) -> None:
+    """Register Engram host memfd; serialize on tight-RAM hosts, auto-parallelize on >=4x RAM hosts."""
+    mode = envs.SGLANG_ENGRAM_SERIAL_HOST_REGISTER.get().strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        serial = False
+    elif mode in ("1", "true", "yes", "on"):
+        serial = is_shared
+    else:
+        static_lim = _static_host_mem_limit_bytes()
+        serial = is_shared and (static_lim <= 0 or static_lim < int(nbytes * 4))
+    world_size = getattr(group, "world_size", 1) if group is not None else 1
+    rank = getattr(group, "rank_in_group", 0) if group is not None else 0
+    if serial and world_size > 1:
+        for r in range(world_size):
+            reg_err = None
+            if rank == r:
+                try:
+                    err = torch.cuda.cudart().cudaHostRegister(data_ptr, nbytes, 0)
+                    if int(err) != 0:
+                        reg_err = (
+                            f"cudaHostRegister({nbytes} bytes) failed on rank {r}: {err}"
+                        )
+                except Exception as exc:
+                    reg_err = (
+                        f"cudaHostRegister({nbytes} bytes) raised on rank {r}: {exc}"
+                    )
+            _broadcast_error_or_raise(reg_err, group, src=r)
+            group.barrier()
+    else:
+        err = torch.cuda.cudart().cudaHostRegister(data_ptr, nbytes, 0)
+        if int(err) != 0:
+            raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
+
+
 class _HostTable:
     """Host-memory backing for one engram table: one shard per rank, or with
     replication per_node one whole table shared by the TP group.
@@ -976,23 +1150,68 @@ class _HostTable:
         # Advisory before the first touch: pages are allocated huge at fault time.
         self.mm.madvise(mmap.MADV_HUGEPAGE)
         self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
+        safe_reg = envs.SGLANG_ENGRAM_SHMEM_SAFE_REGISTER.get()
         if not per_node:
             # Cached checkpoint pages, left by a previous server or by the loader,
             # make the 512 MiB huge-page faults fall back, so empty them first.
             _drop_page_cache_once("before pre-faulting the per-rank shard")
-            np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+            _prefault_mmap_chunks(self.mm, nbytes)
         if per_node:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
             group.barrier()
-        err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
-        if int(err) != 0:
-            raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
+            if safe_reg:
+                err_msg = None
+                if getattr(group, "rank_in_group", 0) == 0:
+                    try:
+                        avail = _available_host_mem_bytes()
+                        need_drop = (
+                            avail <= 0
+                            or avail < int(nbytes * 2.5)
+                            or envs.SGLANG_ENGRAM_FORCE_DROP_CACHE.get()
+                        )
+                        if need_drop:
+                            _drop_page_cache_once(
+                                "before pre-faulting the shared engram memfd"
+                            )
+                            avail = _available_host_mem_bytes()
+                        if avail > 0 and nbytes > int(avail * 0.92):
+                            err_msg = (
+                                "Insufficient host/cgroup memory for per_node Engram memfd: "
+                                f"need {nbytes / (1024**3):.2f} GiB, "
+                                f"available {avail / (1024**3):.2f} GiB. "
+                                "Use per_rank/sharded replication or raise container memory.max."
+                            )
+                        elif need_drop:
+                            _prefault_mmap_chunks(self.mm, nbytes)
+                    except Exception as exc:
+                        err_msg = str(exc)
+                _broadcast_error_or_raise(err_msg, group, src=0)
+                if getattr(group, "world_size", 1) > 1:
+                    group.barrier()
+        _register_host_table(self.bytes.data_ptr(), nbytes, group, is_shared=per_node)
         self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
 
     def _open_shared_fd(self, nbytes: int, name: str) -> int:
         owner = None
         if self.group.rank_in_group == 0:
+            if envs.SGLANG_ENGRAM_SHMEM_SAFE_REGISTER.get():
+                avail = _available_host_mem_bytes()
+                if (
+                    avail <= 0
+                    or avail < int(nbytes * 2.5)
+                    or envs.SGLANG_ENGRAM_FORCE_DROP_CACHE.get()
+                ):
+                    _drop_page_cache_once("before creating shared engram memfd")
+                    avail = _available_host_mem_bytes()
+                world_size = getattr(self.group, "world_size", 1)
+                if avail > 0 and nbytes > int(avail * 0.92) and world_size <= 1:
+                    raise RuntimeError(
+                        f"Insufficient host/cgroup memory before memfd_create({name}): "
+                        f"need {nbytes / (1024**3):.2f} GiB, "
+                        f"available {avail / (1024**3):.2f} GiB. "
+                        "Use per_rank/sharded replication or raise container memory.max."
+                    )
             fd = os.memfd_create(name, 0)
             os.ftruncate(fd, nbytes)
             owner = (os.getpid(), fd)
