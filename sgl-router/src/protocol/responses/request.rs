@@ -4,7 +4,7 @@
 //! Responses request → chat request. `Value`-based so unconsumed fields
 //! (sglang extensions) pass through.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
@@ -22,12 +22,136 @@ pub struct EchoContext {
     pub encrypted_reasoning: bool,
 }
 
-/// A namespaced or `custom` tool, keyed in [`ToolMap`] by its chat function name.
+/// A namespaced, `custom` or client `tool_search` tool, keyed in [`ToolMap`]
+/// by its chat function name.
 #[derive(Debug, Clone)]
 pub struct ToolRef {
     pub namespace: Option<String>,
     pub name: String,
     pub custom: bool,
+    /// The client `tool_search` tool: its calls are `tool_search_call` items.
+    pub search: bool,
+}
+
+/// Chat function name of the client `tool_search` tool, as the engine's own
+/// `/v1/responses` registers it.
+pub(crate) const TOOL_SEARCH: &str = "tool_search";
+
+/// Client tool search (`{"type": "tool_search", "execution": "client"}`): the
+/// model calls `tool_search`, the client runs the search and returns the tools
+/// it found in a `tool_search_output`, and those tools become callable.
+///
+/// A `tool_search_output` becomes the tool result (the found definitions as
+/// JSON) followed by a system message declaring the newly loaded tools — the
+/// chat form whose DeepSeek recipe prompt is the one the engine renders for
+/// the Responses request itself. Deferred tools (`defer_loading: true`) are
+/// left out of `tools` until a result loads them, as the engine hides them.
+#[derive(Default)]
+struct ToolSearch {
+    /// Deferred function declarations by name, which a result naming the tool
+    /// without a schema loads.
+    deferred: HashMap<String, Value>,
+    /// Names the model can call: the listed tools and those results loaded.
+    loaded: HashSet<String>,
+    /// `description`, `parameters` and `strict` of each callable tool, so a
+    /// result that redefines one is refused rather than silently ignored.
+    definitions: HashMap<String, [Value; 3]>,
+}
+
+fn definition_fields(tool: &Value) -> [Value; 3] {
+    ["description", "parameters", "strict"].map(|k| {
+        tool.get(k)
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or(Value::Null)
+    })
+}
+
+impl ToolSearch {
+    /// The tool message content and the chat tools the result newly loads.
+    fn load(&mut self, tools: Option<&Value>, i: usize) -> Result<(String, Vec<Value>), String> {
+        let entries = match tools {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(entries)) => entries.as_slice(),
+            Some(_) => {
+                return Err(format!(
+                    "input[{i}] (tool_search_output): `tools` must be an array"
+                ))
+            }
+        };
+        let (mut shown, mut added) = (Vec::with_capacity(entries.len()), Vec::new());
+        for (j, entry) in entries.iter().enumerate() {
+            let at = format!("input[{i}].tools[{j}]");
+            let typ = entry.get("type").and_then(Value::as_str).unwrap_or("");
+            if typ != "function" {
+                return Err(format!(
+                    "{at}: tool type `{typ}` is not supported in a `tool_search_output`; \
+                     only `function` tools are"
+                ));
+            }
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| format!("{at} is missing `name`"))?;
+            if name == TOOL_SEARCH {
+                return Err(format!(
+                    "{at}: a `tool_search_output` cannot load `{TOOL_SEARCH}`"
+                ));
+            }
+            let mut fields = definition_fields(entry);
+            // A result that only names a deferred tool loads its declaration.
+            if fields[1].is_null() {
+                if let Some(decl) = self.deferred.get(name) {
+                    for (field, declared) in fields.iter_mut().zip(definition_fields(decl)) {
+                        if field.is_null() {
+                            *field = declared;
+                        }
+                    }
+                }
+            }
+            let [description, parameters, strict] = &fields;
+            shown.push(
+                json!({"type": "function", "name": name, "description": description,
+                              "parameters": parameters, "strict": strict}),
+            );
+            if self.loaded.contains(name) {
+                // An exact repeat is already loaded; anything else would declare
+                // a second tool under the name.
+                if self.definitions.get(name) == Some(&fields) {
+                    continue;
+                }
+                return Err(format!(
+                    "{at}: `{name}` is already declared with a different definition; \
+                     tool names must be unique"
+                ));
+            }
+            let mut function = Map::new();
+            function.insert("name".into(), name.into());
+            for (key, value) in ["description", "parameters", "strict"].iter().zip(&fields) {
+                if !value.is_null() {
+                    function.insert((*key).into(), value.clone());
+                }
+            }
+            added.push(json!({"type": "function", "function": function}));
+            self.loaded.insert(name.to_owned());
+            self.definitions.insert(name.to_owned(), fields);
+        }
+        let content = serde_json::to_string(&shown).expect("serialize search result");
+        Ok((content, added))
+    }
+}
+
+/// Whether the request uses tool search, so deferred tools are left out of
+/// `tools`: it declares a `tool_search` tool or replays a search result.
+fn uses_tool_search(req: &Map<String, Value>) -> bool {
+    let has_type = |list: Option<&Value>, typ: &str| {
+        list.and_then(Value::as_array).is_some_and(|l| {
+            l.iter()
+                .any(|v| v.get("type").and_then(Value::as_str) == Some(typ))
+        })
+    };
+    has_type(req.get("tools"), "tool_search") || has_type(req.get("input"), "tool_search_output")
 }
 
 pub type ToolMap = HashMap<String, ToolRef>;
@@ -117,6 +241,12 @@ pub fn to_chat(req: Value, inline_system: bool) -> Result<Converted, String> {
         Some(other) => return Err(format!("`stream` must be a boolean, got {other}")),
     };
 
+    // Tools first: deferred declarations decide what a search result loads.
+    let (tools, tool_map, mut search) = match req.get("tools").filter(|v| !v.is_null()) {
+        Some(tools) => convert_tools(tools, uses_tool_search(&req))?,
+        None => Default::default(),
+    };
+
     let mut messages = Vec::new();
     match req.get("instructions") {
         None | Some(Value::Null) => {}
@@ -131,7 +261,7 @@ pub fn to_chat(req: Value, inline_system: bool) -> Result<Converted, String> {
             if items.is_empty() {
                 return Err("`input` must not be an empty array".into());
             }
-            convert_items(items, &mut messages)?;
+            convert_items(items, &mut messages, &mut search)?;
         }
         Some(_) => return Err("`input` must be a string or an array of input items".into()),
     }
@@ -161,10 +291,6 @@ pub fn to_chat(req: Value, inline_system: bool) -> Result<Converted, String> {
     if let Some(v) = req.get("max_output_tokens").filter(|v| !v.is_null()) {
         chat.insert("max_completion_tokens".into(), v.clone());
     }
-    let (tools, tool_map) = match req.get("tools").filter(|v| !v.is_null()) {
-        Some(tools) => convert_tools(tools)?,
-        None => Default::default(),
-    };
     let mut tools = tools;
     if let Some(tc) = req.get("tool_choice").filter(|v| !v.is_null()) {
         let (choice, allowed) = convert_tool_choice(tc)?;
@@ -292,7 +418,11 @@ impl PendingAssistant {
     }
 }
 
-fn convert_items(items: Vec<Value>, messages: &mut Vec<Value>) -> Result<(), String> {
+fn convert_items(
+    items: Vec<Value>,
+    messages: &mut Vec<Value>,
+    search: &mut ToolSearch,
+) -> Result<(), String> {
     let mut pending = PendingAssistant::default();
     let mut remaining_reasoning_bytes = super::MAX_TOTAL_REASONING_STATE_BYTES;
     for (i, item) in items.into_iter().enumerate() {
@@ -397,6 +527,43 @@ fn convert_items(items: Vec<Value>, messages: &mut Vec<Value>) -> Result<(), Str
                     "content": output,
                 }));
             }
+            "tool_search_call" => {
+                let call_id = obj
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("input[{i}] ({typ}) is missing `call_id`"))?;
+                // `arguments` is a JSON object; anything else becomes `{}`.
+                let arguments = match obj.get("arguments") {
+                    Some(v @ Value::Object(_)) => v.to_string(),
+                    Some(Value::String(s))
+                        if serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object()) =>
+                    {
+                        s.clone()
+                    }
+                    _ => "{}".into(),
+                };
+                pending.tool_calls.push(json!({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": TOOL_SEARCH, "arguments": arguments},
+                }));
+            }
+            "tool_search_output" => {
+                pending.flush(messages);
+                let call_id = obj
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("input[{i}] ({typ}) is missing `call_id`"))?;
+                let (content, loaded) = search.load(obj.get("tools"), i)?;
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": content,
+                }));
+                if !loaded.is_empty() {
+                    messages.push(json!({"role": "system", "content": "", "tools": loaded}));
+                }
+            }
             "reasoning" => {
                 // Reasoning starts the next turn, unless the open one still
                 // awaits call outputs.
@@ -460,7 +627,8 @@ fn label_developer_content(content: Value) -> Value {
 fn coalesce_system(messages: &mut Vec<Value>) {
     let mut chunks = Vec::new();
     messages.retain(|m| {
-        if m["role"] != "system" {
+        // A system message loading tools stays where the search result loaded them.
+        if m["role"] != "system" || m.get("tools").is_some() {
             return true;
         }
         match &m["content"] {
@@ -628,14 +796,43 @@ fn url_field(v: Option<Value>) -> Option<String> {
 
 /// `namespace` groups are flattened; a `custom` tool becomes a function taking
 /// one `input` string.
-fn convert_tools(tools: &Value) -> Result<(Vec<Value>, ToolMap), String> {
+/// `hide_deferred`: the request uses tool search, so top-level function tools
+/// with `defer_loading: true` are left out until a search result loads them.
+fn convert_tools(
+    tools: &Value,
+    hide_deferred: bool,
+) -> Result<(Vec<Value>, ToolMap, ToolSearch), String> {
     let Value::Array(tools) = tools else {
         return Err("`tools` must be an array".into());
     };
     let (mut out, mut map) = (Vec::new(), ToolMap::new());
+    let mut search = ToolSearch::default();
     for (i, tool) in tools.iter().enumerate() {
-        if tool.get("type").and_then(Value::as_str) != Some("namespace") {
+        let typ = tool.get("type").and_then(Value::as_str);
+        if typ == Some("tool_search") {
+            out.push(convert_tool_search(tool, &format!("tools[{i}]"), &mut map)?);
+            continue;
+        }
+        if hide_deferred
+            && typ == Some("function")
+            && tool.get("defer_loading").and_then(Value::as_bool) == Some(true)
+        {
+            let name = tool
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("tools[{i}] is missing `name`"))?;
+            search.deferred.insert(name.to_owned(), tool.clone());
+            continue;
+        }
+        if typ != Some("namespace") {
             convert_tool(tool, None, &format!("tools[{i}]"), &mut out, &mut map)?;
+            if typ == Some("function") {
+                if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                    search
+                        .definitions
+                        .insert(name.to_owned(), definition_fields(tool));
+                }
+            }
             continue;
         }
         let ns = tool
@@ -656,7 +853,7 @@ fn convert_tools(tools: &Value) -> Result<(Vec<Value>, ToolMap), String> {
             )?;
         }
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for name in out
         .iter()
         .filter_map(|t| t.pointer("/function/name")?.as_str())
@@ -665,7 +862,45 @@ fn convert_tools(tools: &Value) -> Result<(Vec<Value>, ToolMap), String> {
             return Err(format!("tools: more than one tool is named `{name}`"));
         }
     }
-    Ok((out, map))
+    search.loaded = seen.into_iter().map(str::to_owned).collect();
+    Ok((out, map, search))
+}
+
+/// The client `tool_search` tool as a chat function. Its schema is the
+/// client's, if any: the engine renders a search tool without one as taking
+/// `{}`, which is what a function without `parameters` renders as.
+fn convert_tool_search(tool: &Value, at: &str, map: &mut ToolMap) -> Result<Value, String> {
+    if tool.get("execution").and_then(Value::as_str) != Some("client") {
+        return Err(format!(
+            "{at}: `tool_search` requires `execution: \"client\"`; this endpoint runs no searches"
+        ));
+    }
+    if map.values().any(|t| t.search) {
+        return Err(format!(
+            "{at}: more than one `tool_search` tool is declared"
+        ));
+    }
+    let mut function = Map::new();
+    function.insert("name".into(), TOOL_SEARCH.into());
+    if let Some(d) = tool.get("description").filter(|v| !v.is_null()) {
+        function.insert("description".into(), d.clone());
+    }
+    if let Some(p) = tool
+        .get("parameters")
+        .filter(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty()))
+    {
+        function.insert("parameters".into(), p.clone());
+    }
+    map.insert(
+        TOOL_SEARCH.into(),
+        ToolRef {
+            namespace: None,
+            name: TOOL_SEARCH.into(),
+            custom: false,
+            search: true,
+        },
+    );
+    Ok(json!({"type": "function", "function": function}))
 }
 
 fn convert_tool(
@@ -678,8 +913,8 @@ fn convert_tool(
     let typ = tool.get("type").and_then(Value::as_str).unwrap_or("");
     if !matches!(typ, "function" | "custom") {
         return Err(format!(
-            "{at}: tool type `{typ}` is not supported; only `function`, `custom` and \
-             `namespace` tools are"
+            "{at}: tool type `{typ}` is not supported; only `function`, `custom`, \
+             `namespace` and client `tool_search` tools are"
         ));
     }
     if ns.is_none() && tool.get("function").is_some_and(Value::is_object) {
@@ -730,6 +965,7 @@ fn convert_tool(
             namespace: ns.map(str::to_owned),
             name: name.to_owned(),
             custom,
+            search: false,
         };
         map.insert(flat, r);
     }
@@ -933,6 +1169,130 @@ mod tests {
 
     fn chat(req: Value) -> Value {
         to_chat(req, false).expect("converts").chat
+    }
+
+    const CREATE_EVENT: &str = r#"{"type":"function","name":"create_event","description":"Create an event","parameters":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}}"#;
+
+    fn search_request(found: Value) -> Value {
+        let create: Value = serde_json::from_str(CREATE_EVENT).unwrap();
+        let mut deferred = create.clone();
+        deferred["defer_loading"] = true.into();
+        json!({"model": "m", "instructions": "be brief",
+        "tools": [{"type": "tool_search", "execution": "client"},
+                  {"type": "function", "name": "list_events"}, deferred],
+        "input": [
+            {"role": "user", "content": "Create WeeklySync"},
+            {"type": "tool_search_call", "call_id": "s1", "execution": "client",
+             "arguments": {"query": "calendar"}},
+            {"type": "tool_search_output", "call_id": "s1", "execution": "client",
+             "tools": [found]},
+        ]})
+    }
+
+    /// The chat form whose DeepSeek recipe prompt equals the engine's prompt
+    /// for the Responses request (checked against sgl-deepseek-recipe 0.3.0).
+    #[test]
+    fn client_tool_search_loads_found_tools_after_the_result() {
+        let create: Value = serde_json::from_str(CREATE_EVENT).unwrap();
+        let c = chat(search_request(create.clone()));
+        // The search tool has no schema; the deferred tool is not listed.
+        assert_eq!(
+            c["tools"],
+            json!([{"type": "function", "function": {"name": "tool_search"}},
+                   {"type": "function", "function": {"name": "list_events",
+                     "parameters": {"type": "object", "properties": {}}}}])
+        );
+        let messages = c["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[0],
+            json!({"role": "system", "content": "be brief"})
+        );
+        assert_eq!(
+            messages[2]["tool_calls"],
+            json!([{"id": "s1", "type": "function",
+                    "function": {"name": "tool_search", "arguments": "{\"query\":\"calendar\"}"}}])
+        );
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["tool_call_id"], "s1");
+        assert_eq!(
+            messages[3]["content"],
+            r#"[{"type":"function","name":"create_event","description":"Create an event","parameters":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]},"strict":null}]"#
+        );
+        // Not coalesced into the leading system message.
+        assert_eq!(
+            messages[4],
+            json!({"role": "system", "content": "", "tools": [{"type": "function", "function": {
+                "name": "create_event", "description": "Create an event",
+                "parameters": create["parameters"]}}]})
+        );
+        assert_eq!(messages.len(), 5);
+
+        let echo = to_chat(search_request(create), false).unwrap().echo;
+        assert!(echo.tools["tool_search"].search);
+    }
+
+    #[test]
+    fn a_result_naming_a_deferred_tool_loads_its_declaration() {
+        let by_name = chat(search_request(
+            json!({"type": "function", "name": "create_event"}),
+        ));
+        let full = chat(search_request(serde_json::from_str(CREATE_EVENT).unwrap()));
+        assert_eq!(by_name["messages"], full["messages"]);
+    }
+
+    #[test]
+    fn a_repeated_result_loads_nothing_new_and_a_redefinition_is_refused() {
+        let create: Value = serde_json::from_str(CREATE_EVENT).unwrap();
+        let mut req = search_request(create.clone());
+        let input = req["input"].as_array_mut().unwrap();
+        input.push(json!({"type": "tool_search_call", "call_id": "s2",
+                          "arguments": "{\"query\":\"again\"}"}));
+        input.push(
+            json!({"type": "tool_search_output", "call_id": "s2", "tools": [create.clone()]}),
+        );
+        let c = chat(req.clone());
+        let messages = c["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 7);
+        assert_eq!(messages[6]["role"], "tool");
+
+        let mut other = create;
+        other["description"] = "Something else".into();
+        req["input"][4]["tools"] = json!([other]);
+        let err = to_chat(req, false).unwrap_err();
+        assert!(err.contains("`create_event` is already declared"), "{err}");
+    }
+
+    #[test]
+    fn tool_search_needs_client_execution_and_function_results() {
+        let hosted = to_chat(
+            json!({"model": "m", "input": "x", "tools": [{"type": "tool_search"}]}),
+            false,
+        )
+        .unwrap_err();
+        assert!(hosted.contains("execution"), "{hosted}");
+        let mut req = search_request(json!({"type": "namespace", "name": "crm", "tools": []}));
+        let ns = to_chat(req.clone(), false).unwrap_err();
+        assert!(ns.contains("only `function` tools are"), "{ns}");
+        req["tools"][0]["parameters"] =
+            json!({"type": "object", "properties": {"q": {"type": "string"}}});
+        req["tools"][0]["description"] = "Find tools".into();
+        req["input"][2]["tools"] = json!([]);
+        let c = chat(req);
+        assert_eq!(
+            c["tools"][0],
+            json!({"type": "function", "function": {"name": "tool_search",
+                   "description": "Find tools",
+                   "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}})
+        );
+        assert_eq!(c["messages"][3]["content"], "[]");
+        assert_eq!(c["messages"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn deferred_tools_stay_listed_without_tool_search() {
+        let c = chat(json!({"model": "m", "input": "x", "tools": [
+            {"type": "function", "name": "f", "defer_loading": true}]}));
+        assert_eq!(c["tools"][0]["function"]["name"], "f");
     }
 
     #[test]
