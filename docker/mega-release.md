@@ -1,5 +1,22 @@
 # NVIDIA megakernel versions in Docker images
 
+## Branch `glm53-flash-agentx/gb300-lowlat`
+
+This branch is `glm53-flash-agentx/consolidated` plus the GB300 GLM-5.3-Flash low-latency
+decode work (all opt-in: env flags default off). `docker/Dockerfile` builds Mega from
+`https://github.com/sgl-project/sgl-nvidia-mega.git` at `GLM53_FLASH_AGENTX_MEGA_COMMIT`,
+which equals `docker/mega-release-ref.txt`: the head of sgl-nvidia-mega branch
+`glm53-flash-agentx/gb300-lowlat`. It also pins `ai-dynamo`/`ai-dynamo-runtime`
+`1.9.0.dev20261210` and `nixl`/`nixl-cu13` `1.5.2`, the versions in
+`lmsysorg/sglang:dev-glm53-flash-agentx@sha256:0dd53a4da901e196f9af84923cc7b4464c78670cd05ffa1c948f719be30516d9`.
+
+Build the image with `release-agentx-image.yml`, which publishes `lmsysorg/sglang-agentx:<tag>`:
+
+```bash
+gh workflow run release-agentx-image.yml -R sgl-project/sglang \
+  -f branch=glm53-flash-agentx/gb300-lowlat -f tag=<tag>
+```
+
 ## Branch `glm53-flash-agentx/consolidated`
 
 On this branch, `docker/Dockerfile` always builds Mega from

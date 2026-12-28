@@ -537,14 +537,17 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # The `nixl` stub package is needed (it owns the `nixl` import path) but
 # unconditionally requires nixl-cu12, so install it with --no-deps and pair it
 # with the nixl-cu13 binary to avoid shipping wrong-CUDA libs.
+# glm53-flash-agentx/gb300-lowlat: pinned to the versions in the image the submission points were measured on.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install nixl nixl-cu13 --no-deps \
+    uv pip install nixl==1.5.2 nixl-cu13==1.5.2 --no-deps \
     && uv pip install "cuda-python>=13,<14"
 
-# Install the latest available AI Dynamo prerelease from NVIDIA's package index.
+# Install AI Dynamo from NVIDIA's package index. glm53-flash-agentx/gb300-lowlat pins the prerelease
+# that the submission points were measured on (lmsysorg/sglang:dev-glm53-flash-agentx@sha256:0dd53a4d...).
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --prerelease=allow --index-strategy unsafe-best-match \
-        --extra-index-url https://pypi.nvidia.com/ ai-dynamo
+        --extra-index-url https://pypi.nvidia.com/ \
+        ai-dynamo==1.9.0.dev20261210 ai-dynamo-runtime==1.9.0.dev20261210
 
 # Install the AWS EFA userspace for NIXL's LIBFABRIC backend, Mooncake's EFA
 # transport and NCCL over aws-ofi-nccl.
@@ -602,12 +605,12 @@ FROM scratch AS mega_source_0
 WORKDIR /src
 
 FROM scratch AS mega_source_1
-# glm53-flash-agentx: this branch always builds the GLM-5.3-Flash megakernel line
-# (sgl-nvidia-mega PR #143 head, also branch glm53-flash-agentx/consolidated) at the
-# commit in docker/mega-release-ref.txt. The release workflows' SGL_NVIDIA_MEGA_REF /
+# glm53-flash-agentx/gb300-lowlat: this branch always builds the GLM-5.3-Flash megakernel line
+# (sgl-nvidia-mega branch glm53-flash-agentx/gb300-lowlat, on top of glm53-flash-agentx/consolidated)
+# at the commit in docker/mega-release-ref.txt. The release workflows' SGL_NVIDIA_MEGA_REF /
 # SGL_NVIDIA_MEGA_COMMIT (Mega main) are ignored.
 ARG SGL_NVIDIA_MEGA_REPO="https://github.com/sgl-project/sgl-nvidia-mega.git"
-ARG GLM53_FLASH_AGENTX_MEGA_COMMIT=00a3751db14d6ee852b09b4cd971f9cdda33179c
+ARG GLM53_FLASH_AGENTX_MEGA_COMMIT=d800ac92ac5b6357c2d614e35edc74fca13567ea
 ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${GLM53_FLASH_AGENTX_MEGA_COMMIT} /src/
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source
