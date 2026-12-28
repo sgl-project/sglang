@@ -44,6 +44,21 @@ def simulation_mode_log_message(mode: SimulationMode) -> str:
     return f"SGLang Simulator simulation mode: {mode.value}"
 
 
+def _notify_offline_l3_clock(
+    scheduler, *, starting: bool = False, finished: bool = False
+) -> None:
+    if not is_pp_rank_zero() or not getattr(scheduler, "enable_hicache_storage", False):
+        return
+    controller = getattr(
+        getattr(scheduler, "tree_cache", None), "cache_controller", None
+    )
+    backend = getattr(controller, "storage_backend", None)
+    backend = getattr(backend, "_backend", backend)
+    hook = getattr(backend, "on_offline_clock", None)
+    if hook is not None:
+        hook(StateManager.get_global_clock(), starting=starting, finished=finished)
+
+
 def _extract_simulation_timing(result):
     timing = getattr(result, "simulation_timing", None)
     if timing is not None:
@@ -770,6 +785,18 @@ class C_SchedulerHook(BaseHook):
                     next_created_time = (
                         C_SchedulerHook.REQ_DISPATCHER.next_req_from_future_ts()
                     )
+                    if (
+                        getattr(scheduler, "enable_hicache_storage", False)
+                        and hasattr(scheduler, "_process_hicache_events")
+                        and getattr(
+                            getattr(scheduler, "pp_group", None), "world_size", 1
+                        )
+                        == 1
+                    ):
+                        for _ in range(2):
+                            scheduler._process_hicache_events(
+                                should_retry_storage_prefetch=False
+                            )
                     # Host work can consume the idle gap; do not charge it again after the jump.
                     last_real_time = StateManager.get_last_real_time_ts()
                     if last_real_time and not ConfigManager.ignore_cpu_overhead():
@@ -780,6 +807,7 @@ class C_SchedulerHook(BaseHook):
                         max(StateManager.get_global_clock(), next_created_time + 1e-6)
                     )
                     StateManager.set_last_real_time_ts(now)
+            _notify_offline_l3_clock(scheduler)
 
         def wrapped_get_new_batch_prefill(self, *args, **kwargs):
             start = time.perf_counter()
@@ -925,6 +953,7 @@ class C_SchedulerHook(BaseHook):
                     StateManager.step_global_clock(current_inference_dur)
                 StateManager.set_last_real_time_ts(now)
                 request_response_time = StateManager.get_global_clock()
+                _notify_offline_l3_clock(self)
                 # Record Prefill EXTEND completions. The runner converts these
                 # events into page-aligned KV waves after the Prefill pass.
                 prefill_ends = getattr(result, "simulation_prefill_ends", None)
@@ -995,11 +1024,16 @@ class C_SchedulerHook(BaseHook):
         def override_profile(self, req, *args, **kwargs):
             runner = self.tp_worker.model_runner
             predictor = runner.simulation_predictor
+            dispatched_stats = [
+                item
+                for item in request_stats_manager.get_all_req_stats()
+                if item.rid and item.input_length > 0 and item.created_time >= 0
+            ]
             # SGLangBenchmarkRunner invokes start_profile() to both start and
             # flush a pass, whereas HTTP serving pairs START_PROFILE/STOP_PROFILE.
-            is_starting = (
-                req.req_type.name == "START_PROFILE"
-                and not C_SchedulerHook.REQ_DISPATCHER.profile_active
+            # Keep START_PROFILE idempotent until at least one request is dispatched.
+            is_starting = req.req_type.name == "START_PROFILE" and not (
+                C_SchedulerHook.REQ_DISPATCHER.profile_active and dispatched_stats
             )
             if (
                 not is_starting
@@ -1011,15 +1045,13 @@ class C_SchedulerHook(BaseHook):
                 # buffer_only mode) in lockstep across TP/CP ranks before reset.
                 for _ in range(3):
                     self._process_hicache_events(should_retry_storage_prefetch=False)
-            stats: list[RequestStats] = []
+            if not is_starting:
+                _notify_offline_l3_clock(self, finished=True)
+            stats: list[RequestStats] = dispatched_stats if is_pp_rank_zero() else []
             output_dir = Envs.output_dir()
             error = None
 
             if is_pp_rank_zero():
-                for item in request_stats_manager.get_all_req_stats():
-                    if item.rid and item.input_length > 0 and item.created_time >= 0:
-                        stats.append(item)
-
                 iterations = C_SchedulerHook.ITERATION_STATS
                 cost = C_SchedulerHook.TOTAL_PREDICTOR_TIME_COST
                 if C_SchedulerHook.PP_STAGE_PREDICTOR_METRICS is not None:
@@ -1079,6 +1111,8 @@ class C_SchedulerHook(BaseHook):
             C_SchedulerHook.TOTAL_PREDICTOR_TIME_COST = 0
             C_SchedulerHook.REQ_DISPATCHER.reset()
             C_SchedulerHook.REQ_DISPATCHER.profile_active = is_starting
+            if is_starting:
+                _notify_offline_l3_clock(self, starting=True)
             if predictor is not None:
                 predictor.reset_metrics()
 

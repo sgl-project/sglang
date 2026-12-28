@@ -709,6 +709,9 @@ def test_profile_metrics_use_visible_l2_load_latency(
         handler = sched._request_dispatcher._mapping[ProfileReq]
         assert handler(start_req).success
         assert C_SchedulerHook.REQ_DISPATCHER.profile_active is True
+        # A duplicate START_PROFILE before any request runs stays in starting state.
+        assert handler(start_req).success
+        assert C_SchedulerHook.REQ_DISPATCHER.profile_active is True
         assert l3_committed == []
 
         request_stats_manager.get_req_stats("__storage_hit_query__")
