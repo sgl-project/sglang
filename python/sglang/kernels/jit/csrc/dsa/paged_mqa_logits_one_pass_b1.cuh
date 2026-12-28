@@ -18,7 +18,6 @@
 
 // The host tensor-map helpers and the DeepGEMM headers come with the one-pass kernel.
 #include "paged_mqa_logits_one_pass.cuh"
-
 #include <cstdint>
 
 namespace deep_gemm_one_pass_b1 {
@@ -78,13 +77,7 @@ CUTLASS_DEVICE void issue_kv(
   tma::copy<kPage, 1, 0>(tensor_map_sf_kv, &smem.full_kv[s], smem.sf[s], 0, c0);
   if constexpr (kHas2) {
     tma::copy<kHeadDim, kPage, 0, cutlass::float_e4m3_t, true>(
-        tensor_map_kv,
-        &smem.full_kv[s],
-        reinterpret_cast<cutlass::float_e4m3_t*>(dst + kPage * kHeadDim),
-        0,
-        0,
-        1,
-        c1);
+        tensor_map_kv, &smem.full_kv[s], reinterpret_cast<cutlass::float_e4m3_t*>(dst + kPage * kHeadDim), 0, 0, 1, c1);
     tma::copy<kPage, 1, 0>(tensor_map_sf_kv, &smem.full_kv[s], smem.sf[s] + kPage, 0, c1);
     smem.full_kv[s].arrive_and_expect_tx(kKVBytes + kTileKeys * 4);
   } else {
@@ -93,11 +86,24 @@ CUTLASS_DEVICE void issue_kv(
 }
 
 // Pin 16 registers after a tcgen05.wait::ld (the compiler must not read them earlier).
-#define SGL_ONE_PASS_PIN16(a, o)                                                                                  \
-  asm volatile(""                                                                                                 \
-               : "+f"(a[o + 0]), "+f"(a[o + 1]), "+f"(a[o + 2]), "+f"(a[o + 3]), "+f"(a[o + 4]), "+f"(a[o + 5]), \
-                 "+f"(a[o + 6]), "+f"(a[o + 7]), "+f"(a[o + 8]), "+f"(a[o + 9]), "+f"(a[o + 10]),                \
-                 "+f"(a[o + 11]), "+f"(a[o + 12]), "+f"(a[o + 13]), "+f"(a[o + 14]), "+f"(a[o + 15])::"memory")
+#define SGL_ONE_PASS_PIN16(a, o)  \
+  asm volatile(""                 \
+               : "+f"(a[o + 0]),  \
+                 "+f"(a[o + 1]),  \
+                 "+f"(a[o + 2]),  \
+                 "+f"(a[o + 3]),  \
+                 "+f"(a[o + 4]),  \
+                 "+f"(a[o + 5]),  \
+                 "+f"(a[o + 6]),  \
+                 "+f"(a[o + 7]),  \
+                 "+f"(a[o + 8]),  \
+                 "+f"(a[o + 9]),  \
+                 "+f"(a[o + 10]), \
+                 "+f"(a[o + 11]), \
+                 "+f"(a[o + 12]), \
+                 "+f"(a[o + 13]), \
+                 "+f"(a[o + 14]), \
+                 "+f"(a[o + 15])::"memory")
 
 CUTLASS_DEVICE void wait_ld(float (&a)[kHeads]) {
   cutlass::arch::fence_view_async_tmem_load();
@@ -368,7 +374,6 @@ __global__ __launch_bounds__(kThreads, 1) void paged_mqa_logits_one_pass_b1_kern
 }
 
 }  // namespace deep_gemm_one_pass_b1
-
 
 namespace sglang {
 
