@@ -154,7 +154,6 @@ class TestDSAIndexerIdle(CustomTestCase):
                 ("k_norm", cur_s),
                 ("w_raw", cur_s),
                 ("k_norm_rot", cur_s),
-                ("k_raw", alt_s),
                 ("q", cur_s),
                 ("k_norm_rot", alt_s),
                 ("k_cp", cur_s),
