@@ -11,6 +11,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use bytes::Bytes;
+use omq_tokio::{Message, Options, Socket, SocketType};
 use rmp::encode as mp;
 use serde_json::json;
 use sgl_kv_indexer::bridge::{run_bridge_until, BridgeConfig, MooncakeEventConfig};
@@ -44,7 +45,6 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use tonic::{Request as TonicRequest, Response as TonicResponse, Status};
 use tower::ServiceExt;
-use zeromq::{Endpoint, PubSocket, Socket, SocketSend, ZmqMessage};
 
 use crate::common::cache_aware_fixture::{config, MODEL};
 use crate::common::mock_worker::MockWorker;
@@ -327,21 +327,18 @@ fn encode_mooncake_batch(events: Vec<Vec<u8>>) -> Vec<u8> {
     buf
 }
 
-fn zmq_multipart(seq: u64, payload: Vec<u8>) -> ZmqMessage {
-    let mut msg = ZmqMessage::from(Bytes::new());
-    msg.push_back(Bytes::copy_from_slice(&seq.to_be_bytes()));
-    msg.push_back(Bytes::from(payload));
-    msg
+fn zmq_multipart(seq: u64, payload: Vec<u8>) -> Message {
+    Message::multipart([
+        Bytes::new(),
+        Bytes::copy_from_slice(&seq.to_be_bytes()),
+        Bytes::from(payload),
+    ])
 }
 
-async fn bind_zmq_pub() -> (PubSocket, String) {
-    let mut pub_sock = PubSocket::new();
-    let ep = pub_sock.bind("tcp://127.0.0.1:0").await.unwrap();
-    let port = match ep {
-        Endpoint::Tcp(_, port) => port,
-        other => panic!("unexpected ZMQ endpoint: {other:?}"),
-    };
-    (pub_sock, format!("tcp://127.0.0.1:{port}"))
+async fn bind_zmq_pub() -> (Socket, String) {
+    let pub_sock = Socket::new(SocketType::Pub, Options::default());
+    let endpoint = pub_sock.bind("tcp://127.0.0.1:0").await.unwrap();
+    (pub_sock, endpoint.to_string())
 }
 
 async fn wait_prefix_winner(
@@ -489,8 +486,8 @@ async fn external_kvcm_indexer_mooncake_bridge_routes_to_the_cached_worker() {
     let (app, prefix_index, body, hashes) =
         build_indexer_app(indexer_endpoint.clone(), &[&worker_a.url, &worker_b.url]);
 
-    let (mut pub_a, zmq_a) = bind_zmq_pub().await;
-    let (mut pub_b, zmq_b) = bind_zmq_pub().await;
+    let (pub_a, zmq_a) = bind_zmq_pub().await;
+    let (pub_b, zmq_b) = bind_zmq_pub().await;
     let make_bridge_cfg =
         |worker_id: &str, worker_addr: &str, event_endpoint: String| BridgeConfig {
             worker_id: worker_id.to_string(),

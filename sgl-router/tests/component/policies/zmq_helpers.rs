@@ -9,19 +9,19 @@
 #![allow(dead_code)]
 
 use bytes::Bytes;
+use omq_tokio::{Endpoint, Message, Options, Socket, SocketType};
 use rmp::encode as mp;
-use zeromq::{Endpoint, PubSocket, Socket, ZmqMessage};
 
 /// Bind a PUB socket to an OS-assigned 127.0.0.1 port. Returns
 /// `(socket, port)`.
-pub async fn make_pub_bound() -> (PubSocket, u16) {
-    let mut sock = PubSocket::new();
+pub async fn make_pub_bound() -> (Socket, u16) {
+    let sock = Socket::new(SocketType::Pub, Options::default());
     let endpoint = sock
         .bind("tcp://127.0.0.1:0")
         .await
         .expect("bind PUB socket");
     let port = match endpoint {
-        Endpoint::Tcp(_, p) => p,
+        Endpoint::Tcp { port, .. } => port,
         other => panic!("unexpected endpoint: {other:?}"),
     };
     (sock, port)
@@ -87,9 +87,10 @@ pub fn encode_event_batch(ts: f64, events: Vec<Vec<u8>>, attn_dp_rank: Option<u3
 
 /// Build the two-frame ZMQ message a real KV publisher sends:
 /// `[seq (big-endian i64), payload]`.
-pub fn build_multipart(seq: i64, payload: Vec<u8>) -> ZmqMessage {
-    let mut msg = ZmqMessage::from(Bytes::new());
-    msg.push_back(Bytes::copy_from_slice(&seq.to_be_bytes()));
-    msg.push_back(Bytes::from(payload));
-    msg
+pub fn build_multipart(seq: i64, payload: Vec<u8>) -> Message {
+    Message::multipart([
+        Bytes::new(),
+        Bytes::copy_from_slice(&seq.to_be_bytes()),
+        Bytes::from(payload),
+    ])
 }

@@ -7,6 +7,7 @@
 
 pub mod bridge;
 pub mod client;
+pub mod event_socket;
 pub mod lora;
 
 pub mod pb {
