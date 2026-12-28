@@ -47,10 +47,9 @@ def try_pack_dcp_src(
     src_token_item_lens: Optional[Sequence[int]] = None,
     pack_offset_bytes: int = 0,
     pack_capacity_bytes: Optional[int] = None,
-    # Set by a caller that has already ordered this gather against the writes
-    # to kv_data_ptrs, as the PD transfer worker does by synchronizing
-    # TransferKVChunk.wait_event. Otherwise the gather waits on the calling
-    # thread's current stream.
+    # Set by a caller that has already ordered this gather against the writes to
+    # kv_data_ptrs, as the PD transfer worker does by synchronizing
+    # TransferKVChunk.wait_event; otherwise the gather waits on the caller's stream.
     src_ready: bool = False,
 ) -> Optional[Tuple[List[int], npt.NDArray[np.int64]]]:
     if pack_offset_bytes < 0:

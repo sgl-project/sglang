@@ -4081,13 +4081,9 @@ class CommonKVReceiver(BaseKVReceiver):
             # The prefill is already waiting on this room and never hears from
             # it otherwise, so it would sit in bootstrap until its timeout.
             self.ensure_abort_notified()
-            # The version came from the cached /route answer, so a prefill that
-            # upgrades at this address without missing enough heartbeats would
-            # be refused with the stale version for as long as the entry lives.
-            # The room that clears last drops it: dropping it here would fail
-            # the sibling rooms of this batch in init(), before they hold the
-            # endpoints they need to notify the prefill, and every sibling is
-            # still bound to the address while this one is refused.
+            # Dropping the refused /route answer here would fail the siblings
+            # of this batch in init(), which are all still bound to the
+            # address, so the room that clears last is the one that drops it.
             if self.kv_mgr._refused_route_addrs is None:
                 self.kv_mgr._refused_route_addrs = set()
             self.kv_mgr._refused_route_addrs.add(self.bootstrap_addr)
