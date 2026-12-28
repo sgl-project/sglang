@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import inspect
 import itertools
+import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -74,6 +75,39 @@ from sglang.kernels.ops.speculative.dspine2_tail import (
 logger = logging.getLogger(__name__)
 
 
+def _select_safetensors_files(local_dir: Path) -> List[Path]:
+    index_path = local_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        with index_path.open("r", encoding="utf-8") as fh:
+            weight_map = json.load(fh).get("weight_map", {})
+        if isinstance(weight_map, dict) and weight_map:
+            return [local_dir / fname for fname in sorted(set(weight_map.values()))]
+    return sorted(
+        p
+        for p in local_dir.glob("*.safetensors")
+        if p.is_file() and not p.name.startswith(".")
+    )
+
+
+def _describe_invalid_safetensors(fpath: Path) -> str:
+    try:
+        size = fpath.stat().st_size
+        with fpath.open("rb") as fh:
+            head = fh.read(128)
+    except OSError as exc:
+        return f"could not inspect {fpath}: {exc}"
+    if head.startswith(b"version https://git-lfs.github.com/spec/v1"):
+        return (
+            f"{fpath} ({size} bytes) is a Git LFS pointer, not actual safetensors weights. "
+            "Please download the real weight file (e.g. via git lfs pull or huggingface-cli)."
+        )
+    if head.lstrip().startswith((b"<!DOCTYPE", b"<html", b"<HTML")):
+        return (
+            f"{fpath} ({size} bytes) appears to be an HTML error page instead of safetensors weights."
+        )
+    return f"{fpath} ({size} bytes, header prefix={head[:32]!r}) is not a valid safetensors file."
+
+
 def _load_draft_checkpoint_weights(
     draft_path: str, device: torch.device, revision: Optional[str] = None
 ) -> Dict[str, torch.Tensor]:
@@ -85,18 +119,28 @@ def _load_draft_checkpoint_weights(
 
         local_dir = Path(snapshot_download(str(draft_path), revision=revision))
 
-    st_files = sorted(local_dir.glob("*.safetensors"))
+    st_files = _select_safetensors_files(local_dir)
     if st_files:
         merged: Dict[str, torch.Tensor] = {}
         dev_str = str(device)
         for fpath in st_files:
-            for name, tensor in load_file(str(fpath), device=dev_str).items():
+            try:
+                loaded = load_file(str(fpath), device=dev_str)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to load DSPINE2 checkpoint: {_describe_invalid_safetensors(fpath)}"
+                ) from exc
+            for name, tensor in loaded.items():
                 if name in merged:
                     raise ValueError(f"Duplicate DSPINE2 checkpoint tensor: {name}")
                 merged[name] = tensor
         return merged
 
-    pt_files = sorted(local_dir.glob("*.bin")) + sorted(local_dir.glob("*.pt"))
+    pt_files = sorted(
+        p
+        for p in itertools.chain(local_dir.glob("*.bin"), local_dir.glob("*.pt"))
+        if p.is_file() and not p.name.startswith(".")
+    )
     if not pt_files:
         raise FileNotFoundError(
             f"No .safetensors or .bin/.pt weights found under {local_dir}"

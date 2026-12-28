@@ -211,6 +211,40 @@ class TestDSpine2ModelSchemaAndSampling(unittest.TestCase):
         self.assertEqual(chosen[0].item(), 1)
         self.assertEqual(chosen[1].item(), 0)
 
+    def test_select_safetensors_files_skips_hidden_and_uses_index(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from sglang.srt.speculative.dspine2_worker import (
+            _describe_invalid_safetensors,
+            _select_safetensors_files,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "._model.safetensors").write_bytes(b"\x00\x05\x16\x07fake")
+            (root / "model.safetensors").write_bytes(b"real")
+            selected = _select_safetensors_files(root)
+            self.assertEqual(selected, [root / "model.safetensors"])
+
+            # When model.safetensors.index.json is present, only indexed shards are used
+            (root / "shard-00001.safetensors").write_bytes(b"s1")
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"w": "shard-00001.safetensors"}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _select_safetensors_files(root), [root / "shard-00001.safetensors"]
+            )
+
+            lfs = root / "lfs.safetensors"
+            lfs.write_text(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 10\n",
+                encoding="utf-8",
+            )
+            self.assertIn("Git LFS pointer", _describe_invalid_safetensors(lfs))
+
 
 if __name__ == "__main__":
     unittest.main()
