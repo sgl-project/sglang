@@ -164,10 +164,10 @@ _W4A16_W13_ROWS = "gate rows first"
 # triton_kernels' default picks num_warps=2 and block_k=128 for small decode batches,
 # which leaves most of the CUs idle on gfx942. Swept on MI325X for
 # MiniMax-M3.1-Flash at TP2 (intermediate 1536) and TP4 (768), and for
-# Qwen3.8-Flash-Next at TP2 (320) and TP4 (160), whose 513 experts include the fused
-# shared expert; each entry matches the default output. Prefill buckets (> 512
-# tokens) keep block_k <= 128 at the default block_m=128, since block_k=256 there
-# exceeds gfx942's 64 KiB LDS.
+# Qwen3.8-Flash-Next at TP2 (320) and TP4 (160) with the shared expert fused (513
+# experts; unfused, 512 keeps the defaults). Each entry matches the default output.
+# Prefill buckets (> 512 tokens) keep block_k <= 128 at the default block_m=128,
+# since block_k=256 there exceeds gfx942's 64 KiB LDS.
 _GFX942_W4A16_OPT_FLAGS = {
     (128, 6144, 1536): {
         "w13": {
