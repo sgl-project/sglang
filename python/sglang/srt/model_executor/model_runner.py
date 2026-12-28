@@ -1284,7 +1284,6 @@ class ModelRunner:
 
         self.init_routed_experts_capturer()
         self.init_indexer_capturer()
-        install_npu_megakernel(self)
 
         self.graph_shared_output = None
         # Set once real decode CUDA graphs are captured (makes on-flip role-switch
@@ -1557,6 +1556,10 @@ class ModelRunner:
         """Warm the sampling path after graph initialization."""
         self.sampling_prewarm_result = SamplingPrewarmResult()
         return self.sampling_prewarm_result
+
+    @_in_model_scope
+    def init_kernel_plugins(self):
+        install_npu_megakernel(self)
 
     @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):

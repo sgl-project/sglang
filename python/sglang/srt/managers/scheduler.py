@@ -1369,6 +1369,16 @@ class Scheduler(
         if self.draft_worker is not None:
             self.draft_worker.init_attention_backends()
 
+    def init_kernel_plugins(self):
+        """Bind kernel plugins after KV allocation and before graph capture."""
+        if not _is_npu or not get_exec().kernel.enable_npu_megakernel:
+            return
+
+        self.tp_worker.model_runner.init_kernel_plugins()
+        if self.draft_worker is not None:
+            for runner in self.draft_worker._draft_model_runners():
+                runner.init_kernel_plugins()
+
     # Not DynamicGradMode: tensors created under inference mode here could not
     # be written in place by the no_grad disagg event loops.
     @torch.no_grad()
@@ -1437,6 +1447,7 @@ class Scheduler(
             self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
 
         self.init_all_attention_backends()
+        self.init_kernel_plugins()
         self.init_all_cuda_graphs()
 
         model_runner = self.tp_worker.model_runner

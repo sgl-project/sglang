@@ -262,6 +262,42 @@ class TestInstallMegakernels(unittest.TestCase):
         binding.build.assert_not_called()
 
 
+class TestKernelPluginStartup(unittest.TestCase):
+    def _init_plugins(self, target, draft=None, *, is_npu=True, enabled=True):
+        from sglang.srt.managers import scheduler
+
+        worker = NS(tp_worker=NS(model_runner=target), draft_worker=draft)
+        with (
+            patch.object(scheduler, "_is_npu", is_npu),
+            patch.object(scheduler, "get_exec") as get_exec,
+        ):
+            get_exec.return_value.kernel.enable_npu_megakernel = enabled
+            scheduler.Scheduler.init_kernel_plugins(worker)
+
+    def test_disabled_or_non_npu_skips_workers(self):
+        target, draft = Mock(), Mock()
+        self._init_plugins(target, draft, is_npu=False)
+        self._init_plugins(target, draft, enabled=False)
+        target.init_kernel_plugins.assert_not_called()
+        draft._draft_model_runners.assert_not_called()
+
+    def test_target_without_draft_runners(self):
+        for draft in (None, NS(_draft_model_runners=lambda: ())):
+            target = Mock()
+            self._init_plugins(target, draft)
+            target.init_kernel_plugins.assert_called_once_with()
+
+    def test_target_before_all_draft_runners(self):
+        calls = []
+        target = NS(init_kernel_plugins=lambda: calls.append("target"))
+        runners = (
+            NS(init_kernel_plugins=lambda: calls.append("draft0")),
+            NS(init_kernel_plugins=lambda: calls.append("draft1")),
+        )
+        self._init_plugins(target, NS(_draft_model_runners=lambda: runners))
+        self.assertEqual(calls, ["target", "draft0", "draft1"])
+
+
 class TestDecodeBackend(unittest.TestCase):
     def test_provider_selection_and_native_fallback(self):
         from sglang.srt.model_executor.runner_backend import utils
