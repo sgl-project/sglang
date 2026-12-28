@@ -15,6 +15,7 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
     update_req_reasoning_tokens,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.tokenizer.ergo_tokenizer import ErgoControlProtocol
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -225,6 +226,56 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertTrue(req.finished())
         self.assertEqual(req.finished_len, 5)
         self.assertEqual(req.reasoning_tokens, 3)
+
+    def test_ergo_adjacent_reasoning_blocks_keep_the_first_visible_stop(self):
+        """Ignore quoted stops in consecutive thinking blocks, never an answer or token stop."""
+        cfg = _make_model_config(think_end_ids=[THINK_END_ID])
+        protocol = ErgoControlProtocol(
+            open_id=8,
+            close_id=9,
+            reasoning_open_id=THINK_START_ID,
+            reasoning_close_id=THINK_END_ID,
+            function_open_id=TOOL_CALL_ID,
+            function_close_id=40,
+        )
+        ids = [10, THINK_END_ID, THINK_START_ID, STOP_ID, THINK_END_ID, 11, STOP_ID]
+        for enabled, ergo, split, token_stop, expected in (
+            (True, True, 0, None, 7),
+            (True, True, 4, None, 7),
+            (False, True, 0, None, 4),
+            (True, False, 0, None, 4),
+            (True, True, 0, STOP_ID, 4),
+            (True, True, 0, 10, 1),
+        ):
+            with self.subTest(
+                enabled=enabled, ergo=ergo, split=split, token=token_stop
+            ):
+                req = _make_req(
+                    [],
+                    stop=["STOP"],
+                    ignore_stop_in_reasoning=enabled,
+                    require_reasoning=True,
+                    initial_reasoning_state=InitialReasoningState.OPEN,
+                )
+                if ergo:
+                    req.tokenizer.control_protocol = protocol
+                if token_stop:
+                    req.sampling_params.stop_token_ids = {token_stop}
+                for step in (ids[:split], ids[split:]):
+                    if not step:
+                        continue
+                    remaining = expected - len(req.output_ids)
+                    self.assertEqual(
+                        req.find_str_stop_accepted_len(step, cfg),
+                        remaining
+                        if not token_stop and remaining <= len(step)
+                        else None,
+                    )
+                    req.output_ids.extend(step)
+                    update_req_reasoning_tokens(req, step, cfg)
+                    req.update_finish_state(len(step))
+                self.assertEqual(req.finished_len, expected)
+                self.assertEqual(req.finished_reason.matched, token_stop or "STOP")
 
     def test_prefilled_open_state_not_misclassified_as_skipped_on_self_opened_model(
         self,

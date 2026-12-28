@@ -1365,12 +1365,65 @@ class Req(ReqDllmMixin):
             self.sampling_params.stop_regex_max_len + 1,
         )
 
+    def _extend_ergo_stop_prefix(
+        self, start: int, new_accepted_len: int, accepted_tokens: Optional[List[int]]
+    ) -> Optional[int]:
+        """Skip adjacent Ergo reasoning blocks only until the first answer token."""
+        protocol = getattr(self.tokenizer, "control_protocol", None)
+        if protocol is None:
+            return start
+
+        from sglang.srt.tokenizer.ergo_tokenizer import ErgoControlProtocol
+
+        if not isinstance(protocol, ErgoControlProtocol):
+            return start
+
+        # Output is append-only within a generation. Preview may inspect a draft
+        # suffix but must never advance the committed cursor past a rejected token.
+        pos, thinking = self._ergo_stop_cursor or (start, False)
+        committed = len(self.output_ids)
+        suffix = accepted_tokens or ()
+
+        def token_at(index):
+            if index < committed:
+                return self.output_ids[index]
+            return suffix[index - committed]
+
+        if token_at(start - 1) != protocol.reasoning_close_id:
+            return start
+        while pos < committed + len(suffix):
+            token = token_at(pos)
+            if thinking:
+                thinking = token != protocol.reasoning_close_id
+            elif token == protocol.reasoning_open_id:
+                thinking = True
+            else:
+                break
+            pos += 1
+        if accepted_tokens is None:
+            self._ergo_stop_cursor = pos, thinking
+        if thinking:
+            return None
+        if pos > start and not self.sampling_params.ignore_eos:
+            # Do not let a later answer string mask a mandatory token stop
+            # within the leading blocks accepted in this speculative step.
+            begin = committed + len(suffix) - new_accepted_len
+            stops = self.get_stop_token_ids()
+            if any(token_at(i) in stops for i in range(max(0, begin), pos)):
+                return None
+        return pos
+
     def _stop_window_tail_len(
         self,
         total_len: int,
         new_accepted_len: int,
         start_idx: Optional[int],
+        accepted_tokens: Optional[List[int]] = None,
     ) -> int:
+        if start_idx and start_idx < total_len:
+            start_idx = self._extend_ergo_stop_prefix(
+                start_idx, new_accepted_len, accepted_tokens
+            )
         if start_idx is None:
             return 0
         avail = total_len - start_idx
@@ -1451,7 +1504,9 @@ class Req(ReqDllmMixin):
         prev_len = len(self.output_ids)
         new_len = len(accepted_list)
         total_len = prev_len + new_len
-        tail_len = self._stop_window_tail_len(total_len, new_len, start_idx)
+        tail_len = self._stop_window_tail_len(
+            total_len, new_len, start_idx, accepted_list
+        )
         if tail_len <= 0:
             return None
         start = total_len - tail_len
@@ -1782,6 +1837,7 @@ class Req(ReqDllmMixin):
             self.initial_reasoning_state == InitialReasoningState.CLOSED
         )
         self._reasoning_end_idx: Optional[int] = 0 if self._is_reasoning_over else None
+        self._ergo_stop_cursor: Optional[Tuple[int, bool]] = None
         self.reasoning_tokens = 0
         self._think_end_matcher: Optional[TokenSequenceMatcher] = None
         self._think_end_match_len = 0

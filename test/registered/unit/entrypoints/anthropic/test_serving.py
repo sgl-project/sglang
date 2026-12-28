@@ -1704,6 +1704,36 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(anthropic_response.stop_reason, "stop_sequence")
         self.assertEqual(anthropic_response.stop_sequence, "STOP")
 
+    def test_ergo_stop_after_adjacent_thinking_blocks(self):
+        """A stop straddling a hidden prefix must not trim the first answer character."""
+        from sglang.srt.entrypoints.openai.serving_ergo import ErgoOutputParser
+
+        protocol = SimpleNamespace(
+            open_id=7,
+            close_id=8,
+            reasoning_open_id=1,
+            reasoning_close_id=2,
+            function_open_id=3,
+            function_close_id=4,
+        )
+        pieces = {5: "a", 6: "bab"}
+        tok = SimpleNamespace(
+            control_protocol=protocol,
+            eos_token_id=8,
+            decode=lambda ids: "".join(pieces.get(i, "") for i in ids),
+        )
+        parser = ErgoOutputParser(
+            tok,
+            starts_in_reasoning=True,
+            parse_tool_calls=False,
+            ignore_stop_in_reasoning=True,
+            stop=["ab"],
+        )
+        out = parser.finish(
+            [5, 2, 1, 5, 2, 6], finish_reason={"type": "stop", "matched": "ab"}
+        )
+        self.assertEqual((out.reasoning, out.content), ("aa", "b"))
+
     def test_ergo_adjacent_assistant_tool_use_joins_turn(self):
         from sglang.srt.entrypoints.openai.serving_ergo import ErgoChatEncodingAdapter
 
