@@ -24,6 +24,7 @@ class _RequestOutput:
     ttft: float
     itl: list[float] = field(default_factory=list)
     output_len: int = 0
+    output_len_reported: bool = True
 
 
 @dataclass
@@ -44,6 +45,31 @@ def _request(start_time, latency, ttft, itl, output_len):
 
 
 class TestSteadyStateMetrics(unittest.TestCase):
+    def test_usage_only_tokens_are_counted_at_completion(self):
+        """Count reported tokens at completion without moving an unreported cap."""
+        outputs = [
+            _RequestOutput("", True, start_time=0, latency=3, ttft=0, output_len=8),
+            _RequestOutput("", True, start_time=1, latency=4, ttft=0, output_len=5),
+            # The unreported cap starts outside [1, 3] and must stay there.
+            _RequestOutput(
+                "",
+                True,
+                start_time=0,
+                latency=3,
+                ttft=0,
+                output_len=128,
+                output_len_reported=False,
+            ),
+        ]
+
+        metrics = calculate_steady_state_metrics(
+            outputs=outputs, tokenizer=_StringTokenizer(), concurrency_ratio=1.0
+        )
+
+        self.assertEqual((metrics.window_start, metrics.window_end), (1, 3))
+        self.assertEqual(metrics.total_output, 8)
+        self.assertEqual(metrics.peak_output_throughput, 8)
+
     def test_trims_ramp_up_and_drain(self):
         outputs = [
             _request(0.0, 10.0, 1.0, [2.0, 2.0, 2.0, 2.0], 5),

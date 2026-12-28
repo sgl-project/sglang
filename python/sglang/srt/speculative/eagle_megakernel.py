@@ -52,8 +52,13 @@ class EagleDraftRuntime:
         runner: str,
         *,
         batch_sizes: frozenset[int],
-    ) -> Any:
-        return megakernel_graph_variants(model, runner, batch_sizes=batch_sizes)
+        attn_backend: Any,
+    ) -> tuple[Any, Optional[frozenset[int]]]:
+        variants = megakernel_graph_variants(model, runner, batch_sizes=batch_sizes)
+        if variants is not None:
+            return variants, batch_sizes
+        # Stock attention variants apply to all captured batch sizes.
+        return getattr(attn_backend, "draft_graph_variants", None), None
 
     def run_draft_loop(
         self,
@@ -135,7 +140,7 @@ def _unservable_reasons(draft: Any) -> list[str]:
 
 
 def init_eagle_megakernel(*, draft_worker: Any) -> Optional[EagleMegakernel]:
-    """With --enable-nvidia-megakernel, SGLang's side of the entries the draft's
+    """With --enable-megakernel, SGLang's side of the entries the draft's
     megakernel offers; called once the pools and both attention backends exist, before
     any graph is captured."""
     if not megakernel_enabled() or not _offers_eagle_entries(
