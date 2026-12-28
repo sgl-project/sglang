@@ -495,15 +495,17 @@ def _walk_issue(
     key_offsets = (token0 + rows[:, None]) * (H * K) + keys[None, :]
     key_mask = rows[:, None] < rows_left
     key_base = (begin * H + head) * K
+    # No `other`: masked elements then read out of bounds, which writes zeros.
+    # Triton without triton-lang/triton#11256 never writes `other`, leaving stale LDS.
     cdna4.async_copy.buffer_load_to_shared(
-        w_ring.index(slot), w + key_base, key_offsets, mask=key_mask, other=0.0
+        w_ring.index(slot), w + key_base, key_offsets, mask=key_mask
     )
     cdna4.async_copy.buffer_load_to_shared(
-        kg_ring.index(slot), kg + key_base, key_offsets, mask=key_mask, other=0.0
+        kg_ring.index(slot), kg + key_base, key_offsets, mask=key_mask
     )
     if WRITE_OUTPUT:
         cdna4.async_copy.buffer_load_to_shared(
-            q_ring.index(slot), qg + key_base, key_offsets, mask=key_mask, other=0.0
+            q_ring.index(slot), qg + key_base, key_offsets, mask=key_mask
         )
         a_copy: gl.constexpr = _walk_copy_layout(BT, BT, NW)
         a_rows = gl.arange(0, BT, layout=gl.SliceLayout(1, a_copy))
@@ -513,7 +515,6 @@ def _walk_issue(
             aqk + (begin * H + head) * BT,
             (token0 + a_rows[:, None]) * (H * BT) + a_cols[None, :],
             mask=a_rows[:, None] < rows_left,
-            other=0.0,
         )
     u_copy: gl.constexpr = _walk_copy_layout(BT, BV, NW)
     u_rows = gl.arange(0, BT, layout=gl.SliceLayout(1, u_copy))
@@ -528,7 +529,6 @@ def _walk_issue(
         u + (begin * H + head) * V,
         (token0 + u_rows[:, None]) * (H * V) + value0 + u_cols[None, :],
         mask=u_mask,
-        other=0.0,
     )
     cdna4.async_copy.commit_group()
 

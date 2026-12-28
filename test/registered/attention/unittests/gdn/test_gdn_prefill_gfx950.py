@@ -28,9 +28,9 @@ _POOL_ROWS = [3, 5, 1, 2, 6]
 _POOL_SIZE = 8
 
 
-def _inputs(seed):
+def _inputs(seed, lens=_LENS):
     torch.manual_seed(seed)
-    total = sum(_LENS)
+    total = sum(lens)
     q = torch.randn(1, total, _HQ, _D, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(1, total, _HQ, _D, device="cuda", dtype=torch.bfloat16)
     v = torch.randn(1, total, _HV, _D, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -42,11 +42,11 @@ def _inputs(seed):
     return q, k, v, g, beta, pool
 
 
-def _extend(enabled, inputs, pool, **kwargs):
+def _extend(enabled, inputs, pool, lens=_LENS, **kwargs):
     q, k, v, g, beta, _ = inputs
-    rows = torch.tensor(_POOL_ROWS, device="cuda", dtype=torch.int32)
+    rows = torch.tensor(_POOL_ROWS[: len(lens)], device="cuda", dtype=torch.int32)
     cu = torch.tensor(
-        [0, *itertools.accumulate(_LENS)], device="cuda", dtype=torch.int32
+        [0, *itertools.accumulate(lens)], device="cuda", dtype=torch.int32
     )
     gdn_triton._gfx950_gdn_prefill_enabled.cache_clear()
     with envs.SGLANG_ROCM_GFX950_GDN_PREFILL.override(enabled):
@@ -86,6 +86,20 @@ class TestGDNPrefillGfx950(CustomTestCase):
         )
         untouched = [row for row in range(_POOL_SIZE) if row not in _POOL_ROWS]
         self.assertTrue(torch.equal(gfx950_pool[untouched], pool[untouched]))
+
+    def test_split_sequence_does_not_read_stale_lds(self):
+        """A sequence long enough to be walked in time groups matches FLA whatever an
+        earlier prefill, here of NaN values, left in LDS."""
+        lens = [7296]
+        inputs = _inputs(seed=2, lens=lens)
+        q, k, v, g, beta, pool = inputs
+        fla_pool, gfx950_pool = pool.clone(), pool.clone()
+        fla_out = _extend(False, inputs, fla_pool, lens=lens)[0]
+        stale = (q, k, torch.full_like(v, torch.nan), g, beta, pool)
+        _extend(True, stale, pool.clone(), lens=lens)
+        gfx950_out = _extend(True, inputs, gfx950_pool, lens=lens)[0]
+        self.assertLess(_relative_error(gfx950_out, fla_out), 1e-2)
+        self.assertLess(_relative_error(gfx950_pool, fla_pool), 1e-2)
 
     def test_state_checkpoints_match_fla_chunk_states(self):
         inputs = _inputs(seed=1)
