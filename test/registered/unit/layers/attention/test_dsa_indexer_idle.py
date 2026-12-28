@@ -134,18 +134,26 @@ class TestDSAIndexerIdle(CustomTestCase):
 
         idx, z, pos = _StubIndexer(), torch.zeros(4, 8), torch.arange(4)
         null_ctx = lambda *_a: contextlib.nullcontext()
+        cap, cp = iter([False, True]), iter([False, True])
         with (
             patch.multiple(torch.cuda, current_stream=lambda: cur_s, stream=null_ctx),
             patch(
                 f"{_INDEXER}.deep_gemm_wrapper.configure_deep_gemm_num_sms", null_ctx
             ),
-            patch(f"{_INDEXER}.is_cp_active", side_effect=[False, True]),
-            patch(f"{_INDEXER}.get_cp_strategy", return_value=idx),
+            patch.multiple(
+                _INDEXER,
+                get_is_capture_mode=cap.__next__,
+                is_cp_active=lambda _b: next(cp),
+                get_cp_strategy=lambda: idx,
+            ),
         ):
-            Indexer._get_q_k_bf16(idx, z, z, pos, True, idx)
-            Indexer._fused_q_prepare_and_store(
+            fused = lambda: Indexer._fused_q_prepare_and_store(
                 idx, z, z, pos, idx, 0, None, num_tokens=2, enable_dual_stream=True
             )
+            fused()
+            self.assertEqual(events, [])
+            Indexer._get_q_k_bf16(idx, z, z, pos, True, idx)
+            fused()
             Indexer._get_q_k_bf16(idx, z, z, pos, False, idx)
 
         self.assertEqual(

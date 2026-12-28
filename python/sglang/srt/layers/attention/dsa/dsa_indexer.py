@@ -1641,7 +1641,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             q = self._project_q(q_lora, num_tokens=num_tokens).view(
                 -1, self.n_heads, self.head_dim
             )
-        _record_stream(current_stream, q)
+        # Capture-only: forward_mla forks alt_stream post-indexer without wait_stream.
+        if get_is_capture_mode():
+            _record_stream(current_stream, q)
 
         if not fuse_ssmax_in_q:
             weights_raw = self._apply_ssmax_to_head_gates(
