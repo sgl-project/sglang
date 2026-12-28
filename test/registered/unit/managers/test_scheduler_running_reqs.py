@@ -192,7 +192,7 @@ class TestRunningReqsHooks(CustomTestCase):
         )
 
         class _Adder(PrefillAdder):
-            def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
+            def __init__(self, batch):
                 self.memory_budget = SimpleNamespace(has_state_slots=False)
                 self.running_batch = batch
                 self.can_run_list = []
@@ -230,7 +230,9 @@ class TestRunningReqsHooks(CustomTestCase):
         s.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
         )
-        s.get_prefill_adder_class = lambda: _Adder
+        s._create_prefill_adder = lambda *, running_batch, **kwargs: _Adder(
+            running_batch
+        )
         s.request_retirer = None
         s.page_size = 1
         s.tree_cache = RadixCache.create_simulated()
