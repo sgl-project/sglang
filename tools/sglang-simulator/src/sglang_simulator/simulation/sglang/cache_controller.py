@@ -1,9 +1,95 @@
+import time
 from queue import Empty, Queue
 from typing import Optional
 
 from sglang_simulator.hook import BaseHook
-from sglang_simulator.simulation.manager import ConfigManager, StateManager
+from sglang_simulator.simulation.manager import ConfigManager, Envs, StateManager
+from sglang_simulator.simulation.sglang.parallel import iter_folded_parallel_layouts
 from sglang_simulator.simulation.sglang.req_stats_manager import request_stats_manager
+
+_STORAGE_WORKER_METHODS = (
+    "prefetch_thread_func",
+    "prefetch_io_aux_func",
+    "prefetch_sync_thread_func",
+    "backup_thread_func",
+)
+
+
+def _park_storage_worker(self, *args, **kwargs) -> None:
+    # Keep started storage workers parked until shutdown so SGLang's worker
+    # liveness check passes while scheduler hooks run transfers deterministically.
+    self.storage_stop_event.wait()
+
+
+def _ensure_handoff_prefetch_buffer(controller) -> None:
+    # Older SGLang releases created prefetch_buffer inside the parked IO worker;
+    # initialize it whenever prefetch_hit_queue is active and prefetch_buffer is unset.
+    if (
+        getattr(controller, "prefetch_hit_queue", None) is not None
+        and getattr(controller, "prefetch_buffer", None) is None
+    ):
+        controller.prefetch_buffer = Queue()
+
+
+def _reset_sim_prefetch_state(controller) -> None:
+    controller.sim_prefetch_buffer = Queue()
+    controller.chunked_prefetch_operation = None
+    controller.sim_last_prefetch_wall_ts = None
+
+
+def _record_req_storage_stat(operator, field_name: str, value: int) -> None:
+    rid = getattr(operator, "request_id", None)
+    if rid and rid != "__storage_hit_query__":
+        setattr(request_stats_manager.get_req_stats(rid), field_name, value)
+
+
+def _wrap_storage_hit_query(original_fn):
+    def wrapped_storage_hit_query(self, operator):
+        result = original_fn(self, operator)
+        _record_req_storage_stat(operator, "recv_storage_hit_len", result[1])
+        return result
+
+    return wrapped_storage_hit_query
+
+
+def _complete_sidecar_prefetch(controller, operation) -> None:
+    pool_transfers = getattr(operation, "pool_transfers", None)
+    if not pool_transfers:
+        return
+    from sglang.srt.mem_cache.hicache_storage import PoolName, count_pool_hits
+
+    kv_completed_pages = int(operation.completed_tokens) // controller.page_size
+    transfers_nonkv = [t for t in pool_transfers if t.indices_from_pool != PoolName.KV]
+    if transfers_nonkv and kv_completed_pages == len(operation.hash_value):
+        sidecar_hashes = operation.sidecar_hash_values or operation.hash_value
+        sidecar_hit_pages = (
+            operation.sidecar_hit_pages
+            if operation.sidecar_hash_values is not None
+            else kv_completed_pages
+        )
+        controller._sync_trailing_keys(
+            transfers_nonkv, sidecar_hashes, sidecar_hit_pages
+        )
+        controller._resolve_sidecar_nonkv_derived_pool_transfers(operation)
+        results = controller.storage_backend.batch_get_v2(transfers_nonkv)
+        operation.pool_storage_result.update_extra_pool_hit_pages(
+            count_pool_hits(results)
+        )
+    operation.pool_transfers_done = True
+
+
+def _release_untransferred_prefetch(controller, operation, start_token: int) -> None:
+    extra_pools = (
+        getattr(operation, "pool_transfers", None)
+        if not getattr(operation, "pool_transfers_done", True)
+        else None
+    )
+    if extra_pools:
+        controller.append_host_mem_release(
+            operation.host_indices[start_token:], extra_pools
+        )
+    else:
+        controller.append_host_mem_release(operation.host_indices[start_token:])
 
 
 class C_HiCacheController(BaseHook):
@@ -31,37 +117,44 @@ class C_HiCacheController(BaseHook):
         original_terminate_prefetch = target.terminate_prefetch
         original_storage_hit_query = target._storage_hit_query
         original_init = target.__init__
+        original_reset = getattr(target, "reset", None)
+        original_stop_storage_threads = getattr(target, "_stop_storage_threads", None)
+        original_start_storage_threads = getattr(target, "_start_storage_threads", None)
         original_append_host_mem_release = target.append_host_mem_release
         original_start_loading = getattr(target, "start_loading", None)
+        original_generate_storage_config = getattr(
+            target, "_generate_storage_config", None
+        )
+        original_get_attn_cp_rank_and_size = getattr(
+            target, "get_attn_cp_rank_and_size", None
+        )
 
         def wrapped_init(self, *args, **kwargs):
-            self.sim_prefetch_buffer = Queue()
+            _reset_sim_prefetch_state(self)
             result = original_init(self, *args, **kwargs)
-            # The real IO thread normally creates this queue. The simulator
-            # replaces that thread, so initialize the handoff queue here.
-            if hasattr(self, "prefetch_hit_queue"):
-                self.prefetch_buffer = Queue()
+            _ensure_handoff_prefetch_buffer(self)
             return result
 
-        def wrapped_append_host_mem_release(self, host_indices):
+        def wrapped_reset(self, *args, **kwargs):
+            result = original_reset(self, *args, **kwargs)
+            _reset_sim_prefetch_state(self)
+            return result
+
+        def wrapped_stop_storage_threads(self, *args, **kwargs):
+            result = original_stop_storage_threads(self, *args, **kwargs)
+            _reset_sim_prefetch_state(self)
+            return result
+
+        def wrapped_start_storage_threads(self, *args, **kwargs):
+            result = original_start_storage_threads(self, *args, **kwargs)
+            _ensure_handoff_prefetch_buffer(self)
+            return result
+
+        def wrapped_append_host_mem_release(self, host_indices, *args, **kwargs):
             # A terminated prefetch may not have allocated host memory yet.
-            if host_indices is None:
+            if host_indices is None and not args and not kwargs:
                 return
-            return original_append_host_mem_release(self, host_indices)
-
-        def override_backup_thread_func(self, *args, **kwargs):
-            # Async thread: perform no action
-            # The action will be performed by `handle_backup_operation`
-            # Stay alive until the controller stops its workers: SGLang fails
-            # the rank when a started storage worker exits early.
-            self.storage_stop_event.wait()
-
-        def override_prefetch_thread_func(self, *args, **kwargs):
-            # Async thread: perform no action
-            # The action will be performed by `handle_prefetch_operation`
-            # Stay alive until the controller stops its workers: SGLang fails
-            # the rank when a started storage worker exits early.
-            self.storage_stop_event.wait()
+            return original_append_host_mem_release(self, host_indices, *args, **kwargs)
 
         def handle_backup_operation(self):
             if not self.enable_storage:
@@ -72,25 +165,50 @@ class C_HiCacheController(BaseHook):
                     if operation is None:
                         return
 
-                    if not self.backup_skip:
-                        self._page_backup(operation)
-                    # TODO: Track the backup operation according to the global clock
+                    if not self.backup_skip or getattr(
+                        operation, "pool_transfers", None
+                    ):
+                        self._page_backup_or_log(operation)
                     self.ack_backup_queue.put(operation)
 
                 except Empty:
                     return
 
+        def _has_inflight_prefetch(self) -> bool:
+            hit_queue = getattr(self, "prefetch_hit_queue", None)
+            prefetch_buf = getattr(self, "prefetch_buffer", None)
+            return (
+                not self.prefetch_queue.empty()
+                or self.chunked_prefetch_operation is not None
+                or (hit_queue is not None and not hit_queue.empty())
+                or (prefetch_buf is not None and not prefetch_buf.empty())
+                or not self.sim_prefetch_buffer.empty()
+            )
+
         def handle_prefetch_operation(self):
             if not self.enable_storage:
                 return
 
-            if C_HiCacheController.DISK_READ_BANDWIDTH_BYTES is None:
-                C_HiCacheController.DISK_READ_BANDWIDTH_BYTES = (
-                    ConfigManager.get_platform_config().disk_read_bandwidth
-                )
+            disk_read_bw = (
+                C_HiCacheController.DISK_READ_BANDWIDTH_BYTES
+                if C_HiCacheController.DISK_READ_BANDWIDTH_BYTES is not None
+                else ConfigManager.get_platform_config().disk_read_bandwidth
+            )
 
-            # TODO: Overlap schedule
-            remain_dur = StateManager.get_current_inference_dur()
+            blocking_mode = Envs.simulation_mode() == "BLOCKING"
+            if blocking_mode:
+                if not _has_inflight_prefetch(self):
+                    self.sim_last_prefetch_wall_ts = None
+                    return
+                now_wall = time.monotonic()
+                prev_wall = self.sim_last_prefetch_wall_ts
+                remain_dur = (
+                    0.0 if prev_wall is None else max(0.0, now_wall - prev_wall)
+                )
+                self.sim_last_prefetch_wall_ts = now_wall
+            else:
+                # TODO: Overlap schedule
+                remain_dur = StateManager.get_current_inference_dur()
 
             # Process all operations in the prefetch_queue: place those meeting
             # the prefetch criteria into the sim_prefetch_buffer, and release the
@@ -100,6 +218,24 @@ class C_HiCacheController(BaseHook):
                     operation = self.prefetch_queue.get(block=False)
                     if operation is None:
                         break
+
+                    if getattr(self, "prefetch_hit_queue", None) is not None:
+                        if operation._terminated_flag:
+                            hash_value, storage_hit_count = [], 0
+                        else:
+                            hash_value, storage_hit_count = self._storage_hit_query(
+                                operation
+                            )
+                        if getattr(self, "prefetch_hits_sync_groups", None):
+                            storage_hit_count = self._sync_prefetch_hit_query(
+                                operation, storage_hit_count
+                            )
+                        operation.hash_value = hash_value[
+                            : (storage_hit_count // self.page_size)
+                        ]
+                        operation.storage_hit_count = storage_hit_count
+                        self.prefetch_hit_queue.put(operation)
+                        continue
 
                     # Ignore terminated operation
                     if operation._terminated_flag:
@@ -125,12 +261,6 @@ class C_HiCacheController(BaseHook):
                         operation.hash_value = hash_value[
                             : (storage_hit_count // self.page_size)
                         ]
-                        if hasattr(self, "prefetch_hit_queue"):
-                            # Allocate only the storage-hit range on the scheduler.
-                            operation.storage_hit_count = storage_hit_count
-                            self.prefetch_hit_queue.put(operation)
-                            continue
-
                         storage_hit_count = (
                             storage_hit_count // self.page_size * self.page_size
                         )
@@ -145,131 +275,146 @@ class C_HiCacheController(BaseHook):
                 except Empty:
                     break
 
-            # handle operation which not yet fully prefetched
-            chunked_prefetch_operation = getattr(
-                self, "chunked_prefetch_operation", None
-            )
-            if chunked_prefetch_operation is not None:
-                operation = chunked_prefetch_operation["operation"]
-                if operation._terminated_flag:
-                    setattr(self, "chunked_prefetch_operation", None)
-                    self.append_host_mem_release(
-                        operation.host_indices[int(operation.completed_tokens) :]
-                    )
-                else:
-                    storage_hit_count = chunked_prefetch_operation["storage_hit_count"]
-                    completed_tokens, prefetch_dur = (
-                        C_HiCacheController.calc_prefetch_pages(
-                            (storage_hit_count - operation.completed_tokens),
-                            self.mem_pool_host.size_per_token,
-                            remain_dur,
-                            C_HiCacheController.DISK_READ_BANDWIDTH_BYTES,
-                        )
-                    )
-                    if (
-                        completed_tokens
-                        < storage_hit_count - operation.completed_tokens
-                    ):
-                        operation.completed_tokens += completed_tokens
-                        remain_dur = 0
-                    else:
-                        operation.completed_tokens = int(storage_hit_count)
-                        operation.mark_terminate()
-                        remain_dur -= prefetch_dur
-                        setattr(self, "chunked_prefetch_operation", None)
-                        # Release host memory after current operation is finished
-                        self.append_host_mem_release(
-                            operation.host_indices[storage_hit_count:]
-                        )
-
             # Feed operations whose host pages were allocated by the scheduler
             # into the virtual-time transfer loop.
-            prefetch_buffer = getattr(self, "prefetch_buffer", None)
-            if prefetch_buffer is not None:
-                while not prefetch_buffer.empty():
+            prefetch_buf = getattr(self, "prefetch_buffer", None)
+            if prefetch_buf is not None:
+                while not prefetch_buf.empty():
                     try:
-                        operation = prefetch_buffer.get(block=False)
+                        operation = prefetch_buf.get(block=False)
                         if operation is not None:
                             self.sim_prefetch_buffer.put(operation)
                     except Empty:
                         break
 
-            # handle operation in sim_prefetch_buffer
+            # Advance in-flight chunked and queued prefetch transfers against remain_dur.
             while remain_dur > 0:
-                try:
-                    operation = self.sim_prefetch_buffer.get(block=False)
+                if self.chunked_prefetch_operation is not None:
+                    operation = self.chunked_prefetch_operation["operation"]
+                    storage_hit_count = self.chunked_prefetch_operation[
+                        "storage_hit_count"
+                    ]
+                    progress_tokens = self.chunked_prefetch_operation["progress_tokens"]
+                else:
+                    try:
+                        operation = self.sim_prefetch_buffer.get(block=False)
+                    except Empty:
+                        break
                     if operation is None:
-                        return
-
-                    # Ignore terminated operation
-                    if operation._terminated_flag:
-                        self.append_host_mem_release(
-                            operation.host_indices[int(operation.completed_tokens) :]
-                        )
-                        continue
-
+                        break
                     storage_hit_count = len(operation.host_indices)
-                    completed_tokens, prefetch_dur = (
-                        C_HiCacheController.calc_prefetch_pages(
-                            storage_hit_count,
-                            self.mem_pool_host.size_per_token,
-                            remain_dur,
-                            C_HiCacheController.DISK_READ_BANDWIDTH_BYTES,
-                        )
-                    )
-                    if completed_tokens < storage_hit_count:
-                        # Continue to prefetch data next time.
-                        operation.completed_tokens = completed_tokens
-                        setattr(
-                            self,
-                            "chunked_prefetch_operation",
-                            {
-                                "operation": operation,
-                                "storage_hit_count": storage_hit_count,
-                            },
-                        )
-                        remain_dur = 0
-                    else:
-                        operation.completed_tokens = int(
-                            storage_hit_count // self.page_size * self.page_size
-                        )
-                        # TODO: Track the prefetch operation according to the global clock
-                        operation.mark_terminate()
-                        remain_dur -= prefetch_dur
+                    progress_tokens = 0.0
 
-                except Empty:
-                    return
+                if operation._terminated_flag:
+                    self.chunked_prefetch_operation = None
+                    _release_untransferred_prefetch(
+                        self,
+                        operation,
+                        int(operation.completed_tokens)
+                        // self.page_size
+                        * self.page_size,
+                    )
+                    continue
+
+                delta_tokens, prefetch_dur = C_HiCacheController.calc_prefetch_pages(
+                    storage_hit_count - progress_tokens,
+                    self.mem_pool_host.size_per_token,
+                    remain_dur,
+                    disk_read_bw,
+                )
+                if progress_tokens + delta_tokens < storage_hit_count:
+                    progress_tokens += delta_tokens
+                    operation.completed_tokens = (
+                        int(progress_tokens) // self.page_size * self.page_size
+                    )
+                    self.chunked_prefetch_operation = {
+                        "operation": operation,
+                        "storage_hit_count": storage_hit_count,
+                        "progress_tokens": progress_tokens,
+                    }
+                    remain_dur = 0
+                else:
+                    operation.completed_tokens = int(
+                        storage_hit_count // self.page_size * self.page_size
+                    )
+                    _complete_sidecar_prefetch(self, operation)
+                    operation.mark_terminate()
+                    self.chunked_prefetch_operation = None
+                    self.append_host_mem_release(
+                        operation.host_indices[operation.completed_tokens :]
+                    )
+                    remain_dur -= prefetch_dur
+
+            if blocking_mode and not _has_inflight_prefetch(self):
+                self.sim_last_prefetch_wall_ts = None
 
         def override_generic_page_set(
             self, hash_values, host_indices, extra_info=None
         ) -> bool:
-            host_pool = getattr(self, "storage_host_pool", self.mem_pool_host)
-            # Always pass extra_info to storage_backend.
-            data = [
-                host_pool.get_data_page(host_indices[i * self.page_size])
-                for i in range(len(hash_values))
-            ]
-            return self.storage_backend.batch_set(hash_values, data, extra_info)
+            return self.storage_backend.batch_set(
+                hash_values, [None] * len(hash_values), extra_info
+            )
 
         def wrapped_terminate_prefetch(self, operator):
             result = original_terminate_prefetch(self, operator)
             # This value may be a float if prefetch progress is interrupted mid-transfer.
             result = (int(result[0]), result[1])
-            # operation.completed_tokens, operation.hash_value = result
-            req_stats = request_stats_manager.get_req_stats(operator.request_id)
-            req_stats.final_storage_hit_len = result[0]
+            _record_req_storage_stat(operator, "final_storage_hit_len", result[0])
             return result
 
-        def wrapped_storage_hit_query(self, operator):
-            result = original_storage_hit_query(self, operator)
-            # hash_value, storage_query_count = result
-            req_stats = request_stats_manager.get_req_stats(operator.request_id)
-            req_stats.recv_storage_hit_len = result[1]
-            return result
+        wrapped_storage_hit_query = _wrap_storage_hit_query(original_storage_hit_query)
 
+        def wrapped_get_attn_cp_rank_and_size(self) -> tuple[int, int]:
+            sched_cfg = ConfigManager.get_scheduler_config()
+            server_args = None if sched_cfg is None else sched_cfg.server_info
+            if getattr(server_args, "_simulator_parallel", None) is not None:
+                from sglang.srt.runtime_context import get_parallel
+
+                parallel = get_parallel()
+                return int(parallel.attn_cp_rank), int(parallel.attn_cp_size)
+            return original_get_attn_cp_rank_and_size(self)
+
+        def wrapped_generate_storage_config(
+            self,
+            model_name=None,
+            storage_backend_extra_config=None,
+            **kwargs,
+        ):
+            sched_cfg = ConfigManager.get_scheduler_config()
+            server_args = None if sched_cfg is None else sched_cfg.server_info
+            if server_args is None:
+                return original_generate_storage_config(
+                    self, model_name, storage_backend_extra_config, **kwargs
+                )
+            lane_configs = []
+            for layout_ctx in iter_folded_parallel_layouts(server_args):
+                extra_copy = (
+                    dict(storage_backend_extra_config)
+                    if storage_backend_extra_config is not None
+                    else None
+                )
+                with layout_ctx:
+                    lane_configs.append(
+                        original_generate_storage_config(
+                            self, model_name, extra_copy, **kwargs
+                        )
+                    )
+            primary = lane_configs[0]
+            if len(lane_configs) > 1:
+                primary._sim_folded_configs = tuple(lane_configs)
+            return primary
+
+        target.sim_last_prefetch_wall_ts = None
+        target.chunked_prefetch_operation = None
         target.__init__ = wrapped_init
-        target.prefetch_thread_func = override_prefetch_thread_func
-        target.backup_thread_func = override_backup_thread_func
+        if original_reset is not None:
+            target.reset = wrapped_reset
+        if original_stop_storage_threads is not None:
+            target._stop_storage_threads = wrapped_stop_storage_threads
+        if original_start_storage_threads is not None:
+            target._start_storage_threads = wrapped_start_storage_threads
+        for method_name in _STORAGE_WORKER_METHODS:
+            setattr(target, method_name, _park_storage_worker)
         target.handle_backup_operation = handle_backup_operation
         target.handle_prefetch_operation = handle_prefetch_operation
         target.append_host_mem_release = wrapped_append_host_mem_release
@@ -278,6 +423,10 @@ class C_HiCacheController(BaseHook):
         target.storage_hit_query = wrapped_storage_hit_query
         if hasattr(target, "_storage_hit_query"):
             target._storage_hit_query = wrapped_storage_hit_query
+        if original_get_attn_cp_rank_and_size is not None:
+            target.get_attn_cp_rank_and_size = wrapped_get_attn_cp_rank_and_size
+        if original_generate_storage_config is not None:
+            target._generate_storage_config = wrapped_generate_storage_config
         if original_start_loading is not None:
 
             def wrapped_start_loading(self, *args, **kwargs):
@@ -305,21 +454,13 @@ class C_HybridCacheController(BaseHook):
         # handle_* methods installed on HiCacheController. Its own initialization
         # creates Unified's control queues after the base initializer returns.
         original_init = target.__init__
-        original_storage_hit_query = target._storage_hit_query
 
         def wrapped_init(self, *args, **kwargs):
             result = original_init(self, *args, **kwargs)
-            if hasattr(self, "prefetch_hit_queue") and not hasattr(
-                self, "prefetch_buffer"
-            ):
-                self.prefetch_buffer = Queue()
-            return result
-
-        def wrapped_storage_hit_query(self, operator):
-            result = original_storage_hit_query(self, operator)
-            req_stats = request_stats_manager.get_req_stats(operator.request_id)
-            req_stats.recv_storage_hit_len = result[1]
+            _ensure_handoff_prefetch_buffer(self)
             return result
 
         target.__init__ = wrapped_init
-        target._storage_hit_query = wrapped_storage_hit_query
+        target._storage_hit_query = _wrap_storage_hit_query(target._storage_hit_query)
+        for method_name in _STORAGE_WORKER_METHODS:
+            setattr(target, method_name, _park_storage_worker)
