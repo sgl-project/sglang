@@ -173,7 +173,7 @@ def _apply_with_stub(scheme, hidden, intermediate, num_tokens, fail_on=None):
     recorder = _RecordingMatmul(hidden, intermediate, fail_on=fail_on)
     dispatch_output = _dispatch(num_tokens, hidden, scheme.num_experts)
     with mock.patch("triton_kernels.matmul.matmul", recorder):
-        scheme._apply_triton_w4a16(None, dispatch_output)
+        scheme._apply_triton_w4a16(dispatch_output)
     return recorder.calls
 
 

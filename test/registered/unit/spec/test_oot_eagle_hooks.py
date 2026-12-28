@@ -3,8 +3,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sglang.srt.arg_groups.speculative_hook import _check_oot_speculative_algorithm
+from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
+from sglang.srt.model_executor import graph_memory_usage
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import eagle_worker_v2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -41,10 +43,19 @@ def _platform(
 
 
 class TestOOTEagleAlgorithmGate(CustomTestCase):
-    def test_unsupported_out_of_tree_platform_is_rejected(self):
-        with patch(f"{HOOK_MODULE}.current_platform", _platform(supported=False)):
-            with self.assertRaisesRegex(ValueError, "EAGLE speculative decoding"):
-                _check_oot_speculative_algorithm(algorithm="EAGLE", device="custom")
+    def test_unsupported_algorithm_is_rejected_after_alias_resolution(self):
+        for out_of_tree in (True, False):
+            with self.subTest(out_of_tree=out_of_tree):
+                platform = _platform(out_of_tree=out_of_tree, supported=False)
+                args = ServerArgs(
+                    model_path="dummy", device="cuda", speculative_algorithm="NEXTN"
+                )
+                with patch(f"{HOOK_MODULE}.current_platform", platform):
+                    with self.assertRaisesRegex(
+                        ValueError, "EAGLE speculative decoding"
+                    ):
+                        handle_speculative_decoding(args)
+                platform.supports_speculative_algorithm.assert_called_once_with("EAGLE")
 
 
 class TestOOTSpecGraphRunnerSelection(CustomTestCase):
@@ -68,8 +79,6 @@ class TestOOTSpecGraphRunnerSelection(CustomTestCase):
             gpu_id=0,
             draft_attn_backend=object(),
             draft_extend_attn_backend=object(),
-            _specialized_graph_memory_usage={},
-            _specialized_graph_time_usage={},
         )
         decode_cfg = SimpleNamespace(backend="custom")
         exec_cfg = SimpleNamespace(
@@ -78,13 +87,19 @@ class TestOOTSpecGraphRunnerSelection(CustomTestCase):
         with contextlib.ExitStack() as stack:
             for flag in DEVICE_FLAGS:
                 stack.enter_context(patch.object(eagle_worker_v2, flag, False))
+            stack.enter_context(
+                patch.object(
+                    graph_memory_usage,
+                    "get_available_gpu_memory",
+                    lambda *args, **kwargs: 0.0,
+                )
+            )
             for name, value in (
                 ("current_platform", platform),
                 ("check_cuda_graph_backend", lambda *args: False),
                 ("get_model", lambda: SimpleNamespace(model_impl="auto")),
                 ("get_exec", lambda: exec_cfg),
                 ("get_batch_sizes_to_capture", lambda runner: ([1], None)),
-                ("get_available_gpu_memory", lambda *args: 0.0),
             ):
                 stack.enter_context(patch.object(eagle_worker_v2, name, value))
             eagle_worker_v2.EagleDraftWorker._capture_cuda_graphs(worker)
