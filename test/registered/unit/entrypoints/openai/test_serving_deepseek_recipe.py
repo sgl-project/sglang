@@ -1003,6 +1003,33 @@ class TestNativeToolLoading(CustomTestCase):
             [d["stop_reason"] for d in deltas if "stop_reason" in d], ["end_turn"]
         )
 
+    def test_responses_honors_unknown_tool_forwarding(self):
+        """Plain function tools have no native tool state; their names still bound
+        which calls the client gets."""
+        from sglang.srt.environ import envs
+
+        output = _dsml_calls(
+            _invoke("unlisted", city="Rome"), _invoke("get_weather", city="Paris")
+        )
+        for stream in (False, True):
+            for forward in (False, True):
+                with (
+                    self.subTest(stream=stream, forward=forward),
+                    envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward),
+                ):
+                    respond, engine, _ = self._responses()
+                    engine.chunk_tokens = 1 if stream else None
+                    response = respond(
+                        output, input="hi", tools=[WEATHER_TOOL], stream=stream
+                    )
+                    final = (
+                        response[-1]["response"] if stream else response.model_dump()
+                    )
+                    self.assertEqual(
+                        [item["name"] for item in final["output"]],
+                        ["unlisted", "get_weather"] if forward else ["get_weather"],
+                    )
+
     def test_native_responses_applies_template_effort_before_rendering(self):
         respond, engine, _ = self._responses()
         respond(

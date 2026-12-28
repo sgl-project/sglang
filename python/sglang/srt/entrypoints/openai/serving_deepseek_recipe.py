@@ -360,9 +360,10 @@ class DeepSeekRecipeChatEncodingAdapter:
         finish_reason: Optional[dict[str, Any]],
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        tools: list[Tool],
     ) -> tuple[str, str, list[ToolCallItem]]:
         parser = self._new_responses_parser(
-            request, require_reasoning, separate_reasoning, parse_tool_calls
+            request, require_reasoning, separate_reasoning, parse_tool_calls, tools
         )
         delta = parser.finish(output_ids, finish_reason or {"type": "stop"})
         return delta.reasoning, delta.content, _tool_call_items(whole_tool_calls(delta))
@@ -374,10 +375,11 @@ class DeepSeekRecipeChatEncodingAdapter:
         require_reasoning: bool,
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        tools: list[Tool],
     ) -> DeepSeekRecipeResponsesStream:
         return DeepSeekRecipeResponsesStream(
             self._new_responses_parser(
-                request, require_reasoning, separate_reasoning, parse_tool_calls
+                request, require_reasoning, separate_reasoning, parse_tool_calls, tools
             )
         )
 
@@ -456,8 +458,8 @@ class DeepSeekRecipeChatEncodingAdapter:
         require_reasoning: bool,
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        tools: list[Tool],
     ) -> DeepSeekRecipeOutputParser:
-        native = request._tool_state.chat_tools is not None
         return DeepSeekRecipeOutputParser(
             self.deepseek_recipe,
             thinking_stage=self.deepseek_recipe.parse_start(thinking=require_reasoning),
@@ -467,11 +469,7 @@ class DeepSeekRecipeChatEncodingAdapter:
             parse_json_output=request.has_json_schema_constraint(),
             separate_reasoning=separate_reasoning,
             stop=_stop_strings(request.stop),
-            callable_names=(
-                _callable_names(request._tool_state.chat_tools, request.tool_choice)
-                if native
-                else None
-            ),
+            callable_names=_callable_names(tools, request.tool_choice),
         )
 
     def _tool_call_id(self, index: int, name: str, history_tool_calls_cnt: int) -> str:
