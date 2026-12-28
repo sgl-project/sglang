@@ -348,7 +348,10 @@ the shared byte budget and cleans them up when the job ends. Keep `ffmpeg`
 restricted to `-protocol_whitelist file`. Undeclared request fields are
 rejected with HTTP 400 rather than silently ignored, so every model-owned HTTP
 field must be listed in `video_request_extra_fields()` or
-`image_request_extra_fields()`.
+`image_request_extra_fields()`. For single-sample (`B=1`) video pipelines,
+override `expand_video_request_outputs_for_queue(req)` to return
+`expand_request_outputs(req)` so `n` / `num_outputs_per_prompt > 1` works
+uniformly across offline `generate` and `/v1/videos` (`?variant=0..N-1`).
 
 ### 2. Pipeline Config
 

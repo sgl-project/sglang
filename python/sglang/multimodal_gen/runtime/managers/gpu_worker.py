@@ -1836,9 +1836,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             merged.output = torch.cat(parts.tensor_outputs, dim=0)
         elif parts.list_outputs:
             merged.output = parts.list_outputs
+        if audio_sample_rate is not None:
+            merged.audio_sample_rate = audio_sample_rate
         if parts.tensor_audio:
             merged.audio = torch.cat(parts.tensor_audio, dim=0)
-            merged.audio_sample_rate = audio_sample_rate
         if parts.trajectory_latents:
             merged.trajectory_latents = torch.cat(parts.trajectory_latents, dim=0)
         if parts.noise_preds:

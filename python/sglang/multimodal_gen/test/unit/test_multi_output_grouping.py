@@ -283,6 +283,28 @@ class TestMultiOutputGrouping(unittest.TestCase):
         self.assertTrue(torch.equal(reqs[0].latent_ids, torch.tensor([[[10.0]]])))
         self.assertTrue(torch.equal(reqs[1].latent_ids, torch.tensor([[[11.0]]])))
 
+    def test_merge_expanded_outputs_preserves_sample_rate_for_tuple_audio(self):
+        """Merged list outputs with tuple/numpy audio must retain audio_sample_rate."""
+        import numpy as np
+
+        from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
+        from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
+            OutputBatch,
+        )
+
+        a0 = np.zeros((2, 16), dtype=np.float32)
+        a1 = np.ones((2, 16), dtype=np.float32)
+        f0 = np.zeros((2, 4, 4, 3), dtype=np.uint8)
+        f1 = np.ones((2, 4, 4, 3), dtype=np.uint8)
+        merged = GPUWorker._merge_expanded_outputs(
+            [
+                OutputBatch(output=[(f0, a0)], audio=a0, audio_sample_rate=44100),
+                OutputBatch(output=[(f1, a1)], audio=a1, audio_sample_rate=44100),
+            ]
+        )
+        self.assertEqual(len(merged.output), 2)
+        self.assertEqual(merged.audio_sample_rate, 44100)
+
 
 if __name__ == "__main__":
     unittest.main()

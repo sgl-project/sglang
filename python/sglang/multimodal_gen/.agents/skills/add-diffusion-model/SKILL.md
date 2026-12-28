@@ -95,6 +95,10 @@ made only of model-specific single-purpose stages.
   `openai/utils.py`), setting `localize=True` when decoders or `ffmpeg` require
   local files so HTTP clients can supply `https://` URLs, `data:` URIs, or
   multipart `upload://` attachments without shared server storage.
+- For single-sample (`B=1`) video pipelines, override
+  `expand_video_request_outputs_for_queue()` to return
+  `expand_request_outputs(req)` so `n` / `num_outputs_per_prompt > 1` works
+  across offline `generate` and `/v1/videos` (`?variant=0..N-1`).
 - The root checkpoint plus a variant flag must resolve the partition; users
   must not have to pick internal subdirectories.
 - Reject an invalid task, condition role or order, target canvas or duration,
