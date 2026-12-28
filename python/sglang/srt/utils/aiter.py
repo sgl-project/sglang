@@ -85,15 +85,11 @@ def aiter_unified_attention_supports_non_causal() -> bool:
     """Whether the installed AITER ``unified_attention`` accepts ``causal=False``."""
     try:
         from aiter.ops.triton._triton_kernels.attention.unified_attention import (
-            kernel_unified_attention_2d,
-            kernel_unified_attention_3d,
+            kernel_unified_attention,
         )
 
         # AITER added non-causal attention together with this kernel constexpr.
-        return all(
-            "CAUSAL" in kernel.arg_names
-            for kernel in (kernel_unified_attention_2d, kernel_unified_attention_3d)
-        )
+        return "CAUSAL" in kernel_unified_attention.arg_names
     except (ImportError, AttributeError) as e:
         logger.debug("AITER unified_attention non-causal probe failed: %s", e)
         return False
