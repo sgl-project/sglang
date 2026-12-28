@@ -1,9 +1,7 @@
-"""Online (config-driven) quantized FusedMoE methods for NPU.
+"""Config-driven quantized FusedMoE methods for NPU.
 
-These are the ``--quantization <scheme>`` entry points: the checkpoint holds
-BF16/FP16 expert weights and the per-gmm kernels quantize them at load time.
-Offline (msmodelslim) checkpoints go through the ModelSlim schemes instead and
-reuse the same kernels.
+The kernels quantize BF16/FP16 experts at load time or reuse serialized
+MXFP8 weights. ModelSlim checkpoints use the same kernels via separate schemes.
 
 Kept out of ``moe_methods.py`` because ``unquant.py`` imports that module at
 module scope, so subclassing ``UnquantizedFusedMoEMethod`` there would be a
@@ -34,18 +32,47 @@ if TYPE_CHECKING:
 
 
 class NPUMXFP8OnlineMoEMethod(UnquantizedFusedMoEMethod):
-    """Online MXFP8 FusedMoE entry point (``--quantization mxfp8`` on Ascend 950).
-
-    Weight creation, weight post-processing and the forward pass are identical
-    to the unquantized NPU path — the only difference is which per-gmm kernel
-    the layer gets, so everything but ``create_moe_runner`` is inherited.
-    ``NPUMXFP8MoEMethod`` then quantizes the BF16 expert weights to MXFP8 in
-    ``process_weights_after_loading``.
-    """
+    """Load serialized MXFP8 experts or quantize BF16 experts after loading."""
 
     def __init__(self, quant_config: Optional["QuantizationConfig"] = None):
         super().__init__()
         self.quant_config = quant_config
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        with_bias: bool = False,
+        **extra_weight_attrs,
+    ):
+        attrs = dict(
+            layer=layer,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size_per_partition=intermediate_size_per_partition,
+            params_dtype=params_dtype,
+            with_bias=with_bias,
+            **extra_weight_attrs,
+        )
+        if (
+            self.quant_config is None
+            or not self.quant_config.is_checkpoint_fp8_serialized
+        ):
+            return super().create_weights(**attrs)
+
+        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+        Fp8MoEMethod.create_fp8_moe_weight_(
+            block_quant=True,
+            quant_config=self.quant_config,
+            use_mxfp8=True,
+            is_checkpoint_fp8_serialized=True,
+            is_fp4_expert=False,
+            **attrs,
+        )
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: "MoeRunnerConfig"

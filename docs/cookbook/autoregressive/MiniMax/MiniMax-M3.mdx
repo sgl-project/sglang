@@ -150,7 +150,7 @@ Validated on 8×H200 — reasoning and tool-call auto-detection plus long-contex
 
 ### 2.5 Ascend NPU (A3 Series)
 
-This section is the whole Ascend story; the two install tabs above cover NVIDIA and AMD, and the **Ascend A3** tab there points here.
+The **Ascend A3** tab above points to this recipe. For official MXFP8 weights on A5, see section 2.6.
 
 Select **A3 Series + W8A8** in the Deploy panel above.
 The recipe runs on **one Ascend A3 node: 8 cards / 16 dies**, with `--tp-size 16` and DP attention over 4 groups (`--dp-size 4 --enable-dp-attention --enable-dp-lm-head`).
@@ -207,6 +207,27 @@ It pins `--reasoning-parser minimax-m3` — what `auto` resolves to for M3 — a
 **Playground on Ascend.** With an A3 base selected, the Playground keeps only the **Parsers** card — the other axes' operating points were never run on NPU for M3.
 
 Image input was not part of the verified run, and no NPU benchmark numbers are published for M3 yet.
+
+### 2.6 Ascend A5 (950) with official MXFP8 weights
+
+For text-only inference on eight Ascend 950DT devices, use A5-compatible CANN, torch_npu and sgl_kernel_npu.
+Enable FIA to bypass the arch22-only paged decode kernel. In Docker, mount the host's `/etc/hccl_rootinfo.json` read-only at the same path.
+
+```bash
+export ASCEND_USE_FIA=1
+export HCCL_OP_EXPANSION_MODE=AIV HCCL_SOCKET_IFNAME=lo HCCL_BUFFSIZE=500
+python -m sglang.launch_server \
+  --model-path MiniMaxAI/MiniMax-M3-MXFP8 \
+  --device npu --tp-size 8 --attention-backend ascend \
+  --dtype bfloat16 --kv-cache-dtype bf16 --page-size 128 \
+  --context-length 16384 --chunked-prefill-size 4096 \
+  --disable-prefill-cuda-graph --disable-decode-cuda-graph \
+  --reasoning-parser auto --tool-call-parser auto \
+  --language-model-only --trust-remote-code
+```
+
+For decode ACLGraph, replace `--disable-decode-cuda-graph` with `--cuda-graph-max-bs-decode 4`. Keep prefill eager.
+To exercise chunked prefill and decode, send a prompt longer than 4096 tokens to `/generate` with `max_new_tokens=16` and `ignore_eos=true`.
 
 ## 3. Advanced Usage
 

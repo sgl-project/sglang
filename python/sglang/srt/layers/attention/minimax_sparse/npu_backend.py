@@ -41,26 +41,27 @@ def _native_attn_enabled() -> bool:
     return envs.SGLANG_MINIMAX_NPU_NATIVE_ATTN.get()
 
 
+def _paged_cache(cache: torch.Tensor, page_size: int) -> torch.Tensor:
+    """View NHD slots, FIA [slots, 1, H, D] or paged KV without copying."""
+    if page_size <= 0:
+        raise ValueError(f"Invalid {page_size=}")
+    if cache.dim() == 4 and cache.shape[1] == page_size:
+        return cache
+    slot_major = cache.dim() == 3 or (cache.dim() == 4 and cache.shape[1] == 1)
+    if not slot_major or cache.shape[0] % page_size:
+        raise ValueError(f"Invalid cache shape {cache.shape} for {page_size=}")
+    return cache.view(cache.shape[0] // page_size, page_size, *cache.shape[-2:])
+
+
 def _kv_cache_to_bnsd(
     k_cache: torch.Tensor, v_cache: torch.Tensor, page_size: int
 ) -> Tuple[torch.Tensor, torch.Tensor, int, int, int]:
-    """Reshape NHD slot-major KV caches to BNSD [pages, page_size, heads, dim].
-
-    Already-paged 4D inputs pass through unchanged.
-    """
-    if k_cache.dim() == 4:
-        num_pages, _, num_kv_heads, head_dim = k_cache.shape
-        return k_cache, v_cache, num_pages, num_kv_heads, head_dim
-    num_pages = k_cache.shape[0] // page_size
-    num_kv_heads = k_cache.shape[1]
-    head_dim = k_cache.shape[2]
-    return (
-        k_cache.view(num_pages, page_size, num_kv_heads, head_dim),
-        v_cache.view(num_pages, page_size, num_kv_heads, head_dim),
-        num_pages,
-        num_kv_heads,
-        head_dim,
-    )
+    k = _paged_cache(k_cache, page_size)
+    v = _paged_cache(v_cache, page_size)
+    if k.shape[0] != v.shape[0]:
+        raise ValueError("K and V caches must have the same page count")
+    num_pages, _, num_heads, head_dim = k.shape
+    return k, v, num_pages, num_heads, head_dim
 
 
 def _idx_cache_to_bnsd(
@@ -68,23 +69,11 @@ def _idx_cache_to_bnsd(
     idx_v_cache: Optional[torch.Tensor],
     page_size: int,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], int, int]:
-    """Reshape NHD slot-major index caches to BNSD; already-paged 4D passes through."""
-    if idx_k_cache.dim() == 4:
-        return idx_k_cache, idx_v_cache, idx_k_cache.shape[2], idx_k_cache.shape[3]
-    num_pages = idx_k_cache.shape[0] // page_size
-    idx_kv_heads = idx_k_cache.shape[1]
-    idx_dim = idx_k_cache.shape[2]
-    idx_v_bnsd = (
-        None
-        if idx_v_cache is None
-        else idx_v_cache.view(num_pages, page_size, idx_kv_heads, idx_dim)
-    )
-    return (
-        idx_k_cache.view(num_pages, page_size, idx_kv_heads, idx_dim),
-        idx_v_bnsd,
-        idx_kv_heads,
-        idx_dim,
-    )
+    if idx_v_cache is None:
+        k = _paged_cache(idx_k_cache, page_size)
+        return k, None, k.shape[2], k.shape[3]
+    k, v, _, heads, dim = _kv_cache_to_bnsd(idx_k_cache, idx_v_cache, page_size)
+    return k, v, heads, dim
 
 
 class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
