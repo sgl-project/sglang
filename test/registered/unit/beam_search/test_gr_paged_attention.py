@@ -32,9 +32,8 @@ class TestGRPagedAttention(CustomTestCase):
         backend.token_to_kv_pool = SimpleNamespace(
             get_kv_buffer=Mock(return_value=(key, value))
         )
-        bias = torch.arange(8, dtype=q.dtype)[:, None, None, None]
         backend._decode_attention = Mock(
-            side_effect=lambda query, *args, **kwargs: query + bias
+            side_effect=lambda query, *args, **kwargs: query
         )
         layer = SimpleNamespace(
             layer_id=0,
@@ -48,12 +47,12 @@ class TestGRPagedAttention(CustomTestCase):
         actual = backend.forward_decode(
             q, None, None, layer, SimpleNamespace(), save_kv_cache=False
         )
-        row_bias = torch.cat((torch.arange(8), torch.arange(8).repeat_interleave(4)))
-        expected = q.reshape(len(q), -1) + row_bias[:, None].to(q.dtype)
+        expected = q.reshape(len(q), -1)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
         query = backend._decode_attention.call_args.args[0]
         self.assertEqual(query.shape, (8, 5, 2, 2))
-        torch.testing.assert_close(query[:, 0], q[:8], atol=0, rtol=0)
+        torch.testing.assert_close(query.reshape_as(q), q, atol=0, rtol=0)
+        self.assertEqual(query.data_ptr(), q.data_ptr())
 
     def test_prefill_consumes_previously_written_kv(self):
         context_k = torch.zeros(3, 1, 2)

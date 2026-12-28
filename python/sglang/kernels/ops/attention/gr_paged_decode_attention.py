@@ -31,11 +31,13 @@ def gr_paged_decode_attention(
     persist_current=None,
     row_indices=None,
     beam_widths=None,
+    qo_row_indices=None,
     _workspace=None,
 ):
     if (current_key is None) != (current_value is None):
         raise ValueError("current_key and current_value must be provided together")
     direct_current = current_key is not None
+    mapped_qo_rows = qo_row_indices is not None
     if not direct_current and any(
         t is not None for t in (persist_current, row_indices, beam_widths)
     ):
@@ -57,6 +59,7 @@ def gr_paged_decode_attention(
         persist_current if write_current else history_lens,
         row_indices if mapped_current_rows else context_lens,
         beam_widths if bounded_current_beams else context_lens,
+        qo_row_indices if mapped_qo_rows else context_lens,
     )
     tensor_specs = tuple((t.dtype, t.shape, t.stride()) for t in inputs)
     # Base alignment can change even when a pool's shape and strides do not.
@@ -77,6 +80,7 @@ def gr_paged_decode_attention(
         mapped_current_rows,
         bounded_current_beams,
         copy_current_vectorized,
+        mapped_qo_rows,
         tensor_specs,
     )
     # The backend owns this scratch for one forward over its static KV pool.
@@ -160,6 +164,11 @@ def gr_paged_decode_attention(
                 mapped_current_rows,
                 bounded_current_beams,
                 copy_current_vectorized,
+                mapped_qo_rows,
+                # Flatten B/W without division when both views have one row stride.
+                mapped_qo_rows
+                and q.stride(0) == width * q.stride(1)
+                and out.stride(0) == width * out.stride(1),
             )
 
             compiled = cute.compile(
@@ -198,6 +207,8 @@ class _GRPagedDecode:
         mapped_current_rows=False,
         bounded_current_beams=False,
         copy_current_vectorized=False,
+        mapped_qo_rows=False,
+        linear_qo_rows=False,
     ):
         self.head_dim = head_dim
         self.q_heads_per_kv_head = q_heads_per_kv_head
@@ -212,6 +223,8 @@ class _GRPagedDecode:
         self.mapped_current_rows = mapped_current_rows
         self.bounded_current_beams = bounded_current_beams
         self.copy_current_vectorized = copy_current_vectorized
+        self.mapped_qo_rows = mapped_qo_rows
+        self.linear_qo_rows = mapped_qo_rows and linear_qo_rows
         self.num_stages = 2 if async_kv else 1
         self.tile_m = 128 if tma_kv else 64
         self.tile_n = 128 if tma_kv else 64
@@ -236,6 +249,7 @@ class _GRPagedDecode:
         persist_current: cute.Tensor,
         row_indices: cute.Tensor,
         beam_widths: cute.Tensor,
+        qo_row_indices: cute.Tensor,
         partials: cute.Tensor,
         out: cute.Tensor,
         scale: cutlass.Float32,
@@ -347,6 +361,7 @@ class _GRPagedDecode:
             current_key,
             current_value,
             row_indices,
+            qo_row_indices,
             partials,
             out,
             # Keep context, history and split maxima in the same log2 domain.
@@ -378,7 +393,7 @@ class _GRPagedDecode:
         )
 
         if cutlass.const_expr(self.num_splits > 1):
-            self.combine(partials, out).launch(
+            self.combine(partials, out, qo_row_indices).launch(
                 grid=(cute.ceil_div(q.shape[1], 4), q.shape[2], q.shape[0]),
                 block=(128, 1, 1),
                 stream=stream,
@@ -503,6 +518,7 @@ class _GRPagedDecode:
         current_key: cute.Tensor,
         current_value: cute.Tensor,
         row_indices: cute.Tensor,
+        qo_row_indices: cute.Tensor,
         partials: cute.Tensor,
         out: cute.Tensor,
         scale: cutlass.Float32,
@@ -517,6 +533,22 @@ class _GRPagedDecode:
         tiled_mma_pv: cute.TiledMma,
     ):
         allocator = SmemAllocator()
+
+        if cutlass.const_expr(self.linear_qo_rows):
+            q_flat = cute.make_tensor(
+                q.iterator,
+                cute.make_layout(
+                    (q.shape[0] * q.shape[1], q.shape[2], q.shape[3]),
+                    stride=(q.stride[1], q.stride[2], q.stride[3]),
+                ),
+            )
+            out_flat = cute.make_tensor(
+                out.iterator,
+                cute.make_layout(
+                    (out.shape[0] * out.shape[1], out.shape[2], out.shape[3]),
+                    stride=(out.stride[1], out.stride[2], out.stride[3]),
+                ),
+            )
 
         sQ = allocator.allocate_tensor(
             cutlass.BFloat16,
@@ -615,14 +647,26 @@ class _GRPagedDecode:
                 for row in cutlass.range_constexpr(cute.size(q_copy_dst, mode=[1])):
                     q_local_beam = q_coordinates[0, row, 0][0]
                     q_beam = beam_begin + q_local_beam
+                    q_batch = batch
+                    if cutlass.const_expr(self.mapped_qo_rows):
+                        physical_row = cutlass.Int64(qo_row_indices[batch, q_beam])
+                        if cutlass.const_expr(not self.linear_qo_rows):
+                            q_batch = physical_row // q.shape[1]
+                            q_beam = physical_row % q.shape[1]
                     for col in cutlass.range_constexpr(cute.size(q_copy_dst, mode=[2])):
                         q_dim = q_coordinates[0, row, col][1]
+                        if cutlass.const_expr(self.linear_qo_rows):
+                            q_source = cute.domain_offset(
+                                (physical_row, head, q_dim), q_flat
+                            ).iterator
+                        else:
+                            q_source = cute.domain_offset(
+                                (q_batch, q_beam, head, q_dim), q
+                            ).iterator
                         q_copy_src = cute.make_tensor(
                             cute.make_ptr(
                                 cutlass.BFloat16,
-                                cute.domain_offset(
-                                    (batch, q_beam, head, q_dim), q
-                                ).iterator.toint(),
+                                q_source.toint(),
                                 cute.AddressSpace.gmem,
                                 assumed_align=16,
                             ),
@@ -643,7 +687,17 @@ class _GRPagedDecode:
 
                     q_value = cutlass.BFloat16(0.0)
                     if beam < q.shape[1]:
-                        q_value = q[batch, beam, head, dim]
+                        q_batch = batch
+                        q_beam = beam
+                        if cutlass.const_expr(self.mapped_qo_rows):
+                            physical_row = cutlass.Int64(qo_row_indices[batch, beam])
+                            if cutlass.const_expr(not self.linear_qo_rows):
+                                q_batch = physical_row // q.shape[1]
+                                q_beam = physical_row % q.shape[1]
+                        if cutlass.const_expr(self.linear_qo_rows):
+                            q_value = q_flat[physical_row, head, dim]
+                        else:
+                            q_value = q[q_batch, q_beam, head, dim]
 
                     sQ[local_beam, dim] = q_value
 
@@ -1071,6 +1125,13 @@ class _GRPagedDecode:
                 beam = beam_begin + output_coordinates_mn[r, 0][0]
                 if beam < q.shape[1]:
                     if cutlass.const_expr(self.num_splits == 1):
+                        out_batch = batch
+                        out_beam = beam
+                        if cutlass.const_expr(self.mapped_qo_rows):
+                            physical_row = cutlass.Int64(qo_row_indices[batch, beam])
+                            if cutlass.const_expr(not self.linear_qo_rows):
+                                out_batch = physical_row // out.shape[1]
+                                out_beam = physical_row % out.shape[1]
                         inv_sum = cutlass.Float32(1.0) / row_sum[r]
                         if cutlass.const_expr(out.stride[3] == 1):
                             store_atom = cute.make_copy_atom(
@@ -1086,12 +1147,18 @@ class _GRPagedDecode:
                                 src[1] = cutlass.BFloat16(
                                     accum_mn[r, column + 1] * inv_sum
                                 )
+                                if cutlass.const_expr(self.linear_qo_rows):
+                                    out_destination = cute.domain_offset(
+                                        (physical_row, head, dim), out_flat
+                                    ).iterator
+                                else:
+                                    out_destination = cute.domain_offset(
+                                        (out_batch, out_beam, head, dim), out
+                                    ).iterator
                                 dst = cute.make_tensor(
                                     cute.make_ptr(
                                         cutlass.BFloat16,
-                                        cute.domain_offset(
-                                            (batch, beam, head, dim), out
-                                        ).iterator.toint(),
+                                        out_destination.toint(),
                                         cute.AddressSpace.gmem,
                                         assumed_align=4,
                                     ),
@@ -1101,9 +1168,11 @@ class _GRPagedDecode:
                         else:
                             for c in cutlass.range_constexpr(num_output_columns):
                                 dim = output_coordinates_mn[r, c][1]
-                                out[batch, beam, head, dim] = cutlass.BFloat16(
-                                    accum_mn[r, c] * inv_sum
-                                )
+                                value = cutlass.BFloat16(accum_mn[r, c] * inv_sum)
+                                if cutlass.const_expr(self.linear_qo_rows):
+                                    out_flat[physical_row, head, dim] = value
+                                else:
+                                    out[out_batch, out_beam, head, dim] = value
                     else:
                         if quad_lane == 0:
                             partials[batch, beam, head, split, 0] = row_max[r]
@@ -1552,14 +1621,31 @@ class _GRPagedDecode:
         cute.arch.cp_async_commit_group()
 
     @cute.kernel
-    def combine(self, partials: cute.Tensor, out: cute.Tensor):
+    def combine(
+        self, partials: cute.Tensor, out: cute.Tensor, qo_row_indices: cute.Tensor
+    ):
         # Merge states whose maxima are in log2 units, matching the main kernel.
+        if cutlass.const_expr(self.linear_qo_rows):
+            out_flat = cute.make_tensor(
+                out.iterator,
+                cute.make_layout(
+                    (out.shape[0] * out.shape[1], out.shape[2], out.shape[3]),
+                    stride=(out.stride[1], out.stride[2], out.stride[3]),
+                ),
+            )
         beam_tile, head, batch = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
         beam = beam_tile * 4 + thread // 32
         lane = thread % 32
         lane_split = lane % self.combine_group_size
         if beam < out.shape[1]:
+            out_batch = batch
+            out_beam = beam
+            if cutlass.const_expr(self.mapped_qo_rows):
+                physical_row = cutlass.Int64(qo_row_indices[batch, beam])
+                if cutlass.const_expr(not self.linear_qo_rows):
+                    out_batch = physical_row // out.shape[1]
+                    out_beam = physical_row % out.shape[1]
             # Each lane group cooperates on the split normalization state.
             split_max = -cutlass.Float32.inf
             split_sum = cutlass.Float32(0.0)
@@ -1598,6 +1684,8 @@ class _GRPagedDecode:
             for i in cutlass.range_constexpr(cute.ceil_div(self.head_dim, 32)):
                 dim = lane + i * 32
                 if dim < self.head_dim:
-                    out[batch, beam, head, dim] = cutlass.BFloat16(
-                        numerators[i] / denominator
-                    )
+                    value = cutlass.BFloat16(numerators[i] / denominator)
+                    if cutlass.const_expr(self.linear_qo_rows):
+                        out_flat[physical_row, head, dim] = value
+                    else:
+                        out[out_batch, out_beam, head, dim] = value

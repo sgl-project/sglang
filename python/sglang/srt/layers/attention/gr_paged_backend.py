@@ -461,8 +461,6 @@ class GRPagedAttentionBackend(AttentionBackend):
             raise ValueError("gr_paged KV writes require both K and V")
         key_pool, value_pool = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
         meta = self.forward_metadata
-        if meta.row_indices is not None:
-            q = q.index_select(0, meta.row_indices.reshape(-1))
         query = q.reshape(
             meta.batch_size,
             meta.beam_width,
@@ -480,10 +478,6 @@ class GRPagedAttentionBackend(AttentionBackend):
             persist_current=self.persist_current if save_kv_cache else None,
         )
         output = output.reshape(q.shape[0], -1)
-        if meta.row_indices is not None:
-            ordered = torch.empty_like(output)
-            ordered.index_copy_(0, meta.row_indices.reshape(-1), output)
-            output = ordered
         return output
 
     def _decode_attention(
@@ -514,6 +508,7 @@ class GRPagedAttentionBackend(AttentionBackend):
             current_value=current_value,
             persist_current=persist_current,
             row_indices=meta.row_indices if current_key is not None else None,
+            qo_row_indices=meta.row_indices,
             beam_widths=self.beam_widths if current_key is not None else None,
             _workspace=meta.decode_workspace,
         )
