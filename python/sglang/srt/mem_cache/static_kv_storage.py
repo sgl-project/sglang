@@ -1020,6 +1020,15 @@ def registers_plain_block_scales(token_to_kv_pool) -> bool:
     )
 
 
+def _dsa_index_layer_ids(pool, layer_ids, ptrs):
+    # FP4 registers all key pages followed by all scale pages in the same order.
+    groups = 2 if pool.index_k_fp4 else 1
+    if pool.layer_shard_enabled:
+        start = pool.layer_shard_start - pool.start_layer
+        layer_ids = layer_ids[start : start + len(ptrs) // groups]
+    return list(layer_ids) * groups
+
+
 def _static_state_entries(
     token_to_kv_pool,
     *,
@@ -1241,10 +1250,9 @@ def _static_state_entries(
                     )
                 else:
                     dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
-                    dsa_layer_ids = token_to_kv_pool.get_kv_layer_ids()
-                    if dsa_pool.layer_shard_enabled:
-                        start = dsa_pool.layer_shard_start - dsa_pool.start_layer
-                        dsa_layer_ids = dsa_layer_ids[start : start + len(dsa_ptrs)]
+                    ids = _dsa_index_layer_ids(
+                        dsa_pool, token_to_kv_pool.get_kv_layer_ids(), dsa_ptrs
+                    )
                     tail_ptrs, tail_lens, tail_item_lens = (
                         dsa_pool.get_compress_tail_buf_infos()
                     )
@@ -1268,22 +1276,15 @@ def _static_state_entries(
                         tail_item_lens = list(tail_item_lens) + list(
                             draft_tail_item_lens
                         )
-                        # Draft index rows follow target rows in the same wire entry.
                         if total_kv_layers is None:
-                            dsa_layer_ids = []
+                            ids = []
                         else:
-                            dsa_layer_ids.extend(
-                                range(
-                                    total_kv_layers, total_kv_layers + len(draft_ptrs)
-                                )
+                            end = total_kv_layers + draft_dsa.layer_num
+                            draft_ids = range(total_kv_layers, end)
+                            ids += _dsa_index_layer_ids(
+                                draft_dsa, draft_ids, draft_ptrs
                             )
-                    add(
-                        StateType.DSA,
-                        dsa_ptrs,
-                        dsa_lens,
-                        dsa_item_lens,
-                        layer_ids=dsa_layer_ids,
-                    )
+                    add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens, layer_ids=ids)
                     if tail_ptrs:
                         add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):

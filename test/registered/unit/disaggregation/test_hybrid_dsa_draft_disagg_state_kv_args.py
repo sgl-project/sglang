@@ -84,6 +84,8 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         return kv_args
 
     def test_draft_entries_follow_the_targets_in_the_same_components(self):
+        from sglang.srt.disaggregation.utils import build_transfer_entry_pairs
+
         draft = _dsa_pool("d", 1)
         kv_args = self._run(draft)
         self.assertEqual(kv_args.dsa_kv_format, "raw_fp8:512:64")
@@ -102,24 +104,23 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         # Set for every pool: a PP stage's MHA sender reads it to place V.
         self.assertEqual(kv_args.hidden_kv_layers, NUM_LAYERS)
 
+        self.target_dsa.index_k_fp4 = True
+        rows = self.target_dsa.get_state_buf_infos()
+        self.target_dsa.get_state_buf_infos = lambda: tuple(group * 2 for group in rows)
+        ids = self._run(draft).state_layer_ids[1]
+        pairs = build_transfer_entry_pairs([7, 7, NUM_LAYERS], ids, 3, 23)
+        self.assertEqual(pairs, [(0, 1), (1, 12), (2, 22)])
+
     def test_subpage_index_and_pending_request_row(self):
         self.enterContext(published_topology(device="cpu"))
         row = torch.zeros(4, dtype=torch.int32)
         entry = ([row.data_ptr()], [row.nbytes], [row.element_size()], [3])
         tail = SimpleNamespace(nbytes=16, qsa_pending_state_entries=lambda: entry)
+        mla = dict(kv_lora_rank=16, qk_rope_head_dim=16, kv_cache_dim=32)
+        cpu = dict(dtype=torch.bfloat16, device="cpu", enable_memory_saver=False)
+        pages = dict(size=128, page_size=64, layer_num=1, index_head_dim=128)
         pool = DSATokenToKVPool(
-            size=128,
-            page_size=64,
-            kv_lora_rank=16,
-            dtype=torch.bfloat16,
-            qk_rope_head_dim=16,
-            layer_num=1,
-            device="cpu",
-            index_head_dim=128,
-            enable_memory_saver=False,
-            kv_cache_dim=32,
-            index_kpool=4,
-            request_tail_cache=tail,
+            **mla, **cpu, **pages, index_kpool=4, request_tail_cache=tail
         )
         self.target = _hybrid_pool(pool)
         args = self._run(None)
