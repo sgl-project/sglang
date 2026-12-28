@@ -39,9 +39,7 @@ class CapturedServerE2EBase(CanaryViolationAssertMixin, CustomTestCase):
     def tearDownClass(cls) -> None:
         if cls.process is not None:
             terminate_and_kill_process_tree(cls.process, wait_timeout=60)
-        for buf in (cls._stdout_buf, cls._stderr_buf):
-            if buf is not None:
-                buf.close()
+        # The log readers can still be draining the server's final output.
         cls._stdout_buf = None
         cls._stderr_buf = None
 

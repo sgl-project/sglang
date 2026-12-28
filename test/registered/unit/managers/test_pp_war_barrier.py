@@ -54,7 +54,9 @@ class _PPStage:
         s.schedule_stream = schedule_stream
         s.forward_stream = forward_stream
         s.tp_worker = SimpleNamespace(
-            last_shared_read_runner=SimpleNamespace(shared_read_done_event=None)
+            last_shared_read_runner=SimpleNamespace(
+                shared_read_done_event=None, canary_manager=None
+            )
         )
         s.spec_worker = None
         s.spec_algorithm = SpeculativeAlgorithm.NONE

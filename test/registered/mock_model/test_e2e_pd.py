@@ -20,7 +20,12 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
 )
 
 register_cuda_ci(est_time=160, stage="extra-a", runner_config="2-gpu-large")
-register_amd_ci(est_time=165, stage="extra-a", runner_config="2-gpu-large-amd")
+register_amd_ci(
+    est_time=165,
+    stage="extra-a",
+    runner_config="2-gpu-large-amd",
+    disabled="Static KV canary excludes ROCm in the first release (#57766)",
+)
 
 # DO NOT pass --disable-decode-cuda-graph --disable-prefill-cuda-graph in canary e2e tests.  The canary kernel
 # must run inside the cuda graph alongside the real attn kernel; disabling the

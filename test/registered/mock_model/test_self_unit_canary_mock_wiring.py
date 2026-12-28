@@ -26,6 +26,7 @@ class _StubForwardBatch:
     forward_mode: ForwardMode
     extend_seq_lens: object
     rids_int: torch.Tensor
+    global_num_token_non_padded_cpu: int | None = None
     bootstrap_room_ids_int: torch.Tensor | None = None
     spec_info: object | None = None
     seq_lens: torch.Tensor | None = None
@@ -155,6 +156,7 @@ class TestFillExpectedInputs(CustomTestCase):
             positions=torch.tensor([0, 1, 2, 0], dtype=torch.int64),
             req_pool_indices=torch.tensor([5, 7], dtype=torch.int64),
             forward_mode=ForwardMode.EXTEND,
+            global_num_token_non_padded_cpu=4,
             extend_seq_lens=torch.tensor([3, 1], dtype=torch.int64),
             rids_int=torch.tensor([hashed_a, hashed_b], dtype=torch.int64),
         )

@@ -30,6 +30,7 @@ struct CanaryInfoKernelParams {
   int64_t* canary_info_out;
   int64_t num_rows;
   int64_t num_draft_tokens;
+  int64_t num_label_rows;
 };
 
 SGL_DEVICE uint64_t canary_info_sampling_digest(const CanaryInfoKernelParams& p, int64_t row) {
@@ -52,8 +53,10 @@ __global__ void canary_info_kernel(const CanaryInfoKernelParams __grid_constant_
     p.canary_info_out[flat] = 0;
     return;
   }
+  // A label row, as the plan resolved it; one outside [1, num_label_rows) is
+  // unbound (UNBOUND_ROW, padding, or past the labels) and has no label to read.
   const int64_t slot = p.out_cache_loc[flat];
-  if (slot < 0) {
+  if (slot < 1 || slot >= p.num_label_rows) {
     p.canary_info_out[flat] = 0;
     return;
   }
@@ -120,6 +123,7 @@ void canary_info_cuda(
   p.canary_info_out = static_cast<int64_t*>(canary_info_out.data_ptr());
   p.num_rows = num_rows;
   p.num_draft_tokens = num_draft_tokens;
+  p.num_label_rows = canary_buf.size(0) * canary_buf.size(1);
 
   const uint32_t grid = static_cast<uint32_t>((total + kCanaryInfoBlockSize - 1) / kCanaryInfoBlockSize);
   LaunchKernel(grid, kCanaryInfoBlockSize, device)(canary_info_kernel, p);

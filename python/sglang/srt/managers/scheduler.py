@@ -2550,6 +2550,8 @@ class Scheduler(
         runner = self.active_worker.last_shared_read_runner
         ev = runner.shared_read_done_event
         runner.shared_read_done_event = None
+        if runner.canary_manager is not None:
+            ev = None
         if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
             self.schedule_stream.wait_event(ev)
         else:

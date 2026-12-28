@@ -523,7 +523,8 @@ class TestViolationField:
             _fail_bits(cuda_log), consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH
         )
 
-    def test_violation_real_kv_hash_mismatch(self) -> None:
+    @pytest.mark.parametrize("prev", [-1, consts.UNBOUND_ROW])
+    def test_violation_real_kv_hash_mismatch(self, prev) -> None:
         """Mutate one byte of a RealKvSource tensor after writing the chain → REAL_KV_HASH bit on verify."""
         buf_pair = _buf_pair()
         sources_cuda = make_real_kv_sources(count=1, device=_DEVICE)
@@ -544,7 +545,7 @@ class TestViolationField:
         sources_cuda[0].tensor[1, 0] ^= 0xFF
         sources_ref[0].tensor.copy_(sources_cuda[0].tensor)
 
-        plan_pair = _plan_pair_single(slot_idx=1, position=0)
+        plan_pair = _plan_pair_single(slot_idx=1, position=0, prev_slot_idx=prev)
         cuda_log, _ = run_verify_diff(
             buf_pair=buf_pair,
             plan_pair=plan_pair,
@@ -552,9 +553,11 @@ class TestViolationField:
             real_kv_hash_mode=consts.RealKvHashMode.ALL,
         )
 
-        assert_only_bits_set(
-            _fail_bits(cuda_log), consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH
-        )
+        expected = [consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH]
+        if prev == consts.UNBOUND_ROW:
+            expected.insert(0, consts.FailReason.VERIFY_ROW_UNBOUND)
+        assert cuda_log.write_index.item() == len(expected)
+        assert [_fail_bits(cuda_log, i) for i in range(len(expected))] == expected
 
     @pytest.mark.parametrize("bit_to_trigger", ["POSITION", "PREV_HASH", "REAL_KV"])
     @pytest.mark.parametrize("injection_position", ["head", "mid", "last"])
