@@ -106,15 +106,20 @@ for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
     assert.ok(command.includes("--port 8001"));
     assert.ok(config.curl(sel).includes(":8001/v1/chat/completions"));
     assert.ok(config.curl(sel).includes('"model": "dsv41"'));
-    if (hw === "a5") {
-      assert.match(command, /--reasoning-parser deepseek-v41\b/);
-    }
     if (hw === "a3") {
       assert.ok(command.includes("--speculative-draft-model-path " + inputs.A3_1214_MODEL_PATH));
       assert.ok(command.includes("--speculative-draft-model-quantization modelslim"));
     }
   });
 }
+
+test("Ascend recipes select the V4.1 reasoning parser", () => {
+  const ascend = config.cells.filter(({ match }) => ["a3", "a5"].includes(match.hw));
+  assert.equal(ascend.length, 4);
+  for (const { match, flags } of ascend) {
+    assert.ok(flags.includes("--reasoning-parser deepseek-v41"), `${match.hw} ${match.variant}`);
+  }
+});
 
 test("A5 Playground Python mode uses the configured setup and launch hooks", () => {
   const command = renderCommandLines(cell, cell.flags, cell.env, selection, envValues, null, "python");
