@@ -181,10 +181,7 @@ class TestDisaggregationPPPrefillAborts(PDDisaggregationServerBase):
         return set(_TRANSFER_ABORT.findall(log))
 
     def test_aborts_mid_transfer_keep_servers_healthy_and_outputs_stable(self):
-        prefill_log = (
-            self._prefill_stdout_buf.getvalue() + self._prefill_stderr_buf.getvalue()
-        )
-        self.assertIn("PP transport: copy_engine", prefill_log)
+        self.assert_prefill_uses_copy_engine()
         before = self._reference_outputs()
 
         all_aborted, in_transfer = set(), set()

@@ -15,6 +15,7 @@ register_cuda_ci(est_time=420, stage="extra-b", runner_config="4-gpu-h100")
 
 
 class _PipelineParallelPrefill:
+    capture_per_side_logs = True
     prefill_parallel_args = ["--pp-size", "2"]
     # After the prefill server's two GPUs.
     decode_base_gpu_id = 2
@@ -55,6 +56,7 @@ class TestPrefillCompletePipelineParallelPrefill(
         """Decode registers only after prefill completes, so with
         SGLANG_ENABLE_PP_PD_LOCAL_RESULT on (the default) both requests keep the
         output ring, and decode generates the same tokens with or without logprobs."""
+        self.assert_prefill_uses_copy_engine()
         prompt = "Explain how a compiler works. " * 120
         response = requests.post(
             self.lb_url + "/generate",
