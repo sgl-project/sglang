@@ -81,6 +81,25 @@ if TYPE_CHECKING:
 _FUSED_QPATH_MAX_ROWS = 16 * 64
 
 
+class _PrelaunchedXProjections(NamedTuple):
+    """The x-only indexer ops forked from the layer input before fused_a."""
+
+    x: torch.Tensor
+    head_weights: torch.Tensor
+    head_gate_done: torch.cuda.Event
+    gate_score: torch.Tensor
+    key: torch.Tensor
+
+
+class _TopkPagedMetadata(NamedTuple):
+    """The q-independent inputs of the deep_gemm branch of _get_topk_paged."""
+
+    seqlens_32: torch.Tensor
+    decode_metadata: Tuple[Any, ...]
+    page_table_1: Optional[torch.Tensor]
+    topk_offsets: Optional[torch.Tensor]
+
+
 def _should_fuse_kpool_topk(metadata: BaseIndexerMetadata) -> bool:
     return envs.SGLANG_DSA_FUSE_TOPK.get() and not getattr(
         metadata, "force_unfused_topk", False
@@ -266,6 +285,20 @@ class IndexerKPool(MultiPlatformOp):
         )
         # Recorded on compress_gate_stream after a side-stream head gate.
         self._head_gate_done: Optional[torch.cuda.Event] = None
+        # Dependency-minimal stream schedule of the captured verify / draft-extend
+        # indexer (_forward_cuda_target_verify_scheduled).
+        self.head_gate_stream = None
+        self.topk_meta_stream = None
+        self.key_stream = None
+        if (
+            self.compress_gate_stream is not None
+            and envs.SGLANG_OPT_DSA_INDEXER_STREAM_SCHED.get()
+        ):
+            self.head_gate_stream = torch.cuda.Stream()
+            self.topk_meta_stream = torch.cuda.Stream()
+            if envs.SGLANG_OPT_DSA_INDEXER_PRELAUNCH.get():
+                self.key_stream = torch.cuda.Stream()
+        self._prelaunched: Optional[_PrelaunchedXProjections] = None
 
         if is_cuda():
             self.sm_count = deep_gemm.get_num_sms()
@@ -1182,6 +1215,93 @@ class IndexerKPool(MultiPlatformOp):
         num_heads = q_fp8.shape[1]
         return arch_major == 9 and num_heads not in (32, 64)
 
+    def _uses_deep_gemm_paged_logits(self, device: torch.device) -> bool:
+        # The predicate of _get_topk_paged's deep_gemm branch.
+        if self.paged_mqa_logits_backend.is_aiter() or not is_cuda():
+            return False
+        arch_major, _ = torch.cuda.get_device_capability(device)
+        return not (arch_major == 9 and self.n_heads not in (32, 64))
+
+    def _build_topk_paged_metadata(
+        self,
+        forward_batch: ForwardBatch,
+        metadata: BaseIndexerMetadata,
+    ) -> _TopkPagedMetadata:
+        """The q-independent calls of _get_topk_paged (deep_gemm branch), in its
+        order, so they can be issued on a side stream ahead of the q chain."""
+        pool = get_token_to_kv_pool()
+        assert pool.index_page_size == 64, "only support page size 64"
+        block_tables = metadata.get_page_table_64()
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            seqlens_32 = metadata.get_seqlens_expanded()
+        else:
+            seqlens_32 = metadata.get_seqlens_int32()
+        decode_metadata = self._get_kpool_decode_metadata(
+            metadata=metadata,
+            block_tables=block_tables,
+            seqlens_32=seqlens_32,
+            blocksize=64,
+            build_schedule_metadata=True,
+        )
+        page_table_1, topk_offsets, _ = self._kpool_fused_topk_mapping(metadata)
+        return _TopkPagedMetadata(
+            seqlens_32=seqlens_32,
+            decode_metadata=decode_metadata,
+            page_table_1=page_table_1,
+            topk_offsets=topk_offsets,
+        )
+
+    def _get_topk_paged_with_metadata(
+        self,
+        layer_id: int,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        topk_meta: _TopkPagedMetadata,
+    ) -> torch.Tensor:
+        """_get_topk_paged's deep_gemm branch on prebuilt metadata."""
+        pool = get_token_to_kv_pool()
+        kv_cache_fp8 = self._get_index_k_read_buffer(pool, layer_id)
+        seqlens_32 = topk_meta.seqlens_32
+        assert len(q_fp8.shape) == 3
+        num_q_padded = q_fp8.shape[0]
+        n_real = seqlens_32.shape[0]
+        if n_real < num_q_padded:
+            q_fp8 = q_fp8[:n_real]
+            weights = weights[:n_real]
+        assert len(kv_cache_fp8.shape) == 2
+        kv_cache_fp8 = kv_cache_fp8.view(kv_cache_fp8.shape[0], 64, 1, 132)
+        assert len(weights.shape) == 3
+        weights = weights.squeeze(2)
+        (
+            pool_seqlens,
+            pool_context_lens,
+            pool_block_tables,
+            pool_schedule_metadata,
+            topk_v2_plan,
+        ) = topk_meta.decode_metadata
+        logits = deep_gemm.fp8_paged_mqa_logits(
+            q_fp8.unsqueeze(1),
+            kv_cache_fp8,
+            weights,
+            pool_context_lens,
+            pool_block_tables,
+            pool_schedule_metadata,
+            pool_block_tables.shape[1] * 64,
+            clean_logits=False,
+        )
+        return self._topk_from_kpool_logits(
+            logits=logits,
+            pool_lens=pool_seqlens,
+            topk_v2_plan=topk_v2_plan,
+            seq_lens=seqlens_32,
+            page_table=topk_meta.page_table_1,
+            topk_offsets=topk_meta.topk_offsets,
+            out_rows=num_q_padded if num_q_padded != n_real else None,
+        )
+
     def _get_topk_paged(
         self,
         forward_batch: ForwardBatch,
@@ -1908,6 +2028,22 @@ class IndexerKPool(MultiPlatformOp):
         num_draft_tokens = plan.num_draft_tokens
 
         fused_x_proj = self._use_fused_x_proj()
+        if (
+            self.head_gate_stream is not None
+            and enable_dual_stream
+            and return_indices
+            and not fused_x_proj
+            and self._can_fuse_qpath(q_lora)
+            and self._uses_deep_gemm_paged_logits(x.device)
+        ):
+            return self._forward_cuda_target_verify_scheduled(
+                x=x,
+                q_lora=q_lora,
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                metadata=metadata,
+                plan=plan,
+            )
         # On one stream, the k-pool write launch also applies the key LayerNorm and
         # rotates and quantizes the query.
         fuse_write_quant = (
@@ -2024,6 +2160,161 @@ class IndexerKPool(MultiPlatformOp):
         if not return_indices:
             return None
         return self._get_topk_paged(forward_batch, layer_id, q_fp8, weights, metadata)
+
+    def prelaunch_x_projections(self, x: torch.Tensor) -> None:
+        """Fork the x-only indexer ops (head gate, compress gate, wk -> k_norm)
+        from the layer input before fused_a. The next scheduled verify /
+        draft-extend indexer call on the same x consumes them;
+        join_prelaunched_x_projections() joins them otherwise."""
+        from sglang.kernels.ops.attention.dsa.head_gate import (
+            INDEXER_HEAD_GATE_PROJ_MAX_M,
+        )
+
+        if self.key_stream is None:
+            return
+        if x.dim() != 2 or x.shape[0] > INDEXER_HEAD_GATE_PROJ_MAX_M:
+            return
+        cur = torch.cuda.current_stream()
+        self.head_gate_stream.wait_stream(cur)
+        self.compress_gate_stream.wait_stream(cur)
+        self.key_stream.wait_stream(cur)
+        with torch.cuda.stream(self.head_gate_stream):
+            head_weights = self._project_and_scale_head_gates(x)
+            head_gate_done = torch.cuda.Event()
+            head_gate_done.record(self.head_gate_stream)
+        with torch.cuda.stream(self.compress_gate_stream):
+            gate_score = F.linear(x, self.index_kpool_compress_gate)
+        with torch.cuda.stream(self.key_stream):
+            key, _ = self.wk(x)
+            key = self.k_norm(key)
+        self._prelaunched = _PrelaunchedXProjections(
+            x=x,
+            head_weights=head_weights,
+            head_gate_done=head_gate_done,
+            gate_score=gate_score,
+            key=key,
+        )
+
+    def join_prelaunched_x_projections(self) -> None:
+        if self._prelaunched is None:
+            return
+        self._join_prelaunch_streams(torch.cuda.current_stream())
+        self._prelaunched = None
+
+    def _join_prelaunch_streams(self, stream: torch.cuda.Stream) -> None:
+        stream.wait_stream(self.head_gate_stream)
+        stream.wait_stream(self.compress_gate_stream)
+        stream.wait_stream(self.key_stream)
+
+    def _forward_cuda_target_verify_scheduled(
+        self,
+        *,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        metadata: BaseIndexerMetadata,
+        plan,
+    ) -> torch.Tensor:
+        """The dual-stream, fused-q-path, no-RoPE verify / draft-extend indexer of
+        _forward_cuda_target_verify with only its data edges:
+
+          main:  wq_b -> [head gate] -> fused q path -> [k-pool write, meta] -> logits -> top-k
+          head:  head gate
+          meta:  paged-MQA / top-k metadata
+          gate:  compress-gate GEMM
+          key:   wk -> k_norm -> [compress gate] -> k-pool tail write + compress
+
+        The key chain runs on alt_stream, or on key_stream when prelaunched.
+        Same kernels on the same inputs as the default path: bit-exact."""
+        from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+            kpool_write_tail_and_maybe_compress,
+        )
+
+        cur = torch.cuda.current_stream()
+        head_s, gate_s, alt_s = (
+            self.head_gate_stream,
+            self.compress_gate_stream,
+            self.alt_stream,
+        )
+        prelaunched, self._prelaunched = self._prelaunched, None
+        if prelaunched is not None and prelaunched.x is not x:
+            self._join_prelaunch_streams(cur)
+            prelaunched = None
+        if prelaunched is None:
+            head_s.wait_stream(cur)
+            gate_s.wait_stream(cur)
+            alt_s.wait_stream(cur)
+            key_s = alt_s
+        else:
+            key_s = self.key_stream
+        self.topk_meta_stream.wait_stream(cur)
+
+        # wq_b heads the q chain: captured first, it keeps the main lane in the graph.
+        with deep_gemm_wrapper.configure_deep_gemm_num_sms(self.half_device_sm_count):
+            query, _ = self.wq_b(q_lora)
+            query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
+
+        if prelaunched is not None:
+            # alt_stream, free of the key chain, carries the absorb chain the
+            # caller captures after the indexer: hold it behind wq_b so q_b does
+            # not share wq_b's SMs.
+            wq_b_done = torch.cuda.Event()
+            wq_b_done.record(cur)
+            alt_s.wait_event(wq_b_done)
+            head_weights = prelaunched.head_weights
+            head_gate_done = prelaunched.head_gate_done
+            gate_score = prelaunched.gate_score
+        else:
+            with torch.cuda.stream(head_s):
+                head_weights = self._project_and_scale_head_gates(x)
+                head_gate_done = torch.cuda.Event()
+                head_gate_done.record(head_s)
+            with torch.cuda.stream(gate_s):
+                gate_score = F.linear(x, self.index_kpool_compress_gate)
+
+        pool = get_token_to_kv_pool()
+        tail_k_buf, tail_score_buf = pool.get_compress_tail_buffers(layer_id)
+        buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
+        num_draft_tokens = plan.num_draft_tokens
+        with torch.cuda.stream(key_s):
+            if prelaunched is not None:
+                key = prelaunched.key
+            else:
+                key, _ = self.wk(x)
+                key = self.k_norm(key)
+            key_s.wait_stream(gate_s)
+            # Only rows covered by the write plan belong to verify sequences.
+            num_write_tokens = plan.req.shape[0] * num_draft_tokens
+            kpool_write_tail_and_maybe_compress(
+                pool=pool,
+                buf=buf,
+                key=key[:num_write_tokens],
+                score=gate_score[:num_write_tokens],
+                tail_k=tail_k_buf,
+                tail_score=tail_score_buf,
+                ape=self.index_kpool_compress_ape,
+                req_pool_indices=plan.req,
+                write_start=plan.write_start,
+                tail_logical_start=plan.tail_logical_start,
+                write_loc=plan.write_loc,
+                out_cache_loc=forward_batch.out_cache_loc[:num_write_tokens],
+                num_draft_tokens=num_draft_tokens,
+                round_scale=self.scale_fmt is not None,
+                effective_n_per_batch=plan.effective_n_per_batch,
+            )
+
+        # Captured last, so it does not take the main lane from the q chain.
+        with torch.cuda.stream(self.topk_meta_stream):
+            topk_meta = self._build_topk_paged_metadata(forward_batch, metadata)
+
+        cur.wait_event(head_gate_done)
+        q_fp8, weights = self._fused_qpath(query, head_weights)
+        cur.wait_stream(key_s)
+        cur.wait_stream(head_s)
+        cur.wait_stream(gate_s)
+        cur.wait_stream(self.topk_meta_stream)
+        return self._get_topk_paged_with_metadata(layer_id, q_fp8, weights, topk_meta)
 
     def _can_fuse_qpath(self, q_lora: torch.Tensor) -> bool:
         return (

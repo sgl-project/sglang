@@ -21,6 +21,7 @@ from .norm_rope import (
 )
 from .topk import (
     plan_topk_v2,
+    topk_transform_kpool_lens_v2,
     topk_transform_kpool_ragged_v2,
     topk_transform_kpool_v2,
     topk_transform_paged_aot,
@@ -45,6 +46,7 @@ __all__ = [
     "get_paged_mqa_logits_metadata",
     "topk_transform_paged_aot",
     "topk_transform_kpool_v2",
+    "topk_transform_kpool_lens_v2",
     "topk_transform_kpool_ragged_v2",
     "topk_transform_paged_v2",
     "topk_transform_ragged_v2",

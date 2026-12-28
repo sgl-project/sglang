@@ -19,6 +19,8 @@ _is_hip = is_hip()
 BLOCK_SIZE_K = 64
 INDEX_HEAD_DIM = 128
 KPOOL_SCORE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_KPOOL_WRITE_PER_POOL = envs.SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL.get()
+_TOPK_PADDED_PAGE_TABLE = envs.SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE.get()
 
 
 def _preshuffle_tile() -> int:
@@ -719,6 +721,34 @@ def _kpool_topk_v2(
     rows = logits.shape[0]
     group_lengths = group_lengths.to(torch.int32)
     out_cols = topk + (pool_size - 1 if seq_lens is not None else 0)
+    if (
+        _TOPK_PADDED_PAGE_TABLE
+        and seq_lens is not None
+        and (out_rows is None or out_rows == rows)
+    ):
+        from sglang.kernels.ops.attention.dsv4.topk import topk_transform_kpool_lens_v2
+
+        # The top-k also writes the trtllm no-RoPE sparse MLA's padded page
+        # table and its lengths (pad_trtllm_nope_sparse_page_table's output);
+        # the backend takes them from the returned view.
+        pad_cols = (out_cols + 3) // 4 * 4
+        padded = logits.new_empty((rows, pad_cols), dtype=torch.int32)
+        lens = logits.new_empty((rows,), dtype=torch.int32)
+        view = padded[:, :out_cols]
+        topk_transform_kpool_lens_v2(
+            scores=logits,
+            pool_lens=group_lengths,
+            out=view,
+            pool_size=pool_size,
+            metadata=topk_v2_plan,
+            lens=lens,
+            pad_cols=pad_cols,
+            token_seq_lens=seq_lens.to(torch.int32),
+            page_table=page_table,
+            out_offsets=topk_offsets,
+        )
+        view.sparse_mla_padded_page_table = (padded, lens)
+        return view
     full = _alloc_kpool_topk_out(
         logits=logits,
         rows=rows,
@@ -1866,6 +1896,7 @@ def _kpool_write_tail_and_maybe_compress_kernel(
     KEY_LN: tl.constexpr,
     QUANT_Q: tl.constexpr,
     Q_HEADS: tl.constexpr,
+    PER_POOL: tl.constexpr,
 ):
     b = tl.program_id(0)
     offs = tl.arange(0, BLOCK_D)
@@ -1896,28 +1927,39 @@ def _kpool_write_tail_and_maybe_compress_kernel(
 
     req = tl.load(req_pool_indices_ptr + b)
     write_start = tl.load(write_start_ptr + b)
-    if KEY_LN:
-        ln_w = tl.load(key_ln_w_ptr + offs, mask=dim_mask, other=0.0).to(tl.float32)
-        ln_b = tl.load(key_ln_b_ptr + offs, mask=dim_mask, other=0.0).to(tl.float32)
-
-    for i_n in tl.static_range(0, N):
-        row = b * N + i_n
+    # PER_POOL: program (b, 0) writes the tail, program (b, 1 + p) compresses
+    # closed pool p.
+    if PER_POOL:
+        j = tl.program_id(1)
+        first_pool = j - 1
+    else:
+        j = 0
+        first_pool = 0
+    if j == 0:
         if KEY_LN:
-            # The fp32 LayerNorm of `_layer_norm_fwd`, rounded to bf16 like its output.
-            kx = tl.load(
-                key_ptr + row * key_stride_0 + offs, mask=dim_mask, other=0.0
-            ).to(tl.float32)
-            mean = tl.sum(kx, axis=0) / HEAD_DIM
-            kc = tl.where(dim_mask, kx - mean, 0.0)
-            rstd = tl.rsqrt(tl.sum(kc * kc, axis=0) / HEAD_DIM + key_ln_eps)
-            k = (kc * rstd * ln_w + ln_b).to(tail_k_ptr.dtype.element_ty)
-        else:
-            k = tl.load(key_ptr + row * key_stride_0 + offs, mask=dim_mask)
-        s = tl.load(score_ptr + row * score_stride_0 + offs, mask=dim_mask)
-        phys = (write_start + i_n) % TAIL_SIZE
-        dst = req * tail_stride_0 + phys * tail_stride_1 + offs
-        tl.store(tail_k_ptr + dst, k, mask=dim_mask)
-        tl.store(tail_score_ptr + dst, s, mask=dim_mask)
+            ln_w = tl.load(key_ln_w_ptr + offs, mask=dim_mask, other=0.0).to(tl.float32)
+            ln_b = tl.load(key_ln_b_ptr + offs, mask=dim_mask, other=0.0).to(tl.float32)
+
+        for i_n in tl.static_range(0, N):
+            row = b * N + i_n
+            if KEY_LN:
+                # The fp32 LayerNorm of `_layer_norm_fwd`, rounded to bf16 like its output.
+                kx = tl.load(
+                    key_ptr + row * key_stride_0 + offs, mask=dim_mask, other=0.0
+                ).to(tl.float32)
+                mean = tl.sum(kx, axis=0) / HEAD_DIM
+                kc = tl.where(dim_mask, kx - mean, 0.0)
+                rstd = tl.rsqrt(tl.sum(kc * kc, axis=0) / HEAD_DIM + key_ln_eps)
+                k = (kc * rstd * ln_w + ln_b).to(tail_k_ptr.dtype.element_ty)
+            else:
+                k = tl.load(key_ptr + row * key_stride_0 + offs, mask=dim_mask)
+            s = tl.load(score_ptr + row * score_stride_0 + offs, mask=dim_mask)
+            phys = (write_start + i_n) % TAIL_SIZE
+            dst = req * tail_stride_0 + phys * tail_stride_1 + offs
+            tl.store(tail_k_ptr + dst, k, mask=dim_mask)
+            tl.store(tail_score_ptr + dst, s, mask=dim_mask)
+        if PER_POOL:
+            return
 
     if HAS_EFFECTIVE_N:
         gate_n = tl.load(effective_n_ptr + b).to(tl.int32)
@@ -1929,21 +1971,58 @@ def _kpool_write_tail_and_maybe_compress_kernel(
         return
 
     base0 = tl.load(tail_logical_start_ptr + b)
-    for p in tl.static_range(0, MAX_CLOSED_POOLS):
+    for i_p in tl.static_range(0, 1 if PER_POOL else MAX_CLOSED_POOLS):
+        p = first_pool + i_p
         if p < n_pool:
             base = base0 + p * POOL_SIZE
             m = tl.full((BLOCK_D,), -float("inf"), tl.float32)
             acc = tl.full((BLOCK_D,), 0.0, tl.float32)
             denom = tl.full((BLOCK_D,), 0.0, tl.float32)
             for slot in tl.static_range(0, POOL_SIZE):
-                phys = (base + slot) % TAIL_SIZE
+                logical = base + slot
+                phys = logical % TAIL_SIZE
                 off = req * tail_stride_0 + phys * tail_stride_1 + offs
-                score = tl.load(tail_score_ptr + off, mask=dim_mask, other=0.0).to(
-                    tl.float32
-                )
-                k_ld = tl.load(tail_k_ptr + off, mask=dim_mask, other=0.0).to(
-                    tl.float32
-                )
+                if PER_POOL:
+                    # A slot this launch writes is read from key / score cast
+                    # through the tail dtype, the value the serial store-then-load
+                    # returns. The launch does not overwrite older slots
+                    # (TAIL_SIZE >= POOL_SIZE + N).
+                    i_new = logical - write_start
+                    is_new = i_new >= 0
+                    row = b * N + tl.maximum(i_new, 0)
+                    sc_new = (
+                        tl.load(
+                            score_ptr + row * score_stride_0 + offs,
+                            mask=dim_mask & is_new,
+                            other=0.0,
+                        )
+                        .to(tail_score_ptr.dtype.element_ty)
+                        .to(tl.float32)
+                    )
+                    k_new = (
+                        tl.load(
+                            key_ptr + row * key_stride_0 + offs,
+                            mask=dim_mask & is_new,
+                            other=0.0,
+                        )
+                        .to(tail_k_ptr.dtype.element_ty)
+                        .to(tl.float32)
+                    )
+                    sc_old = tl.load(
+                        tail_score_ptr + off, mask=dim_mask & (i_new < 0), other=0.0
+                    ).to(tl.float32)
+                    k_old = tl.load(
+                        tail_k_ptr + off, mask=dim_mask & (i_new < 0), other=0.0
+                    ).to(tl.float32)
+                    score = tl.where(is_new, sc_new, sc_old)
+                    k_ld = tl.where(is_new, k_new, k_old)
+                else:
+                    score = tl.load(tail_score_ptr + off, mask=dim_mask, other=0.0).to(
+                        tl.float32
+                    )
+                    k_ld = tl.load(tail_k_ptr + off, mask=dim_mask, other=0.0).to(
+                        tl.float32
+                    )
                 score += tl.load(
                     ape_ptr + slot * ape_stride_0 + offs,
                     mask=dim_mask,
@@ -2067,7 +2146,16 @@ def kpool_write_tail_and_maybe_compress(
     else:
         q_heads = 1
         q_args = (key,) * 5 + (0,)
-    _kpool_write_tail_and_maybe_compress_kernel[(bs + q_rows * q_heads,)](
+    # One program per closed pool instead of one per request; it cannot
+    # recompute the key LayerNorm, and the query programs use the 1-D grid.
+    per_pool = (
+        _KPOOL_WRITE_PER_POOL
+        and key_norm is None
+        and q_out is None
+        and tail_k.shape[1] >= pool.index_kpool + num_draft_tokens
+    )
+    grid = (bs, 1 + max_closed_pools) if per_pool else (bs + q_rows * q_heads,)
+    _kpool_write_tail_and_maybe_compress_kernel[grid](
         key,
         score,
         tail_k,
@@ -2109,5 +2197,6 @@ def kpool_write_tail_and_maybe_compress(
         KEY_LN=key_norm is not None,
         QUANT_Q=q_out is not None,
         Q_HEADS=q_heads,
+        PER_POOL=per_pool,
     )
     return q_out

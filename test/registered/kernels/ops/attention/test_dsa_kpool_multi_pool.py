@@ -2,9 +2,11 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
+from sglang.srt.layers.attention.dsa import kpool_fp8_index
 from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
     INDEX_HEAD_DIM,
     kpool_assemble_softmax_rotate_write_cache,
@@ -208,6 +210,80 @@ class TestDsaKpoolMultiPool(CustomTestCase):
 
     def test_effective_n_only_compresses_accepted_pools(self):
         self._run_compress_case(effective_n=2, expected_closed_pools=1)
+
+    def test_per_pool_grid_matches_serial(self):
+        # SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL: one program per closed pool must
+        # write the same tail and cache bytes as one program per request.
+        pool = self._pool()
+        n = self.NUM_DRAFT_TOKENS
+        tail_size = self.POOL_SIZE + n
+        page_nbytes = self.INDEX_PAGE_SIZE * INDEX_HEAD_DIM + self.INDEX_PAGE_SIZE * 4
+        max_closed_pools = kpool_max_closed_pools(n, self.POOL_SIZE)
+        for bs, score_dtype, with_effective_n in (
+            (1, torch.bfloat16, False),
+            (3, torch.bfloat16, True),
+            (8, torch.float32, False),
+        ):
+            torch.manual_seed(bs)
+            buf = torch.randint(
+                0, 255, (16, page_nbytes), dtype=torch.uint8, device="cuda"
+            )
+            tail_k = torch.randn(
+                bs + 1, tail_size, INDEX_HEAD_DIM, device="cuda"
+            ).bfloat16()
+            tail_score = torch.randn_like(tail_k)
+            key = torch.randn(bs * n, INDEX_HEAD_DIM, device="cuda").bfloat16()
+            score = (torch.randn(bs * n, INDEX_HEAD_DIM, device="cuda") * 3).to(
+                score_dtype
+            )
+            write_start = torch.randint(
+                0, 4 * self.POOL_SIZE, (bs,), dtype=torch.int32, device="cuda"
+            )
+            write_loc = torch.randperm(16 * self.INDEX_PAGE_SIZE, device="cuda")[
+                : bs * max_closed_pools
+            ].view(bs, max_closed_pools)
+            effective_n = (
+                torch.randint(1, n + 1, (bs,), dtype=torch.int32, device="cuda")
+                if with_effective_n
+                else None
+            )
+            outs = []
+            for per_pool in (False, True):
+                b, tk, ts = buf.clone(), tail_k.clone(), tail_score.clone()
+                with mock.patch.object(
+                    kpool_fp8_index, "_KPOOL_WRITE_PER_POOL", per_pool
+                ):
+                    kpool_write_tail_and_maybe_compress(
+                        pool=pool,
+                        buf=b,
+                        key=key,
+                        score=score,
+                        tail_k=tk,
+                        tail_score=ts,
+                        ape=torch.randn(
+                            self.POOL_SIZE,
+                            INDEX_HEAD_DIM,
+                            device="cuda",
+                            generator=torch.Generator("cuda").manual_seed(0),
+                        ),
+                        req_pool_indices=torch.arange(
+                            1, bs + 1, dtype=torch.int64, device="cuda"
+                        ),
+                        write_start=write_start,
+                        tail_logical_start=write_start
+                        // self.POOL_SIZE
+                        * self.POOL_SIZE,
+                        write_loc=write_loc,
+                        out_cache_loc=torch.arange(
+                            1, bs * n + 1, dtype=torch.int64, device="cuda"
+                        ),
+                        num_draft_tokens=n,
+                        round_scale=True,
+                        effective_n_per_batch=effective_n,
+                    )
+                outs.append((b, tk, ts))
+            for serial, per_pool in zip(*outs):
+                self.assertTrue(torch.equal(serial, per_pool))
 
 
 if __name__ == "__main__":
