@@ -317,7 +317,7 @@ class TestMHAPageFirstStaging(CustomTestCase):
             hicache_size=1e-3, hicache_size_by_headroom="760:1"
         ):
             pool = _device_pool(is_mla=False)
-            kv_cache_builder.prepare_hicache_staging(tp_worker=_worker(pool))
+            tree_cache_builder.prepare_hicache_staging(tp_worker=_worker(pool))
             info = pool.get_device_pool_infos()[0].buffer_info
             full_round = mha.prepare_mha_write_back_staging(
                 info, layer_num=4, page_size=PAGE_SIZE
