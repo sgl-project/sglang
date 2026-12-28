@@ -5,7 +5,7 @@ layer's active state through reusable GPU buffers. SGLang still owns prefix
 matching, page and recurrent slot identities, and request scheduling.
 SCALA adds constraints on when freed pages are safe to reuse.
 
-Without `--enable-scala`, [`get_kv_cache_configurator_class`](../mem_cache/kv_cache_configurator.py)
+Without `--enable-scala`, [`get_kv_cache_configurator_class`](../mem_cache/kv_cache_configurator/configurator.py)
 selects native pools and [`maybe_init_scala_runtime`](../model_executor/model_runner.py)
 returns without installing hooks. Native admission and graph replay must not
 require a SCALA ledger, pinned SCALA buffers or JIT compilation of transfer ops.

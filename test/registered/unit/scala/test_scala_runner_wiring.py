@@ -34,10 +34,12 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig  # noqa: E402
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput  # noqa: E402
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
-from sglang.srt.mem_cache import kv_cache_configurator  # noqa: E402
 from sglang.srt.mem_cache.kv_cache_configurator import (  # noqa: E402
     KVCacheConfigResult,
     KVCacheConfigurator,
+)
+from sglang.srt.mem_cache.kv_cache_configurator import (  # noqa: E402
+    configurator as kv_cache_configurator,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch  # noqa: E402
 from sglang.srt.model_executor.forward_mode import (  # noqa: E402
@@ -68,7 +70,9 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.mem_cache.kv_cache_configurator import get_kv_cache_configurator_class
+from sglang.srt.mem_cache.kv_cache_configurator.configurator import (
+    get_kv_cache_configurator_class,
+)
 from sglang.srt.mem_cache.registry import get_radix_cache_factory
 
 get_kv_cache_configurator_class(SimpleNamespace(enable_scala=True))

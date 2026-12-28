@@ -15,7 +15,10 @@ from sglang.srt.mem_cache.allocator import (
     BaseTokenToKVPoolAllocator,
     PagedTokenToKVPoolAllocator,
 )
-from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+from sglang.srt.mem_cache.kv_cache_configurator import (
+    KVCacheConfigurator,
+    create_memory_pool_configurator,
+)
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
     HybridReqToTokenPool,
@@ -249,11 +252,6 @@ class ScalaKVCacheConfigurator(KVCacheConfigurator):
         )
 
     def config_from_budget(self, budget_bytes: int, *, cap_tokens=None):
-        # Local import avoids a pool_configurator import cycle.
-        from sglang.srt.model_executor.pool_configurator import (
-            create_memory_pool_configurator,
-        )
-
         config = super().config_from_budget(budget_bytes, cap_tokens=cap_tokens)
         requested = get_schedule().max_total_tokens
         if requested is None:

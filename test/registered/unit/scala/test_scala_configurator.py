@@ -23,14 +23,16 @@ from sglang.srt.mem_cache.allocator import (
     PagedTokenToKVPoolAllocator,
     TokenToKVPoolAllocator,
 )
-from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+from sglang.srt.mem_cache.kv_cache_configurator import (
+    KVCacheConfigurator,
+    MemoryPoolConfig,
+)
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     MHATokenToKVPool,
     MLATokenToKVPool,
     PageMajorMHATokenToKVPool,
 )
-from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.scala import build
 from sglang.srt.scala.dense_pool import ScalaDenseMHATokenToKVPool
 from sglang.srt.scala.hybrid_pool import (
@@ -141,8 +143,8 @@ class TestScalaAllocatorSelection(CustomTestCase):
         self._publish(page_size=64)
         with (
             patch(
-                "sglang.srt.mem_cache.kv_cache_configurator.current_platform."
-                "get_paged_allocator_cls",
+                "sglang.srt.mem_cache.kv_cache_configurator.configurator."
+                "current_platform.get_paged_allocator_cls",
                 return_value=PlatformPagedAllocator,
             ),
             self.assertRaisesRegex(ValueError, "SCALA requires the paged KV allocator"),
@@ -419,7 +421,9 @@ class TestScalaPoolBuilders(CustomTestCase):
     """
 
     def setUp(self):
-        from sglang.srt.mem_cache import kv_cache_configurator as native_configurator
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            configurator as native_configurator,
+        )
         from sglang.srt.scala import kv_cache_configurator as scala_configurator
 
         self.native = native_configurator
@@ -580,10 +584,17 @@ class TestScalaHostSizedPools(CustomTestCase):
         configurator = make_configurator(
             configurator_cls, hf_config=hf_config, use_mla_backend=hf_config is KIMI_K3
         )
-        with patch(
-            "sglang.srt.model_executor.pool_configurator."
-            "create_memory_pool_configurator",
-            return_value=_TokenCountPoolConfigurator(self.PROFILED),
+        sizing = _TokenCountPoolConfigurator(self.PROFILED)
+        with (
+            patch(
+                "sglang.srt.mem_cache.kv_cache_configurator.configurator."
+                "create_memory_pool_configurator",
+                return_value=sizing,
+            ),
+            patch(
+                "sglang.srt.scala.kv_cache_configurator.create_memory_pool_configurator",
+                return_value=sizing,
+            ),
         ):
             return configurator.config_from_budget(
                 1 << 30, cap_tokens=cap_tokens

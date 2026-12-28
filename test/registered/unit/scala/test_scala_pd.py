@@ -53,7 +53,7 @@ from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.mem_cache.allocation import alloc_paged_token_slots_decode
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.kv_cache_configurator import (
+from sglang.srt.mem_cache.kv_cache_configurator.configurator import (
     KVCacheConfigurator,
     get_kv_cache_configurator_class,
 )
