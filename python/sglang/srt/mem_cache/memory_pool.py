@@ -4790,7 +4790,6 @@ class HybridLinearKVPool(KVCache):
     """KV cache with separate pools for full and linear attention layers."""
 
     cpu_copy_carries_mamba = True
-    ling_csa_cache = None
 
     def __init__(
         self,
@@ -4830,6 +4829,7 @@ class HybridLinearKVPool(KVCache):
         host_to_device_ratio: Optional[int] = None,
         use_fp4_indexer: bool = False,
         use_combined_kv_buffer: bool = False,
+        request_tail_cache: Any = None,
     ):
         self.size = size
         self.dtype = dtype
@@ -4887,11 +4887,11 @@ class HybridLinearKVPool(KVCache):
                 if full_kv_pool_class is not None
                 else DSATokenToKVPool
             )
-            hisparse_kwargs = (
-                {}
-                if host_to_device_ratio is None
-                else {"host_to_device_ratio": host_to_device_ratio}
-            )
+            dsa_kwargs = {}
+            if host_to_device_ratio is not None:
+                dsa_kwargs["host_to_device_ratio"] = host_to_device_ratio
+            if request_tail_cache is not None:
+                dsa_kwargs["request_tail_cache"] = request_tail_cache
             self.full_kv_pool = DSAPoolClass(
                 size=size,
                 page_size=self.page_size,
@@ -4910,7 +4910,7 @@ class HybridLinearKVPool(KVCache):
                 skip_topk_layers=skip_topk_layers,
                 kv_scale_ue8m0=kv_scale_ue8m0,
                 fp8_cast_on_write=fp8_cast_on_write,
-                **hisparse_kwargs,
+                **dsa_kwargs,
                 use_fp4_indexer=use_fp4_indexer,
                 **post_capture_kwargs,
             )
@@ -5042,31 +5042,8 @@ class HybridLinearKVPool(KVCache):
         return self.full_kv_pool.get_contiguous_buf_infos()
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
-        # The MLA child numbers its full layers compactly. A whole KV page
-        # always ends on a block boundary, so radix hits need no pending rows.
-        cache = self.ling_csa_cache
-        if cache is None:
-            return ()
-        from sglang.srt.mem_cache.device_pool_info import (
-            DevicePoolInfo,
-            IndexKeyBufferInfo,
-            IndexKeyLayout,
-        )
-        from sglang.srt.mem_cache.hicache_storage import PoolName
-
-        return (
-            DevicePoolInfo(
-                pool_name=PoolName.INDEXER,
-                indices_from_pool=PoolName.KV,
-                layer_ids=self.full_kv_pool.model_layer_ids,
-                buffer_info=IndexKeyBufferInfo(
-                    page_size=self.page_size,
-                    compress_ratio=cache.compress_ratio,
-                    key_layout=IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES,
-                    buffers=tuple(cache.buffer.values()),
-                ),
-            ),
-        )
+        # Pools owned beside full_kv_pool, which describes the full KV itself.
+        return ()
 
     def get_kv_layer_ids(self):
         """Global layer ids aligned with the full-attention KV buffers."""
@@ -5286,34 +5263,12 @@ class HybridLinearKVPool(KVCache):
             if mamba_indices is not None
             else None
         )
-        if (cache := self.ling_csa_cache) is not None:
-            if req_pool_index is None:
-                raise ValueError("Ling CSA retraction requires a request slot")
-            pages = indices[:: self.page_size] // self.page_size
-            kv_cpu = (
-                kv_cpu,
-                [buf[pages].cpu() for buf in cache.buffer.values()],
-                [
-                    buf[req_pool_index].to("cpu", copy=True)
-                    for _, buf in cache.pending_rows()
-                ],
-            )
         return kv_cpu, mamba_cpu
 
     def load_cpu_copy(
         self, cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
         kv_cpu, mamba_cpu = cache_cpu
-        if (cache := self.ling_csa_cache) is not None:
-            if req_pool_index is None:
-                raise ValueError("Ling CSA retraction requires a request slot")
-            kv_cpu, index_cpu, tail_cpu = kv_cpu
-            pages = indices[:: self.page_size] // self.page_size
-            for buf, saved in zip(cache.buffer.values(), index_cpu, strict=True):
-                buf[pages] = saved.to(buf.device)
-            for (_, buf), saved in zip(cache.pending_rows(), tail_cpu, strict=True):
-                buf[req_pool_index].copy_(saved)
-            cache.bind_received_tail(req_pool_index)
         self.full_kv_pool.load_cpu_copy(kv_cpu, indices, req_pool_index=req_pool_index)
         if mamba_cpu is not None and mamba_indices is not None:
             self.mamba_pool.load_cpu_copy(
@@ -6594,7 +6549,12 @@ class DSATokenToKVPool(MLATokenToKVPool):
         use_fabric_backend: bool = False,
         indexpool_layer_ids: Optional[Tuple[int, ...]] = None,
         indexpool_mrope: bool = False,
+        request_tail_cache: Any = None,
     ):
+        if request_tail_cache is not None and indexpool_layer_ids is not None:
+            raise ValueError(
+                "request_tail_cache and indexpool_layer_ids are mutually exclusive"
+            )
         if use_fabric_backend:
             from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
                 validate_dsa_fabric_layout,
@@ -6707,8 +6667,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 f"MLU DSA requires page_size 1, 16, 32, 64 or 128, got {physical_page_size}"
             )
         else:
-            assert physical_page_size == 64, (
-                f"DSA requires 64-token physical pages, got page_size={self.page_size} "
+            # A 64-token MLA page holds 64 or 16 index keys for index_kpool 1 or 4.
+            assert physical_page_size in (16, 64), (
+                f"DSA requires 16 or 64 keys per page, got page_size={self.page_size} "
                 f"with index_kpool={index_kpool}"
             )
         self.index_key_cache = self._create_index_key_cache()
@@ -6721,7 +6682,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
             device=device,
             max_running_requests=max_running_requests,
         )
-        if indexpool_layer_ids:
+        if request_tail_cache is not None:
+            self._indexpool_ring = request_tail_cache
+        elif indexpool_layer_ids:
             self._indexpool_ring = IndexPoolRing(
                 self,
                 layer_ids=indexpool_layer_ids,
@@ -7010,7 +6973,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         return ring.mrope_xyz if ring is not None else None
 
     def get_request_row_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
-        if self._indexpool_ring is None:
+        if not isinstance(self._indexpool_ring, IndexPoolRing):
             return [], [], []
         return self._indexpool_ring.request_row_buf_infos()
 

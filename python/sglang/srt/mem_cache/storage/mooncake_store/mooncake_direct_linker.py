@@ -276,9 +276,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.storage.mla_suffix = storage_suffix
         self.storage.mha_suffix = storage_suffix
-        if getattr(kvcache, "ling_csa_cache", None) is not None:
-            # CSA shares MLA and index pages, but a KDA checkpoint needs every
-            # TP shard. The layout endpoint must describe the whole group.
+        if not rank_replicated and not kv_sharded and layout.suffixes is None:
+            # Describe all TP shards to routers while keeping I/O rank-local.
             self.storage.direct_tp_suffixes = tuple(
                 _storage_suffix(
                     rank_replicated=False,

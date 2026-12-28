@@ -978,15 +978,10 @@ def _build_mamba_device_pool_group(
             params.mtp_draft_mamba_pools,
         ),
     ]
-    csa = kvcache.ling_csa_cache
-    if type(full_kv_pool) is DSATokenToKVPool or csa is not None:
+    if type(full_kv_pool) is DSATokenToKVPool:
         # One indexer row per KV page; shared-topk layers keep zero-row
         # placeholders, so only the owning layers are transferred.
-        buffers = (
-            tuple(csa.buffer.values())
-            if csa is not None
-            else full_kv_pool.index_k_with_scale_buffer
-        )
+        buffers = full_kv_pool.index_k_with_scale_buffer
         active = {
             layer: i
             for i, layer in enumerate(

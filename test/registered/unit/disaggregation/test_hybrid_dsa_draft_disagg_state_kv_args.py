@@ -11,7 +11,7 @@ from sglang.srt.disaggregation.utils import setup_state_kv_args
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -47,6 +47,9 @@ def _dsa_pool(tag, layers):
 def _hybrid_pool(full_kv_pool, use_dsa=True):
     pool = object.__new__(HybridLinearKVPool)
     pool.use_dsa = use_dsa
+    pool.use_mla = True
+    layers = range(full_kv_pool.layer_num)
+    pool.full_attention_layer_id_mapping = {4 * i + 3: i for i in layers}
     pool.full_kv_pool = full_kv_pool
     pool.layer_router = SimpleNamespace(
         sub_pool=lambda kind: None, wrapped_view=lambda: full_kv_pool
@@ -91,12 +94,39 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         )
         self.assertEqual(kv_args.state_data_ptrs[1], self.target_dsa.index + ["dI0"])
         self.assertEqual(kv_args.state_item_lens[1], [256] * 12)
+        self.assertEqual(kv_args.state_layer_ids[1], [*range(3, 44, 4), NUM_LAYERS])
         self.assertEqual(
             kv_args.state_data_ptrs[2], self.target_dsa.tails + ["dTK0", "dTS0"]
         )
         self.assertEqual(kv_args.state_item_lens[2], [64] * 24)
         # Set for every pool: a PP stage's MHA sender reads it to place V.
         self.assertEqual(kv_args.hidden_kv_layers, NUM_LAYERS)
+
+    def test_subpage_index_and_pending_request_row(self):
+        self.enterContext(published_topology(device="cpu"))
+        row = torch.zeros(4, dtype=torch.int32)
+        entry = ([row.data_ptr()], [row.nbytes], [row.element_size()], [3])
+        tail = SimpleNamespace(nbytes=16, qsa_pending_state_entries=lambda: entry)
+        pool = DSATokenToKVPool(
+            size=128,
+            page_size=64,
+            kv_lora_rank=16,
+            dtype=torch.bfloat16,
+            qk_rope_head_dim=16,
+            layer_num=1,
+            device="cpu",
+            index_head_dim=128,
+            enable_memory_saver=False,
+            kv_cache_dim=32,
+            index_kpool=4,
+            request_tail_cache=tail,
+        )
+        self.target = _hybrid_pool(pool)
+        args = self._run(None)
+        self.assertEqual(args.state_types[1:], [StateType.DSA, StateType.QSA_PENDING])
+        self.assertEqual(args.state_item_lens[1:], [[16 * 132], [4]])
+        self.assertEqual(args.state_layer_ids[1:], [[3], [3]])
+        self.assertEqual(args.state_data_ptrs[2], [row.data_ptr()])
 
     def test_corrector_window_then_draft_ring_follow_the_storage(self):
         allocator = SimpleNamespace(

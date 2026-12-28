@@ -1287,10 +1287,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             },
         }
         # A rank-sharded layout needs every physical key, not just the local rank.
-        if not self.is_mla_backend and not self.direct_tp_suffixes:
+        if not self.is_mla_backend and (
+            not self.direct_tp_suffixes
+            or any(pool.dcp_sharded for pool in self.registered_pools.values())
+        ):
             layout.update(
                 enabled=False,
-                reason="External L3 lookup requires rank-replicated/MLA pools",
+                reason="External L3 lookup requires a complete set of rank suffixes",
             )
             return layout
 

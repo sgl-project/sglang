@@ -1241,6 +1241,10 @@ def _static_state_entries(
                     )
                 else:
                     dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                    dsa_layer_ids = token_to_kv_pool.get_kv_layer_ids()
+                    if dsa_pool.layer_shard_enabled:
+                        start = dsa_pool.layer_shard_start - dsa_pool.start_layer
+                        dsa_layer_ids = dsa_layer_ids[start : start + len(dsa_ptrs)]
                     tail_ptrs, tail_lens, tail_item_lens = (
                         dsa_pool.get_compress_tail_buf_infos()
                     )
@@ -1264,24 +1268,24 @@ def _static_state_entries(
                         tail_item_lens = list(tail_item_lens) + list(
                             draft_tail_item_lens
                         )
-                    add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
+                        # Draft index rows follow target rows in the same wire entry.
+                        if total_kv_layers is None:
+                            dsa_layer_ids = []
+                        else:
+                            dsa_layer_ids.extend(
+                                range(
+                                    total_kv_layers, total_kv_layers + len(draft_ptrs)
+                                )
+                            )
+                    add(
+                        StateType.DSA,
+                        dsa_ptrs,
+                        dsa_lens,
+                        dsa_item_lens,
+                        layer_ids=dsa_layer_ids,
+                    )
                     if tail_ptrs:
                         add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
-            if (csa := getattr(token_to_kv_pool, "ling_csa_cache", None)) is not None:
-                # DSA sends only pages past decode's cached prefix. QSA_PENDING
-                # pairs independently allocated request rows, even on a full hit.
-                for kind, rows in (
-                    (StateType.DSA, csa.buffer.items()),
-                    (StateType.QSA_PENDING, csa.pending_rows()),
-                ):
-                    layers, buffers = zip(*rows)
-                    add(
-                        kind,
-                        [buf.data_ptr() for buf in buffers],
-                        [buf.nbytes for buf in buffers],
-                        [buf[0].nbytes for buf in buffers],
-                        layer_ids=layers,
-                    )
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
                 qsa_ptrs, qsa_lens, qsa_item_lens = (
                     token_to_kv_pool.get_qsa_pending_state_buf_infos()
@@ -1379,6 +1383,15 @@ def _static_state_entries(
                     req_row_lens,
                     req_row_item_lens,
                 )
+
+    if isinstance(owner_view, DSATokenToKVPool):
+        pending_fn = getattr(
+            owner_view._indexpool_ring, "qsa_pending_state_entries", None
+        )
+        if pending_fn is not None:
+            ptrs, lens, item_lens, layer_ids = pending_fn()
+            if ptrs:
+                add(StateType.QSA_PENDING, ptrs, lens, item_lens, layer_ids=layer_ids)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         # Register unconditionally: under layer split a rank may own no
