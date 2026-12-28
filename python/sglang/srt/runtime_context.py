@@ -770,6 +770,8 @@ class ForwardFlags:
         "attn_inputs": None,
         # Set while PrefillCudaGraphRunner.execute replays a prefill graph.
         "prefill_graph_replay": False,
+        # Only set while capturing the paired DSpark target on Ascend.
+        "npu_dspark_graph_pair": None,
         # Sticky across forwards: every ForwardBatch construction writes it;
         # graph runners force False around capture.
         "is_extend_in_batch": False,
@@ -2023,6 +2025,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
 _PLATFORM_VALUES: Dict[str, str] = {
     "device_sm": "get_device_sm",
     "device_capability": "get_device_capability",
+    "xpu_arch": "get_xpu_arch",
 }
 
 
