@@ -77,6 +77,9 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardStateSlots,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_spec,
@@ -253,9 +256,13 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        """Eager path: nothing downstream is captured, so kernels may allocate."""
+        """Eager path. A breakable prefill graph captures the conv kernels between
+        its breaks and runs this before every replay, so there it refills the
+        graph-static buffers those kernels read; elsewhere kernels may allocate."""
         self._prepare_slot_indices(forward_batch)
-        self._refresh_sconv_metadata(forward_batch, on_graph_path=False)
+        self._refresh_sconv_metadata(
+            forward_batch, on_graph_path=is_in_breakable_cuda_graph()
+        )
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
