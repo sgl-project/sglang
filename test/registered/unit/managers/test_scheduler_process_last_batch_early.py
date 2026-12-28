@@ -24,9 +24,13 @@ def _batch(
         is_extend_in_batch=forward_mode.is_extend(),
         after_idle_gap=after_idle_gap,
         chunked_req=chunked_req,
+        dllm_config=None,
+        spec_algorithm=None,
+        has_grammar=False,
         reqs=reqs,
         is_empty=lambda: not reqs,
         grammar_needs_sync=lambda: False,
+        custom_logit_processor_needs_sync=lambda mixed_chunk=False: False,
     )
 
 
@@ -36,13 +40,14 @@ def _scheduler(
     disaggregation_mode=DisaggregationMode.NULL,
     is_generation=True,
 ):
-    scheduler = Scheduler.__new__(Scheduler)
-    scheduler.is_generation = is_generation
-    scheduler.require_mlp_sync = require_mlp_sync
-    scheduler.disaggregation_mode = disaggregation_mode
-    scheduler.running_batch = _batch(
-        forward_mode=ForwardMode.DECODE, num_reqs=num_decoding
+    scheduler = SimpleNamespace(
+        is_generation=is_generation,
+        require_mlp_sync=require_mlp_sync,
+        disaggregation_mode=disaggregation_mode,
+        is_mixed_chunk=False,
+        running_batch=_batch(forward_mode=ForwardMode.DECODE, num_reqs=num_decoding),
     )
+    scheduler._is_idle_prefill = lambda lb: Scheduler._is_idle_prefill(scheduler, lb)
     return scheduler
 
 
@@ -54,6 +59,10 @@ class TestIdlePrefillOnRocm(CustomTestCase):
     def _early(self, scheduler, last_batch, is_hip=True, switch=True):
         with (
             patch("sglang.srt.managers.scheduler._is_hip", is_hip),
+            patch(
+                "sglang.srt.managers.scheduler.decode_tracking_needs_sync",
+                return_value=False,
+            ),
             envs.SGLANG_ENABLE_ROCM_EARLY_PREFILL_RESULT_WHEN_IDLE.override(switch),
             envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.override(False),
         ):
