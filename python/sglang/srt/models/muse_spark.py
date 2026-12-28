@@ -79,6 +79,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.muse_spark import muse_spark_sp_experts
 from sglang.srt.layers.muse_spark.fused import glue
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import (
@@ -682,6 +683,7 @@ class MuseSpark1xAttention(nn.Module):
             output = output[rows]
             if o_gate is not None:
                 o_gate = o_gate[rows]
+            return self.o_norm_gate(output, o_gate, gate_ready=False)
         return self.o_norm_gate(output, o_gate)
 
     def qk_norm_store(
@@ -706,10 +708,14 @@ class MuseSpark1xAttention(nn.Module):
         )
         if fuse_rope:
             q, k = self._fused_qk_norm(
-                qkv, positions, self.rotary_emb.cos_sin_cache, kv_store=kv_store
+                qkv,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                kv_store=kv_store,
+                indices_ready=True,
             )
         elif self._fused_qk_norm is not None:
-            q, k = self._fused_qk_norm(qkv, kv_store=kv_store)
+            q, k = self._fused_qk_norm(qkv, kv_store=kv_store, indices_ready=True)
         if self.rotary_emb is not None and not fuse_rope:
             q, k = self.rotary_emb(positions, q, k)
         return q, k, v, o_gate, kv_store is not None
@@ -727,10 +733,14 @@ class MuseSpark1xAttention(nn.Module):
         return self.attn(q, k, v, forward_batch, save_kv_cache=not kv_stored)
 
     def o_norm_gate(
-        self, output: torch.Tensor, o_gate: Optional[torch.Tensor]
+        self,
+        output: torch.Tensor,
+        o_gate: Optional[torch.Tensor],
+        *,
+        gate_ready: bool = True,
     ) -> torch.Tensor:
         """Plugin hook point; keep the signature stable."""
-        return self._fused_o_norm_gate(output, o_gate)
+        return self._fused_o_norm_gate(output, o_gate, gate_ready=gate_ready)
 
     def output_projection(self, attn_output: torch.Tensor) -> torch.Tensor:
         """Plugin hook point; keep the signature stable."""
@@ -794,11 +804,15 @@ class MuseSpark1xMoE(nn.Module):
                         "GPU; use EP equal to TP"
                     )
                 # TRT-LLM MoE kernels need a 128-aligned intermediate shard.
-                if config.moe_intermediate_size % (128 * parallel.moe_tp_size):
+                # NVFP4 Marlin weight prep pads the shard, which still has to
+                # split evenly into whole 16-value block-scale groups.
+                nvfp4_marlin = nvfp4_checkpoint and get_moe_runner_backend().is_marlin()
+                alignment = (16 if nvfp4_marlin else 128) * parallel.moe_tp_size
+                if config.moe_intermediate_size % alignment:
                     raise ValueError(
                         f"Muse expert TP{parallel.moe_tp_size} needs "
                         f"moe_intermediate_size ({config.moe_intermediate_size}) "
-                        f"divisible by {128 * parallel.moe_tp_size}"
+                        f"divisible by {alignment}"
                     )
         if config.num_local_experts % parallel.moe_ep_size:
             raise ValueError("num_experts must be divisible by expert parallel size")
@@ -1545,6 +1559,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             attn_output,
             branch_dtype=self.operator_dtype,
             router_dtype=router_dtype,
+            stream_ready=rows is None,
         )
         if self.is_moe_layer:
             ffn_output = self.mlp(ffn_input, router_input, forward_batch)
@@ -1576,10 +1591,11 @@ class MuseSpark1xDecoderLayer(nn.Module):
                     stream,
                     **self._fused_ffn_boundary.jit_kernel_kwargs(),
                     output=staged,
+                    stream_ready=True,
                 )
                 return stream, next_attn_input
         next_attn_input, stream, _ = self._fused_ffn_boundary(
-            stream, ffn_output, branch_dtype=self.operator_dtype
+            stream, ffn_output, branch_dtype=self.operator_dtype, stream_ready=True
         )
         return stream, next_attn_input
 

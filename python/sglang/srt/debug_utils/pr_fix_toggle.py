@@ -35,6 +35,13 @@ patches:
       - match: |
           topk_p = torch.ones_like(topk_index, dtype=torch.float32)
           forward_batch.positions.add_(1)
+          if draft_tokens_topk1 is not None:
+        replacement: |
+          topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+          if draft_tokens_topk1 is not None:
+      - match: |
+          topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+          forward_batch.positions.add_(1)
         replacement: |
           topk_p = torch.ones_like(topk_index, dtype=torch.float32)
       - match: |

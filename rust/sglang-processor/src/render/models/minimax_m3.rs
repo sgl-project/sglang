@@ -10,14 +10,15 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
 use super::template_context::{
-    DEFAULT_FALSE_KWARGS, RESERVED_KWARGS, prepare_model_jinja_args_with_normalizer,
-    prints_unlike_python, render_model_jinja, template_tools,
+    DEFAULT_FALSE_KWARGS, RESERVED_KWARGS, decline_unrepresentable_numbers,
+    has_unrepresentable_raw_numbers, prepare_model_jinja_args_with_normalizer, render_model_jinja,
+    template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
-use crate::py::{py_truthy, python_float, python_json_compact};
+use crate::py::{py_truthy, python_json_compact};
+use crate::reasoning::normalized_request_effort;
 use crate::render::RenderError;
 use crate::render::media::MediaRef;
-use crate::render::reasoning::requested_effort;
 
 /// `serving_chat._M3_THINKING_TYPES`.
 const THINKING_TYPES: &[&str] = &["adaptive", "enabled", "disabled"];
@@ -32,17 +33,10 @@ pub(crate) fn is_minimax_m3(template: &str) -> bool {
     template.contains("<mm:think>") || template.contains("]<]minimax[>[")
 }
 
-/// The checkpoint template prints tool-call argument scalars through its `to_xml`
-/// macro; a custom template may print them otherwise, `tojson` among them.
-pub(crate) fn prints_arguments_as_xml(template: &str) -> bool {
-    template.contains("macro to_xml(val, ns)") && template.contains("to_xml(v, ns_token)")
-}
-
 /// Render an SGLang chat request body. Returns the prompt and the
 /// `continue_final_message` prefix, which SGLang tokenizes separately.
 pub(crate) fn render(
     formatter: &PromptFormatter,
-    xml_arguments: bool,
     content_parts: Option<bool>,
     message_context: &str,
     mut request: Value,
@@ -54,7 +48,10 @@ pub(crate) fn render(
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
-    let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let mut messages: Vec<Value> = messages
+        .iter()
+        .map(engine_message)
+        .collect::<Result<_, _>>()?;
     validate(&request, &messages).map_err(RenderError::Failed)?;
     let args = prepare_model_jinja_args_with_normalizer(
         &request,
@@ -77,16 +74,10 @@ pub(crate) fn render(
             Ok(())
         },
     )?;
-    let tools = template_tools(&request, true)?;
+    let tools = template_tools(&request)?;
+    let has_unrepresentable_number = has_unrepresentable_raw_numbers(&messages, tools.as_deref());
     for message in &mut messages {
         parse_tool_arguments(message)?;
-    }
-    // Other templates get numbers, and the check below declines the floats
-    // minijinja prints unlike Python.
-    if xml_arguments {
-        for arguments in messages.iter_mut().flat_map(tool_arguments) {
-            python_floats(arguments)?;
-        }
     }
     // The template renders tool results by position, not by `tool_call_id`.
     let mut messages = canonical_tool_order(messages)
@@ -111,21 +102,15 @@ pub(crate) fn render(
         message["content"].as_array().is_some_and(|parts| {
             !parts.is_empty()
                 && parts.iter().all(|part| {
-                    part["type"] != "image" && part["text"].as_str().is_none_or(str::is_empty)
+                    part["type"] != "image"
+                        && part["type"] != "tool_reference"
+                        && part["text"].as_str().is_none_or(str::is_empty)
                 })
         })
     }) {
         return Err(RenderError::Declined("content parts with no text".into()));
     }
-    if messages
-        .iter()
-        .chain(tools.iter().flatten())
-        .any(prints_unlike_python)
-    {
-        return Err(RenderError::Declined(
-            "numbers serde_json prints unlike Python".into(),
-        ));
-    }
+    decline_unrepresentable_numbers(has_unrepresentable_number, &messages)?;
     if media.is_some()
         && (messages.iter().any(spells_image_placeholder)
             || tools.iter().flatten().any(spells_image_placeholder)
@@ -163,10 +148,13 @@ fn validate(request: &Value, messages: &[Value]) -> Result<(), String> {
     }
     // The request's own effort (`reasoning_effort`, or the kwargs one when that is
     // unset) must be in the enum; a server default outside it is dropped instead.
-    let effort = requested_effort(request)
-        .or_else(|| request["chat_template_kwargs"].get("reasoning_effort"))
-        .filter(|effort| !effort.is_null());
-    if let Some(effort) = effort.filter(|effort| {
+    let effort = normalized_request_effort(request)?.or_else(|| {
+        request["chat_template_kwargs"]
+            .get("reasoning_effort")
+            .filter(|effort| !effort.is_null())
+            .cloned()
+    });
+    if let Some(effort) = effort.as_ref().filter(|effort| {
         !effort
             .as_str()
             .is_some_and(|effort| REASONING_EFFORTS.contains(&effort))
@@ -263,37 +251,6 @@ fn normalize(kwargs: &mut HashMap<String, Value>, effort: &mut Option<Value>, th
     *effort = current.filter(|e| e.as_str().is_some_and(|e| REASONING_EFFORTS.contains(&e)));
 }
 
-/// Each assistant tool call's parsed `function.arguments` when present.
-fn tool_arguments(message: &mut Value) -> impl Iterator<Item = &mut Value> {
-    let is_assistant = message["role"] == "assistant";
-    message
-        .get_mut("tool_calls")
-        .filter(|_| is_assistant)
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
-}
-
-/// The template prints argument scalars with `{{ val }}`, so floats (orjson reads
-/// integers beyond 64 bits as floats too) reach it as Python's `repr` of them.
-/// serde_json reads JSON `-0` as `-0.0` where orjson reads the integer `0`.
-fn python_floats(value: &mut Value) -> Result<(), RenderError> {
-    match value {
-        Value::Number(number) if number.is_f64() => {
-            let float = number.as_f64().unwrap_or_default();
-            if float == 0.0 && float.is_sign_negative() {
-                return Err(RenderError::Declined("-0".into()));
-            }
-            *value = python_float(float).into();
-        }
-        Value::Array(items) => items.iter_mut().try_for_each(python_floats)?,
-        Value::Object(fields) => fields.values_mut().try_for_each(python_floats)?,
-        _ => {}
-    }
-    Ok(())
-}
-
 /// `_canonicalize_tool_message_order(sort_text_runs=True)`: each run of tool results
 /// after an assistant's tool calls, sorted into call order when the ids pair one to one.
 fn canonical_tool_order(messages: Vec<Value>) -> Vec<Value> {
@@ -367,6 +324,7 @@ fn template_message(
     })?;
     let mut texts = Vec::new();
     let mut kept = Vec::new();
+    let mut has_images = false;
     let mut references = false;
     for part in parts {
         match part["type"].as_str() {
@@ -381,6 +339,7 @@ fn template_message(
                 if let Some(media) = media.as_deref_mut() {
                     media.push(item);
                 }
+                has_images = true;
                 kept.push(json!({"type": "image"}));
             }
             Some(kind) if is_media_part_type(kind) => {
@@ -389,7 +348,15 @@ fn template_message(
             Some("thinking" | "reasoning") => {
                 return Err(RenderError::Declined("thinking content parts".into()));
             }
-            Some("tool_reference") => references = true,
+            Some("tool_reference") => {
+                let Some(name) = part["name"].as_str() else {
+                    return Err(RenderError::Failed(
+                        "tool_reference content part requires a string name".into(),
+                    ));
+                };
+                references = true;
+                kept.push(json!({"type": "tool_reference", "name": name}));
+            }
             _ => {}
         }
     }
@@ -399,7 +366,6 @@ fn template_message(
             "text that spells the image placeholder".into(),
         ));
     }
-    let has_images = kept.len() > texts.len();
     if has_images {
         if !content_parts || references {
             return Err(RenderError::Declined(
@@ -409,14 +375,17 @@ fn template_message(
         message["content"] = Value::Array(kept);
         return Ok(message);
     }
-    // The template skips a `tool_reference` part, but prints one in a tool result as
-    // a Python dict, and a turn of only references still counts as content.
-    if content_parts && references && (message["role"] == "tool" || texts.is_empty()) {
+    // Non-tool turns with only `tool_reference` parts still count as content in
+    // Python while `visible_text` skips them. Tool results print `tool_reference`
+    // dicts directly via Python `repr`, which dynamo-renderer reproduces natively.
+    if content_parts && references && message["role"] != "tool" && texts.is_empty() {
         return Err(RenderError::Declined("tool_reference parts".into()));
     }
-    message["content"] = if !content_parts || message["role"] == "tool" {
+    message["content"] = if !content_parts || (message["role"] == "tool" && !references) {
         let texts: Vec<_> = texts.iter().filter_map(Value::as_str).collect();
         texts.join(" ").into()
+    } else if message["role"] == "tool" {
+        Value::Array(kept)
     } else {
         texts
             .into_iter()
@@ -483,39 +452,9 @@ mod tests {
         ]})
     }
 
-    /// Only the checkpoint templates print argument scalars through `to_xml`.
-    #[test]
-    fn checkpoint_templates_print_arguments_as_xml() {
-        for name in ["minimax-m3", "minimax-m3.1-flash"] {
-            let path = format!(
-                "{}/tests/fixtures/parity/{name}.json",
-                env!("CARGO_MANIFEST_DIR")
-            );
-            let fixture: Value =
-                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-            let formatter = checkpoint(fixture["chat_template"].as_str().unwrap());
-            assert!(
-                matches!(
-                    formatter,
-                    ChatFormatter::MiniMaxM3 {
-                        xml_arguments: true,
-                        ..
-                    }
-                ),
-                "{name}"
-            );
-        }
-        assert!(matches!(
-            checkpoint("{{ messages | tojson }}"),
-            ChatFormatter::MiniMaxM3 {
-                xml_arguments: false,
-                ..
-            }
-        ));
-    }
-
-    /// A custom template that prints arguments with `tojson` keeps their floats
-    /// numbers, as Python does, rather than M3's `repr` strings.
+    /// A custom template that prints arguments with `tojson` renders Python
+    /// float formatting natively and still declines `-0` (which serde_json
+    /// cannot distinguish from `-0.0`).
     #[test]
     fn custom_template_keeps_float_arguments() {
         let formatter = checkpoint("{{ messages[1].tool_calls[0].function.arguments | tojson }}");
@@ -523,10 +462,14 @@ mod tests {
             render(&formatter, tool_history("1.5")).unwrap(),
             r#"{"x": 1.5}"#
         );
-        // A float minijinja prints unlike Python is left to the template path.
+        assert_eq!(
+            render(&formatter, tool_history("1e20")).unwrap(),
+            r#"{"x": 1e+20}"#
+        );
         assert!(matches!(
-            render(&formatter, tool_history("1e20")),
-            Err(TemplateError::NeedsRenderFallback { .. })
+            render(&formatter, tool_history("-0")),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message == "-0 or >64-bit integer"
         ));
     }
 
@@ -637,7 +580,7 @@ mod tests {
             user(json!([{"type": "image_url", "image_url": {}}])),
             user(json!([image("a"), text("]<]image[>[")])),
             user(json!([text("]<]image[>[")])),
-            user(json!([image("a"), {"type": "tool_reference", "tool_name": "f"}])),
+            user(json!([image("a"), {"type": "tool_reference", "name": "f"}])),
             user(json!([
                 image("a"),
                 {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
@@ -747,5 +690,41 @@ mod tests {
             render_images(&formatter, in_a_tool),
             Err(TemplateError::NeedsRenderFallback { .. })
         ));
+    }
+
+    #[test]
+    fn tool_reference_validates_name_and_preserves_parts_only_in_tool_turns() {
+        let parts_fmt = checkpoint(concat!(
+            "{%- for m in messages -%}[{{ m.role }}:",
+            "{% if m.content is string %}{{ m.content }}{% else %}",
+            "{% for p in m.content %}{{ p.type }}={{ p.name | default(p.text | default('')) }},{% endfor %}",
+            "{% endif %}]{%- endfor -%}{# image #}",
+        ));
+        let tool_turn = |part: Value| {
+            json!({"messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": [part]},
+            ]})
+        };
+        assert!(matches!(
+            render(&parts_fmt, tool_turn(json!({"type": "tool_reference", "name": 123}))),
+            Err(TemplateError::Renderer { ref message })
+                if message.contains("tool_reference content part requires a string name")
+        ));
+        let ref_part = json!({"type": "tool_reference", "name": "weather"});
+        let user_ref_only = json!({"messages": [{"role": "user", "content": [ref_part.clone()]}]});
+        assert!(matches!(
+            render(&parts_fmt, user_ref_only),
+            Err(TemplateError::NeedsRenderFallback { ref message }) if message == "tool_reference parts"
+        ));
+        let string_fmt =
+            checkpoint("{%- for m in messages -%}[{{ m.role }}:{{ m.content }}]{%- endfor -%}");
+        assert_eq!(
+            render(&string_fmt, tool_turn(ref_part)).unwrap(),
+            "[user:Hi][assistant:][tool:]"
+        );
     }
 }
