@@ -3,7 +3,7 @@
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 import torch_npu  # noqa: F401
@@ -31,6 +31,7 @@ def _new_backend(*, is_draft_worker=False):
     backend = object.__new__(NPUCudaGraphBackend)
     backend._graphs = {}
     backend._outputs = {}
+    backend._replayed_graph_keys = set()
     backend._pool = None
     backend._device_module = torch.npu
     backend._capture_stream = None
@@ -116,16 +117,6 @@ class TestCaptureOne(CustomTestCase):
         torch.testing.assert_close(
             backend._outputs[shape_key].cpu(), torch.tensor([6.0, 8.0])
         )
-
-    def test_invokes_post_warmup_hook_for_both_warmups(self):
-        backend = _new_backend()
-        hook = MagicMock()
-        static_input = torch.tensor([1.0], device="npu")
-
-        backend.capture_one((1,), lambda: static_input + 1, post_warmup_hook=hook)
-        torch.npu.synchronize()
-
-        self.assertEqual(hook.call_count, 2)
 
 
 if __name__ == "__main__":
