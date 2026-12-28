@@ -91,7 +91,6 @@ class TestNativeProfilePolicy(unittest.TestCase):
         for event in (
             "pull_request_target",
             "pull_request",
-            "schedule",
             "workflow_call",
         ):
             with (
@@ -99,6 +98,43 @@ class TestNativeProfilePolicy(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "dispatch"),
             ):
                 validate(dict(valid_environment(), GITHUB_EVENT_NAME=event), HEAD)
+
+    def test_scheduled_run_is_admitted_only_on_main(self):
+        scheduled = dict(
+            valid_environment(),
+            GITHUB_EVENT_NAME="schedule",
+            GITHUB_REF="refs/heads/main",
+        )
+        self.assertEqual(validate(scheduled, HEAD)["runs_on"], "nvoss-sg-l-gb300-4-a")
+        for ref in ("refs/heads/feature", "refs/tags/v1", None):
+            with (
+                self.subTest(ref=ref),
+                self.assertRaisesRegex(ValueError, "must test main"),
+            ):
+                env = dict(scheduled, GITHUB_REF=ref)
+                if ref is None:
+                    del env["GITHUB_REF"]
+                validate(env, HEAD)
+        with self.assertRaisesRegex(ValueError, "opt-in"):
+            validate(dict(scheduled, CALLER_INPUTS="{}"), HEAD)
+
+    def test_schedule_workflow_opts_in_without_secrets_or_pr_gating(self):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/nv-oss-ci-hub-gb300.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        self.assertEqual(set(workflow["on"]), {"schedule", "workflow_dispatch"})
+        lane = workflow["jobs"]["nv-oss-ci-hub-gb300"]
+        self.assertEqual(lane["uses"], "./.github/workflows/_pr-test-stage.yml")
+        self.assertNotIn("secrets", lane)
+        self.assertEqual(lane["with"]["self_name"], SUITE)
+        self.assertEqual(lane["with"]["nvidia_gb300"], "true")
+        self.assertIs(
+            json.loads(lane["with"]["caller_inputs"])["enable_nvidia_gb300"], True
+        )
+        self.assertTrue(lane["name"].startswith("NV OSS CI Hub"))
+        self.assertTrue(workflow["name"].startswith("NV OSS CI Hub"))
+        self.assertIn("non-blocking", workflow["name"])
 
     def test_rejects_stale_source_and_unsupported_execution_context(self):
         for field, value in {
@@ -120,7 +156,7 @@ class TestNativeProfilePolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "admitted source"):
             validate(valid_environment(), "b" * 40)
         with self.assertRaises(ValueError):
-            validate(dict(valid_environment(), GITHUB_EVENT_NAME="schedule"), HEAD)
+            validate(dict(valid_environment(), GITHUB_EVENT_NAME="workflow_call"), HEAD)
 
     def test_caller_cannot_substitute_source_or_select_another_runner(self):
         for caller in (
@@ -270,7 +306,7 @@ class TestNativeWorkflowContract(unittest.TestCase):
             )
         for event, expected in (
             ("workflow_dispatch", True),
-            ("schedule", False),
+            ("schedule", True),
             ("pull_request", False),
         ):
             cases.append(
@@ -333,12 +369,10 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
             with self.subTest(case=case["name"]):
                 self.assertEqual(actual["pass"], case["pass"], actual)
         self.assertEqual(results[0]["calls"], 1)
-        self.assertEqual(
-            next(item for item in results if item["name"] == "workflow_dispatch")[
-                "calls"
-            ],
-            0,
-        )
+        for event in ("workflow_dispatch", "schedule"):
+            self.assertEqual(
+                next(item for item in results if item["name"] == event)["calls"], 0
+            )
 
     def test_additive_lane_requires_opt_in_native_gate_and_stage_dependencies(self):
         jobs = self.caller["jobs"]
@@ -530,13 +564,24 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
         ):
             later = next(step for step in steps if step.get("name") == name)
             self.assertLess(steps.index(health), steps.index(later))
-        # Keep the ordinary composite call for existing host callers.
-        host = next(
+        # Host runners run trusted health checks from .ci-prefetch before HF prefetch,
+        # with a fallback to the repo-local action only if .ci-prefetch checkout failed.
+        trusted_host = next(
+            step
+            for step in steps
+            if step.get("uses") == "./.ci-prefetch/.github/actions/check-pr-test-health"
+        )
+        prefetch = next(
+            step for step in steps if step.get("name") == "Prefetch Hugging Face models"
+        )
+        self.assertIn("!inputs.nvidia_gb300", trusted_host["if"])
+        self.assertLess(steps.index(trusted_host), steps.index(prefetch))
+        host_fallback = next(
             step
             for step in steps
             if step.get("uses") == "./.github/actions/check-pr-test-health"
         )
-        self.assertIn("!inputs.nvidia_gb300", host["if"])
+        self.assertIn("!inputs.nvidia_gb300", host_fallback["if"])
 
     def test_gpu_job_retains_artifact_identity_and_private_cache_cleanup(self):
         steps = self.stage["jobs"]["run"]["steps"]

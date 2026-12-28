@@ -10,9 +10,9 @@ from unittest import mock
 from sglang.srt import runtime_context
 from sglang.srt import utils as srt_utils
 from sglang.srt.mem_cache.pool_host import _kvcacheio
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_xpu_ci
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_xpu_ci(est_time=1, suite="extra-test-1-gpu-xpu")
 
 # The ops `_kvcacheio` binds on XPU, read from its `_bind("...")` calls: off XPU
 # (CPU CI) the module binds nothing.
