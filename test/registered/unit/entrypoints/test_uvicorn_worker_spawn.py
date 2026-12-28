@@ -105,7 +105,9 @@ class TestUvicornWorkerSpawn(CustomTestCase):
             mock.patch.object(
                 http_server,
                 "get_observability",
-                return_value=SimpleNamespace(log_level_http=None, log_level="error"),
+                return_value=SimpleNamespace(
+                    log_level_http=None, log_level="error", enable_metrics=False
+                ),
             ),
             mock.patch.object(http_server, "set_global_state"),
             mock.patch.object(http_server, "_global_state", None),

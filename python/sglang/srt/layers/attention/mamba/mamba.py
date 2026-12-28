@@ -1,5 +1,5 @@
 import logging
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple, cast
 
 import torch
 import torch.nn as nn
@@ -50,8 +50,23 @@ if is_cuda() or is_hip():
         causal_conv1d_fn,
         causal_conv1d_update,
     )
+elif is_cpu():
+    from sgl_kernel.mamba import causal_conv1d_fn_cpu as causal_conv1d_fn
+    from sgl_kernel.mamba import causal_conv1d_update_cpu as causal_conv1d_update
+    from sgl_kernel.mamba import (
+        mamba_chunk_scan_combined_cpu as mamba_chunk_scan_combined,
+    )
+    from sgl_kernel.mamba import selective_state_update_cpu as selective_state_update
+
 elif is_npu():
     from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
+
+    from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+        causal_conv1d_fn as causal_conv1d_fn_triton,
+    )
+    from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+        causal_conv1d_update as causal_conv1d_update_triton,
+    )
 elif is_xpu():
     # XPU has no native causal_conv1d kernel yet; use the portable Triton
     # implementation for both the "native" and the "_triton" entry points so
@@ -72,6 +87,11 @@ elif is_xpu():
 LoaderFunction = Callable[[torch.Tensor, torch.Tensor], None]
 
 logger = logging.getLogger(__name__)
+
+
+def mamba2_conv_state_view(state: torch.Tensor) -> torch.Tensor:
+    """Expose [..., channels, window] to both convolution and tracking."""
+    return state.transpose(-1, -2) if is_npu() else state
 
 
 def mamba_v2_sharded_weight_loader(
@@ -462,7 +482,7 @@ class MambaMixer2(torch.nn.Module):
         # modes; they are computed at top-level model forward since they
         # stay the same and reused for all mamba layers in the same iteration
         state_indices_tensor = metadata.mamba_cache_indices
-        conv_state = layer_cache.conv[0]
+        conv_state = mamba2_conv_state_view(layer_cache.conv[0])
         ssm_state = layer_cache.temporal
         intermediate_states = None
         track_states = None
@@ -486,9 +506,17 @@ class MambaMixer2(torch.nn.Module):
             ],
             dim=-1,
         )
-        conv_weights = self.conv1d.weight.view(
-            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
-        )
+        conv1d_weight = self.conv1d.weight
+        if conv1d_weight.dim() == 3:
+            conv_weights = conv1d_weight.view(
+                conv1d_weight.size(0), conv1d_weight.size(2)
+            )
+        elif conv1d_weight.dim() == 2:
+            conv_weights = conv1d_weight
+        else:
+            raise ValueError(
+                f"Expected 2D or 3D conv1d weight, got {conv1d_weight.dim()}D"
+            )
 
         # - get hidden_states, B and C after depthwise convolution.
         split_hidden_states_B_C_fn = lambda hidden_states_B_C: torch.split(
@@ -569,6 +597,18 @@ class MambaMixer2(torch.nn.Module):
             has_initial_states_p = mixed_metadata.has_initial_states
             prep_initial_states = mixed_metadata.prep_initial_states
             cache_indices = state_indices_tensor_p
+            if is_cpu():
+                # NOTE: for size-1 token slices, .contiguous() may keep a larger
+                # stride on dim0 (still considered contiguous by PyTorch), which
+                # turns into an invalid transposed stride for
+                # causal_conv1d_fwd_cpu after transpose. Repack only when needed.
+                if hidden_states_B_C_p.size(0) == 1 and hidden_states_B_C_p.stride(
+                    0
+                ) != hidden_states_B_C_p.size(1):
+                    hidden_states_B_C_p = torch.empty_like(
+                        hidden_states_B_C_p, memory_format=torch.contiguous_format
+                    ).copy_(hidden_states_B_C_p)
+                hidden_states_B_C_p = hidden_states_B_C_p.contiguous()
             x = hidden_states_B_C_p.transpose(
                 0, 1
             )  # this is the form that causal-conv see
@@ -583,13 +623,18 @@ class MambaMixer2(torch.nn.Module):
                 )
             ccfn = (
                 causal_conv1d_fn
-                if not use_triton_causal_conv
+                if is_cpu() or not use_triton_causal_conv
                 else causal_conv1d_fn_triton
             )
+            conv_bias = self.conv1d.bias
+            if is_cpu() and conv_bias is not None and conv_bias.dtype != x.dtype:
+                # CPU kernel needs bias dtype == input dtype; cast a local copy
+                # instead of mutating the parameter. Bias stays optional.
+                conv_bias = conv_bias.to(dtype=x.dtype)
             hidden_states_B_C_p = ccfn(
                 x,
                 conv_weights,
-                self.conv1d.bias,
+                conv_bias,
                 activation=self.activation,
                 conv_states=conv_state,
                 has_initial_state=has_initial_states_p,
@@ -610,7 +655,7 @@ class MambaMixer2(torch.nn.Module):
                 )
 
             # NOTE: final output is an in-place update of out tensor
-            intermediate_states, varlen_state, track_states = mamba_chunk_scan_combined(
+            scan_ret = mamba_chunk_scan_combined(
                 hidden_states_p.view(
                     1, num_prefill_tokens, local_num_heads, self.head_dim
                 ),
@@ -638,6 +683,10 @@ class MambaMixer2(torch.nn.Module):
                     1, num_prefill_tokens, -1, self.head_dim
                 ),
                 state_dtype=ssm_state.dtype,
+            )
+            intermediate_states, varlen_state, track_states = cast(
+                Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]],
+                scan_ret,
             )
 
             # update ssm states
@@ -690,14 +739,23 @@ class MambaMixer2(torch.nn.Module):
             else:
                 ccu = (
                     causal_conv1d_update
-                    if not use_triton_causal_conv
+                    if is_cpu() or not use_triton_causal_conv
                     else causal_conv1d_update_triton
                 )
+                conv_bias = self.conv1d.bias
+                if (
+                    is_cpu()
+                    and conv_bias is not None
+                    and conv_bias.dtype != hidden_states_B_C_d.dtype
+                ):
+                    # CPU kernel needs bias dtype == input dtype; cast a local copy
+                    # instead of mutating the parameter. Bias stays optional.
+                    conv_bias = conv_bias.to(dtype=hidden_states_B_C_d.dtype)
                 hidden_states_B_C_d = ccu(
                     hidden_states_B_C_d,
                     conv_state,
                     conv_weights,
-                    self.conv1d.bias,
+                    conv_bias,
                     self.activation,
                     conv_state_indices=state_indices_tensor_d,
                 )

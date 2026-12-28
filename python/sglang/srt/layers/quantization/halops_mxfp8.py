@@ -38,7 +38,7 @@ def load_halops_gemm():
             "HALOps GEMM backend requested, but the `halops` package is not installed. "
             "The official Docker image ships it; outside Docker install it with: "
             "pip install halops==0.2.0 "
-            "-f https://www.paddlepaddle.org.cn/packages/stable/cu132/halops/"
+            "-f https://www.paddlepaddle.org.cn/packages/stable/cu132/halops/ "
             "or build from source"
         ) from exc
     return dense_gemm, group_wise_quant

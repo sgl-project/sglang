@@ -15,6 +15,7 @@ from functools import partial
 from typing import Callable, ClassVar, Iterator, TypeVar
 
 import torch
+import torch.distributed as dist
 from safetensors import SafetensorError
 from safetensors.torch import safe_open
 from tqdm.auto import tqdm
@@ -22,7 +23,7 @@ from tqdm.auto import tqdm
 from sglang.multimodal_gen.runtime.loader.readonly_safetensors import (
     iter_safetensors_readonly,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     host_copies_are_redundant,
 )
 
@@ -47,6 +48,7 @@ class SafetensorsMmapReader:
         key_filter: Callable[[str], bool] | None = None,
         clone_tensors: bool = True,
         show_progress: bool = True,
+        load_group: dist.ProcessGroup | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         for path in tqdm(
             files,

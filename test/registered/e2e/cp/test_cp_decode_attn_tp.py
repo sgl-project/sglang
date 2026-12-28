@@ -41,7 +41,7 @@ class TestCpDecodeAttnTpScales(CustomTestCase):
             for rank in [0, 3, 7]:
                 with self.subTest(dim=dim, rank=rank):
                     with get_parallel().override(
-                        enable_cp_decode_attn_tp=True,
+                        cp_decode_attn_mode="tp",
                         attn_cp_size=8,
                         attn_cp_rank=rank,
                     ):

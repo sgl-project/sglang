@@ -55,7 +55,7 @@ def _require_flydsl():
 _BF16_VERIFY_MAX_M = 320
 
 
-def _pick_flydsl_config(M: int, topk: int, E: int, mxfp4: bool) -> dict:
+def _pick_flydsl_config(M: int, topk: int, mxfp4: bool) -> dict:
     rows = M * topk
     table = (
         {"small": _SMALL_M_FP4, "mid": _MID_M_FP4, "large": _LARGE_M_FP4}
@@ -112,6 +112,8 @@ def _pick_flydsl_config(M: int, topk: int, E: int, mxfp4: bool) -> dict:
         cfg["BLOCK_M"] = 32 if mxfp4 and M <= 1024 else (128 if use_wide_bf16_m else 64)
         cfg["FLYDSL_K_UNROLL"] = (2 if M >= 4096 else 4) if mxfp4 else 1
         if use_wide_bf16_m:
+            # Prefill widths: the wider N tile halves the workgroups that re-read each row block; same output bits.
+            cfg["BLOCK_N"] = 256
             # Halves the intermediate re-reads of the down projection: 9-11% at 4k-16k prefill rows on MI355X EP4,
             # bitwise equal. With the 64-row tile (640..2047 rows) it measured 1-10% slower.
             cfg["GEMM2_BLOCK_N"] = 256
@@ -308,7 +310,7 @@ def muse_moe_flydsl(
     else:
         assert K == kw and I == iw, "shape mismatch between w13/w2/hidden"
     if cfg is None:
-        cfg = _pick_flydsl_config(M, topk, E, mxfp4)
+        cfg = _pick_flydsl_config(M, topk, mxfp4)
     assert (
         K % cfg["BLOCK_K"] == 0 and I % cfg["BLOCK_K"] == 0 and cfg["BLOCK_K"] % 32 == 0
     )
