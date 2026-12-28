@@ -52,9 +52,13 @@ from sglang.srt.kernel_plugins.amd.binding import (
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
+    compute_nccl_param_names_digest,
+    get_remote_instance_nccl_param_names_digest,
     get_remote_instance_transfer_engine_info_per_rank,
     register_memory_region,
+    trigger_init_weights_send_group_for_remote_instance_request,
     trigger_transferring_weights_request,
+    verify_nccl_param_names_digest,
 )
 from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
 from sglang.srt.runtime_context import (
@@ -66,6 +70,7 @@ from sglang.srt.runtime_context import (
     is_pure_pd_decode,
 )
 from sglang.srt.utils import get_available_gpu_memory
+from sglang.srt.utils.network import NetworkAddress
 
 # Try to import accelerate (optional dependency)
 try:
@@ -3763,15 +3768,59 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
         return model.eval()
 
+    def _verify_nccl_param_names_digest(self, model: nn.Module) -> None:
+        cfg = self.load_config
+        tp_rank = cfg.tp_rank or 0
+        try:
+            parallel = get_parallel()
+        except ValueError:
+            parallel = None
+        mp = parallel is not None and model_parallel_is_initialized()
+        pp_w = parallel.pp_group.world_size if mp else 1
+        pp_size = max(parallel.pp_size if parallel else 1, pp_w)
+        if pp_size > 1:
+            raise RuntimeError(f"NCCL unsupported with {pp_size=} on {tp_rank=}.")
+        if parallel is not None and (dp_size := parallel.num_dp_ranks) > 1:
+            raise RuntimeError(f"NCCL unsupported with {dp_size=} on {tp_rank=}.")
+        seed_ip = cfg.remote_instance_weight_loader_seed_instance_ip
+        seed_port = cfg.remote_instance_weight_loader_seed_instance_service_port
+        if seed_ip is None or seed_port is None:
+            return
+        tp_grp = parallel.tp_group if mp and parallel.tp_group.world_size > 1 else None
+        is_r0 = tp_grp is None or tp_grp.rank_in_group == 0
+        res = (
+            get_remote_instance_nccl_param_names_digest(seed_ip, seed_port)
+            if is_r0
+            else None
+        )
+        pair = (res, compute_nccl_param_names_digest(model))
+        gathered = tp_grp.all_gather_object(pair) if tp_grp else [pair]
+        cds = tuple(d for _, d in gathered)
+        seed_url = NetworkAddress(seed_ip, seed_port).to_url()
+        verify_nccl_param_names_digest(cds, gathered[0][0], seed_url, tp_rank)
+
     def load_model_from_remote_instance_by_nccl(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
     ) -> nn.Module:
-        load_config = self.load_config
-        instance_ip = socket.gethostbyname(socket.gethostname())
+        cfg = self.load_config
+        self._verify_nccl_param_names_digest(model)
+
+        instance_ip = NetworkAddress.resolve_host(socket.gethostname())
+        seed_args = (
+            cfg.remote_instance_weight_loader_seed_instance_ip,
+            cfg.remote_instance_weight_loader_seed_instance_service_port,
+            cfg.remote_instance_weight_loader_send_weights_group_ports,
+            instance_ip,
+        )
+        can_trigger = cfg.tp_rank == 0 and all(seed_args[:3])
+        if can_trigger:
+            init_fn = trigger_init_weights_send_group_for_remote_instance_request
+            threading.Thread(target=init_fn, args=seed_args).start()
+
         start_build_group_tic = time.time()
         client.build_group(
             gpu_id=device_config.gpu_id,
-            tp_rank=load_config.tp_rank,
+            tp_rank=cfg.tp_rank,
             instance_ip=instance_ip,
         )
         current_platform.synchronize()
@@ -3780,17 +3829,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             f"finish building group for remote instance, time used: {(end_build_group_tic - start_build_group_tic):.4f}s"
         )
 
-        if load_config.tp_rank == 0:
-            t = threading.Thread(
-                target=trigger_transferring_weights_request,
-                args=(
-                    load_config.remote_instance_weight_loader_seed_instance_ip,
-                    load_config.remote_instance_weight_loader_seed_instance_service_port,
-                    load_config.remote_instance_weight_loader_send_weights_group_ports,
-                    instance_ip,
-                ),
-            )
-            t.start()
+        if can_trigger:
+            threading.Thread(
+                target=trigger_transferring_weights_request, args=seed_args
+            ).start()
 
         start_get_weights_tic = time.time()
         with set_default_torch_dtype(model_config.dtype):
