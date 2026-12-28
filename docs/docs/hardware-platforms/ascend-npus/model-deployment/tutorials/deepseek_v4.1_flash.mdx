@@ -136,11 +136,16 @@ skip these weights. To test image inputs, remove `--language-model-only` and add
 `--enable-multimodal --mm-attention-backend ascend_attn --image-processor-backend auto`.
 Start without speculative decoding to check image handling independently.
 
-On Ascend 910C, use a W4A8 checkpoint with BF16 vision weights. On one node, use
-`--tp-size 16 --attn-dp-size 4 --ep-size 16`. Each attention rank encodes its images locally.
+On Ascend 910C, use the W4A8 checkpoint with its BF16 vision weights. To distribute image
+encoding across four ranks per attention group on a single node, use
+`--tp-size 16 --attn-dp-size 4 --ep-size 16 --mm-enable-dp-encoder` without context parallelism.
+With `--attn-dp-size 16`, each attention group has only one rank.
 
 For the 64-head checkpoint, the Ascend 950 MQSMLA backend requires all 64 query heads on each
 rank. With eight ranks and no context parallelism, use `--tp-size 8 --attn-dp-size 8`.
+This leaves one rank per attention TP group. Enabling `--mm-enable-dp-encoder` only distributes
+images when that group has more than one rank.
+
 Once the server is ready, send a local JPEG and compare the answer with the image.
 
 ```python
@@ -169,6 +174,10 @@ response = requests.post(
 response.raise_for_status()
 print(response.json()["choices"][0]["message"]["content"])
 ```
+
+Compatible images can share one attention call. Each image keeps its own attention
+boundaries and rotary coordinates. With attention TP and `--mm-enable-dp-encoder`,
+ranks can process whole images in parallel or split a large grid across ranks.
 
 ### Tune image processing
 

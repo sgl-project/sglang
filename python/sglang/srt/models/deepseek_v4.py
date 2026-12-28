@@ -5444,7 +5444,7 @@ class DeepseekV4ForCausalLM(
     def pad_input_ids(self, input_ids: array, mm_inputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
-    def get_image_feature(self, items):
+    def get_image_feature(self, items, *, vision_forward=None):
         """Return complete spans for the shared MM cache and chunk scheduler."""
         require_vision_tower(self.vision, type(self).__name__)
         if self.image_start.device.type == "npu":
@@ -5452,7 +5452,7 @@ class DeepseekV4ForCausalLM(
                 encode_image_spans,
             )
 
-            return encode_image_spans(self, items)
+            return encode_image_spans(self, items, vision_forward)
 
         # Attention TP ranks see the same items, so all of them enter the all-gather.
         if (

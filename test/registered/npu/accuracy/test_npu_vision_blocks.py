@@ -1,6 +1,8 @@
 """Exact BF16 contracts for the Ascend 910C and 950 vision paths."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -10,7 +12,119 @@ register_npu_ci(est_time=60, suite="nightly-test-1-npu-a3", nightly=True)
 register_npu_ci(est_time=60, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 
+@torch.inference_mode()
+def _make_tower(test):
+    from sglang.srt.hardware_backend.npu.dsv4.vision_tower import AscendViT
+    from sglang.srt.model_loader.utils import set_default_torch_dtype
+    from sglang.srt.runtime_context import get_parallel
+
+    args = SimpleNamespace(
+        vision_dim=1024,
+        vision_inter_dim=2816,
+        vision_n_heads=16,
+        vision_n_layers=1,
+        vision_rope_theta=10000,
+        vision_patch_size=14,
+    )
+    with (
+        get_parallel().override(tp_group=None, tp_size=1),
+        patch(
+            "sglang.srt.layers.attention.vision.get_mm",
+            return_value=SimpleNamespace(mm_attention_backend="ascend_attn"),
+        ),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        tower = AscendViT(args).eval()
+    # Parallel projections leave their weights uninitialized before loading.
+    rng = torch.Generator().manual_seed(1214)
+    for p in tower.parameters():
+        if p.ndim == 2:
+            p.normal_(std=p.shape[1] ** -0.5, generator=rng)
+        elif p.dtype == torch.bfloat16:
+            p.zero_()
+    tower.npu()
+    test.assertTrue(tower.can_pack_images())
+    with tower.norm.register_forward_hook(lambda *args: None):
+        test.assertFalse(tower.can_pack_images())
+    return tower, args, rng
+
+
+@torch.inference_mode()
+def _check_packed_tower(test):
+    tower, args, rng = _make_tower(test)
+    # Short unequal grids can change the first MLP matmul on 910C.
+    # Transposed grids have equal lengths but different rotary coordinates.
+    for grids in (
+        [(8, 8), (8, 16)],
+        [(34, 46), (46, 34)],
+        [(30, 34), (34, 46), (46, 34)],
+    ):
+        patches = [
+            torch.randn(
+                h * w,
+                3 * args.vision_patch_size**2,
+                dtype=torch.bfloat16,
+                generator=rng,
+            ).npu()
+            for h, w in grids
+        ]
+        expected = tuple(tower(x, *grid) for x, grid in zip(patches, grids))
+        actual = tower.forward_packed(patches, grids)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _replay_shard(lengths, rows, *tensors):
+    """Check each local contribution before supplying the reference peer rows."""
+    reference = iter(tensors)
+
+    def gather(local, *, out=None):
+        full = next(reference)
+        torch.testing.assert_close(local, full[rows], rtol=0, atol=0)
+        return full if out is None else out.copy_(full)
+
+    return SimpleNamespace(rows=rows, lengths=lengths, gather=Mock(side_effect=gather))
+
+
 class TestNativeVision(unittest.TestCase):
+    @torch.inference_mode()
+    def test_native_shard_matches_full_image(self):
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+        if not is_npu_arch22():
+            self.skipTest("Only 910C exchanges native K/V")
+
+        tower, args, rng = _make_tower(self)
+        # The 2400 x 1700 grid has an uneven tail. A 1050 x 1050 grid also
+        # catches output projection rounding changes on interior shards.
+        for h, w, rank, packed in [(78, 110, 3, False), (75, 75, 1, True)]:
+            with self.subTest(grid=(h, w), rank=rank):
+                self._check_native_shard(tower, args, rng, h, w, rank, packed)
+
+    def _check_native_shard(self, tower, args, rng, h, w, rank, packed):
+        from sglang.srt.hardware_backend.npu.dsv4 import vision_tower
+        from sglang.srt.hardware_backend.npu.dsv4.vision import _query_lengths
+
+        patches = torch.randn(
+            h * w, 3 * args.vision_patch_size**2, dtype=torch.bfloat16, generator=rng
+        ).npu()
+        lengths = _query_lengths(h * w, args.vision_dim, 4)
+        start = sum(lengths[:rank])
+        rows = slice(start, start + lengths[rank])
+        inputs = tower.prepare_grids(((h, w),), patches.device)
+        with (
+            patch.object(vision_tower, "_attend", wraps=vision_tower._attend) as attend,
+            patch.object(tower.norm, "forward", wraps=tower.norm.forward) as norm,
+        ):
+            expected = tower._run_blocks(patches, *inputs)
+        _, _, k, v, *_ = attend.call_args.args
+        kv = (k.flatten(1), v.flatten(1))
+        if packed:
+            kv = (torch.cat(kv, dim=1),)
+        shard = _replay_shard(lengths, rows, *kv, norm.call_args.args[0])
+        actual = tower._run_blocks(patches, *inputs, shard=shard)
+        self.assertEqual(shard.gather.call_count, len(kv) + 1)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     @torch.inference_mode()
     def test_rotary_matches_half_split_reference(self):
         from sglang.srt.hardware_backend.npu.dsv4.vision_tower import (
@@ -115,6 +229,31 @@ class TestNativeVision(unittest.TestCase):
         for arch22 in (False, True):
             actual = _round_pixels(acc.npu(), arch22)
             torch.testing.assert_close(actual.cpu(), expected.byte(), rtol=0, atol=0)
+
+    @torch.inference_mode()
+    def test_native_packed_norm_matches_independent_reductions(self):
+        from sglang.srt.hardware_backend.npu.dsv4.vision_tower import _vision_norm
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+        from sglang.srt.models.deepseek_v41_vit import _rms_norm
+
+        width = 1024
+        rng = torch.Generator().manual_seed(1214)
+        layer = _rms_norm(width).npu()
+        layer.weight.copy_(torch.randn(width, generator=rng).npu())
+        for sizes in ([512, 512], [513, 768, 769]):
+            x = torch.randn(sum(sizes), width, generator=rng)
+            x *= (torch.randn(x.shape, generator=rng) * 2.3).exp()
+            x = x.bfloat16().npu()
+            expected = torch.cat([layer(part) for part in x.split(sizes)])
+            torch.testing.assert_close(
+                _vision_norm(layer, x, None if is_npu_arch22() else sizes),
+                expected,
+                rtol=0,
+                atol=0,
+            )
+
+    def test_native_packed_tower_matches_independent_images(self):
+        _check_packed_tower(self)
 
     @torch.inference_mode()
     def test_byte_normalization(self):

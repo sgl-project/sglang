@@ -1,11 +1,62 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Ascend vision execution, image distribution and routing."""
+
+from functools import cache
+
+import torch
+
 from sglang.srt.hardware_backend.npu import utils as npu_utils
+from sglang.srt.multimodal.deepseek_v41_image_processing import (
+    GPU_PLAN_KEY,
+    num_image_tokens,
+)
+from sglang.srt.utils.common import ceil_div
 
 
 def get_vit_grid(item) -> tuple[int, int]:
     """Read the processor's grid directly, without two dynamic attribute lookups."""
     metadata = item.model_specific_data
     return int(metadata["n_vit_h"]), int(metadata["n_vit_w"])
+
+
+# Keep query shards aligned when the full grid has complete norm tiles.
+_QUERY_TILE_ELEMENTS = 4096
+_FIA_ALIGNMENT = 32
+_FIA_SHORT_SEQUENCE_LIMIT = 128
+
+_QUERY_SHARD_TP_SIZES = (2, 4, 8)
+_PAIR_SHARD_TP_SIZES = (4, 8)
+_MAX_PENDING_PLAN_EXCHANGES = 3
+
+# Below 52 x 52, gathering normalized rows once per block is cheaper
+# in eager mode than gathering K and V after a local QKV projection.
+MIN_LARGE_GRID_PATCHES_910C = 52 * 52
+
+# Two TP passes compete with two concurrent whole images. At 64 x 64 they
+# lose, while at 70 x 70 they win consistently on both TP4 and TP8.
+_MIN_PAIR_GRID_PATCHES_910C = 70 * 70
+
+_MIN_QUERY_PATCHES_910C = 48 * 48
+_NATIVE_ROW_PATCHES_910C = {
+    2: 54 * 54,
+    4: 60 * 60,
+    8: 70 * 70,
+}
+
+_MAX_COMPANION_PATCHES_910C = 3072
+_DOMINANT_PATCH_MARGIN_910C = 3072
+_MIN_QUERY_SHARD_PATCHES_950 = 5632
+# The shared span estimate includes delimiters. On 950 require more work
+# before exchanging a plan for a single span that may already be cached.
+_MIN_SINGLE_SPAN_PATCH_BUDGET_950 = 7168
+
+# Two TP passes compete with encoding both images concurrently. Keep the
+# larger pair budgets even on devices that can split smaller single images.
+_MIN_LARGE_GRID_PATCHES = 7800
+_MIN_SECONDARY_PATCHES = _MIN_QUERY_SHARD_PATCHES_950
+
+# Bound temporary packed activations to two 4096-patch grids.
+_MAX_PACKED_PATCHES = 8192
 
 
 def use_fp32_vision_gate(forward_batch) -> bool:
@@ -29,3 +80,407 @@ def needs_vision_topk(forward_batch, *, gather_dp_rows: bool) -> bool:
         forward_batch.forward_mode.is_extend_without_speculative()
         and forward_batch.mm_input_embeds is not None
     )
+
+
+def _can_shard_single_grid(patches, world_size):
+    if not npu_utils.is_npu_arch22():
+        return patches >= _MIN_QUERY_SHARD_PATCHES_950
+
+    # At TP2, query gathers cost more than local attention on a 48 x 48 grid.
+    return patches >= MIN_LARGE_GRID_PATCHES_910C or (
+        world_size == 4 and patches >= _MIN_QUERY_PATCHES_910C
+    )
+
+
+def _query_shard_targets(sizes: list[int], world_size: int) -> tuple[int, ...]:
+    """Pick one dominant grid or a pair large enough to amortize two TP passes."""
+    if world_size not in _QUERY_SHARD_TP_SIZES or not 1 <= len(sizes) <= world_size + 1:
+        return ()
+    if len(sizes) == 1:
+        return (0,) if _can_shard_single_grid(sizes[0], world_size) else ()
+
+    # Native 950 blocks distribute whole images for multi-image requests.
+    if not npu_utils.is_npu_arch22():
+        return ()
+
+    ordered = sorted(sizes, reverse=True)
+    largest, second = ordered[:2]
+    if largest < _MIN_SECONDARY_PATCHES:
+        return ()
+
+    can_pair = world_size in _PAIR_SHARD_TP_SIZES
+    if len(sizes) == 2:
+        if can_pair and second >= _MIN_PAIR_GRID_PATCHES_910C:
+            return (0, 1)
+        if second >= _MIN_SECONDARY_PATCHES:
+            return ()
+    elif (
+        can_pair
+        and second >= _MIN_SECONDARY_PATCHES
+        and ordered[2] <= _MAX_COMPANION_PATCHES_910C
+    ):
+        # Two TP passes compete with the remaining images on the local stream.
+        if largest < _MIN_LARGE_GRID_PATCHES:
+            return ()
+        return tuple(i for i, n in enumerate(sizes) if n >= second)
+
+    if largest - second <= _DOMINANT_PATCH_MARGIN_910C:
+        return ()
+    return (sizes.index(largest),)
+
+
+def _query_shard_layout(model, sizes, world_size):
+    """Return ordered (image index, query lengths) pairs or keep all images whole."""
+    targets = _query_shard_targets(sizes, world_size)
+    if (
+        not targets
+        or not _can_shard_vision(model, max(sizes), world_size)
+        or torch.npu.is_current_stream_capturing()
+    ):
+        return ()
+
+    layout = []
+    for i in targets:
+        lengths = _query_lengths(sizes[i], model.config.vision_dim, world_size)
+        if lengths is None:
+            return ()
+        layout.append((i, lengths))
+    return tuple(layout)
+
+
+def _query_lengths(patches: int, width: int, world_size: int):
+    """Split a large image without changing the FIA path of any query shard."""
+    rows = _QUERY_TILE_ELEMENTS // width
+    if patches % rows:
+        rows = 1
+
+    if _uses_aligned_fia(patches):
+        tile = max(rows, _FIA_ALIGNMENT)
+        count, extra = divmod(patches // tile, world_size)
+        return tuple((count + (i < extra)) * tile for i in range(world_size))
+
+    # A balanced split can accidentally put some queries on aligned FIA.
+    # Try an adjacent tile and let the last rank absorb the remainder.
+    target = patches // world_size // rows * rows
+    for size in (target, target + rows, target - rows):
+        tail = patches - size * (world_size - 1)
+        if tail <= _FIA_SHORT_SEQUENCE_LIMIT:
+            continue
+        if not _uses_aligned_fia(size) and not _uses_aligned_fia(tail):
+            return (size,) * (world_size - 1) + (tail,)
+    return None
+
+
+@cache
+def _uneven_gather():
+    """Use native variable-length AllGather on 910C when the wheel provides it."""
+    if not npu_utils.is_npu_arch22():
+        return None
+
+    from torch_npu import distributed
+
+    return getattr(distributed, "all_gather_into_tensor_uneven", None)
+
+
+class _QueryShard:
+    """Distribute the rows of a single image across the vision group."""
+
+    def __init__(self, group, tower, lengths, plan_matches):
+        self.group = group
+        self.tower = tower
+        self.lengths = lengths
+        self.plan_matches = plan_matches
+        start = sum(lengths[: group.rank_in_group])
+        self.rows = slice(start, start + lengths[group.rank_in_group])
+
+    def __call__(self, patches, h, w):
+        tower = self.tower
+        grids = ((h, w),)
+        if not self.plan_matches():
+            return tower(patches, h, w)
+        inputs = tower.prepare_grids(grids, patches.device)
+        return tower._run_blocks(patches, *inputs, shard=self)
+
+    def gather_async(self, local, *, out=None):
+        # Native AllGather reads the shard directly. The all-to-all fallback
+        # needs a separate copy for each destination, even for uneven splits.
+        if out is None:
+            out = local.new_empty(sum(self.lengths), local.shape[1])
+        group = self.group.device_group
+        gather = _uneven_gather()
+        if gather is not None:
+            work = gather(out, local, list(self.lengths), group=group, async_op=True)
+        else:
+            world_size = len(self.lengths)
+            work = torch.distributed.all_to_all_single(
+                out,
+                local.repeat(world_size, 1),
+                output_split_sizes=list(self.lengths),
+                input_split_sizes=[local.shape[0]] * world_size,
+                group=group,
+                async_op=True,
+            )
+        return out, work
+
+    def gather(self, local, *, out=None):
+        full, work = self.gather_async(local, out=out)
+        work.wait()
+        return full
+
+
+def _exchange_image_plan(group, tower, plan, shard_layout=None):
+    from sglang.srt.multimodal.cache.digest import structured_digest
+
+    # Send the same size even if a peer has evicted a different set of images.
+    # Peers with different torch_npu capabilities must agree on the collective.
+    sharded = shard_layout is not None
+    native = sharded and _uneven_gather() is not None
+    payload = bytearray(structured_digest((plan, shard_layout, native)))
+    # Send one copy directly to each peer to avoid multiple ring hops for
+    # this small, latency-sensitive Gloo exchange.
+    outgoing = torch.frombuffer(payload * group.world_size, dtype=torch.uint8).view(
+        group.world_size, -1
+    )
+    peers = torch.empty_like(outgoing)
+    work = torch.distributed.all_to_all_single(
+        peers, outgoing, group=group.cpu_group, async_op=True
+    )
+    # A local-only rank can splice cached spans while its peers check the
+    # plan. Bound outstanding Gloo work and drain it before any device
+    # collective, preserving the ordering across ranks.
+    pending = tower.pending_image_plans
+    # A cache hit can leave this rank with no device work. It must still send
+    # its plan so peers can detect the mismatch and finish locally.
+    if len(plan) < 2 and not sharded:
+        pending.append(work)
+        if len(pending) > _MAX_PENDING_PLAN_EXCHANGES:
+            pending.pop(0).wait()
+        return None
+
+    def matches():
+        for previous in pending:
+            previous.wait()
+        pending.clear()
+        work.wait()
+        return torch.equal(peers, outgoing)
+
+    # Multiple images share one verdict across shards and broadcasts.
+    return cache(matches) if sharded and len(plan) > 1 else matches
+
+
+def _assign_whole_images(group, sizes, targets):
+    from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
+
+    if targets:
+        remaining = [i for i in range(len(sizes)) if i not in targets]
+        sizes = [sizes[i] for i in remaining]
+    pinned = None
+    if targets and len(sizes) > 1:
+        # Pin the largest companions to opposite ends of the group. On 950
+        # those ranks also have only one remote KV region to project.
+        largest = sorted(range(len(sizes)), key=sizes.__getitem__, reverse=True)
+        pinned = [None] * len(sizes)
+        pinned[largest[0]], pinned[largest[1]] = 0, group.world_size - 1
+
+    order, counts, _ = get_dp_encoder_lb_assignment(
+        sizes, group.world_size, pinned_ranks=pinned
+    )
+    if targets:
+        order = [remaining[i] for i in order]
+    owners = [rank for rank, count in enumerate(counts) for _ in range(count)]
+    rank = group.rank_in_group
+    start = sum(counts[:rank])
+    local = order[start : start + counts[rank]]
+    return local, order, owners
+
+
+def _needs_plan_exchange(span_sizes, world_size, downsample_ratio):
+    # Only shared span metadata can rule out communication. Ranks may
+    # have evicted different images, even when one rank has no misses.
+    if len(span_sizes) != 1:
+        return True
+    if world_size not in _QUERY_SHARD_TP_SIZES:
+        return False
+    minimum = (
+        _MIN_QUERY_PATCHES_910C
+        if npu_utils.is_npu_arch22()
+        else _MIN_SINGLE_SPAN_PATCH_BUDGET_950
+    )
+    return span_sizes[0] * downsample_ratio**2 >= minimum
+
+
+def encode_images_parallel(group, model, encode, items, span_sizes):
+    """Distribute whole images or split large grids across attention TP ranks."""
+    ratio = model.config.vision_downsample_ratio
+    if not _needs_plan_exchange(span_sizes, group.world_size, ratio):
+        return encode(items) if items else []
+
+    # Cache hits and deduplication can leave just one large image to encode
+    # even when this chunk contains several image spans.
+    plan = [(item.cache_key, *get_vit_grid(item)) for item in items]
+    sizes = [h * w for _, h, w in plan]
+    layout = _query_shard_layout(model, sizes, group.world_size)
+    plan_matches = _exchange_image_plan(group, model.vision, plan, layout or None)
+    if plan_matches is None:
+        return encode(items) if items else []
+
+    if layout and len(items) == 1:
+        shard = _QueryShard(group, model.vision, layout[0][1], plan_matches)
+        return encode(items, vision_forward=shard)
+
+    outputs = {}
+    shard_stream = None
+    if layout:
+
+        def encode_shards():
+            for i, lengths in layout:
+                shard = _QueryShard(group, model.vision, lengths, plan_matches)
+                outputs[i] = encode([items[i]], vision_forward=shard)[0]
+
+        if len(layout) == len(items):
+            encode_shards()
+            return [outputs[i] for i in range(len(items))]
+
+        # Let the caller stream process the remaining whole images.
+        device = model.image_start.device
+        current = torch.npu.current_stream(device)
+        shard_stream = _image_stream(device)
+        shard_stream.wait_stream(current)
+        with torch.npu.stream(shard_stream):
+            encode_shards()
+        for output in outputs.values():
+            output.record_stream(current)
+
+    # Sharded outputs already occupy their request indices.
+    local, order, owners = _assign_whole_images(group, sizes, outputs.keys())
+
+    # The assigned images are local misses regardless of peer cache state.
+    # If plans differ, finish the remaining misses locally without broadcasting.
+    def encode_indices(indices):
+        if indices:
+            encoded = encode([items[i] for i in indices])
+            outputs.update(zip(indices, encoded, strict=True))
+
+    encode_indices(local)
+    if shard_stream is not None:
+        # Finish all shard collectives before broadcasting local images.
+        current.wait_stream(shard_stream)
+    if not plan_matches():
+        encode_indices([i for i in range(len(items)) if i not in outputs])
+        return [outputs[i] for i in range(len(items))]
+
+    # Each image gets its own storage for the LRU. Broadcasting the exact
+    # span avoids padding to the largest image on ranks without work.
+    for i, owner in zip(order, owners, strict=True):
+        if owner != group.rank_in_group:
+            # Broadcast the full aligned grid, even for a partial prefill chunk.
+            _, h, w = plan[i]
+            rows = num_image_tokens(ceil_div(h, ratio), ceil_div(w, ratio))
+            outputs[i] = model.image_start.new_empty(rows, model.image_start.numel())
+        group.broadcast(outputs[i], src=owner)
+    return [outputs[i] for i in range(len(items))]
+
+
+def use_native_row_sharding(patches: int, world_size: int) -> bool:
+    return patches >= _NATIVE_ROW_PATCHES_910C[world_size]
+
+
+def _can_shard_vision(model, largest, world_size) -> bool:
+    if model.image_start.dtype != torch.bfloat16 or torch.is_grad_enabled():
+        return False
+    if not model.vision.can_pack_images():
+        return False
+    # Query-only splits keep full projections and need no GMM checks.
+    if not npu_utils.is_npu_arch22() or not use_native_row_sharding(
+        largest, world_size
+    ):
+        return True
+
+    # Decide before exchanging query lengths. A rank with a custom projection
+    # proposes no split, so peers cannot enter different HCCL collectives.
+    from sglang.srt.hardware_backend.npu.dsv4.vision_tower import (
+        supports_local_projections,
+    )
+
+    return supports_local_projections(model.vision.blocks)
+
+
+def _uses_aligned_fia(patches: int) -> bool:
+    # On 950 with CANN 9.3, packing a long, 32-aligned sequence with
+    # an unaligned or short one changes its BF16 attention output. Keep
+    # the same grouping as standalone FIA without padding image tokens.
+    return patches > _FIA_SHORT_SEQUENCE_LIMIT and patches % _FIA_ALIGNMENT == 0
+
+
+def image_group_slices(grids: list[tuple[int, int]], patch_limit: int):
+    """Group consecutive images with compatible FIA layouts within the budget."""
+    # A zero budget keeps each image in its own group.
+    start = rows = 0
+    aligned = None
+    for i, (h, w) in enumerate(grids):
+        size = h * w
+        current = _uses_aligned_fia(size)
+        if i > start and (rows + size > patch_limit or current != aligned):
+            yield slice(start, i)
+            start, rows = i, 0
+        rows += size
+        aligned = current
+    if start < len(grids):
+        yield slice(start, len(grids))
+
+
+@cache
+def _image_stream(device):
+    return torch.npu.Stream(device=device)
+
+
+def _is_host_rgb(item):
+    # Device features and IPC proxies may depend on the caller stream.
+    return (
+        GPU_PLAN_KEY in item.model_specific_data
+        and isinstance(item.feature, torch.Tensor)
+        and item.feature.is_cpu
+    )
+
+
+def prepare_image_groups(model, items, prepare):
+    """Pack compatible images and overlap later host RGB uploads on Ascend 950."""
+    # TP shards also arrive as single images. Keep them on the caller stream.
+    if len(items) < 2 or not model.vision.uses_ascend_attention:
+        for item in items:
+            yield [get_vit_grid(item)], [prepare(item)]
+        return
+
+    arch35 = npu_utils.is_npu_arch35()
+    pack = (
+        (arch35 or npu_utils.is_npu_arch22())
+        and model.image_start.dtype == torch.bfloat16
+        and not torch.is_grad_enabled()
+        and model.vision.can_pack_images()
+    )
+    grids = [get_vit_grid(item) for item in items]
+    # Agree on all misses before applying the per-rank budget locally.
+    patch_limit = 0
+    if pack:
+        from sglang.srt.managers.mm_schedule import _image_vit_max_patches_per_rank
+
+        configured = _image_vit_max_patches_per_rank()
+        patch_limit = min(configured or _MAX_PACKED_PATCHES, _MAX_PACKED_PATCHES)
+    for span in image_group_slices(grids, patch_limit):
+        batch = items[span]
+        if not arch35 or span.start == 0 or not all(map(_is_host_rgb, batch)):
+            yield grids[span], [prepare(item) for item in batch]
+            continue
+
+        device = model.image_start.device
+        current = torch.npu.current_stream(device)
+        upload = _image_stream(device)
+        with torch.npu.stream(upload):
+            patches = [prepare(item) for item in batch]
+        current.wait_stream(upload)
+        for tensor in patches:
+            tensor.record_stream(current)
+        # Fence the next upload before enqueuing this group's ViT work.
+        # This keeps at most one group in flight ahead of the caller.
+        upload.wait_stream(current)
+        yield grids[span], patches

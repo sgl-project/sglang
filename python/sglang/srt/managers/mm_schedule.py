@@ -872,7 +872,7 @@ def _batch_encode_per_image_misses(
     """
     Collect cache misses across ALL per-image requests, deduplicate by hash and
     expected token count, encode and populate the cache. A custom encoder owns
-    chunking and can check the full output before cache admission.
+    chunking and receives empty lists on full hits for rank coordination.
 
     Returns:
         hash_to_embedding: mapping from (item.cache_key, token_count) to its full
@@ -946,6 +946,7 @@ def _batch_encode_per_image_misses(
                 data_embedding_func, miss_items, token_counts, device
             )
         else:
+            # Ranks may have different misses. Coordinate before batching locally.
             split_embeddings = encode_misses(miss_items, token_counts)
         for cache_key, emb in zip(unique_misses, split_embeddings):
             if embedding_cache.set(cache_key[0], EmbeddingResult(embedding=emb)):
@@ -954,6 +955,10 @@ def _batch_encode_per_image_misses(
                     emb = cached.embedding
             # Keep a local ref (no extra GPU memory) so assembly never fails due to LRU eviction.
             hash_to_embedding[cache_key] = emb
+    elif encode_misses is not None:
+        # A peer may still need this rank in the distributed image plan.
+        encode_misses([], [])
+
     return hash_to_embedding
 
 

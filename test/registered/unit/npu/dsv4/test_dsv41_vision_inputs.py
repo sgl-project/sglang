@@ -158,6 +158,25 @@ def test_fixed_image_spans_slice_and_reuse_full_entries():
         encode.assert_called_once_with([a, b])
 
 
+def test_fixed_image_spans_report_warm_spans_to_parallel_encoder():
+    image = _image(1, 3, 1)
+    mm = MultimodalInputs(mm_items=[image])
+    rows = torch.arange(12).view(3, 4)
+    cache = MultiModalStaticCache(4096)
+    cache.set(image.cache_key, mm_utils.EmbeddingResult(embedding=rows))
+    encode = Mock()
+    plan = Mock(return_value=[])
+    with patch.object(mm_utils, "embedding_cache", cache):
+        spans = _cpu_spans(encode, [mm], [0], [4], encode_misses=plan)
+    # A peer can still have a miss for the same image.
+    plan.assert_called_once()
+    assert plan.call_args.args[1:] == ([], [3])
+    encode.assert_not_called()
+    assert spans[0][0] == 1
+    torch.testing.assert_close(spans[0][1], rows, check_stride=True)
+    assert spans[0][1].data_ptr() == rows.data_ptr()
+
+
 def test_fixed_image_spans_delegate_unsupported_layouts_before_encoding():
     encode = Mock()
     a = _image(0, 3, 1)
@@ -210,6 +229,11 @@ def test_mixed_prefill_keeps_hash_ids_and_writes_only_the_visible_rows():
     original = ids.clone()
     with (
         patch.object(mm_utils, "embedding_cache", MultiModalStaticCache(0)),
+        patch.object(
+            vision_inputs,
+            "get_mm",
+            return_value=SimpleNamespace(mm_enable_dp_encoder=False),
+        ),
     ):
         model_ids, embeds = vision_inputs.prepare_image_embeddings(model, ids, batch)
 
@@ -267,6 +291,43 @@ class TestAscendVisionIntegration(CustomTestCase):
                 self.assertIs(first, second)
                 self.assertEqual(first.cu_seqlens.tolist(), [0, h * w])
                 self.assertEqual(first.actual_seq_lengths_cpu, [h * w])
+
+    def test_ascend_keeps_packed_lengths_on_host_and_rotary_on_device(self):
+        tower = _recording_tower([], layers=1)
+        device = torch.device("meta")
+        grids = ((2, 3), (1, 5))
+        for ascend in (False, True):
+            tower.uses_ascend_attention = ascend
+            cos, sin, md = tower.prepare_grids(grids, device)
+            self.assertEqual(cos.device, device)
+            self.assertEqual(sin.device, device)
+            self.assertEqual(md.actual_seq_lengths_cpu, [6, 11])
+            self.assertEqual(md.max_seqlen, 6)
+            expected = torch.device("cpu") if ascend else device
+            self.assertEqual(md.cu_seqlens.device, expected)
+            self.assertEqual(md.seq_lens.device, expected)
+            if ascend:
+                self.assertEqual(md.cu_seqlens.tolist(), [0, 6, 11])
+                self.assertEqual(md.seq_lens.tolist(), [6, 5])
+
+    def test_packed_grids_reset_rotary_and_isolate_attention(self):
+        seen = []
+        tower = _recording_tower(seen, layers=1)
+        grids = [(2, 3), (3, 2), (1, 5)]
+        patches = [torch.full((h * w, 8), i) for i, (h, w) in enumerate(grids)]
+        for x, grid in zip(patches, grids):
+            tower(x, *grid)
+        out = tower.forward_packed(patches, grids)
+        cos, sin, md = seen.pop()
+        self.assertTrue(torch.equal(cos, torch.cat([r[0] for r in seen])))
+        self.assertTrue(torch.equal(sin, torch.cat([r[1] for r in seen])))
+        self.assertEqual(md.cu_seqlens.tolist(), [0, 6, 12, 17])
+        self.assertEqual(md.actual_seq_lengths_cpu, [6, 12, 17])
+        self.assertEqual(md.max_seqlen, 6)
+        for x, y in zip(out, patches, strict=True):
+            self.assertTrue(torch.equal(x, y))
+        with self.assertRaises(ValueError):
+            tower.forward_packed(patches, grids[::-1])
 
     def test_encoder_can_defer_feature_move(self):
         from sglang.srt.managers.mm_schedule import _move_items_to_device

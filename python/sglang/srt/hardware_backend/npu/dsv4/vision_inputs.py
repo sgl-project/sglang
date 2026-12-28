@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Assemble DeepSeek V4.1 image rows on Ascend before context parallelism."""
 
+from functools import partial
 from itertools import accumulate
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import torch
 
-from sglang.srt.hardware_backend.npu.dsv4.vision import get_vit_grid
+from sglang.srt.hardware_backend.npu.dsv4.vision import (
+    encode_images_parallel,
+    prepare_image_groups,
+)
 from sglang.srt.hardware_backend.npu.dsv4.vision_preprocess import (
     materialize_image_npu,
     normalize_patches,
@@ -14,6 +18,7 @@ from sglang.srt.hardware_backend.npu.dsv4.vision_preprocess import (
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
 from sglang.srt.multimodal.deepseek_v41_image_processing import GPU_PLAN_KEY
+from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils.common import ceil_div
 
 
@@ -31,9 +36,11 @@ def pack_image_span(
     return torch.cat((start[None], rows.flatten(0, 1), end[None]))
 
 
-def encode_image_spans(model, items):
+def encode_image_spans(model, items, vision_forward=None):
     """Return one independently allocated embedding per image in miss order."""
     device, dtype = model.image_start.device, model.image_start.dtype
+    if vision_forward is None:
+        vision_forward = model.vision
 
     def prepare(item):
         item.reconstruct(device.index)
@@ -60,9 +67,16 @@ def encode_image_spans(model, items):
         )
 
     spans = []
-    for item in items:
-        h, w = get_vit_grid(item)
-        spans.append(project(model.vision(prepare(item), h, w), h, w))
+    for grids, patches in prepare_image_groups(model, items, prepare):
+        if len(grids) == 1:
+            h, w = grids[0]
+            spans.append(project(vision_forward(patches[0], h, w), h, w))
+            continue
+        outputs = model.vision.forward_packed(patches, grids)
+        # Align and assemble separately: odd grid borders must not share
+        # pixels and each entry in the embedding cache must own its storage.
+        spans.extend(project(x, h, w) for x, (h, w) in zip(outputs, grids, strict=True))
+        del outputs
     return spans
 
 
@@ -75,6 +89,7 @@ def get_fixed_image_spans(
     *,
     hidden_size: int,
     owner_rids: Optional[List[str]] = None,
+    encode_misses: Optional[Callable] = None,
 ) -> Optional[List[Tuple[int, torch.Tensor]]]:
     """Return packed destination offsets and cached image slices before CP.
 
@@ -82,6 +97,7 @@ def get_fixed_image_spans(
     embedder. An empty list means the active chunks contain only text.
     Each image has one inclusive prompt range. Encoders must return rows in
     miss order with stable storage, since the cache may retain them directly.
+    The parallel callback receives every overlapping span size, even on hits.
     """
     # Length arrays may include trailing padding for data parallelism.
     num_requests = len(mm_inputs)
@@ -116,10 +132,18 @@ def get_fixed_image_spans(
             )
         )
 
+    def encode(items, **kwargs):
+        mm_schedule._move_items_to_device(items, device, embedder)
+        return embedder(items, **kwargs)
+
     def encode_batch(misses, token_counts):
-        outputs = mm_schedule._encode_image_misses_in_chunks(
-            embedder, misses, token_counts, device
-        )
+        if encode_misses is None:
+            outputs = encode(misses) if misses else []
+        else:
+            # Overlap is shared across ranks. Local cache contents are not.
+            sizes = [count for req in requests for _, count, _, _ in req.overlapping]
+            outputs = encode_misses(encode, misses, sizes) if sizes else []
+
         # Reject malformed results before admitting any entry. In particular,
         # copy_ would silently broadcast a width of one to the entire row.
         for count, rows in zip(token_counts, outputs, strict=True):
@@ -151,6 +175,11 @@ def prepare_image_embeddings(model, input_ids, batch):
     model_ids = input_ids.masked_fill(
         input_ids >= MM_PAD_SHIFT_VALUE, model.config.image_token_id
     )
+    parallel_encoder = None
+    if get_mm().mm_enable_dp_encoder and get_parallel().attn_tp_size > 1:
+        parallel_encoder = partial(
+            encode_images_parallel, get_parallel().attn_tp_group, model
+        )
     spans = get_fixed_image_spans(
         model.get_image_feature,
         batch.mm_inputs,
@@ -159,6 +188,7 @@ def prepare_image_embeddings(model, input_ids, batch):
         model_ids.device,
         hidden_size=model.config.hidden_size,
         owner_rids=batch.rids,
+        encode_misses=parallel_encoder,
     )
     if spans is None:
         return model_ids, model._prepare_mm_embeddings(input_ids, batch)
