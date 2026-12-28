@@ -752,7 +752,7 @@ entries keep the official `black-forest-labs/FLUX.2-dev-NVFP4` and
     <tr>
       <td><code>NVFP4</code></td>
       <td><code>black-forest-labs/FLUX.2-klein-4B</code></td>
-      <td><code>--model-path</code></td>
+      <td><code>{"--model-path"}</code></td>
       <td><code>black-forest-labs/FLUX.2-klein-4b-nvfp4</code></td>
       <td>packed-QKV load path with NVFP4 attention projections, BF16-vs-NVFP4 B300 image comparison and benchmark at 512, 1024, and 2048</td>
       <td>official raw single-file repo; config and non-transformer components come from the base model. Unlike FLUX.2-dev, <code>txt_attn.qkv</code> is NVFP4</td>
@@ -760,7 +760,7 @@ entries keep the official `black-forest-labs/FLUX.2-dev-NVFP4` and
     <tr>
       <td><code>NVFP4</code></td>
       <td><code>black-forest-labs/FLUX.2-klein-9B</code></td>
-      <td><code>--model-path</code></td>
+      <td><code>{"--model-path"}</code></td>
       <td><code>black-forest-labs/FLUX.2-klein-9b-nvfp4</code></td>
       <td>BF16-vs-NVFP4 image comparison and benchmark on GB300 and DGX Spark (GB10) at 512, 1024, and 2048</td>
       <td>same layout and load path as Klein-4B; gated repo, so accept the license on Hugging Face and set <code>HF_TOKEN</code></td>
@@ -768,7 +768,7 @@ entries keep the official `black-forest-labs/FLUX.2-dev-NVFP4` and
     <tr>
       <td><code>NVFP4</code></td>
       <td><code>black-forest-labs/FLUX.2-klein-base-4B</code></td>
-      <td><code>--model-path</code></td>
+      <td><code>{"--model-path"}</code></td>
       <td><code>black-forest-labs/FLUX.2-klein-base-4b-nvfp4</code></td>
       <td>BF16-vs-NVFP4 image comparison and benchmark on DGX Spark (GB10) at 512 and 1024 (50 steps, CFG)</td>
       <td>unlike the distilled repos, also keeps <code>transformer_blocks.0.attn.to_out.0</code> and <code>to_add_out</code> in BF16</td>
@@ -776,7 +776,7 @@ entries keep the official `black-forest-labs/FLUX.2-dev-NVFP4` and
     <tr>
       <td><code>NVFP4</code></td>
       <td><code>black-forest-labs/FLUX.2-klein-base-9B</code></td>
-      <td><code>--model-path</code></td>
+      <td><code>{"--model-path"}</code></td>
       <td><code>black-forest-labs/FLUX.2-klein-base-9b-nvfp4</code></td>
       <td>BF16-vs-NVFP4 image comparison and benchmark on DGX Spark (GB10) at 512 and 1024 (50 steps, CFG)</td>
       <td>same BF16 layers as Klein-base-4B; gated repo, so accept the license on Hugging Face and set <code>HF_TOKEN</code></td>
