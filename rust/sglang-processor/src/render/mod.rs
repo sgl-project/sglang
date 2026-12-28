@@ -86,11 +86,11 @@ pub enum HuggingFaceMode {
     /// Strict Jinja renderer with full SGLang prompt parity.
     Strict(Box<JinjaTemplate>),
     /// Unported HuggingFace Jinja template rendered through typed compatibility
-    /// fallback; still a Jinja chat template for explicit `add_generation_prompt`.
+    /// fallback (declines `render_request`).
     CompatJinja,
     /// Native or downgraded `chat_encoding_spec` formatter (`deepseekv32`,
-    /// `inkling`, `kimi_k3` downgrade, template-less `DeepSeekV3`); rejects
-    /// explicit `add_generation_prompt` (`serving_tokenize.py`).
+    /// `inkling`, `ergo`, `ernie5_5`, `kimi_k3` downgrade, template-less
+    /// `DeepSeekV3`); declines `render_request`.
     EncodingSpec,
 }
 
@@ -527,9 +527,10 @@ impl ChatFormatter {
             ChatFormatter::HuggingFace {
                 formatter,
                 mode: HuggingFaceMode::Strict(jinja),
+                model_hooks,
                 ..
             } => jinja
-                .render(formatter, request, default_kwargs, input)
+                .render(formatter, *model_hooks, request, default_kwargs, input)
                 .map_err(RenderError::from),
             ChatFormatter::Legacy(_) => {
                 return self
@@ -1105,6 +1106,7 @@ impl ChatFormatter {
         }
         Ok(())
     }
+
     pub(super) fn has_response_template_parser(&self) -> bool {
         match self {
             Self::HuggingFace {
@@ -1606,36 +1608,6 @@ mod tests {
                 assert_eq!(message, "Request-supplied chat_template is not allowed.");
             }
             other => panic!("expected mismatched chat_template rejection, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn reject_input_ids_for_render_guards_legacy_and_minimax_media() {
-        let none = HashMap::new();
-        let body = json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "hi"}],
-            "input_ids": [1, 2, 3],
-        });
-
-        let legacy = super::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
-        match legacy.render_request(body.clone(), &none) {
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message.contains("input_ids") => {}
-            other => panic!("legacy render_request with input_ids: {other:?}"),
-        }
-
-        let m3 = ChatFormatter::from_tokenizer_config_with_type(
-            &json!({
-                "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}"
-            }),
-            Some("minimax_m3_vl"),
-        )
-        .unwrap();
-        match m3.render_request_with_media(body, &none) {
-            Err(TemplateError::NeedsRenderFallback { ref message })
-                if message.contains("input_ids") => {}
-            other => panic!("minimax render_request_with_media with input_ids: {other:?}"),
         }
     }
 

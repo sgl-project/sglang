@@ -484,7 +484,7 @@ pub(super) fn tool_arguments(message: &mut Value) -> impl Iterator<Item = &mut V
 }
 
 /// `Tool.model_dump()`, preserving `type` and optional `defer_loading`.
-pub(in crate::render) fn tool_model_dump(tool: &Value, input: ChatInput) -> Result<Value, String> {
+fn tool_model_dump(tool: &Value, input: ChatInput) -> Result<Value, String> {
     let fields = validate_declaration(tool)?;
     let tool_defer_loading = fields.tool_defer_loading;
     let function = dump_function(tool, fields, input);

@@ -151,6 +151,17 @@ pub(super) fn needs_unported_jinja_normalizer(template: &str) -> bool {
             && template.contains("no_think"))
         || (template.contains("low_effort") && template.contains("truncate_history_thinking"))
 }
+
+/// Model types whose Python serving path applies tokenizer or kwarg rules
+/// (`serving_chat.py`, `python_chat_template.py`, `chat_encoding.py`) that
+/// generic `JinjaTemplate` does not replicate.
+pub(super) fn model_type_needs_unported_jinja_normalizer(model_type: &str) -> bool {
+    matches!(
+        model_type.to_ascii_lowercase().as_str(),
+        "qwen4" | "qwen4_moe" | "ernie5_5_moe" | "nemotron_parse"
+    )
+}
+
 /// Evaluate `parser/template_detection.py::REASONING_MODE_RULES` in exact rule order.
 fn detect_reasoning_mode(template: &str) -> ThinkingPolicy {
     if let Some(policy) = fixed_checkpoint_policy(template) {
