@@ -3477,7 +3477,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       ? "error"
       : (scopeIsVerified("request") ? (verification.request || verifyStatus) : "unverified");
     const selectedOption = (dim) => (dim.options || []).find((option) => option.id === sel[dim.id]);
-    const deviceLabel = HARDWARE_CATALOG.npu.some((hw) => hw.id === sel.hw) ? "NPU" : "GPU";
+    const customHardware = config.hardware?.find((hw) => hw.id === sel.hw);
+    const isNpu = customHardware ? customHardware.vendor === "npu" : HARDWARE_CATALOG.npu.some((hw) => hw.id === sel.hw);
+    const deviceLabel = isNpu ? "NPU" : "GPU";
     const hardwareLabel = hwGroups.flatMap((group) => group.items)
       .find((hardware) => hardware.id === sel.hw)?.label || sel.hw.toUpperCase();
     const selectedHwDesc = hwGroups.flatMap((g) => g.items).find((item) => item.id === sel.hw)?.description || "";
