@@ -18,7 +18,7 @@ Quantized MoE models are covered separately in
 
 ### Install From Source
 
-Currently SGLang XPU only supports installation from source. Please refer to ["Getting Started on Intel GPU"](https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html) to install XPU dependency.
+To install SGLang XPU from source, please refer to ["Getting Started on Intel GPU"](https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html) to install XPU dependency.
 
 ```bash Command
 # Below commands shows Ubuntu/Debian OS as example, other OS requires similar command change
@@ -125,11 +125,13 @@ It is recommended to use Docker for setting up the SGLang environment.
 #### Pull from Docker Hub
 
 Pull the prebuilt docker image of SGLang package releases from the [`lmsysorg/sglang-xpu`](https://hub.docker.com/r/lmsysorg/sglang-xpu/tags) repository, tagged by version (`lmsysorg/sglang-xpu:vX.Y.Z`).
-Releases earlier than v1.0.1 stay in `lmsysorg/sglang` with an `xpu` suffix (see [Docker image repositories](/docs/get-started/install#docker-image-repositories)), so v1.0.0 is pulled with:
+For example, pull [v1.0.1](https://hub.docker.com/r/lmsysorg/sglang-xpu/tags?name=v1.0.1) with:
 
 ```bash Command
-docker pull lmsysorg/sglang:v1.0.0-xpu
+docker pull lmsysorg/sglang-xpu:v1.0.1
 ```
+
+Releases earlier than v1.0.1 stay in `lmsysorg/sglang` with an `xpu` suffix (see [Docker image repositories](/docs/get-started/install#docker-image-repositories)).
 
 #### Build from Dockerfile
 
@@ -446,6 +448,36 @@ via `--cuda-graph-backend-prefill` or `--cuda-graph-config`.
 | In-graph event synchronization | Not supported (use `SGLANG_ENABLE_WAR_BARRIER=1` and `SGLANG_FORCE_COARSE_WAR_BARRIER=1` for stream-level sync) |
 | Two-batch overlap (`--enable-two-batch-overlap`) | Not yet supported |
 | Decode breakable graph (`--cuda-graph-backend-decode breakable`) | Not yet supported |
+
+## Speculative Decoding on Intel XPU
+
+XPU accepts `EAGLE`, `EAGLE3`, `NEXTN` (MTP), `STANDALONE`, `NGRAM`, `DFLASH` and
+`DSPARK`. XPU nightly CI covers `EAGLE`, `EAGLE3`, `NGRAM` and `DFLASH` on the `triton`
+and `intel_xpu` attention backends, including tree drafts (`--speculative-eagle-topk`
+greater than 1) on the paged `intel_xpu` KV cache. For example, the EAGLE3 setup that
+XPU nightly CI runs:
+
+```bash
+python -m sglang.launch_server \
+    --model-path meta-llama/Llama-3.1-8B-Instruct --device xpu \
+    --attention-backend intel_xpu \
+    --speculative-algorithm EAGLE3 \
+    --speculative-draft-model-path lmsys/sglang-EAGLE3-LLaMA3.1-Instruct-8B \
+    --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens 6
+```
+
+Limitations:
+
+- `EAGLE`, `EAGLE3`, `NEXTN`, `STANDALONE`, `NGRAM` and `DFLASH` verify greedily: the
+  target's argmax is committed, so `temperature`, `top_p`, `top_k` and `min_p` have no
+  effect while speculative decoding is on. The server logs a warning the first time it
+  verifies a sampled request.
+- `--speculative-use-rejection-sampling` and `--speculative-use-block-verification` are
+  rejected on XPU.
+- With `--tp` greater than 1 and the XPU decode graph (on by default), `DSPARK` drafts are
+  all rejected ([#45034](https://github.com/sgl-project/sglang/issues/45034)). Pass
+  `--disable-decode-cuda-graph` when running `DSPARK` at `--tp` greater than 1.
+- Speculative decoding on DSA models (DeepSeek-V3.2, GLM-5) is not supported on XPU yet.
 
 ## Decode Context Parallel (DCP) on Intel XPU [Experimental]
 
