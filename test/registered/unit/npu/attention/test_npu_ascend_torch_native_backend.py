@@ -503,6 +503,30 @@ class TestRunSdpaForwardExtend(CustomTestCase):
         )
         self.assertEqual(result.shape, (total_q, H, D))
 
+    def test_noncausal_sliding_window_values(self):
+        query = torch.zeros(4, 1, 8)
+        keys = torch.zeros(6, 1, 8)
+        values = torch.arange(6, dtype=torch.float32).view(6, 1, 1).expand_as(keys)
+        expected = torch.tensor([2.0, 3.0, 4.0, 4.5]).view(4, 1, 1).expand_as(query)
+
+        for cap in (0.0, 2.0):
+            with self.subTest(logit_cap=cap):
+                result = self.backend.run_sdpa_forward_extend(
+                    query,
+                    torch.empty_like(query),
+                    keys,
+                    values,
+                    torch.arange(6).unsqueeze(0),
+                    torch.tensor([0]),
+                    torch.tensor([6]),
+                    torch.tensor([2]),
+                    torch.tensor([4]),
+                    causal=False,
+                    sliding_window_size=1,
+                    logit_cap=cap,
+                )
+                torch.testing.assert_close(result, expected)
+
     def test_extend_with_full_to_swa_mapping(self):
         H, D = 2, 8
         extend_prefix_lens = torch.tensor([0], dtype=torch.int32)

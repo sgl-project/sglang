@@ -224,6 +224,19 @@ class AscendTorchNativeAttnBackend:
                 start_q, start_kv = end_q, end_kv
                 continue
 
+            attn_mask = None
+            if (
+                is_swa_self_attn
+                and not causal
+                and redundant_len > sliding_window_size + 1
+            ):
+                attn_mask = torch.ones(
+                    (redundant_len, redundant_len),
+                    dtype=torch.bool,
+                    device=per_req_query.device,
+                )
+                attn_mask.tril_(sliding_window_size).triu_(-sliding_window_size)
+
             if logit_cap > 0:
                 per_req_out_redundant = (
                     self.scaled_dot_product_attention_with_softcapping(
@@ -232,6 +245,7 @@ class AscendTorchNativeAttnBackend:
                         per_req_value.unsqueeze(0),
                         enable_gqa=enable_gqa,
                         scale=scaling,
+                        attn_mask=attn_mask,
                         is_causal=causal,
                         logit_cap=logit_cap,
                         logit_capping_method=logit_capping_method,
@@ -247,6 +261,7 @@ class AscendTorchNativeAttnBackend:
                         per_req_value.unsqueeze(0),
                         enable_gqa=enable_gqa,
                         scale=scaling,
+                        attn_mask=attn_mask,
                         is_causal=causal,
                     )
                     .squeeze(0)
