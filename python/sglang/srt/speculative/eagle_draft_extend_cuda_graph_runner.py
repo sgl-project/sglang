@@ -695,6 +695,12 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         raw_bs = forward_batch.batch_size
         num_tokens = forward_batch.input_ids.shape[0]
+        # The captured graph finds a request's rows by this width; QSA may score each
+        # such group with one row's page table.
+        assert num_tokens == raw_bs * self.captured_req_width, (
+            f"draft extend of {raw_bs} requests has {num_tokens} rows, "
+            f"expected {self.captured_req_width} per request"
+        )
         if self.require_mlp_tp_gather:
             max_num_tokens = max(forward_batch.global_num_tokens_cpu)
             max_batch_size = (

@@ -134,6 +134,16 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                 self.assertEqual(runner.buffers.out_cache_loc.numel(), 4 * 6)
                 self.assertEqual(runner.buffers.select_index.tolist(), [5, 11, 17, 23])
 
+    def test_replay_refuses_a_request_without_the_captured_width(self):
+        # Two requests at the captured width of 6 have 12 rows, not 11.
+        batch = SimpleNamespace(
+            batch_size=2,
+            input_ids=torch.zeros(11, dtype=torch.int64),
+            out_cache_loc=torch.zeros(11, dtype=torch.int64),
+        )
+        with self.assertRaisesRegex(AssertionError, "expected 6 per request"):
+            self._runner().execute(batch, select_index=torch.tensor([5, 10]))
+
     def test_top1_in_graph_needs_one_pp_stage_overlap_and_no_persistence(self):
         # Graph-owned rows must be consumed before another graph replays: the last
         # PP stage sends them after later microbatches replay, and without overlap
