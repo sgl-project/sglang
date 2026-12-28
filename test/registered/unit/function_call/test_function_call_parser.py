@@ -641,6 +641,34 @@ class TestPythonicDetector(unittest.TestCase):
             json.loads(calls[0].parameters), {"query": "line one\nline two"}
         )
 
+    def test_raw_string_preserves_literal_tab(self):
+        """A raw string's literal tab must not become a backslash escape."""
+        text = '[search(query=r"a\tb")]'
+        content, calls = FunctionCallParser(self.tools, "pythonic").parse_non_stream(
+            text
+        )
+
+        self.assertEqual(content, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0].parameters), {"query": "a\tb"})
+
+    def test_streaming_raw_string_preserves_literal_tab(self):
+        """Character-by-character streaming must preserve a raw string tab."""
+        text = '[search(query=r"a\tb")]'
+        parser = FunctionCallParser(self.tools, "pythonic")
+        content, calls = "", []
+        for char in text:
+            delta, items = parser.parse_stream_chunk(char)
+            content += delta
+            calls.extend(items)
+        delta, items = parser.parse_stream_end()
+        content += delta
+        calls.extend(items)
+
+        self.assertEqual(content, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0].parameters), {"query": "a\tb"})
+
     def test_invalid_call_is_returned_as_content(self):
         """An invalid call block must remain visible as normal text."""
         texts = [

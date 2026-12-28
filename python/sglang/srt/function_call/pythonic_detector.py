@@ -76,7 +76,10 @@ class PythonicDetector(BaseFormatDetector):
         normal_text = normal_text_before + normal_text_after
 
         try:
-            module = safe_ast_parse(_escape_ctrl_chars_in_strings(tool_call_text))
+            try:
+                module = safe_ast_parse(tool_call_text)
+            except (SyntaxError, ValueError):
+                module = safe_ast_parse(_escape_ctrl_chars_in_strings(tool_call_text))
             parsed = getattr(module.body[0], "value", None)
             if not (
                 isinstance(parsed, ast.List)
