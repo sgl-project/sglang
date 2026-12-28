@@ -282,6 +282,18 @@ class TestSmallMMoeGfx950I128(TestSmallMMoeGfx950):
     INTER, CAP = 128, 56
 
 
+class TestSmallMMoeGfx950I128FusedShared(TestSmallMMoeGfx950I128):
+    """The 11-slot kernel at 128 columns: top-10 plus the fused shared expert, which every token uses."""
+
+    TOPK = 11
+
+    def _routing(self, tok):
+        routed = [torch.randperm(self.E - 1)[: self.TOPK - 1] for _ in range(tok)]
+        ids = torch.nn.functional.pad(torch.stack(routed), (0, 1), value=self.E - 1)
+        wts = torch.softmax(torch.randn(tok, self.TOPK, device=self.dev), -1)
+        return ids.to(self.dev, torch.int32).contiguous(), wts.contiguous()
+
+
 @unittest.skipUnless(_gfx950(), "gfx950 (MI35x) only")
 class TestSmallMMoeFp8Gfx950(CustomTestCase):
     """FP8 block-scale (e4m3fn, fp32 scale per 128x128 tile) at the TP4 / TP8 per-rank intermediates 256 / 128."""
