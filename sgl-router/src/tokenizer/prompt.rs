@@ -70,7 +70,7 @@ pub(crate) fn request_tokens_for_worker(
     }
     // shortcut: Estimate from full tool history until renderers can preserve oversized integers.
     if sglang_processor::openai::has_bigint_tool_arguments(value) {
-        let history = match sglang_processor::jinja_tools(value) {
+        let history = match sglang_processor::jinja_tools(value).ok()? {
             Some(tools) => serde_json::to_string(&(&value["messages"], tools)),
             None => serde_json::to_string(&value["messages"]),
         }
