@@ -255,6 +255,8 @@ class OpenAIServingCompletion(OpenAIServingBase):
                 get_serving().stream_response_default_include_usage,
             )
 
+            if getattr(adapted_request, "stream", False):
+                adapted_request._stream_text_delta = True
             async for content in self.tokenizer_manager.generate_request(
                 adapted_request, raw_request
             ):
@@ -349,11 +351,16 @@ class OpenAIServingCompletion(OpenAIServingBase):
                         chunk_prompt_token_ids = content.get("prompt_token_ids")
 
                 # Generate delta
-                if get_serving().incremental_streaming_output:
+                if (
+                    "_text_is_delta" in content
+                    or get_serving().incremental_streaming_output
+                ):
                     delta = text
+                    if is_first_chunk:
+                        stream_offsets[index] = 0
                 else:
                     delta = text[offset:]
-                stream_offsets[index] = len(content["text"])
+                    stream_offsets[index] = len(content["text"])
 
                 # Abort with an explicit error status_code is a system error
                 # (timeout, OOM, validation): emit a streaming error chunk.

@@ -422,6 +422,9 @@ class ReqState:
     # delta directly without rebuilding the full output prefix.
     text: str = ""
     text_chunks: List[str] = dataclasses.field(default_factory=list)
+    # Cursor into ``text_chunks`` for delta-only streaming consumers; chunks stay
+    # retained (O(N) pointers) so late observers always see the full text.
+    text_delta_offset: int = 0
 
     def append_text(self, chunk: str):
         if chunk:
@@ -436,7 +439,23 @@ class ReqState:
         if self.text_chunks:
             self.text += "".join(self.text_chunks)
             self.text_chunks.clear()
+            self.text_delta_offset = 0
         return self.text
+
+    def peek_text(self) -> str:
+        if not self.text_chunks:
+            return self.text
+        return self.text + "".join(self.text_chunks)
+
+    def pop_text_delta(self) -> str:
+        chunks = self.text_chunks
+        offset = self.text_delta_offset
+        n = len(chunks)
+        if offset >= n:
+            return ""
+        delta = chunks[offset] if n - offset == 1 else "".join(chunks[offset:])
+        self.text_delta_offset = n
+        return delta
 
     def update_request_stats(
         self, request_stats: Optional[List[Optional[RequestOutputStats]]], i: int
@@ -3126,6 +3145,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             or bool(self.crash_dump_folder)
         )
 
+    def _logs_output_text_on_finish(self) -> bool:
+        request_logger = getattr(self, "request_logger", None)
+        return bool(
+            request_logger is not None
+            and getattr(request_logger, "log_requests", False)
+            and request_logger.logs_output_field_on_finish("text")
+        )
+
     def expect_predecessor_dispatch(self, rid: str) -> None:
         """Record that ``rid`` is expected to dispatch before any dependent window."""
         state = self.rid_to_state.get(rid)
@@ -3874,6 +3901,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
         is_stream = getattr(obj, "stream", False)
+        incremental_stream = is_stream and self.incremental_streaming_output
+        text_delta_only = (
+            is_stream
+            and not incremental_stream
+            and getattr(obj, "_stream_text_delta", False)
+        )
         # 0.0 polls on the first output, catching a client lost while queued.
         next_disconnect_poll = 0.0
         while True:
@@ -3907,7 +3940,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             # With incremental streaming, each chunk is a delta — coalesce
             # multiple queued chunks to avoid dropping token ids.
-            incremental_stream = is_stream and self.incremental_streaming_output
             if incremental_stream and len(out_list) > 1:
                 out = self._coalesce_streaming_chunks(
                     out_list,
@@ -3936,7 +3968,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 and "text" in out
                 and out["text"] is None
             ):
-                out["text"] = state.get_text()
+                if text_delta_only:
+                    out["text"] = state.pop_text_delta()
+                    out["_text_is_delta"] = True
+                else:
+                    out["text"] = state.get_text()
 
             # Flattened so the downstream finished/logging/metrics logic is shared.
             if out.get("beam_results"):
@@ -3952,15 +3988,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     out["meta_info"]["response_sent_to_client_ts"] = (
                         state.time_stats.get_response_sent_to_client_realtime()
                     )
+                log_out = out
+                need_export = self.request_metrics_exporter_manager.exporter_enabled()
+                if (
+                    text_delta_only
+                    and out.get("_text_is_delta")
+                    and (self.request_logger.log_requests or need_export)
+                ):
+                    log_out = {k: v for k, v in out.items() if k != "_text_is_delta"}
+                    if need_export or self._logs_output_text_on_finish():
+                        log_out["text"] = state.get_text()
                 self.request_logger.log_finished_request(
                     obj,
-                    out,
+                    log_out,
                     request=request,
                 )
 
-                if self.request_metrics_exporter_manager.exporter_enabled():
+                if need_export:
                     asyncio.create_task(
-                        self.request_metrics_exporter_manager.write_record(obj, out)
+                        self.request_metrics_exporter_manager.write_record(obj, log_out)
                     )
 
                 # Check if this was an abort/error created by scheduler
@@ -4966,7 +5012,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         }
                     elif state.finished:
                         out_dict = {
-                            "text": state.get_text(),
+                            "text": (
+                                None
+                                if getattr(state.obj, "_stream_text_delta", False)
+                                else state.get_text()
+                            ),
                             "output_ids": state.output_ids.copy(),
                             "meta_info": meta_info,
                         }
@@ -5110,7 +5160,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # that may shut the engine down, and the token map record counts only
             # what dump_request_list already holds.
             if self.dump_requests_folder and dumpable:
-                self.dump_requests(state, out_dict)
+                self.dump_requests(
+                    state, self._materialize_dump_out_dict(state, out_dict)
+                )
 
             if out_dict is not None:
                 state.out_list.append(out_dict)
@@ -5157,7 +5209,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 else:
                     self.collect_metrics(state, recv_obj, i, request_stats)
             if self.crash_dump_folder and dumpable:
-                self.record_request_for_crash_dump(state, out_dict)
+                self.record_request_for_crash_dump(
+                    state, self._materialize_dump_out_dict(state, out_dict)
+                )
 
         if itl_hist is not None:
             self.metrics_collector.observe_inter_token_latency_batch(
@@ -5675,6 +5729,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 time_per_output_token=time_per_output_token,
             )
 
+    @staticmethod
+    def _materialize_dump_out_dict(
+        state: ReqState, out_dict: Optional[dict]
+    ) -> Optional[dict]:
+        if (
+            out_dict is not None
+            and "text" in out_dict
+            and (out_dict["text"] is None or "_text_is_delta" in out_dict)
+        ):
+            return {
+                **{k: v for k, v in out_dict.items() if k != "_text_is_delta"},
+                "text": state.peek_text(),
+            }
+        return out_dict
+
     def dump_requests(self, state: ReqState, out_dict: dict):
         if self.dump_requests_exclude_meta_keys and isinstance(
             out_dict.get("meta_info"), dict
@@ -5996,8 +6065,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if is_generate and state.obj.return_sampling_mask:
             _add_sampling_mask_to_meta_info(meta_info, state, None, finished=True)
 
+        text_delta_only = (
+            is_stream
+            and not self.incremental_streaming_output
+            and getattr(state.obj, "_stream_text_delta", False)
+        )
         output_ids = state.output_ids
-        text = state.get_text()
+        text = None if text_delta_only else state.get_text()
         if drop_output:
             output_ids, text = [], ""
             meta_info["routed_experts"] = ""

@@ -49,6 +49,7 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     BatchEmbeddingOutput,
     BatchStrOutput,
     BatchTokenizedGenerateReqInput,
+    ConfigureLoggingReq,
     EmbeddingReqInput,
     GenerateReqInput,
     RequestOutputStats,
@@ -3528,6 +3529,282 @@ class TestReadsInputIdsLate(CustomTestCase):
                 tm._send_one_request.assert_awaited_once()
                 self.assertEqual(out["input_ids"] is None, released)
                 self.assertEqual(out["released"], released)
+
+
+class TestStreamTextDeltaFastPath(CustomTestCase):
+    @staticmethod
+    def _make_delta_tm(case, *, incremental=False, log_level=None, dump_folder=""):
+        tm = _make_tokenizer_manager(case)
+        tm.incremental_streaming_output = incremental
+        tm.dump_requests_folder = dump_folder
+        tm.dump_requests_threshold = 1000
+        tm.dump_requests_exclude_meta_keys = []
+        tm.dump_request_list = []
+        tm.request_logger = RequestLogger(
+            log_requests=log_level is not None,
+            log_requests_level=log_level if log_level is not None else 0,
+            log_requests_format="text",
+            log_requests_target=None,
+        )
+        tm.request_metrics_exporter_manager = Mock(
+            exporter_enabled=Mock(return_value=False)
+        )
+        return tm
+
+    @staticmethod
+    def _batch_out(rid: str, text: str, tid: int, finished_reason=_NOT_FINISHED):
+        out = _make_batch_str_output(rid, finished_reason=finished_reason)
+        out.output_strs = [text]
+        out.output_ids_flat = array("q", [tid])
+        out.output_ids_offsets = [0, 1]
+        out.completion_tokens = [1]
+        return out
+
+    async def _run_stream(self, tm, chunks, *, stream_text_delta: bool, coalesce=1):
+        obj = GenerateReqInput(rid="dr", text="hi", stream=True, sampling_params={})
+        if stream_text_delta:
+            obj._stream_text_delta = True
+        state = ReqState(
+            out_list=[],
+            finished=False,
+            event=asyncio.Event(),
+            obj=obj,
+            time_stats=APIServerReqTimeStats(),
+        )
+        tm.rid_to_state[obj.rid] = state
+        gen = tm._stream_one_response(obj=obj, state=state, request=None)
+        emitted, idx = [], 0
+        while idx < len(chunks):
+            end = min(idx + coalesce, len(chunks))
+            for text, tid, fr in chunks[idx:end]:
+                await tm._handle_batch_output(
+                    self._batch_out(obj.rid, text, tid, finished_reason=fr)
+                )
+            idx = end
+            emitted.append(await gen.__anext__())
+        with self.assertRaises(StopAsyncIteration):
+            await gen.__anext__()
+        return emitted, state
+
+    def test_short_long_coalesced_stop_and_cumulative_equivalence(self):
+        short_chunks = [
+            ("Hel", 1, _NOT_FINISHED),
+            ("", 2, _NOT_FINISHED),
+            ("lo 世界", 3, _NOT_FINISHED),
+            (" 🚀", 4, _NOT_FINISHED),
+            ("!", 5, {"type": "stop", "matched": "<END>"}),
+        ]
+        long_chunks = [
+            (f"tok{i % 10}", i + 1, {"type": "stop"} if i == 511 else _NOT_FINISHED)
+            for i in range(512)
+        ]
+
+        async def run():
+            # Default cumulative contract (/generate) stays unchanged.
+            tm_cum = self._make_delta_tm(self, incremental=False)
+            cum_outs, _ = await self._run_stream(
+                tm_cum, short_chunks, stream_text_delta=False
+            )
+            self.assertEqual(
+                [o["text"] for o in cum_outs],
+                ["Hel", "Hel", "Hello 世界", "Hello 世界 🚀", "Hello 世界 🚀!"],
+            )
+            self.assertTrue(all("_text_is_delta" not in o for o in cum_outs))
+
+            # Global incremental_streaming_output=True stays unchanged.
+            tm_inc = self._make_delta_tm(self, incremental=True)
+            inc_outs, _ = await self._run_stream(
+                tm_inc, short_chunks, stream_text_delta=True, coalesce=2
+            )
+            self.assertEqual("".join(o["text"] for o in inc_outs), "Hello 世界 🚀!")
+
+            # Request-scoped delta path: short + long + coalesced wakeups.
+            for chunks, coal_list in ((short_chunks, (1, 2, 4)), (long_chunks, (1, 8))):
+                expected = "".join(t for t, _, _ in chunks)
+                for coal in coal_list:
+                    tm_d = self._make_delta_tm(self, incremental=False)
+                    outs, state = await self._run_stream(
+                        tm_d, chunks, stream_text_delta=True, coalesce=coal
+                    )
+                    self.assertEqual("".join(o["text"] for o in outs), expected)
+                    self.assertEqual(state.text, "")
+                    self.assertEqual(state.text_delta_offset, len(state.text_chunks))
+                    self.assertTrue(all(o.get("_text_is_delta") for o in outs))
+
+        asyncio.run(run())
+
+    def test_late_observers_abort_and_batch_propagation(self):
+        chunks = [
+            ("A", 1, _NOT_FINISHED),
+            ("中🚀", 2, _NOT_FINISHED),
+            ("B", 3, {"type": "stop"}),
+        ]
+
+        async def run():
+            # (a) Only request_metrics_exporter_manager enabled on normal finish
+            # and graceful abort: exporter sees full text without _text_is_delta,
+            # while client receives exact deltas without duplication/drop.
+            tm_exp = self._make_delta_tm(self)
+            exported = []
+
+            async def _write_record(obj, out):
+                exported.append((obj.rid, out))
+
+            tm_exp.request_metrics_exporter_manager = Mock(
+                exporter_enabled=Mock(return_value=True),
+                write_record=AsyncMock(side_effect=_write_record),
+            )
+            outs, _ = await self._run_stream(tm_exp, chunks, stream_text_delta=True)
+            await asyncio.sleep(0)
+            self.assertEqual([o["text"] for o in outs], ["A", "中🚀", "B"])
+            self.assertEqual(len(exported), 1)
+            self.assertEqual(exported[0][0], "dr")
+            self.assertEqual(exported[0][1]["text"], "A中🚀B")
+            self.assertNotIn("_text_is_delta", exported[0][1])
+
+            # Graceful abort with one already-emitted chunk and one queued chunk.
+            obj = GenerateReqInput(rid="ab", text="hi", stream=True, sampling_params={})
+            obj._stream_text_delta = True
+            state = ReqState(
+                out_list=[],
+                finished=False,
+                event=asyncio.Event(),
+                obj=obj,
+                time_stats=APIServerReqTimeStats(),
+            )
+            tm_exp.rid_to_state[obj.rid] = state
+            gen = tm_exp._stream_one_response(obj=obj, state=state, request=None)
+            await tm_exp._handle_batch_output(self._batch_out(obj.rid, "A中", 1))
+            self.assertEqual((await gen.__anext__())["text"], "A中")
+            await tm_exp._handle_batch_output(self._batch_out(obj.rid, "🚀B", 2))
+            tm_exp._handle_abort_req(_make_abort_req(obj.rid))
+            final = await gen.__anext__()
+            await asyncio.sleep(0)
+            self.assertEqual(final["text"], "🚀B")
+            self.assertTrue(final["_text_is_delta"])
+            self.assertEqual(final["meta_info"]["finish_reason"]["type"], "abort")
+            self.assertEqual(len(exported), 2)
+            self.assertEqual(exported[1][0], "ab")
+            self.assertEqual(exported[1][1]["text"], "A中🚀B")
+            self.assertNotIn("_text_is_delta", exported[1][1])
+
+            # (b) & (c) Dynamically enabling RequestLogger level 2 and
+            # dump_requests_folder mid-stream before the final chunk still
+            # delivers the complete text ("A中🚀B") to both observers.
+            tm_dyn = self._make_delta_tm(self)
+            logged = []
+            obj_d = GenerateReqInput(
+                rid="dyn", text="hi", stream=True, sampling_params={}
+            )
+            obj_d._stream_text_delta = True
+            state_d = ReqState(
+                out_list=[],
+                finished=False,
+                event=asyncio.Event(),
+                obj=obj_d,
+                time_stats=APIServerReqTimeStats(),
+                prompt_released=False,
+            )
+            tm_dyn.rid_to_state[obj_d.rid] = state_d
+            gen_d = tm_dyn._stream_one_response(obj=obj_d, state=state_d, request=None)
+            await tm_dyn._handle_batch_output(self._batch_out(obj_d.rid, "A", 1))
+            self.assertEqual((await gen_d.__anext__())["text"], "A")
+            await tm_dyn._handle_batch_output(self._batch_out(obj_d.rid, "中🚀", 2))
+            self.assertEqual((await gen_d.__anext__())["text"], "中🚀")
+
+            tm_dyn.request_logger.configure(log_requests=True, log_requests_level=2)
+            tm_dyn.request_logger.log_finished_request = lambda obj, out, request=None: (
+                logged.append(out)
+            )
+            tm_dyn.dump_requests_folder = "/tmp/unused"
+
+            await tm_dyn._handle_batch_output(
+                self._batch_out(obj_d.rid, "B", 3, finished_reason={"type": "stop"})
+            )
+            last = await gen_d.__anext__()
+            self.assertEqual(last["text"], "B")
+            self.assertTrue(last["_text_is_delta"])
+            self.assertEqual(logged[0]["text"], "A中🚀B")
+            self.assertNotIn("_text_is_delta", logged[0])
+            self.assertEqual(tm_dyn.dump_request_list[0][1]["text"], "A中🚀B")
+            self.assertNotIn("_text_is_delta", tm_dyn.dump_request_list[0][1])
+
+        asyncio.run(run())
+
+        batch = GenerateReqInput(text=["a", "b"], stream=True, sampling_params=[{}, {}])
+        batch.normalize_batch_and_arguments()
+        batch._stream_text_delta = True
+        self.assertTrue(getattr(batch[0], "_stream_text_delta", False))
+        self.assertTrue(getattr(batch[1], "_stream_text_delta", False))
+
+    def test_dynamic_crash_dump_across_batch_notify_yield(self):
+        """Enabling crash_dump_folder during the batch_notify_size yield must
+        record full unmarked text whether the consumer wakes before or after."""
+        for consumer_runs_first in (False, True):
+            with self.subTest(consumer_runs_first=consumer_runs_first):
+
+                async def run(wait_during_yield: bool):
+                    tm = self._make_delta_tm(self)
+                    tm.crash_dump_request_list = []
+                    with get_context().override_server_args(batch_notify_size=1):
+                        obj = GenerateReqInput(
+                            rid=f"cd_{wait_during_yield}",
+                            text="hi",
+                            stream=True,
+                            log_metrics=True,
+                            sampling_params={},
+                        )
+                        obj._stream_text_delta = True
+                        state = ReqState(
+                            out_list=[],
+                            finished=False,
+                            event=asyncio.Event(),
+                            obj=obj,
+                            time_stats=APIServerReqTimeStats(),
+                            prompt_released=False,
+                        )
+                        tm.rid_to_state[obj.rid] = state
+                        gen = tm._stream_one_response(
+                            obj=obj, state=state, request=None
+                        )
+                        emitted = []
+                        for tok, tid in (("A", 1), ("中🚀", 2)):
+                            await tm._handle_batch_output(
+                                self._batch_out(obj.rid, tok, tid)
+                            )
+                            emitted.append((await gen.__anext__())["text"])
+
+                        consumer_task = None
+                        if wait_during_yield:
+                            consumer_task = asyncio.create_task(gen.__anext__())
+                            await asyncio.sleep(0)
+
+                        loop = asyncio.get_running_loop()
+                        loop.call_soon(
+                            tm.configure_logging,
+                            ConfigureLoggingReq(crash_dump_folder="/tmp/unused_crash"),
+                        )
+                        await tm._handle_batch_output(
+                            self._batch_out(
+                                obj.rid, "B", 3, finished_reason={"type": "stop"}
+                            )
+                        )
+                        if wait_during_yield:
+                            self.assertTrue(consumer_task.done())
+                            final = await consumer_task
+                        else:
+                            final = await gen.__anext__()
+                        emitted.append(final["text"])
+
+                        self.assertEqual(emitted, ["A", "中🚀", "B"])
+                        self.assertEqual(len(tm.crash_dump_request_list), 1)
+                        _, dumped_out, _, _ = pickle.loads(
+                            tm.crash_dump_request_list[0][1]
+                        )
+                        self.assertEqual(dumped_out["text"], "A中🚀B")
+                        self.assertNotIn("_text_is_delta", dumped_out)
+
+                asyncio.run(run(consumer_runs_first))
 
 
 if __name__ == "__main__":

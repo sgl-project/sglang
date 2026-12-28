@@ -965,6 +965,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                         background=request.background and not request.stream,
                         require_reasoning=require_reasoning,
                     )
+                    if request.stream:
+                        adapted_request._stream_text_delta = True
 
                     generator = self._generate_with_builtin_tools(
                         request.request_id,
@@ -3681,7 +3683,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     flush = False
                 else:
                     text = chunk.get("text", "") or ""
-                    if incremental:
+                    text_is_delta = incremental or "_text_is_delta" in chunk
+                    if text_is_delta:
                         delta = text
                         if (
                             request._response_parser_grammar_start is not None
@@ -3692,7 +3695,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         delta = text[stream_offset:]
                         stream_offset = len(text)
                     if finish_reason is not None:
-                        generated = "".join(generated_parts) if incremental else text
+                        generated = "".join(generated_parts) if text_is_delta else text
                         delta = self._settle_response_template_stop(
                             delta, finish_reason, request, generated
                         )
@@ -4161,6 +4164,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 or 0
             )
             remaining_min = max(0, minimum - context.num_output_tokens)
+            stream_text_delta = getattr(adapted_request, "_stream_text_delta", False)
             adapted_request = GenerateReqInput(
                 input_ids=prompt_token_ids,
                 sampling_params={
@@ -4181,6 +4185,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 background=adapted_request.background,
                 require_reasoning=adapted_request.require_reasoning,
             )
+            if stream_text_delta:
+                adapted_request._stream_text_delta = True
 
     def _web_tool_config(self, request: ResponsesRequest) -> Optional[WebToolConfig]:
         """Validate Harmony browser options or configure the native web tool loop."""

@@ -2039,10 +2039,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 yield chunk
             return
 
-        offset = stream_offsets.get(index, 0)
-        if get_serving().incremental_streaming_output:
+        if "_text_is_delta" in content or get_serving().incremental_streaming_output:
             delta = content["text"]
         else:
+            offset = stream_offsets.get(index, 0)
             delta = content["text"][offset:]
             stream_offsets[index] = len(content["text"])
 
@@ -4259,6 +4259,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     ),
                 )
 
+        if getattr(adapted_request, "stream", False):
+            adapted_request._stream_text_delta = True
         stream = self.tokenizer_manager.generate_request(adapted_request, raw_request)
         try:
             include_usage, continuous_usage_stats = should_include_usage(
@@ -4422,13 +4424,16 @@ class OpenAIServingChat(OpenAIServingBase):
                     request._response_parser_grammar_start is not None
                     or request._response_parser_tool_grammar
                 ):
-                    incremental = get_serving().incremental_streaming_output
-                    if incremental:
+                    text_is_delta = (
+                        "_text_is_delta" in content
+                        or get_serving().incremental_streaming_output
+                    )
+                    if text_is_delta:
                         generated_parts.setdefault(index, []).append(content["text"])
                     if finish_reason_type is not None:
                         output = (
                             "".join(generated_parts[index])
-                            if incremental
+                            if text_is_delta
                             else content["text"]
                         )
                         text = self._settle_response_template_stop(
