@@ -268,7 +268,8 @@ register_op(
 register_op(
     "attention.gr_paged_decode_attention",
     KernelBackend.CUTE_DSL,
-    spec.CUDA_SM90_ONLY,
+    spec.CUDA_SM90_ONLY
+    | frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )
 register_op(
     "attention.cute_sparse_mla_h16_fwd",
