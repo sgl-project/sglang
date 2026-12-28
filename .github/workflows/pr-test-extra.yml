@@ -10,6 +10,13 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
+      git_ref:
+        description: "HiSim only for PR #61249 after merging main"
+        type: choice
+        required: true
+        default: 'faf1deb06828264e7fd43c41a8dd9f4a33003183'
+        options:
+          - 'faf1deb06828264e7fd43c41a8dd9f4a33003183'
       force_continue_on_error:
         description: "Force continue-on-error (test scheduled CI behavior)"
         required: false
@@ -176,7 +183,7 @@ jobs:
   extra-test:
     name: ${{ matrix.stage }}-test-${{ matrix.runner_config }}
     needs: [check-changes, call-gate, sgl-kernel-build-wheels, rust-ext-build, sgl-router-build, sgl-router-build-aarch64]
-    if: ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
+    if: ${{ github.event_name != 'workflow_dispatch' && !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:
